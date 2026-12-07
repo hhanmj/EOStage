@@ -433,6 +433,7 @@ pub struct Hyp3RuntimeState {
     token_cache: Arc<Mutex<Option<ResolvedEarthdataBearerToken>>>,
     downloads: Arc<Mutex<HashMap<DownloadKey, ActiveDownloadEntry>>>,
     orbit_sv_cache: Arc<Mutex<OrbitSvCache>>,
+    manifest_state: crate::ifg_manifest::IfgManifestRuntimeState,
     #[cfg(test)]
     reuse_verification_barrier: Arc<std::sync::Barrier>,
 }
@@ -445,11 +446,16 @@ impl Default for Hyp3RuntimeState {
 
 impl Hyp3RuntimeState {
     pub fn new() -> Self {
+        Self::new_with_manifest(crate::ifg_manifest::IfgManifestRuntimeState::new())
+    }
+
+    pub fn new_with_manifest(manifest_state: crate::ifg_manifest::IfgManifestRuntimeState) -> Self {
         Self {
             io_lock: Arc::new(Mutex::new(())),
             token_cache: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(HashMap::new())),
             orbit_sv_cache: Arc::new(Mutex::new(OrbitSvCache::new())),
+            manifest_state,
             #[cfg(test)]
             reuse_verification_barrier: Arc::new(std::sync::Barrier::new(1)),
         }
@@ -1199,6 +1205,22 @@ impl Hyp3RuntimeState {
                                 task_id.clone(),
                                 product_manifest,
                             );
+                            if local_result.is_ok() {
+                                let batch_name = tracked
+                                    .local_project_name
+                                    .clone()
+                                    .or_else(|| tracked.job.name.clone());
+                                self.manifest_state.register_hyp3_download_best_effort(
+                                    data_dir,
+                                    deployment,
+                                    job_id,
+                                    &tracked.job.job_type,
+                                    batch_name.as_deref(),
+                                    &safe_filename,
+                                    &dest_path,
+                                    len,
+                                );
+                            }
                             let task_record_error = recorder_error.or_else(|| {
                                 local_result
                                     .err()
@@ -1303,6 +1325,11 @@ impl Hyp3RuntimeState {
         let data_dir_buf = data_dir.to_path_buf();
         let job_id_owned = job_id.to_owned();
         let job_type = tracked.job.job_type;
+        let batch_name = tracked
+            .local_project_name
+            .clone()
+            .or_else(|| tracked.job.name.clone());
+        let manifest_state_ref = self.manifest_state.clone();
         let request_time = tracked.job.request_time.clone();
         let expected_size = job_file.size;
         let bucket_hint = job_file.s3.as_ref().map(|s| s.bucket.clone());
@@ -1314,12 +1341,14 @@ impl Hyp3RuntimeState {
                 run_s3_download_worker(
                     downloads_ref,
                     io_lock_ref,
+                    manifest_state_ref,
                     key,
                     cancel_flag,
                     &data_dir_buf,
                     deployment,
                     &job_id_owned,
                     &job_type,
+                    batch_name.as_deref(),
                     &safe_filename,
                     &canonical_job_dir,
                     &dest_path,
@@ -2419,12 +2448,14 @@ fn update_download_task_id_unlocked(
 fn run_s3_download_worker(
     downloads_ref: Arc<Mutex<HashMap<DownloadKey, ActiveDownloadEntry>>>,
     io_lock: Arc<Mutex<()>>,
+    manifest_state: crate::ifg_manifest::IfgManifestRuntimeState,
     key: DownloadKey,
     cancel_flag: Arc<AtomicBool>,
     data_dir: &Path,
     deployment: Hyp3Deployment,
     job_id: &str,
     job_type: &Hyp3JobType,
+    batch_name: Option<&str>,
     filename: &str,
     job_dir: &Path,
     dest_path: &Path,
@@ -2483,6 +2514,18 @@ fn run_s3_download_worker(
                     manifest,
                 )
             };
+            if local_record_result.is_ok() {
+                manifest_state.register_hyp3_download_best_effort(
+                    data_dir,
+                    deployment,
+                    job_id,
+                    job_type,
+                    batch_name,
+                    filename,
+                    dest_path,
+                    bytes_written,
+                );
+            }
             if let Err(err) = local_record_result {
                 task_record_error = Some(err.context.unwrap_or(err.message_key));
             } else if let Some(rec) = recorder {

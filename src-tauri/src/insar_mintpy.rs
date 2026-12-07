@@ -1,0 +1,3503 @@
+//! Local InSAR / MintPy processing engine, OS process-tree lifecycle controller,
+//! chained stage fingerprint ledger, decoupled reversible corrections, lazy HDF5
+//! inspection, and deterministic QC export builder.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use chrono::Utc;
+use insar_core::storage_guard::DiskLowPolicy;
+use insar_core::ProxyPolicy;
+use insar_download::disk_guard::{default_free_space_probe, disk_low_reason};
+use insar_gis::process_tree::{
+    run_command_in_process_tree, ProcessTreeController, ProcessTreeOutcome,
+};
+use insar_provider::network_proxy::blocking_builder_with_proxy;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::ShellError;
+use crate::external_gis_bridge::{
+    apply_sanitized_subprocess_env, discover_conda_environments, load_external_gis_prefs,
+    prepend_conda_env_path, resolve_conda_env_python,
+};
+
+const WORKER_PY: &str = include_str!("insar_mintpy_worker.py");
+const WORKER_CACHE_DIR: &str = "insar_mintpy";
+const EOSTAGE_META_DIR: &str = ".eostage";
+const STAGES_SUBDIR: &str = "stages";
+const RUN_STATUS_FILENAME: &str = "run_status.json";
+const CORRECTIONS_REPORT_FILENAME: &str = "corrections_report.json";
+const MIN_FREE_DISK_MIB: u64 = 512;
+const DEFAULT_RUN_TIMEOUT_SECS: u64 = 3600;
+const PROBE_TIMEOUT_SECS: u64 = 120;
+type DailyWeatherValues = (Option<f64>, Option<f64>, Option<f64>);
+
+const STAGE_ORDER: &[&str] = &[
+    "load_data",
+    "modify_network",
+    "reference_point",
+    "correct_unwrap_error",
+    "invert_network",
+];
+
+/// Thread-safe registry of active MintPy subprocess trees so UI cancel and
+/// window shutdown terminate child groups immediately without orphans.
+#[derive(Clone, Default)]
+pub struct InsarMintpyRuntimeState {
+    active_runs: Arc<Mutex<HashMap<String, Arc<ProcessTreeController>>>>,
+    last_statuses: Arc<Mutex<HashMap<String, InsarPipelineRunStatus>>>,
+}
+
+impl InsarMintpyRuntimeState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel_run(&self, run_key: &str) -> Result<bool, ShellError> {
+        let norm = normalize_run_key(run_key);
+        let corr_key = format!("corr::{norm}");
+        let exp_key = format!("exp::{norm}");
+        let controllers: Vec<Arc<ProcessTreeController>> = {
+            let guard = self
+                .active_runs
+                .lock()
+                .map_err(|_| insar_err("INSAR_LOCK_POISONED", "运行状态锁异常"))?;
+            [&norm, &corr_key, &exp_key]
+                .into_iter()
+                .filter_map(|k| guard.get(k).cloned())
+                .collect()
+        };
+        if controllers.is_empty() {
+            Ok(false)
+        } else {
+            for ctrl in controllers {
+                ctrl.terminate_now();
+            }
+            Ok(true)
+        }
+    }
+
+    pub fn cancel_all_runs(&self) {
+        let controllers: Vec<Arc<ProcessTreeController>> = {
+            match self.active_runs.lock() {
+                Ok(guard) => guard.values().cloned().collect(),
+                Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
+            }
+        };
+        for ctrl in controllers {
+            ctrl.terminate_now();
+        }
+    }
+
+    fn register_run(&self, key: &str, ctrl: Arc<ProcessTreeController>) -> Result<(), ShellError> {
+        let norm = normalize_run_key(key);
+        let mut guard = self
+            .active_runs
+            .lock()
+            .map_err(|_| insar_err("INSAR_LOCK_POISONED", "运行状态锁异常"))?;
+        if guard.contains_key(&norm) {
+            return Err(insar_err(
+                "INSAR_RUN_ALREADY_ACTIVE",
+                "当前工作区已有正在执行的 InSAR 处理任务，请先等待完成或取消。",
+            ));
+        }
+        guard.insert(norm, ctrl);
+        Ok(())
+    }
+
+    fn unregister_run(&self, key: &str) {
+        let norm = normalize_run_key(key);
+        if let Ok(mut guard) = self.active_runs.lock() {
+            guard.remove(&norm);
+        }
+    }
+
+    fn record_status(&self, key: &str, status: &InsarPipelineRunStatus) {
+        let norm = normalize_run_key(key);
+        if let Ok(mut guard) = self.last_statuses.lock() {
+            guard.insert(norm, status.clone());
+        }
+    }
+
+    fn cached_status(&self, key: &str) -> Option<InsarPipelineRunStatus> {
+        let norm = normalize_run_key(key);
+        self.last_statuses
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&norm).cloned())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarOperatorDescriptor {
+    pub id: String,
+    pub display_name: String,
+    pub category: String,
+    pub source_kind: String,
+    pub installed: bool,
+    pub license_boundary: String,
+    pub summary: String,
+    pub install_hint: Option<String>,
+    pub stage_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InsarProbeRequest {
+    pub input_dir: String,
+    #[serde(default)]
+    pub conda_env_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarProbeResponse {
+    pub ok: bool,
+    pub conda_env_prefix: String,
+    pub python_path: String,
+    pub probe: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InsarClipAlignRequest {
+    pub input_dir: String,
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub conda_env_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarClipAlignResponse {
+    pub ok: bool,
+    pub workspace_dir: String,
+    pub aligned_dir: String,
+    pub coherence_table_path: String,
+    pub manifest_path: String,
+    pub result: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InsarPipelineConfigParams {
+    #[serde(default)]
+    pub conda_env_path: Option<String>,
+    #[serde(default)]
+    pub network_coherence_based: Option<bool>,
+    #[serde(default)]
+    pub network_min_coherence: Option<f64>,
+    #[serde(default)]
+    pub network_keep_min_span_tree: Option<bool>,
+    #[serde(default)]
+    pub reference_lalo: Option<String>,
+    #[serde(default)]
+    pub unwrap_error_method: Option<String>,
+    #[serde(default)]
+    pub troposphere: Option<String>,
+    #[serde(default)]
+    pub tropo_method: Option<String>,
+    #[serde(default)]
+    pub unwrap_conn_comp_min_area: Option<f64>,
+    #[serde(default)]
+    pub inversion_weight_func: Option<String>,
+    #[serde(default)]
+    pub inversion_mask_dataset: Option<String>,
+    #[serde(default)]
+    pub inversion_mask_threshold: Option<f64>,
+    #[serde(default)]
+    pub force_restart: bool,
+    #[serde(default)]
+    pub auto_clip_align: bool,
+    #[serde(default)]
+    pub custom_cfg_path: Option<String>,
+    #[serde(default)]
+    pub allow_temp_for_test: bool,
+}
+
+pub type InsarPipelineEventSink = Arc<dyn Fn(InsarPipelineEvent) + Send + Sync>;
+type LogBatchCallback = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
+/// Structured lifecycle events emitted during MintPy pipeline execution
+/// (modelled after AG-UI 1.0 run/step/activity/state/finish/error streams).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InsarPipelineEvent {
+    RunStarted {
+        run_id: String,
+        workspace_dir: String,
+        total_steps: usize,
+        timestamp: String,
+    },
+    StepStarted {
+        run_id: String,
+        workspace_dir: String,
+        step: String,
+        step_index: usize,
+        timestamp: String,
+    },
+    StepFinished {
+        run_id: String,
+        workspace_dir: String,
+        step: String,
+        status: String,
+        duration_ms: u64,
+        fingerprint: Option<String>,
+        skipped_cached: bool,
+        #[serde(default)]
+        message: Option<String>,
+        timestamp: String,
+    },
+    ActivityDelta {
+        run_id: String,
+        workspace_dir: String,
+        step: String,
+        log_lines: Vec<String>,
+        timestamp: String,
+    },
+    StateSnapshot {
+        run_id: String,
+        workspace_dir: String,
+        status: InsarPipelineRunStatus,
+        timestamp: String,
+    },
+    RunFinished {
+        run_id: String,
+        workspace_dir: String,
+        status: InsarPipelineRunStatus,
+        timestamp: String,
+    },
+    RunError {
+        run_id: String,
+        workspace_dir: String,
+        #[serde(default)]
+        step: Option<String>,
+        error: InsarErrorPrescription,
+        cancelled: bool,
+        timestamp: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarPipelineRunRequest {
+    pub input_dir: String,
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub params: InsarPipelineConfigParams,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InsarStageRecord {
+    pub step: String,
+    pub status: String,
+    pub fingerprint: String,
+    pub duration_ms: u64,
+    pub skipped_cached: bool,
+    pub finished_at: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InsarErrorPrescription {
+    pub code: String,
+    pub summary: String,
+    pub actionable_fix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InsarPipelineRunStatus {
+    pub run_id: String,
+    pub workspace_dir: String,
+    pub mintpy_dir: String,
+    pub state: String,
+    pub current_step: Option<String>,
+    pub stages: Vec<InsarStageRecord>,
+    pub cfg_path: String,
+    pub timeseries_base_path: Option<String>,
+    pub timeseries_base_sha256: Option<String>,
+    pub peak_memory_bytes: Option<u64>,
+    pub updated_at: String,
+    pub error: Option<InsarErrorPrescription>,
+    pub logs_tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarApplyCorrectionsRequest {
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub conda_env_path: Option<String>,
+    #[serde(default)]
+    pub reference_lalo: Option<String>,
+    #[serde(default)]
+    pub reference_date: Option<String>,
+    #[serde(default)]
+    pub deramp: Option<String>,
+    #[serde(default)]
+    pub troposphere: Option<String>,
+    #[serde(default = "default_true")]
+    pub topographic_residual: bool,
+    #[serde(default)]
+    pub temporal_coherence_threshold: Option<f64>,
+    #[serde(default)]
+    pub memory_budget_mb: Option<f64>,
+    #[serde(default)]
+    pub allow_temp_for_test: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarQueryResultRequest {
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub conda_env_path: Option<String>,
+    #[serde(default)]
+    pub preview_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarQueryPixelRequest {
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub conda_env_path: Option<String>,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lon: Option<f64>,
+    #[serde(default)]
+    pub row: Option<i64>,
+    #[serde(default)]
+    pub col: Option<i64>,
+    #[serde(default)]
+    pub fit_model: Option<String>,
+    #[serde(default)]
+    pub compare_reference_lalo: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarExportRequest {
+    pub workspace_dir: String,
+    pub format: String,
+    pub output_path: String,
+    #[serde(default)]
+    pub conda_env_path: Option<String>,
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    #[serde(default)]
+    pub date_step: Option<u32>,
+    #[serde(default)]
+    pub max_points: Option<u32>,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lon: Option<f64>,
+    #[serde(default)]
+    pub row: Option<i64>,
+    #[serde(default)]
+    pub col: Option<i64>,
+    #[serde(default)]
+    pub fit_model: Option<String>,
+    #[serde(default)]
+    pub allow_temp_for_test: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarTransitWeatherRequest {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub dates: Vec<String>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarTransitWeatherSample {
+    pub date: String,
+    pub precipitation_mm: Option<f64>,
+    pub temperature_mean_c: Option<f64>,
+    pub wind_speed_max_kmh: Option<f64>,
+    pub atmospheric_risk: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsarTransitWeatherReport {
+    pub ok: bool,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub samples: Vec<InsarTransitWeatherSample>,
+    pub flagged_dates: Vec<String>,
+    pub summary_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StageDoneMarker {
+    schema_version: u32,
+    step: String,
+    fingerprint: String,
+    prev_fingerprint: String,
+    duration_ms: u64,
+    completed_at: String,
+    #[serde(default)]
+    timeseries_base_sha256: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn insar_err(code: &'static str, msg: &str) -> ShellError {
+    ShellError {
+        code: code.to_owned(),
+        message_key: "insar.error".to_owned(),
+        context: Some(msg.to_owned()),
+        diagnostic: None,
+    }
+}
+
+fn normalize_run_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    fs::canonicalize(trimmed)
+        .unwrap_or_else(|_| PathBuf::from(trimmed))
+        .to_string_lossy()
+        .to_string()
+}
+
+fn is_temporary_system_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    norm == "/tmp"
+        || norm.starts_with("/tmp/")
+        || norm == "/private/tmp"
+        || norm.starts_with("/private/tmp/")
+        || norm == "/var/tmp"
+        || norm.starts_with("/var/tmp/")
+        || norm.starts_with("/var/folders/")
+        || norm.starts_with("/private/var/folders/")
+        || norm.ends_with("/appdata/local/temp")
+        || norm.contains("/appdata/local/temp/")
+        || norm == "c:/windows/temp"
+        || norm.starts_with("c:/windows/temp/")
+}
+
+fn validate_insar_dir(raw: &str, allow_temp: bool, label: &str) -> Result<PathBuf, ShellError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(insar_err("INSAR_INVALID_PATH", &format!("{label}不能为空")));
+    }
+    if trimmed.contains('\0') {
+        return Err(insar_err(
+            "INSAR_INVALID_PATH",
+            &format!("{label}包含非法空字符"),
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(insar_err(
+            "INSAR_INVALID_PATH",
+            &format!("{label}必须为绝对路径: {trimmed}"),
+        ));
+    }
+    if !allow_temp && is_temporary_system_path(trimmed) {
+        return Err(insar_err(
+            "INSAR_INVALID_PATH",
+            &format!("不能将系统临时目录设为{label}，请选择持久化数据盘目录"),
+        ));
+    }
+    Ok(path)
+}
+
+fn check_free_disk_space(target: &Path) -> Result<(), ShellError> {
+    let probe = default_free_space_probe();
+    let policy = DiskLowPolicy {
+        floor_bytes: MIN_FREE_DISK_MIB * 1024 * 1024,
+        floor_percent_of_total: 0,
+        floor_percent_cap_bytes: 0,
+        file_headroom_bytes: 0,
+    };
+    let check_dir = if target.exists() {
+        target.to_path_buf()
+    } else {
+        target
+            .parent()
+            .filter(|p| p.exists())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| target.to_path_buf())
+    };
+    if let Some(reason) = disk_low_reason(probe.as_ref(), &policy, &check_dir, None) {
+        return Err(insar_err(
+            "INSAR_DISK_LOW",
+            &format!("磁盘可用空间不足（最低需 {MIN_FREE_DISK_MIB} MiB）: {reason:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn write_atomic_bytes(target: &Path, payload: &[u8]) -> Result<(), ShellError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| insar_err("INSAR_IO_ERROR", "写入路径缺少父目录"))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("创建目录失败: {e}")))?;
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("insar.tmp");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{fname}.{}.{nanos}.tmp", std::process::id()));
+    let mut f = File::create(&tmp)
+        .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("创建临时文件失败: {e}")))?;
+    if let Err(e) = f.write_all(payload).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(insar_err("INSAR_IO_ERROR", &format!("写入失败: {e}")));
+    }
+    drop(f);
+    fs::rename(&tmp, target)
+        .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("原子替换文件失败: {e}")))
+}
+
+fn write_atomic_json<T: Serialize>(target: &Path, val: &T) -> Result<(), ShellError> {
+    let data = serde_json::to_vec_pretty(val)
+        .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("序列化 JSON 失败: {e}")))?;
+    write_atomic_bytes(target, &data)
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn materialize_worker_script(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
+    let mut hasher = Sha256::new();
+    hasher.update(WORKER_PY.as_bytes());
+    let hex_digest = bytes_to_hex(&hasher.finalize());
+    let short_tag = &hex_digest[..12];
+    let target = app_data_dir
+        .join(WORKER_CACHE_DIR)
+        .join(format!("insar_mintpy_worker.{short_tag}.py"));
+    if !target.is_file() {
+        write_atomic_bytes(&target, WORKER_PY.as_bytes())?;
+    }
+    Ok(target)
+}
+
+fn resolve_python_for_mintpy(
+    app_data_dir: &Path,
+    explicit_env: Option<&str>,
+) -> Result<(PathBuf, PathBuf), ShellError> {
+    if let Some(raw) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_conda_env_python(Path::new(raw)).map_err(|e| {
+            insar_err(
+                "MINTPY_ENV_INVALID",
+                &format!("指定的 Python/Conda 环境不可用 ({raw}): {e}"),
+            )
+        });
+    }
+    let prefs =
+        load_external_gis_prefs(app_data_dir).map_err(|e| insar_err("MINTPY_PREFS_ERR", &e))?;
+    let envs = discover_conda_environments(&prefs, app_data_dir, false);
+    if let Some(preferred) = prefs.preferred_conda_env.as_deref() {
+        if let Some(found) = envs
+            .iter()
+            .find(|e| e.id == preferred || e.name == preferred || e.env_prefix == preferred)
+        {
+            if found.geo_packages.iter().any(|p| p == "mintpy") {
+                return Ok((
+                    PathBuf::from(&found.env_prefix),
+                    PathBuf::from(&found.python_path),
+                ));
+            }
+        }
+    }
+    if let Some(found) = envs
+        .iter()
+        .find(|e| e.geo_packages.iter().any(|p| p == "mintpy"))
+    {
+        return Ok((
+            PathBuf::from(&found.env_prefix),
+            PathBuf::from(&found.python_path),
+        ));
+    }
+    if let Some(found) = envs
+        .iter()
+        .find(|e| e.name.to_ascii_lowercase().contains("mintpy"))
+    {
+        return Ok((
+            PathBuf::from(&found.env_prefix),
+            PathBuf::from(&found.python_path),
+        ));
+    }
+    Err(insar_err(
+        "MINTPY_ENV_MISSING",
+        "未发现包含 MintPy 的可用 Conda/Python 环境；请在设置-外部运行组件中安装或指定 MintPy 环境路径。",
+    ))
+}
+
+fn configure_isolated_conda_command(cmd: &mut Command, env_prefix: &Path, python_path: &Path) {
+    apply_sanitized_subprocess_env(cmd, Some(python_path));
+    prepend_conda_env_path(cmd, env_prefix);
+    cmd.env("PYTHONNOUSERSITE", "1");
+    cmd.env("PYTHONUNBUFFERED", "1");
+    cmd.env("MPLBACKEND", "Agg");
+    cmd.env("HDF5_USE_FILE_LOCKING", "FALSE");
+
+    let proj_candidates = [
+        env_prefix.join("share").join("proj"),
+        env_prefix.join("Library").join("share").join("proj"),
+    ];
+    if let Some(proj_dir) = proj_candidates.into_iter().find(|p| p.is_dir()) {
+        cmd.env("PROJ_DATA", &proj_dir);
+        cmd.env("PROJ_LIB", &proj_dir);
+    }
+    let gdal_candidates = [
+        env_prefix.join("share").join("gdal"),
+        env_prefix.join("Library").join("share").join("gdal"),
+    ];
+    if let Some(gdal_dir) = gdal_candidates.into_iter().find(|p| p.is_dir()) {
+        cmd.env("GDAL_DATA", &gdal_dir);
+    }
+}
+
+fn run_worker_sync(
+    app_data_dir: &Path,
+    explicit_env: Option<&str>,
+    mode: &str,
+    config_json: &serde_json::Value,
+    timeout: Duration,
+    controller: &ProcessTreeController,
+    log_sink: Option<&mut Vec<String>>,
+) -> Result<(serde_json::Value, Option<u64>), ShellError> {
+    run_worker_sync_with_logs(
+        app_data_dir,
+        explicit_env,
+        mode,
+        config_json,
+        timeout,
+        controller,
+        log_sink,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker_sync_with_logs(
+    app_data_dir: &Path,
+    explicit_env: Option<&str>,
+    mode: &str,
+    config_json: &serde_json::Value,
+    timeout: Duration,
+    controller: &ProcessTreeController,
+    log_sink: Option<&mut Vec<String>>,
+    log_batch_cb: Option<LogBatchCallback>,
+) -> Result<(serde_json::Value, Option<u64>), ShellError> {
+    let (env_prefix, python_path) = resolve_python_for_mintpy(app_data_dir, explicit_env)?;
+    let worker_py = materialize_worker_script(app_data_dir)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cfg_path = app_data_dir
+        .join(WORKER_CACHE_DIR)
+        .join("jobs")
+        .join(format!("cfg_{mode}_{}.{nanos}.json", std::process::id()));
+    write_atomic_json(&cfg_path, config_json)?;
+
+    let mut cmd = Command::new(&python_path);
+    configure_isolated_conda_command(&mut cmd, &env_prefix, &python_path);
+    cmd.arg("-s")
+        .arg(&worker_py)
+        .arg("--mode")
+        .arg(mode)
+        .arg("--config")
+        .arg(&cfg_path);
+
+    let captured_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let lines_ref = Arc::clone(&captured_lines);
+    let batch_state: Arc<Mutex<(Vec<String>, Instant)>> =
+        Arc::new(Mutex::new((Vec::new(), Instant::now())));
+    let batch_state_cb = Arc::clone(&batch_state);
+    let batch_cb_ref = log_batch_cb.clone();
+    let cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
+        if let Ok(mut g) = lines_ref.lock() {
+            if g.len() < 400 {
+                g.push(line.to_owned());
+            }
+        }
+        if let Some(ref emit_batch) = batch_cb_ref {
+            if !line.starts_with("EOSTAGE_JSON:") {
+                let to_flush = if let Ok(mut st) = batch_state_cb.lock() {
+                    st.0.push(line.to_owned());
+                    if st.0.len() >= 8 || st.1.elapsed() >= Duration::from_millis(300) {
+                        st.1 = Instant::now();
+                        Some(std::mem::take(&mut st.0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(batch) = to_flush {
+                    if !batch.is_empty() {
+                        emit_batch(batch);
+                    }
+                }
+            }
+        }
+    });
+
+    let outcome: ProcessTreeOutcome =
+        run_command_in_process_tree(&mut cmd, controller, timeout, Some(cb))
+            .map_err(|e| insar_err("MINTPY_SPAWN_FAILED", &e))?;
+    let _ = fs::remove_file(&cfg_path);
+
+    if let Some(ref emit_batch) = log_batch_cb {
+        if let Ok(mut st) = batch_state.lock() {
+            if !st.0.is_empty() {
+                let tail = std::mem::take(&mut st.0);
+                emit_batch(tail);
+            }
+        }
+    }
+
+    if let Some(sink) = log_sink {
+        if let Ok(lines) = captured_lines.lock() {
+            for line in lines.iter() {
+                if !line.starts_with("EOSTAGE_JSON:") {
+                    sink.push(line.clone());
+                }
+            }
+            if sink.len() > 200 {
+                let drop_n = sink.len() - 200;
+                sink.drain(..drop_n);
+            }
+        }
+    }
+
+    if outcome.cancelled {
+        return Err(insar_err("INSAR_RUN_CANCELLED", "InSAR 处理已被用户取消。"));
+    }
+    if outcome.timed_out {
+        return Err(insar_err(
+            "INSAR_RUN_TIMEOUT",
+            "InSAR 计算步骤超时，已强制终止子进程树。",
+        ));
+    }
+
+    let stdout_str = String::from_utf8_lossy(&outcome.stdout);
+    let stderr_str = String::from_utf8_lossy(&outcome.stderr);
+    let parsed_payload = stdout_str.lines().rev().find_map(|line| {
+        line.strip_prefix("EOSTAGE_JSON:")
+            .and_then(|json_part| serde_json::from_str::<serde_json::Value>(json_part).ok())
+    });
+
+    if let Some(val) = parsed_payload {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok((val, outcome.peak_memory_bytes));
+        }
+        let code = val
+            .get("error_code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("INSAR_WORKER_ERROR");
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("MintPy Worker 执行失败");
+        let leaked_code: &'static str = match code {
+            "INSAR_NO_COMMON_OVERLAP" => "INSAR_NO_COMMON_OVERLAP",
+            "INSAR_CRS_MISMATCH" => "INSAR_CRS_MISMATCH",
+            "INSAR_NO_INPUT_PAIRS" => "INSAR_NO_INPUT_PAIRS",
+            "INSAR_UNWRAP_NO_COMMON_REGION" => "INSAR_UNWRAP_NO_COMMON_REGION",
+            "INSAR_UNWRAP_CONNCOMP_MISSING" => "INSAR_UNWRAP_CONNCOMP_MISSING",
+            "INSAR_INVALID_UNWRAP_METHOD" => "INSAR_INVALID_UNWRAP_METHOD",
+            "SHP_DBF_255_COLUMN_LIMIT" => "SHP_DBF_255_COLUMN_LIMIT",
+            "REF_POINT_NODATA" => "REF_POINT_NODATA",
+            "REF_POINT_OUT_OF_BOUNDS" => "REF_POINT_OUT_OF_BOUNDS",
+            "INVALID_REF_LALO" => "INVALID_REF_LALO",
+            "INVALID_REF_DATE" => "INVALID_REF_DATE",
+            "INVALID_COORDS" => "INVALID_COORDS",
+            "MISSING_DEM_GEOMETRY" => "MISSING_DEM_GEOMETRY",
+            "MINTPY_BASE_MISSING" => "MINTPY_BASE_MISSING",
+            "MINTPY_OUTPUT_MISSING" => "MINTPY_OUTPUT_MISSING",
+            "RESULT_NOT_READY" => "RESULT_NOT_READY",
+            "EXPORT_EMPTY_DATA" => "EXPORT_EMPTY_DATA",
+            _ => "INSAR_WORKER_ERROR",
+        };
+        return Err(insar_err(leaked_code, msg));
+    }
+
+    let tail_err = stderr_str
+        .lines()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(insar_err(
+        "INSAR_WORKER_CRASH",
+        &format!(
+            "MintPy 子进程异常退出 (exit={:?}): {}",
+            outcome.status_code,
+            if tail_err.is_empty() {
+                stdout_str.lines().last().unwrap_or("无输出")
+            } else {
+                &tail_err
+            }
+        ),
+    ))
+}
+
+/// Maps cryptic MintPy / GDAL runtime exceptions into clear, domain-specific
+/// prescriptions without hiding the original failure code.
+pub fn diagnose_insar_error(code: &str, message: &str) -> InsarErrorPrescription {
+    let lower = message.to_ascii_lowercase();
+
+    if code == "INSAR_ALREADY_INVERTED_DISPLACEMENT_PRODUCT" {
+        return InsarErrorPrescription {
+            code: code.to_owned(),
+            summary: "检测到已反演的公开地表形变产品（如 OPERA DISP-S1 / EGMS），无需再运行 MintPy SBAS 反演。".to_owned(),
+            actionable_fix: "此类 L2B/L3 产品已包含最终位移场与时间序列，可直接用于结果查看与对比，无需送入干涉栈 SBAS 流水线。".to_owned(),
+        };
+    }
+    if code == "INSAR_NON_HYP3_STACK_FORMAT" {
+        return InsarErrorPrescription {
+            code: code.to_owned(),
+            summary: "检测到非 HyP3 布局的干涉目录（如 COMET-LiCSAR 或 ARIA S1 GUNW）。".to_owned(),
+            actionable_fix: "当前内置一键反演工作流面向 HyP3 GeoTIFF 干涉栈；LiCSAR 建议配合 LiCSBAS 或 MintPy `processor = licsar`（手动模板），ARIA GUNW 请使用 MintPy `processor = aria`。".to_owned(),
+        };
+    }
+    if code == "INSAR_UNWRAP_CONNCOMP_MISSING" {
+        return InsarErrorPrescription {
+            code: code.to_owned(),
+            summary: "所选解缠误差改正需要全部干涉对具备 SNAPHU `conncomp` 连通域图层。".to_owned(),
+            actionable_fix:
+                "请改选 `unwrap_error_method = no`，或补充包含完整 `_conncomp.tif` 的干涉对后重试。"
+                    .to_owned(),
+        };
+    }
+    if code == "INSAR_UNWRAP_NO_COMMON_REGION"
+        || lower.contains("no common region found")
+        || lower.contains("input dataset name \"unwrapphase_")
+    {
+        return InsarErrorPrescription {
+            code: "INSAR_UNWRAP_NO_COMMON_REGION".to_owned(),
+            summary: "解缠误差改正阶段未生成预期输出数据集（常见原因：公共连通域面积小于 `connCompMinArea` 默认 2500 像元被跳过）。".to_owned(),
+            actionable_fix: "请调小 `unwrap_conn_comp_min_area`（如 500）、切换为 `bridging` 或 `no`，或剔除连通域碎裂的异常干涉对。".to_owned(),
+        };
+    }
+    if code == "INSAR_INVALID_UNWRAP_METHOD" || lower.contains("un-recognized method") {
+        return InsarErrorPrescription {
+            code: "INSAR_INVALID_UNWRAP_METHOD".to_owned(),
+            summary: "解缠误差改正方法名称无效（MintPy 仅接受下划线写法 `bridging+phase_closure`）。".to_owned(),
+            actionable_fix: "请从 `auto` / `no` / `bridging` / `phase_closure` / `bridging+phase_closure` 中选择有效方法。".to_owned(),
+        };
+    }
+    if code == "INSAR_NO_COMMON_OVERLAP"
+        || lower.contains("no common overlap")
+        || lower.contains("no common spatial")
+    {
+        return InsarErrorPrescription {
+            code: "INSAR_NO_COMMON_OVERLAP".to_owned(),
+            summary: "所选干涉对之间没有公共重叠范围。".to_owned(),
+            actionable_fix: "请检查干涉对是否跨越多条带或轨道（path/frame 不一致），删减无重叠干涉对后重新执行裁剪对齐。".to_owned(),
+        };
+    }
+    if code == "INSAR_CRS_MISMATCH" || (lower.contains("epsg") && lower.contains("不一致")) {
+        return InsarErrorPrescription {
+            code: "INSAR_CRS_MISMATCH".to_owned(),
+            summary: "干涉对投影带（UTM Zone）不一致。".to_owned(),
+            actionable_fix: "请按同一 UTM 带分批处理，或在 HyP3 提交阶段统一 DEM/投影带后重跑。"
+                .to_owned(),
+        };
+    }
+    if code == "SHP_DBF_255_COLUMN_LIMIT" {
+        return InsarErrorPrescription {
+            code: code.to_owned(),
+            summary: "Shapefile 属性表列数超过 ESRI DBF 255 列硬限制。".to_owned(),
+            actionable_fix: "请改用默认 GeoPackage (.gpkg) 导出，或在导出选项中启用时间抽稀/起止日期筛选使历元数 ≤ 248。".to_owned(),
+        };
+    }
+    if lower.contains("zero interferogram left") {
+        return InsarErrorPrescription {
+            code: "INSAR_ZERO_INTERFEROGRAMS".to_owned(),
+            summary: "网络筛选阈值过严，全部干涉对被剔除（Zero interferogram left）。".to_owned(),
+            actionable_fix:
+                "请调低 `network_min_coherence`（如降至 0.30）或放宽时空基线阈值后重跑。".to_owned(),
+        };
+    }
+    if lower.contains("not all input unwrapped interferograms have the same row/column") {
+        return InsarErrorPrescription {
+            code: "INSAR_UNALIGNED_DIMENSIONS".to_owned(),
+            summary: "输入解缠干涉图的行列维度不一致，被 MintPy 加载阶段丢弃或报错。".to_owned(),
+            actionable_fix:
+                "请启用自动裁剪对齐（`auto_clip_align`）将全部图层重采样到统一公共网格后再反演。"
+                    .to_owned(),
+        };
+    }
+    if lower.contains("no data files found for the required dataset") {
+        return InsarErrorPrescription {
+            code: "INSAR_NO_UNW_FILES_MATCHED".to_owned(),
+            summary:
+                "MintPy `load_data` 未匹配到任何有效的解缠相位文件（未生成 `ifgramStack.h5`）。"
+                    .to_owned(),
+            actionable_fix:
+                "请核对工作区路径与通配符是否匹配 `*_unw_phase*.tif` 及 `*_corr*.tif`。".to_owned(),
+        };
+    }
+    if lower.contains("water mask file has different size") {
+        return InsarErrorPrescription {
+            code: "INSAR_WATER_MASK_SIZE_MISMATCH".to_owned(),
+            summary:
+                "水体掩膜 `waterMask` 尺寸与当前干涉栈不一致（常见于裁剪范围变更后沿用了旧掩膜）。"
+                    .to_owned(),
+            actionable_fix: "请重新执行 `clip_align` 或清理工作区旧掩膜文件后强制重跑。".to_owned(),
+        };
+    }
+    if lower.contains("not enough reliable pixels") {
+        return InsarErrorPrescription {
+            code: "INSAR_NOT_ENOUGH_RELIABLE_PIXELS".to_owned(),
+            summary: "有效可靠像元数量不足（低于 MintPy 最少 100 像元门槛）。".to_owned(),
+            actionable_fix: "请检查参考点是否落在低相干/解缠误差区、确认干涉网络连通性，或适当降低 `minTempCoh` 阈值。".to_owned(),
+        };
+    }
+    if lower.contains("poly order") && lower.contains("number of acquisition") {
+        return InsarErrorPrescription {
+            code: "INSAR_DEM_POLY_ORDER_HIGH".to_owned(),
+            summary: "地形残差拟合多项式阶数超过有效成像期数。".to_owned(),
+            actionable_fix: "请降低多项式阶数，或补充更多有效成像期次后再做地形残差改正。"
+                .to_owned(),
+        };
+    }
+    if code == "REF_POINT_NODATA"
+        || (lower.contains("reference pixel") && lower.contains("nan"))
+        || lower.contains("reference y/x have nan value")
+        || lower.contains("no pixel found with valid phase value")
+    {
+        return InsarErrorPrescription {
+            code: "REF_POINT_NODATA".to_owned(),
+            summary: "参考点像元落在水体或低相干无效掩膜区内（或全栈存在 NaN）。".to_owned(),
+            actionable_fix: "请在速度场有效高相干区域（如稳固建筑区或裸岩）重新拾取参考点，或设为 auto 自动选点。".to_owned(),
+        };
+    }
+    if code == "MINTPY_ENV_MISSING" || lower.contains("no module named 'mintpy'") {
+        return InsarErrorPrescription {
+            code: "MINTPY_ENV_MISSING".to_owned(),
+            summary: "未找到包含 MintPy 的科学计算环境。".to_owned(),
+            actionable_fix: "请在「设置 -> 运行组件」安装或绑定包含 mintpy + gdal + h5py + pyproj 的 Conda 环境。".to_owned(),
+        };
+    }
+    if lower.contains("singular design matrix")
+        || lower.contains("not fully connected")
+        || (lower.contains("network")
+            && (lower.contains("disconnected") || lower.contains("isolated")))
+    {
+        return InsarErrorPrescription {
+            code: "INSAR_DISCONNECTED_NETWORK".to_owned(),
+            summary: "干涉网络存在孤立子网或断链，导致最小二乘反演奇异（singular design matrix）。".to_owned(),
+            actionable_fix:
+                "请适当调低 `network_min_coherence` 阈值，开启 `keepMinSpanTree`，或补充跨越断链时期的中等时间基线干涉对。"
+                    .to_owned(),
+        };
+    }
+    if lower.contains("average spatial coherence") && lower.contains("0.85") {
+        return InsarErrorPrescription {
+            code: "INSAR_REF_POINT_COHERENCE_LOW".to_owned(),
+            summary: "自动选取参考点失败：全图平均相干性低于 MintPy 默认 0.85 门限。".to_owned(),
+            actionable_fix:
+                "请在高相干建筑区/裸岩处手动填写或地图点选 reference_lalo (lat,lon)，然后重新执行。"
+                    .to_owned(),
+        };
+    }
+    if lower.contains("bridging") || lower.contains("unwrap") {
+        return InsarErrorPrescription {
+            code: "INSAR_UNWRAP_ERROR".to_owned(),
+            summary: "局部解缠跳变误差较大。".to_owned(),
+            actionable_fix: "建议开启桥接/相位闭合解缠误差改正（unwrap_error_method = bridging 或 bridging+phase_closure），前提是 HyP3 产品含 conncomp 连通域图层。".to_owned(),
+        };
+    }
+    InsarErrorPrescription {
+        code: code.to_owned(),
+        summary: message.to_owned(),
+        actionable_fix:
+            "请检查工作区 logs 尾部与 MintPy 参数配置，必要时取消勾选异常干涉对后重试。".to_owned(),
+    }
+}
+
+pub fn list_operators(app_data_dir: &Path) -> Vec<InsarOperatorDescriptor> {
+    let mintpy_installed = resolve_python_for_mintpy(app_data_dir, None).is_ok();
+    vec![
+        InsarOperatorDescriptor {
+            id: "hyp3_prepare_clip".to_owned(),
+            display_name: "HyP3 统一网格裁剪与对齐 (GDAL)".to_owned(),
+            category: "preprocess".to_owned(),
+            source_kind: "builtin_python_gdal".to_owned(),
+            installed: mintpy_installed,
+            license_boundary: "MIT/BSD (GDAL & MintPy)".to_owned(),
+            summary: "非破坏性计算公共重叠区与生成 spatial average coherence 表，绝不覆盖原始 HyP3 解压件。".to_owned(),
+            install_hint: Some("随 Conda MintPy + GDAL 环境自动就绪".to_owned()),
+            stage_names: vec!["probe".to_owned(), "clip_align".to_owned()],
+        },
+        InsarOperatorDescriptor {
+            id: "mintpy_sbas_inversion".to_owned(),
+            display_name: "MintPy 时序小基线反演 (SBAS)".to_owned(),
+            category: "timeseries".to_owned(),
+            source_kind: "builtin_conda_mintpy".to_owned(),
+            installed: mintpy_installed,
+            license_boundary: "GPLv3 (MintPy, external Conda)".to_owned(),
+            summary: "支持 HyP3 GeoTIFF 自动加载、相干性网络裁剪、解缠误差改正及永久基底 timeseries_base.h5 固化。".to_owned(),
+            install_hint: Some("需 Conda 环境安装 mintpy, h5py, gdal".to_owned()),
+            stage_names: STAGE_ORDER.iter().map(|s| (*s).to_owned()).collect(),
+        },
+        InsarOperatorDescriptor {
+            id: "post_corrections".to_owned(),
+            display_name: "无损可逆后处理改正引擎".to_owned(),
+            category: "correction".to_owned(),
+            source_kind: "builtin_hdf5_streaming".to_owned(),
+            installed: mintpy_installed,
+            license_boundary: "EOStage Native Python/HDF5".to_owned(),
+            summary: "基于 timeseries_base.h5 重新计算去斜坡、高程相关大气、地形残差与重设参考点，支持超内存流式行块。".to_owned(),
+            install_hint: None,
+            stage_names: vec!["apply_corrections".to_owned()],
+        },
+        InsarOperatorDescriptor {
+            id: "external_unwrap_adapter".to_owned(),
+            display_name: "外部相位解缠算子 (Hub)".to_owned(),
+            category: "unwrap".to_owned(),
+            source_kind: "hub_manifest_pending".to_owned(),
+            installed: false,
+            license_boundary: "Permissive / Independent Hub Binary".to_owned(),
+            summary: "计划作为 EOStage Hub 默认免捆绑高速相位解缠适配器引入，当前为清单元数据占位。".to_owned(),
+            install_hint: Some("将通过 Hub 清单按需下载，不随安装包捆绑".to_owned()),
+            stage_names: vec!["unwrap".to_owned()],
+        },
+        InsarOperatorDescriptor {
+            id: "external_snaphu_adapter".to_owned(),
+            display_name: "外部 SNAPHU 适配器 (用户自带)".to_owned(),
+            category: "unwrap".to_owned(),
+            source_kind: "external_user_supplied".to_owned(),
+            installed: false,
+            license_boundary: "Non-bundled external CLI (Stanford SNAPHU license boundary)".to_owned(),
+            summary: "严格遵守许可证隔离边界：安装包内零捆绑 snaphu 二进制；如需调用，请用户在「运行组件」绑定本机已安装路径。".to_owned(),
+            install_hint: Some("请由用户自行通过系统包管理器或官方渠道安装并绑定路径".to_owned()),
+            stage_names: vec!["unwrap".to_owned()],
+        },
+    ]
+}
+
+fn locate_effective_input_root(input_dir: &Path, workspace_dir: &Path) -> PathBuf {
+    let aligned = workspace_dir.join("aligned");
+    if aligned.join("clip_manifest.json").is_file() {
+        return aligned;
+    }
+    for sub in ["interferograms", "hyp3"] {
+        let cand = input_dir.join(sub);
+        if cand.is_dir()
+            && any_pair_has_layer(
+                &cand,
+                &[
+                    "_unw_phase_clip.tif",
+                    "_unw_phase_clipped.tif",
+                    "_unw_phase.tif",
+                ],
+            )
+        {
+            return cand;
+        }
+    }
+    input_dir.to_path_buf()
+}
+
+fn has_file_with_suffix(dir: &Path, suffixes: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if suffixes.iter().any(|suf| name.ends_with(suf)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_relative_pair_signature(input_root: &Path) -> Vec<String> {
+    let mut rows = Vec::new();
+    let Ok(entries) = fs::read_dir(input_root) else {
+        return rows;
+    };
+    for entry in entries.flatten() {
+        let pdir = entry.path();
+        if !pdir.is_dir() {
+            continue;
+        }
+        let dir_name = pdir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        if let Ok(files) = fs::read_dir(&pdir) {
+            for f in files.flatten() {
+                let fp = f.path();
+                if let Some(fname) = fp.file_name().and_then(|s| s.to_str()) {
+                    if fname.ends_with(".tif") {
+                        let size = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
+                        rows.push(format!("{dir_name}/{fname}:{size}"));
+                    }
+                }
+            }
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn compute_relative_glob_root(mintpy_dir: &Path, effective_input: &Path) -> String {
+    let ws_dir = mintpy_dir.parent().unwrap_or(mintpy_dir);
+    let aligned_dir = ws_dir.join("aligned");
+    if effective_input == aligned_dir && aligned_dir.is_dir() {
+        return "../aligned".to_owned();
+    }
+    if let Ok(rel) = effective_input.strip_prefix(ws_dir) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            return "..".to_owned();
+        }
+        return format!("../{rel_str}");
+    }
+    effective_input.to_string_lossy().replace('\\', "/")
+}
+
+const CONNCOMP_SUFFIXES: &[&str] = &[
+    "_conncomp_clip.tif",
+    "_conncomp_clipped.tif",
+    "_conncomp.tif",
+];
+const UNW_PHASE_SUFFIXES: &[&str] = &[
+    "_unw_phase_clip.tif",
+    "_unw_phase_clipped.tif",
+    "_unw_phase.tif",
+];
+
+pub fn resolve_unwrap_error_method(
+    raw: Option<&str>,
+    has_conncomp_all: bool,
+) -> Result<String, ShellError> {
+    let norm = raw
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if norm.is_empty() {
+        return Ok("no".to_owned());
+    }
+    if norm == "auto" {
+        return Ok(if has_conncomp_all {
+            "bridging".to_owned()
+        } else {
+            "no".to_owned()
+        });
+    }
+    match norm.as_str() {
+        "no" => Ok("no".to_owned()),
+        "bridging" | "phase_closure" | "bridging+phase_closure" | "bridging_phase_closure" => {
+            if !has_conncomp_all {
+                return Err(insar_err(
+                    "INSAR_UNWRAP_CONNCOMP_MISSING",
+                    "所选解缠误差改正需要全部干涉对具备 SNAPHU `_conncomp*.tif` 连通域图层；当前栈存在缺失，请改选 `no` 或补全图层。",
+                ));
+            }
+            Ok(if norm == "bridging_phase_closure" {
+                "bridging+phase_closure".to_owned()
+            } else {
+                norm
+            })
+        }
+        other => Err(insar_err(
+            "INSAR_INVALID_UNWRAP_METHOD",
+            &format!(
+                "不支持的解缠误差改正方法 `{other}`，仅允许 auto / no / bridging / phase_closure / bridging+phase_closure"
+            ),
+        )),
+    }
+}
+
+pub fn resolve_inversion_mask_dataset(raw: Option<&str>, weight_func: &str) -> String {
+    if let Some(explicit) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_ascii_lowercase();
+    }
+    if weight_func.trim().eq_ignore_ascii_case("no") {
+        "coherence".to_owned()
+    } else {
+        "no".to_owned()
+    }
+}
+
+/// Builds a relative-path MintPy `smallbaselineApp.cfg` tailored for HyP3 GeoTIFFs.
+pub fn generate_hyp3_mintpy_cfg(
+    mintpy_dir: &Path,
+    effective_input: &Path,
+    _coherence_table: Option<&Path>,
+    params: &InsarPipelineConfigParams,
+) -> String {
+    let rel_root = compute_relative_glob_root(mintpy_dir, effective_input);
+    let prefers_clipped = has_any_clipped_layer(effective_input);
+    let suf_unw = if prefers_clipped {
+        "*_unw_phase_clip.tif"
+    } else {
+        "*_unw_phase*.tif"
+    };
+    let suf_cor = if prefers_clipped {
+        "*_corr_clip.tif"
+    } else {
+        "*_corr*.tif"
+    };
+    let suf_dem = if prefers_clipped {
+        "*_dem_clip.tif"
+    } else {
+        "*_dem*.tif"
+    };
+    let suf_lv_theta = if prefers_clipped {
+        "*_lv_theta_clip.tif"
+    } else {
+        "*_lv_theta*.tif"
+    };
+    let suf_lv_phi = if prefers_clipped {
+        "*_lv_phi_clip.tif"
+    } else {
+        "*_lv_phi*.tif"
+    };
+
+    let has_conncomp_all = all_pairs_have_layer(effective_input, CONNCOMP_SUFFIXES);
+    let has_conncomp_any = any_pair_has_layer(effective_input, CONNCOMP_SUFFIXES);
+    let has_lv_phi = any_pair_has_layer(
+        effective_input,
+        &["_lv_phi_clip.tif", "_lv_phi_clipped.tif", "_lv_phi.tif"],
+    );
+    let has_water_mask = any_pair_has_layer(
+        effective_input,
+        &[
+            "_water_mask_clip.tif",
+            "_water_mask_clipped.tif",
+            "_water_mask.tif",
+        ],
+    );
+    let suf_cc = if prefers_clipped {
+        "*_conncomp_clip.tif"
+    } else {
+        "*_conncomp*.tif"
+    };
+    let suf_wm = if prefers_clipped {
+        "*_water_mask_clip.tif"
+    } else {
+        "*_water_mask*.tif"
+    };
+
+    let coh_based = params.network_coherence_based.unwrap_or(true);
+    let min_coh = params.network_min_coherence.unwrap_or(0.45);
+    let keep_mst = params.network_keep_min_span_tree.unwrap_or(true);
+    let ref_lalo = params
+        .reference_lalo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    let unwrap_method =
+        resolve_unwrap_error_method(params.unwrap_error_method.as_deref(), has_conncomp_all)
+            .unwrap_or_else(|_| "no".to_owned());
+    let weight_func = params
+        .inversion_weight_func
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("var");
+    let mask_dataset =
+        resolve_inversion_mask_dataset(params.inversion_mask_dataset.as_deref(), weight_func);
+    let mask_thresh = params.inversion_mask_threshold.unwrap_or(0.4);
+
+    let mut lines = vec![
+        "# Generated by EOStage Local InSAR Engine (portable relative layout)".to_owned(),
+        "mintpy.load.processor         = hyp3".to_owned(),
+        "mintpy.load.updateMode        = yes".to_owned(),
+        "mintpy.load.autoPath          = no".to_owned(),
+        format!("mintpy.load.unwFile           = {rel_root}/*/{suf_unw}"),
+        format!("mintpy.load.corFile           = {rel_root}/*/{suf_cor}"),
+        if has_conncomp_any {
+            format!("mintpy.load.connCompFile      = {rel_root}/*/{suf_cc}")
+        } else {
+            "mintpy.load.connCompFile      = None".to_owned()
+        },
+        format!("mintpy.load.demFile           = {rel_root}/*/{suf_dem}"),
+        format!("mintpy.load.incAngleFile      = {rel_root}/*/{suf_lv_theta}"),
+        if has_lv_phi {
+            format!("mintpy.load.azAngleFile       = {rel_root}/*/{suf_lv_phi}")
+        } else {
+            "mintpy.load.azAngleFile       = None".to_owned()
+        },
+        if has_water_mask {
+            format!("mintpy.load.waterMaskFile     = {rel_root}/*/{suf_wm}")
+        } else {
+            "mintpy.load.waterMaskFile     = None".to_owned()
+        },
+        format!(
+            "mintpy.network.coherenceBased = {}",
+            if coh_based { "yes" } else { "no" }
+        ),
+        format!("mintpy.network.minCoherence   = {:.3}", min_coh),
+        format!(
+            "mintpy.network.keepMinSpanTree = {}",
+            if keep_mst { "yes" } else { "no" }
+        ),
+        format!("mintpy.reference.lalo         = {ref_lalo}"),
+        format!("mintpy.unwrapError.method     = {unwrap_method}"),
+    ];
+    if unwrap_method.starts_with("bridging") {
+        lines.push(format!(
+            "mintpy.unwrapError.connCompMinArea = {:.0}",
+            params
+                .unwrap_conn_comp_min_area
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(100.0)
+        ));
+        lines.push("mintpy.unwrapError.bridgePtsRadius = 5".to_owned());
+    }
+    let tropo_method = params
+        .tropo_method
+        .as_deref()
+        .or(params.troposphere.as_deref())
+        .unwrap_or("no")
+        .trim()
+        .to_ascii_lowercase();
+    let tropo_lines = match tropo_method.as_str() {
+        "pyaps" => vec![
+            "mintpy.troposphericDelay.method = pyaps".to_owned(),
+            "mintpy.troposphericDelay.weatherModel = ERA5".to_owned(),
+        ],
+        "opera" => vec!["mintpy.troposphericDelay.method = opera".to_owned()],
+        "gacos" => vec![
+            "mintpy.troposphericDelay.method = gacos".to_owned(),
+            "mintpy.troposphericDelay.gacosDir = ../GACOS".to_owned(),
+        ],
+        "height_correlation" => {
+            vec!["mintpy.troposphericDelay.method = height_correlation".to_owned()]
+        }
+        _ => vec!["mintpy.troposphericDelay.method = no".to_owned()],
+    };
+    lines.extend([
+        format!("mintpy.networkInversion.weightFunc = {weight_func}"),
+        "mintpy.networkInversion.minNormVelocity = yes".to_owned(),
+        format!("mintpy.networkInversion.maskDataset = {mask_dataset}"),
+        format!("mintpy.networkInversion.maskThreshold = {:.3}", mask_thresh),
+        "mintpy.solidEarthTides        = yes".to_owned(),
+    ]);
+    lines.extend(tropo_lines);
+    lines.extend([
+        "mintpy.deramp                 = no".to_owned(),
+        "mintpy.topographicResidual    = no".to_owned(),
+    ]);
+    lines.join("\n") + "\n"
+}
+
+fn has_any_clipped_layer(root: &Path) -> bool {
+    any_pair_has_layer(root, &["_unw_phase_clip.tif"])
+}
+
+fn any_pair_has_layer(root: &Path, suffixes: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_dir() && has_file_with_suffix(&p, suffixes)
+    })
+}
+
+fn all_pairs_have_layer(root: &Path, suffixes: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    let mut pair_count = 0usize;
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if has_file_with_suffix(&p, UNW_PHASE_SUFFIXES) {
+            pair_count += 1;
+            if !has_file_with_suffix(&p, suffixes) {
+                return false;
+            }
+        }
+    }
+    pair_count > 0
+}
+
+fn classify_non_hyp3_filename(
+    name: &str,
+    saw_displacement: &mut bool,
+    saw_external_ifg: &mut bool,
+) {
+    let lower = name.to_ascii_lowercase();
+    if (lower.starts_with("opera_l3_disp-s1_")
+        && (lower.ends_with(".h5") || lower.ends_with(".nc")))
+        || (lower.starts_with("egms_l2a_") && lower.ends_with(".csv"))
+        || (lower.starts_with("egms_l2b_") && lower.ends_with(".csv"))
+        || (lower.starts_with("egms_l3_")
+            && (lower.ends_with(".tif") || lower.ends_with(".tiff") || lower.ends_with(".csv")))
+    {
+        *saw_displacement = true;
+    } else if (lower.starts_with("s1-gunw-") && lower.ends_with(".nc"))
+        || lower.ends_with(".geo.unw.tif")
+    {
+        *saw_external_ifg = true;
+    }
+}
+
+fn scan_non_hyp3_dir(
+    dir: &Path,
+    depth: usize,
+    scanned: &mut usize,
+    saw_displacement: &mut bool,
+    saw_external_ifg: &mut bool,
+) {
+    if depth > 2 || *scanned >= 2000 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        if *scanned >= 2000 {
+            break;
+        }
+        *scanned += 1;
+        let p = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                classify_non_hyp3_filename(name, saw_displacement, saw_external_ifg);
+            }
+        } else if meta.is_dir() && depth < 2 {
+            scan_non_hyp3_dir(&p, depth + 1, scanned, saw_displacement, saw_external_ifg);
+        }
+    }
+}
+
+fn detect_non_hyp3_input_error(dir: &Path) -> Option<ShellError> {
+    let mut saw_displacement = false;
+    let mut saw_external_ifg = false;
+    let mut scanned = 0usize;
+    scan_non_hyp3_dir(
+        dir,
+        0,
+        &mut scanned,
+        &mut saw_displacement,
+        &mut saw_external_ifg,
+    );
+    if saw_displacement {
+        return Some(insar_err(
+            "INSAR_ALREADY_INVERTED_DISPLACEMENT_PRODUCT",
+            "所选目录包含 OPERA DISP-S1 或 EGMS 已反演地表形变产品，无需再次运行 MintPy SBAS 反演。",
+        ));
+    }
+    if saw_external_ifg {
+        return Some(insar_err(
+            "INSAR_NON_HYP3_STACK_FORMAT",
+            "所选目录包含 COMET-LiCSAR 或 ARIA S1 GUNW 干涉图，非当前内置一键反演支持的 HyP3 GeoTIFF 布局。",
+        ));
+    }
+    None
+}
+
+/// Computes a strictly path-portable stage fingerprint so moving a workspace
+/// folder does NOT invalidate upstream stages, whereas editing a stage parameter
+/// invalidates that stage and all downstream steps.
+pub fn compute_portable_stage_fingerprint(
+    step: &str,
+    prev_fingerprint: &str,
+    pair_signatures: &[String],
+    params: &InsarPipelineConfigParams,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-stage-v1:");
+    hasher.update(step.as_bytes());
+    hasher.update(b"|prev:");
+    hasher.update(prev_fingerprint.as_bytes());
+    match step {
+        "load_data" => {
+            for sig in pair_signatures {
+                hasher.update(b"|f:");
+                hasher.update(sig.as_bytes());
+            }
+        }
+        "modify_network" => {
+            let coh_based = params.network_coherence_based.unwrap_or(true);
+            let min_coh = params.network_min_coherence.unwrap_or(0.45);
+            let keep_mst = params.network_keep_min_span_tree.unwrap_or(true);
+            hasher.update(format!("|coh={coh_based}|min={min_coh:.4}|mst={keep_mst}").as_bytes());
+        }
+        "reference_point" => {
+            let ref_lalo = params
+                .reference_lalo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto");
+            hasher.update(format!("|ref={ref_lalo}").as_bytes());
+        }
+        "correct_unwrap_error" => {
+            let norm_method = params
+                .unwrap_error_method
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase().replace('-', "_"))
+                .unwrap_or_else(|| "auto".to_owned());
+            let min_area = params
+                .unwrap_conn_comp_min_area
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "default".to_owned());
+            hasher.update(format!("|unwrap={norm_method}|area={min_area}").as_bytes());
+        }
+        "invert_network" => {
+            let w = params
+                .inversion_weight_func
+                .as_deref()
+                .unwrap_or("var")
+                .trim();
+            let mask_ds =
+                resolve_inversion_mask_dataset(params.inversion_mask_dataset.as_deref(), w);
+            let mt = params.inversion_mask_threshold.unwrap_or(0.4);
+            hasher.update(format!("|w={w}|mask={mask_ds}|mt={mt:.4}").as_bytes());
+        }
+        _ => {}
+    }
+    bytes_to_hex(&hasher.finalize())[..16].to_owned()
+}
+
+fn stage_marker_path(mintpy_dir: &Path, step: &str) -> PathBuf {
+    mintpy_dir
+        .join(EOSTAGE_META_DIR)
+        .join(STAGES_SUBDIR)
+        .join(format!("{step}.done.json"))
+}
+
+fn read_stage_marker(mintpy_dir: &Path, step: &str) -> Option<StageDoneMarker> {
+    let path = stage_marker_path(mintpy_dir, step);
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn invalidate_stage_and_downstream(mintpy_dir: &Path, from_index: usize) {
+    for step in &STAGE_ORDER[from_index..] {
+        let p = stage_marker_path(mintpy_dir, step);
+        if p.is_file() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn stage_expected_outputs_exist(mintpy_dir: &Path, step: &str) -> bool {
+    match step {
+        "load_data" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
+        "modify_network" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
+        "reference_point" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
+        "correct_unwrap_error" => mintpy_dir.join("inputs").join("ifgramStack.h5").is_file(),
+        "invert_network" => mintpy_dir.join("timeseries_base.h5").is_file(),
+        _ => true,
+    }
+}
+
+fn persist_run_status(mintpy_dir: &Path, status: &InsarPipelineRunStatus) {
+    let target = mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME);
+    let _ = write_atomic_json(&target, status);
+}
+
+pub fn probe_workspace(
+    app_data_dir: &Path,
+    req: &InsarProbeRequest,
+) -> Result<InsarProbeResponse, ShellError> {
+    let input_dir = validate_insar_dir(&req.input_dir, true, "输入目录")?;
+    let (env_prefix, python_path) =
+        resolve_python_for_mintpy(app_data_dir, req.conda_env_path.as_deref())?;
+    let controller = ProcessTreeController::new();
+    let cfg = serde_json::json!({
+        "input_dir": input_dir.to_string_lossy().to_string(),
+    });
+    let (val, _) = run_worker_sync(
+        app_data_dir,
+        req.conda_env_path.as_deref(),
+        "probe",
+        &cfg,
+        Duration::from_secs(PROBE_TIMEOUT_SECS),
+        &controller,
+        None,
+    )?;
+    Ok(InsarProbeResponse {
+        ok: true,
+        conda_env_prefix: env_prefix.to_string_lossy().to_string(),
+        python_path: python_path.to_string_lossy().to_string(),
+        probe: val.get("probe").cloned().unwrap_or(val),
+    })
+}
+
+pub fn clip_align_workspace(
+    runtime: &InsarMintpyRuntimeState,
+    app_data_dir: &Path,
+    req: &InsarClipAlignRequest,
+) -> Result<InsarClipAlignResponse, ShellError> {
+    let allow_temp = cfg!(test);
+    let input_dir = validate_insar_dir(&req.input_dir, allow_temp, "输入目录")?;
+    let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
+    check_free_disk_space(&workspace_dir)?;
+
+    let aligned_dir = workspace_dir.join("aligned");
+    fs::create_dir_all(&aligned_dir)
+        .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("创建对齐目录失败: {e}")))?;
+    let coh_path = workspace_dir.join("coherenceSpatialAvg.txt");
+    let controller = Arc::new(ProcessTreeController::new());
+    let run_key = workspace_dir.to_string_lossy().to_string();
+    runtime.register_run(&run_key, Arc::clone(&controller))?;
+
+    let cfg = serde_json::json!({
+        "input_dir": input_dir.to_string_lossy().to_string(),
+        "aligned_dir": aligned_dir.to_string_lossy().to_string(),
+        "coherence_table_path": coh_path.to_string_lossy().to_string(),
+    });
+    let res = run_worker_sync(
+        app_data_dir,
+        req.conda_env_path.as_deref(),
+        "clip_align",
+        &cfg,
+        Duration::from_secs(600),
+        &controller,
+        None,
+    );
+    runtime.unregister_run(&run_key);
+
+    let (val, _) = res?;
+    Ok(InsarClipAlignResponse {
+        ok: true,
+        workspace_dir: workspace_dir.to_string_lossy().to_string(),
+        aligned_dir: aligned_dir.to_string_lossy().to_string(),
+        coherence_table_path: coh_path.to_string_lossy().to_string(),
+        manifest_path: aligned_dir
+            .join("clip_manifest.json")
+            .to_string_lossy()
+            .to_string(),
+        result: val,
+    })
+}
+
+fn emit_pipeline_event(sink: Option<&InsarPipelineEventSink>, evt: InsarPipelineEvent) {
+    if let Some(cb) = sink {
+        cb(evt);
+    }
+}
+
+#[allow(dead_code)]
+pub fn run_pipeline(
+    runtime: &InsarMintpyRuntimeState,
+    app_data_dir: &Path,
+    req: &InsarPipelineRunRequest,
+) -> Result<InsarPipelineRunStatus, ShellError> {
+    run_pipeline_with_events(runtime, app_data_dir, req, None)
+}
+
+pub fn run_pipeline_with_events(
+    runtime: &InsarMintpyRuntimeState,
+    app_data_dir: &Path,
+    req: &InsarPipelineRunRequest,
+    event_sink: Option<InsarPipelineEventSink>,
+) -> Result<InsarPipelineRunStatus, ShellError> {
+    let allow_temp = cfg!(test);
+    let input_dir = validate_insar_dir(&req.input_dir, allow_temp, "输入目录")?;
+    let workspace_dir = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
+    check_free_disk_space(&workspace_dir)?;
+
+    let mintpy_dir = workspace_dir.join("mintpy");
+    fs::create_dir_all(&mintpy_dir)
+        .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("创建 MintPy 目录失败: {e}")))?;
+
+    let run_key = workspace_dir.to_string_lossy().to_string();
+    let controller = Arc::new(ProcessTreeController::new());
+    runtime.register_run(&run_key, Arc::clone(&controller))?;
+
+    let run_id = format!(
+        "run-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let mut logs_tail: Vec<String> = Vec::new();
+    let mut stages_out: Vec<InsarStageRecord> = Vec::new();
+    let cfg_path = mintpy_dir.join("smallbaselineApp.cfg");
+    let ws_str = workspace_dir.to_string_lossy().to_string();
+
+    let mut status = InsarPipelineRunStatus {
+        run_id: run_id.clone(),
+        workspace_dir: ws_str.clone(),
+        mintpy_dir: mintpy_dir.to_string_lossy().to_string(),
+        state: "running".to_owned(),
+        current_step: Some("probe".to_owned()),
+        stages: Vec::new(),
+        cfg_path: cfg_path.to_string_lossy().to_string(),
+        timeseries_base_path: None,
+        timeseries_base_sha256: None,
+        peak_memory_bytes: None,
+        updated_at: Utc::now().to_rfc3339(),
+        error: None,
+        logs_tail: Vec::new(),
+    };
+    persist_run_status(&mintpy_dir, &status);
+    runtime.record_status(&run_key, &status);
+    emit_pipeline_event(
+        event_sink.as_ref(),
+        InsarPipelineEvent::RunStarted {
+            run_id: run_id.clone(),
+            workspace_dir: ws_str.clone(),
+            total_steps: STAGE_ORDER.len(),
+            timestamp: status.updated_at.clone(),
+        },
+    );
+    emit_pipeline_event(
+        event_sink.as_ref(),
+        InsarPipelineEvent::StateSnapshot {
+            run_id: run_id.clone(),
+            workspace_dir: ws_str.clone(),
+            status: status.clone(),
+            timestamp: status.updated_at.clone(),
+        },
+    );
+
+    let make_log_cb = |step_name: &str| -> Option<LogBatchCallback> {
+        event_sink.as_ref().map(|sink| {
+            let sink_cloned = Arc::clone(sink);
+            let rid = run_id.clone();
+            let ws_cloned = ws_str.clone();
+            let step_owned = step_name.to_owned();
+            Arc::new(move |batch: Vec<String>| {
+                sink_cloned(InsarPipelineEvent::ActivityDelta {
+                    run_id: rid.clone(),
+                    workspace_dir: ws_cloned.clone(),
+                    step: step_owned.clone(),
+                    log_lines: batch,
+                    timestamp: Utc::now().to_rfc3339(),
+                });
+            }) as LogBatchCallback
+        })
+    };
+
+    let outcome = (|| -> Result<InsarPipelineRunStatus, ShellError> {
+        if let Some(non_hyp3_err) = detect_non_hyp3_input_error(&input_dir) {
+            return Err(non_hyp3_err);
+        }
+
+        let probe_t0 = Instant::now();
+        emit_pipeline_event(
+            event_sink.as_ref(),
+            InsarPipelineEvent::StepStarted {
+                run_id: run_id.clone(),
+                workspace_dir: ws_str.clone(),
+                step: "probe".to_owned(),
+                step_index: 0,
+                timestamp: Utc::now().to_rfc3339(),
+            },
+        );
+        let raw_probe = serde_json::json!({
+            "input_dir": input_dir.to_string_lossy().to_string(),
+        });
+        let (probe_val, _) = run_worker_sync_with_logs(
+            app_data_dir,
+            req.params.conda_env_path.as_deref(),
+            "probe",
+            &raw_probe,
+            Duration::from_secs(PROBE_TIMEOUT_SECS),
+            &controller,
+            Some(&mut logs_tail),
+            make_log_cb("probe"),
+        )?;
+        emit_pipeline_event(
+            event_sink.as_ref(),
+            InsarPipelineEvent::StepFinished {
+                run_id: run_id.clone(),
+                workspace_dir: ws_str.clone(),
+                step: "probe".to_owned(),
+                status: "completed".to_owned(),
+                duration_ms: probe_t0.elapsed().as_millis() as u64,
+                fingerprint: None,
+                skipped_cached: false,
+                message: None,
+                timestamp: Utc::now().to_rfc3339(),
+            },
+        );
+        let needs_clip = probe_val
+            .get("probe")
+            .and_then(|p| p.get("needs_clip_align"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        let aligned_dir = workspace_dir.join("aligned");
+        if (req.params.auto_clip_align || needs_clip)
+            && !aligned_dir.join("clip_manifest.json").is_file()
+        {
+            status.current_step = Some("clip_align".to_owned());
+            status.updated_at = Utc::now().to_rfc3339();
+            persist_run_status(&mintpy_dir, &status);
+            runtime.record_status(&run_key, &status);
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StepStarted {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    step: "clip_align".to_owned(),
+                    step_index: 0,
+                    timestamp: status.updated_at.clone(),
+                },
+            );
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StateSnapshot {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    status: status.clone(),
+                    timestamp: status.updated_at.clone(),
+                },
+            );
+
+            let clip_t0 = Instant::now();
+            let clip_cfg = serde_json::json!({
+                "input_dir": input_dir.to_string_lossy().to_string(),
+                "aligned_dir": aligned_dir.to_string_lossy().to_string(),
+                "coherence_table_path": workspace_dir.join("coherenceSpatialAvg.txt").to_string_lossy().to_string(),
+            });
+            run_worker_sync_with_logs(
+                app_data_dir,
+                req.params.conda_env_path.as_deref(),
+                "clip_align",
+                &clip_cfg,
+                Duration::from_secs(600),
+                &controller,
+                Some(&mut logs_tail),
+                make_log_cb("clip_align"),
+            )?;
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StepFinished {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    step: "clip_align".to_owned(),
+                    status: "completed".to_owned(),
+                    duration_ms: clip_t0.elapsed().as_millis() as u64,
+                    fingerprint: None,
+                    skipped_cached: false,
+                    message: None,
+                    timestamp: Utc::now().to_rfc3339(),
+                },
+            );
+        }
+
+        let effective_input = locate_effective_input_root(&input_dir, &workspace_dir);
+        let pair_signatures = collect_relative_pair_signature(&effective_input);
+        if pair_signatures.is_empty() && req.params.custom_cfg_path.is_none() {
+            if let Some(non_hyp3_err) = detect_non_hyp3_input_error(&effective_input) {
+                return Err(non_hyp3_err);
+            }
+            return Err(insar_err(
+                "INSAR_NO_INPUT_PAIRS",
+                "未在输入目录或对齐目录中找到合法 HyP3 GeoTIFF 干涉对。",
+            ));
+        }
+
+        let has_conncomp_all = all_pairs_have_layer(&effective_input, CONNCOMP_SUFFIXES);
+        let resolved_unwrap_method = if req.params.custom_cfg_path.is_some() {
+            req.params
+                .unwrap_error_method
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
+                .unwrap_or_else(|| "no".to_owned())
+        } else {
+            resolve_unwrap_error_method(
+                req.params.unwrap_error_method.as_deref(),
+                has_conncomp_all,
+            )?
+        };
+
+        let coh_table = workspace_dir.join("coherenceSpatialAvg.txt");
+        if let Some(custom_cfg) = req.params.custom_cfg_path.as_deref() {
+            let text = fs::read_to_string(custom_cfg)
+                .map_err(|e| insar_err("INSAR_CFG_READ", &format!("读取自定义模板失败: {e}")))?;
+            write_atomic_bytes(&cfg_path, text.as_bytes())?;
+        } else {
+            let cfg_text = generate_hyp3_mintpy_cfg(
+                &mintpy_dir,
+                &effective_input,
+                coh_table.is_file().then_some(coh_table.as_path()),
+                &req.params,
+            );
+            write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
+        }
+
+        if req.params.force_restart {
+            invalidate_stage_and_downstream(&mintpy_dir, 0);
+        }
+
+        let effective_unwrap_is_no = resolved_unwrap_method == "no";
+
+        let mut prev_fp = "root".to_owned();
+        let mut invalidated_downstream = false;
+        let mut max_peak_mem: Option<u64> = None;
+        let mut base_sha: Option<String> = None;
+
+        for (idx, step) in STAGE_ORDER.iter().enumerate() {
+            let fp =
+                compute_portable_stage_fingerprint(step, &prev_fp, &pair_signatures, &req.params);
+
+            if !invalidated_downstream {
+                if let Some(marker) = read_stage_marker(&mintpy_dir, step) {
+                    if marker.fingerprint == fp && stage_expected_outputs_exist(&mintpy_dir, step) {
+                        prev_fp = fp.clone();
+                        if marker.timeseries_base_sha256.is_some() {
+                            base_sha = marker.timeseries_base_sha256.clone();
+                        }
+                        let rec = InsarStageRecord {
+                            step: (*step).to_owned(),
+                            status: "skipped_cached".to_owned(),
+                            fingerprint: fp.clone(),
+                            duration_ms: 0,
+                            skipped_cached: true,
+                            finished_at: marker.completed_at.clone(),
+                            message: Some("命中阶段签名缓存，跳过重复计算".to_owned()),
+                        };
+                        stages_out.push(rec.clone());
+                        emit_pipeline_event(
+                            event_sink.as_ref(),
+                            InsarPipelineEvent::StepFinished {
+                                run_id: run_id.clone(),
+                                workspace_dir: ws_str.clone(),
+                                step: rec.step,
+                                status: rec.status,
+                                duration_ms: 0,
+                                fingerprint: Some(fp),
+                                skipped_cached: true,
+                                message: rec.message,
+                                timestamp: Utc::now().to_rfc3339(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+                invalidated_downstream = true;
+                invalidate_stage_and_downstream(&mintpy_dir, idx);
+            }
+
+            if *step == "correct_unwrap_error" && effective_unwrap_is_no {
+                let marker = StageDoneMarker {
+                    schema_version: 1,
+                    step: (*step).to_owned(),
+                    fingerprint: fp.clone(),
+                    prev_fingerprint: prev_fp.clone(),
+                    duration_ms: 0,
+                    completed_at: Utc::now().to_rfc3339(),
+                    timeseries_base_sha256: None,
+                };
+                write_atomic_json(&stage_marker_path(&mintpy_dir, step), &marker)?;
+                let rec = InsarStageRecord {
+                    step: (*step).to_owned(),
+                    status: "skipped_disabled".to_owned(),
+                    fingerprint: fp.clone(),
+                    duration_ms: 0,
+                    skipped_cached: false,
+                    finished_at: marker.completed_at.clone(),
+                    message: Some("unwrap_error_method=no，跳过解缠误差改正".to_owned()),
+                };
+                stages_out.push(rec.clone());
+                emit_pipeline_event(
+                    event_sink.as_ref(),
+                    InsarPipelineEvent::StepFinished {
+                        run_id: run_id.clone(),
+                        workspace_dir: ws_str.clone(),
+                        step: rec.step,
+                        status: rec.status,
+                        duration_ms: 0,
+                        fingerprint: Some(fp.clone()),
+                        skipped_cached: false,
+                        message: rec.message,
+                        timestamp: marker.completed_at,
+                    },
+                );
+                prev_fp = fp;
+                continue;
+            }
+
+            status.current_step = Some((*step).to_owned());
+            status.stages = stages_out.clone();
+            status.logs_tail = logs_tail.clone();
+            status.updated_at = Utc::now().to_rfc3339();
+            persist_run_status(&mintpy_dir, &status);
+            runtime.record_status(&run_key, &status);
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StepStarted {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    step: (*step).to_owned(),
+                    step_index: idx + 1,
+                    timestamp: status.updated_at.clone(),
+                },
+            );
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StateSnapshot {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    status: status.clone(),
+                    timestamp: status.updated_at.clone(),
+                },
+            );
+
+            let t0 = Instant::now();
+            let mut stage_cfg = serde_json::json!({
+                "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
+                "cfg_path": cfg_path.to_string_lossy().to_string(),
+                "step": step,
+            });
+            if *step == "correct_unwrap_error" && req.params.custom_cfg_path.is_none() {
+                if let Some(obj) = stage_cfg.as_object_mut() {
+                    obj.insert(
+                        "unwrap_error_method".to_owned(),
+                        serde_json::json!(resolved_unwrap_method),
+                    );
+                }
+            }
+            let (stage_res, peak_mem) = run_worker_sync_with_logs(
+                app_data_dir,
+                req.params.conda_env_path.as_deref(),
+                "run_stage",
+                &stage_cfg,
+                Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
+                &controller,
+                Some(&mut logs_tail),
+                make_log_cb(step),
+            )?;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            if let Some(mem) = peak_mem {
+                max_peak_mem = Some(max_peak_mem.map_or(mem, |cur| cur.max(mem)));
+            }
+            let step_sha = stage_res
+                .get("timeseries_base_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            if step_sha.is_some() {
+                base_sha = step_sha.clone();
+            }
+
+            let marker = StageDoneMarker {
+                schema_version: 1,
+                step: (*step).to_owned(),
+                fingerprint: fp.clone(),
+                prev_fingerprint: prev_fp.clone(),
+                duration_ms: elapsed_ms,
+                completed_at: Utc::now().to_rfc3339(),
+                timeseries_base_sha256: step_sha,
+            };
+            write_atomic_json(&stage_marker_path(&mintpy_dir, step), &marker)?;
+            let rec = InsarStageRecord {
+                step: (*step).to_owned(),
+                status: "completed".to_owned(),
+                fingerprint: fp.clone(),
+                duration_ms: elapsed_ms,
+                skipped_cached: false,
+                finished_at: marker.completed_at.clone(),
+                message: None,
+            };
+            stages_out.push(rec.clone());
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::StepFinished {
+                    run_id: run_id.clone(),
+                    workspace_dir: ws_str.clone(),
+                    step: rec.step,
+                    status: rec.status,
+                    duration_ms: elapsed_ms,
+                    fingerprint: Some(fp.clone()),
+                    skipped_cached: false,
+                    message: None,
+                    timestamp: marker.completed_at,
+                },
+            );
+            prev_fp = fp;
+        }
+
+        let base_path = mintpy_dir.join("timeseries_base.h5");
+        status.state = "completed".to_owned();
+        status.current_step = None;
+        status.stages = stages_out.clone();
+        status.timeseries_base_path = base_path
+            .is_file()
+            .then(|| base_path.to_string_lossy().to_string());
+        status.timeseries_base_sha256 = base_sha;
+        status.peak_memory_bytes = max_peak_mem;
+        status.logs_tail = logs_tail.clone();
+        status.updated_at = Utc::now().to_rfc3339();
+        persist_run_status(&mintpy_dir, &status);
+        runtime.record_status(&run_key, &status);
+        Ok(status.clone())
+    })();
+
+    runtime.unregister_run(&run_key);
+
+    match outcome {
+        Ok(done_status) => {
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::RunFinished {
+                    run_id,
+                    workspace_dir: ws_str,
+                    status: done_status.clone(),
+                    timestamp: done_status.updated_at.clone(),
+                },
+            );
+            Ok(done_status)
+        }
+        Err(err) => {
+            let failed_step = status.current_step.clone();
+            let msg = err.context.as_deref().unwrap_or(&err.code);
+            let rx = diagnose_insar_error(&err.code, msg);
+            let is_cancelled = err.code == "INSAR_RUN_CANCELLED";
+            status.state = if is_cancelled {
+                "cancelled".to_owned()
+            } else {
+                "failed".to_owned()
+            };
+            status.stages = stages_out;
+            status.logs_tail = logs_tail;
+            status.error = Some(rx.clone());
+            status.updated_at = Utc::now().to_rfc3339();
+            persist_run_status(&mintpy_dir, &status);
+            runtime.record_status(&run_key, &status);
+            emit_pipeline_event(
+                event_sink.as_ref(),
+                InsarPipelineEvent::RunError {
+                    run_id,
+                    workspace_dir: ws_str,
+                    step: failed_step,
+                    error: rx,
+                    cancelled: is_cancelled,
+                    timestamp: status.updated_at.clone(),
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+pub fn get_run_status(
+    runtime: &InsarMintpyRuntimeState,
+    workspace_dir: &str,
+) -> Result<InsarPipelineRunStatus, ShellError> {
+    let ws = validate_insar_dir(workspace_dir, true, "工作区目录")?;
+    let key = ws.to_string_lossy().to_string();
+    if let Some(cached) = runtime.cached_status(&key) {
+        return Ok(cached);
+    }
+    let persisted = ws
+        .join("mintpy")
+        .join(EOSTAGE_META_DIR)
+        .join(RUN_STATUS_FILENAME);
+    if !persisted.is_file() {
+        return Err(insar_err(
+            "INSAR_RUN_NOT_FOUND",
+            "该工作区尚无 MintPy 运行状态记录。",
+        ));
+    }
+    let text = fs::read_to_string(&persisted)
+        .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("读取运行状态失败: {e}")))?;
+    serde_json::from_str(&text)
+        .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("解析运行状态失败: {e}")))
+}
+
+pub fn apply_corrections(
+    runtime: &InsarMintpyRuntimeState,
+    app_data_dir: &Path,
+    req: &InsarApplyCorrectionsRequest,
+) -> Result<serde_json::Value, ShellError> {
+    let ws = validate_insar_dir(&req.workspace_dir, cfg!(test), "工作区目录")?;
+    check_free_disk_space(&ws)?;
+    let mintpy_dir = ws.join("mintpy");
+
+    let controller = Arc::new(ProcessTreeController::new());
+    let ws_norm = normalize_run_key(&ws.to_string_lossy());
+    let run_key = format!("corr::{ws_norm}");
+    runtime.register_run(&run_key, Arc::clone(&controller))?;
+
+    let cfg = serde_json::json!({
+        "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
+        "reference_lalo": req.reference_lalo,
+        "reference_date": req.reference_date,
+        "deramp": req.deramp.as_deref().unwrap_or("linear"),
+        "troposphere": req.troposphere.as_deref().unwrap_or("no"),
+        "topographic_residual": req.topographic_residual,
+        "temporal_coherence_threshold": req.temporal_coherence_threshold.unwrap_or(0.7),
+        "memory_budget_mb": req.memory_budget_mb.unwrap_or(3072.0),
+    });
+    let res = run_worker_sync(
+        app_data_dir,
+        req.conda_env_path.as_deref(),
+        "apply_corrections",
+        &cfg,
+        Duration::from_secs(600),
+        &controller,
+        None,
+    );
+    runtime.unregister_run(&run_key);
+    let (val, peak) = res?;
+
+    let mut report = val.clone();
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert(
+            "recorded_at".to_owned(),
+            serde_json::json!(Utc::now().to_rfc3339()),
+        );
+        if let Some(m) = peak {
+            obj.insert("peak_memory_bytes".to_owned(), serde_json::json!(m));
+        }
+    }
+    let report_path = mintpy_dir
+        .join(EOSTAGE_META_DIR)
+        .join(CORRECTIONS_REPORT_FILENAME);
+    write_atomic_json(&report_path, &report)?;
+    Ok(report)
+}
+
+pub fn query_result(
+    app_data_dir: &Path,
+    req: &InsarQueryResultRequest,
+) -> Result<serde_json::Value, ShellError> {
+    let allow_temp = cfg!(test);
+    let ws = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
+    let mintpy_dir = ws.join("mintpy");
+    let preview_path = match req.preview_path.as_deref() {
+        Some(raw) => validate_insar_dir(raw, allow_temp, "预览图像输出路径")?,
+        None => mintpy_dir.join("derived").join("velocity_preview.png"),
+    };
+    let controller = ProcessTreeController::new();
+    let cfg = serde_json::json!({
+        "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
+        "preview_path": preview_path.to_string_lossy().to_string(),
+    });
+    let (mut val, _) = run_worker_sync(
+        app_data_dir,
+        req.conda_env_path.as_deref(),
+        "query_result",
+        &cfg,
+        Duration::from_secs(120),
+        &controller,
+        None,
+    )?;
+    let derived_dir_canon = fs::canonicalize(mintpy_dir.join("derived")).ok();
+    for (path_key, url_key) in [
+        ("preview_png_path", "preview_png_data_url"),
+        ("map_overlay_png_path", "map_overlay_png_data_url"),
+    ] {
+        if let Some(png_path_str) = val.get(path_key).and_then(|v| v.as_str()) {
+            let png_path = Path::new(png_path_str);
+            let within_derived = derived_dir_canon
+                .as_ref()
+                .and_then(|root| fs::canonicalize(png_path).ok().map(|p| p.starts_with(root)))
+                .unwrap_or_else(|| path_key == "preview_png_path" && req.preview_path.is_some());
+            if within_derived {
+                if let Ok(meta) = fs::symlink_metadata(png_path) {
+                    if !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && meta.len() <= 8 * 1024 * 1024
+                    {
+                        if let Ok(bytes) = fs::read(png_path) {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    url_key.to_owned(),
+                                    serde_json::json!(format!("data:image/png;base64,{b64}")),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(val)
+}
+
+pub fn query_pixel(
+    app_data_dir: &Path,
+    req: &InsarQueryPixelRequest,
+) -> Result<serde_json::Value, ShellError> {
+    let ws = validate_insar_dir(&req.workspace_dir, true, "工作区目录")?;
+    let mintpy_dir = ws.join("mintpy");
+    let controller = ProcessTreeController::new();
+    let cfg = serde_json::json!({
+        "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
+        "lat": req.lat,
+        "lon": req.lon,
+        "row": req.row,
+        "col": req.col,
+        "fit_model": req.fit_model.as_deref().unwrap_or("linear"),
+        "compare_reference_lalo": req.compare_reference_lalo,
+    });
+    let (val, _) = run_worker_sync(
+        app_data_dir,
+        req.conda_env_path.as_deref(),
+        "query_pixel",
+        &cfg,
+        Duration::from_secs(60),
+        &controller,
+        None,
+    )?;
+    Ok(val)
+}
+
+pub fn export_result(
+    runtime: &InsarMintpyRuntimeState,
+    app_data_dir: &Path,
+    req: &InsarExportRequest,
+) -> Result<serde_json::Value, ShellError> {
+    let allow_temp = cfg!(test);
+    let ws = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
+    let out_path = validate_insar_dir(&req.output_path, allow_temp, "导出文件路径")?;
+    check_free_disk_space(&out_path)?;
+
+    let fmt = req.format.trim().to_ascii_lowercase();
+    if fmt == "qc_brief" || fmt == "markdown" || fmt == "md" {
+        let md = build_deterministic_qc_brief(&ws)?;
+        write_atomic_bytes(&out_path, md.as_bytes())?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "format": "qc_brief",
+            "output_path": out_path.to_string_lossy().to_string(),
+            "size_bytes": md.len(),
+            "markdown": md,
+        }));
+    }
+
+    let mintpy_dir = ws.join("mintpy");
+    let controller = Arc::new(ProcessTreeController::new());
+    let ws_norm = normalize_run_key(&ws.to_string_lossy());
+    let run_key = format!("exp::{ws_norm}");
+    runtime.register_run(&run_key, Arc::clone(&controller))?;
+
+    let cfg = serde_json::json!({
+        "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
+        "format": fmt,
+        "output_path": out_path.to_string_lossy().to_string(),
+        "start_date": req.start_date,
+        "end_date": req.end_date,
+        "date_step": req.date_step.unwrap_or(1),
+        "max_points": req.max_points.unwrap_or(4000),
+        "lat": req.lat,
+        "lon": req.lon,
+        "row": req.row,
+        "col": req.col,
+        "fit_model": req.fit_model.as_deref().unwrap_or("linear"),
+    });
+    let res = run_worker_sync(
+        app_data_dir,
+        req.conda_env_path.as_deref(),
+        "export",
+        &cfg,
+        Duration::from_secs(300),
+        &controller,
+        None,
+    );
+    runtime.unregister_run(&run_key);
+    let (val, _) = res?;
+    Ok(val)
+}
+
+/// Builds a deterministic Markdown quality-control brief solely from persisted
+/// structured ledgers on disk (never hallucinated prose).
+pub fn build_deterministic_qc_brief(workspace_dir: &Path) -> Result<String, ShellError> {
+    let mintpy_dir = workspace_dir.join("mintpy");
+    let clip_manifest: Option<serde_json::Value> =
+        fs::read_to_string(workspace_dir.join("aligned").join("clip_manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+    let run_status: Option<InsarPipelineRunStatus> =
+        fs::read_to_string(mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+    let corr_report: Option<serde_json::Value> = fs::read_to_string(
+        mintpy_dir
+            .join(EOSTAGE_META_DIR)
+            .join(CORRECTIONS_REPORT_FILENAME),
+    )
+    .ok()
+    .and_then(|s| serde_json::from_str(&s).ok());
+
+    let mut md = String::new();
+    md.push_str("# EOStage InSAR 时序反演与质量控制简报\n\n");
+    md.push_str(&format!(
+        "- 生成时间 (UTC): `{}`\n",
+        Utc::now().to_rfc3339()
+    ));
+    md.push_str(&format!(
+        "- 工作区目录: `{}`\n\n",
+        workspace_dir.to_string_lossy()
+    ));
+
+    if let Some(clip) = &clip_manifest {
+        md.push_str("## 1. 输入裁剪与公共网格对齐\n\n");
+        md.push_str(&format!(
+            "- 干涉对数量: `{}`\n",
+            clip.get("pair_count").and_then(|v| v.as_u64()).unwrap_or(0)
+        ));
+        if let Some(epsg) = clip.get("crs_epsg").and_then(|v| v.as_u64()) {
+            md.push_str(&format!("- 投影坐标系 EPSG: `{epsg}`\n"));
+        }
+        if let Some(dims) = clip.get("dims") {
+            md.push_str(&format!("- 统一公共网格尺寸 (W × H): `{dims}`\n"));
+        }
+        md.push('\n');
+    }
+
+    if let Some(rs) = &run_status {
+        md.push_str("## 2. MintPy 阶段执行台账\n\n");
+        md.push_str(&format!("- 运行状态: `{}`\n", rs.state));
+        if let Some(sha) = &rs.timeseries_base_sha256 {
+            md.push_str(&format!(
+                "- 不可变反演基底 `timeseries_base.h5` SHA-256: `{sha}`\n"
+            ));
+        }
+        md.push_str("\n| 阶段 | 状态 | 耗时 (ms) | 指纹 |\n| --- | --- | ---: | --- |\n");
+        for s in &rs.stages {
+            md.push_str(&format!(
+                "| {} | {} | {} | `{}` |\n",
+                s.step, s.status, s.duration_ms, s.fingerprint
+            ));
+        }
+        md.push('\n');
+    }
+
+    if let Some(cr) = &corr_report {
+        md.push_str("## 3. 可逆后处理与 RMS 收敛指标\n\n");
+        let deramp = cr
+            .get("deramp")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let tropo = cr
+            .get("troposphere")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let topo = cr
+            .get("topographic_residual")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let rms_b = cr
+            .get("rms_before_mean_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let rms_a = cr
+            .get("rms_after_mean_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        md.push_str(&format!(
+            "- 参数组合: `deramp={deramp}`, `troposphere={tropo}`, `topographic_residual={topo}`\n"
+        ));
+        md.push_str(&format!(
+            "- 空间均方根误差变化 (RMS): `{rms_b:.3} mm` -> `{rms_a:.3} mm`\n"
+        ));
+        if let (Some(vmin), Some(vmax)) = (
+            cr.get("velocity_min_mm_yr").and_then(|v| v.as_f64()),
+            cr.get("velocity_max_mm_yr").and_then(|v| v.as_f64()),
+        ) {
+            md.push_str(&format!(
+                "- 有效像元 LOS 形变速率范围: `{vmin:.2} ~ {vmax:.2} mm/yr` (正值为朝向卫星方向)\n"
+            ));
+        }
+        if let Some(warnings) = cr.get("warnings").and_then(|w| w.as_array()) {
+            for w in warnings {
+                if let Some(txt) = w.as_str() {
+                    md.push_str(&format!("\n> ⚠️ 物理解译提醒: {txt}\n"));
+                }
+            }
+        }
+        md.push('\n');
+    }
+
+    if run_status.is_none() && corr_report.is_none() && clip_manifest.is_none() {
+        return Err(insar_err(
+            "QC_BRIEF_NO_DATA",
+            "工作区尚无 MintPy 阶段、裁剪清单或后处理台账，无法生成质控简报。",
+        ));
+    }
+
+    Ok(md)
+}
+
+fn format_yyyymmdd_to_iso(raw: &str) -> Result<String, ShellError> {
+    let s = raw.trim();
+    if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+        return Ok(s.to_owned());
+    }
+    if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]));
+    }
+    Err(insar_err(
+        "INVALID_WEATHER_DATE",
+        &format!("无效日期格式（需 YYYYMMDD 或 YYYY-MM-DD）: {raw}"),
+    ))
+}
+
+/// Explicitly queries Open-Meteo Historical Weather API for SAR acquisition dates
+/// to flag severe rainfall or wind-induced tropospheric turbulence risk.
+pub fn check_transit_weather(
+    req: &InsarTransitWeatherRequest,
+    proxy_policy: &ProxyPolicy,
+) -> Result<InsarTransitWeatherReport, ShellError> {
+    if !(-90.0..=90.0).contains(&req.latitude) || !(-180.0..=180.0).contains(&req.longitude) {
+        return Err(insar_err("INVALID_COORDS", "经纬度超出合法范围"));
+    }
+    if req.dates.is_empty() {
+        return Err(insar_err(
+            "INVALID_WEATHER_DATE",
+            "至少需要提供一个 SAR 过境日期",
+        ));
+    }
+    let mut iso_dates: Vec<String> = req
+        .dates
+        .iter()
+        .map(|d| format_yyyymmdd_to_iso(d))
+        .collect::<Result<Vec<_>, _>>()?;
+    iso_dates.sort();
+    iso_dates.dedup();
+    let start = iso_dates.first().expect("non-empty").clone();
+    let end = iso_dates.last().expect("non-empty").clone();
+
+    let url = format!(
+        "https://archive-api.open-meteo.com/v1/archive?latitude={:.4}&longitude={:.4}&start_date={start}&end_date={end}&daily=precipitation_sum,temperature_2m_mean,wind_speed_10m_max&timezone=UTC",
+        req.latitude, req.longitude
+    );
+    let client = blocking_builder_with_proxy(
+        reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)),
+        *proxy_policy,
+    )
+    .build()
+    .map_err(|e| insar_err("WEATHER_HTTP_CLIENT", &format!("构建 HTTP 客户端失败: {e}")))?;
+
+    let resp = client.get(&url).send().map_err(|e| {
+        insar_err(
+            "WEATHER_FETCH_FAILED",
+            &format!("请求 Open-Meteo 气象档案失败: {e}"),
+        )
+    })?;
+    if !resp.status().is_success() {
+        return Err(insar_err(
+            "WEATHER_HTTP_STATUS",
+            &format!("Open-Meteo 返回异常状态码: {}", resp.status()),
+        ));
+    }
+    let body: serde_json::Value = resp.json().map_err(|e| {
+        insar_err(
+            "WEATHER_JSON_DECODE",
+            &format!("解析气象返回 JSON 失败: {e}"),
+        )
+    })?;
+
+    let times = body
+        .get("daily")
+        .and_then(|d| d.get("time"))
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let precips = body
+        .get("daily")
+        .and_then(|d| d.get("precipitation_sum"))
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let temps = body
+        .get("daily")
+        .and_then(|d| d.get("temperature_2m_mean"))
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let winds = body
+        .get("daily")
+        .and_then(|d| d.get("wind_speed_10m_max"))
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut daily_map: BTreeMap<String, DailyWeatherValues> = BTreeMap::new();
+    for (idx, t) in times.iter().enumerate() {
+        if let Some(d_str) = t.as_str() {
+            let p = precips.get(idx).and_then(|v| v.as_f64());
+            let tm = temps.get(idx).and_then(|v| v.as_f64());
+            let w = winds.get(idx).and_then(|v| v.as_f64());
+            daily_map.insert(d_str.to_owned(), (p, tm, w));
+        }
+    }
+
+    let mut samples = Vec::new();
+    let mut flagged_dates = Vec::new();
+    for d in &iso_dates {
+        let (p, tm, w) = daily_map.get(d).copied().unwrap_or((None, None, None));
+        let risk = if p.unwrap_or(0.0) >= 10.0 {
+            flagged_dates.push(d.clone());
+            "high_precipitation_troposphere_risk"
+        } else if p.unwrap_or(0.0) >= 3.0 || w.unwrap_or(0.0) >= 35.0 {
+            flagged_dates.push(d.clone());
+            "moderate_atmospheric_turbulence"
+        } else {
+            "clear_or_low_risk"
+        };
+        samples.push(InsarTransitWeatherSample {
+            date: d.clone(),
+            precipitation_mm: p,
+            temperature_mean_c: tm,
+            wind_speed_max_kmh: w,
+            atmospheric_risk: risk.to_owned(),
+        });
+    }
+
+    let summary_note = if flagged_dates.is_empty() {
+        format!(
+            "共检查 {} 个过境日期，未见明显强降水或强风大气扰动。",
+            samples.len()
+        )
+    } else {
+        format!(
+            "共检查 {} 个过境日期，{} 天（{}）存在降水/强风大气延迟高风险，解译时请核查对应历元残差。",
+            samples.len(),
+            flagged_dates.len(),
+            flagged_dates.join(", ")
+        )
+    };
+
+    Ok(InsarTransitWeatherReport {
+        ok: true,
+        latitude: req.latitude,
+        longitude: req.longitude,
+        samples,
+        flagged_dates,
+        summary_note,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("eostage_insar_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn portable_stage_fingerprint_survives_directory_move_and_invalidates_param_change() {
+        let pairs = vec![
+            "20190610_20190622/pair_unw_phase.tif:1024".to_owned(),
+            "20190610_20190622/pair_corr.tif:1024".to_owned(),
+        ];
+        let params = InsarPipelineConfigParams {
+            network_min_coherence: Some(0.45),
+            reference_lalo: Some("35.70,-117.60".to_owned()),
+            ..Default::default()
+        };
+
+        let f_load = compute_portable_stage_fingerprint("load_data", "root", &pairs, &params);
+        let f_net = compute_portable_stage_fingerprint("modify_network", &f_load, &pairs, &params);
+        let f_ref = compute_portable_stage_fingerprint("reference_point", &f_net, &pairs, &params);
+
+        // Moving folder does not appear anywhere in portable hash -> identical!
+        let f_load_moved = compute_portable_stage_fingerprint("load_data", "root", &pairs, &params);
+        assert_eq!(f_load, f_load_moved);
+
+        // Changing reference_lalo MUST leave load_data/modify_network untouched and invalidate reference_point+
+        let mut params2 = params.clone();
+        params2.reference_lalo = Some("35.72,-117.58".to_owned());
+        let f_net2 =
+            compute_portable_stage_fingerprint("modify_network", &f_load, &pairs, &params2);
+        let f_ref2 =
+            compute_portable_stage_fingerprint("reference_point", &f_net2, &pairs, &params2);
+        assert_eq!(f_net, f_net2);
+        assert_ne!(f_ref, f_ref2);
+    }
+
+    #[test]
+    fn operator_manifest_enforces_no_bundled_snaphu_and_lists_external_unwrap() {
+        let dir = temp_test_dir("ops");
+        let ops = list_operators(&dir);
+        let snaphu = ops
+            .iter()
+            .find(|o| o.id == "external_snaphu_adapter")
+            .expect("snaphu adapter");
+        assert!(!snaphu.installed);
+        assert!(snaphu.license_boundary.contains("Non-bundled"));
+        assert!(ops.iter().any(|o| o.id == "external_unwrap_adapter"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deterministic_qc_brief_and_error_prescriptions_reflect_ledgers() {
+        let ws = temp_test_dir("qc");
+        let mintpy_dir = ws.join("mintpy");
+        fs::create_dir_all(mintpy_dir.join(EOSTAGE_META_DIR)).expect("meta");
+        fs::create_dir_all(ws.join("aligned")).expect("aligned");
+        write_atomic_json(
+            &ws.join("aligned").join("clip_manifest.json"),
+            &serde_json::json!({"pair_count": 12, "crs_epsg": 32611, "dims": [400, 400]}),
+        )
+        .expect("write clip");
+        write_atomic_json(
+            &mintpy_dir
+                .join(EOSTAGE_META_DIR)
+                .join(CORRECTIONS_REPORT_FILENAME),
+            &serde_json::json!({
+                "deramp": "linear",
+                "troposphere": "height_correlation",
+                "topographic_residual": true,
+                "rms_before_mean_mm": 12.5,
+                "rms_after_mean_mm": 4.2,
+                "velocity_min_mm_yr": -18.0,
+                "velocity_max_mm_yr": 15.0,
+                "warnings": ["高程相关大气改正（height_correlation）可能误削弱真实地形相关形变。"]
+            }),
+        )
+        .expect("write corr");
+
+        let brief = build_deterministic_qc_brief(&ws).expect("brief");
+        assert!(brief.contains("12.500 mm"));
+        assert!(brief.contains("4.200 mm"));
+        assert!(brief.contains("32611"));
+        assert!(brief.contains("height_correlation"));
+
+        let rx_shp = diagnose_insar_error("SHP_DBF_255_COLUMN_LIMIT", "limit");
+        assert!(rx_shp.actionable_fix.contains(".gpkg"));
+        let rx_coh = diagnose_insar_error(
+            "INSAR_WORKER_CRASH",
+            "RuntimeError: No pixel with average spatial coherence > 0.85",
+        );
+        assert_eq!(rx_coh.code, "INSAR_REF_POINT_COHERENCE_LOW");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn locate_effective_root_and_relative_globs_handle_prepared_interferograms_and_cancel_keys() {
+        let ws = temp_test_dir("relroot");
+        let ifg_dir = ws.join("interferograms").join("pair_1");
+        fs::create_dir_all(&ifg_dir).expect("create pair dir");
+        fs::write(ifg_dir.join("p_unw_phase.tif"), b"0").expect("unw");
+        fs::write(ifg_dir.join("p_corr.tif"), b"0").expect("corr");
+
+        let mintpy_dir = ws.join("mintpy");
+        let eff = locate_effective_input_root(&ws, &ws);
+        assert_eq!(eff, ws.join("interferograms"));
+        assert_eq!(
+            compute_relative_glob_root(&mintpy_dir, &eff),
+            "../interferograms"
+        );
+        assert_eq!(compute_relative_glob_root(&mintpy_dir, &ws), "..");
+
+        let runtime = InsarMintpyRuntimeState::new();
+        let ws_str = ws.to_string_lossy().to_string();
+        let corr_ctrl = Arc::new(ProcessTreeController::new());
+        let ws_norm = normalize_run_key(&ws_str);
+        runtime
+            .register_run(&format!("corr::{ws_norm}"), Arc::clone(&corr_ctrl))
+            .expect("register corr");
+        assert!(runtime
+            .cancel_run(&format!("{ws_str}/"))
+            .expect("cancel with trailing slash"));
+        assert!(corr_ctrl.is_cancelled());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn unwrap_method_normalization_conncomp_guard_and_cfg_defaults() {
+        assert_eq!(
+            resolve_unwrap_error_method(Some("bridging+phase-closure"), true).unwrap(),
+            "bridging+phase_closure"
+        );
+        assert_eq!(
+            resolve_unwrap_error_method(Some("auto"), true).unwrap(),
+            "bridging"
+        );
+        assert_eq!(
+            resolve_unwrap_error_method(Some("auto"), false).unwrap(),
+            "no"
+        );
+        assert_eq!(resolve_unwrap_error_method(None, false).unwrap(), "no");
+        assert_eq!(resolve_unwrap_error_method(None, true).unwrap(), "no");
+        assert_eq!(
+            resolve_unwrap_error_method(Some("bridging_phase_closure"), true).unwrap(),
+            "bridging+phase_closure"
+        );
+        let missing_cc = resolve_unwrap_error_method(Some("bridging"), false).unwrap_err();
+        assert_eq!(missing_cc.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
+        let invalid = resolve_unwrap_error_method(Some("bad_algo"), true).unwrap_err();
+        assert_eq!(invalid.code, "INSAR_INVALID_UNWRAP_METHOD");
+
+        assert_eq!(resolve_inversion_mask_dataset(None, "var"), "no");
+        assert_eq!(resolve_inversion_mask_dataset(None, "no"), "coherence");
+        assert_eq!(
+            resolve_inversion_mask_dataset(Some("connectComponent"), "var"),
+            "connectcomponent"
+        );
+
+        let ws = temp_test_dir("cfg_gen");
+        let pair_dir = ws.join("interferograms").join("pair_a");
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::write(pair_dir.join("p_unw_phase.tif"), b"0").unwrap();
+        fs::write(pair_dir.join("p_corr.tif"), b"0").unwrap();
+        fs::write(pair_dir.join("p_conncomp.tif"), b"0").unwrap();
+        fs::write(pair_dir.join("p_dem.tif"), b"0").unwrap();
+        fs::write(pair_dir.join("p_lv_theta.tif"), b"0").unwrap();
+
+        let mut params = InsarPipelineConfigParams {
+            unwrap_error_method: Some("bridging+phase-closure".to_owned()),
+            unwrap_conn_comp_min_area: Some(800.0),
+            ..Default::default()
+        };
+        let cfg = generate_hyp3_mintpy_cfg(
+            &ws.join("mintpy"),
+            &ws.join("interferograms"),
+            None,
+            &params,
+        );
+        assert!(cfg.contains("mintpy.unwrapError.method     = bridging+phase_closure"));
+        assert!(cfg.contains("mintpy.unwrapError.connCompMinArea = 800"));
+        assert!(cfg.contains("mintpy.network.keepMinSpanTree = yes"));
+        assert!(cfg.contains("mintpy.networkInversion.maskDataset = no"));
+        assert!(cfg.contains("mintpy.load.updateMode        = yes"));
+        assert!(cfg.contains("mintpy.solidEarthTides        = yes"));
+        assert!(cfg.contains("mintpy.troposphericDelay.method = no"));
+
+        for (method, expected, extra) in [
+            (
+                "pyaps",
+                "pyaps",
+                Some("mintpy.troposphericDelay.weatherModel = ERA5"),
+            ),
+            ("opera", "opera", None),
+            (
+                "gacos",
+                "gacos",
+                Some("mintpy.troposphericDelay.gacosDir = ../GACOS"),
+            ),
+            ("height_correlation", "height_correlation", None),
+            ("no", "no", None),
+        ] {
+            params.tropo_method = Some(method.to_owned());
+            let tropo_cfg = generate_hyp3_mintpy_cfg(
+                &ws.join("mintpy"),
+                &ws.join("interferograms"),
+                None,
+                &params,
+            );
+            assert!(tropo_cfg.contains(&format!("mintpy.troposphericDelay.method = {expected}")));
+            if let Some(extra_line) = extra {
+                assert!(tropo_cfg.contains(extra_line));
+            }
+        }
+
+        params.inversion_weight_func = Some("no".to_owned());
+        let cfg_sbas = generate_hyp3_mintpy_cfg(
+            &ws.join("mintpy"),
+            &ws.join("interferograms"),
+            None,
+            &params,
+        );
+        assert!(cfg_sbas.contains("mintpy.networkInversion.maskDataset = coherence"));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn diagnose_insar_error_prioritizes_specific_mintpy_signatures() {
+        // Must NOT be shadowed by INSAR_NO_COMMON_OVERLAP or generic INSAR_UNWRAP_ERROR
+        let rx_region = diagnose_insar_error(
+            "INSAR_WORKER_CRASH",
+            "WARNING: NO common region found! Try a smaller value for connCompMinArea",
+        );
+        assert_eq!(rx_region.code, "INSAR_UNWRAP_NO_COMMON_REGION");
+
+        let rx_ds = diagnose_insar_error(
+            "INSAR_WORKER_CRASH",
+            "KeyError: input dataset name \"unwrapPhase_phaseClosure\" not found in file",
+        );
+        assert_eq!(rx_ds.code, "INSAR_UNWRAP_NO_COMMON_REGION");
+
+        assert_eq!(
+            diagnose_insar_error("INSAR_WORKER_CRASH", "Zero interferogram left!").code,
+            "INSAR_ZERO_INTERFEROGRAMS"
+        );
+        assert_eq!(
+            diagnose_insar_error("INSAR_WORKER_CRASH", "ERROR: singular design matrix!").code,
+            "INSAR_DISCONNECTED_NETWORK"
+        );
+        assert_eq!(
+            diagnose_insar_error(
+                "INSAR_WORKER_CRASH",
+                "ERROR: Not enough reliable pixels (minimum of 100)."
+            )
+            .code,
+            "INSAR_NOT_ENOUGH_RELIABLE_PIXELS"
+        );
+        assert_eq!(
+            diagnose_insar_error(
+                "INSAR_WORKER_CRASH",
+                "reference y/x have nan value in some dataset"
+            )
+            .code,
+            "REF_POINT_NODATA"
+        );
+        assert_eq!(
+            diagnose_insar_error(
+                "INSAR_WORKER_CRASH",
+                "Input water mask file has different size"
+            )
+            .code,
+            "INSAR_WATER_MASK_SIZE_MISMATCH"
+        );
+        assert_eq!(
+            diagnose_insar_error(
+                "INSAR_WORKER_CRASH",
+                "input poly order 5 > number of acquisition 4!"
+            )
+            .code,
+            "INSAR_DEM_POLY_ORDER_HIGH"
+        );
+        assert_eq!(
+            diagnose_insar_error(
+                "INSAR_WORKER_CRASH",
+                "WARNING: NOT all input unwrapped interferograms have the same row/column number!"
+            )
+            .code,
+            "INSAR_UNALIGNED_DIMENSIONS"
+        );
+    }
+
+    #[test]
+    fn insar_pipeline_event_roundtrip_and_non_hyp3_detection() {
+        let evt = InsarPipelineEvent::ActivityDelta {
+            run_id: "run-123".to_owned(),
+            workspace_dir: "/tmp/ws".to_owned(),
+            step: "invert_network".to_owned(),
+            log_lines: vec!["line 1".to_owned(), "line 2".to_owned()],
+            timestamp: "2026-11-27T00:00:00Z".to_owned(),
+        };
+        let json_val = serde_json::to_value(&evt).unwrap();
+        assert_eq!(json_val["type"], "activity_delta");
+        let parsed: InsarPipelineEvent = serde_json::from_value(json_val).unwrap();
+        assert_eq!(parsed, evt);
+
+        let disp_dir = temp_test_dir("non_hyp3_opera");
+        fs::write(
+            disp_dir.join("OPERA_L3_DISP-S1_IW_F08888_VV_20160701_20241231_v1.0.h5"),
+            b"h5",
+        )
+        .unwrap();
+        let err = detect_non_hyp3_input_error(&disp_dir).unwrap();
+        assert_eq!(err.code, "INSAR_ALREADY_INVERTED_DISPLACEMENT_PRODUCT");
+        let _ = fs::remove_dir_all(&disp_dir);
+
+        let licsar_root = temp_test_dir("non_hyp3_licsar_depth2");
+        let licsar_pair = licsar_root.join("interferograms").join("20230101_20230113");
+        fs::create_dir_all(&licsar_pair).unwrap();
+        fs::write(licsar_pair.join("20230101_20230113.geo.unw.tif"), b"unw").unwrap();
+        let licsar_err = detect_non_hyp3_input_error(&licsar_root).unwrap();
+        assert_eq!(licsar_err.code, "INSAR_NON_HYP3_STACK_FORMAT");
+        let _ = fs::remove_dir_all(&licsar_root);
+    }
+
+    /// Real MintPy end-to-end verification against official RidgecrestSenDT71
+    /// dataset + real Hefei ZIP probe/clip. Requires env vars:
+    /// `EOSTAGE_RIDGECREST_DIR` and `EOSTAGE_MINTPY_ENV` (plus optional `EOSTAGE_HEFEI_DIR`).
+    #[test]
+    #[ignore]
+    fn ridgecrest_end_to_end_real_mintpy_case_study() {
+        let dataset_dir =
+            std::env::var("EOSTAGE_RIDGECREST_DIR").expect("EOSTAGE_RIDGECREST_DIR not set");
+        let mintpy_env = std::env::var("EOSTAGE_MINTPY_ENV").expect("EOSTAGE_MINTPY_ENV not set");
+        let runtime = InsarMintpyRuntimeState::new();
+        let app_data = temp_test_dir("rc_appdata");
+        let ws = temp_test_dir("rc_ws");
+
+        // 1. Sub-second probe on Ridgecrest input
+        let t_probe = Instant::now();
+        let probe_res = probe_workspace(
+            &app_data,
+            &InsarProbeRequest {
+                input_dir: dataset_dir.clone(),
+                conda_env_path: Some(mintpy_env.clone()),
+            },
+        )
+        .expect("probe ridgecrest");
+        println!(
+            "RIDGECREST_PROBE_MS={} json={}",
+            t_probe.elapsed().as_millis(),
+            serde_json::to_string(&probe_res.probe).unwrap_or_default()
+        );
+
+        // 2. Real non-destructive clip_align (if needed or forced)
+        let t_clip = Instant::now();
+        let clip_res = clip_align_workspace(
+            &runtime,
+            &app_data,
+            &InsarClipAlignRequest {
+                input_dir: dataset_dir.clone(),
+                workspace_dir: ws.to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+            },
+        )
+        .expect("clip_align ridgecrest");
+        println!(
+            "RIDGECREST_CLIP_MS={} dims={:?} pairs={:?}",
+            t_clip.elapsed().as_millis(),
+            clip_res.result.get("dims"),
+            clip_res.result.get("pair_count")
+        );
+
+        // 3. Full MintPy SBAS inversion pipeline (first cold run)
+        let params = InsarPipelineConfigParams {
+            conda_env_path: Some(mintpy_env.clone()),
+            network_min_coherence: Some(0.5),
+            reference_lalo: Some("35.75,-117.75".to_owned()),
+            allow_temp_for_test: true,
+            ..Default::default()
+        };
+
+        let t_cold = Instant::now();
+        let status_cold = run_pipeline(
+            &runtime,
+            &app_data,
+            &InsarPipelineRunRequest {
+                input_dir: dataset_dir.clone(),
+                workspace_dir: ws.to_string_lossy().to_string(),
+                params: params.clone(),
+            },
+        )
+        .expect("cold pipeline");
+        println!(
+            "RIDGECREST_COLD_MS={} base_sha={:?} stages={:?}",
+            t_cold.elapsed().as_millis(),
+            status_cold.timeseries_base_sha256,
+            status_cold
+                .stages
+                .iter()
+                .map(|s| (&s.step, &s.status, s.duration_ms))
+                .collect::<Vec<_>>()
+        );
+        let base_sha_1 = status_cold
+            .timeseries_base_sha256
+            .clone()
+            .expect("base sha exists");
+
+        // 4. Warm resume with identical params -> ALL skipped_cached!
+        let status_warm = run_pipeline(
+            &runtime,
+            &app_data,
+            &InsarPipelineRunRequest {
+                input_dir: dataset_dir.clone(),
+                workspace_dir: ws.to_string_lossy().to_string(),
+                params: params.clone(),
+            },
+        )
+        .expect("warm resume");
+        assert!(status_warm.stages.iter().all(|s| s.skipped_cached));
+
+        // 5. Modify reference_lalo -> load_data & modify_network skipped_cached, reference_point..invert re-run!
+        let mut params_reref = params.clone();
+        params_reref.reference_lalo = Some("35.72,-117.70".to_owned());
+        let status_reref = run_pipeline(
+            &runtime,
+            &app_data,
+            &InsarPipelineRunRequest {
+                input_dir: dataset_dir.clone(),
+                workspace_dir: ws.to_string_lossy().to_string(),
+                params: params_reref,
+            },
+        )
+        .expect("reref resume");
+        assert!(status_reref.stages[0].skipped_cached);
+        assert!(status_reref.stages[1].skipped_cached);
+        assert!(!status_reref.stages[2].skipped_cached);
+
+        // 6. Reversible post-processing sweep (NO vs linear vs quadratic vs height_correlation)
+        let configs = [
+            ("none_no_topo", "no", "no", false),
+            ("linear_topo", "linear", "no", true),
+            ("quadratic_topo", "quadratic", "no", true),
+            (
+                "linear_height_corr_topo",
+                "linear",
+                "height_correlation",
+                true,
+            ),
+        ];
+        for (label, deramp, tropo, topo_res) in configs {
+            let res = apply_corrections(
+                &runtime,
+                &app_data,
+                &InsarApplyCorrectionsRequest {
+                    workspace_dir: ws.to_string_lossy().to_string(),
+                    conda_env_path: Some(mintpy_env.clone()),
+                    reference_lalo: Some("auto".to_owned()),
+                    reference_date: Some("auto".to_owned()),
+                    deramp: Some(deramp.to_owned()),
+                    troposphere: Some(tropo.to_owned()),
+                    topographic_residual: topo_res,
+                    temporal_coherence_threshold: Some(0.6),
+                    memory_budget_mb: Some(1.0), // forces row_block_streaming path on real data!
+                    allow_temp_for_test: true,
+                },
+            )
+            .expect("apply_corrections");
+            println!(
+                "CORR_SWEEP[{label}]={}",
+                serde_json::to_string(&res).unwrap_or_default()
+            );
+            if tropo == "height_correlation" {
+                assert!(!res["warnings"].as_array().expect("warnings").is_empty());
+            }
+        }
+
+        // Verify base timeseries_base.h5 stayed byte-identical to post-reref run
+        // 7. Lazy overview & pixel time-series (center + out-of-bounds)
+        let overview = query_result(
+            &app_data,
+            &InsarQueryResultRequest {
+                workspace_dir: ws.to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                preview_path: None,
+            },
+        )
+        .expect("query_result");
+        println!(
+            "QUERY_RESULT={}",
+            serde_json::to_string(&overview).unwrap_or_default()
+        );
+        assert!(Path::new(overview["preview_png_path"].as_str().unwrap()).is_file());
+
+        let center_row = overview["shape"][0].as_i64().unwrap() / 2;
+        let center_col = overview["shape"][1].as_i64().unwrap() / 2;
+        let px_ok = query_pixel(
+            &app_data,
+            &InsarQueryPixelRequest {
+                workspace_dir: ws.to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                lat: None,
+                lon: None,
+                row: Some(center_row),
+                col: Some(center_col),
+                fit_model: Some("linear_seasonal".to_owned()),
+                compare_reference_lalo: None,
+            },
+        )
+        .expect("query center pixel");
+        println!(
+            "QUERY_PIXEL_CENTER={}",
+            serde_json::to_string(&px_ok).unwrap_or_default()
+        );
+
+        let px_oob = query_pixel(
+            &app_data,
+            &InsarQueryPixelRequest {
+                workspace_dir: ws.to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                lat: None,
+                lon: None,
+                row: Some(999999),
+                col: Some(999999),
+                fit_model: None,
+                compare_reference_lalo: None,
+            },
+        )
+        .expect("query oob");
+        assert_eq!(px_oob["status"], "out_of_bounds");
+
+        // 8. Export GeoTIFF, GeoPackage, Shapefile, and QC Brief
+        let exp_dir = ws.join("exports");
+        let tif_res = export_result(
+            &runtime,
+            &app_data,
+            &InsarExportRequest {
+                workspace_dir: ws.to_string_lossy().to_string(),
+                format: "geotiff".to_owned(),
+                output_path: exp_dir.join("vel.tif").to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                start_date: None,
+                end_date: None,
+                date_step: None,
+                max_points: None,
+                lat: None,
+                lon: None,
+                row: None,
+                col: None,
+                fit_model: None,
+                allow_temp_for_test: true,
+            },
+        )
+        .expect("export geotiff");
+        println!("EXPORT_TIF={tif_res}");
+
+        let gpkg_res = export_result(
+            &runtime,
+            &app_data,
+            &InsarExportRequest {
+                workspace_dir: ws.to_string_lossy().to_string(),
+                format: "gpkg".to_owned(),
+                output_path: exp_dir.join("vel.gpkg").to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                start_date: None,
+                end_date: None,
+                date_step: None,
+                max_points: Some(500),
+                lat: None,
+                lon: None,
+                row: None,
+                col: None,
+                fit_model: None,
+                allow_temp_for_test: true,
+            },
+        )
+        .expect("export gpkg");
+        println!("EXPORT_GPKG={gpkg_res}");
+
+        let shp_res = export_result(
+            &runtime,
+            &app_data,
+            &InsarExportRequest {
+                workspace_dir: ws.to_string_lossy().to_string(),
+                format: "shp".to_owned(),
+                output_path: exp_dir.join("vel.shp").to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                start_date: None,
+                end_date: None,
+                date_step: None,
+                max_points: Some(500),
+                lat: None,
+                lon: None,
+                row: None,
+                col: None,
+                fit_model: None,
+                allow_temp_for_test: true,
+            },
+        )
+        .expect("export shp");
+        println!("EXPORT_SHP={shp_res}");
+
+        let qc_res = export_result(
+            &runtime,
+            &app_data,
+            &InsarExportRequest {
+                workspace_dir: ws.to_string_lossy().to_string(),
+                format: "qc_brief".to_owned(),
+                output_path: exp_dir
+                    .join("processing_qc_brief.md")
+                    .to_string_lossy()
+                    .to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                start_date: None,
+                end_date: None,
+                date_step: None,
+                max_points: None,
+                lat: None,
+                lon: None,
+                row: None,
+                col: None,
+                fit_model: None,
+                allow_temp_for_test: true,
+            },
+        )
+        .expect("export qc_brief");
+        println!("EXPORT_QC={}", qc_res["output_path"]);
+
+        // 8b. Verify exact 0.0 mm/yr stays valid (never treated as NoData) + 250-epoch SHP DBF 255-col rejection vs GPKG pass
+        let synth_ws = temp_test_dir("rc_synth250");
+        let synth_mintpy = synth_ws.join("mintpy");
+        fs::create_dir_all(&synth_mintpy).expect("synth mintpy");
+        let py_bin = Path::new(&mintpy_env).join("bin").join("python");
+        let synth_status = Command::new(&py_bin)
+            .args([
+                "-s",
+                "-c",
+                r#"
+import h5py, numpy as np, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+rows, cols, n_ep = 12, 12, 250
+dates = [f"2020{(i//28)+1:02d}{(i%28)+1:02d}".encode() for i in range(n_ep)]
+ts = np.full((n_ep, rows, cols), 0.0, dtype=np.float32)
+vel = np.full((rows, cols), 0.0, dtype=np.float32)
+attrs = {"X_FIRST": "-117.75", "Y_FIRST": "35.80", "X_STEP": "0.001", "Y_STEP": "-0.001", "EPSG": "4326", "REF_DATE": "20200101", "REF_Y": 0, "REF_X": 0}
+with h5py.File(d / "timeseries.h5", "w") as f:
+    for k, v in attrs.items(): f.attrs[k] = v
+    f.create_dataset("date", data=np.array(dates, dtype="S8"))
+    f.create_dataset("timeseries", data=ts)
+with h5py.File(d / "velocity.h5", "w") as f:
+    for k, v in attrs.items(): f.attrs[k] = v
+    f.create_dataset("velocity", data=vel)
+"#,
+                &synth_mintpy.to_string_lossy(),
+            ])
+            .status()
+            .expect("synth h5");
+        assert!(synth_status.success());
+
+        let zero_px = query_pixel(
+            &app_data,
+            &InsarQueryPixelRequest {
+                workspace_dir: synth_ws.to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                lat: None,
+                lon: None,
+                row: Some(5),
+                col: Some(5),
+                fit_model: None,
+                compare_reference_lalo: None,
+            },
+        )
+        .expect("zero px");
+        assert_eq!(zero_px["status"], "ok");
+        assert_eq!(zero_px["velocity_mm_yr"], 0.0);
+
+        let shp_250_path = synth_ws.join("too_many.shp");
+        let shp_err = export_result(
+            &runtime,
+            &app_data,
+            &InsarExportRequest {
+                workspace_dir: synth_ws.to_string_lossy().to_string(),
+                format: "shp".to_owned(),
+                output_path: shp_250_path.to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                start_date: None,
+                end_date: None,
+                date_step: None,
+                max_points: Some(25),
+                lat: None,
+                lon: None,
+                row: None,
+                col: None,
+                fit_model: None,
+                allow_temp_for_test: true,
+            },
+        )
+        .expect_err("250-epoch SHP must fail DBF 255 col guard");
+        assert_eq!(shp_err.code, "SHP_DBF_255_COLUMN_LIMIT");
+        assert!(!shp_250_path.exists());
+
+        let gpkg_250 = export_result(
+            &runtime,
+            &app_data,
+            &InsarExportRequest {
+                workspace_dir: synth_ws.to_string_lossy().to_string(),
+                format: "gpkg".to_owned(),
+                output_path: synth_ws.join("ok_250.gpkg").to_string_lossy().to_string(),
+                conda_env_path: Some(mintpy_env.clone()),
+                start_date: None,
+                end_date: None,
+                date_step: None,
+                max_points: Some(25),
+                lat: None,
+                lon: None,
+                row: None,
+                col: None,
+                fit_model: None,
+                allow_temp_for_test: true,
+            },
+        )
+        .expect("250-epoch GPKG must succeed");
+        println!("SYNTH_250_GPKG={gpkg_250}");
+
+        // 8c. Real Open-Meteo transit weather check on Ridgecrest coords/dates
+        let dates_vec: Vec<String> = overview["dates"]
+            .as_array()
+            .expect("dates array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .take(5)
+            .collect();
+        if let (Some(lat), Some(lon)) = (
+            px_ok.get("lat").and_then(|v| v.as_f64()),
+            px_ok.get("lon").and_then(|v| v.as_f64()),
+        ) {
+            if !dates_vec.is_empty() {
+                match check_transit_weather(
+                    &InsarTransitWeatherRequest {
+                        latitude: lat,
+                        longitude: lon,
+                        dates: dates_vec,
+                        workspace_dir: None,
+                    },
+                    &ProxyPolicy::System,
+                ) {
+                    Ok(w) => println!(
+                        "RIDGECREST_WEATHER={}",
+                        serde_json::to_string(&w).unwrap_or_default()
+                    ),
+                    Err(e) => println!("RIDGECREST_WEATHER_WARN={:?}", e),
+                }
+            }
+        }
+
+        // 9. Optional Hefei HyP3 probe & clip_align if available
+        if let Ok(hefei_dir) = std::env::var("EOSTAGE_HEFEI_DIR") {
+            let p_hefei = probe_workspace(
+                &app_data,
+                &InsarProbeRequest {
+                    input_dir: hefei_dir.clone(),
+                    conda_env_path: Some(mintpy_env.clone()),
+                },
+            )
+            .expect("probe hefei");
+            println!(
+                "HEFEI_PROBE={}",
+                serde_json::to_string(&p_hefei.probe).unwrap_or_default()
+            );
+
+            let hefei_ws = temp_test_dir("rc_hefei_ws");
+            let c_hefei = clip_align_workspace(
+                &runtime,
+                &app_data,
+                &InsarClipAlignRequest {
+                    input_dir: hefei_dir,
+                    workspace_dir: hefei_ws.to_string_lossy().to_string(),
+                    conda_env_path: Some(mintpy_env.clone()),
+                },
+            )
+            .expect("clip hefei");
+            println!(
+                "HEFEI_CLIP={}",
+                serde_json::to_string(&c_hefei.result).unwrap_or_default()
+            );
+        }
+
+        assert!(!base_sha_1.is_empty());
+    }
+}

@@ -15,6 +15,8 @@ mod external_url;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
 mod hyp3;
+mod ifg_manifest;
+mod insar_mintpy;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
@@ -2083,11 +2085,15 @@ fn run_desktop_with_application_service(
     ui_smoke_state: ui_smoke::UiSmokeState,
 ) -> tauri::Result<()> {
     let agent_state = agent::AgentHostState::new(state.agent_application());
-    let hyp3_state = hyp3::Hyp3RuntimeState::new();
+    let ifg_manifest_state = ifg_manifest::IfgManifestRuntimeState::new();
+    let hyp3_state = hyp3::Hyp3RuntimeState::new_with_manifest(ifg_manifest_state.clone());
+    let insar_mintpy_runtime = insar_mintpy::InsarMintpyRuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
         .manage(hyp3_state)
+        .manage(ifg_manifest_state)
+        .manage(insar_mintpy_runtime)
         .manage(commands::SavedWindowBounds::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
@@ -2302,6 +2308,12 @@ fn run_desktop_with_application_service(
                         .try_state::<hyp3::Hyp3RuntimeState>()
                     {
                         hyp3_state.cancel_all_downloads();
+                    }
+                    if let Some(insar_state) = window
+                        .app_handle()
+                        .try_state::<insar_mintpy::InsarMintpyRuntimeState>()
+                    {
+                        insar_state.cancel_all_runs();
                     }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
@@ -2648,6 +2660,23 @@ fn run_desktop_with_application_service(
             commands::hyp3_resolve_baselines,
             commands::hyp3_inspect_local_product,
             commands::hyp3_prepare_mintpy_workspace,
+            commands::insar_mintpy_list_operators,
+            commands::insar_mintpy_probe,
+            commands::insar_mintpy_clip_align,
+            commands::insar_mintpy_run_pipeline,
+            commands::insar_mintpy_get_run_status,
+            commands::insar_mintpy_cancel_run,
+            commands::insar_mintpy_apply_corrections,
+            commands::insar_mintpy_query_result,
+            commands::insar_mintpy_query_pixel,
+            commands::insar_mintpy_export,
+            commands::insar_check_transit_weather,
+            commands::ifg_manifest_list,
+            commands::ifg_manifest_import_local_dir,
+            commands::ifg_manifest_verify_stack,
+            commands::ifg_manifest_remove_stack,
+            commands::ifg_manifest_prepare_workspace,
+            commands::ifg_manifest_open_dir,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::shell_diagnostics_get_state,
