@@ -540,3 +540,126 @@ test("FloatingAgentDialog scopes Escape away from external modals / defaultPreve
     cleanup();
   }
 });
+
+test("FloatingAgentDialog invalidates pending full-Agent handoff when New Chat or Close happens mid-boot", async () => {
+  let resolveCreate!: (val: { session_id: string }) => void;
+  const openedSessionIds: Array<string | null | undefined> = [];
+
+  const bridge: FloatingAgentBridgeSlice = {
+    channelsGet: async () => [makeReadyCustomChannel()],
+    sessionsCreate: async () =>
+      await new Promise((resolve) => {
+        resolveCreate = resolve;
+      }),
+    send: async () => "run-should-not-run",
+    streamPoll: async () => ({ cursor: 0, events: [] }),
+    runCancel: async () => ({ cancelled: true }),
+  };
+
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      moduleTitle: "InSAR Companion",
+      contextBadge: "03 · Stack",
+      contextPayload: "Active Step: 03",
+      quickPrompts: ["Inspect stack"],
+      open: true,
+      hideTrigger: true,
+      agentBridgeOverride: bridge,
+      onOpenFullAgent: (sid) => {
+        openedSessionIds.push(sid);
+      },
+    }),
+  );
+
+  try {
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-model-pill") !== null);
+    });
+
+    // Submit first prompt (sessionsCreate pending) and click Open in Full Agent Workbench
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null);
+    });
+    fireEvent.click(view.getByTestId("floating-agent-open-full-btn"));
+
+    // Click New Chat before sessionsCreate resolves
+    fireEvent.click(view.getByTestId("floating-agent-new-btn"));
+
+    // Now resolve the stale sessionsCreate promise
+    await act(async () => {
+      resolveCreate({ session_id: "sess-stale-reset" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // onOpenFullAgent MUST NOT be called
+    assert.equal(openedSessionIds.length, 0);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("FloatingAgentDialog cancels pending full-Agent handoff and keeps visible error when sessionsCreate rejects", async () => {
+  let rejectCreate!: (err: Error) => void;
+  const openedSessionIds: Array<string | null | undefined> = [];
+
+  const bridge: FloatingAgentBridgeSlice = {
+    channelsGet: async () => [makeReadyCustomChannel()],
+    sessionsCreate: async () =>
+      await new Promise((_, reject) => {
+        rejectCreate = reject;
+      }),
+    send: async () => "run-never",
+    streamPoll: async () => ({ cursor: 0, events: [] }),
+    runCancel: async () => ({ cancelled: true }),
+  };
+
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      moduleTitle: "InSAR Companion",
+      contextBadge: "04 · MintPy",
+      contextPayload: "Active Step: 04",
+      quickPrompts: ["Check tropo"],
+      open: true,
+      hideTrigger: true,
+      agentBridgeOverride: bridge,
+      onOpenFullAgent: (sid) => {
+        openedSessionIds.push(sid);
+      },
+    }),
+  );
+
+  try {
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-model-pill") !== null);
+    });
+
+    // Submit first prompt and click Open in Full Agent Workbench while sessionsCreate is in-flight
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null);
+    });
+    fireEvent.click(view.getByTestId("floating-agent-open-full-btn"));
+
+    // Reject sessionsCreate
+    await act(async () => {
+      rejectCreate(new Error("Session store unavailable"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Must NOT navigate away and MUST keep error visible in dialog
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-msg-error") !== null);
+    });
+    assert.ok(
+      view.getByTestId("floating-agent-msg-error").textContent?.includes("Session store unavailable"),
+    );
+    assert.equal(openedSessionIds.length, 0);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});

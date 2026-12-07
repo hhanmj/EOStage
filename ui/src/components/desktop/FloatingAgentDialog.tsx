@@ -120,7 +120,10 @@ export function FloatingAgentDialog({
   const [handoffBusy, setHandoffBusy] = useState(false);
 
   const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
   const sessionGenRef = useRef(0);
+  const handoffGenRef = useRef(0);
   const sessionIdRef = useRef<string | null>(null);
   sessionIdRef.current = sessionId;
   const channelProbeGenRef = useRef(0);
@@ -151,6 +154,8 @@ export function FloatingAgentDialog({
   }, []);
 
   const closeAndRestoreFocus = useCallback(() => {
+    handoffGenRef.current += 1;
+    setHandoffBusy(false);
     shouldRestoreTriggerFocusRef.current = true;
     setOpen(false);
     const externalTrigger = triggerRef?.current;
@@ -165,6 +170,7 @@ export function FloatingAgentDialog({
     return () => {
       mountedRef.current = false;
       sessionGenRef.current += 1;
+      handoffGenRef.current += 1;
       channelProbeGenRef.current += 1;
       if (inFlightSendTokenRef.current !== null) {
         abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
@@ -173,7 +179,7 @@ export function FloatingAgentDialog({
     };
   }, [stopPolling]);
 
-  // Focus composer textarea on open without scrolling; restore trigger focus on close
+  // Focus composer textarea on open without scrolling; invalidate pending handoff & restore trigger focus on close
   useEffect(() => {
     if (open) {
       shouldRestoreTriggerFocusRef.current = false;
@@ -183,6 +189,8 @@ export function FloatingAgentDialog({
       }
       return;
     }
+    handoffGenRef.current += 1;
+    setHandoffBusy(false);
     if (shouldRestoreTriggerFocusRef.current) {
       shouldRestoreTriggerFocusRef.current = false;
       const target = triggerRef?.current ?? internalTriggerRef.current;
@@ -474,6 +482,7 @@ export function FloatingAgentDialog({
       abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
     }
     sessionGenRef.current += 1;
+    handoffGenRef.current += 1;
     sessionIdRef.current = null;
     pendingSessionBootPromiseRef.current = null;
     stopPolling();
@@ -481,6 +490,7 @@ export function FloatingAgentDialog({
     setMessages([]);
     setSending(false);
     setActiveRunId(null);
+    setHandoffBusy(false);
     setStreamingAssistantText("");
     setShowJumpToBottom(false);
     isNearBottomRef.current = true;
@@ -500,9 +510,11 @@ export function FloatingAgentDialog({
       abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
     }
     sessionGenRef.current += 1;
+    handoffGenRef.current += 1;
     stopPolling();
     setSending(false);
     setActiveRunId(null);
+    setHandoffBusy(false);
     if (bridge && runId) {
       try {
         await bridge.runCancel(runId);
@@ -519,13 +531,23 @@ export function FloatingAgentDialog({
       onOpenFullAgent(sessionIdRef.current);
       return;
     }
+    const capturedSessionGen = sessionGenRef.current;
+    const capturedHandoffGen = handoffGenRef.current;
     setHandoffBusy(true);
     try {
-      const resolvedSid = await pendingBoot;
-      if (!mountedRef.current) return;
-      onOpenFullAgent(resolvedSid ?? sessionIdRef.current);
+      const bootedSessionId = await pendingBoot;
+      if (
+        !mountedRef.current ||
+        !openRef.current ||
+        sessionGenRef.current !== capturedSessionGen ||
+        handoffGenRef.current !== capturedHandoffGen ||
+        !bootedSessionId
+      ) {
+        return;
+      }
+      onOpenFullAgent(bootedSessionId);
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && handoffGenRef.current === capturedHandoffGen) {
         setHandoffBusy(false);
       }
     }
@@ -639,7 +661,7 @@ export function FloatingAgentDialog({
           schedulePoll(targetSid, runId, 120, gen);
         }
       } catch (err) {
-        finishBoot(targetSid);
+        finishBoot(null);
         if (
           abortedSendTokensRef.current.has(attemptToken) ||
           !mountedRef.current ||
@@ -660,7 +682,7 @@ export function FloatingAgentDialog({
           },
         ]);
       } finally {
-        finishBoot(targetSid);
+        finishBoot(null);
         if (inFlightSendTokenRef.current === attemptToken) {
           inFlightSendTokenRef.current = null;
         }
