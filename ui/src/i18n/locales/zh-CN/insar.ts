@@ -9,6 +9,14 @@ export const insar = {
     mintpy: "MintPy 时序与大气校正",
     results: "结果与脚本",
   },
+  stepStatus: {
+    scenes: "{count} 景",
+    pairs: "{deployment} · {count} 对",
+    monitor: "{count} 个任务",
+    mintpy: "{tropo} · {unwrap}",
+    ready: "已生成",
+    pending: "待生成",
+  },
   common: {
     back: "上一步",
     next: "下一步",

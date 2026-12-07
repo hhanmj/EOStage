@@ -9,6 +9,14 @@ export const insar = {
     mintpy: "MintPy & Tropo",
     results: "Results & Scripts",
   },
+  stepStatus: {
+    scenes: "{count} scenes",
+    pairs: "{deployment} · {count} pairs",
+    monitor: "{count} jobs",
+    mintpy: "{tropo} · {unwrap}",
+    ready: "Prepared",
+    pending: "Not prepared",
+  },
   common: {
     back: "Back",
     next: "Next",

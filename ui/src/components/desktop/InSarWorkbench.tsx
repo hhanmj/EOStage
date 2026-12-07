@@ -1321,48 +1321,89 @@ export function InSarWorkbench({
   }
   if (mintpyResult) completedSteps.add(4);
 
+  const deploymentLabel = deployment === "plus" ? t("insar.pairs.plus") : t("insar.pairs.basic");
+  const stepStatus = (stepNumber: number): string => {
+    switch (stepNumber) {
+      case 1:
+        return t("insar.stepStatus.scenes", { count: granules.length });
+      case 2:
+        return t("insar.stepStatus.pairs", { deployment: deploymentLabel, count: pairs.length });
+      case 3:
+        return t("insar.stepStatus.monitor", { count: jobsForBatch.length });
+      case 4:
+        return t("insar.stepStatus.mintpy", {
+          tropo: t(TROPO_LABEL_KEYS[tropoMethod]),
+          unwrap: t(UNWRAP_LABEL_KEYS[unwrapMethod]),
+        });
+      case 5:
+        return t(mintpyResult ? "insar.stepStatus.ready" : "insar.stepStatus.pending");
+      default:
+        return "";
+    }
+  };
+
   return (
-    <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-sp-canvas text-sp-text" data-testid="insar-workbench">
-      <header className="shrink-0 border-b border-sp-line bg-sp-surface px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <Radar className="h-4 w-4 text-sp-accent" aria-hidden="true" />
-          <h1 className="text-sm font-semibold text-sp-text">{t("insar.title")}</h1>
-          <Badge variant="outline" className="border-sp-accent/30 bg-sp-accent/10 text-sp-accent">{t("insar.beta")}</Badge>
-          <span className="text-xs text-sp-text-muted">{t("insar.subtitle")}</span>
+    <div className="flex h-full min-h-0 w-full flex-1 bg-sp-canvas text-sp-text" data-testid="insar-workbench">
+      <aside className="flex w-60 shrink-0 flex-col border-r border-sp-line bg-sp-surface">
+        <div className="shrink-0 border-b border-sp-line px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Radar className="h-4 w-4 text-sp-accent" aria-hidden="true" />
+            <h1 className="text-sm font-semibold text-sp-text">{t("insar.title")}</h1>
+            <Badge variant="outline" className="border-sp-accent/30 bg-sp-accent/10 text-sp-accent">{t("insar.beta")}</Badge>
+          </div>
+          <p className="mt-1 text-xs text-sp-text-muted">{t("insar.subtitle")}</p>
         </div>
-        <nav aria-label={t("insar.title")} className="mt-3 overflow-x-auto">
-          <ol className="flex min-w-max items-center gap-1">
+        <nav aria-label={t("insar.title")} className="min-h-0 flex-1 overflow-y-auto p-2">
+          <ol className="space-y-1">
             {STEP_KEYS.map((key, index) => {
               const stepNumber = index + 1;
               const active = step === stepNumber;
               const completed = completedSteps.has(stepNumber);
               return (
-                <li key={key} className="flex items-center gap-1">
+                <li key={key}>
                   <button
                     type="button"
                     data-testid={`insar-step-${stepNumber}`}
                     onClick={() => setStep(stepNumber)}
                     aria-current={active ? "step" : undefined}
                     className={cn(
-                      "flex items-center gap-1.5 rounded-sp-sm px-2.5 py-1.5 text-xs transition-colors",
+                      "flex w-full items-start gap-2.5 rounded-sp-md px-2.5 py-2 text-left transition-colors",
                       active && "bg-sp-accent-fill text-white",
                       !active && "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
                     )}
                   >
-                    <span className={cn("flex h-4 w-4 items-center justify-center rounded-full text-xs font-semibold", active ? "bg-white/20" : completed ? "bg-sp-status-success/15 text-sp-success-text" : "bg-sp-surface-muted")}>
-                      {completed ? <Check className="h-2.5 w-2.5" aria-hidden="true" /> : stepNumber}
+                    <span
+                      className={cn(
+                        "flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
+                        active
+                          ? "bg-white/20 text-white"
+                          : completed
+                            ? "bg-sp-status-success/15 text-sp-success-text"
+                            : "bg-sp-surface-muted text-sp-text-muted",
+                      )}
+                    >
+                      {completed ? <Check className="h-3 w-3" aria-hidden="true" /> : stepNumber}
                     </span>
-                    <span>{t(key)}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-xs font-medium">{t(key)}</span>
+                      <span
+                        className={cn(
+                          "mt-0.5 block truncate text-xs",
+                          active ? "text-white/75" : "text-sp-text-muted",
+                        )}
+                      >
+                        {stepStatus(stepNumber)}
+                      </span>
+                    </span>
                   </button>
-                  {stepNumber < STEP_KEYS.length && <span className="h-px w-3 bg-sp-line" aria-hidden="true" />}
                 </li>
               );
             })}
           </ol>
         </nav>
-      </header>
+      </aside>
 
-      <main className="min-h-0 flex-1 overflow-y-auto p-4">
+      <main className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
         <div className="mx-auto max-w-5xl">
           {step === 1 && renderScenesStep()}
           {step === 2 && renderPairsStep()}

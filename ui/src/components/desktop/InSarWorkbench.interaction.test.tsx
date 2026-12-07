@@ -117,6 +117,13 @@ test("single-track stepper navigates from scenes through results without native 
 
   assert.ok(view.getByRole("heading", { name: "Sentinel-1 SLC / Burst 影像" }));
   assert.ok(view.getByTestId("insar-workbench").classList.contains("w-full"));
+  const rail = view.getByRole("complementary");
+  assert.ok(rail.classList.contains("w-60"));
+  assert.ok(rail.classList.contains("shrink-0"));
+  assert.ok(rail.classList.contains("border-r"));
+  assert.ok(view.getByText("0 景"));
+  assert.ok(view.getByText("Basic · 0 对"));
+  assert.equal(rail.contains(view.getByRole("main")), false);
   assert.equal(view.getByTestId("insar-step-1").querySelector("svg"), null);
   fireEvent.click(view.getByTestId("insar-step-2"));
   assert.ok(view.getByRole("heading", { name: "干涉配对与 HyP3 提交" }));
