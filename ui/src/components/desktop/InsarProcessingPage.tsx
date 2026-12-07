@@ -1515,7 +1515,7 @@ export function InsarProcessingPage({
           <div className="flex items-center gap-1.5 shrink-0">
             {activeModule === "01" ? (
               <>
-                <div className="w-[205px]">
+                <div className="w-[clamp(120px,18vw,205px)] min-w-0">
                   <SpSelect
                     value={deployment}
                     onChange={(v) => void handleDeploymentChange(v as Hyp3Deployment)}

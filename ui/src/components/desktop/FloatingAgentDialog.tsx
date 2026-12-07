@@ -22,12 +22,20 @@ import type {
   AgentLiveDeltaPayload,
   AgentStreamEvent,
   DesktopAgentBridge,
+  AgentDisabledItems,
 } from "@/shell/api/agentBridgeTypes";
 import {
   channelReadinessFromViews,
   classifyStreamEvents,
 } from "@/shell/api/agentStreamLogic";
-import { resolveActiveModelMeta } from "@/shell/api/channelModels";
+import { filterEnabledChannelGroups, resolveActiveModelMeta } from "@/shell/api/channelModels";
+import { subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
+import {
+  CHANNEL_PREFERENCES_CHANGED_EVENT,
+  loadDisabledChannelModels,
+  loadDisabledProviders,
+} from "@/lib/channelPreferences";
+import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
   createImeEnterGuardState,
   onImeCompositionEnd,
@@ -38,7 +46,7 @@ import {
 
 export type FloatingAgentBridgeSlice = Pick<
   DesktopAgentBridge,
-  "channelsGet" | "sessionsCreate" | "send" | "streamPoll" | "runCancel"
+  "channelsGet" | "disabledItemsGet" | "sessionsCreate" | "send" | "streamPoll" | "runCancel"
 >;
 
 export interface FloatingAgentDialogProps {
@@ -66,6 +74,12 @@ interface CompanionMessage {
 
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
 const MAX_COMPOSER_HEIGHT_PX = 112;
+
+function stripAttachedContext(text: string, badge: string, payload: string): string {
+  const cleanPayload = payload.trim();
+  const prefix = cleanPayload ? `[${badge}]\n${cleanPayload}\n\n` : "";
+  return prefix && text.startsWith(prefix) ? text.slice(prefix.length).trim() : text;
+}
 
 function getReadableError(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
@@ -270,12 +284,41 @@ export function FloatingAgentDialog({
     }
     setCheckingChannels(true);
     try {
-      const views: AgentChannelView[] = await bridge.channelsGet();
+      const [views, remoteDisabled] = await Promise.all([
+        bridge.channelsGet(),
+        bridge.disabledItemsGet?.().catch(() => null) ?? Promise.resolve(null),
+      ]);
       if (!mountedRef.current || probeGen !== channelProbeGenRef.current) return;
-      const readiness = channelReadinessFromViews(views);
+      const disabledProviders = loadDisabledProviders();
+      const disabledModelsByChannel: Record<string, Record<string, boolean>> = {};
+      for (const channel of views) {
+        disabledModelsByChannel[channel.id] = loadDisabledChannelModels(channel.id);
+      }
+      const remote: AgentDisabledItems | null = remoteDisabled ?? null;
+      for (const id of remote?.disabled_providers ?? []) disabledProviders[id] = true;
+      for (const key of remote?.disabled_models ?? []) {
+        const separator = key.indexOf("::");
+        if (separator <= 0) continue;
+        const channelId = key.slice(0, separator);
+        const modelId = key.slice(separator + 2);
+        disabledModelsByChannel[channelId] ??= {};
+        disabledModelsByChannel[channelId][modelId] = true;
+      }
+      const enabledViews: AgentChannelView[] = filterEnabledChannelGroups(
+        views,
+        disabledProviders,
+        disabledModelsByChannel,
+      ).map((group) => ({
+        ...group.channel,
+        model: group.models.some((model) => model.id === group.channel.model)
+          ? group.channel.model
+          : group.models[0].id,
+        models: group.models,
+      }));
+      const readiness = channelReadinessFromViews(enabledViews);
       setChannelReady(readiness.ready);
       setChannelReason(readiness.reason_zh || "");
-      const meta = resolveActiveModelMeta(views, null);
+      const meta = resolveActiveModelMeta(enabledViews, null);
       setActiveChannelLabel(meta.modelLabel ?? null);
       setActiveModelIsFree(Boolean(meta.isFree));
     } catch (err) {
@@ -293,7 +336,18 @@ export function FloatingAgentDialog({
 
   useEffect(() => {
     if (!open) return;
-    void probeChannels();
+    const refresh = () => void probeChannels();
+    const unsubscribe = subscribeChannelsChanged(refresh);
+    window.addEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, refresh);
+    window.addEventListener("agent:channels-updated", refresh);
+    window.addEventListener("eostage-host:agent:channels-updated", refresh);
+    refresh();
+    return () => {
+      unsubscribe();
+      window.removeEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, refresh);
+      window.removeEventListener("agent:channels-updated", refresh);
+      window.removeEventListener("eostage-host:agent:channels-updated", refresh);
+    };
   }, [open, probeChannels]);
 
   const scrollToBottom = useCallback((smooth = false) => {
@@ -323,6 +377,16 @@ export function FloatingAgentDialog({
     if (!open || !isNearBottomRef.current) return;
     scrollToBottom(false);
   }, [messages.length, streamingAssistantText, open, scrollToBottom]);
+
+  useEffect(() => {
+    if (!open) return;
+    const container = scrollContainerRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => handleCanvasScroll());
+    observer.observe(container);
+    handleCanvasScroll();
+    return () => observer.disconnect();
+  }, [expanded, handleCanvasScroll, messages.length, open, streamingAssistantText]);
 
   // Listen for live token streaming events when running inside desktop shell
   useEffect(() => {
@@ -369,7 +433,11 @@ export function FloatingAgentDialog({
             nextMsgs.push({
               id: `msg-${item.seq}`,
               role: "user",
-              text: matchedOpt ? matchedOpt.text : item.text,
+              text: stripAttachedContext(
+                matchedOpt ? matchedOpt.text : item.text,
+                contextBadge,
+                contextPayload,
+              ),
               runId: item.run_id,
             });
           } else if (item.text.trim()) {
@@ -434,7 +502,7 @@ export function FloatingAgentDialog({
       }
       return foundTerminalForRun;
     },
-    [],
+    [contextBadge, contextPayload],
   );
 
   const schedulePoll = useCallback(
@@ -556,8 +624,7 @@ export function FloatingAgentDialog({
   const handleSendText = useCallback(
     async (rawInput: string) => {
       const trimmed = rawInput.trim();
-      if (!trimmed || sending) return;
-      if (channelReady === false) return;
+      if (!trimmed || sending || channelReady !== true) return;
 
       const bridge = resolveBridge();
       if (!bridge) return;
@@ -614,15 +681,12 @@ export function FloatingAgentDialog({
           rawEventsRef.current = [];
         }
 
-        const outboundText =
-          attachContext && contextPayload.trim()
-            ? `[${contextBadge}]\n${contextPayload.trim()}\n\n${trimmed}`
-            : trimmed;
-
-        const runId = await bridge.send(targetSid, outboundText, {
+        const runId = await bridge.send(targetSid, trimmed, {
           aoi: null,
           time_range: null,
-          source: attachContext ? `insar:${contextBadge}` : null,
+          source: attachContext && contextPayload.trim()
+            ? `insar:${contextBadge}:${JSON.stringify(contextPayload.trim())}`
+            : null,
         });
         const abortedAfterSend =
           abortedSendTokensRef.current.has(attemptToken) ||
@@ -702,7 +766,7 @@ export function FloatingAgentDialog({
     ],
   );
 
-  const canSend = Boolean(draft.trim()) && !sending && channelReady !== false;
+  const canSend = Boolean(draft.trim()) && !sending && channelReady === true;
 
   const displayedPrompts = useMemo(
     () => quickPrompts.filter((p) => p.trim().length > 0).slice(0, 4),
@@ -747,20 +811,23 @@ export function FloatingAgentDialog({
       <div className="h-11 shrink-0 border-b border-sp-line/70 px-3.5 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Bot className="h-4 w-4 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
-          <span className="text-[13px] font-semibold text-sp-text truncate">
+          <span className="shrink-0 whitespace-nowrap text-[13px] font-semibold text-sp-text">
             {moduleTitle || t("panels.hyp3.floatingAgentTitle")}
           </span>
           {activeChannelLabel && (
             <span
               data-testid="floating-agent-model-pill"
-              className="inline-flex items-center gap-1 rounded-full bg-sp-surface-muted px-2 py-0.5 font-mono text-[11px] text-sp-text-secondary truncate max-w-[160px]"
+              className={cn(
+                "inline-flex min-w-0 items-center gap-1 overflow-hidden rounded-full bg-sp-surface-muted px-2 py-0.5 font-mono text-xs text-sp-text-secondary",
+                expanded ? "max-w-none shrink-0" : "max-w-[160px]",
+              )}
               title={activeChannelLabel}
             >
-              <span className="truncate">{activeChannelLabel}</span>
+              <span className={expanded ? "shrink-0" : "truncate"}>{activeChannelLabel}</span>
               {activeModelIsFree && (
                 <span
                   data-testid="floating-agent-free-badge"
-                  className="shrink-0 font-sans text-[10px] font-medium text-sp-success-text"
+                  className="shrink-0 font-sans text-xs font-medium text-sp-success-text"
                 >
                   {t("panels.hyp3.floatingAgentFreeTag")}
                 </span>
@@ -834,7 +901,7 @@ export function FloatingAgentDialog({
           ref={scrollContainerRef}
           onScroll={handleCanvasScroll}
           data-testid="floating-agent-canvas"
-          className="flex-1 min-h-0 overflow-y-auto px-4 py-4"
+          className="flex-1 min-h-0 min-w-0 overflow-x-hidden overflow-y-auto px-4 py-4"
         >
           {!checkingChannels && channelReady === false && (
             <div
@@ -879,7 +946,7 @@ export function FloatingAgentDialog({
                       key={`${contextBadge}-${idx}`}
                       type="button"
                       data-testid={`floating-agent-quick-prompt-${idx}`}
-                      disabled={sending || channelReady === false}
+                      disabled={sending || channelReady !== true}
                       onClick={() => void handleSendText(promptText)}
                       className="w-full rounded-xl border border-sp-line bg-sp-canvas/60 px-3 py-2 text-left text-[12.5px] leading-snug text-sp-text-secondary transition-colors hover:bg-sp-surface-muted hover:text-sp-text cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
@@ -934,9 +1001,9 @@ export function FloatingAgentDialog({
                   <div
                     key={msg.id}
                     data-testid="floating-agent-msg-assistant"
-                    className="w-full text-[13px] leading-relaxed text-sp-text whitespace-pre-wrap break-words"
+                    className="w-full min-w-0 max-w-full text-[13px] leading-relaxed text-sp-text [overflow-wrap:anywhere]"
                   >
-                    {msg.text}
+                    <AgentMarkdownRenderer content={msg.text} className="text-[13px] leading-relaxed space-y-2" />
                   </div>
                 );
               })}
@@ -944,12 +1011,12 @@ export function FloatingAgentDialog({
               {streamingAssistantText && (
                 <div
                   data-testid="floating-agent-streaming-msg"
-                  className="w-full text-[13px] leading-relaxed text-sp-text whitespace-pre-wrap break-words"
+                  className="w-full min-w-0 max-w-full text-[13px] leading-relaxed text-sp-text [overflow-wrap:anywhere]"
                 >
-                  {streamingAssistantText}
-                  <span
-                    aria-hidden="true"
-                    className="inline-block w-[2px] h-[14px] ml-0.5 align-middle bg-sp-accent-fill animate-pulse motion-reduce:animate-none"
+                  <AgentMarkdownRenderer
+                    content={streamingAssistantText}
+                    streaming
+                    className="text-[13px] leading-relaxed space-y-2"
                   />
                 </div>
               )}
@@ -995,7 +1062,7 @@ export function FloatingAgentDialog({
             rows={1}
             data-testid="floating-agent-input"
             value={draft}
-            disabled={channelReady === false}
+            disabled={channelReady !== true}
             placeholder={t("panels.hyp3.floatingAgentInputPlaceholder")}
             onChange={(e) => setDraft(e.target.value)}
             onCompositionStart={() => onImeCompositionStart(imeGuardRef.current)}

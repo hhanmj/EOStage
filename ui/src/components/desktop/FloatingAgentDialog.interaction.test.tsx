@@ -8,6 +8,7 @@ import {
   type FloatingAgentBridgeSlice,
 } from "./FloatingAgentDialog";
 import type { AgentChannelView, AgentStreamEvent } from "@/shell/api/agentBridgeTypes";
+import { CHANNEL_PREFERENCES_CHANGED_EVENT } from "@/lib/channelPreferences";
 
 function makeGuestFreeChannel(): AgentChannelView {
   return {
@@ -153,7 +154,18 @@ test("FloatingAgentDialog guards CJK IME Enter composition and toggles context p
       cursor: 10,
       events: [
         {
-          seq: sentCalls.length,
+          seq: sentCalls.length * 2 - 1,
+          kind: "message",
+          payload: {
+            run_id: `run-${sentCalls.length}`,
+            role: "user",
+            text: sentCalls.length === 1
+              ? "[01 · Pairing]\nStaged Scenes: 8, Active Pairs: 14\n\n检查基线连通性"
+              : "Plain follow-up question",
+          },
+        } as AgentStreamEvent,
+        {
+          seq: sentCalls.length * 2,
           kind: "conclusion",
           payload: { run_id: `run-${sentCalls.length}`, text: "Done", claims: [] },
         } as AgentStreamEvent,
@@ -201,10 +213,10 @@ test("FloatingAgentDialog guards CJK IME Enter composition and toggles context p
     await waitFor(() => {
       assert.equal(sentCalls.length, 1);
     });
-    assert.ok(sentCalls[0].text.includes("[01 · Pairing]"));
-    assert.ok(sentCalls[0].text.includes("Staged Scenes: 8, Active Pairs: 14"));
-    assert.ok(sentCalls[0].text.includes("检查基线连通性"));
-    assert.equal(sentCalls[0].source, "insar:01 · Pairing");
+    assert.equal(sentCalls[0].text, "检查基线连通性");
+    assert.ok(sentCalls[0].source?.startsWith("insar:01 · Pairing:"));
+    assert.ok(sentCalls[0].source?.includes(JSON.stringify("Staged Scenes: 8, Active Pairs: 14")));
+    assert.ok(!view.getByTestId("floating-agent-msg-user").textContent?.includes("Staged Scenes"));
 
     // Wait for first run to settle before detaching context and sending second turn
     await waitFor(() => {
