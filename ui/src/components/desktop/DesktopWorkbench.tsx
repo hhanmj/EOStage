@@ -93,9 +93,14 @@ import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWork
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
+import {
+  createSessionClearGenerations,
+  hydrateAgentSessionBatchIfCurrent,
+} from "@/shell/api/agentSessionHydration";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import {
   getWorkbenchToolOptions,
   updateWorkbenchToolOptions,
@@ -1286,6 +1291,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState<boolean>(false);
   const [mapLayerKey, setMapLayerKey] = useState<MapLayerKey>("arcgisSatellite");
+  const [mapGlobeMode, setMapGlobeMode] = useState<boolean>(false);
+  const [mapTerrainEnabled, setMapTerrainEnabled] = useState<boolean>(true);
+  const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>("image");
   const [taskWarning, setTaskWarning] = useState<string | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState<boolean>(() => {
     if (typeof window !== "undefined" && import.meta.env.DEV) {
@@ -1835,6 +1843,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   activeAgentSessionIdRef.current = activeAgentSessionId;
   const [agentSessionWorkspace, setAgentSessionWorkspace] = useState<AgentSessionWorkspaceState | null>(null);
   const [agentLayersClearNonce, setAgentLayersClearNonce] = useState(0);
+  const agentLayersClearNonceRef = useRef(0);
+  const agentSessionClearGenerationsRef = useRef(createSessionClearGenerations());
   const [agentDraftWorkspace, setAgentDraftWorkspace] = useState<{
     workingAoi: Bbox | null;
     workingGeometry: Record<string, unknown> | null;
@@ -3152,26 +3162,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       overrideTotalCount?: number | null,
       selectThisBatch?: boolean
     ) => {
+      const clearGeneration = agentSessionClearGenerationsRef.current.current(sessionId);
+      const isCurrent = () =>
+        agentSessionClearGenerationsRef.current.current(sessionId) === clearGeneration;
       try {
-        const page = await getBatchPage(batchId, revision, 0, 250);
-        const nextRows = new Map<string, RowTaskState>();
-        for (const row of page.rows) nextRows.set(row.item_id, row);
-        const resolvedTotal =
-          typeof overrideTotalCount === "number" && overrideTotalCount > page.total_count
-            ? overrideTotalCount
-            : page.total_count;
-        const saved = await upsertAgentSessionBatch(sessionId, {
+        await hydrateAgentSessionBatchIfCurrent({
+          sessionId,
           batchId,
-          resourceId,
           revision,
-          scenes: page.scenes,
-          rowStates: nextRows,
-          totalCount: resolvedTotal,
+          resourceId,
+          overrideTotalCount,
           selectThisBatch,
+          isCurrent,
+          isActiveSession: () => activeAgentSessionIdRef.current === sessionId,
+          getBatchPage,
+          upsertBatch: upsertAgentSessionBatch,
+          onActiveSessionHydrated: (saved) => {
+            setAgentSessionWorkspace(saved);
+          },
         });
-        if (activeAgentSessionIdRef.current === sessionId) {
-          setAgentSessionWorkspace(saved);
-        }
       } catch (err) {
         console.warn("Hydrate agent session batch error:", err);
       }
@@ -3234,6 +3243,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }) => {
       const sid = info.sessionId;
       if (info.restoreWorkspace) {
+        agentSessionClearGenerationsRef.current.bump(sid);
         const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
         const reconciled = reconcileAgentSessionWorkspaceAfterTruncate(sid, {
           keptBatchIds: info.keptBatchIds,
@@ -9638,10 +9648,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setDrawActive(false);
     agentCheckedScenesRef.current.clear();
     setAgentCheckedSceneIds(new Set());
-    setAgentLayersClearNonce((n) => n + 1);
+    agentLayersClearNonceRef.current += 1;
+    setAgentLayersClearNonce(agentLayersClearNonceRef.current);
     const sid = activeAgentSessionIdRef.current;
     setScopedPendingHandoff((prev) => clearScopedWorkbenchHandoffForSession(prev, sid));
     if (sid) {
+      agentSessionClearGenerationsRef.current.bump(sid);
       const emptyPatch: AgentSessionWorkspacePatch = {
         workingAoi: null,
         workingGeometry: null,
@@ -11818,6 +11830,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onPointDraw={(lat, lng) => void handleAgentPointDraw(lat, lng)}
                 mapLayerKey={mapLayerKey}
                 onMapLayerChange={setMapLayerKey}
+                mapGlobeMode={mapGlobeMode}
+                onMapGlobeModeChange={setMapGlobeMode}
+                mapTerrainEnabled={mapTerrainEnabled}
+                onMapTerrainEnabledChange={setMapTerrainEnabled}
+                mapPlaceLabelMode={mapPlaceLabelMode}
+                onMapPlaceLabelModeChange={setMapPlaceLabelMode}
                 tiandituToken={tiandituToken}
                 onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
                 forcedSubscene={
@@ -12140,6 +12158,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onPointDraw={(lat, lng) => void handlePointDraw(lat, lng)}
               mapLayerKey={mapLayerKey}
               onLayerChange={setMapLayerKey}
+              mapGlobeMode={mapGlobeMode}
+              onMapGlobeModeChange={setMapGlobeMode}
+              mapTerrainEnabled={mapTerrainEnabled}
+              onMapTerrainEnabledChange={setMapTerrainEnabled}
+              mapPlaceLabelMode={mapPlaceLabelMode}
+              onMapPlaceLabelModeChange={setMapPlaceLabelMode}
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}

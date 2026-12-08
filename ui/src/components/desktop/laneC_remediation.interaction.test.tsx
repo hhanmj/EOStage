@@ -612,7 +612,7 @@ test("[SLICE-A] GeeLayerStackHud cleans PROVIDER:: raw IDs, avoids toolbar/legen
   }
 });
 
-test("[S5a] WorkbenchMap declutter top-right legend dock shifts to top-14 when topOverlayOffsetClass is supplied", () => {
+test("[S5a] WorkbenchMap declutter legend dock stays above bottom-left coordinates", () => {
   const defaultView = render(
     <div style={{ width: 800, height: 600 }}>
       <WorkbenchMap
@@ -634,8 +634,10 @@ test("[S5a] WorkbenchMap declutter top-right legend dock shifts to top-14 when t
     </div>,
   );
   try {
-    const dock = defaultView.getByTestId("map-declutter-top-right-dock");
-    assert.ok(dock.className.includes("top-3"));
+    const dock = defaultView.getByTestId("map-bottom-left-dock");
+    assert.ok(dock.className.includes("bottom-11"));
+    assert.ok(dock.className.includes("left-3"));
+    assert.ok(dock.className.includes("flex-col-reverse"));
     assert.ok(dock.querySelector('[data-testid="map-dock-legend"]'));
   } finally {
     cleanup();
@@ -663,9 +665,9 @@ test("[S5a] WorkbenchMap declutter top-right legend dock shifts to top-14 when t
     </div>,
   );
   try {
-    const dock = shiftedView.getByTestId("map-declutter-top-right-dock");
-    assert.ok(dock.className.includes("top-14"));
-    assert.equal(dock.className.includes("top-3"), false);
+    const dock = shiftedView.getByTestId("map-bottom-left-dock");
+    assert.ok(dock.className.includes("bottom-11"));
+    assert.equal(dock.className.includes("top-14"), false);
     assert.ok(dock.querySelector('[data-testid="map-dock-legend"]'));
   } finally {
     cleanup();
@@ -743,16 +745,18 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
     );
     assert.equal(rowBtns.length, 2);
 
-    // Click inside stack list AND fire mousedown outside -> must remain open
+    // Click inside stack list keeps it open; pointerdown outside closes it cleanly (modeless)
     fireEvent.click(rowBtns[0]!);
     assert.equal(selectedIds[0], "S1A-STACK-01");
     assert.ok(view.queryByRole("dialog", { name: "同幅影像清单" }), "clicking item inside 同幅影像清单 must keep it open");
-    fireEvent.mouseDown(document.body);
-    assert.ok(view.queryByRole("dialog", { name: "同幅影像清单" }), "outside mousedown must NOT close 同幅影像清单");
+    fireEvent.pointerDown(document.body);
+    assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }) === null, true, "outside pointerdown must close 同幅影像清单");
 
-    // Explicit Close button closes it
+    // Reopen and verify explicit Close button closes it
+    fireEvent.click(footprintPath!);
+    await view.findByRole("dialog", { name: "同幅影像清单" });
     fireEvent.click(view.getByRole("button", { name: "关闭" }));
-    assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }), null);
+    assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
 
     // Reopen and verify Escape closes it
     fireEvent.click(footprintPath!);
@@ -1086,9 +1090,9 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     </div>,
   );
   try {
-    const dock = declutterView.getByTestId("map-declutter-top-right-dock");
+    const dock = declutterView.getByTestId("map-bottom-left-dock");
     assert.ok(dock.className.includes("max-w-[calc(100%-4.25rem)]"));
-    assert.ok(dock.className.includes("flex-wrap"));
+    assert.ok(dock.className.includes("flex-col-reverse"));
     assert.ok(dock.className.includes("z-[760]"));
 
     const footprint = declutterView.container.querySelector("path.scene-footprint");
@@ -1096,8 +1100,10 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     fireEvent.click(footprint!);
     await declutterView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = declutterView.getByTestId("map-stack-overlay-container");
+    const toolbar = declutterView.getByTestId("map-toolbar");
+    assert.ok(toolbar.className.includes("top-2"));
     assert.ok(stackWrap.className.includes("left-14"));
-    assert.ok(stackWrap.className.includes("top-14"));
+    assert.ok(stackWrap.className.includes("top-2"));
     assert.ok(stackWrap.className.includes("bottom-3"));
     assert.ok(stackWrap.className.includes("overflow-hidden"));
 
@@ -1156,13 +1162,23 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     cleanup();
   }
 
-  // Case 2: declutter=true + topOverlayOffsetClass="top-14" + verticalTopRightControls=false -> top-24
+  // Case 2: declutter=true + topOverlayOffsetClass="top-14" + stackPopoverTopClass="top-14" (Agent offset)
   const declutterShiftedView = render(
     <div style={{ width: 334, height: 480 }}>
-      <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" />
+      <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" stackPopoverTopClass="top-14" />
     </div>,
   );
   try {
+    const footprint = declutterShiftedView.container.querySelector("path.scene-footprint");
+    assert.ok(footprint !== null);
+    fireEvent.click(footprint!);
+    await declutterShiftedView.findByRole("dialog", { name: "同幅影像清单" });
+    const stackWrap = declutterShiftedView.getByTestId("map-stack-overlay-container");
+    assert.ok(stackWrap.className.includes("left-14"));
+    assert.ok(stackWrap.className.includes("top-14"));
+    fireEvent.pointerDown(document.body);
+    assert.equal(declutterShiftedView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
+
     fireEvent.click(declutterShiftedView.getByTestId("map-tool-btn-layers"));
     const layersPopover = await declutterShiftedView.findByTestId("map-layers-popover");
     assert.ok(layersPopover.className.includes("left-14"));
@@ -1274,7 +1290,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
       cleanup();
     }
 
-    // 7b. 334x180 declutter + verticalTopRightControls -> top-2 + calc(100%-12rem) & dock clamped to max-w-[7.25rem]
+    // 7b. 334x180 declutter + vertical controls -> bottom-left stack remains clear of the popover
     mockWidth = 334;
     const shortNarrowVerticalView = render(
       <div style={{ width: 334, height: 180 }}>
@@ -1286,8 +1302,9 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
       const layersPopover = await shortNarrowVerticalView.findByTestId("map-layers-popover");
       assert.ok(layersPopover.className.includes("top-2"));
       assert.ok(layersPopover.className.includes("calc(100%-12rem)"));
-      const dock = shortNarrowVerticalView.getByTestId("agent-map-vertical-toolbar");
-      assert.ok(dock.className.includes("max-w-[7.25rem]"));
+      const dock = shortNarrowVerticalView.getByTestId("map-bottom-left-dock");
+      assert.ok(dock.className.includes("bottom-11"));
+      assert.ok(dock.className.includes("left-3"));
     } finally {
       cleanup();
     }
@@ -1337,7 +1354,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
   }
 });
 
-test("[Codex R2 Major 2 + Minor 5] Short-map dock suppression avoids ResizeObserver loop and prewarmer retries canceled/errored tiles", async () => {
+test("[Codex R2 Major 2 + Minor 5] Short-map bottom-left dock stays stable and prewarmer retries canceled/errored tiles", async () => {
   const baseProps = {
     bbox: null,
     aoiBbox: { west: 117.1, south: 31.7, east: 117.4, north: 31.9 },
@@ -1354,11 +1371,9 @@ test("[Codex R2 Major 2 + Minor 5] Short-map dock suppression avoids ResizeObser
     onPointDraw: () => {},
   };
 
-  // Part A: Short-map (334x180) + wrapped 72px dock under ResizeObserver deliveries -> zero hidden->visible->hidden oscillation
+  // Part A: the bottom-left dock remains visible while the layer popover reserves room for it.
   const origHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
   const origWidthDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
-  const origOffsetHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
-  const origOffsetTopDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetTop");
   const OrigResizeObserver = globalThis.ResizeObserver;
 
   const observerCallbacks: Array<() => void> = [];
@@ -1377,26 +1392,6 @@ test("[Codex R2 Major 2 + Minor 5] Short-map dock suppression avoids ResizeObser
 
   Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 180 });
   Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 334 });
-  Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
-    configurable: true,
-    get() {
-      const el = this as HTMLElement;
-      if (el.getAttribute("data-testid") === "map-declutter-top-right-dock") {
-        return el.classList.contains("hidden") ? 0 : 72;
-      }
-      return 0;
-    },
-  });
-  Object.defineProperty(HTMLElement.prototype, "offsetTop", {
-    configurable: true,
-    get() {
-      const el = this as HTMLElement;
-      if (el.getAttribute("data-testid") === "map-declutter-top-right-dock") {
-        return el.classList.contains("hidden") ? 0 : 56;
-      }
-      return 0;
-    },
-  });
   globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
 
   try {
@@ -1406,25 +1401,22 @@ test("[Codex R2 Major 2 + Minor 5] Short-map dock suppression avoids ResizeObser
       </div>,
     );
     try {
-      const dock = view.getByTestId("map-declutter-top-right-dock");
+      const dock = view.getByTestId("map-bottom-left-dock");
       fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-      assert.equal(dock.getAttribute("data-suppressed-for-popover"), "true");
-      assert.ok(dock.className.includes("invisible"));
-      assert.ok(dock.className.includes("pointer-events-none"));
-      assert.equal(dock.className.includes("hidden"), false);
+      assert.equal(dock.className.includes("invisible"), false);
+      assert.ok(dock.className.includes("pointer-events-auto"));
+      assert.ok(view.getByTestId("map-layers-popover").className.includes("max-h-[calc(100%-9.5rem)]"));
 
-      // Simulate repeated ResizeObserver deliveries; dock must stay steadily suppressed (no oscillation)
+      // Repeated ResizeObserver deliveries never hide or move the bottom-left stack.
       for (let i = 0; i < 4; i++) {
         act(() => {
           for (const cb of observerCallbacks) cb();
         });
-        assert.equal(dock.getAttribute("data-suppressed-for-popover"), "true");
-        assert.ok(dock.className.includes("invisible"));
+        assert.equal(dock.className.includes("invisible"), false);
+        assert.ok(dock.className.includes("bottom-11"));
       }
 
-      // Closing popover cleanly restores dock visibility & interactivity
       fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-      assert.equal(dock.getAttribute("data-suppressed-for-popover"), null);
       assert.equal(dock.className.includes("invisible"), false);
       assert.ok(dock.className.includes("pointer-events-auto"));
     } finally {
@@ -1436,10 +1428,6 @@ test("[Codex R2 Major 2 + Minor 5] Short-map dock suppression avoids ResizeObser
     else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
     if (origWidthDesc) Object.defineProperty(HTMLElement.prototype, "clientWidth", origWidthDesc);
     else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
-    if (origOffsetHeightDesc) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetHeightDesc);
-    else delete (HTMLElement.prototype as { offsetHeight?: number }).offsetHeight;
-    if (origOffsetTopDesc) Object.defineProperty(HTMLElement.prototype, "offsetTop", origOffsetTopDesc);
-    else delete (HTMLElement.prototype as { offsetTop?: number }).offsetTop;
   }
 
   // Part B: ParentZoomTilePrewarmer retries canceled/errored URLs and deduplicates only onload-succeeded URLs
