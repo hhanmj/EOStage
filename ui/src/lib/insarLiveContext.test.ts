@@ -1,0 +1,287 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  INSAR_LIVE_CONTEXT_MAX_BYTES,
+  INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS,
+  INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS,
+  buildInsarLiveContextSnapshot,
+  insarLiveContextByteLength,
+  serializeInsarLiveContext,
+  validateInsarLiveContextSnapshot,
+  type InsarLiveContextInput,
+  type InsarRecentErrorInput,
+} from "./insarLiveContext.ts";
+
+const CAPTURED_AT = "2026-10-01T00:00:00Z";
+
+function baseInput(overrides: Partial<InsarLiveContextInput> = {}): InsarLiveContextInput {
+  return {
+    capturedAt: CAPTURED_AT,
+    activeModule: "01",
+    stageLabel: "Step 01",
+    earthdataReady: true,
+    earthdataStatus: "ready",
+    mintpyReady: true,
+    mintpyVersion: "mintpy-1.5",
+    remainingCredits: 42,
+    quotaLimit: 100,
+    estimatedPendingCost: 3,
+    currencyUnit: "credits",
+    sceneCount: 4,
+    pairCount: 3,
+    multiBurstPairCount: 0,
+    samplePairs: [
+      { reference: "2026-01-01", secondary: "2026-01-13" },
+      { reference: "2026-01-13", secondary: "2026-01-25" },
+    ],
+    countsByStatus: { SUCCEEDED: 2, RUNNING: 1 },
+    recentJobs: [
+      { jobId: "job-1", jobType: "INSAR_GAMMA", status: "SUCCEEDED", deployment: "basic" },
+    ],
+    stackReady: true,
+    networkSummary: "4 scenes / 3 pairs",
+    pipelineStatus: "idle",
+    completedSteps: ["load_data"],
+    resultMetrics: { rows: 10, cols: 12, epochs: 5, summary: "10 x 12 over 5 epochs" },
+    recentErrors: [],
+    ...overrides,
+  };
+}
+
+test("produces every required section with the closed whitelist shape", () => {
+  const snapshot = buildInsarLiveContextSnapshot(baseInput());
+
+  assert.equal(snapshot.schema_version, 1);
+  assert.equal(snapshot.captured_at, CAPTURED_AT);
+
+  assert.deepEqual(Object.keys(snapshot.workflow ?? {}).sort(), [
+    "active_module",
+    "stage",
+    "stage_label",
+  ]);
+  assert.deepEqual(Object.keys(snapshot.readiness ?? {}).sort(), [
+    "earthdata_ready",
+    "earthdata_status",
+    "mintpy_ready",
+    "mintpy_version",
+  ]);
+  assert.deepEqual(Object.keys(snapshot.credits ?? {}).sort(), [
+    "currency_unit",
+    "estimated_pending_cost",
+    "quota_limit",
+    "remaining_credits",
+  ]);
+  assert.deepEqual(Object.keys(snapshot.staged ?? {}).sort(), [
+    "multi_burst_pair_count",
+    "pair_count",
+    "sample_pairs",
+    "scene_count",
+  ]);
+  assert.deepEqual(Object.keys(snapshot.cloud_jobs ?? {}).sort(), [
+    "counts_by_status",
+    "recent_jobs",
+  ]);
+  assert.deepEqual(Object.keys(snapshot.inversion ?? {}).sort(), [
+    "completed_steps",
+    "network_summary",
+    "pipeline_status",
+    "result_metrics",
+    "stack_ready",
+  ]);
+
+  assert.equal(snapshot.workflow?.active_module, "01");
+  assert.equal(snapshot.readiness?.earthdata_status, "ready");
+  assert.equal(snapshot.credits?.remaining_credits, 42);
+  assert.equal(snapshot.inversion?.pipeline_status, "idle");
+  assert.equal(snapshot.truncated, false);
+
+  const validation = validateInsarLiveContextSnapshot(snapshot);
+  assert.equal(validation.ok, true, validation.errors.join("; "));
+});
+
+test("builds a valid snapshot for every module 01-05 and the empty state", () => {
+  for (const module of ["01", "02", "03", "04", "05"] as const) {
+    const snapshot = buildInsarLiveContextSnapshot(
+      baseInput({ activeModule: module, stageLabel: `Step ${module}` }),
+    );
+    assert.equal(snapshot.workflow?.active_module, module);
+    assert.ok(snapshot.workflow?.stage);
+    assert.equal(snapshot.workflow?.stage_label, `Step ${module}`);
+    assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+  }
+
+  const empty = buildInsarLiveContextSnapshot({
+    capturedAt: CAPTURED_AT,
+    activeModule: "01",
+    stageLabel: "Step 01",
+    earthdataReady: false,
+    earthdataStatus: "missing",
+    mintpyReady: false,
+    mintpyVersion: null,
+    remainingCredits: null,
+    quotaLimit: null,
+    estimatedPendingCost: 0,
+    sceneCount: 0,
+    pairCount: 0,
+    samplePairs: [],
+    countsByStatus: {},
+    recentJobs: [],
+    stackReady: false,
+    pipelineStatus: null,
+    recentErrors: [],
+  });
+
+  assert.equal(empty.schema_version, 1);
+  assert.equal(empty.staged?.scene_count, 0);
+  assert.deepEqual(empty.staged?.sample_pairs, []);
+  assert.deepEqual(empty.cloud_jobs?.recent_jobs, []);
+  assert.deepEqual(empty.recent_errors, []);
+  assert.equal(empty.inversion?.pipeline_status, "idle");
+  assert.equal(empty.credits?.remaining_credits, null);
+  assert.equal(empty.truncated, false);
+  assert.equal(validateInsarLiveContextSnapshot(empty).ok, true);
+  assert.ok(insarLiveContextByteLength(empty) <= INSAR_LIVE_CONTEXT_MAX_BYTES);
+});
+
+test("never lets local paths, geometry or secrets into the snapshot", () => {
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "03",
+      stageLabel: "Step 03 /Users/demo/eostage/out",
+      mintpyVersion: "conda env at C:\\Users\\demo\\miniconda3\\envs\\mintpy",
+      networkSummary: "network written to /home/demo/eostage/runs/r1/network.txt",
+      recentErrors: [
+        {
+          module: "03",
+          errorCode: "AUTH",
+          message:
+            "Authorization: Bearer super-secret-token owner@example.com api_key=abcd1234 fetch https://example.com/job?id=7&api_key=url-secret-value&page=2 sk-live-abcdef123456",
+          occurredAt: CAPTURED_AT,
+        },
+        {
+          module: "03",
+          errorCode: "TB",
+          message:
+            'Traceback (most recent call last):\n  File "/Users/demo/app.py", line 12, in run\n    raise RuntimeError("boom")\n  File "/home/demo/app.py", line 9\n',
+          occurredAt: CAPTURED_AT,
+        },
+      ],
+    }),
+  );
+
+  const text = serializeInsarLiveContext(snapshot);
+  for (const forbidden of [
+    "/Users/demo",
+    "/home/demo",
+    "C:\\\\Users\\\\demo",
+    "super-secret-token",
+    "owner@example.com",
+    "sk-live-abcdef123456",
+    "abcd1234",
+    "url-secret-value",
+    "raise RuntimeError",
+    "Traceback (most recent call last)",
+  ]) {
+    assert.ok(!text.includes(forbidden), `${forbidden} leaked: ${text}`);
+  }
+
+  // sample_pairs carry identity strings only — no geometry/footprint keys.
+  const samplePairs = snapshot.staged?.sample_pairs as Array<Record<string, unknown>>;
+  for (const pair of samplePairs) {
+    assert.deepEqual(Object.keys(pair).sort(), ["reference", "secondary"]);
+  }
+  assert.ok(!text.includes("geometry"));
+  assert.ok(!text.includes("geojson"));
+  assert.ok(!text.includes("footprint"));
+
+  assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+});
+
+test("caps sample pairs to 8 and recent jobs to 8", () => {
+  const samplePairs = Array.from({ length: 30 }, (_, i) => ({
+    reference: `r-${i}`,
+    secondary: `s-${i}`,
+  }));
+  const recentJobs = Array.from({ length: 30 }, (_, i) => ({
+    jobId: `job-${i}`,
+    jobType: "INSAR_GAMMA",
+    status: "SUCCEEDED",
+    deployment: "basic",
+  }));
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({ samplePairs, recentJobs }),
+  );
+  assert.equal((snapshot.staged?.sample_pairs as unknown[]).length, 8);
+  assert.equal((snapshot.cloud_jobs?.recent_jobs as unknown[]).length, 8);
+});
+
+test("trims each recent error summary to <=240 chars and keeps at most 3", () => {
+  const longMessage = "诊断信息".repeat(400); // far longer than 240 chars
+  const errors: InsarRecentErrorInput[] = Array.from({ length: 5 }, (_, i) => ({
+    module: "03",
+    errorCode: `E${i}`,
+    message: longMessage,
+    occurredAt: CAPTURED_AT,
+  }));
+  const snapshot = buildInsarLiveContextSnapshot(baseInput({ recentErrors: errors }));
+
+  assert.ok(snapshot.recent_errors);
+  assert.equal(snapshot.recent_errors.length, INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS);
+  for (const entry of snapshot.recent_errors) {
+    assert.equal(typeof entry, "string");
+    assert.ok(
+      Array.from(entry).length <= INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS,
+      `entry too long (${Array.from(entry).length})`,
+    );
+    // Identity is preserved inside the bounded string.
+    assert.ok(entry.includes("03/"));
+    assert.ok(entry.includes("E"));
+  }
+  assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+});
+
+test("cuts the serialized snapshot to 6KB by priority and marks truncated", () => {
+  const longBlob = "x".repeat(4_000);
+  const recentJobs = Array.from({ length: 8 }, (_, i) => ({
+    jobId: `job-${i}-${longBlob}`,
+    jobType: `INSAR_GAMMA-${longBlob}`,
+    status: `SUCCEEDED-${longBlob}`,
+    deployment: `basic-${longBlob}`,
+  }));
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "03",
+      pipelineStatus: "running",
+      networkSummary: longBlob,
+      recentJobs,
+      recentErrors: [
+        { module: "03", errorCode: "E", message: longBlob, occurredAt: CAPTURED_AT },
+      ],
+    }),
+  );
+
+  assert.ok(
+    insarLiveContextByteLength(snapshot) <= INSAR_LIVE_CONTEXT_MAX_BYTES,
+    `serialized ${insarLiveContextByteLength(snapshot)} bytes`,
+  );
+  assert.equal(snapshot.truncated, true);
+
+  // Mandatory fields survive trimming unchanged.
+  assert.equal(snapshot.workflow?.active_module, "03");
+  assert.equal(snapshot.readiness?.earthdata_status, "ready");
+  assert.equal(snapshot.credits?.remaining_credits, 42);
+  assert.equal(snapshot.inversion?.pipeline_status, "running");
+
+  const validation = validateInsarLiveContextSnapshot(snapshot);
+  assert.equal(validation.ok, true, validation.errors.join("; "));
+});
+
+test("output is deterministic for the same input", () => {
+  const input = baseInput({ activeModule: "02", recentErrors: [
+    { module: "02", errorCode: "E1", message: "submit failed", occurredAt: CAPTURED_AT },
+  ] });
+  const first = serializeInsarLiveContext(buildInsarLiveContextSnapshot(input));
+  const second = serializeInsarLiveContext(buildInsarLiveContextSnapshot(input));
+  assert.equal(first, second);
+});

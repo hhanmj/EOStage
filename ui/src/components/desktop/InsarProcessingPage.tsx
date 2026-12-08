@@ -88,6 +88,21 @@ import {
   type FloatingAgentBridgeSlice,
 } from "./FloatingAgentDialog";
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
+import {
+  buildInsarLiveContextSnapshot,
+  type AgentInsarLiveContextSnapshot,
+  type InsarRecentErrorInput,
+} from "@/lib/insarLiveContext";
+
+// WS3 seam: WS3 extends FloatingAgentDialog with an optional structured
+// `insarContext` prop. Until that branch lands, widen the call-site type here
+// so WS2 stays compilable without editing the dialog, which WS3 owns.
+type FloatingAgentDialogWithContextProps = Parameters<typeof FloatingAgentDialog>[0] & {
+  insarContext?: AgentInsarLiveContextSnapshot | null;
+};
+const FloatingAgentDialogWithContext = FloatingAgentDialog as unknown as (
+  props: FloatingAgentDialogWithContextProps,
+) => ReturnType<typeof FloatingAgentDialog>;
 
 export type InsarTabKey = "compose" | "inversion";
 
@@ -1450,6 +1465,110 @@ export function InsarProcessingPage({
     .filter(Boolean)
     .join("\n");
 
+  // WS2: structured, whitelist-only process snapshot passed to the floating
+  // agent through the generated AgentInsarLiveContextSnapshot contract. It is
+  // passive background context, never an instruction or an authorization.
+  const floatingInsarContext = useMemo(() => {
+    const countsByStatus: Record<string, number> = {};
+    for (const tracked of localJobs) {
+      const status = tracked.job.status_code || "UNKNOWN";
+      countsByStatus[status] = (countsByStatus[status] ?? 0) + 1;
+    }
+
+    const samplePairs =
+      jobType === "INSAR_ISCE_MULTI_BURST"
+        ? activeMultiBurstPairs.map((pair) => ({
+            reference: pair.referenceDate,
+            secondary: pair.secondaryDate,
+          }))
+        : activePairs.map((pair) => ({
+            reference: pair.reference.dateKey,
+            secondary: pair.secondary.dateKey,
+          }));
+
+    const recentJobs = localJobs.map((tracked) => ({
+      jobId: tracked.job.job_id,
+      jobType: tracked.job.job_type,
+      status: tracked.job.status_code,
+      deployment: tracked.deployment,
+    }));
+
+    const recentErrors: InsarRecentErrorInput[] = [];
+    if (inversionRuntime?.activeError) {
+      recentErrors.push({
+        module: activeModule,
+        errorCode: "inversion_diagnostic",
+        message: inversionRuntime.activeError,
+      });
+    }
+    if (submitError) {
+      recentErrors.push({ module: activeModule, errorCode: "submit", message: submitError });
+    }
+    if (baselinesError) {
+      recentErrors.push({ module: activeModule, errorCode: "baseline", message: baselinesError });
+    }
+    if (accountError) {
+      recentErrors.push({ module: activeModule, errorCode: "account", message: accountError });
+    }
+
+    const completedSteps =
+      inversionRuntime?.pipelineState === "completed"
+        ? [
+            "load_data",
+            "modify_network",
+            "reference_point",
+            "correct_unwrap_error",
+            "invert_network",
+          ]
+        : [];
+
+    return buildInsarLiveContextSnapshot({
+      activeModule,
+      stageLabel: stepHeaderTitle,
+      earthdataReady,
+      earthdataStatus: readiness,
+      mintpyReady: effectiveMintpyReady,
+      mintpyVersion: effectiveMintpyLabel || null,
+      remainingCredits,
+      quotaLimit: accountCosts?.user.credits_per_month ?? null,
+      estimatedPendingCost: estimatedCredits,
+      currencyUnit: "credits",
+      sceneCount: scenes.length,
+      pairCount: activePairCount,
+      multiBurstPairCount: activeMultiBurstPairs.length,
+      samplePairs,
+      countsByStatus,
+      recentJobs,
+      stackReady: Boolean(inversionRuntime?.activeStackName),
+      networkSummary: `${scenes.length} scenes · ${activePairCount} pairs`,
+      pipelineStatus: inversionRuntime?.pipelineState ?? "idle",
+      completedSteps,
+      resultMetrics: inversionRuntime?.resultMeta
+        ? { summary: inversionRuntime.resultMeta }
+        : null,
+      recentErrors,
+    });
+  }, [
+    accountCosts?.user.credits_per_month,
+    accountError,
+    activeModule,
+    activeMultiBurstPairs,
+    activePairCount,
+    activePairs,
+    baselinesError,
+    effectiveMintpyLabel,
+    effectiveMintpyReady,
+    estimatedCredits,
+    inversionRuntime,
+    jobType,
+    localJobs,
+    readiness,
+    remainingCredits,
+    scenes.length,
+    stepHeaderTitle,
+    submitError,
+  ]);
+
   return (
     <div
       data-testid="insar-processing-page"
@@ -2771,9 +2890,14 @@ export function InsarProcessingPage({
           </div>
         )}
 
-        <FloatingAgentDialog
+        <FloatingAgentDialogWithContext
           moduleTitle={t("panels.hyp3.floatingAgentTitle")}
           contextBadge={floatingContextBadge}
+          // WS3 seam: structured passive snapshot (preferred). FloatingAgentDialog
+          // will accept this optional prop in WS3 and pass it to the send context.
+          insarContext={floatingInsarContext}
+          // Deprecated: legacy multi-line string kept only for WS2/WS3 integration
+          // compatibility; removed once WS3 consumes insarContext.
           contextPayload={floatingContextPayload}
           quickPrompts={floatingQuickPrompts}
           onOpenModelSettings={onOpenModelSettings}
