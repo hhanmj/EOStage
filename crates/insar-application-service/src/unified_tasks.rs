@@ -574,6 +574,10 @@ impl ApplicationService {
     /// reads retain their original semantics.
     pub fn task_overview(&self) -> Result<TaskOverview, ApplicationServiceError> {
         self.startup()?;
+        // Status polling is the automatic safe-boundary retry for a saved
+        // network-policy change. The apply path is a no-op unless a change is
+        // pending and never switches an active transfer's route.
+        self.apply_pending_network_policy();
         let store = self.store_handle()?;
         let mut store = store
             .lock()
