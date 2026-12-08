@@ -54,6 +54,19 @@ export function pickPrimaryVectorPath(paths: readonly string[]): string | null {
 
 export type VectorImportFailure = { ok: false; error: string; code?: string | null; context?: string };
 
+export function vectorImportErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim()) return err;
+  if (err instanceof Error && err.message.trim()) return err.message;
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    const message = typeof record.error === "string" ? record.error : typeof record.message === "string" ? record.message : "";
+    const context = typeof record.context === "string" ? record.context : "";
+    const detail = message && context && context !== message ? `${message}：${context}` : message || context;
+    if (detail.trim()) return detail;
+  }
+  return fallback;
+}
+
 export type VectorPreviewResult =
   | { ok: true; preview: AoiPreviewOk; primaryFile: string }
   | VectorImportFailure;
@@ -150,35 +163,39 @@ async function normalizeOrPersistPreview(
   let resolvedBbox: Bbox | null = null;
   if (isTauriDesktopHost()) {
     const normalizer = getDesktopShellBridge().application.aoiNormalize;
-    if (typeof normalizer === "function") {
-      const normalized = await normalizer({
-        geojson: preview.geojson,
-        feature_ids: featureIds,
-        name_field: nameField,
-        download_mode: "merge",
-      });
-      if (normalized && typeof normalized === "object") {
-        const rec = normalized as Record<string, unknown>;
-        if (rec.ok === false) {
-          return {
-            ok: false,
-            error: typeof rec.context === "string" && rec.context !== rec.error
-              ? `${String(rec.error ?? "矢量要素归一化失败。")}：${rec.context}`
-              : String(rec.error ?? "矢量要素归一化失败。"),
-            code: typeof rec.code === "string" ? rec.code : undefined,
-            context: typeof rec.context === "string" ? rec.context : undefined,
-          };
-        }
-        if (rec.geometry && typeof rec.geometry === "object") {
-          normalizedGeom = rec.geometry as Json;
-        } else if (rec.geojson && typeof rec.geojson === "object") {
-          normalizedGeom = rec.geojson as Json;
-        } else if (rec.aoi_geojson && typeof rec.aoi_geojson === "object") {
-          normalizedGeom = rec.aoi_geojson as Json;
-        }
-        resolvedBbox = bboxArrayToBbox(rec.bbox);
-      }
+    if (typeof normalizer !== "function") {
+      return { ok: false, error: "当前桌面 API 未暴露 AOI 归一化接口", code: "GUI003" };
     }
+    const normalized = await normalizer({
+      geojson: preview.geojson,
+      feature_ids: featureIds,
+      name_field: nameField,
+      download_mode: "merge",
+    });
+    if (!normalized || typeof normalized !== "object") {
+      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+    }
+    const rec = normalized as Record<string, unknown>;
+    if (rec.ok === false) {
+      return {
+        ok: false,
+        error: typeof rec.context === "string" && rec.context !== rec.error
+          ? `${String(rec.error ?? "矢量要素归一化失败。")}：${rec.context}`
+          : String(rec.error ?? "矢量要素归一化失败。"),
+        code: typeof rec.code === "string" ? rec.code : undefined,
+        context: typeof rec.context === "string" ? rec.context : undefined,
+      };
+    }
+    if (rec.geometry && typeof rec.geometry === "object") {
+      normalizedGeom = rec.geometry as Json;
+    } else if (rec.aoi_geojson && typeof rec.aoi_geojson === "object") {
+      normalizedGeom = rec.aoi_geojson as Json;
+    } else if (rec.geojson && typeof rec.geojson === "object" && (rec.geojson as { type?: unknown }).type !== "FeatureCollection") {
+      normalizedGeom = rec.geojson as Json;
+    } else {
+      return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
+    }
+    resolvedBbox = bboxArrayToBbox(rec.bbox);
   }
   if (!resolvedBbox) {
     const extracted = extractWgs84RingsAndBbox(normalizedGeom, null);

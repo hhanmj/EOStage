@@ -65,6 +65,7 @@ import {
   previewVectorFromHtml5Files,
   previewVectorFromNativePaths,
   useNativeVectorDropTarget,
+  vectorImportErrorMessage,
 } from "@/lib/vectorDropImport";
 import { openExternalUrl, type AoiPreviewOk, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "@/components/desktop/VectorFeaturePickerModal";
@@ -2957,6 +2958,7 @@ function WorkbenchMapComponent({
           }
           beginVectorPreview(result.preview, result.primaryFile);
         })
+        .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
         .finally(() => setVectorImportBusy(false));
     },
   });
@@ -4266,6 +4268,7 @@ function WorkbenchMapComponent({
             }
             beginVectorPreview(result.preview, result.primaryFile);
           })
+          .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
           .finally(() => setVectorImportBusy(false));
       }}
     >

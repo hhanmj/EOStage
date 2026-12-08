@@ -109,7 +109,7 @@ import {
 } from "@/lib/bridge";
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
-import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget } from "@/lib/vectorDropImport";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage } from "@/lib/vectorDropImport";
 import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
 import {
   sarFilterProfile,
@@ -1026,6 +1026,7 @@ export function ManualConditionsPanel({
   const [vectorError, setVectorError] = useState<string | null>(null);
   const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vectorInputRevision, setVectorInputRevision] = useState(0);
   const [toolOptions, setToolOptions] = useState<WorkbenchToolOptionsSnapshot>(() =>
     getWorkbenchToolOptions()
   );
@@ -1587,7 +1588,7 @@ export function ManualConditionsPanel({
         displayName
       );
       if (!result.ok) {
-        setVectorError(explainActionError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"), t("mapWorkbench.conditions.vectorImportFailed")));
+        setVectorError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"));
         return;
       }
       const bbox = bboxArrayToBbox(result.bbox);
@@ -1602,7 +1603,7 @@ export function ManualConditionsPanel({
         result.display_name || displayName
       );
     } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
     } finally {
       setVectorBusy(false);
     }
@@ -1644,7 +1645,7 @@ export function ManualConditionsPanel({
       const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
       await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName);
     } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       if (onRequireRuntimeComponents) {
         const missing = detectMissingComponentsFromError(err);
         if (missing.length > 0) {
@@ -1659,6 +1660,9 @@ export function ManualConditionsPanel({
   const handleVectorFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = "";
+    // Remount after every selection so a failed import or picker cancellation
+    // cannot leave the WebView's native chooser tied to a stale input control.
+    setVectorInputRevision((revision) => revision + 1);
     if (files.length > 0) await processVectorFiles(files);
   };
 
@@ -1683,7 +1687,7 @@ export function ManualConditionsPanel({
       setPendingVectorPreview(null);
       onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
     } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
     } finally {
       setVectorBusy(false);
     }
@@ -1911,7 +1915,12 @@ export function ManualConditionsPanel({
             type="button"
             disabled={vectorBusy}
             aria-busy={vectorBusy}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              const input = fileInputRef.current;
+              if (!input) return;
+              input.value = "";
+              input.click();
+            }}
             aria-label={t("mapWorkbench.conditions.importVector")}
             title={t("mapWorkbench.conditions.importVector")}
             className="h-9 w-[30px] shrink-0 rounded-[8px] border border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:opacity-50 inline-flex items-center justify-center transition-colors cursor-pointer"
@@ -1919,6 +1928,7 @@ export function ManualConditionsPanel({
             {showVectorSpinner ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
           </button>
           <input
+            key={vectorInputRevision}
             ref={fileInputRef}
             type="file"
             accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
@@ -6058,7 +6068,11 @@ export function ManualConditionsPanel({
         open={Boolean(pendingVectorPreview)}
         preview={pendingVectorPreview}
         busy={vectorBusy}
-        onCancel={() => setPendingVectorPreview(null)}
+        onCancel={() => {
+          setPendingVectorPreview(null);
+          setVectorBusy(false);
+          setVectorInputRevision((revision) => revision + 1);
+        }}
         onConfirm={async ({ featureIds, displayField, displayName }) => {
           if (pendingVectorPreview) {
             await finalizeVectorFeatures(pendingVectorPreview, featureIds, displayField, displayName);

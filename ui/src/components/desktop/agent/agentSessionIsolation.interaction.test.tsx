@@ -948,6 +948,30 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
       pickerView.rerender(<DesktopAgentWorkbench openSessionId="sess-b" onUpdateWorkbenchAoi={(...args) => pickerUpdates.push(args)} />);
       await waitFor(() => assert.equal(pickerView.queryByTestId("vector-feature-picker-modal"), null));
       assert.deepEqual(pickerUpdates, []);
+      cleanup();
+
+      const merged = {
+        type: "MultiPolygon",
+        coordinates: [
+          [[[110,30],[111,30],[111,31],[110,31],[110,30]]],
+          [[[112,30],[113,30],[113,31],[112,31],[112,30]]],
+        ],
+      };
+      installSessionIsolationBridge(async () => ({
+        ...preview,
+        total_features: 2,
+        features: [preview.features[0], { ...preview.features[0], id: "f1", name: "AOI A2" }],
+      }));
+      const agentBridge = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+      agentBridge.application.aoiNormalize = async () => ({ ok: true, geometry: merged, bbox: [110,30,113,31] });
+      const agentPickerUpdates: unknown[][] = [];
+      const agentPickerView = render(<DesktopAgentWorkbench openSessionId="sess-a" onUpdateWorkbenchAoi={(...args) => agentPickerUpdates.push(args)} />);
+      fireEvent.change(await agentPickerView.findByLabelText("上传矢量文件"), { target: { files: [new File(["{}"], "multi.geojson")] } });
+      await waitFor(() => assert.ok(agentPickerView.getByTestId("vector-feature-picker-modal")));
+      fireEvent.click(agentPickerView.getByTestId("vector-picker-confirm"));
+      await waitFor(() => assert.equal(agentPickerUpdates.length, 1));
+      assert.deepEqual(agentPickerUpdates[0][2], merged, "Agent picker confirms the real MultiPolygon");
+      assert.equal(agentPickerView.queryByTestId("vector-feature-picker-modal"), null);
     } finally {
       if (previousReader) Object.defineProperty(globalThis, "FileReader", previousReader);
       else Reflect.deleteProperty(globalThis, "FileReader");

@@ -4439,8 +4439,13 @@ export async function setWorkingAoiGeojsonFeatures(
         code: typeof record.code === "string" ? record.code : "AOI_NORMALIZE_INVALID",
       };
     }
-    const normalizedGeojson = (record.geojson ?? record.aoi_geojson ?? geojson) as Json;
-    return setWorkingAoi(normalizedGeojson, displayName, "uploaded_geometry");
+    // `geojson` is still a FeatureCollection here; Store authority accepts
+    // only the normalizer's merged Polygon/MultiPolygon `geometry` field.
+    const normalizedGeometry = record.geometry ?? record.aoi_geojson;
+    if (!normalizedGeometry || typeof normalizedGeometry !== "object") {
+      return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
+    }
+    return setWorkingAoi(normalizedGeometry as Json, displayName, "uploaded_geometry");
   }
 
   return setWorkingAoi(geojson, displayName, "uploaded_geometry");

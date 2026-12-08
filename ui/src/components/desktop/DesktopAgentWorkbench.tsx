@@ -63,7 +63,7 @@ import {
   getCredentialStatus,
 } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
-import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget } from "@/lib/vectorDropImport";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage } from "@/lib/vectorDropImport";
 import { ChatTokenizedText } from "./agent/ChatTokenizedText";
 import {
   getBusySendPrefs,
@@ -2412,7 +2412,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         onUpdateWorkbenchAoi?.(result.bbox, displayName, result.geometry, sessionId);
       } catch (err) {
-        if (isCurrent()) setVectorError(explainActionError(err, t("agent.workbench.vectorUnknownError")));
+        if (isCurrent()) setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
       } finally {
         if (isCurrent()) setVectorBusy(false);
       }
@@ -2451,7 +2451,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         onUpdateWorkbenchAoi?.(imported.bbox, imported.label, imported.geometry, sessionId);
       }).catch((err) => {
-        if (isCurrent()) setVectorError(explainActionError(err, t("agent.workbench.vectorUnknownError")));
+        if (isCurrent()) setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
       }).finally(() => {
         if (isCurrent()) setVectorBusy(false);
       });
@@ -2487,7 +2487,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setPendingVectorPreview(null);
       } catch (err) {
         if (isCurrentVectorImport(sessionId, generation)) {
-          setVectorError(explainActionError(err, t("agent.workbench.vectorUnknownError")));
+          setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
         }
       } finally {
         if (isCurrentVectorImport(sessionId, generation)) setVectorBusy(false);

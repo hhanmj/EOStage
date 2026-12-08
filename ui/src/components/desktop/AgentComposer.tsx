@@ -368,6 +368,7 @@ export function AgentComposer({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vectorInputRevision, setVectorInputRevision] = useState(0);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuardRef = useRef(createImeEnterGuardState());
@@ -655,7 +656,10 @@ export function AgentComposer({
     } else if (id === "admin-region") {
       onOpenAdminRegion?.();
     } else if (id === "vector-upload") {
-      fileInputRef.current?.click();
+      const input = fileInputRef.current;
+      if (!input) return;
+      input.value = "";
+      input.click();
     } else if (id === "workflow") {
       if (onSelectWorkflow) {
         onSelectWorkflow();
@@ -678,6 +682,7 @@ export function AgentComposer({
     if (files.length === 1 && isAcceptedVectorFileName(files[0].name)) onVectorFile?.(files[0]);
     else if (files.length > 1) onVectorFiles?.(files);
     e.target.value = "";
+    setVectorInputRevision((revision) => revision + 1);
   };
 
   const handleAttachmentInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -730,9 +735,11 @@ export function AgentComposer({
     >
       {/* Hidden vector file input */}
       <input
+        key={vectorInputRevision}
         ref={fileInputRef}
         type="file"
-        accept={AGENT_VECTOR_EXTENSIONS.join(",")}
+        accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
+        multiple
         aria-label={t("agent.composer.uploadVector")}
         className="hidden"
         onChange={handleFileInputChange}
