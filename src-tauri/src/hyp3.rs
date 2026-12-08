@@ -1923,7 +1923,7 @@ impl Hyp3RuntimeState {
 
         let bperp_text = build_gamma_bperp_from_hyp3_metadata(&parsed_pairs);
         let valid_bperp_count = bperp_text.lines().filter(|l| !l.trim().is_empty()).count();
-        if let Some(warning) = mintpy_missing_baseline_warning(&parsed_pairs) {
+        if let Some(warning) = mintpy_missing_baseline_warning(&parsed_pairs, unpacked_pair_count) {
             warnings.push(warning);
         }
 
@@ -4128,11 +4128,15 @@ pub(crate) fn sanitize_reference_lalo(raw: &str) -> Option<String> {
     Some(format!("{lat:.6}, {lon:.6}"))
 }
 
-fn mintpy_missing_baseline_warning(pairs: &[ParsedHyp3TxtMetadata]) -> Option<String> {
-    let missing_count = pairs
-        .iter()
-        .filter(|meta| !meta.bperp_m.is_some_and(|value| value.is_finite()))
-        .count();
+fn mintpy_missing_baseline_warning(
+    pairs: &[ParsedHyp3TxtMetadata],
+    unpacked_pair_count: usize,
+) -> Option<String> {
+    let missing_count = unpacked_pair_count.saturating_sub(pairs.len())
+        + pairs
+            .iter()
+            .filter(|meta| !meta.bperp_m.is_some_and(|value| value.is_finite()))
+            .count();
     if missing_count == 0 {
         None
     } else {
@@ -4983,6 +4987,22 @@ mod tests {
     use insar_provider::hyp3::Hyp3JobFile;
     use std::io::{BufRead, BufReader, Cursor, ErrorKind, Write};
     use std::net::TcpListener;
+
+    #[cfg(test)]
+    fn python_test_command() -> Command {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python", "python3"]
+        } else {
+            &["python3", "python"]
+        };
+        for candidate in candidates {
+            let probe = Command::new(candidate).arg("--version").output();
+            if probe.is_ok_and(|output| output.status.success()) {
+                return Command::new(candidate);
+            }
+        }
+        panic!("Python is required for generated MintPy script tests but was not found on PATH")
+    }
 
     fn build_synthetic_hyp3_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());
@@ -6713,11 +6733,11 @@ with tempfile.TemporaryDirectory() as temp_dir:
 "#,
         )
         .unwrap();
-        let output = Command::new("python3")
+        let output = python_test_command()
             .arg(&runner_path)
             .arg(&script_path)
             .output()
-            .expect("python3 must be available to validate generated MintPy runtime guards");
+            .expect("Python must be available to validate generated MintPy runtime guards");
         assert!(
             output.status.success(),
             "generated Python runtime guards failed: {}",
@@ -6858,11 +6878,11 @@ else:
 "#,
         )
         .unwrap();
-        let output = Command::new("python3")
+        let output = python_test_command()
             .arg(&runner_path)
             .arg(&script_path)
             .output()
-            .expect("python3 must be available to validate common-grid transforms");
+            .expect("Python must be available to validate common-grid transforms");
         assert!(
             output.status.success(),
             "generated Python common-grid guards failed: {}",
@@ -6875,12 +6895,12 @@ else:
         let dir = TempDirGuard::new("mintpy-prep-compile");
         let script_path = dir.0.join("prepare_hyp3_for_mintpy.py");
         fs::write(&script_path, build_mintpy_prep_script_text()).unwrap();
-        let output = Command::new("python3")
+        let output = python_test_command()
             .arg("-m")
             .arg("py_compile")
             .arg(&script_path)
             .output()
-            .expect("python3 must be available to validate the generated MintPy prep script");
+            .expect("Python must be available to validate the generated MintPy prep script");
         assert!(
             output.status.success(),
             "generated Python script failed syntax validation: {}",
@@ -7212,6 +7232,18 @@ Radar n samples: 1263\n";
         assert_eq!(columns[columns.len() - 1].parse::<f64>().unwrap(), -61.24);
         assert!(!text.contains("20261031"));
         assert!(!text.contains("20261112"));
+    }
+
+    #[test]
+    fn mintpy_missing_baseline_warning_counts_unparsed_sidecars() {
+        let parsed = parse_hyp3_metadata_txt(
+            "Reference Granule: S1_303048_IW2_20261031T101121_VV_F4C1-BURST\n\
+             Secondary Granule: S1_303048_IW2_20261112T101121_VV_CEF1-BURST\n",
+        );
+        assert_eq!(
+            mintpy_missing_baseline_warning(&[parsed], 2).as_deref(),
+            Some("2 个产物缺少有效可解析的 HyP3 元数据 Baseline 值，已跳过对应基线边，未将其记为 0。")
+        );
     }
 
     #[test]
