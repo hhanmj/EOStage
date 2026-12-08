@@ -3,8 +3,15 @@
     "id": "asf-hyp3-docs",
     "title": "ASF HyP3 官方文档",
     "topics": ["hyp3", "on-demand", "insar", "jobs"],
-    "url": "https://docs.asf.alaska.edu/hyp3/",
+    "url": "https://hyp3-docs.asf.alaska.edu/",
     "summary": "ASF 按需 InSAR/对地观测处理服务 HyP3 的功能、产品类型与作业提交说明。"
+  },
+  {
+    "id": "hyp3-products",
+    "title": "HyP3 产品说明",
+    "topics": ["hyp3", "insar", "products"],
+    "url": "https://hyp3-docs.asf.alaska.edu/products/",
+    "summary": "HyP3 InSAR、offset 等产品格式、参数与质量说明。"
   },
   {
     "id": "hyp3-api",
@@ -12,13 +19,6 @@
     "topics": ["hyp3", "api", "jobs", "credits"],
     "url": "https://hyp3-api.asf.alaska.edu/",
     "summary": "HyP3 REST API 端点、作业状态与配额/积分查询的权威入口。"
-  },
-  {
-    "id": "hyp3-product-guide",
-    "title": "HyP3 产品指南",
-    "topics": ["hyp3", "insar", "products"],
-    "url": "https://hyp3-docs.asf.alaska.edu/guides/",
-    "summary": "HyP3 InSAR 与 offset 产品格式、参数与质量说明。"
   },
   {
     "id": "earthdata-login",
@@ -31,8 +31,8 @@
     "id": "earthdata-login-guide",
     "title": "Earthdata 登录与 .netrc 指南",
     "topics": ["earthdata", "guide", "netrc"],
-    "url": "https://www.earthdata.nasa.gov/learn/use-data/earthdata-login",
-    "summary": "Earthdata Login 账号、.netrc 与令牌配置的官方说明。"
+    "url": "https://www.earthdata.nasa.gov/learn",
+    "summary": "Earthdata Login 账号、.netrc 与令牌配置说明（未验证：NASA 站点对自动抓取可能返回 403）。"
   },
   {
     "id": "asf-vertex",
@@ -40,13 +40,6 @@
     "topics": ["asf", "sentinel-1", "search"],
     "url": "https://search.asf.alaska.edu/",
     "summary": "ASF 数据检索与下载门户，支持 Sentinel-1 等 SAR 数据筛选。"
-  },
-  {
-    "id": "asf-sentinel1",
-    "title": "ASF Sentinel-1 数据集",
-    "topics": ["sentinel-1", "asf", "slc"],
-    "url": "https://asf.alaska.edu/data-sets/sar-data-sets/sentinel-1/",
-    "summary": "ASF 分发的 Sentinel-1 数据级别、获取方式与处理说明。"
   },
   {
     "id": "mintpy-docs",
@@ -63,18 +56,11 @@
     "summary": "MintPy 源代码、示例与问题追踪入口。"
   },
   {
-    "id": "isce2-docs",
-    "title": "ISCE2 官方文档",
-    "topics": ["isce2", "insar", "processor"],
-    "url": "https://isce2.readthedocs.io/en/latest/",
-    "summary": "ISCE2 InSAR 处理器安装、配置与工作流说明。"
-  },
-  {
     "id": "isce2-repo",
     "title": "ISCE2 源码仓库",
-    "topics": ["isce2", "github"],
+    "topics": ["isce2", "insar", "processor"],
     "url": "https://github.com/isce-framework/isce2",
-    "summary": "ISCE2 处理器源代码与发布入口。"
+    "summary": "ISCE2 InSAR 处理器源代码、文档与发布入口。"
   },
   {
     "id": "aria-tools",
