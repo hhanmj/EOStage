@@ -16020,6 +16020,13 @@ fn gc_final_check_spares_a_session_promoted_after_the_list_snapshot() {
     ));
 }
 
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 #[test]
 fn gc_final_check_spares_a_run_that_just_started() {
     let f = fixture(
@@ -16030,6 +16037,17 @@ fn gc_final_check_spares_a_run_that_just_started() {
         .host
         .session_create_with(Some("临时".into()), None, true)
         .unwrap();
+    // The session is older than the 24-hour ceiling before the run starts:
+    // a GC snapshot from this moment would call it expired. The fresh run's
+    // own registration time must win.
+    let path = f.root.join(format!(
+        "agent/sessions/{}/session.json",
+        scratch.session_id
+    ));
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["created_at"] = json!("2020-01-01T00:00:00Z");
+    stored["updated_at"] = json!("2020-01-01T00:00:00Z");
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     f.replay.open_delay_ms.store(300, Ordering::SeqCst);
     let host = Arc::clone(&f.host);
     let session = scratch.session_id.clone();
@@ -16052,6 +16070,16 @@ fn gc_final_check_spares_a_run_that_just_started() {
     sender.join().unwrap().unwrap();
     events_in(&f, &scratch.session_id, "conclusion", 1);
     f.replay.open_delay_ms.store(0, Ordering::SeqCst);
+    // Once the run has settled, the stale session is ordinary residue again.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.host.activity_status().unwrap().live_runs > 0 {
+        assert!(Instant::now() < deadline, "run never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(f
+        .host
+        .delete_ephemeral_session_if_residue(&scratch.session_id, unix_now_ms())
+        .unwrap());
 }
 
 #[test]
@@ -16124,10 +16152,13 @@ fn a_final_model_request_keeps_no_path_tail_or_email() {
         "schema_version": 1,
         "captured_at": "2026-10-01T00:00:00Z",
         "workflow": {
-            "macos_path": "/Users/demo/Application Support/LEAK-TAIL/out.tif",
-            "windows_path": "C:\\Users\\demo\\My Data\\LEAK-TAIL\\out.tif",
+            "macos_path": "/Users/审查/Application Support/LEAK-TAIL/out.tif",
+            "windows_path": "C:\\Users\\审查\\My Data\\LEAK-TAIL\\out.tif",
+            "volume_path": concat!("/Volumes/", "测试盘/External Disk/LEAK-TAIL/out.tif"),
             "email": "请发到 user@example.com.",
-            "cjk_email": "联系 owner.name+tag@example.co.uk，谢谢"
+            "cjk_email": "联系 owner.name+tag@example.co.uk，谢谢",
+            "glued_email": "联系owner@example.com，谢谢",
+            "emoji_email": "🙂emoji@example.com。"
         },
         "readiness": {"status": "ready"},
         "credits": {"remaining": 1},
@@ -16154,9 +16185,13 @@ fn a_final_model_request_keeps_no_path_tail_or_email() {
     for leaked in [
         "Application Support",
         "My Data",
+        "External Disk",
+        "测试盘",
         "LEAK-TAIL",
         "user@example.com",
         "owner.name+tag@example.co.uk",
+        "owner@example.com",
+        "emoji@example.com",
     ] {
         assert!(!body.contains(leaked), "{leaked} leaked: {body}");
     }

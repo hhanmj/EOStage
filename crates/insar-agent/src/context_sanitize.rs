@@ -220,12 +220,37 @@ fn token_delimiters(ch: char) -> bool {
 }
 
 /// A path can contain spaces (macOS `Application Support`, Windows
-/// `My Data`), so the token ends only where a path cannot continue: at a
-/// quote/bracket/separator, a control character, or a non-ASCII character
-/// (where CJK prose resumes). A plain ASCII word after the path on the same
-/// line is swallowed with it, which is the safe direction.
+/// `My Data`) and Unicode segments (a Chinese download folder), so the token
+/// ends only where a path cannot continue: at a quote/bracket/separator, a
+/// control or line-breaking whitespace, or CJK punctuation (where prose
+/// resumes). A word after the path on the same line is swallowed with it,
+/// which is the safe direction; the point is that the whole path is replaced
+/// in one go, never a prefix replaced and the tail left to word scanning.
 fn path_delimiters(ch: char) -> bool {
-    ch.is_control() || !ch.is_ascii() || "\"'`<>,;)]}|".contains(ch)
+    ch.is_control()
+        || (ch.is_whitespace() && ch != ' ')
+        || "\"'`<>,;)]}|".contains(ch)
+        || matches!(
+            ch,
+            '。' | '，'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '…'
+                | '—'
+        )
 }
 
 fn mask_bearer_tokens(text: &str) -> String {
@@ -341,12 +366,17 @@ fn mask_emails(text: &str) -> String {
     let mut cursor = 0usize;
     while let Some(relative) = text[cursor..].find('@') {
         let at = cursor + relative;
-        // Addresses are ASCII, so CJK prose before the local part ends it.
+        // Addresses are ASCII, so CJK/emoji prose before the local part ends
+        // it. Byte offsets come from `char_indices`: adding one byte to a
+        // multibyte terminator would slice inside a character and panic.
         let local_start = text[..at]
-            .rfind(|ch: char| {
-                ch.is_whitespace() || !ch.is_ascii() || "\"'`<>,;:()[]{}=".contains(ch)
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| {
+                ch.is_whitespace() || !ch.is_ascii() || "\"'`<>,;:()[]{}=".contains(*ch)
             })
-            .map_or(0, |index| index + 1);
+            .map(|(index, ch)| index + ch.len_utf8())
+            .unwrap_or(0);
         let local = &text[local_start..at];
         // The domain run holds address characters only; sentence punctuation
         // after it (`user@example.com.`) stays where it was.
@@ -419,7 +449,7 @@ fn mask_local_paths(text: &str) -> String {
             || text[..cursor]
                 .chars()
                 .next_back()
-                .is_none_or(|ch| ch.is_whitespace() || "\"'`(<=:,;[{".contains(ch));
+                .is_none_or(|ch| ch == ' ' || path_delimiters(ch) || "(<=:,[{".contains(ch));
         if boundary {
             let rest = &text[cursor..];
             if let Some(prefix) = PATH_PREFIXES
@@ -771,9 +801,9 @@ mod tests {
     fn a_local_path_with_spaces_is_masked_before_tokenization() {
         let value = snapshot(json!({
             "workflow": {
-                "note": "输出到 /Users/demo/Application Support/EOStage/run 1/out.tif 完成",
-                "windows": "C:\\Users\\demo\\My Data\\out.tif",
-                "volume": concat!("/Volumes/", "demo/External Disk/insar/out.tif")
+                "note": "输出到 /Users/审查/Application Support/EOStage/run 1/out.tif，完成",
+                "windows": "C:\\Users\\审查\\My Data\\out.tif",
+                "volume": concat!("/Volumes/", "测试盘/External Disk/insar/out.tif")
             }
         }));
         let context = sanitize_insar_context_value(value, false).unwrap();
@@ -783,6 +813,8 @@ mod tests {
             "run 1/out.tif",
             "My Data",
             "External Disk",
+            "审查",
+            "测试盘",
         ] {
             assert!(!text.contains(tail), "{tail} leaked: {text}");
         }
@@ -794,7 +826,8 @@ mod tests {
         let value = snapshot(json!({
             "workflow": {
                 "note": "请发到 user@example.com.",
-                "cjk": "联系 owner.name+tag@example.co.uk，谢谢",
+                "cjk": "联系owner@example.com，谢谢",
+                "emoji": "🙂emoji@example.com。",
                 "parenthesized": "抄送 (ops@example.org)"
             }
         }));
@@ -802,7 +835,8 @@ mod tests {
         let text = context.serialized();
         for leaked in [
             "user@example.com",
-            "owner.name+tag@example.co.uk",
+            "owner@example.com",
+            "emoji@example.com",
             "ops@example.org",
         ] {
             assert!(!text.contains(leaked), "{leaked} leaked: {text}");

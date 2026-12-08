@@ -330,24 +330,27 @@ pub enum EphemeralGcReason {
 /// Ephemeral sessions older than this are residue even if a run is live.
 pub const EPHEMERAL_SESSION_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// The testable startup-GC decision: an ephemeral session is removed when it
-/// is inactive or older than 24 hours; a persistent session is never removed.
+/// The testable startup-GC decision. A persistent session is never removed.
+/// An ephemeral session is removed when it has no live run, or when the live
+/// run itself has been registered for more than 24 hours. A fresh run on an
+/// old ephemeral session is kept: the run's real registration time decides,
+/// not the session's `updated_at`, which a GC snapshot may have read before
+/// the run saved its own turn.
 pub fn ephemeral_session_gc_decision(
     summary: &SessionSummary,
-    active: bool,
+    active_run_registered_at_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<EphemeralGcReason> {
     if !summary.ephemeral {
         return None;
     }
-    if !active {
+    let Some(registered_at_ms) = active_run_registered_at_ms else {
         return Some(EphemeralGcReason::Inactive);
-    }
-    let age_ms =
-        rfc3339_epoch_ms(&summary.updated_at).map(|updated_ms| now_ms.saturating_sub(updated_ms));
-    match age_ms {
-        Some(age) if age > EPHEMERAL_SESSION_MAX_AGE_MS => Some(EphemeralGcReason::Expired),
-        _ => None,
+    };
+    if now_ms.saturating_sub(registered_at_ms) > EPHEMERAL_SESSION_MAX_AGE_MS {
+        Some(EphemeralGcReason::Expired)
+    } else {
+        None
     }
 }
 
@@ -957,6 +960,10 @@ struct PendingQuestion {
 
 struct Live<S> {
     session_id: String,
+    /// Wall-clock milliseconds when this run registered. GC uses the run's
+    /// own start, never the session summary, to tell a fresh run from a
+    /// residue run on an old ephemeral session.
+    registered_at_ms: u64,
     cancel: CancellationToken,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
@@ -1302,6 +1309,14 @@ pub fn rfc3339(time: SystemTime) -> String {
 }
 fn now() -> String {
     rfc3339(SystemTime::now())
+}
+
+/// Wall-clock milliseconds for lifecycle bookkeeping.
+fn unix_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// A session title is stored locally and listed in history; it goes through
@@ -8482,11 +8497,14 @@ where
             Err(HostError::NotFound) => return Ok(false),
             Err(error) => return Err(error),
         };
-        let active = {
+        let active_run_registered_at_ms = {
             let live = lock(&self.live);
-            live.values().any(|run| run.session_id == session_id)
+            live.values()
+                .filter(|run| run.session_id == session_id)
+                .map(|run| run.registered_at_ms)
+                .max()
         };
-        if ephemeral_session_gc_decision(&summary, active, now_ms).is_none() {
+        if ephemeral_session_gc_decision(&summary, active_run_registered_at_ms, now_ms).is_none() {
             return Ok(false);
         }
         self.session_delete_locked(session_id)?;
@@ -8496,10 +8514,7 @@ where
     /// Startup GC removes ephemeral residue only. A persistent session is
     /// never a candidate, no matter how old or quiet it is.
     pub fn purge_stale_ephemeral_sessions(&self) -> Result<usize, HostError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = unix_epoch_ms();
         let sessions = self.sessions_list_with_ephemeral(true, true)?;
         let mut removed = 0usize;
         for summary in sessions {
@@ -9840,6 +9855,7 @@ where
                 run_id.clone(),
                 Live {
                     session_id: session_id.to_owned(),
+                    registered_at_ms: unix_epoch_ms(),
                     cancel: cancel.clone(),
                     truncated: Arc::clone(&truncated),
                     cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
@@ -15596,24 +15612,34 @@ mod ws1_contract_tests {
     #[test]
     fn the_gc_decision_removes_only_ephemeral_residue() {
         let now_ms = rfc3339_epoch_ms("2026-10-02T12:00:00Z").unwrap();
+        let hours = 60 * 60 * 1_000;
         // A persistent session is never a candidate, active or not.
         assert_eq!(
-            ephemeral_session_gc_decision(&summary(false, "2020-01-01T00:00:00Z"), false, now_ms),
+            ephemeral_session_gc_decision(&summary(false, "2020-01-01T00:00:00Z"), None, now_ms),
             None
         );
         // Leftover scratch work with no live run goes.
         assert_eq!(
-            ephemeral_session_gc_decision(&summary(true, "2026-10-02T11:59:00Z"), false, now_ms),
+            ephemeral_session_gc_decision(&summary(true, "2026-10-02T11:59:00Z"), None, now_ms),
             Some(EphemeralGcReason::Inactive)
         );
-        // A live, recent ephemeral run is kept.
+        // A run registered a minute ago keeps an old session alive, even if
+        // the summary snapshot still says it was last touched long ago.
         assert_eq!(
-            ephemeral_session_gc_decision(&summary(true, "2026-10-02T11:00:00Z"), true, now_ms),
+            ephemeral_session_gc_decision(
+                &summary(true, "2020-01-01T00:00:00Z"),
+                Some(now_ms - 60 * 1_000),
+                now_ms
+            ),
             None
         );
-        // A live run older than the 24-hour ceiling is residue too.
+        // A run registered more than 24 hours ago is residue itself.
         assert_eq!(
-            ephemeral_session_gc_decision(&summary(true, "2026-10-01T11:00:00Z"), true, now_ms),
+            ephemeral_session_gc_decision(
+                &summary(true, "2026-10-02T11:00:00Z"),
+                Some(now_ms - 25 * hours),
+                now_ms
+            ),
             Some(EphemeralGcReason::Expired)
         );
     }
