@@ -32,7 +32,6 @@ pub(crate) struct SarContinuationPlan {
     pub(crate) base_query: SarSearchQuery,
     pub(crate) loaded_count: u64,
     pub(crate) remote_total: Option<u64>,
-    pub(crate) oldest_dt: String,
     pub(crate) seen_ids: HashSet<String>,
     pub(crate) stats: FrozenSearchStats,
     pub(crate) continuation_cap: u64,
@@ -383,7 +382,7 @@ fn finalize_sar_continuation(
     request_id: &str,
     batch_id: &str,
     created_at: &str,
-    continuation_cap: u64,
+    _continuation_cap: u64,
     loaded_count: u64,
     remote_total: Option<u64>,
     exhausted: bool,
@@ -489,9 +488,7 @@ fn finalize_sar_continuation(
             service.update_source_view(|store, at| {
                 store.record_source_view_success(resource_id, batch_id, Some(request_id), at)
             });
-            let incomplete = !exhausted
-                && (loaded_count >= continuation_cap
-                    || remote_total.is_some_and(|total| total > loaded_count));
+            let incomplete = !exhausted;
             (
                 SearchProgressStage::Done,
                 None,
@@ -554,7 +551,6 @@ fn run_sar_background_continuation(
     };
     let mut loaded_count = plan.loaded_count;
     let mut remote_total = plan.remote_total;
-    let mut cursor_dt = plan.oldest_dt.clone();
     let mut exhausted = false;
     let mut interrupted = false;
     let mut continuation_error: Option<ApplicationServiceError> = None;
@@ -572,16 +568,22 @@ fn run_sar_background_continuation(
             interrupted = true;
             break;
         }
-        let remaining = plan.continuation_cap.saturating_sub(loaded_count);
-        let page_limit = remaining.min(SAR_FIRST_PAGE_SIZE);
+        // Coverage-prioritized truncation is not necessarily chronological:
+        // the oldest admitted row can be newer than rows that were not admitted.
+        // Re-request an expanding total and deduplicate by frozen identity instead
+        // of moving a temporal cursor past those skipped rows.
+        let target_limit = plan.continuation_cap.min(
+            loaded_count
+                .saturating_mul(2)
+                .max(loaded_count.saturating_add(SAR_FIRST_PAGE_SIZE)),
+        );
         let page_result = service.fetch_next_sar_continuation_page(
             &plan.request_id,
             &plan.base_query,
-            &cursor_dt,
-            page_limit,
+            target_limit,
             &mut plan.seen_ids,
         );
-        let (new_items, next_oldest, page_total, page_may_have_more) = match page_result {
+        let (new_items, page_total, page_may_have_more) = match page_result {
             Ok(tuple) => tuple,
             Err(err) => {
                 continuation_error = Some(err);
@@ -593,7 +595,8 @@ fn run_sar_background_continuation(
             remote_total = Some(remote_total.map_or(total, |prev| prev.max(total)));
         }
         if new_items.is_empty() {
-            exhausted = true;
+            exhausted = !page_may_have_more;
+            interrupted = !exhausted;
             break;
         }
         let added = u64::try_from(new_items.len()).unwrap_or(0);
@@ -627,15 +630,10 @@ fn run_sar_background_continuation(
             "total_count": remote_total,
             "complete": false,
         }));
-        let Some(next_cursor) = next_oldest else {
+        if !page_may_have_more {
             exhausted = true;
             break;
-        };
-        if next_cursor == cursor_dt || !page_may_have_more {
-            exhausted = !page_may_have_more;
-            break;
         }
-        cursor_dt = next_cursor;
     }
 
     let mut final_stats = plan.stats;
@@ -644,9 +642,8 @@ fn run_sar_background_continuation(
     final_stats.mapped_record_count = Some(loaded_count);
     final_stats.provider_returned_count = loaded_count;
     final_stats.matched_count = remote_total;
-    final_stats.truncated = interrupted
-        || (!exhausted && loaded_count >= plan.continuation_cap)
-        || remote_total.is_some_and(|total| total > loaded_count);
+    final_stats.truncated =
+        interrupted || !exhausted || remote_total.is_some_and(|total| total > loaded_count);
 
     finalize_sar_continuation(
         &service,

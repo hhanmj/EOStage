@@ -3604,7 +3604,7 @@ pub struct ApplicationService {
     shutting_down: AtomicBool,
 }
 
-pub(crate) type SarContinuationPage = (Vec<SnapshotItem>, Option<String>, Option<u64>, bool);
+pub(crate) type SarContinuationPage = (Vec<SnapshotItem>, Option<u64>, bool);
 
 impl ApplicationService {
     /// Read the exact request's recorded commit fact and target row state.
@@ -10654,11 +10654,6 @@ impl ApplicationService {
 
         let first_page_len = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         let remote_total = search_stats.matched_count;
-        let oldest_dt = candidates
-            .iter()
-            .filter_map(|item| item.acquisition_datetime.as_deref())
-            .min()
-            .map(str::to_owned);
         let can_continue = continuation_cap > first_page_len
             && first_page_len >= insar_store::PROGRESSIVE_PUBLICATION_ROWS
             && (search_stats.truncated
@@ -10669,10 +10664,7 @@ impl ApplicationService {
                         .search
                         .query
                         .max_results
-                        .is_some_and(|limit| first_page_len >= limit)))
-            && oldest_dt
-                .as_deref()
-                .is_some_and(|dt| strictly_before_rfc3339(dt).is_ok());
+                        .is_some_and(|limit| first_page_len >= limit)));
 
         if !can_continue {
             let requested_limit = if has_cached_extension {
@@ -10765,7 +10757,6 @@ impl ApplicationService {
                 base_query: request.search.query,
                 loaded_count: first_page_len,
                 remote_total,
-                oldest_dt: oldest_dt.unwrap_or_default(),
                 seen_ids,
                 stats: search_stats,
                 continuation_cap,
@@ -10777,13 +10768,11 @@ impl ApplicationService {
         &self,
         request_id: &str,
         base_query: &insar_core::SarSearchQuery,
-        older_than: &str,
-        page_limit: u64,
+        target_limit: u64,
         seen_ids: &mut std::collections::HashSet<String>,
     ) -> Result<SarContinuationPage, ApplicationServiceError> {
         let mut next_query = base_query.clone();
-        next_query.max_results = Some(page_limit);
-        next_query.end = Some(strictly_before_rfc3339(older_than)?);
+        next_query.max_results = Some(target_limit);
         let dispatcher = self.dispatcher_handle()?;
         let response = dispatcher
             .search_sar_for_application_with_progress(
@@ -10797,23 +10786,16 @@ impl ApplicationService {
         let truncated = response.stats.truncated;
         let remote_total = response.stats.total_count;
         let mut mapped_new = Vec::with_capacity(raw_len);
-        let mut next_oldest: Option<String> = None;
         for prod in response.products {
             let item = map_sar_product(prod)?;
-            if let Some(dt) = &item.acquisition_datetime {
-                if next_oldest.as_deref().is_none_or(|cur| dt.as_str() < cur) {
-                    next_oldest = Some(dt.clone());
-                }
-            }
             if seen_ids.insert(item.item_id.clone()) {
                 mapped_new.push(item);
             }
         }
         Ok((
             mapped_new,
-            next_oldest,
             remote_total,
-            truncated.unwrap_or(false) || raw_len as u64 >= page_limit,
+            truncated.unwrap_or(false) || raw_len as u64 >= target_limit,
         ))
     }
 
