@@ -360,7 +360,6 @@ export function syncDerivedMapLayers(
         fresh.authoritativeVisible === true ||
         fresh.origin === "gee" ||
         fresh.origin === "agent" ||
-        fresh.origin === "preview" ||
         fresh.origin === "geodata" ||
         fresh.origin === "local"
           ? fresh.visible

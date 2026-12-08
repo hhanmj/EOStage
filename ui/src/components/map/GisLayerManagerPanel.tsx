@@ -46,9 +46,16 @@ import {
 
 export interface GisLayerManagerPanelProps {
   workspaceId: MapWorkspaceId;
-  /** Map-level extra controls rendered as the compact footer strip (basemap chips,
-   * place labels, 3D terrain, local archive loading, ...). */
+  /**
+   * Map-level extra controls rendered as the compact footer strip (basemap chips,
+   * place labels, 3D terrain, local archive loading, ...).
+   */
   footer?: ReactNode;
+  /**
+   * True only when the active renderer genuinely supports swipe comparison
+   * (2D GEE raster layers). Zero dead swipe buttons in 3D or for unsupported layers.
+   */
+  swipeSupported?: boolean;
   onFocusBounds?: (bbox: Bbox) => void;
   onToggleGeeLayer?: (geeLayerId: string, visible: boolean) => void;
   onOpacityGeeLayer?: (geeLayerId: string, opacity: number) => void;
@@ -69,6 +76,8 @@ export interface GisLayerManagerPanelProps {
   onClearLocalPmTiles?: () => void;
   /** Clears unpinned pinned quicklook previews when the clear-ephemeral sweep removes them. */
   onClearPinnedPreviews?: () => void;
+  /** Per-ID removal so a mixed pinned/unpinned clear keeps pinned previews. */
+  onRemovePinnedPreview?: (sceneId: string) => void;
 }
 
 function originLabelKey(origin: MapLayerOrigin) {
@@ -285,8 +294,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     if (cleared.includes("geodata:active")) {
       props.onClearGeodataOverlay?.();
     }
-    if (cleared.some((id) => id.startsWith("preview:"))) {
-      props.onClearPinnedPreviews?.();
+    // Per-ID removal: only the unpinned preview IDs are dropped; pinned previews survive.
+    for (const id of cleared) {
+      if (!id.startsWith("preview:")) continue;
+      const sceneId = id.slice("preview:".length).split(":")[0] ?? "";
+      if (sceneId) props.onRemovePinnedPreview?.(sceneId);
     }
   };
 
@@ -559,7 +571,10 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
                 </>
               )}
 
-              {layer.swipeEligible && (
+              {layer.swipeEligible &&
+                props.swipeSupported &&
+                layer.origin === "gee" &&
+                layer.capabilities.flat && (
                 <div className="inline-flex items-center overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface text-xs">
                   <button
                     type="button"

@@ -73,6 +73,24 @@ function seedLayers(): DerivedMapLayerInput[] {
       source: { bbox: BBOX, imageUrl: "data:image/png;base64,AA==", geeLayerId: "ndvi" },
     },
     {
+      id: "gee:ndvi2",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "NDVI B",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.7,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: 0, max: 1, unit: "NDVI", palette: ["#8c510a", "#1b6b4a"] } },
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,AA==", geeLayerId: "ndvi2" },
+    },
+    {
       id: "preview:s1",
       kind: "preview",
       group: "overlay",
@@ -176,19 +194,19 @@ test("up/down reorder buttons change store z-order", () => {
   fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
   fireEvent.click(rowButton(previewRow, "上移"));
   const order = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((layer) => layer.id);
-  assert.ok(order.indexOf("preview:s1") < order.indexOf("gee:ndvi"));
+  assert.ok(order.indexOf("preview:s1") < order.indexOf("gee:ndvi2"));
 });
 
 test("pin protects ephemeral layers from the clear sweep; remove fires the GEE callback", () => {
   const geeRemoveCalls: any[][] = [];
   const geeClearCalls: any[][] = [];
-  const previewClearCalls: any[][] = [];
+  const previewRemoveCalls: any[][] = [];
   const view = render(
     <GisLayerManagerPanel
       workspaceId="manual"
       onRemoveGeeLayer={(geeLayerId) => geeRemoveCalls.push([geeLayerId])}
       onClearUnpinnedGeeLayers={() => geeClearCalls.push([])}
-      onClearPinnedPreviews={() => previewClearCalls.push([])}
+      onRemovePinnedPreview={(sceneId) => previewRemoveCalls.push([sceneId])}
     />,
   );
   const geeRow = view.getByTestId("gis-layer-row-gee:ndvi");
@@ -198,18 +216,20 @@ test("pin protects ephemeral layers from the clear sweep; remove fires the GEE c
   fireEvent.click(
     view.getByTestId("gis-layer-manager").querySelector('button[aria-label*="清空"]') as HTMLElement,
   );
-  // Pinned GEE survives the sweep, so no GEE clear callback fires
-  assert.deepEqual(geeClearCalls, []);
+  // The sweep removes the unpinned gee:ndvi2 but the pinned gee:ndvi survives
+  assert.deepEqual(geeClearCalls, [[]]);
   assert.ok(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"], "pinned GEE must survive");
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi2"], undefined);
   assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["preview:s1"], undefined);
-  assert.deepEqual(previewClearCalls, [[]]);
+  // Only the unpinned preview ID is removed; pinned previews would survive
+  assert.deepEqual(previewRemoveCalls, [["s1"]]);
 
   // Unpinned GEE is removed by the next sweep and fires the GEE clear callback
   fireEvent.click(rowButton(view.getByTestId("gis-layer-row-gee:ndvi"), "取消固定"));
   fireEvent.click(
     view.getByTestId("gis-layer-manager").querySelector('button[aria-label*="清空"]') as HTMLElement,
   );
-  assert.deepEqual(geeClearCalls, [[]]);
+  assert.deepEqual(geeClearCalls, [[], []]);
   assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"], undefined);
 });
 
@@ -218,6 +238,7 @@ test("conditional swipe slots assign store slots and sync GEE swipe state", () =
   const view = render(
     <GisLayerManagerPanel
       workspaceId="manual"
+      swipeSupported
       onSwipeGeeChange={(patch) => swipeCalls.push([patch])}
     />,
   );
@@ -227,13 +248,13 @@ test("conditional swipe slots assign store slots and sync GEE swipe state", () =
   assert.equal(getMapLayerStoreSnapshot().workspaces.manual.swipe.leftLayerId, "gee:ndvi");
   assert.deepEqual(swipeCalls, [[{ enabled: false, leftLayerId: "ndvi", rightLayerId: null, positionPct: 50 }]]);
 
-  const previewRow = view.getByTestId("gis-layer-row-preview:s1");
+  const previewRow = view.getByTestId("gis-layer-row-gee:ndvi2");
   fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
   fireEvent.click(rowButton(previewRow, "卷帘 R"));
   const ws = getMapLayerStoreSnapshot().workspaces.manual;
   assert.equal(ws.swipe.enabled, true);
   assert.equal(ws.swipe.leftLayerId, "gee:ndvi");
-  assert.equal(ws.swipe.rightLayerId, "preview:s1");
+  assert.equal(ws.swipe.rightLayerId, "gee:ndvi2");
 });
 
 test("zoom-to-layer fires focusBounds for bbox-backed layers", () => {
@@ -277,4 +298,54 @@ test("remove button drops the store record and fires the GEE callback", () => {
   fireEvent.click(rowButton(geeRow, "移除"));
   assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"], undefined);
   assert.deepEqual(geeRemoveCalls, [["ndvi"]]);
+});
+
+test("mixed pinned+unpinned preview clear removes only unpinned preview IDs", () => {
+  resetMapLayerStoreForTest();
+  syncDerivedMapLayers("manual", [
+    {
+      id: "preview:s1",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Quicklook A",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: false,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "https://example.invalid/a.png", sceneId: "s1" },
+    },
+    {
+      id: "preview:s2",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Quicklook B",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox: BBOX, imageUrl: "https://example.invalid/b.png", sceneId: "s2" },
+    },
+  ]);
+  const removed: any[][] = [];
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" onRemovePinnedPreview={(sceneId) => removed.push([sceneId])} />,
+  );
+  fireEvent.click(view.getByTestId("gis-layer-manager").querySelector('button[aria-label*="清空"]') as HTMLElement);
+  assert.deepEqual(removed, [["s1"]]);
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["preview:s1"], undefined);
+  assert.ok(getMapLayerStoreSnapshot().workspaces.manual.layersById["preview:s2"], "pinned preview must survive");
 });

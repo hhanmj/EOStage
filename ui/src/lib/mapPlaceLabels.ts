@@ -1,18 +1,38 @@
-import { MAP_ANNOTATION_PROVIDERS } from "./mapAnnotationProviders.ts";
+import { MAP_ANNOTATION_PROVIDERS, type MapAnnotationProviderDefinition, type MapAnnotationProviderKey } from "./mapAnnotationProviders.ts";
 import { effectiveTiandituToken } from "./mapRuntimeCredentials.ts";
+
+export type PlaceLabelMode = "off" | "image" | "vector" | "terrain";
+export type ActivePlaceLabelMode = Exclude<PlaceLabelMode, "off">;
+
+const ANNOTATION_KEY_BY_MODE: Record<ActivePlaceLabelMode, MapAnnotationProviderKey> = {
+  image: "tiandituImageLabels",
+  vector: "tiandituVectorLabels",
+  terrain: "tiandituTerrainLabels",
+};
 
 const imageLabels = MAP_ANNOTATION_PROVIDERS.find((provider) => provider.key === "tiandituImageLabels")!;
 if (!imageLabels) throw new Error("TIANDITU_IMAGE_LABELS_REQUIRED");
 
 export const PLACE_NAME_LABELS_ATTRIBUTION = imageLabels.attribution;
 
-/** Use the same built-in Chinese WMTS labels in Leaflet and MapLibre. */
-export function placeNameLabelTiles(tiandituToken?: string | null): string[] {
-  const template = imageLabels.tile_url_template.replaceAll(
+export function placeNameLabelProvider(mode: ActivePlaceLabelMode = "image"): MapAnnotationProviderDefinition {
+  const key = ANNOTATION_KEY_BY_MODE[mode];
+  const provider = MAP_ANNOTATION_PROVIDERS.find((candidate) => candidate.key === key);
+  if (!provider) throw new Error(`TIANDITU_ANNOTATION_PROVIDER_REQUIRED:${key}`);
+  return provider;
+}
+
+/** Use the same built-in Chinese WMTS labels in Leaflet and MapLibre across cia/cva/cta. */
+export function placeNameLabelTiles(
+  tiandituToken?: string | null,
+  mode: ActivePlaceLabelMode = "image",
+): string[] {
+  const provider = placeNameLabelProvider(mode);
+  const template = provider.tile_url_template.replaceAll(
     "{token}",
     encodeURIComponent(effectiveTiandituToken(tiandituToken)),
   );
-  return imageLabels.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain));
+  return provider.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain));
 }
 
 /** Google Hybrid already embeds labels; every other basemap gets the Chinese reference layer. */

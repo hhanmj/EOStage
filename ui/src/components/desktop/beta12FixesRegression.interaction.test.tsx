@@ -642,4 +642,116 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     const resizeHandle = await waitFor(() => wb.getByTestId("agent-dock-resize-handle"));
     assert.ok(resizeHandle.querySelector('[data-testid="cds-split-pill-horizontal"]') !== null);
   });
+
+  await suite.test("Agent vertical and horizontal splitters tear down drag state cleanly on blur, lostpointercapture, pointercancel, and unmount", async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1280 });
+    try {
+      const base = createWorkbenchTestDesktopShellBridge();
+      const agent = {
+        sessionsList: async () => [
+          {
+            session_id: "sess-split-teardown",
+            title: "Splitter teardown",
+            created_at: "2026-10-01T00:00:00Z",
+            updated_at: "2026-10-01T00:00:00Z",
+            run_ids: [],
+          },
+        ],
+        sessionsCreate: async () => ({
+          session_id: "sess-split-teardown",
+          title: "Splitter teardown",
+          created_at: "2026-10-01T00:00:00Z",
+          updated_at: "2026-10-01T00:00:00Z",
+          run_ids: [],
+        }),
+        runsList: async () => [],
+        runsEvents: async () => [],
+        subscribeRunEvents: async () => () => {},
+      } as unknown as DesktopAgentBridge;
+      registerTestDesktopShellBridge({ ...base, agent });
+
+      const view = render(
+        <I18nProvider>
+          <DesktopAgentWorkbench openSessionId="sess-split-teardown" panelOpen={true} />
+        </I18nProvider>
+      );
+
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-panel-tab-results") !== null);
+      });
+      fireEvent.click(view.getByTestId("agent-panel-tab-results"));
+      fireEvent.click(view.getByTestId("agent-panel-tab-map"));
+      const dockHandle = await waitFor(() => view.getByTestId("agent-dock-resize-handle"));
+      const dockColumn = dockHandle.parentElement as HTMLElement;
+      dockColumn.getBoundingClientRect = () =>
+        ({ top: 0, left: 0, right: 600, bottom: 600, width: 600, height: 600, x: 0, y: 0, toJSON() {} } as DOMRect);
+
+      const verticalHandle = view.getAllByRole("separator").find(
+        (el) => el.getAttribute("aria-orientation") === "vertical"
+      ) as HTMLElement;
+      assert.ok(verticalHandle !== undefined, "vertical splitter must render");
+
+      const verticalPill = () => verticalHandle.querySelector(".cds-split-pill") as HTMLElement;
+      const dockPill = () => dockHandle.querySelector('[data-testid="cds-split-pill-horizontal"]') as HTMLElement;
+
+      // 1. Vertical splitter: blur, lostpointercapture, pointercancel
+      const beginVertical = () => {
+        fireEvent.pointerDown(verticalHandle, { button: 0, clientX: 500, pointerId: 11 });
+        assert.equal(document.body.style.cursor, "col-resize");
+        assert.equal(document.body.style.userSelect, "none");
+        assert.ok(verticalPill().className.includes("is-dragging"));
+      };
+      beginVertical();
+      window.dispatchEvent(new Event("blur"));
+      await waitFor(() => assert.equal(verticalPill().className.includes("is-dragging"), false));
+      assert.equal(document.body.style.cursor, "");
+      assert.equal(document.body.style.userSelect, "");
+
+      beginVertical();
+      verticalHandle.dispatchEvent(new Event("lostpointercapture"));
+      await waitFor(() => assert.equal(verticalPill().className.includes("is-dragging"), false));
+      assert.equal(document.body.style.cursor, "");
+      assert.equal(document.body.style.userSelect, "");
+
+      beginVertical();
+      window.dispatchEvent(new Event("pointercancel"));
+      await waitFor(() => assert.equal(verticalPill().className.includes("is-dragging"), false));
+      assert.equal(document.body.style.cursor, "");
+      assert.equal(document.body.style.userSelect, "");
+
+      // 2. Horizontal dock splitter: blur, lostpointercapture, pointercancel
+      const beginDock = () => {
+        fireEvent.pointerDown(dockHandle, { button: 0, clientY: 320, pointerId: 12 });
+        assert.equal(document.body.style.cursor, "row-resize");
+        assert.equal(document.body.style.userSelect, "none");
+        assert.ok(dockPill().className.includes("is-dragging"));
+      };
+      beginDock();
+      window.dispatchEvent(new Event("blur"));
+      await waitFor(() => assert.equal(dockPill().className.includes("is-dragging"), false));
+      assert.equal(document.body.style.cursor, "");
+      assert.equal(document.body.style.userSelect, "");
+
+      beginDock();
+      dockHandle.dispatchEvent(new Event("lostpointercapture"));
+      await waitFor(() => assert.equal(dockPill().className.includes("is-dragging"), false));
+      assert.equal(document.body.style.cursor, "");
+      assert.equal(document.body.style.userSelect, "");
+
+      beginDock();
+      window.dispatchEvent(new Event("pointercancel"));
+      await waitFor(() => assert.equal(dockPill().className.includes("is-dragging"), false));
+      assert.equal(document.body.style.cursor, "");
+      assert.equal(document.body.style.userSelect, "");
+
+      // 3. Unmount mid-drag cleans up body styles and listeners cleanly
+      beginDock();
+      view.unmount();
+      assert.equal(document.body.style.cursor, "");
+      assert.equal(document.body.style.userSelect, "");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevInnerWidth });
+    }
+  });
 });

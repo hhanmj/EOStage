@@ -795,7 +795,7 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
   );
 
   await suite.test(
-    "7. 多数据源合并去重、AOI 空间拦截、右竖排工具栏与三态底部数据坞 (collapsed / split / full) + 同步手动检索台",
+    "7. 多数据源合并去重、AOI 空间拦截、左下竖排工具栏与三态底部数据坞 (collapsed / split / full) + 同步手动检索台",
     async () => {
       installBridge({});
       let activeFilter: "all" | string = "all";
@@ -849,10 +849,11 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
         />
       );
 
-      // 收拢态：地图上方不再悬浮多数据源条，右侧采用单列竖排工具栏 (agent-map-vertical-toolbar)
+      // 收拢态：地图上方不再悬浮多数据源条，左下角采用单列竖排工具栏 (map-bottom-left-dock)
       assert.strictEqual(view.queryByTestId("agent-multi-batch-bar"), null);
-      const verticalToolbar = await waitFor(() => view.getByTestId("agent-map-vertical-toolbar"));
-      assert.ok(verticalToolbar.className.includes("flex-col"));
+      const verticalToolbar = await waitFor(() => view.getByTestId("map-bottom-left-dock"));
+      assert.ok(verticalToolbar.className.includes("flex-col-reverse"));
+      assert.ok(verticalToolbar.className.includes("bottom-11"));
       assert.ok(view.getByTestId("btn-agent-fit-bounds"));
 
       // 空间过滤生效：超出合肥 AOI 的 S2A_..._OUT_OF_AOI 已被过滤（25 - 1 = 24，总计 12 + 24 = 36）
