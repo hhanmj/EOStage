@@ -80,6 +80,8 @@ import {
 import {
   WorkbenchMap,
 } from "@/components/WorkbenchMap";
+import type { GlobeRuntime } from "@/components/WorkbenchGlobeMap";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { StatusStateCard } from "@/shell/components/StatusStateCard";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
@@ -214,7 +216,7 @@ import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import { extractBase64FromDataUrl } from "@/shell/api/vectorAoiImport";
 import {
   parseStoredModelSelection,
-  resolveModelSelection,
+  resolveEffectiveModelSelection,
 } from "@/shell/api/channelModels";
 import { setChannelHealth } from "@/shell/api/channelHealth";
 import { AgentComposer } from "./AgentComposer";
@@ -396,6 +398,15 @@ export interface DesktopAgentWorkbenchProps {
   onPointDraw?: (lat: number, lng: number) => void;
   mapLayerKey?: MapLayerKey;
   onMapLayerChange?: (key: MapLayerKey) => void;
+  mapGlobeMode?: boolean;
+  onMapGlobeModeChange?: (enabled: boolean) => void;
+  mapTerrainEnabled?: boolean;
+  onMapTerrainEnabledChange?: (enabled: boolean) => void;
+  mapPlaceLabelMode?: PlaceLabelMode;
+  onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  resizeSuspended?: boolean;
+  globeRuntimeLoader?: () => Promise<GlobeRuntime>;
+  globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
   tiandituToken?: string;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
   forcedSubscene?:
@@ -637,6 +648,15 @@ export function DesktopAgentWorkbench({
   onPointDraw,
   mapLayerKey = "arcgisSatellite",
   onMapLayerChange,
+  mapGlobeMode,
+  onMapGlobeModeChange,
+  mapTerrainEnabled,
+  onMapTerrainEnabledChange,
+  mapPlaceLabelMode,
+  onMapPlaceLabelModeChange,
+  resizeSuspended = false,
+  globeRuntimeLoader,
+  globeImageLoader,
   tiandituToken = "",
   onOpenTileDownloadWorkbench,
   forcedSubscene = null,
@@ -719,20 +739,20 @@ export function DesktopAgentWorkbench({
       return () => window.removeEventListener("resize", handleResize);
     }, [t]);
 
-  // While dragging, disable text selection across document
-  useEffect(() => {
-    if (!isDraggingSeparator) return;
-    const prevSelect = document.body.style.userSelect;
-    document.body.style.userSelect = "none";
-    return () => {
-      document.body.style.userSelect = prevSelect;
-    };
-  }, [isDraggingSeparator]);
+  const cleanupSeparatorDragRef = useRef<(() => void) | null>(null);
+  const cleanupDockSeparatorDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    cleanupSeparatorDragRef.current?.();
+    cleanupDockSeparatorDragRef.current?.();
+  }, []);
 
   const handleSeparatorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    cleanupSeparatorDragRef.current?.();
     const handle = e.currentTarget;
+    const pointerId = e.pointerId;
     const prevBodyCursor = typeof document !== "undefined" ? document.body.style.cursor : "";
     const prevBodyUserSelect = typeof document !== "undefined" ? document.body.style.userSelect : "";
     if (typeof document !== "undefined") {
@@ -740,7 +760,7 @@ export function DesktopAgentWorkbench({
       document.body.style.userSelect = "none";
     }
     try {
-      handle.setPointerCapture(e.pointerId);
+      handle.setPointerCapture(pointerId);
     } catch {
       // ignore
     }
@@ -753,6 +773,7 @@ export function DesktopAgentWorkbench({
       : (typeof document !== "undefined" ? (document.querySelector(`nav[aria-label='${t("shell.nav.main")}']`)?.clientWidth || 0) : 0);
 
     let latestDesired = currentW;
+    let cleanedUp = false;
 
     const onPointerMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
@@ -767,21 +788,30 @@ export function DesktopAgentWorkbench({
       }
     };
 
-    const onPointerUp = (ev: PointerEvent) => {
-      setIsDraggingSeparator(false);
+    const finishDrag = (updateState: boolean) => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (cleanupSeparatorDragRef.current === teardownOnUnmount) {
+        cleanupSeparatorDragRef.current = null;
+      }
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onDragEnd);
+      window.removeEventListener("pointercancel", onDragEnd);
+      window.removeEventListener("blur", onDragEnd);
+      handle.removeEventListener("lostpointercapture", onDragEnd);
       if (typeof document !== "undefined") {
         document.body.style.cursor = prevBodyCursor;
         document.body.style.userSelect = prevBodyUserSelect;
       }
       try {
-        handle.releasePointerCapture(ev.pointerId);
+        if (typeof handle.hasPointerCapture !== "function" || handle.hasPointerCapture(pointerId)) {
+          handle.releasePointerCapture(pointerId);
+        }
       } catch {
         // ignore
       }
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
-
+      if (!updateState) return;
+      setIsDraggingSeparator(false);
       if (latestDesired < 280) {
         // 拖动窄于 280px，释放时吸附关闭面板，重新打开恢复上次有效宽度
         setUserPanelWidth(currentW);
@@ -794,9 +824,15 @@ export function DesktopAgentWorkbench({
       }
     };
 
+    const onDragEnd = () => finishDrag(true);
+    const teardownOnUnmount = () => finishDrag(false);
+    cleanupSeparatorDragRef.current = teardownOnUnmount;
+
     window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("pointerup", onDragEnd);
+    window.addEventListener("pointercancel", onDragEnd);
+    window.addEventListener("blur", onDragEnd);
+    handle.addEventListener("lostpointercapture", onDragEnd);
   };
 
   const handleSeparatorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1116,6 +1152,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   // 4. 事件流与游标
   const [events, setEvents] = useState<AgentStreamEvent[]>([]);
+  const sessionHasImages = useMemo(() => events.some((event) => {
+    if (event.kind !== "message") return false;
+    const payload = event.payload as {
+      role?: unknown;
+      text?: unknown;
+      context?: { attachments?: Array<{ kind?: unknown }> };
+    };
+    if (payload.role !== "user") return false;
+    if (payload.context?.attachments?.some((attachment) => attachment.kind === "image") === true) {
+      return true;
+    }
+    return typeof payload.text === "string"
+      && payload.text.includes("[附带 ")
+      && payload.text.includes(" 张图片，历史轮次仅保留文字]");
+  }), [events]);
   const cursorRef = useRef<number>(0);
   const seenSearchCallIdsRef = useRef<Set<string>>(new Set());
 
@@ -2776,7 +2827,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           );
           if (terminalEvent) {
             const sessionKey = activeSessionId || "__global__";
-            const currentSel = resolveModelSelection(
+            const currentSel = resolveEffectiveModelSelection(
               channels,
               Object.prototype.hasOwnProperty.call(sessionModelSelections, sessionKey)
                 ? sessionModelSelections[sessionKey]
@@ -3645,11 +3696,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
         createdHere = true;
         createdSessionPendingSendRef.current = created.session_id;
         lastProcessedWorkspaceSeqRef.current = 0;
-        const draftSelection = resolveModelSelection(
+        const draftSelection = resolveEffectiveModelSelection(
           channels,
           Object.prototype.hasOwnProperty.call(sessionModelSelections, "__global__")
             ? sessionModelSelections["__global__"]
-            : (modelSelectionRef.current ?? readStoredModelSelection())
+            : (modelSelectionRef.current ?? readStoredModelSelection()),
+          { preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image") }
         );
         sessionModelSelections[created.session_id] = draftSelection;
         modelSelectionRef.current = draftSelection;
@@ -3737,7 +3789,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
           : null,
         null,
         null,
-        resolveModelSelection(channels, activeModelSelection)
+        resolveEffectiveModelSelection(channels, activeModelSelection, {
+          preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image"),
+        })
       );
       const sendContext =
         wireAttachments.length > 0
@@ -4559,9 +4613,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <WorkbenchMap
                   declutter
                   chrome="panel"
+                  resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator}
                   disableSceneHoverCard
                   verticalTopRightControls
                   topOverlayOffsetClass="top-3"
+                  stackPopoverTopClass="top-14"
                   fitScope="aoi-and-results"
                   lockViewportOnSceneChange={true}
                   popupTitleMode="display_name"
@@ -4620,6 +4676,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onPointDraw={onPointDraw || (() => {})}
                   layerKey={mapLayerKey}
                   onLayerChange={onMapLayerChange || (() => {})}
+                  globeToggleEnabled
+                  globeMode={mapGlobeMode}
+                  onGlobeModeChange={onMapGlobeModeChange}
+                  terrainEnabled={mapTerrainEnabled}
+                  onTerrainEnabledChange={onMapTerrainEnabledChange}
+                  placeLabelMode={mapPlaceLabelMode}
+                  onPlaceLabelModeChange={onMapPlaceLabelModeChange}
+                  globeRuntimeLoader={globeRuntimeLoader}
+                  globeImageLoader={globeImageLoader}
                   onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
                   swipeLeftLayer={swipeLeftLayer}
                   swipeRightLayer={swipeRightLayer}
@@ -4756,13 +4821,29 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     setDockSplitRatio(0.45);
                   }}
                   onPointerDown={(e) => {
+                    if (e.button !== 0) return;
                     const container = splitContainerColumnRef.current;
                     if (!container) return;
                     e.preventDefault();
                     const rect = container.getBoundingClientRect();
                     if (rect.height <= 0) return;
+                    cleanupDockSeparatorDragRef.current?.();
+                    const handle = e.currentTarget;
+                    const pointerId = e.pointerId;
+                    const prevBodyCursor = typeof document !== "undefined" ? document.body.style.cursor : "";
+                    const prevBodyUserSelect = typeof document !== "undefined" ? document.body.style.userSelect : "";
+                    if (typeof document !== "undefined") {
+                      document.body.style.cursor = "row-resize";
+                      document.body.style.userSelect = "none";
+                    }
+                    try {
+                      handle.setPointerCapture(pointerId);
+                    } catch {
+                      // ignore
+                    }
                     setIsDraggingDockSeparator(true);
                     let latestRatio = dockSplitRatio;
+                    let cleanedUp = false;
                     const onMove = (ev: PointerEvent) => {
                       const nextRatio = Math.max(
                         0,
@@ -4771,19 +4852,43 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       latestRatio = nextRatio;
                       setDockSplitRatio(nextRatio);
                     };
-                    const onUp = () => {
+                    const finishDrag = (updateState: boolean) => {
+                      if (cleanedUp) return;
+                      cleanedUp = true;
+                      if (cleanupDockSeparatorDragRef.current === teardownOnUnmount) {
+                        cleanupDockSeparatorDragRef.current = null;
+                      }
                       window.removeEventListener("pointermove", onMove);
-                      window.removeEventListener("pointerup", onUp);
-                      window.removeEventListener("pointercancel", onUp);
+                      window.removeEventListener("pointerup", onDragEnd);
+                      window.removeEventListener("pointercancel", onDragEnd);
+                      window.removeEventListener("blur", onDragEnd);
+                      handle.removeEventListener("lostpointercapture", onDragEnd);
+                      if (typeof document !== "undefined") {
+                        document.body.style.cursor = prevBodyCursor;
+                        document.body.style.userSelect = prevBodyUserSelect;
+                      }
+                      try {
+                        if (typeof handle.hasPointerCapture !== "function" || handle.hasPointerCapture(pointerId)) {
+                          handle.releasePointerCapture(pointerId);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                      if (!updateState) return;
                       setIsDraggingDockSeparator(false);
                       if (latestRatio < 0.16) {
                         setDockMode("collapsed");
                         setDockSplitRatio(0.45);
                       }
                     };
+                    const onDragEnd = () => finishDrag(true);
+                    const teardownOnUnmount = () => finishDrag(false);
+                    cleanupDockSeparatorDragRef.current = teardownOnUnmount;
                     window.addEventListener("pointermove", onMove);
-                    window.addEventListener("pointerup", onUp);
-                    window.addEventListener("pointercancel", onUp);
+                    window.addEventListener("pointerup", onDragEnd);
+                    window.addEventListener("pointercancel", onDragEnd);
+                    window.addEventListener("blur", onDragEnd);
+                    handle.addEventListener("lostpointercapture", onDragEnd);
                   }}
                   className="group relative z-[750] flex h-2 w-full shrink-0 cursor-row-resize items-center justify-center outline-none select-none focus-visible:ring-1 focus-visible:ring-sp-accent"
                 >
@@ -5267,6 +5372,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     isRunning={Boolean(activeRunId)}
                     onStop={handleCancelRun}
                     attachments={composerAttachments}
+                    sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}
@@ -6470,6 +6576,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onStop={handleCancelRun}
                     allowSendWhileBusy
                     attachments={composerAttachments}
+                    sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}

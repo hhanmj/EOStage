@@ -45,6 +45,8 @@ import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGroupi
 import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
+import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { useI18n } from "@/i18n";
 import type {
   RequiredRuntimeComponentId,
@@ -347,6 +349,15 @@ export interface ManualWorkbenchProps {
   focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
   insarMapStageNonce?: number;
   insarMapBinding?: InsarMapOverlayBinding | null;
+  /** True only while a splitter owns the pointer; map framebuffer resizing waits for release. */
+  resizeSuspended?: boolean;
+  /** Shared map display preferences synced with Agent view (strictly UI/display only, never data/results). */
+  mapGlobeMode?: boolean;
+  onMapGlobeModeChange?: (enabled: boolean) => void;
+  mapTerrainEnabled?: boolean;
+  onMapTerrainEnabledChange?: (enabled: boolean) => void;
+  mapPlaceLabelMode?: PlaceLabelMode;
+  onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
 }
 
 export function ManualWorkbench({
@@ -501,6 +512,13 @@ export function ManualWorkbench({
   focusBoundsRequest = null,
   insarMapStageNonce = 0,
   insarMapBinding = null,
+  resizeSuspended = false,
+  mapGlobeMode,
+  onMapGlobeModeChange,
+  mapTerrainEnabled,
+  onMapTerrainEnabledChange,
+  mapPlaceLabelMode,
+  onMapPlaceLabelModeChange,
 }: ManualWorkbenchProps) {
   const { t, locale } = useI18n();
   const L = WORKBENCH_LOCALE_TEXT[locale];
@@ -776,10 +794,21 @@ export function ManualWorkbench({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [panelMode]);
 
+  const cleanupSplitterDragRef = React.useRef<(() => void) | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      cleanupSplitterDragRef.current?.();
+    };
+  }, []);
+
   const startSplitterDrag = useCallback((event: React.PointerEvent<HTMLDivElement>, splitter: ManualColumnSplitter) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    cleanupSplitterDragRef.current?.();
+
     const handle = event.currentTarget;
+    const pointerId = event.pointerId;
     const prevBodyCursor = typeof document !== "undefined" ? document.body.style.cursor : "";
     const prevBodyUserSelect = typeof document !== "undefined" ? document.body.style.userSelect : "";
     if (typeof document !== "undefined") {
@@ -787,7 +816,7 @@ export function ManualWorkbench({
       document.body.style.userSelect = "none";
     }
     try {
-      handle.setPointerCapture(event.pointerId);
+      handle.setPointerCapture(pointerId);
     } catch {
       // Pointer capture is an enhancement; window listeners still track the drag.
     }
@@ -796,35 +825,60 @@ export function ManualWorkbench({
     const initialState = columns;
     let latestState = initialState;
     let rafId: number | null = null;
+    let cleanedUp = false;
+
     const onPointerMove = (nextEvent: PointerEvent) => {
       const deltaX = nextEvent.clientX - startX;
       if (rafId !== null) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
+        rafId = null;
         const next = resizeManualColumns(initialState, splitter, deltaX, containerWidth);
         latestState = next;
         setColumns(next);
       });
     };
-    const onPointerUp = (nextEvent: PointerEvent) => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
+
+    const finishDrag = (updateState: boolean) => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (cleanupSplitterDragRef.current === teardownOnUnmount) {
+        cleanupSplitterDragRef.current = null;
+      }
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("pointerup", onDragEnd);
+      window.removeEventListener("pointercancel", onDragEnd);
+      window.removeEventListener("blur", onDragEnd);
+      handle.removeEventListener("lostpointercapture", onDragEnd);
       if (typeof document !== "undefined") {
         document.body.style.cursor = prevBodyCursor;
         document.body.style.userSelect = prevBodyUserSelect;
       }
       try {
-        handle.releasePointerCapture(nextEvent.pointerId);
+        if (typeof handle.hasPointerCapture !== "function" || handle.hasPointerCapture(pointerId)) {
+          handle.releasePointerCapture(pointerId);
+        }
       } catch {
         // The pointer may already have been released.
       }
-      setDraggingSplitter(null);
-      writeManualColumnState(latestState);
+      if (updateState) {
+        setDraggingSplitter(null);
+        writeManualColumnState(latestState);
+      }
     };
+
+    const onDragEnd = () => finishDrag(true);
+    const teardownOnUnmount = () => finishDrag(false);
+    cleanupSplitterDragRef.current = teardownOnUnmount;
+
     window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("pointerup", onDragEnd);
+    window.addEventListener("pointercancel", onDragEnd);
+    window.addEventListener("blur", onDragEnd);
+    handle.addEventListener("lostpointercapture", onDragEnd);
   }, [columns, containerWidth]);
 
   const resizeSplitterWithKeyboard = useCallback((event: React.KeyboardEvent<HTMLDivElement>, splitter: ManualColumnSplitter) => {
@@ -1338,6 +1392,7 @@ export function ManualWorkbench({
     <WorkbenchMap
       declutter
       chrome="panel"
+      resizeSuspended={resizeSuspended || Boolean(draggingSplitter)}
       disableSceneHoverCard
       fitScope="aoi"
       lockViewportOnSceneChange={true}
@@ -1392,6 +1447,13 @@ export function ManualWorkbench({
       layerKey={mapLayerKey}
       onLayerChange={onLayerChange}
       tiandituToken={tiandituToken}
+      globeToggleEnabled
+      globeMode={mapGlobeMode}
+      onGlobeModeChange={onMapGlobeModeChange}
+      terrainEnabled={mapTerrainEnabled}
+      onTerrainEnabledChange={onMapTerrainEnabledChange}
+      placeLabelMode={mapPlaceLabelMode}
+      onPlaceLabelModeChange={onMapPlaceLabelModeChange}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
       focusBoundsRequest={focusBoundsRequest}
       insarMapBinding={insarMapBinding}
@@ -1498,6 +1560,9 @@ export function ManualWorkbench({
       data-results-collapsed={columnLayout.collapsed.results}
       className="relative flex h-full w-full overflow-hidden bg-sp-canvas"
       style={{ width: layoutWidth }}
+      onTransitionEnd={(event) => {
+        if (event.propertyName === "width") notifyMapResizeSettled();
+      }}
     >
       {/* 1. 检索栏（左）：默认 320px，可收起为 36px 竖条 */}
       <ManualConditionsPanel
@@ -1506,6 +1571,7 @@ export function ManualWorkbench({
         onCollapsedChange={(collapsed) => collapsed ? collapseColumn("search") : expandColumn("search")}
         expandedColumnCount={expandedColumnCount}
         width={columnLayout.widths.search}
+        widthTransition={!draggingSplitter}
         focusCondition={focusedCondition}
         conditionsChanged={conditionsChanged}
         scientificMode={scientificMode}
@@ -1667,7 +1733,10 @@ export function ManualWorkbench({
         aria-label={t("mapWorkbench.results.title")}
         data-column="results"
         data-collapsed="false"
-        className="min-w-0 shrink-0 h-full flex flex-col bg-sp-canvas overflow-hidden min-h-0"
+        className={cn(
+          "min-w-0 shrink-0 h-full flex flex-col bg-sp-canvas overflow-hidden min-h-0",
+          !draggingSplitter && "transition-[width] duration-[300ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        )}
         style={{ width: columnLayout.widths.results }}
       >
         {/* 顶部统计与操作条 (.sumbar — EOStage 42px 紧凑工具栏，窄屏允许温和换行不裁切核心操作) */}
@@ -2478,7 +2547,7 @@ export function ManualWorkbench({
                             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
                           )}
                           <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
-                          <span className="font-semibold text-sp-text truncate">{stack.label}</span>
+                          <span className="whitespace-nowrap font-semibold text-sp-text" title={stack.label}>{stack.label}</span>
                           <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
                             {stack.confirmed
                               ? t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })

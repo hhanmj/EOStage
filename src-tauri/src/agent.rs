@@ -4530,7 +4530,6 @@ pub struct AgentHostState {
     /// shared with model routing so logout/catalog refresh can invalidate both.
     guest_token: std::sync::Arc<std::sync::Mutex<Option<crate::eostage_account::GuestToken>>>,
     guest_free_models: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
-    guest_allowlist_invalidated: std::sync::Arc<std::sync::Mutex<bool>>,
     guest_cache_callbacks: std::sync::Arc<std::sync::Mutex<Vec<GuestCacheCallback>>>,
     search_sync_registered: std::sync::atomic::AtomicBool,
 }
@@ -4546,7 +4545,6 @@ impl AgentHostState {
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         }
@@ -4613,9 +4611,6 @@ impl AgentHostState {
                 client_cache: std::sync::Mutex::new(None),
                 guest_token: std::sync::Arc::clone(&self.guest_token),
                 guest_free_models: std::sync::Arc::clone(&self.guest_free_models),
-                guest_allowlist_invalidated: std::sync::Arc::clone(
-                    &self.guest_allowlist_invalidated,
-                ),
                 guest_cache_callbacks: std::sync::Arc::clone(&self.guest_cache_callbacks),
             },
         )
@@ -4652,19 +4647,11 @@ impl AgentHostState {
     pub fn channels_get(&self) -> Result<Vec<AgentChannelView>, HostError> {
         let channels = self.channels()?;
         let default = channels.default_id().map_err(channel_error)?;
-        let guest_allowlist_invalidated = self
-            .guest_allowlist_invalidated
+        let live_guest_models = self
+            .guest_free_models
             .lock()
-            .map(|invalidated| *invalidated)
-            .unwrap_or(true);
-        let live_guest_models = if guest_allowlist_invalidated {
-            None
-        } else {
-            self.guest_free_models
-                .lock()
-                .ok()
-                .and_then(|models| models.clone())
-        };
+            .ok()
+            .and_then(|models| models.clone());
         Ok(channels
             .list(&DesktopKeys)
             .map_err(channel_error)?
@@ -4718,7 +4705,6 @@ impl AgentHostState {
         }
         publish_guest_free_models(
             &self.guest_free_models,
-            &self.guest_allowlist_invalidated,
             &self.guest_cache_callbacks,
             free_models,
         );
@@ -4731,8 +4717,8 @@ impl AgentHostState {
         if let Ok(mut token) = self.guest_token.lock() {
             *token = None;
         }
-        if let Ok(mut invalidated) = self.guest_allowlist_invalidated.lock() {
-            *invalidated = true;
+        if let Ok(mut models) = self.guest_free_models.lock() {
+            *models = None;
         }
     }
 
@@ -5660,37 +5646,25 @@ pub struct DesktopModels {
     /// are scoped to this desktop model source and refreshed near expiry.
     guest_token: std::sync::Arc<std::sync::Mutex<Option<crate::eostage_account::GuestToken>>>,
     guest_free_models: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
-    guest_allowlist_invalidated: std::sync::Arc<std::sync::Mutex<bool>>,
     guest_cache_callbacks: std::sync::Arc<std::sync::Mutex<Vec<GuestCacheCallback>>>,
 }
 
 fn publish_guest_free_models(
     cache: &std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
-    invalidated: &std::sync::Arc<std::sync::Mutex<bool>>,
     callbacks: &std::sync::Arc<std::sync::Mutex<Vec<GuestCacheCallback>>>,
     free_models: Vec<String>,
 ) {
     let changed = match cache.lock() {
         Ok(mut slot) => {
-            let same_models = slot.as_ref().is_some_and(|published| {
-                let published_set: std::collections::HashSet<&str> =
-                    published.iter().map(String::as_str).collect();
-                let next_set: std::collections::HashSet<&str> =
-                    free_models.iter().map(String::as_str).collect();
-                published.len() == free_models.len() && published_set == next_set
-            });
-            if same_models {
+            if slot.as_ref() == Some(&free_models) {
                 false
             } else {
                 *slot = Some(free_models);
                 true
             }
         }
-        Err(_) => return,
+        Err(_) => false,
     };
-    if let Ok(mut slot) = invalidated.lock() {
-        *slot = false;
-    }
     if !changed {
         return;
     }
@@ -5915,7 +5889,6 @@ impl DesktopModels {
                 };
                 publish_guest_free_models(
                     &self.guest_free_models,
-                    &self.guest_allowlist_invalidated,
                     &self.guest_cache_callbacks,
                     token.free_models().to_vec(),
                 );
@@ -6329,7 +6302,6 @@ mod tests {
             client_cache: std::sync::Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks,
         }
     }
@@ -6730,21 +6702,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn test_guest_token(model_ids: &[&str]) -> crate::eostage_account::GuestToken {
-        crate::eostage_account::GuestToken::with_free_models(
-            "eos_guest_test",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64
-                + 3600,
-            model_ids.iter().map(|id| (*id).to_owned()).collect(),
-        )
-    }
+    #[test]
+    fn logged_out_stale_free_flag_uses_live_guest_allowlist_and_vision_fallback() {
+        use insar_agent_model::Message;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
 
-    fn test_root(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "sceneport-{label}-{}-{}",
+            "sceneport-guest-live-allowlist-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -6753,12 +6718,73 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[test]
-    fn logged_out_stale_free_flag_uses_live_guest_allowlist_and_vision_fallback() {
-        let root = test_root("guest-live-allowlist");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let len = stream.read(&mut chunk).unwrap();
+                    assert!(len > 0);
+                    raw.extend_from_slice(&chunk[..len]);
+                    if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let len = stream.read(&mut chunk).unwrap();
+                    assert!(len > 0);
+                    raw.extend_from_slice(&chunk[..len]);
+                }
+                let body = if attempt == 0 {
+                    let expires_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        + 300;
+                    json!({
+                        "nonce": "live-allowlist-nonce",
+                        "difficulty": 0,
+                        "expires_at": expires_at,
+                        "sig": "signed-pow-challenge",
+                    })
+                    .to_string()
+                } else {
+                    let expires_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        + 3600;
+                    json!({
+                        "guest_token": "eos_guest_live_allowlist",
+                        "expires_at": expires_at,
+                        "free_models": ["live-text", "live-vision"],
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
         let store = ChannelStore::new(root.join("agent"));
         store
             .save(
@@ -6766,7 +6792,7 @@ mod tests {
                     id: crate::eostage_account::OFFICIAL_CHANNEL_ID.into(),
                     display_name: None,
                     protocol: "chat_completions".into(),
-                    base_url: "http://127.0.0.1:9/v1".into(),
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
                     model: "paid-model".into(),
                     reasoning_mode: ReasoningMode::ProviderDefault,
                     reasoning_switch_unsupported: false,
@@ -6805,7 +6831,11 @@ mod tests {
             .set_default(crate::eostage_account::OFFICIAL_CHANNEL_ID)
             .unwrap();
         let models = test_desktop_models(&root);
-        *models.guest_token.lock().unwrap() = Some(test_guest_token(&["live-text", "live-vision"]));
+        let guest_client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
         let opened = models
             .open_internal_with_auth(
                 None,
@@ -6815,7 +6845,7 @@ mod tests {
                     reasoning_level: None,
                 }),
                 |_| Ok(None),
-                || panic!("valid cached guest token must be reused"),
+                || crate::eostage_account::acquire_guest_token_with(&root, &origin, &guest_client),
                 Arc::new(|| {}),
             )
             .unwrap();
@@ -6824,6 +6854,16 @@ mod tests {
             models.guest_free_models.lock().unwrap().as_deref(),
             Some(&["live-text".to_owned(), "live-vision".to_owned()][..])
         );
+        let default_open = models
+            .open_internal_with_auth(
+                None,
+                None,
+                |_| Ok(None),
+                || panic!("valid cached guest token must be reused"),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+        assert_eq!(default_open.route, "chat_completions/live-text");
         let image_open = models
             .open_internal_with_auth_and_attachments(
                 Some("guest-image-session"),
@@ -6839,15 +6879,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(image_open.route, "chat_completions/live-vision");
+        let body = image_open
+            .model
+            .request_body(
+                &[Message {
+                    role: "user".into(),
+                    content: r#"{"text":"你好，你能看见图片吗","images":[{"mime_type":"image/png","data_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nKsAAAAASUVORK5CYII="}]}"#.into(),
+                }],
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(body["model"], "live-vision");
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn logged_out_paid_model_coerces_to_live_free_model_before_proxy_network() {
-        let root = test_root("guest-paid");
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-paid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
         seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
         let models = test_desktop_models(&root);
-        *models.guest_token.lock().unwrap() = Some(test_guest_token(&["free-model"]));
         let opened = models
             .open_internal_with_auth(
                 None,
@@ -6857,7 +6918,17 @@ mod tests {
                     reasoning_level: None,
                 }),
                 |_| Ok(None),
-                || panic!("valid cached guest token must be reused"),
+                || {
+                    Ok(crate::eostage_account::GuestToken::with_free_models(
+                        "eos_guest_test",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs() as i64
+                            + 3600,
+                        vec!["free-model".into()],
+                    ))
+                },
                 Arc::new(|| {}),
             )
             .unwrap();
@@ -6867,7 +6938,16 @@ mod tests {
 
     #[test]
     fn logged_out_empty_catalog_uses_live_free_id_without_hardcoded_fallback() {
-        let root = test_root("guest-empty-catalog");
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-empty-catalog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
         let store = ChannelStore::new(root.join("agent"));
         store
             .save(
@@ -6889,13 +6969,22 @@ mod tests {
             .set_default(crate::eostage_account::OFFICIAL_CHANNEL_ID)
             .unwrap();
         let models = test_desktop_models(&root);
-        *models.guest_token.lock().unwrap() = Some(test_guest_token(&["live-only"]));
         let opened = models
             .open_internal_with_auth(
                 None,
                 None,
                 |_| Ok(None),
-                || panic!("valid cached guest token must be reused"),
+                || {
+                    Ok(crate::eostage_account::GuestToken::with_free_models(
+                        "eos_guest_test",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs() as i64
+                            + 3600,
+                        vec!["live-only".into()],
+                    ))
+                },
                 Arc::new(|| {}),
             )
             .unwrap();
@@ -6905,16 +6994,34 @@ mod tests {
 
     #[test]
     fn logged_out_image_turn_without_vision_free_model_fails_closed() {
-        let root = test_root("guest-no-vision");
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-no-vision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
         seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
         let models = test_desktop_models(&root);
-        *models.guest_token.lock().unwrap() = Some(test_guest_token(&["free-model"]));
         let error = models
             .open_internal_with_auth_and_attachments(
                 None,
                 None,
                 |_| Ok(None),
-                || panic!("valid cached guest token must be reused"),
+                || {
+                    Ok(crate::eostage_account::GuestToken::with_free_models(
+                        "eos_guest_test",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs() as i64
+                            + 3600,
+                        vec!["free-model".into()],
+                    ))
+                },
                 Arc::new(|| {}),
                 true,
             )
@@ -6926,7 +7033,16 @@ mod tests {
 
     #[test]
     fn logged_out_empty_live_allowlist_fails_closed() {
-        let root = test_root("guest-empty-allowlist");
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-empty-allowlist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
         seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
         let models = test_desktop_models(&root);
         let error = models
@@ -6934,7 +7050,17 @@ mod tests {
                 None,
                 None,
                 |_| Ok(None),
-                || Ok(test_guest_token(&[])),
+                || {
+                    Ok(crate::eostage_account::GuestToken::with_free_models(
+                        "eos_guest_test",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs() as i64
+                            + 3600,
+                        Vec::new(),
+                    ))
+                },
                 Arc::new(|| {}),
             )
             .err()
@@ -6945,7 +7071,16 @@ mod tests {
 
     #[test]
     fn logged_in_disabled_official_model_is_still_rejected() {
-        let root = test_root("guest-disabled-logged-in");
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-disabled-logged-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
         seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
         save_disabled_items_at(
             &root,
@@ -6969,7 +7104,7 @@ mod tests {
                 Arc::new(|| {}),
             )
             .err()
-            .expect("disabled model must fail closed");
+            .expect("guest request must fail closed");
         assert_eq!(error.code(), "AGENT_MODEL_UNAVAILABLE");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6988,14 +7123,30 @@ mod tests {
     }
 
     fn seed_host_guest_cache(state: &AgentHostState) {
-        *state.guest_token.lock().unwrap() = Some(test_guest_token(&["free-model"]));
+        *state.guest_token.lock().unwrap() =
+            Some(crate::eostage_account::GuestToken::with_free_models(
+                "eos_guest_test",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    + 3600,
+                vec!["free-model".into()],
+            ));
         *state.guest_free_models.lock().unwrap() = Some(vec!["free-model".into()]);
-        *state.guest_allowlist_invalidated.lock().unwrap() = false;
     }
 
     #[test]
-    fn logout_cache_invalidation_clears_token_and_marks_allowlist_invalid() {
-        let root = test_root("guest-logout-cache");
+    fn logout_cache_invalidation_clears_token_and_live_allowlist() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-logout-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
         let state = test_host_state(&root);
         seed_host_guest_cache(&state);
         crate::eostage_account::clear_logged_out_account_state(
@@ -7004,58 +7155,26 @@ mod tests {
             &SessionKeys::default(),
         );
         assert!(state.guest_token.lock().unwrap().is_none());
-        assert_eq!(
-            state.guest_free_models.lock().unwrap().as_deref(),
-            Some(&["free-model".to_owned()][..])
-        );
-        assert!(*state.guest_allowlist_invalidated.lock().unwrap());
+        assert!(state.guest_free_models.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn catalog_refresh_invalidation_marks_authoritative_guest_cache_invalid() {
-        let root = test_root("guest-refresh-cache");
+    fn catalog_refresh_invalidation_clears_token_authoritative_guest_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-refresh-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
         let state = test_host_state(&root);
         seed_host_guest_cache(&state);
         crate::eostage_account::invalidate_guest_cache_after_catalog_refresh(&state);
         assert!(state.guest_token.lock().unwrap().is_none());
-        assert_eq!(
-            state.guest_free_models.lock().unwrap().as_deref(),
-            Some(&["free-model".to_owned()][..])
-        );
-        assert!(*state.guest_allowlist_invalidated.lock().unwrap());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn guest_allowlist_same_refresh_and_reorder_do_not_notify() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let root = test_root("guest-allowlist-set-notify");
-        let state = test_host_state(&root);
-        let notifications = Arc::new(AtomicUsize::new(0));
-        let callback_notifications = Arc::clone(&notifications);
-        state
-            .guest_cache_callbacks
-            .lock()
-            .unwrap()
-            .push(Arc::new(move || {
-                callback_notifications.fetch_add(1, Ordering::SeqCst);
-            }));
-
-        state.cache_guest_token(test_guest_token(&["free-a", "free-b"]));
-        assert_eq!(notifications.load(Ordering::SeqCst), 1);
-        state.invalidate_guest_cache();
-        assert!(*state.guest_allowlist_invalidated.lock().unwrap());
-        state.cache_guest_token(test_guest_token(&["free-a", "free-b"]));
-        assert_eq!(notifications.load(Ordering::SeqCst), 1);
-        assert!(!*state.guest_allowlist_invalidated.lock().unwrap());
-
-        state.cache_guest_token(test_guest_token(&["free-b", "free-a"]));
-        assert_eq!(notifications.load(Ordering::SeqCst), 1);
-        state.invalidate_guest_cache();
-        state.cache_guest_token(test_guest_token(&["free-a", "free-b"]));
-        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        assert!(state.guest_free_models.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7063,7 +7182,16 @@ mod tests {
     fn guest_token_allowlist_update_notifies_only_when_changed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let root = test_root("guest-allowlist-notify");
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-allowlist-notify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
         let store = ChannelStore::new(root.join("agent"));
         store
             .save(
@@ -7075,15 +7203,20 @@ mod tests {
                     model: "free-a".into(),
                     reasoning_mode: ReasoningMode::ProviderDefault,
                     reasoning_switch_unsupported: false,
-                    models: vec!["free-a", "free-b"]
-                        .into_iter()
-                        .map(|id| ChannelModel {
-                            id: id.into(),
+                    models: vec![
+                        ChannelModel {
+                            id: "free-a".into(),
                             is_free: Some(true),
                             input_types: vec!["text".into()],
                             ..ChannelModel::default()
-                        })
-                        .collect(),
+                        },
+                        ChannelModel {
+                            id: "free-b".into(),
+                            is_free: Some(true),
+                            input_types: vec!["text".into()],
+                            ..ChannelModel::default()
+                        },
+                    ],
                 },
                 None,
                 &NoKeys,
@@ -7099,7 +7232,18 @@ mod tests {
         })
             as GuestCacheCallback]));
         let models = test_desktop_models_with_callbacks(&root, callbacks);
-        *models.guest_token.lock().unwrap() = Some(test_guest_token(&["free-a"]));
+        let token_for = |model: &str| {
+            crate::eostage_account::GuestToken::with_free_models(
+                "eos_guest_test",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    + 3600,
+                vec![model.into()],
+            )
+        };
+        *models.guest_token.lock().unwrap() = Some(token_for("free-a"));
         let first = models
             .open_internal_with_auth(
                 None,
@@ -7121,7 +7265,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
-        *models.guest_token.lock().unwrap() = Some(test_guest_token(&["free-b"]));
+        *models.guest_token.lock().unwrap() = Some(token_for("free-b"));
         let updated = models
             .open_internal_with_auth(
                 None,
@@ -7142,7 +7286,16 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let root = test_root("guest-refresh-authority");
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-refresh-authority-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -7801,7 +7954,6 @@ data: [DONE]
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };
@@ -7876,7 +8028,6 @@ data: [DONE]
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };
@@ -7929,7 +8080,6 @@ data: [DONE]
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };

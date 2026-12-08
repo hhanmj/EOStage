@@ -165,6 +165,36 @@ test("splitters support keyboard resize, persisted widths, and double-click rese
   assert.equal(resultSplitter.getAttribute("aria-valuenow"), "440");
 });
 
+test("same-frame header stays compact at the default results width and row sizes match the checked total", () => {
+  const scenes = [1, 2].map((index) => ({
+    scene_id: `s1-group-${index}`,
+    file_name: `S1A_GROUP_${index}.SAFE`,
+    platform: "Sentinel-1A",
+    dataset: "science.sentinel-1.standard.v1",
+    provider: "ASF",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV+VH",
+    acquisition_datetime: `2024-04-0${index + 7}T10:01:32Z`,
+    absolute_orbit: null,
+    relative_orbit: 40,
+    path: 40,
+    frame: 102,
+    orbit_direction: "ascending",
+    file_size_remote: index * 1024 ** 3,
+    has_url: true,
+  })) as ManualWorkbenchProps["scenes"];
+  const view = render(<Harness scenes={scenes} resultTotalCount={2} checkedSceneIds={new Set(scenes.map((scene) => scene.scene_id))} />);
+  fireEvent.click(view.getByTestId("toggle-sar-stack-grouping"));
+  const group = view.container.querySelector('[data-testid^="sar-stack-group-"]') as HTMLElement;
+  assert.ok(group);
+  assert.ok(group.textContent?.includes("ASC · P40 · F102"));
+  assert.ok(group.textContent?.includes("2 景"));
+  assert.ok(view.getByText("1.0 GB"));
+  assert.ok(view.getByText("2.0 GB"));
+  assert.ok(view.getByText("已勾选 2（3.0 GB）"));
+});
+
 test("condition tags focus their group, remove only the draft filter, and mark changed conditions", async () => {
   const view = render(<Harness />);
   const tag = view.getByRole("button", { name: "ASCENDING", exact: true });
@@ -442,8 +472,11 @@ test("B5/B6/B8: basemap loading pill sits above bottom-left coordinates and sour
   const view = render(<SourceSwitchHarness />);
   const statusPill = view.container.querySelector('[role="status"][data-map-status]') as HTMLElement | null;
   assert.ok(statusPill, "basemap loading status pill renders initially");
-  assert.equal(statusPill.className.includes("bottom-11"), true, "basemap status pill sits above bottom-left coordinates");
-  assert.equal(statusPill.className.includes("top-3"), false, "basemap status pill never blocks top-left toolbar");
+  const bottomLeftDock = view.getByTestId("map-bottom-left-dock");
+  assert.equal(bottomLeftDock.contains(statusPill), true, "basemap status joins the bottom-left stack");
+  assert.equal(bottomLeftDock.className.includes("bottom-11"), true, "basemap stack sits above bottom-left coordinates");
+  assert.equal(bottomLeftDock.className.includes("flex-col-reverse"), true);
+  assert.equal(bottomLeftDock.className.includes("top-3"), false, "basemap status pill never blocks the top-left toolbar");
 
   assert.ok(view.getByTestId("btn-toggle-geodata-raster-overlay"));
   assert.ok(view.getByText("GEE：共检索匹配 20 项"));
@@ -1552,3 +1585,43 @@ test("Issue #2 stack grouping renders icon-only expand/collapse-all button in qu
   singleGroupView.unmount();
 });
 
+test("splitter drag cleans up body cursor, userSelect, and listeners on blur, lostpointercapture, pointercancel, and unmount", async () => {
+  const view = render(<Harness />);
+  const splitter = view.getByRole("separator", { name: "调整检索与地图宽度" });
+  const initialValue = Number(splitter.getAttribute("aria-valuenow"));
+
+  const beginDrag = () => {
+    fireEvent.pointerDown(splitter, { button: 0, clientX: 320, pointerId: 1 });
+    assert.equal(document.body.style.cursor, "col-resize");
+    assert.equal(document.body.style.userSelect, "none");
+  };
+
+  // 1. window blur aborts drag cleanly and detaches pointermove
+  beginDrag();
+  act(() => { window.dispatchEvent(new Event("blur")); });
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+  act(() => { window.dispatchEvent(new window.MouseEvent("pointermove", { clientX: 400 })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  assert.equal(Number(splitter.getAttribute("aria-valuenow")), initialValue);
+
+  // 2. lostpointercapture on handle aborts drag cleanly
+  beginDrag();
+  act(() => { splitter.dispatchEvent(new Event("lostpointercapture")); });
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+
+  // 3. pointercancel on window aborts drag cleanly
+  beginDrag();
+  act(() => { window.dispatchEvent(new Event("pointercancel")); });
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+
+  // 4. component unmount mid-drag restores body styles and detaches window listeners
+  beginDrag();
+  view.unmount();
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+  act(() => { window.dispatchEvent(new window.MouseEvent("pointermove", { clientX: 440 })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+});

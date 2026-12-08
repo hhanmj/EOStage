@@ -388,8 +388,11 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
     "高徳衛星",
     "天地図 衛星",
     "天地図 ベクタ",
-    "天地図 画像注記",
-    "天地図 ベクタ注記",
+    "地名注記",
+    "オフ",
+    "画像",
+    "ベクタ",
+    "地形",
   ]) {
     assert.equal(fullTextAfterLayers.includes(expectedJaLabel), true, `basemap switcher missing ja label: ${expectedJaLabel}`);
   }
@@ -403,6 +406,7 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
     "高德卫星",
     "天地图卫星",
     "天地图矢量",
+    "地名注记",
     "天地图影像注记",
     "天地图矢量注记",
     "部分网络不可达",
