@@ -8,6 +8,7 @@ import {
   subscribeWorkStepsPrefs,
   shouldExpandToolGroupByDefault,
   shouldHideIntermediateReply,
+  shouldFoldIntermediateReplyToTrace,
   computeContextTelemetry,
   compareRunRecency,
   pickLatestUsageRun,
@@ -117,7 +118,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     setWorkStepsPrefs({
       stepDetailMode: "detailed",
       collapseTiming: "next-input",
-      foldedReplies: "final",
+      foldedReplies: "final_only",
     });
     assert.equal(workStepsNotifyCount, 1);
     unsubscribeWorkSteps();
@@ -125,10 +126,10 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.deepEqual(getWorkStepsPrefs(), {
       stepDetailMode: "detailed",
       collapseTiming: "next-input",
-      foldedReplies: "final",
+      foldedReplies: "final_only",
     });
 
-    // 非法输入值安全归一化回退到默认简洁态
+    // 非法输入值安全归一化回退到默认简洁态（foldedReplies 默认 final_only）
     setPerformanceOnlyPrefs({ hudMode: "invalid" as any });
     setWorkStepsPrefs({
       stepDetailMode: "invalid" as any,
@@ -139,7 +140,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.deepEqual(getWorkStepsPrefs(), {
       stepDetailMode: "concise",
       collapseTiming: "completion",
-      foldedReplies: "all",
+      foldedReplies: "final_only",
     });
   });
 
@@ -195,7 +196,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.equal(
       shouldHideIntermediateReply({
         stepDetailMode: "concise",
-        foldedReplies: "final",
+        foldedReplies: "final_only",
         isWorkStepsCollapsed: true,
         hasLaterAssistantReplyInTurn: true,
       }),
@@ -211,6 +212,62 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
       false
     );
   });
+
+  await suite.test(
+    "1.2c 中间过渡回复折入时间线策略 (shouldFoldIntermediateReplyToTrace)",
+    () => {
+      // 默认「仅最终回答」(final_only)：非最终助手正文 + 存在工作步骤 → 折入时间线（不再孤立成气泡）
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: false,
+          hasProcessItem: true,
+          foldedReplies: "final_only",
+        }),
+        true
+      );
+      // 用户显式选择「全部回复」(all)：不折入，仍逐条展示中间回复（设置真实生效）
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: false,
+          hasProcessItem: true,
+          foldedReplies: "all",
+        }),
+        false
+      );
+      // 单步纯文本：无工作步骤，不折入
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: false,
+          hasProcessItem: false,
+          foldedReplies: "final_only",
+        }),
+        false
+      );
+      // 最终回答永不折入（必须保留为唯一外层回复）
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: true,
+          hasProcessItem: true,
+          foldedReplies: "final_only",
+        }),
+        false
+      );
+      // 用户消息永不折入
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "user",
+          isFinalReply: false,
+          hasProcessItem: true,
+          foldedReplies: "final_only",
+        }),
+        false
+      );
+    }
+  );
 
   await suite.test("1.3 computeContextTelemetry 严格基于真实 runs / usage_total / events 计算，零伪造模拟数值", () => {
     // 空会话：所有计数、速率、Token 与上下文必须如实为 0（绝不伪造 68.4 tok/s 或 4200 基础 token）

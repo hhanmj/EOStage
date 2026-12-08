@@ -4,7 +4,8 @@
 //! command projects them back.
 use crate::error::ShellError;
 pub use insar_agent::session::{
-    AgentHostNotification, AgentHostNotifier, SessionTruncateResult, SessionWorkspaceState,
+    AgentHostNotification, AgentHostNotifier, AgentImportWorkbenchBatchRequest,
+    AgentImportWorkbenchBatchResult, SessionTruncateResult, SessionWorkspaceState,
 };
 use insar_agent::{
     executor::ErrorClass,

@@ -71,6 +71,7 @@ import {
   getWorkStepsPrefs,
   pickLatestUsageRun,
   shouldExpandToolGroupByDefault,
+  shouldFoldIntermediateReplyToTrace,
   shouldHideIntermediateReply,
   subscribeBusySendPrefs,
   subscribeWorkStepsPrefs,
@@ -92,6 +93,11 @@ import {
   resolveAgentToolDisplayName,
   resolveAoiSync,
 } from "@/shell/api/agentLogic";
+import {
+  resolveAgentComposerTotalSceneCount,
+  type ManualWorkbenchHandoffAvailability,
+  type WorkbenchHandoffSnapshot,
+} from "@/shell/api/workbenchAgentHandoff";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
@@ -388,6 +394,12 @@ export interface DesktopAgentWorkbenchProps {
     batchId?: string | null
   ) => void | Promise<void>;
   onSyncWorkingAoi?: () => void | Promise<void>;
+  pendingWorkbenchHandoff?: WorkbenchHandoffSnapshot | null;
+  onDismissWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
+  onRestoreWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => void;
+  onActivateWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => Promise<void>;
+  manualWorkbenchHandoffAvailability?: ManualWorkbenchHandoffAvailability | null;
+  onPullFromManualWorkbench?: () => void;
   drawMode?: WorkbenchDrawMode;
   drawActive?: boolean;
   onDrawModeChange?: (mode: WorkbenchDrawMode) => void;
@@ -584,6 +596,14 @@ const EMPTY_SCENES: SceneRow[] = [];
 const EMPTY_ROW_STATES: Map<string, RowTaskState> = new Map();
 const EMPTY_STRING_SET: Set<string> = new Set();
 
+/**
+ * 归一化推理文本，仅用于「独立思考块」与「中间正文内联推理」的精确去重：
+ * 折叠空白并裁掉首尾空格，保证两段来源相同但排版略有差异的推理能被识别为同一条。
+ */
+function normalizeInlineReasoning(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 export function DesktopAgentWorkbench({
   defaultDownloadDir = "",
   sourceNames,
@@ -638,6 +658,12 @@ export function DesktopAgentWorkbench({
   onSelectBatchFilter,
   onOpenInMapWorkbench,
   onSyncWorkingAoi,
+  pendingWorkbenchHandoff = null,
+  onDismissWorkbenchHandoff,
+  onRestoreWorkbenchHandoff,
+  onActivateWorkbenchHandoff,
+  manualWorkbenchHandoffAvailability = null,
+  onPullFromManualWorkbench,
   drawMode = "rect",
   drawActive = false,
   onDrawModeChange,
@@ -914,6 +940,27 @@ export function DesktopAgentWorkbench({
       : filteredStandaloneScenes.length !== scenes.length
         ? filteredStandaloneScenes.length
         : (batchTotalCount ?? hydratedBatchTotalCount);
+  const composerTotalScenesCount = resolveAgentComposerTotalSceneCount({
+    effectiveBatchTotalCount,
+    effectiveScenesLength: effectiveScenes.length,
+  });
+  const workbenchHandoffLabel = useMemo(() => {
+    if (!pendingWorkbenchHandoff) return null;
+    const name = pendingWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults");
+    if (pendingWorkbenchHandoff.selectedSceneIds.length > 0) {
+      return t("agent.liveContext.workbenchHandoffChipSelected", {
+        name,
+        count: pendingWorkbenchHandoff.totalCount,
+        selected: pendingWorkbenchHandoff.selectedSceneIds.length,
+      });
+    }
+    return t("agent.liveContext.workbenchHandoffChip", {
+      name,
+      count: pendingWorkbenchHandoff.totalCount,
+    });
+  }, [pendingWorkbenchHandoff, t]);
+  const pendingWorkbenchHandoffRef = useRef(pendingWorkbenchHandoff);
+  pendingWorkbenchHandoffRef.current = pendingWorkbenchHandoff;
   const effectiveRowStates =
     effectiveBatchCollection.batches.length > 0 ? effectiveBatchCollection.rowStates : rowStates;
   const effectiveActiveBatchId = effectiveBatchCollection.activeBatchId ?? batchId;
@@ -2168,9 +2215,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const currentCount = composerAttachmentsRef.current.length;
     const remainingSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - currentCount);
     if (remainingSlots <= 0) {
-      setAttachmentError(
-        t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS })
-      );
+      setAttachmentError(t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS }));
       return;
     }
     let firstError: string | null =
@@ -2190,7 +2235,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     }
     if (added.length > 0) {
-      setComposerAttachments((prev) => mergeUniqueComposerAttachments(prev, added));
+      setComposerAttachments((prev) =>
+        mergeUniqueComposerAttachments(prev, added, MAX_COMPOSER_ATTACHMENTS)
+      );
     }
     if (firstError) {
       setAttachmentError(firstError);
@@ -2211,12 +2258,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
     });
   }, []);
   const [queuedMessages, setQueuedMessages] = useState<
-    Array<QueuedComposerMessage & { attachments?: ComposerAttachment[] }>
+    Array<
+      QueuedComposerMessage & {
+        attachments?: ComposerAttachment[];
+        workbenchHandoff?: WorkbenchHandoffSnapshot;
+      }
+    >
   >([]);
   const [isSteering, setIsSteering] = useState(false);
   const pendingSteerPayloadRef = useRef<{
     text: string;
     attachments?: ComposerAttachment[];
+    workbenchHandoff?: WorkbenchHandoffSnapshot;
   } | null>(null);
   useEffect(() => {
     setQueuedMessages([]);
@@ -3137,6 +3190,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
     return set;
   }, [classifiedItems]);
 
+  // 每个 run 下已存在独立思考块的归一化文本集合，用于中间正文内联推理的精确去重：
+  // 只有当内联 thinking_text 与某条已存在的独立思考块文本一致时才抑制内联重复，
+  // 绝不因同 run 存在任意独立思考块就压掉其它步骤独有的内联推理（每步推理都要保留）。
+  const standaloneThinkingTextsByRunId = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const item of classifiedItems) {
+      if (item.kind === "thinking" && item.run_id && item.text.trim().length > 0) {
+        const set = map.get(item.run_id) ?? new Set<string>();
+        set.add(normalizeInlineReasoning(item.text));
+        map.set(item.run_id, set);
+      }
+    }
+    return map;
+  }, [classifiedItems]);
+
   // 检测尚未回答且未在本机被动关闭的最后一张 ask_user_question 卡（停靠在输入框上方）
   const questionStateKey = useCallback(
     (item: { run_id?: string | null; seq: number; question_zh: string }, idx: number) =>
@@ -3322,6 +3390,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
 
       const collapsibleIndices: number[] = [];
+      // 工具调用前模型输出的过渡性正文（同轮、非最终回答）：先单独收集，
+      // 待确认本轮存在工作步骤（工具/思考/计划）后，再按时间顺序统一折入工作过程时间线，
+      // 避免每个过渡正文都渲染成带重复 [复制][重试] 操作栏的独立气泡。
+      const intermediateAssistantReplyIndices: number[] = [];
       let hasProcessItem = false;
       let hasStandaloneThinking = false;
       let toolStepCount = 0;
@@ -3374,15 +3446,38 @@ function saveStoredSessionDraft(key: string, value: string): void {
         } else if (
           it.kind === "message" &&
           it.role === "assistant" &&
-          i !== finalReplyIdx &&
-          foldedReplies === "final"
+          i !== finalReplyIdx
         ) {
-          collapsibleIndices.push(i);
+          // 中间过渡正文一律先收集，是否折入时间线在其后按 hasProcessItem 与 foldedReplies 判定：
+          // 「仅最终回答」(final_only，默认) 折入时间线，折叠态外层只保留唯一最终回答及其唯一操作栏；
+          // 「全部回复」(all) 则由用户显式选择，仍然在时间线外逐条展示中间回复。
+          intermediateAssistantReplyIndices.push(i);
         } else if (it.kind === "conclusion") {
           if (typeof it.thinking_ms === "number" && it.thinking_ms > 0 && !hasStandaloneThinking) {
             sumThinkingMs += it.thinking_ms;
           }
         }
+      }
+
+      // 本轮若存在真实工作步骤（工具调用 / 思考 / 计划卡），把工具调用前的过渡正文
+      // 也纳入同一条工作过程时间线；无工作步骤的纯文本轮次保持原样，不做伪折叠。
+      if (hasProcessItem && intermediateAssistantReplyIndices.length > 0) {
+        for (const replyIdx of intermediateAssistantReplyIndices) {
+          const replyItem = classifiedItems[replyIdx];
+          if (
+            replyItem.kind === "message" &&
+            shouldFoldIntermediateReplyToTrace({
+              role: replyItem.role,
+              isFinalReply: replyIdx === finalReplyIdx,
+              hasProcessItem,
+              foldedReplies,
+            }) &&
+            !collapsibleIndices.includes(replyIdx)
+          ) {
+            collapsibleIndices.push(replyIdx);
+          }
+        }
+        collapsibleIndices.sort((a, b) => a - b);
       }
 
       if (isTurnActive && !hasProcessItem) continue;
@@ -3605,6 +3700,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
     options?: {
       clearComposerOnSuccess?: boolean;
       clearAttachmentsOnSuccess?: boolean;
+      clearWorkbenchHandoffSnapshotId?: string;
+      restoreWorkbenchHandoffOnError?: WorkbenchHandoffSnapshot;
+      workbenchHandoff?: WorkbenchHandoffSnapshot;
+      restoreComposerOnError?: {
+        text: string;
+        attachments?: readonly ComposerAttachment[];
+      };
       attachments?: readonly ComposerAttachment[];
       targetSessionOverride?: string | null;
       retryOnBusy?: boolean;
@@ -3668,6 +3770,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setComposerAttachments([]);
         setAttachmentError(null);
       }
+      if (options?.clearWorkbenchHandoffSnapshotId) {
+        onDismissWorkbenchHandoff?.(options.clearWorkbenchHandoffSnapshotId);
+      }
       setDemoNotice(t("agent.workbench.demoMessageSent"));
       return;
     }
@@ -3718,6 +3823,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         setActiveSessionId(created.session_id);
         await refreshSessions(created.session_id);
+        if (!isSendStillCurrent()) return;
+      }
+
+      // Queued/steering turns are bound to the handoff captured when they were
+      // queued, not to whichever batch happens to be active when they fire.
+      if (options?.workbenchHandoff?.importedBatchId) {
+        if (!onActivateWorkbenchHandoff) {
+          throw new Error("AGENT_HANDOFF_ACTIVATION_UNAVAILABLE");
+        }
+        await onActivateWorkbenchHandoff(options.workbenchHandoff);
         if (!isSendStillCurrent()) return;
       }
 
@@ -3838,6 +3953,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setComposerAttachments([]);
         setAttachmentError(null);
       }
+      if (options?.clearWorkbenchHandoffSnapshotId) {
+        onDismissWorkbenchHandoff?.(options.clearWorkbenchHandoffSnapshotId);
+      }
       setLiveDelta(null);
       ensureCachedRunStartedAt(runId, Date.now());
       setActiveRunId(runId);
@@ -3863,6 +3981,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     } catch (err: any) {
       if (!isSendStillCurrent()) return;
+      if (options?.restoreWorkbenchHandoffOnError) {
+        onRestoreWorkbenchHandoff?.(options.restoreWorkbenchHandoffOnError);
+      }
+      if (options?.restoreComposerOnError) {
+        const { text: failedText, attachments: failedAttachments } = options.restoreComposerOnError;
+        if (failedText) {
+          setInputText((cur) => (cur.trim().length === 0 ? failedText : cur));
+        }
+        const handoffAttId = options.restoreWorkbenchHandoffOnError
+          ? `att-handoff-${options.restoreWorkbenchHandoffOnError.id}`
+          : null;
+        const userAttachments = (failedAttachments ?? []).filter((a) => a.id !== handoffAttId);
+        if (userAttachments.length > 0) {
+          setComposerAttachments((cur) => (cur.length === 0 ? [...userAttachments] : cur));
+        }
+      }
       const code = typeof err?.code === "string" ? err.code : "";
       setActionErrorNeedsSignIn(
         code === "login_required_for_paid_model" || code === "guest_rate_limited"
@@ -3875,29 +4009,40 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
   };
 
-  // 发送输入框消息：空闲时直接发送（支持纯文本或附带图片/文件）；回复进行中按「通用设置」走排队等待或立即引导
+  // 发送输入框消息：空闲时直接发送（支持纯文本、图片/文件或显式工作台引用）；回复进行中按「通用设置」走排队等待或立即引导
   const handleSendMessage = async () => {
     const trimmed = inputText.trim();
     const pendingAttachments = composerAttachmentsRef.current;
-    if ((!trimmed && pendingAttachments.length === 0) || channelReadiness.disabled) return;
+    const pendingHandoff = pendingWorkbenchHandoffRef.current;
+    if (pendingAttachments.length > MAX_COMPOSER_ATTACHMENTS) {
+      setAttachmentError(t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS }));
+      return;
+    }
+    const effectiveSendAttachments = pendingAttachments;
+    const sentHandoffSnapshotId = pendingHandoff?.id;
+    if ((!trimmed && effectiveSendAttachments.length === 0) || channelReadiness.disabled) return;
 
     if ((!activeRunId || activeRunParkedForConfirm || activeRunParkedForQuestion) && !isSteering) {
       await handleSendText(trimmed, {
         clearComposerOnSuccess: true,
         clearAttachmentsOnSuccess: true,
-        attachments: pendingAttachments,
+        clearWorkbenchHandoffSnapshotId: sentHandoffSnapshotId,
+        workbenchHandoff: pendingHandoff?.importedBatchId ? pendingHandoff : undefined,
+        attachments: effectiveSendAttachments,
       });
       return;
     }
 
     if (busySendMode === "steer") {
+      pendingSteerPayloadRef.current = {
+        text: trimmed,
+        ...(effectiveSendAttachments.length > 0 ? { attachments: effectiveSendAttachments } : {}),
+        ...(pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
+      };
       setInputText("");
       setComposerAttachments([]);
       setAttachmentError(null);
-      pendingSteerPayloadRef.current = {
-        text: trimmed,
-        ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
-      };
+      if (sentHandoffSnapshotId) onDismissWorkbenchHandoff?.(sentHandoffSnapshotId);
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
         try {
@@ -3910,19 +4055,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
 
     // 默认：加入待发队列，输入框立即清空以便继续输入或一键点击「立即引导」
-    setInputText("");
-    setComposerAttachments([]);
-    setAttachmentError(null);
     setQueuedMessages((prev) => [
       ...prev,
       {
         id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         text: trimmed,
-        ...(pendingAttachments.length > 0
-          ? { attachments: pendingAttachments, attachmentCount: pendingAttachments.length }
+        ...(effectiveSendAttachments.length > 0
+          ? { attachments: effectiveSendAttachments, attachmentCount: effectiveSendAttachments.length }
           : {}),
+        ...(pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
       },
     ]);
+    setInputText("");
+    setComposerAttachments([]);
+    setAttachmentError(null);
+    if (sentHandoffSnapshotId) onDismissWorkbenchHandoff?.(sentHandoffSnapshotId);
   };
 
   // 在待发队列中对某条消息点「立即引导」：中止当前生成并优先按该新消息转向
@@ -3934,6 +4081,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       pendingSteerPayloadRef.current = {
         text: target.text,
         ...(target.attachments?.length ? { attachments: target.attachments } : {}),
+        ...(target.workbenchHandoff ? { workbenchHandoff: target.workbenchHandoff } : {}),
       };
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
@@ -3950,6 +4098,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
           void handleSendText(nextSteer.text, {
             retryOnBusy: true,
             attachments: nextSteer.attachments,
+            restoreWorkbenchHandoffOnError: nextSteer.workbenchHandoff,
+            workbenchHandoff: nextSteer.workbenchHandoff,
+            restoreComposerOnError: {
+              text: nextSteer.text,
+              attachments: nextSteer.attachments,
+            },
           });
         }
       }
@@ -3962,16 +4116,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const target = prev.find((m) => m.id === id);
       if (target) {
         setInputText((cur) => (cur.trim().length > 0 ? `${cur}\n${target.text}` : target.text));
-        if (target.attachments?.length) {
+        if (target.workbenchHandoff) {
+          onRestoreWorkbenchHandoff?.(target.workbenchHandoff);
+        }
+        const handoffAttId = target.workbenchHandoff
+          ? `att-handoff-${target.workbenchHandoff.id}`
+          : null;
+        const userAtts = (target.attachments ?? []).filter((a) => a.id !== handoffAttId);
+        if (userAtts.length > 0) {
           setComposerAttachments((cur) => [
             ...cur,
-            ...target.attachments!.slice(0, MAX_COMPOSER_ATTACHMENTS - cur.length),
+            ...userAtts.slice(0, MAX_COMPOSER_ATTACHMENTS - cur.length),
           ]);
         }
       }
       return prev.filter((m) => m.id !== id);
     });
-  }, []);
+  }, [onRestoreWorkbenchHandoff]);
 
   const handleRemoveQueued = useCallback((id: string) => {
     setQueuedMessages((prev) => prev.filter((m) => m.id !== id));
@@ -3987,6 +4148,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
       void handleSendText(steerPayload.text, {
         retryOnBusy: true,
         attachments: steerPayload.attachments,
+        restoreWorkbenchHandoffOnError: steerPayload.workbenchHandoff,
+        workbenchHandoff: steerPayload.workbenchHandoff,
+        restoreComposerOnError: {
+          text: steerPayload.text,
+          attachments: steerPayload.attachments,
+        },
       });
       return;
     }
@@ -3996,6 +4163,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
       void handleSendText(first.text, {
         retryOnBusy: true,
         attachments: first.attachments,
+        restoreWorkbenchHandoffOnError: first.workbenchHandoff,
+        workbenchHandoff: first.workbenchHandoff,
+        restoreComposerOnError: {
+          text: first.text,
+          attachments: first.attachments,
+        },
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4611,6 +4784,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 )}
               >
                 <WorkbenchMap
+                  key={`agent-map:${activeSessionId || "draft"}:${newChatNonce}`}
                   declutter
                   chrome="panel"
                   resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator}
@@ -5318,6 +5492,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <div className="w-full" data-testid="agent-home-composer-shell">
                   <AgentComposer
                     eyebrow={
+                      pendingWorkbenchHandoff && workbenchHandoffLabel ? (
+                        <AgentComposerEyebrow
+                          hasBoundAoi={Boolean(workbenchAoi)}
+                          aoiLabel={aoiLabel}
+                          onOpenMap={() => openSplitPanel("map")}
+                          onSelectAdminRegion={onLocateAdminBoundary}
+                          onClearAoi={onClearLayers}
+                          sourceLabel={pendingWorkbenchHandoff.sourceLabel}
+                          scenesCount={composerTotalScenesCount}
+                          checkedCount={checkedSceneIds.size}
+                          onOpenResults={() => openSplitPanel("results")}
+                          activeTaskCount={sessionTaskProgress.activeTaskCount}
+                          completedTaskCount={sessionTaskProgress.completedTaskCount}
+                          onOpenTasks={() => openSplitPanel("task")}
+                          queuedMessages={queuedMessages}
+                          isSteering={isSteering}
+                          onSteerQueued={handleSteerQueued}
+                          onEditQueued={handleEditQueued}
+                          onRemoveQueued={handleRemoveQueued}
+                          workbenchHandoff={{
+                            label: workbenchHandoffLabel,
+                            onDismiss: () => {
+                              setAttachmentError(null);
+                              onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                            },
+                            onOpenMap: () => openSplitPanel("map"),
+                          }}
+                        />
+                      ) : (
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span
@@ -5364,6 +5567,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           </button>
                         </div>
                       </div>
+                      )
                     }
                     value={inputText}
                     onInputChange={setInputText}
@@ -5376,6 +5580,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}
+                    hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
+                    manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
+                    onPullFromManualWorkbench={onPullFromManualWorkbench}
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
@@ -5621,8 +5828,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       switch (item.kind) {
                         case "message": {
                           const isUser = item.role === "user";
+                          // 是否为同一回合中、后续仍有最终回答/结论的中间助手回复。
+                          // 用于 (a) 「仅最终回答」折叠隐藏判定，及 (b) 「全部回复」模式下不给中间回复重复挂操作栏。
+                          let hasLaterAssistantReplyInTurn = false;
                           if (!isUser && !foldMeta) {
-                            let hasLaterAssistantReplyInTurn = false;
                             let isWorkStepsCollapsed = stepDetailMode === "concise";
                             for (let nextIdx = idx + 1; nextIdx < classifiedItems.length; nextIdx++) {
                               const nextItem = classifiedItems[nextIdx];
@@ -5804,8 +6013,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             <div
                               key={idx}
                               id={`eo-stream-item-${idx}`}
-                              className="w-full px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text"
+                              data-testid="agent-intermediate-reply"
+                              className="w-full px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text flex flex-col gap-1"
                             >
+                              {item.thinking_text &&
+                                !standaloneThinkingTextsByRunId
+                                  .get(item.run_id)
+                                  ?.has(normalizeInlineReasoning(item.thinking_text)) && (
+                                  <AgentThinkingCard
+                                    status="done"
+                                    thinkingText={item.thinking_text}
+                                    durationMs={item.thinking_ms ?? null}
+                                    stepDetailMode={stepDetailMode}
+                                    embeddedInTurn
+                                  />
+                                )}
                               <AgentMarkdownRenderer content={item.text} />
                             </div>
                           ) : (
@@ -5833,20 +6055,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   }
                                 />
                                 <AgentMarkdownRenderer content={item.text} />
-                                <AgentMessageActionBar
-                                  role="assistant"
-                                  content={item.text}
-                                  turnIndex={idx}
-                                  runId={item.run_id}
-                                  isRunning={activeRunId === item.run_id}
-                                  onRetryTurn={() => handleRetryTurn(item.run_id)}
-                                  onStopRun={() => handleCancelRun()}
-                                  usageTotal={
-                                    lastTerminalIdxByRunId.get(item.run_id) === idx
-                                      ? (usageTotalByRun.get(item.run_id) ?? null)
-                                      : null
-                                  }
-                                />
+                                {!(
+                                  foldedReplies === "all" && hasLaterAssistantReplyInTurn
+                                ) && (
+                                  <AgentMessageActionBar
+                                    role="assistant"
+                                    content={item.text}
+                                    turnIndex={idx}
+                                    runId={item.run_id}
+                                    isRunning={activeRunId === item.run_id}
+                                    onRetryTurn={() => handleRetryTurn(item.run_id)}
+                                    onStopRun={() => handleCancelRun()}
+                                    usageTotal={
+                                      lastTerminalIdxByRunId.get(item.run_id) === idx
+                                        ? (usageTotalByRun.get(item.run_id) ?? null)
+                                        : null
+                                    }
+                                  />
+                                )}
                               </div>
                             </div>
                           );
@@ -6555,7 +6781,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           sourceNames,
                           batchLabelsById,
                         })}
-                        scenesCount={effectiveScenes.length}
+                        scenesCount={composerTotalScenesCount}
                         checkedCount={checkedSceneIds.size}
                         onOpenResults={() => openSplitPanel("results")}
                         activeTaskCount={sessionTaskProgress.activeTaskCount}
@@ -6566,6 +6792,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         onSteerQueued={handleSteerQueued}
                         onEditQueued={handleEditQueued}
                         onRemoveQueued={handleRemoveQueued}
+                        workbenchHandoff={
+                          pendingWorkbenchHandoff && workbenchHandoffLabel
+                            ? {
+                                label: workbenchHandoffLabel,
+                                onDismiss: () => {
+                                  setAttachmentError(null);
+                                  onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                                },
+                                onOpenMap: () => openSplitPanel("map"),
+                              }
+                            : null
+                        }
                       />
                     }
                     value={inputText}
@@ -6580,6 +6818,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}
+                    hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
+                    manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
+                    onPullFromManualWorkbench={onPullFromManualWorkbench}
                     sendTitleOverride={
                       composerActivelyBusy
                         ? busySendMode === "steer"

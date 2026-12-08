@@ -18,6 +18,7 @@ import {
   X,
   Paperclip,
   FileText,
+  Layers,
 } from "lucide-react";
 import { getAgentSkills, getEnabledAgentSkills, type AgentSkill } from "@/lib/agentSkills";
 import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
@@ -133,6 +134,14 @@ export interface AgentComposerProps {
   onAddAttachments?: (files: File[]) => void | Promise<void>;
   onRemoveAttachment?: (id: string) => void;
   attachmentError?: string | null;
+  hasWorkbenchHandoff?: boolean;
+  manualWorkbenchHandoff?: {
+    hasResults: boolean;
+    sourceLabel: string;
+    totalCount: number;
+    selectedCount: number;
+  } | null;
+  onPullFromManualWorkbench?: () => void;
   vectorBusy?: boolean;
   vectorError?: string | null;
   placeholder?: string;
@@ -201,6 +210,9 @@ export function AgentComposer({
   onAddAttachments,
   onRemoveAttachment,
   attachmentError: controlledAttachmentError = null,
+  hasWorkbenchHandoff = false,
+  manualWorkbenchHandoff = null,
+  onPullFromManualWorkbench,
   vectorBusy = false,
   vectorError = null,
   placeholder,
@@ -1301,6 +1313,37 @@ export function AgentComposer({
                 onClearSession={onPermissionClearSession}
                 compact={compact}
               />
+
+              {/* 4. Explicit Pull from Manual Workbench (Entry B — visible ONLY when manual workbench has results) */}
+              {manualWorkbenchHandoff?.hasResults && onPullFromManualWorkbench && (
+                <button
+                  type="button"
+                  data-testid="btn-pull-workbench-handoff"
+                  onClick={onPullFromManualWorkbench}
+                  aria-label={t("agent.liveContext.pullWorkbenchResults")}
+                  title={
+                    manualWorkbenchHandoff.selectedCount > 0
+                      ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
+                          name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                          count: manualWorkbenchHandoff.totalCount,
+                          selected: manualWorkbenchHandoff.selectedCount,
+                        })
+                      : t("agent.liveContext.pullWorkbenchResultsTooltip", {
+                          name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                          count: manualWorkbenchHandoff.totalCount,
+                        })
+                  }
+                  className={cn(
+                    "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
+                    hasWorkbenchHandoff
+                      ? "bg-sp-hover text-sp-accent"
+                      : "text-sp-text-secondary hover:bg-[#f4f4f5] hover:text-[#18181b] dark:hover:bg-[#27272a] dark:hover:text-white"
+                  )}
+                >
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t("agent.liveContext.pullWorkbenchResults")}</span>
+                </button>
+              )}
             </div>
 
             {/* Right: Pulse HUD (minimal circle or pro inline pills) + Model Picker + Single Circular Send Button */}
