@@ -20,6 +20,7 @@ use crate::{
 
 pub(crate) const SAR_BACKGROUND_CONTINUATION_CAP: u64 = 2_000;
 const SAR_FIRST_PAGE_SIZE: u64 = 250;
+const SAR_CONTINUATION_MAX_REQUESTS: usize = 8;
 pub(crate) const OPTICAL_BACKGROUND_CONTINUATION_CAP: u64 = 2_000;
 const OPTICAL_FIRST_PAGE_SIZE: u64 = insar_store::PROGRESSIVE_PUBLICATION_ROWS;
 
@@ -382,7 +383,6 @@ fn finalize_sar_continuation(
     request_id: &str,
     batch_id: &str,
     created_at: &str,
-    _continuation_cap: u64,
     loaded_count: u64,
     remote_total: Option<u64>,
     exhausted: bool,
@@ -405,6 +405,7 @@ fn finalize_sar_continuation(
     ) {
         final_stats.truncated = true;
     }
+    let final_truncated = final_stats.truncated;
     let seal_result =
         service.seal_sar_continuation_staging(request_id, created_at, final_stats, terminal_state);
     if let Err(ref seal_err) = seal_result {
@@ -488,13 +489,18 @@ fn finalize_sar_continuation(
             service.update_source_view(|store, at| {
                 store.record_source_view_success(resource_id, batch_id, Some(request_id), at)
             });
-            let incomplete = !exhausted;
+            let incomplete = final_truncated || !exhausted;
+            let message = if incomplete {
+                format!("已完成检索，共载入 {loaded_count} 景，结果可能不完整")
+            } else {
+                format!("已完成检索，共载入 {loaded_count} 景")
+            };
             (
                 SearchProgressStage::Done,
                 None,
                 Some(batch_id.to_owned()),
                 incomplete,
-                format!("已完成检索，共载入 {loaded_count} 景"),
+                message,
                 Some(true),
             )
         };
@@ -554,8 +560,11 @@ fn run_sar_background_continuation(
     let mut exhausted = false;
     let mut interrupted = false;
     let mut continuation_error: Option<ApplicationServiceError> = None;
+    let mut continuation_requests = 0_usize;
 
-    while loaded_count < plan.continuation_cap {
+    while loaded_count < plan.continuation_cap
+        && continuation_requests < SAR_CONTINUATION_MAX_REQUESTS
+    {
         if service.unified_searches.is_cancelled(&plan.request_id) {
             interrupted = true;
             break;
@@ -568,6 +577,7 @@ fn run_sar_background_continuation(
             interrupted = true;
             break;
         }
+        continuation_requests += 1;
         // Coverage-prioritized truncation is not necessarily chronological:
         // the oldest admitted row can be newer than rows that were not admitted.
         // Re-request an expanding total and deduplicate by frozen identity instead
@@ -651,7 +661,6 @@ fn run_sar_background_continuation(
         &plan.request_id,
         &plan.batch_id,
         &plan.created_at,
-        plan.continuation_cap,
         loaded_count,
         remote_total,
         exhausted,
@@ -1627,7 +1636,6 @@ impl ApplicationService {
                     let bg_resource = resource_id.clone();
                     let first_stats = plan.stats.clone();
                     let fallback_created_at = plan.created_at.clone();
-                    let fallback_cap = plan.continuation_cap;
                     let fallback_batch_id = plan.batch_id.clone();
                     let cont_spawn = std::thread::Builder::new()
                         .name("insar-sar-continuation".to_owned())
@@ -1650,7 +1658,6 @@ impl ApplicationService {
                             &request_id,
                             &fallback_batch_id,
                             &fallback_created_at,
-                            fallback_cap,
                             first_loaded,
                             remote_total,
                             false,
@@ -2647,7 +2654,6 @@ mod error_tests {
             req_id,
             batch_id,
             created_at,
-            2_000,
             251,
             Some(500),
             false,
@@ -2802,7 +2808,6 @@ mod error_tests {
             "req-s1-cancel",
             "batch-s1-cancel",
             created_at,
-            2_000,
             251,
             Some(500),
             false,
@@ -2842,6 +2847,35 @@ mod error_tests {
             .expect_err("cancelled continuation batch must reject all-match");
         assert_eq!(cancel_all_match_err.code, "V3_TASK_BATCH_INCOMPLETE");
 
+        // A downward total revision must not clear an already-truncated result.
+        stage_prog("req-s1-downward-total", "batch-s1-downward-total");
+        finalize_sar_continuation(
+            &service,
+            "science.sentinel-1.standard.v1",
+            "req-s1-downward-total",
+            "batch-s1-downward-total",
+            created_at,
+            251,
+            Some(100),
+            true,
+            None,
+            insar_core::FrozenSearchStats {
+                matched_count: Some(100),
+                fetched_record_count: Some(251),
+                mapped_record_count: Some(251),
+                provider_returned_count: 251,
+                frozen_candidate_count: 251,
+                truncated: true,
+                source: "TYPED_CATALOG".to_owned(),
+                source_attempts: Vec::new(),
+            },
+            None,
+        );
+        let downward_prog = service.search_progress("req-s1-downward-total").unwrap();
+        assert_eq!(downward_prog.stage, SearchProgressStage::Done);
+        assert!(downward_prog.possibly_incomplete);
+        assert!(downward_prog.message_zh.contains("可能不完整"));
+
         // Case B2: non-shutdown seal failure (mismatched candidate count) withdraws `'loading'` and clears `published`.
         stage_prog("req-s1-sealfail", "batch-s1-sealfail");
         assert_eq!(
@@ -2854,7 +2888,6 @@ mod error_tests {
             "req-s1-sealfail",
             "batch-s1-sealfail",
             created_at,
-            2_000,
             251,
             Some(500),
             false,

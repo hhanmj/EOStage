@@ -10791,6 +10791,8 @@ impl ApplicationService {
             if seen_ids.insert(item.item_id.clone()) {
                 mapped_new.push(item);
             }
+            // Known debt: later-page evidence for an already-frozen identity does
+            // not replace the first frozen row; frozen evidence remains authoritative.
         }
         Ok((
             mapped_new,
