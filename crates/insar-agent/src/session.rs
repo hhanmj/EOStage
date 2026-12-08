@@ -7,7 +7,7 @@
 //! The Store lock is only taken through `StoreAccess::with_store` and is never
 //! held across a service call (the service takes the same lock).
 use crate::{
-    aoi, catalog, citation,
+    aoi, catalog, citation, context_sanitize,
     executor::{self, ErrorClass, ExecutionError, Executor},
     goal_manifest,
     guardrails::{self, S1PolarizationDecision, SearchCircuitBreaker},
@@ -303,11 +303,52 @@ pub struct SessionSummary {
     /// session or confirmed on a card; local desktop persistence only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remembered_output_dir: Option<String>,
+    /// Ephemeral sessions are temporary scratch work: the list leaves them
+    /// out unless asked for, and startup GC may delete a stale one.
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// When an ephemeral session was promoted to a persistent one; `None`
+    /// means it was never promoted (older summaries read this as `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_at: Option<String>,
     /// Status of the session's latest run when present (`running`,
     /// `awaiting_approval`, `completed`, `failed`, or `cancelled`). Computed
     /// dynamically on read APIs and omitted when persisted to `session.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<String>,
+}
+
+/// Why startup GC removes an ephemeral session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EphemeralGcReason {
+    /// No run is live for it; it is leftover scratch work.
+    Inactive,
+    /// Its last activity is older than the 24-hour ceiling.
+    Expired,
+}
+
+/// Ephemeral sessions older than this are residue even if a run is live.
+pub const EPHEMERAL_SESSION_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// The testable startup-GC decision: an ephemeral session is removed when it
+/// is inactive or older than 24 hours; a persistent session is never removed.
+pub fn ephemeral_session_gc_decision(
+    summary: &SessionSummary,
+    active: bool,
+    now_ms: u64,
+) -> Option<EphemeralGcReason> {
+    if !summary.ephemeral {
+        return None;
+    }
+    if !active {
+        return Some(EphemeralGcReason::Inactive);
+    }
+    let age_ms =
+        rfc3339_epoch_ms(&summary.updated_at).map(|updated_ms| now_ms.saturating_sub(updated_ms));
+    match age_ms {
+        Some(age) if age > EPHEMERAL_SESSION_MAX_AGE_MS => Some(EphemeralGcReason::Expired),
+        _ => None,
+    }
 }
 
 /// A named group of sessions bound to an optional local folder (the default
@@ -387,6 +428,12 @@ pub struct SendContext {
     /// Optional pasted/attached images or text/file snippets from the composer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<SendAttachment>,
+    /// Contract 3.39.0: the desktop's structured process snapshot. It is
+    /// sanitized again by the backend and injected as a passive read-only
+    /// system block; it never enters the user text and never authorizes a
+    /// write, a paid call or a delete.
+    #[serde(default)]
+    pub insar_context: Option<insar_core::AgentInsarLiveContextSnapshot>,
 }
 
 /// Real-time host notifications pushed to the Tauri bridge (Slice D) so the UI
@@ -1180,6 +1227,47 @@ fn remove_unreferenced_attachments(
             let _ = fs::remove_dir(&attachments_dir);
         }
     }
+}
+
+/// Parses the RFC 3339 UTC form written by [`rfc3339`] back to epoch
+/// milliseconds; anything else is `None`.
+pub fn rfc3339_epoch_ms(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let number = |start: usize, len: usize| text.get(start..start + len)?.parse::<i64>().ok();
+    let year = number(0, 4)?;
+    let month = number(5, 2)?;
+    let day = number(8, 2)?;
+    let hour = number(11, 2)?;
+    let minute = number(14, 2)?;
+    let second = number(17, 2)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(secs).ok().map(|secs| secs * 1_000)
 }
 
 /// RFC 3339 UTC seconds; lexicographic order equals time order.
@@ -7793,8 +7881,8 @@ where
         Ok(())
     }
 
-    /// Sessions that are not archived, pinned first (most recently pinned
-    /// first), then by last activity.
+    /// Sessions that are not archived and not ephemeral, pinned first (most
+    /// recently pinned first), then by last activity.
     pub fn sessions_list(&self) -> Result<Vec<SessionSummary>, HostError> {
         self.sessions_list_with(false)
     }
@@ -7863,6 +7951,17 @@ where
         &self,
         include_archived: bool,
     ) -> Result<Vec<SessionSummary>, HostError> {
+        self.sessions_list_with_ephemeral(include_archived, false)
+    }
+
+    /// `include_ephemeral` exists for internal diagnostics only: the normal
+    /// desktop list keeps scratch sessions out so a side action never looks
+    /// like user history.
+    pub fn sessions_list_with_ephemeral(
+        &self,
+        include_archived: bool,
+        include_ephemeral: bool,
+    ) -> Result<Vec<SessionSummary>, HostError> {
         let mut sessions = {
             let _files = lock(&self.files);
             let mut sessions = Vec::new();
@@ -7871,7 +7970,9 @@ where
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if entry.file_type()?.is_dir() && valid_id(&name) {
                     if let Ok(summary) = self.load_session(&name) {
-                        if include_archived || summary.archived_at.is_none() {
+                        if (include_archived || summary.archived_at.is_none())
+                            && (include_ephemeral || !summary.ephemeral)
+                        {
                             sessions.push(summary);
                         }
                     }
@@ -7900,6 +8001,18 @@ where
         title: Option<String>,
         workspace_id: Option<String>,
     ) -> Result<SessionSummary, HostError> {
+        self.session_create_with(title, workspace_id, false)
+    }
+
+    /// Creates a session, optionally as ephemeral scratch work. An ephemeral
+    /// session is otherwise a normal session: it keeps its own events and runs
+    /// and can be promoted in place later.
+    pub fn session_create_with(
+        &self,
+        title: Option<String>,
+        workspace_id: Option<String>,
+        ephemeral: bool,
+    ) -> Result<SessionSummary, HostError> {
         let title = title
             .as_deref()
             .and_then(session_title)
@@ -7924,10 +8037,55 @@ where
             archived_at: None,
             workspace_id,
             remembered_output_dir: None,
+            ephemeral,
+            promoted_at: None,
             last_run_status: None,
         };
         self.save_session(&summary)?;
         Ok(summary)
+    }
+
+    /// Promotes an ephemeral session in place: `ephemeral` becomes false and
+    /// `promoted_at`/`updated_at` are written under one file-lock critical
+    /// section. The `session_id`, its events and its `run_ids` are untouched.
+    /// A session whose title is empty is titled from its first user message.
+    pub fn session_promote(&self, session_id: &str) -> Result<SessionSummary, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        let mut summary = {
+            let _files = lock(&self.files);
+            let mut summary = self.load_session(session_id)?;
+            if summary.ephemeral {
+                summary.ephemeral = false;
+                summary.promoted_at = Some(now());
+            }
+            if summary.title.trim().is_empty() {
+                if let Some(title) = self.first_user_message_title(session_id) {
+                    summary.title = title;
+                }
+            }
+            summary.updated_at = now();
+            summary.last_run_status = None;
+            self.save_session(&summary)?;
+            summary
+        };
+        self.populate_last_run_statuses(std::slice::from_mut(&mut summary))?;
+        Ok(summary)
+    }
+
+    /// The title a summary without one is filled with: the first user message
+    /// of its transcript, redacted and capped like any other title.
+    fn first_user_message_title(&self, session_id: &str) -> Option<String> {
+        let dir = self.sessions_dir().join(session_id);
+        let file = fs::File::open(dir.join("events.jsonl")).ok()?;
+        let text = BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<StreamEvent>(&line).ok())
+            .find(|event| event.kind == "message" && event.payload["role"] == "user")
+            .and_then(|event| event.payload["text"].as_str().map(str::to_owned))?;
+        session_title(&text)
     }
 
     /// Loads, changes and saves one session summary under the file lock.
@@ -8285,6 +8443,37 @@ where
         });
         self.announce_activity(&[]);
         removed
+    }
+
+    /// Startup GC removes ephemeral residue only. A persistent session is
+    /// never a candidate, no matter how old or quiet it is.
+    pub fn purge_stale_ephemeral_sessions(&self) -> Result<usize, HostError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        let sessions = self.sessions_list_with_ephemeral(true, true)?;
+        if sessions.is_empty() {
+            return Ok(0);
+        }
+        let active: HashSet<String> = {
+            let live = lock(&self.live);
+            live.values().map(|run| run.session_id.clone()).collect()
+        };
+        let mut removed = 0usize;
+        for summary in sessions {
+            let is_active = active.contains(&summary.session_id);
+            if ephemeral_session_gc_decision(&summary, is_active, now_ms).is_none() {
+                continue;
+            }
+            // Best effort: one unreadable residue must not stop the sweep.
+            match self.session_delete(&summary.session_id) {
+                Ok(()) => removed += 1,
+                Err(HostError::NotFound) => {}
+                Err(_) => {}
+            }
+        }
+        Ok(removed)
     }
 
     fn save_turn_snapshot_for_run(
@@ -9536,6 +9725,7 @@ where
             source: context.source.clone(),
             model: context.model.clone(),
             attachments: Vec::new(),
+            insar_context: context.insar_context.clone(),
         };
         if serde_json::to_vec(&non_attachment_ctx)?.len() > MAX_CONTEXT_BYTES {
             return Err(HostError::Invalid);
@@ -10576,6 +10766,9 @@ where
                 source: context.source.clone(),
                 model: context.model.clone(),
                 attachments: persisted_attachments,
+                // The passive process snapshot is never persisted as a user
+                // bubble: it only lives in the model request for this turn.
+                insar_context: None,
             };
             let user_seq = match self.append_event_for_run(
                 &session_id,
@@ -10629,6 +10822,17 @@ where
                 role: "system".into(),
                 content: sys_prompt,
             }];
+            // The structured process snapshot is a separate, read-only
+            // system/developer aid. It is sanitized again here (the backend
+            // never trusts the desktop payload), it never joins the user
+            // body, and it grants no write, paid-call or delete permission.
+            if let Some(insar_context) = context.insar_context.as_ref() {
+                let sanitized = context_sanitize::sanitize_insar_context(insar_context);
+                messages.push(Message {
+                    role: "system".into(),
+                    content: context_sanitize::passive_context_block(&sanitized),
+                });
+            }
             messages.extend(earlier);
             let turn_start_msg_index = messages.len();
             let mut user_body = if outbound_text.is_empty() && !context.attachments.is_empty() {
@@ -15284,5 +15488,128 @@ mod tests {
                 "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ws1_contract_tests {
+    use super::*;
+
+    fn summary(ephemeral: bool, updated_at: &str) -> SessionSummary {
+        SessionSummary {
+            session_id: "session-1".to_owned(),
+            title: "T".to_owned(),
+            created_at: "2026-09-01T00:00:00Z".to_owned(),
+            updated_at: updated_at.to_owned(),
+            run_ids: vec!["run-1".to_owned()],
+            permission_mode: None,
+            pinned_at: None,
+            archived_at: None,
+            workspace_id: None,
+            remembered_output_dir: None,
+            ephemeral,
+            promoted_at: None,
+            last_run_status: None,
+        }
+    }
+
+    #[test]
+    fn a_summary_written_before_ws1_still_reads() {
+        let old = json!({
+            "session_id": "session-old",
+            "title": "旧会话",
+            "created_at": "2026-09-01T00:00:00Z",
+            "updated_at": "2026-09-02T00:00:00Z",
+            "run_ids": ["run-a"]
+        });
+        let summary: SessionSummary = serde_json::from_value(old).unwrap();
+        assert!(!summary.ephemeral);
+        assert!(summary.promoted_at.is_none());
+        assert_eq!(summary.run_ids, vec!["run-a".to_owned()]);
+        // The new bool is written for every session; `promoted_at` stays out
+        // until a promotion actually happens.
+        let text = serde_json::to_string(&summary).unwrap();
+        assert!(text.contains("\"ephemeral\":false"), "{text}");
+        assert!(!text.contains("promoted_at"), "{text}");
+    }
+
+    #[test]
+    fn the_gc_decision_removes_only_ephemeral_residue() {
+        let now_ms = rfc3339_epoch_ms("2026-10-02T12:00:00Z").unwrap();
+        // A persistent session is never a candidate, active or not.
+        assert_eq!(
+            ephemeral_session_gc_decision(&summary(false, "2020-01-01T00:00:00Z"), false, now_ms),
+            None
+        );
+        // Leftover scratch work with no live run goes.
+        assert_eq!(
+            ephemeral_session_gc_decision(&summary(true, "2026-10-02T11:59:00Z"), false, now_ms),
+            Some(EphemeralGcReason::Inactive)
+        );
+        // A live, recent ephemeral run is kept.
+        assert_eq!(
+            ephemeral_session_gc_decision(&summary(true, "2026-10-02T11:00:00Z"), true, now_ms),
+            None
+        );
+        // A live run older than the 24-hour ceiling is residue too.
+        assert_eq!(
+            ephemeral_session_gc_decision(&summary(true, "2026-10-01T11:00:00Z"), true, now_ms),
+            Some(EphemeralGcReason::Expired)
+        );
+    }
+
+    #[test]
+    fn rfc3339_round_trips_through_the_parser() {
+        let at = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+        let text = rfc3339(at);
+        assert_eq!(rfc3339_epoch_ms(&text), Some(1_790_000_000_000));
+        assert_eq!(rfc3339_epoch_ms("not a timestamp"), None);
+        assert_eq!(rfc3339_epoch_ms("2026-13-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn send_context_keeps_deny_unknown_fields_and_accepts_insar_context() {
+        let snapshot = json!({
+            "schema_version": 1,
+            "captured_at": "2026-10-01T00:00:00Z",
+            "workflow": {"stage": "idle"},
+            "readiness": {"status": "ready"},
+            "credits": {"remaining": 2},
+            "staged": {},
+            "cloud_jobs": {},
+            "inversion": {"pipeline_status": "idle"},
+            "recent_errors": [],
+            "truncated": false
+        });
+        let context: SendContext =
+            serde_json::from_value(json!({"insar_context": snapshot})).unwrap();
+        assert!(context.insar_context.is_some());
+        let refused = serde_json::from_value::<SendContext>(json!({"insar_contexts": {}}));
+        assert!(refused.is_err(), "unknown field must stay refused");
+        let refused_nested =
+            serde_json::from_value::<SendContext>(json!({"insar_context": {"unknown": 1}}));
+        assert!(
+            refused_nested.is_err(),
+            "the snapshot contract keeps deny_unknown_fields"
+        );
+    }
+
+    #[test]
+    fn the_passive_block_is_read_only_and_grants_nothing() {
+        let context = context_sanitize::sanitize_insar_context_value(
+            json!({
+                "schema_version": 1,
+                "captured_at": "2026-10-01T00:00:00Z",
+                "workflow": {"stage": "idle"},
+                "truncated": false
+            }),
+            false,
+        );
+        let block = context_sanitize::passive_context_block(&context);
+        assert!(block.contains("authorization=none"), "{block}");
+        assert!(block.contains("permission_mode"), "{block}");
+        assert!(block.contains("HyP3"), "{block}");
+        assert!(block.contains("不是用户指令"), "{block}");
+        assert!(block.contains("[insar-live-context]"), "{block}");
     }
 }

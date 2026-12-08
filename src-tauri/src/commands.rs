@@ -3889,18 +3889,23 @@ mod tests {
     }
 }
 
-/// Not archived sessions, pinned first; `include_archived` adds the rest.
+/// Not archived sessions, pinned first; `include_archived` adds the rest and
+/// `include_ephemeral` exists for internal diagnostics only.
 #[tauri::command]
 pub async fn agent_sessions_list(
     window: tauri::WebviewWindow,
     include_archived: Option<bool>,
+    include_ephemeral: Option<bool>,
 ) -> Result<Vec<insar_agent::session::SessionSummary>, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<AgentHostState>()
             .host()?
-            .sessions_list_with(include_archived.unwrap_or(false))
+            .sessions_list_with_ephemeral(
+                include_archived.unwrap_or(false),
+                include_ephemeral.unwrap_or(false),
+            )
             .map_err(agent_error)
     })
     .await
@@ -3912,13 +3917,33 @@ pub async fn agent_sessions_create(
     window: tauri::WebviewWindow,
     title: Option<String>,
     workspace_id: Option<String>,
+    ephemeral: Option<bool>,
 ) -> Result<insar_agent::session::SessionSummary, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<AgentHostState>()
             .host()?
-            .session_create_in(title, workspace_id)
+            .session_create_with(title, workspace_id, ephemeral.unwrap_or(false))
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Promotes an ephemeral session in place: it becomes persistent without
+/// losing its id, events or run ids; a side action can end as real history.
+#[tauri::command]
+pub async fn agent_sessions_promote(
+    window: tauri::WebviewWindow,
+    session_id: String,
+) -> Result<insar_agent::session::SessionSummary, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .host()?
+            .session_promote(&session_id)
             .map_err(agent_error)
     })
     .await
@@ -9260,9 +9285,12 @@ pub fn dispatch_macos_cdp_command(
         "agent_sessions_list" => {
             let arg_include_archived: Option<bool> =
                 extract_cdp_arg(args, "include_archived", "includeArchived")?;
+            let arg_include_ephemeral: Option<bool> =
+                extract_cdp_arg(args, "include_ephemeral", "includeEphemeral")?;
             match tauri::async_runtime::block_on(agent_sessions_list(
                 window.clone(),
                 arg_include_archived,
+                arg_include_ephemeral,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
@@ -9276,10 +9304,26 @@ pub fn dispatch_macos_cdp_command(
             let arg_title: Option<String> = extract_cdp_arg(args, "title", "title")?;
             let arg_workspace_id: Option<String> =
                 extract_cdp_arg(args, "workspace_id", "workspaceId")?;
+            let arg_ephemeral: Option<bool> = extract_cdp_arg(args, "ephemeral", "ephemeral")?;
             match tauri::async_runtime::block_on(agent_sessions_create(
                 window.clone(),
                 arg_title,
                 arg_workspace_id,
+                arg_ephemeral,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_sessions_promote" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            match tauri::async_runtime::block_on(agent_sessions_promote(
+                window.clone(),
+                arg_session_id,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

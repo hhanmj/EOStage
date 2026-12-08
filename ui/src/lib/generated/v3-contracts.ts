@@ -1837,6 +1837,20 @@ export type AgentSendContext = {
   time_range: Record<string, unknown> | null;
   source: string | null;
   model?: AgentModelSelection | null;
+  insar_context?: AgentInsarLiveContextSnapshot | null;
+};
+
+export type AgentInsarLiveContextSnapshot = {
+  schema_version: number;
+  captured_at: string;
+  workflow?: Record<string, unknown> | null;
+  readiness?: Record<string, unknown> | null;
+  credits?: Record<string, unknown> | null;
+  staged?: Record<string, unknown> | null;
+  cloud_jobs?: Record<string, unknown> | null;
+  inversion?: Record<string, unknown> | null;
+  recent_errors?: string[];
+  truncated?: boolean;
 };
 
 export type AgentModelSelection = {
@@ -1887,6 +1901,8 @@ export type AgentSessionSummary = {
   workspace_id?: string | null;
   remembered_output_dir?: string | null;
   last_run_status?: "running" | "awaiting_approval" | "completed" | "failed" | "cancelled" | null;
+  ephemeral?: boolean;
+  promoted_at?: string | null;
 };
 
 export type AgentWorkspace = {

@@ -8012,6 +8012,90 @@
           "x-insar-nullable": true,
           "default": null,
           "description": "Contract 3.36.0: the channel, model and thinking level picked in the composer; null uses the default channel."
+        },
+        "insar_context": {
+          "$ref": "#/$defs/AgentInsarLiveContextSnapshot",
+          "x-insar-nullable": true,
+          "default": null,
+          "description": "Contract 3.39.0: the desktop's structured process snapshot; a passive, read-only reference that never authorizes a tool call."
+        }
+      }
+    },
+    "AgentInsarLiveContextSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "captured_at"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "captured_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workflow": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-insar-opaque-object": true,
+          "default": null
+        },
+        "readiness": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-insar-opaque-object": true,
+          "default": null
+        },
+        "credits": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-insar-opaque-object": true,
+          "default": null
+        },
+        "staged": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-insar-opaque-object": true,
+          "default": null
+        },
+        "cloud_jobs": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-insar-opaque-object": true,
+          "default": null
+        },
+        "inversion": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-insar-opaque-object": true,
+          "default": null
+        },
+        "recent_errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "truncated": {
+          "type": "boolean",
+          "default": false,
+          "description": "The desktop already cut this snapshot to its own budget; the backend may cut it further."
         }
       }
     },
@@ -8295,6 +8379,19 @@
           ],
           "default": null,
           "description": "Status of the session's latest run when known (live runs report running or awaiting_approval; stored runs map completed, failed, and cancelled/interrupted)."
+        },
+        "ephemeral": {
+          "type": "boolean",
+          "default": false,
+          "description": "Contract 3.39.0: an ephemeral session is temporary scratch work; the list leaves it out unless asked for, and startup GC may delete it."
+        },
+        "promoted_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "When an ephemeral session was promoted to a persistent one; null means never promoted."
         }
       }
     },

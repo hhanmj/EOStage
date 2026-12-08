@@ -4816,15 +4816,23 @@ export function createTauriDesktopShellBridge(
     },
     compatibility,
     agent: {
-      sessionsList: (options?: { includeArchived?: boolean }) =>
+      sessionsList: (options?: { includeArchived?: boolean; includeEphemeral?: boolean }) =>
         dependencies.invoke("agent_sessions_list", {
           includeArchived: options?.includeArchived ?? false,
+          includeEphemeral: options?.includeEphemeral ?? false,
         }) as Promise<AgentSessionSummary[]>,
-      sessionsCreate: (title?: string | null, workspaceId?: string | null) =>
+      sessionsCreate: (
+        title?: string | null,
+        workspaceId?: string | null,
+        ephemeral?: boolean,
+      ) =>
         dependencies.invoke("agent_sessions_create", {
           title: title ?? null,
           workspaceId: workspaceId ?? null,
+          ephemeral: ephemeral ?? false,
         }) as Promise<AgentSessionSummary>,
+      sessionsPromote: (sessionId: string) =>
+        dependencies.invoke("agent_sessions_promote", { sessionId }) as Promise<AgentSessionSummary>,
       sessionsDelete: (sessionId: string) =>
         dependencies.invoke("agent_sessions_delete", { sessionId }) as Promise<void>,
       sessionsRename: (sessionId: string, title: string) =>

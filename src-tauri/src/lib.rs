@@ -2292,6 +2292,13 @@ fn run_desktop_with_application_service(
                         }
                     },
                 ));
+            // WS1: leftover ephemeral sessions are swept off the startup path
+            // so a previous run's scratch work never looks like history.
+            if let Ok(gc_host) = app.state::<agent::AgentHostState>().host() {
+                std::thread::spawn(move || {
+                    let _ = gc_host.purge_stale_ephemeral_sessions();
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2593,6 +2600,7 @@ fn run_desktop_with_application_service(
             commands::check_existing_downloaded_scenes,
             commands::agent_sessions_list,
             commands::agent_sessions_create,
+            commands::agent_sessions_promote,
             commands::agent_sessions_delete,
             commands::agent_sessions_rename,
             commands::agent_sessions_set_pinned,

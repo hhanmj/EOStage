@@ -8089,6 +8089,8 @@ pub struct AgentSendContext {
     pub source: Option<String>,
     #[serde(default)]
     pub model: Option<AgentModelSelection>,
+    #[serde(default)]
+    pub insar_context: Option<AgentInsarLiveContextSnapshot>,
 }
 
 impl AgentSendContext {
@@ -8097,6 +8099,46 @@ impl AgentSendContext {
             value
                 .validate()
                 .map_err(|error| format!("{}.{}", "model", error))?;
+        }
+        if let Some(value) = &self.insar_context {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "insar_context", error))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarLiveContextSnapshot {
+    pub schema_version: u64,
+    pub captured_at: String,
+    #[serde(default)]
+    pub workflow: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub readiness: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub credits: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub staged: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub cloud_jobs: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub inversion: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub recent_errors: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl AgentInsarLiveContextSnapshot {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version < 1 as _ {
+            return Err("schema_version must be >= 1".to_string());
+        }
+        if self.captured_at.chars().count() < 1 {
+            return Err("captured_at is too short".to_string());
         }
         Ok(())
     }
@@ -8246,6 +8288,10 @@ pub struct AgentSessionSummary {
     pub remembered_output_dir: Option<String>,
     #[serde(default)]
     pub last_run_status: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub promoted_at: Option<String>,
 }
 
 impl AgentSessionSummary {

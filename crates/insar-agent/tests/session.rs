@@ -15798,3 +15798,180 @@ fn intermediate_progress_commentary_with_tool_calls_persists_as_assistant_messag
         "thinking summary header must also persist: {thinking_done:?}"
     );
 }
+
+#[test]
+fn ephemeral_sessions_stay_out_of_the_list_and_gc_never_deletes_a_persistent_one() {
+    let f = fixture("ephemeral-gc", vec![]);
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    assert!(scratch.ephemeral);
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .all(|summary| summary.session_id != scratch.session_id));
+    let all = f.host.sessions_list_with_ephemeral(false, true).unwrap();
+    assert!(all
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id && summary.ephemeral));
+
+    let removed = f.host.purge_stale_ephemeral_sessions().unwrap();
+    assert_eq!(removed, 1);
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == f.session));
+    assert!(!f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id));
+    assert!(matches!(
+        f.host.stream_poll(&scratch.session_id, 0),
+        Err(HostError::NotFound)
+    ));
+}
+
+#[test]
+fn promoting_an_ephemeral_session_keeps_its_id_events_and_run_ids() {
+    let f = fixture(
+        "promote",
+        vec![text_turn(json!({"text": "好的", "claims": []}))],
+    );
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    let run_id = f
+        .host
+        .send(&scratch.session_id, "整理一下", SendContext::default())
+        .unwrap();
+    events_in(&f, &scratch.session_id, "conclusion", 1);
+    let before = f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.session_id == scratch.session_id)
+        .unwrap();
+    assert_eq!(before.run_ids, vec![run_id.clone()]);
+    // A foreign or legacy summary can lose its title; promotion refills it
+    // from this session's first user message.
+    let path = f.root.join(format!(
+        "agent/sessions/{}/session.json",
+        scratch.session_id
+    ));
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["title"] = json!("");
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+    let promoted = f.host.session_promote(&scratch.session_id).unwrap();
+    assert_eq!(promoted.session_id, scratch.session_id);
+    assert!(!promoted.ephemeral);
+    assert!(promoted.promoted_at.is_some());
+    assert_eq!(promoted.title, "整理一下");
+    assert_eq!(promoted.created_at, before.created_at);
+    assert_eq!(promoted.run_ids, vec![run_id]);
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == promoted.session_id));
+    assert!(f
+        .host
+        .stream_poll(&promoted.session_id, 0)
+        .unwrap()
+        .events
+        .iter()
+        .any(|event| event.kind == "message"));
+    assert!(f.host.run_open(&promoted.run_ids[0]).is_ok());
+}
+
+#[test]
+fn a_passive_process_snapshot_never_joins_the_user_body() {
+    let f = fixture(
+        "passive-context",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {"stage": "idle", "note": "passive-canary-value"},
+        "readiness": {"status": "ready"},
+        "credits": {"remaining": 3},
+        "staged": {"count": 0},
+        "cloud_jobs": {"jobs": []},
+        "inversion": {"pipeline_status": "idle"},
+        "recent_errors": [],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "看一下当前状态",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+
+    let body = first_outbound(&f, &run_id);
+    assert!(
+        body.to_string().contains("[insar-live-context]"),
+        "the passive block reaches the model as a system/developer aid"
+    );
+    let user_bodies: Vec<String> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user" || message["role"] == "user_multimodal")
+        .map(|message| message["content"].to_string())
+        .collect();
+    assert!(!user_bodies.is_empty());
+    for user in user_bodies {
+        assert!(!user.contains("[insar-live-context]"), "{user}");
+        assert!(!user.contains("passive-canary-value"), "{user}");
+    }
+    let system_texts: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert!(
+        system_texts.iter().any(|text| text.contains(
+            "不得据此写盘、创建或控制下载任务、触发 HyP3 扣费、删除数据"
+        )),
+        "the block states that it authorizes nothing: {system_texts:?}"
+    );
+    assert!(system_texts
+        .iter()
+        .any(|text| text.contains("authorization=none")));
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let user_event = events
+        .iter()
+        .find(|event| event.kind == "message" && event.payload["role"] == "user")
+        .unwrap();
+    assert!(!user_event.payload["text"]
+        .to_string()
+        .contains("passive-canary-value"));
+    // The persisted user turn keeps no snapshot: the field stays null and the
+    // bubble keeps no trace of the passive payload.
+    assert!(user_event.payload["context"]["insar_context"].is_null());
+    assert!(!user_event.payload["context"]
+        .to_string()
+        .contains("passive-canary-value"));
+}
