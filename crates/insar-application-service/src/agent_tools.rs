@@ -1,5 +1,6 @@
 //! Agent tool adapter over the one desktop ApplicationService. It shares the
 //! service's Store lease and scheduler; it never opens a Store of its own.
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use insar_agent::{
@@ -148,7 +149,13 @@ fn item_size_bytes(item: &SnapshotItem) -> Option<u64> {
     None
 }
 
-fn batch_page_item_summary(item: &SnapshotItem) -> Value {
+/// One scene as the Agent sees it when no `fields` are requested: scalar
+/// identity and orbital metadata only. Provider payloads, download URLs,
+/// asset manifests, raw metadata bags and dense geometry stay in the Store so
+/// a full page of 100 scenes fits comfortably inside the batch_page result
+/// budget. `selected` reflects the real stored workbench checked set for this
+/// batch, not provider metadata.
+fn batch_page_item_summary(item: &SnapshotItem, checked: &HashSet<String>) -> Value {
     let mut map = Map::new();
     map.insert("item_id".to_owned(), Value::String(item.item_id.clone()));
     map.insert(
@@ -181,10 +188,329 @@ fn batch_page_item_summary(item: &SnapshotItem) -> Value {
             map.insert(key.to_owned(), Value::String(val.to_owned()));
         }
     }
+    if let Some(sensor) = item_meta_str(item, &["sensor", "instrument"]) {
+        map.insert("sensor".to_owned(), Value::String(sensor.to_owned()));
+    }
     if let Some(size_bytes) = item_size_bytes(item) {
         map.insert("size_bytes".to_owned(), Value::from(size_bytes));
     }
+    map.insert(
+        "selected".to_owned(),
+        batch_page_field_value(item, "selected", checked),
+    );
     Value::Object(map)
+}
+
+/// Soft byte budget for one serialized `batch_page` tool result produced by
+/// this application adapter. It bounds what the in-process Agent tool result
+/// carries so a full compact page survives intact instead of being blindly
+/// sliced by the generic history-truncation pass. When a caller explicitly asks
+/// for heavy verbose fields the projection is capped cleanly here with
+/// structured recovery metadata (never a broken mid-JSON cut). Note this is the
+/// adapter's own budget: a separate MCP transport (insar-agent-mcp) applies its
+/// own smaller result cap to external MCP server replies, so this guard does
+/// not claim to bypass that transport limit.
+const BATCH_PAGE_RESULT_BUDGET_BYTES: usize = 48 * 1024;
+
+/// Map a caller-supplied field name (canonical or a common alias) to the
+/// canonical key emitted in the compact projection. Unknown names return
+/// `None` and are reported to the caller as a warning rather than panicking.
+fn resolve_batch_page_field(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "item_id" | "id" | "scene_id" => Some("item_id"),
+        "filename" | "name" | "display_name" => Some("filename"),
+        "acquisition_date" | "date" | "acquisition_datetime" | "datetime" | "acquired" => {
+            Some("acquisition_date")
+        }
+        "flight_direction" | "orbit_direction" | "direction" => Some("flight_direction"),
+        "orbit" | "relative_orbit" | "path" | "path_number" | "track_number" => Some("orbit"),
+        "frame" | "frame_number" => Some("frame"),
+        "polarization" | "pol" => Some("polarization"),
+        "beam_mode" | "beam" => Some("beam_mode"),
+        "processing_level" | "level" => Some("processing_level"),
+        "platform" | "satellite" => Some("platform"),
+        "sensor" => Some("sensor"),
+        "size_bytes" | "size" => Some("size_bytes"),
+        "provider" | "provider_id" => Some("provider"),
+        "selected" => Some("selected"),
+        "bbox" | "bounds" => Some("bbox"),
+        "footprint" | "footprint_geojson" | "geometry" => Some("footprint"),
+        "metadata" => Some("metadata"),
+        "payload" => Some("payload"),
+        "assets" => Some("assets"),
+        "download_url" | "url" => Some("download_url"),
+        "properties" => Some("properties"),
+        _ => None,
+    }
+}
+
+/// Resolve the requested `fields` list. `Ok((None, []))` means the caller
+/// omitted `fields` (or passed an empty array) and gets the compact default.
+/// Unknown names are collected into the ignored list; when *every* requested
+/// name is unknown the call is refused as a clear invalid-parameter error.
+fn resolve_batch_page_fields(
+    fields: Option<&[String]>,
+) -> Result<(Option<Vec<&'static str>>, Vec<String>), ErrorClass> {
+    let Some(names) = fields else {
+        return Ok((None, Vec::new()));
+    };
+    if names.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let mut resolved: Vec<&'static str> = Vec::new();
+    let mut ignored: Vec<String> = Vec::new();
+    for name in names {
+        match resolve_batch_page_field(name) {
+            Some(key) => {
+                if !resolved.contains(&key) {
+                    resolved.push(key);
+                }
+            }
+            None => {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    ignored.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return Err(ErrorClass::InvalidParameters);
+    }
+    Ok((Some(resolved), ignored))
+}
+
+fn batch_page_field_value(item: &SnapshotItem, key: &str, checked: &HashSet<String>) -> Value {
+    match key {
+        "item_id" => Value::String(item.item_id.clone()),
+        "filename" => Value::String(item.display_name.clone()),
+        "acquisition_date" => item
+            .acquisition_datetime
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+        "flight_direction" => item_meta_str(item, &["flight_direction", "orbit_direction"])
+            .and_then(normalize_flight_direction_str)
+            .map(|dir| Value::String(dir.to_owned()))
+            .unwrap_or(Value::Null),
+        "orbit" => item_meta_i64(
+            item,
+            &["relative_orbit", "path", "path_number", "track_number"],
+        )
+        .map(Value::from)
+        .unwrap_or(Value::Null),
+        "frame" => item_meta_i64(item, &["frame", "frame_number"])
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "polarization" => item_meta_str(item, &["polarization"])
+            .map(|v| Value::String(v.to_owned()))
+            .unwrap_or(Value::Null),
+        "beam_mode" => item_meta_str(item, &["beam_mode"])
+            .map(|v| Value::String(v.to_owned()))
+            .unwrap_or(Value::Null),
+        "processing_level" => item_meta_str(item, &["processing_level"])
+            .map(|v| Value::String(v.to_owned()))
+            .unwrap_or(Value::Null),
+        "platform" => item_meta_str(item, &["platform"])
+            .map(|v| Value::String(v.to_owned()))
+            .unwrap_or(Value::Null),
+        "sensor" => item_meta_str(item, &["sensor", "instrument"])
+            .map(|v| Value::String(v.to_owned()))
+            .unwrap_or(Value::Null),
+        "size_bytes" => item_size_bytes(item)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "provider" => Value::String(item.provider_id.clone()),
+        "selected" => Value::Bool(checked.contains(&item.item_id)),
+        "bbox" => item
+            .metadata
+            .get("bbox")
+            .or_else(|| item.payload.get("bbox"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "footprint" => item
+            .footprint_geojson
+            .clone()
+            .map(Value::Object)
+            .unwrap_or(Value::Null),
+        "metadata" => Value::Object(item.metadata.clone()),
+        "payload" => Value::Object(item.payload.clone()),
+        "assets" => item
+            .metadata
+            .get("assets")
+            .or_else(|| item.payload.get("assets"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "download_url" => item_meta_str(item, &["download_url", "url", "href"])
+            .map(|v| Value::String(v.to_owned()))
+            .unwrap_or(Value::Null),
+        "properties" => item
+            .metadata
+            .get("properties")
+            .cloned()
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+fn project_batch_page_item(
+    item: &SnapshotItem,
+    fields: &[&'static str],
+    checked: &HashSet<String>,
+) -> Value {
+    let mut map = Map::new();
+    for key in fields {
+        map.insert(
+            (*key).to_owned(),
+            batch_page_field_value(item, key, checked),
+        );
+    }
+    Value::Object(map)
+}
+
+fn batch_page_overflow_hint(requested_page_size: u64, returned: usize, omitted: usize) -> String {
+    format!(
+        "结果超过工具结果预算，已按有效 JSON 边界截断：本次返回 {returned} 条，省略 {omitted} 条（请求 page_size={requested_page_size}）。\
+         如需一次列全更多文件名，请改传 fields:[\"filename\",\"acquisition_date\"] 以压小每条体积，\
+         或减小 page_size 分页读取；需要导出大批量清单时请直接使用 batch_id 触发导出。"
+    )
+}
+
+/// Assemble the final `batch_page` envelope and, if it would exceed the
+/// tool-result budget, shrink the item list to the largest prefix that keeps
+/// the serialized JSON valid. The cut is never silent: `truncated`, the exact
+/// `returned_count`/`omitted_count`, `requested_page_size`, `page_item_count`
+/// and an actionable `hint` are always present.
+fn finalize_batch_page_result(
+    base: Map<String, Value>,
+    items: Vec<Value>,
+    rows: Option<Value>,
+    requested_page_size: u64,
+) -> Value {
+    let page_item_count = items.len();
+    // Rows are never carried inside the packed base envelope: they would inflate
+    // the advertised cap without being sized against it. They are attached only
+    // as a separate, budget-checked component of the default projection.
+    let build = |kept: &[Value], include_rows: bool, truncated: bool, omitted: usize| -> Value {
+        let mut obj = base.clone();
+        obj.insert("returned_count".to_owned(), Value::from(kept.len()));
+        obj.insert(
+            "requested_page_size".to_owned(),
+            Value::from(requested_page_size),
+        );
+        obj.insert("page_item_count".to_owned(), Value::from(page_item_count));
+        obj.insert("truncated".to_owned(), Value::Bool(truncated));
+        obj.insert("omitted_count".to_owned(), Value::from(omitted));
+        obj.insert("items".to_owned(), Value::Array(kept.to_vec()));
+        if include_rows {
+            if let Some(rows) = &rows {
+                obj.insert("rows".to_owned(), rows.clone());
+            }
+        } else if rows.is_some() {
+            // The default projection's task rows were dropped to keep the
+            // envelope inside the budget; say so instead of losing them silently.
+            obj.insert("rows_omitted_for_budget".to_owned(), Value::Bool(true));
+        }
+        if truncated {
+            obj.insert(
+                "hint".to_owned(),
+                Value::String(batch_page_overflow_hint(
+                    requested_page_size,
+                    kept.len(),
+                    omitted,
+                )),
+            );
+        }
+        Value::Object(obj)
+    };
+    let fits = |value: &Value| {
+        serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= BATCH_PAGE_RESULT_BUDGET_BYTES)
+    };
+    // Largest fitting prefix, given whether rows are attached. `None` when even
+    // the zero-item envelope does not fit (e.g. rows alone overflow the budget).
+    let pack = |include_rows: bool| -> Option<Value> {
+        let zero = build(&[], include_rows, true, page_item_count);
+        if !fits(&zero) {
+            return None;
+        }
+        let mut best = zero;
+        let mut low = 0usize;
+        let mut high = items.len();
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let candidate = build(&items[..mid], include_rows, true, page_item_count - mid);
+            if fits(&candidate) {
+                best = candidate;
+                low = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Some(best)
+    };
+
+    let include_rows = rows.is_some();
+    let full = build(&items, include_rows, false, 0);
+    if fits(&full) {
+        return full;
+    }
+    if let Some(best) = pack(include_rows) {
+        return best;
+    }
+    // Rows alone overflow even with zero items: retry without them.
+    if include_rows {
+        if let Some(best) = pack(false) {
+            return best;
+        }
+    }
+    // Final safety net: rebuild a minimal envelope from the essential identity
+    // and count keys only, guaranteeing the returned JSON never exceeds the
+    // advertised budget even when the caller-supplied base is unexpectedly huge.
+    minimal_batch_page_envelope(&base, page_item_count, requested_page_size)
+}
+
+/// A guaranteed-small `batch_page` envelope used only when the normal base
+/// itself would overflow the budget. Keeps the identifiers and counts the model
+/// needs to recover, and states that extra context was compacted away.
+fn minimal_batch_page_envelope(
+    base: &Map<String, Value>,
+    page_item_count: usize,
+    requested_page_size: u64,
+) -> Value {
+    let mut obj = Map::new();
+    for key in [
+        "search_batch_id",
+        "batch_id",
+        "revision",
+        "page",
+        "page_size",
+        "total_count",
+    ] {
+        if let Some(value) = base.get(key) {
+            obj.insert(key.to_owned(), value.clone());
+        }
+    }
+    obj.insert("returned_count".to_owned(), Value::from(0));
+    obj.insert(
+        "requested_page_size".to_owned(),
+        Value::from(requested_page_size),
+    );
+    obj.insert("page_item_count".to_owned(), Value::from(page_item_count));
+    obj.insert("truncated".to_owned(), Value::Bool(true));
+    obj.insert("omitted_count".to_owned(), Value::from(page_item_count));
+    obj.insert("items".to_owned(), Value::Array(Vec::new()));
+    obj.insert("base_compacted_for_budget".to_owned(), Value::Bool(true));
+    obj.insert(
+        "hint".to_owned(),
+        Value::String(batch_page_overflow_hint(
+            requested_page_size,
+            0,
+            page_item_count,
+        )),
+    );
+    Value::Object(obj)
 }
 
 /// Desktop composition of the Agent `HostPort`. Cloning shares the same service.
@@ -880,6 +1206,7 @@ impl UnifiedApplication for AgentApplication {
         revision: u64,
         page: u32,
         page_size: u32,
+        fields: Option<&[String]>,
     ) -> Result<Value, ErrorClass> {
         let page = self
             .0
@@ -890,18 +1217,63 @@ impl UnifiedApplication for AgentApplication {
                 page_size: u64::from(page_size),
             })
             .map_err(service_error)?;
-        // Provider payloads stay in the Store; the model sees normalized scalar identity and orbital metadata.
-        Ok(json!({
-            // Citation evidence key for a frozen batch the run actually read.
-            "search_batch_id": page.batch_id,
-            "batch_id": page.batch_id,
-            "revision": page.revision,
-            "page": page.page,
-            "page_size": page.page_size,
-            "total_count": page.total_count,
-            "items": page.items.iter().map(batch_page_item_summary).collect::<Vec<_>>(),
-            "rows": page.rows,
-        }))
+        // Provider payloads stay in the Store; the model sees normalized scalar
+        // identity and orbital metadata. An optional `fields` list narrows or
+        // widens that projection for compact listings (e.g. 100+ filenames).
+        let (requested, fields_ignored) = resolve_batch_page_fields(fields)?;
+        // `selected` must report the real stored workbench checked set for this
+        // batch, not provider metadata. The workbench holds selection only for
+        // its active batch; any other batch has no checked scenes.
+        let checked = self
+            .with_task_store(|store| store.load_workbench())
+            .map_err(service_error)?
+            .map_err(|_| ErrorClass::Internal)?
+            .filter(|workbench| workbench.state.batch_id == batch_id)
+            .map(|workbench| {
+                workbench
+                    .state
+                    .checked_item_ids
+                    .into_iter()
+                    .collect::<HashSet<String>>()
+            })
+            .unwrap_or_default();
+        let items: Vec<Value> = match &requested {
+            Some(fields) => page
+                .items
+                .iter()
+                .map(|item| project_batch_page_item(item, fields, &checked))
+                .collect(),
+            None => page
+                .items
+                .iter()
+                .map(|item| batch_page_item_summary(item, &checked))
+                .collect(),
+        };
+        let mut base = Map::new();
+        // Citation evidence key for a frozen batch the run actually read.
+        base.insert("search_batch_id".to_owned(), json!(page.batch_id));
+        base.insert("batch_id".to_owned(), json!(page.batch_id));
+        base.insert("revision".to_owned(), json!(page.revision));
+        base.insert("page".to_owned(), json!(page.page));
+        base.insert("page_size".to_owned(), json!(page.page_size));
+        base.insert("total_count".to_owned(), json!(page.total_count));
+        if !fields_ignored.is_empty() {
+            base.insert("fields_ignored".to_owned(), json!(fields_ignored));
+        }
+        // A `fields` listing is a compact index, so task row states are omitted;
+        // the default projection keeps them (budget-checked, attached separately
+        // so they can never push the envelope past the advertised cap).
+        let rows = if requested.is_none() {
+            Some(serde_json::to_value(&page.rows).unwrap_or_else(|_| json!([])))
+        } else {
+            None
+        };
+        Ok(finalize_batch_page_result(
+            base,
+            items,
+            rows,
+            u64::from(page_size),
+        ))
     }
     fn application_create_task(
         &self,
@@ -1561,5 +1933,57 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", store_path.display(), suffix));
         }
+    }
+
+    /// P2 (budget guarantee): the advertised batch_page cap must hold even when
+    /// the base envelope is unexpectedly huge or default task rows are large.
+    /// Never return serialized JSON over `BATCH_PAGE_RESULT_BUDGET_BYTES`.
+    #[test]
+    fn batch_page_result_never_exceeds_budget_even_with_oversized_base_or_rows() {
+        // (1) Oversized base envelope: the minimal-envelope safety net applies.
+        let mut base = Map::new();
+        base.insert("batch_id".to_owned(), json!("batch-x"));
+        base.insert("search_batch_id".to_owned(), json!("batch-x"));
+        base.insert("total_count".to_owned(), json!(250));
+        base.insert("debug_blob".to_owned(), json!("x".repeat(70_000)));
+        let items: Vec<Value> = (0..100)
+            .map(|i| {
+                json!({"filename": format!("f{i}.zip"),
+                    "acquisition_date": "2026-01-01T00:00:00Z"})
+            })
+            .collect();
+        let capped = finalize_batch_page_result(base, items, None, 100);
+        assert!(
+            serde_json::to_vec(&capped).unwrap().len() <= BATCH_PAGE_RESULT_BUDGET_BYTES,
+            "oversized base must be capped"
+        );
+        assert_eq!(capped["batch_id"], "batch-x");
+        assert_eq!(capped["base_compacted_for_budget"], true, "{capped}");
+        let _: Value = serde_json::from_slice(&serde_json::to_vec(&capped).unwrap()).unwrap();
+
+        // (2) Zero-fit fallback: huge default rows are stripped rather than
+        // pushing the whole envelope past the advertised budget.
+        let mut base2 = Map::new();
+        base2.insert("batch_id".to_owned(), json!("batch-y"));
+        base2.insert("total_count".to_owned(), json!(250));
+        let items2: Vec<Value> = (0..100)
+            .map(|i| json!({"filename": format!("f{i}.zip")}))
+            .collect();
+        let rows = Value::Array(
+            (0..20_000)
+                .map(|i| json!({"item_id": format!("scene-{i}")}))
+                .collect(),
+        );
+        let capped2 = finalize_batch_page_result(base2, items2, Some(rows), 100);
+        assert!(
+            serde_json::to_vec(&capped2).unwrap().len() <= BATCH_PAGE_RESULT_BUDGET_BYTES,
+            "huge rows must not break the cap"
+        );
+        assert_eq!(capped2["batch_id"], "batch-y");
+        assert!(
+            capped2.get("rows").is_none(),
+            "rows must be stripped: {capped2}"
+        );
+        assert_eq!(capped2["rows_omitted_for_budget"], true, "{capped2}");
     }
 }

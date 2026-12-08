@@ -456,9 +456,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
         revision: u64,
         page: u32,
         page_size: u32,
+        fields: Option<&[String]>,
     ) -> Result<Value, ErrorClass> {
         self.inner
-            .application_batch_page(batch_id, revision, page, page_size)
+            .application_batch_page(batch_id, revision, page, page_size, fields)
             .map(slim_agent_page_value)
     }
     fn application_create_task(
