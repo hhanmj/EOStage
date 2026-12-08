@@ -36387,14 +36387,34 @@ files = [\n\
             let mut served = 0usize;
             while std::time::Instant::now() < deadline && served < 2 {
                 if let Ok((mut s, _)) = listener.accept() {
+                    // Windows can inherit the listener's nonblocking mode on accepted
+                    // sockets. Force blocking reads so the first read cannot return an
+                    // empty WouldBlock before the client has sent the request head.
+                    s.set_nonblocking(false).unwrap();
                     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 4096];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req_txt = String::from_utf8_lossy(&buf[..n]);
-                    assert!(req_txt.contains("/v1/projects/ee-vault-proj/value:compute"));
+                    let mut request = Vec::with_capacity(4096);
+                    loop {
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n")
+                            || request.len() >= 16 * 1024
+                        {
+                            break;
+                        }
+                    }
+                    let req_txt = String::from_utf8_lossy(&request);
+                    assert!(
+                        req_txt.contains("/v1/projects/ee-vault-proj/value:compute"),
+                        "unexpected loopback request: {req_txt}"
+                    );
                     assert!(
                         req_txt.contains("Authorization: Bearer vault-oauth-secret-xyz")
-                            || req_txt.contains("authorization: Bearer vault-oauth-secret-xyz")
+                            || req_txt.contains("authorization: Bearer vault-oauth-secret-xyz"),
+                        "unexpected loopback authorization: {req_txt}"
                     );
                     let body = if served == 0 {
                         r#"{"result":1}"#
