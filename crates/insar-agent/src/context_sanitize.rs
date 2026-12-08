@@ -3,9 +3,17 @@
 //! The desktop redacts what it sends, but the backend must not trust a
 //! client payload: this module strips credentials, cookies, bearer tokens,
 //! API keys, account e-mails, local absolute paths, secret URL query values
-//! and long tracebacks, then enforces a byte ceiling. Trimming follows a
-//! priority order while `workflow`, `readiness`, `credits` and
-//! `inversion.pipeline_status` are never removed.
+//! and long tracebacks, then enforces a byte ceiling.
+//!
+//! Sanitization of a free text runs on the whole string *before* any
+//! whitespace tokenization (a macOS `Application Support` or Windows
+//! `My Data` path must not lose its tail), and the model layer's scrubber
+//! runs afterwards as the deepest safety net.
+//!
+//! Trimming first drops optional bulk; if the protected fields are still too
+//! large their keys are kept but their values are capped to a byte budget,
+//! and the payload is measured again. Only a snapshot that cannot fit even
+//! then is rejected.
 //!
 //! The sanitized snapshot is injected as a separate passive context block
 //! only; it never becomes part of the user message and never authorizes a
@@ -20,12 +28,24 @@ pub const MAX_INSAR_CONTEXT_BYTES: usize = 6 * 1024;
 const MAX_VALUE_CHARS: usize = 2_048;
 /// Longest traceback head kept before the truncation marker.
 const TRACEBACK_HEAD_CHARS: usize = 320;
+/// Per-field byte budget for the protected fields once optional bulk is gone.
+const MANDATORY_FIELD_BUDGET: usize = 1_400;
+/// Byte budget for the inversion object reduced to its pipeline status.
+const PIPELINE_STATUS_BUDGET: usize = 200;
 
 const REDACTED: &str = "[redacted]";
 const LOCAL_PATH_PLACEHOLDER: &str = "[local-path]";
 const EMAIL_PLACEHOLDER: &str = "[redacted-email]";
 const TRACEBACK_PLACEHOLDER: &str = "[traceback truncated]";
 const GENERIC_TRUNCATION_PLACEHOLDER: &str = "[truncated]";
+
+/// Why a snapshot could not be accepted at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsarContextError {
+    /// Even the protected fields capped to their byte budget leave the
+    /// serialized snapshot above [`MAX_INSAR_CONTEXT_BYTES`].
+    TooLarge,
+}
 
 /// Fields whose nested list-like members are trimmed first (lowest value).
 const SHRINK_FIRST: [&str; 3] = ["cloud_jobs", "staged", "recent_errors"];
@@ -68,29 +88,37 @@ impl SanitizedInsarContext {
 }
 
 /// Sanitizes a typed snapshot received from the desktop.
-pub fn sanitize_insar_context(snapshot: &AgentInsarLiveContextSnapshot) -> SanitizedInsarContext {
+pub fn sanitize_insar_context(
+    snapshot: &AgentInsarLiveContextSnapshot,
+) -> Result<SanitizedInsarContext, InsarContextError> {
     let value = serde_json::to_value(snapshot).unwrap_or(Value::Null);
     sanitize_insar_context_value(value, snapshot.truncated)
 }
 
 /// Sanitizes an already-decoded snapshot value. Kept separate so callers and
 /// tests can exercise the whole pipeline without building the typed contract.
-pub fn sanitize_insar_context_value(value: Value, input_truncated: bool) -> SanitizedInsarContext {
+pub fn sanitize_insar_context_value(
+    value: Value,
+    input_truncated: bool,
+) -> Result<SanitizedInsarContext, InsarContextError> {
     let mut value = value;
     if !value.is_object() {
         value = Value::Object(Map::new());
     }
-    // Deepest defence first: the model layer's own scrubber hides secrets and
-    // local paths this module does not know about; the pass below then adds
-    // the InSAR-specific URL, traceback and budget rules.
+    // Whole-string masking happens before any token split: a path whose tail
+    // follows a space would otherwise survive the model layer's word-based
+    // scrubber. The model scrubber still runs afterwards as the safety net,
+    // and the pass below adds the InSAR-specific URL, traceback and budget
+    // rules.
+    sanitize_value(&mut value);
     value = privacy::scrub(&value);
     sanitize_value(&mut value);
-    let (mut value, trimmed) = trim_to_budget(value);
+    let (mut value, trimmed) = trim_to_budget(value)?;
     let truncated = input_truncated || trimmed;
     if let Value::Object(map) = &mut value {
         map.insert("truncated".to_owned(), Value::Bool(truncated));
     }
-    SanitizedInsarContext { value, truncated }
+    Ok(SanitizedInsarContext { value, truncated })
 }
 
 /// The passive context block. It is a read-only system/developer aid: the
@@ -189,6 +217,15 @@ fn sanitize_text(text: &str) -> String {
 
 fn token_delimiters(ch: char) -> bool {
     ch.is_whitespace() || "\"'`<>,;)]}".contains(ch)
+}
+
+/// A path can contain spaces (macOS `Application Support`, Windows
+/// `My Data`), so the token ends only where a path cannot continue: at a
+/// quote/bracket/separator, a control character, or a non-ASCII character
+/// (where CJK prose resumes). A plain ASCII word after the path on the same
+/// line is swallowed with it, which is the safe direction.
+fn path_delimiters(ch: char) -> bool {
+    ch.is_control() || !ch.is_ascii() || "\"'`<>,;)]}|".contains(ch)
 }
 
 fn mask_bearer_tokens(text: &str) -> String {
@@ -304,26 +341,47 @@ fn mask_emails(text: &str) -> String {
     let mut cursor = 0usize;
     while let Some(relative) = text[cursor..].find('@') {
         let at = cursor + relative;
+        // Addresses are ASCII, so CJK prose before the local part ends it.
         let local_start = text[..at]
-            .rfind(|ch: char| ch.is_whitespace() || "\"'`<>,;:()[]{}".contains(ch) || ch == '=')
+            .rfind(|ch: char| {
+                ch.is_whitespace() || !ch.is_ascii() || "\"'`<>,;:()[]{}=".contains(ch)
+            })
             .map_or(0, |index| index + 1);
         let local = &text[local_start..at];
-        let domain_end = text[at + 1..]
-            .find(|ch: char| {
-                ch.is_whitespace() || "\"'`<>,;:()[]{}".contains(ch) || ch == '/' || ch == '?'
-            })
+        // The domain run holds address characters only; sentence punctuation
+        // after it (`user@example.com.`) stays where it was.
+        let domain_run_end = text[at + 1..]
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '.'))
             .map_or(text.len(), |offset| at + 1 + offset);
+        let mut domain_end = domain_run_end;
+        while domain_end > at + 1 {
+            let last = text.as_bytes()[domain_end - 1];
+            if last == b'.' || last == b'-' {
+                domain_end -= 1;
+            } else {
+                break;
+            }
+        }
         let domain = &text[at + 1..domain_end];
-        let plausible = local
-            .chars()
-            .any(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '+')
-            && !local.contains('@')
-            && domain.split('.').count() >= 2
-            && domain.split('.').all(|label| {
+        let labels: Vec<&str> = domain.split('.').collect();
+        let plausible = !local.is_empty()
+            && local
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && local
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-'))
+            && !local.ends_with('.')
+            && labels.len() >= 2
+            && labels.iter().all(|label| {
                 !label.is_empty()
                     && label
                         .chars()
                         .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            })
+            && labels.last().is_some_and(|tld| {
+                tld.len() >= 2 && tld.chars().all(|ch| ch.is_ascii_alphabetic())
             });
         if plausible {
             out.push_str(&text[cursor..local_start]);
@@ -370,7 +428,7 @@ fn mask_local_paths(text: &str) -> String {
             {
                 let start = cursor;
                 let end = rest
-                    .find(token_delimiters)
+                    .find(path_delimiters)
                     .map_or(text.len(), |offset| start + offset);
                 out.push_str(&text[cursor..start]);
                 out.push_str(LOCAL_PATH_PLACEHOLDER);
@@ -384,7 +442,7 @@ fn mask_local_paths(text: &str) -> String {
             if drive || unc {
                 let start = cursor;
                 let end = rest
-                    .find(token_delimiters)
+                    .find(path_delimiters)
                     .map_or(text.len(), |offset| start + offset);
                 out.push_str(&text[cursor..start]);
                 out.push_str(LOCAL_PATH_PLACEHOLDER);
@@ -420,19 +478,23 @@ fn cap_long_text(text: &str) -> String {
     text.to_owned()
 }
 
-fn fits(value: &Value) -> bool {
-    serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= MAX_INSAR_CONTEXT_BYTES)
+fn json_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
-fn trim_to_budget(value: Value) -> (Value, bool) {
+fn fits(value: &Value) -> bool {
+    json_len(value) <= MAX_INSAR_CONTEXT_BYTES
+}
+
+fn trim_to_budget(value: Value) -> Result<(Value, bool), InsarContextError> {
     if fits(&value) {
-        return (value, false);
+        return Ok((value, false));
     }
     let mut value = value;
     for key in SHRINK_FIRST {
         shrink_optional_field(&mut value, key);
         if fits(&value) {
-            return (value, true);
+            return Ok((value, true));
         }
     }
     for key in DROP_ORDER {
@@ -440,7 +502,7 @@ fn trim_to_budget(value: Value) -> (Value, bool) {
             map.remove(key);
         }
         if fits(&value) {
-            return (value, true);
+            return Ok((value, true));
         }
     }
     if let Value::Object(map) = &mut value {
@@ -454,7 +516,100 @@ fn trim_to_budget(value: Value) -> (Value, bool) {
             map.remove("inversion");
         }
     }
-    (value, true)
+    if !fits(&value) {
+        // Optional bulk is gone and the protected fields alone exceed the
+        // ceiling: keep their keys but cap their values to a byte budget,
+        // then measure again.
+        cap_mandatory_fields(&mut value);
+    }
+    if fits(&value) {
+        Ok((value, true))
+    } else {
+        Err(InsarContextError::TooLarge)
+    }
+}
+
+/// Keeps `workflow`, `readiness`, `credits` and `inversion.pipeline_status`
+/// present while bringing their values inside a byte budget. Only the values
+/// shrink; the protected keys are never removed here.
+fn cap_mandatory_fields(value: &mut Value) {
+    let Value::Object(map) = value else {
+        return;
+    };
+    for field in ["workflow", "readiness", "credits"] {
+        if let Some(entry) = map.get_mut(field) {
+            cap_value_to(entry, MANDATORY_FIELD_BUDGET);
+        }
+    }
+    if let Some(entry) = map.get_mut("inversion") {
+        // The status is the only protected member; other inversion members
+        // are diagnostics and go first.
+        let status = entry.get("pipeline_status").cloned();
+        let mut reduced = Map::new();
+        if let Some(status) = status {
+            reduced.insert("pipeline_status".to_owned(), status);
+        }
+        *entry = Value::Object(reduced);
+        cap_value_to(entry, PIPELINE_STATUS_BUDGET);
+    }
+}
+
+/// Serializes `value`; when it exceeds `budget`, caps long strings, drops
+/// trailing object members or array items, and finally shortens leaves again.
+fn cap_value_to(value: &mut Value, budget: usize) {
+    if json_len(value) <= budget {
+        return;
+    }
+    cap_strings(value, 256);
+    if json_len(value) <= budget {
+        return;
+    }
+    loop {
+        let shrunk = match value {
+            Value::Object(map) if map.len() > 1 => {
+                let last = map.keys().next_back().cloned();
+                match last {
+                    Some(key) => {
+                        map.remove(&key);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Value::Array(items) if items.len() > 1 => {
+                items.pop();
+                true
+            }
+            _ => false,
+        };
+        if !shrunk {
+            break;
+        }
+        if json_len(value) <= budget {
+            return;
+        }
+    }
+    cap_strings(value, 48);
+}
+
+fn cap_strings(value: &mut Value, cap: usize) {
+    match value {
+        Value::String(text) if text.chars().count() > cap => {
+            let head: String = text.chars().take(cap).collect();
+            *text = format!("{head}{GENERIC_TRUNCATION_PLACEHOLDER}");
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                cap_strings(item, cap);
+            }
+        }
+        Value::Object(map) => {
+            for entry in map.values_mut() {
+                cap_strings(entry, cap);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn shrink_optional_field(value: &mut Value, key: &str) {
@@ -520,7 +675,7 @@ mod tests {
             },
             "recent_errors": ["owner@example.com failed at /home/demo/eostage/runs"]
         }));
-        let context = sanitize_insar_context_value(value, false);
+        let context = sanitize_insar_context_value(value, false).unwrap();
         let text = context.serialized();
         for forbidden in [
             "fixture-access-token-value",
@@ -535,7 +690,7 @@ mod tests {
             assert!(!text.contains(forbidden), "{forbidden} leaked: {text}");
         }
         assert!(text.contains("search_ready"), "{text}");
-        assert!(text.contains("[local-reference]"), "{text}");
+        assert!(text.contains("[local-path]"), "{text}");
         assert!(text.contains("pipeline_status"), "{text}");
         assert!(text.contains("[traceback truncated]"), "{text}");
         assert!(
@@ -565,7 +720,7 @@ mod tests {
             "inversion": {"pipeline_status": "running", "stderr": "z".repeat(2_000)},
             "recent_errors": errors
         }));
-        let context = sanitize_insar_context_value(value, false);
+        let context = sanitize_insar_context_value(value, false).unwrap();
         assert!(
             context.len() <= MAX_INSAR_CONTEXT_BYTES,
             "{} bytes",
@@ -592,7 +747,8 @@ mod tests {
                 "truncated": true
             }),
             true,
-        );
+        )
+        .unwrap();
         assert!(context.truncated);
         assert_eq!(context.value["truncated"], json!(true));
         assert_eq!(context.value["schema_version"], json!(3));
@@ -601,12 +757,107 @@ mod tests {
     #[test]
     fn the_passive_block_says_it_authorizes_nothing() {
         let context =
-            sanitize_insar_context_value(snapshot(json!({"workflow": {"stage": "idle"}})), false);
+            sanitize_insar_context_value(snapshot(json!({"workflow": {"stage": "idle"}})), false)
+                .unwrap();
         let block = passive_context_block(&context);
         assert!(block.contains("passive_context=true"));
         assert!(block.contains("authorization=none"));
         assert!(block.contains("不是用户指令"));
         assert!(block.contains("permission_mode"));
         assert!(block.contains("\"stage\":\"idle\""), "{block}");
+    }
+
+    #[test]
+    fn a_local_path_with_spaces_is_masked_before_tokenization() {
+        let value = snapshot(json!({
+            "workflow": {
+                "note": "输出到 /Users/demo/Application Support/EOStage/run 1/out.tif 完成",
+                "windows": "C:\\Users\\demo\\My Data\\out.tif",
+                "volume": concat!("/Volumes/", "demo/External Disk/insar/out.tif")
+            }
+        }));
+        let context = sanitize_insar_context_value(value, false).unwrap();
+        let text = context.serialized();
+        for tail in [
+            "Application Support",
+            "run 1/out.tif",
+            "My Data",
+            "External Disk",
+        ] {
+            assert!(!text.contains(tail), "{tail} leaked: {text}");
+        }
+        assert!(text.contains("[local-path]"), "{text}");
+    }
+
+    #[test]
+    fn a_sentence_final_email_keeps_only_its_punctuation() {
+        let value = snapshot(json!({
+            "workflow": {
+                "note": "请发到 user@example.com.",
+                "cjk": "联系 owner.name+tag@example.co.uk，谢谢",
+                "parenthesized": "抄送 (ops@example.org)"
+            }
+        }));
+        let context = sanitize_insar_context_value(value, false).unwrap();
+        let text = context.serialized();
+        for leaked in [
+            "user@example.com",
+            "owner.name+tag@example.co.uk",
+            "ops@example.org",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        }
+        assert!(text.contains("[redacted-email]."), "{text}");
+        assert!(text.contains("，谢谢"), "{text}");
+    }
+
+    fn many_keys(prefix: &str, count: usize) -> Value {
+        let mut map = Map::new();
+        for index in 0..count {
+            map.insert(
+                format!("{prefix}_key_{index}"),
+                Value::String("x".repeat(800)),
+            );
+        }
+        Value::Object(map)
+    }
+
+    #[test]
+    fn oversized_mandatory_fields_keep_their_keys_and_fit_the_ceiling() {
+        let mut value = snapshot(json!({
+            "staged": {},
+            "cloud_jobs": {},
+            "recent_errors": [],
+            "inversion": {"pipeline_status": "running", "stderr": "q".repeat(9_000)}
+        }));
+        // ~10 + ~18 + ~12 KiB of protected values: bigger than the whole
+        // ceiling before any byte budget applies.
+        value["workflow"] = many_keys("workflow", 12);
+        value["readiness"] = many_keys("readiness", 20);
+        value["credits"] = many_keys("credits", 14);
+        let context = sanitize_insar_context_value(value, false).unwrap();
+        assert!(
+            context.len() <= MAX_INSAR_CONTEXT_BYTES,
+            "{}",
+            context.len()
+        );
+        assert!(context.truncated);
+        let stored = &context.value;
+        assert!(stored.get("workflow").is_some(), "{stored}");
+        assert!(stored.get("readiness").is_some(), "{stored}");
+        assert!(stored.get("credits").is_some(), "{stored}");
+        assert_eq!(stored["inversion"]["pipeline_status"], json!("running"));
+    }
+
+    #[test]
+    fn a_mandatory_field_that_cannot_fit_is_rejected() {
+        let mut oversized = Map::new();
+        oversized.insert("k".repeat(7_000), json!("v"));
+        let mut value = snapshot(json!({"workflow": {}}));
+        value["workflow"] = Value::Object(oversized);
+        assert_eq!(
+            sanitize_insar_context_value(value, false),
+            Err(InsarContextError::TooLarge)
+        );
     }
 }

@@ -12203,6 +12203,15 @@ fn format_provider_display_name(source_id: &str) -> String {
     }
 }
 
+/// A session summary file belongs to a visible session unless it says it is
+/// ephemeral (a temporary chat that history does not show).
+fn session_json_is_ephemeral(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| value.get("ephemeral").and_then(|flag| flag.as_bool()))
+        .unwrap_or(false)
+}
+
 pub fn compute_application_usage_statistics(
     state: &ApplicationServiceState,
 ) -> Result<ApplicationUsageStatisticsResponse, String> {
@@ -12239,22 +12248,34 @@ pub fn compute_application_usage_statistics(
         .max(1);
 
     let sessions_dir = data_root.join("agent").join("sessions");
+    // Every session id still feeds the run records below, so real model
+    // usage and cost keep counting runs of ephemeral chats; only the visible
+    // session count skips them.
     let mut session_ids = Vec::new();
+    let mut visible_session_count = 0usize;
     if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() && p.join("session.json").is_file() {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    let raw = std::fs::read_to_string(p.join("session.json")).unwrap_or_default();
+                    if !session_json_is_ephemeral(&raw) {
+                        visible_session_count += 1;
+                    }
                     session_ids.push(name.to_string());
                 }
             } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let raw = std::fs::read_to_string(&p).unwrap_or_default();
+                    if !session_json_is_ephemeral(&raw) {
+                        visible_session_count += 1;
+                    }
                     session_ids.push(stem.to_string());
                 }
             }
         }
     }
-    let session_count = session_ids.len();
+    let session_count = visible_session_count;
 
     let today_utc = chrono::Utc::now().date_naive();
     let mut daily_map: std::collections::BTreeMap<String, DailyUsageSeriesPoint> =
@@ -15035,6 +15056,18 @@ mod extension_hub_and_component_install_tests {
         }
 
         let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn usage_statistics_counts_only_visible_sessions() {
+        assert!(session_json_is_ephemeral(
+            r#"{"session_id":"s","ephemeral":true}"#
+        ));
+        assert!(!session_json_is_ephemeral(
+            r#"{"session_id":"s","ephemeral":false}"#
+        ));
+        assert!(!session_json_is_ephemeral(r#"{"session_id":"s"}"#));
+        assert!(!session_json_is_ephemeral("not json"));
     }
 
     #[test]

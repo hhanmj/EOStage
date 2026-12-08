@@ -15975,3 +15975,245 @@ fn a_passive_process_snapshot_never_joins_the_user_body() {
         .to_string()
         .contains("passive-canary-value"));
 }
+
+#[test]
+fn gc_final_check_spares_a_session_promoted_after_the_list_snapshot() {
+    let f = fixture("gc-promote-race", vec![]);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    // A sweep may have listed this session while it was still ephemeral;
+    // promotion lands before the delete decision, so the stale snapshot must
+    // not be trusted.
+    let promoted = f.host.session_promote(&scratch.session_id).unwrap();
+    assert!(!promoted.ephemeral);
+    assert!(!f
+        .host
+        .delete_ephemeral_session_if_residue(&scratch.session_id, now_ms)
+        .unwrap());
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id));
+    assert!(f.host.stream_poll(&scratch.session_id, 0).is_ok());
+
+    // A genuinely leftover ephemeral session is still removed by the same
+    // final check.
+    let residue = f
+        .host
+        .session_create_with(Some("残留".into()), None, true)
+        .unwrap();
+    assert!(f
+        .host
+        .delete_ephemeral_session_if_residue(&residue.session_id, now_ms)
+        .unwrap());
+    assert!(matches!(
+        f.host.stream_poll(&residue.session_id, 0),
+        Err(HostError::NotFound)
+    ));
+}
+
+#[test]
+fn gc_final_check_spares_a_run_that_just_started() {
+    let f = fixture(
+        "gc-run-race",
+        vec![text_turn(json!({"text": "好的", "claims": []}))],
+    );
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    f.replay.open_delay_ms.store(300, Ordering::SeqCst);
+    let host = Arc::clone(&f.host);
+    let session = scratch.session_id.clone();
+    let sender = std::thread::spawn(move || host.send(&session, "开始", SendContext::default()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.host.activity_status().unwrap().live_runs == 0 {
+        assert!(Instant::now() < deadline, "run never registered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // The list said "inactive" a moment ago; the live run says otherwise.
+    assert!(!f
+        .host
+        .delete_ephemeral_session_if_residue(&scratch.session_id, now_ms)
+        .unwrap());
+    assert!(f.host.stream_poll(&scratch.session_id, 0).is_ok());
+    sender.join().unwrap().unwrap();
+    events_in(&f, &scratch.session_id, "conclusion", 1);
+    f.replay.open_delay_ms.store(0, Ordering::SeqCst);
+}
+
+#[test]
+fn send_refuses_an_invalid_snapshot_before_any_side_effect() {
+    let f = fixture("invalid-context", vec![]);
+    for snapshot in [
+        json!({"schema_version": 0, "captured_at": "2026-10-01T00:00:00Z"}),
+        json!({"schema_version": 1, "captured_at": ""}),
+    ] {
+        let snapshot: insar_core::AgentInsarLiveContextSnapshot =
+            serde_json::from_value(snapshot).unwrap();
+        assert!(matches!(
+            f.host.send(
+                &f.session,
+                "hi",
+                SendContext {
+                    insar_context: Some(snapshot),
+                    ..SendContext::default()
+                }
+            ),
+            Err(HostError::Invalid)
+        ));
+    }
+    // A snapshot whose protected field cannot be brought under the byte
+    // ceiling is rejected here too, also before any side effect.
+    let mut oversized_field = serde_json::Map::new();
+    oversized_field.insert("k".repeat(7_000), json!("v"));
+    let oversized = insar_core::AgentInsarLiveContextSnapshot {
+        schema_version: 1,
+        captured_at: "2026-10-01T00:00:00Z".into(),
+        workflow: Some(oversized_field),
+        readiness: None,
+        credits: None,
+        staged: None,
+        cloud_jobs: None,
+        inversion: None,
+        recent_errors: vec![],
+        truncated: false,
+    };
+    assert!(matches!(
+        f.host.send(
+            &f.session,
+            "hi",
+            SendContext {
+                insar_context: Some(oversized),
+                ..SendContext::default()
+            }
+        ),
+        Err(HostError::Invalid)
+    ));
+    assert!(f.host.stream_poll(&f.session, 0).unwrap().events.is_empty());
+    assert_eq!(f.host.activity_status().unwrap().live_runs, 0);
+    let runs = f.root.join("agent").join("runs");
+    assert_eq!(
+        fs::read_dir(&runs)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "no run directory before validation passes"
+    );
+}
+
+#[test]
+fn a_final_model_request_keeps_no_path_tail_or_email() {
+    let f = fixture(
+        "final-request-redaction",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {
+            "macos_path": "/Users/demo/Application Support/LEAK-TAIL/out.tif",
+            "windows_path": "C:\\Users\\demo\\My Data\\LEAK-TAIL\\out.tif",
+            "email": "请发到 user@example.com.",
+            "cjk_email": "联系 owner.name+tag@example.co.uk，谢谢"
+        },
+        "readiness": {"status": "ready"},
+        "credits": {"remaining": 1},
+        "staged": {},
+        "cloud_jobs": {},
+        "inversion": {"pipeline_status": "idle"},
+        "recent_errors": [],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "看一下",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+    let body = first_outbound(&f, &run_id).to_string();
+    for leaked in [
+        "Application Support",
+        "My Data",
+        "LEAK-TAIL",
+        "user@example.com",
+        "owner.name+tag@example.co.uk",
+    ] {
+        assert!(!body.contains(leaked), "{leaked} leaked: {body}");
+    }
+    assert!(body.contains("[insar-live-context]"), "{body}");
+}
+
+#[test]
+fn stop_all_sees_tasks_created_by_an_ephemeral_session() {
+    let f = fixture("stop-all-ephemeral", vec![]);
+    f.fake.create_ok.store(true, Ordering::SeqCst);
+    seed_batch(&f, "batch-b", json!({}), sar_products(), &[]);
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "p1",
+            "propose_plan",
+            json!({"steps": [{"tool_id": "create_task", "input": {
+                "batch_id": "batch-b", "revision": 0, "item_ids": ["B1", "B2"], "options": {}}}]}),
+        ),
+        text_turn(json!({"text": "已提出下载", "claims": []})),
+    ]);
+    f.host
+        .send(&scratch.session_id, "下载这些", SendContext::default())
+        .unwrap();
+    let card = events_in(&f, &scratch.session_id, "confirm_card", 1)[0].clone();
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_in(&f, &scratch.session_id, "conclusion", 1);
+    let created: Vec<String> = f
+        .fake
+        .store
+        .lock()
+        .unwrap()
+        .core_restore(false)
+        .unwrap()
+        .tasks
+        .iter()
+        .map(|task| task.task_id.clone())
+        .filter(|id| id.starts_with("agent-task-"))
+        .collect();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert!(
+        !f.host
+            .sessions_list()
+            .unwrap()
+            .iter()
+            .any(|summary| summary.session_id == scratch.session_id),
+        "the temporary chat still stays out of the history list"
+    );
+    let result = f.host.stop_all().unwrap();
+    assert_eq!(result.cancelled_tasks, created);
+}

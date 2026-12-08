@@ -1067,6 +1067,11 @@ pub struct AgentHost<S, M> {
     models: M,
     files: Mutex<HashMap<String, SessionFileState>>,
     live: Mutex<HashMap<String, Live<S>>>,
+    /// Serializes session lifecycle decisions: a run starting, a session
+    /// promote and a GC delete cannot interleave. Lock order is
+    /// `lifecycle -> live` and `lifecycle -> files`; nothing takes it the
+    /// other way round.
+    lifecycle: Mutex<()>,
     counter: AtomicU64,
     /// Tasks Agent runs created, as (session, task): read once from the run
     /// records on first use, then extended when a run's create_task lands.
@@ -7763,6 +7768,7 @@ where
             models,
             files: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(()),
             counter: AtomicU64::new(0),
             agent_tasks: Mutex::new(None),
             activity: Mutex::new(None),
@@ -8053,6 +8059,9 @@ where
         if !valid_id(session_id) {
             return Err(HostError::Invalid);
         }
+        // The lifecycle lock keeps a concurrent GC decision from deleting the
+        // session between this save and its own re-read.
+        let _lifecycle = lock(&self.lifecycle);
         let mut summary = {
             let _files = lock(&self.files);
             let mut summary = self.load_session(session_id)?;
@@ -8330,6 +8339,13 @@ where
     /// leaves a marker that holds only the id and deletion time. A deletion
     /// that failed half way (marker written, directory left) can be retried.
     pub fn session_delete(&self, session_id: &str) -> Result<(), HostError> {
+        let _lifecycle = lock(&self.lifecycle);
+        self.session_delete_locked(session_id)
+    }
+
+    /// Deletion body; the caller holds the lifecycle lock so a concurrent
+    /// promote or GC decision cannot interleave with the marker write.
+    fn session_delete_locked(&self, session_id: &str) -> Result<(), HostError> {
         if !valid_id(session_id) {
             return Err(HostError::Invalid);
         }
@@ -8445,6 +8461,38 @@ where
         removed
     }
 
+    /// Deletes one session only if it is still an ephemeral residue. The
+    /// decision is made here, under the lifecycle lock, from the current
+    /// `session.json` and the current live runs: a list snapshot taken
+    /// earlier can never remove a session that was promoted meanwhile, and a
+    /// run that registered before this check, or registers while it waits,
+    /// keeps its session. A run that registers only after the deletion finds
+    /// the session gone and fails cleanly instead of being killed mid-run.
+    pub fn delete_ephemeral_session_if_residue(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        let _lifecycle = lock(&self.lifecycle);
+        let summary = match self.load_session(session_id) {
+            Ok(summary) => summary,
+            Err(HostError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let active = {
+            let live = lock(&self.live);
+            live.values().any(|run| run.session_id == session_id)
+        };
+        if ephemeral_session_gc_decision(&summary, active, now_ms).is_none() {
+            return Ok(false);
+        }
+        self.session_delete_locked(session_id)?;
+        Ok(true)
+    }
+
     /// Startup GC removes ephemeral residue only. A persistent session is
     /// never a candidate, no matter how old or quiet it is.
     pub fn purge_stale_ephemeral_sessions(&self) -> Result<usize, HostError> {
@@ -8453,23 +8501,12 @@ where
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or(0);
         let sessions = self.sessions_list_with_ephemeral(true, true)?;
-        if sessions.is_empty() {
-            return Ok(0);
-        }
-        let active: HashSet<String> = {
-            let live = lock(&self.live);
-            live.values().map(|run| run.session_id.clone()).collect()
-        };
         let mut removed = 0usize;
         for summary in sessions {
-            let is_active = active.contains(&summary.session_id);
-            if ephemeral_session_gc_decision(&summary, is_active, now_ms).is_none() {
-                continue;
-            }
             // Best effort: one unreadable residue must not stop the sweep.
-            match self.session_delete(&summary.session_id) {
-                Ok(()) => removed += 1,
-                Err(HostError::NotFound) => {}
+            match self.delete_ephemeral_session_if_residue(&summary.session_id, now_ms) {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
                 Err(_) => {}
             }
         }
@@ -9719,6 +9756,18 @@ where
         {
             return Err(HostError::Invalid);
         }
+        // Contract validation and re-sanitization happen before any run, file
+        // or Store side effect: an invalid or oversized snapshot is refused
+        // without creating a run, a directory or a row.
+        let passive_insar_block = match context.insar_context.as_ref() {
+            Some(snapshot) => {
+                snapshot.validate().map_err(|_| HostError::Invalid)?;
+                let sanitized = context_sanitize::sanitize_insar_context(snapshot)
+                    .map_err(|_| HostError::Invalid)?;
+                Some(context_sanitize::passive_context_block(&sanitized))
+            }
+            None => None,
+        };
         let non_attachment_ctx = SendContext {
             aoi: context.aoi.clone(),
             time_range: context.time_range.clone(),
@@ -9775,6 +9824,10 @@ where
         // If the session only has a run parked on an unapproved card, supersede
         // that parked plan immediately so the user's new turn can proceed.
         let superseded: Vec<Parked<S>> = {
+            // Run registration is serialized with GC promotion/deletion: a
+            // GC decision either sees this run (and skips) or this send sees
+            // the marker and fails before a run exists.
+            let _lifecycle = lock(&self.lifecycle);
             let mut live = lock(&self.live);
             if live
                 .values()
@@ -9806,6 +9859,7 @@ where
             &mut summary,
             text,
             context,
+            passive_insar_block,
             run_epoch,
             truncated,
             cancel_tasks_on_truncate,
@@ -10393,6 +10447,7 @@ where
         summary: &mut SessionSummary,
         text: &str,
         context: SendContext,
+        passive_insar_block: Option<String>,
         run_epoch: u64,
         truncated: Arc<AtomicBool>,
         cancel_tasks_on_truncate: Arc<AtomicBool>,
@@ -10826,11 +10881,13 @@ where
             // system/developer aid. It is sanitized again here (the backend
             // never trusts the desktop payload), it never joins the user
             // body, and it grants no write, paid-call or delete permission.
-            if let Some(insar_context) = context.insar_context.as_ref() {
-                let sanitized = context_sanitize::sanitize_insar_context(insar_context);
+            // Already validated and sanitized by `send` before any side
+            // effect; the block is read-only and states that it authorizes
+            // nothing.
+            if let Some(block) = passive_insar_block {
                 messages.push(Message {
                     role: "system".into(),
-                    content: context_sanitize::passive_context_block(&sanitized),
+                    content: block,
                 });
             }
             messages.extend(earlier);
@@ -14551,13 +14608,16 @@ where
     /// Tasks Agent runs created, from the run records of every session: an
     /// `execution` event of `create_task` whose result said `created=true`.
     /// A task the service reused (`created=false`) belongs to the user.
+    /// This internal scan explicitly includes archived and ephemeral
+    /// sessions: stop-all and permission facts must see a temporary chat's
+    /// tasks even though the history list hides them.
     /// `complete` is false when the sessions directory or a listed run
     /// record could not be read (that record is skipped). A session whose
     /// summary cannot be read is not listed by `sessions_list` and so not
     /// seen here; that is not detected as an error.
     fn scan_agent_created_tasks(&self) -> (Vec<(String, String)>, bool) {
         let mut found: Vec<(String, String)> = Vec::new();
-        let Ok(sessions) = self.sessions_list() else {
+        let Ok(sessions) = self.sessions_list_with_ephemeral(true, true) else {
             return (found, false);
         };
         let mut complete = true;
@@ -15604,7 +15664,8 @@ mod ws1_contract_tests {
                 "truncated": false
             }),
             false,
-        );
+        )
+        .unwrap();
         let block = context_sanitize::passive_context_block(&context);
         assert!(block.contains("authorization=none"), "{block}");
         assert!(block.contains("permission_mode"), "{block}");
