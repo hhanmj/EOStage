@@ -55,7 +55,12 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
-import { getAgentModelSelection } from "./agentModelSelection";
+import {
+  AGENT_MODEL_GLOBAL_SESSION,
+  AGENT_MODEL_SELECTION_STORAGE_KEY,
+  AGENT_MODEL_SELECTION_SYNC_EVENT,
+  getAgentModelSelection,
+} from "./agentModelSelection";
 import { AgentContextHud } from "./AgentContextHud";
 import { resolveActiveModelMeta } from "@/shell/api/channelModels";
 import {
@@ -232,7 +237,45 @@ export function AgentComposer({
     () => getAgentModelSelection(sessionId) ?? null,
   );
   useEffect(() => {
-    setSelectedModel(getAgentModelSelection(sessionId) ?? null);
+    const syncSelectedModel = (selection: AgentModelSelection | null) => {
+      setSelectedModel((previous) => {
+        if (
+          previous?.channel_id === selection?.channel_id &&
+          previous?.model_id === selection?.model_id &&
+          (previous?.reasoning_level ?? null) === (selection?.reasoning_level ?? null)
+        ) {
+          return previous;
+        }
+        return selection;
+      });
+    };
+    syncSelectedModel(getAgentModelSelection(sessionId) ?? null);
+    const onModelSync = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        sessionKey?: string;
+        selection?: AgentModelSelection | null;
+        updateGlobal?: boolean;
+      }>).detail;
+      if (!detail) return;
+      const sessionKey = detail.sessionKey || AGENT_MODEL_GLOBAL_SESSION;
+      if (
+        sessionKey === (sessionId || AGENT_MODEL_GLOBAL_SESSION) ||
+        (!sessionId && detail.updateGlobal !== false)
+      ) {
+        syncSelectedModel(detail.selection ?? null);
+      }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (!sessionId && event.key === AGENT_MODEL_SELECTION_STORAGE_KEY) {
+        syncSelectedModel(getAgentModelSelection(null) ?? null);
+      }
+    };
+    window.addEventListener(AGENT_MODEL_SELECTION_SYNC_EVENT, onModelSync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(AGENT_MODEL_SELECTION_SYNC_EVENT, onModelSync);
+      window.removeEventListener("storage", onStorage);
+    };
   }, [sessionId]);
   const hasImageAttachments = sessionHasImages || effectiveAttachments.some(
     (attachment) => attachment.kind === "image"
