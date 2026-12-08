@@ -369,7 +369,18 @@ pub fn execute_gis_raster_probe_source(
     req: &GisRasterProbeSourceRequest,
 ) -> Result<Value, String> {
     let candidates = local_raster_probe_candidates(&req.source);
-    if candidates.is_empty() {
+    let available = |source: String| {
+        json!({
+            "ok": true,
+            "available": true,
+            "source_path": source,
+            "reason_code": null,
+            "reason": null,
+        })
+    };
+    let engine = discover_native_gis_engine();
+    let mut candidates = candidates.into_iter();
+    let Some(first) = candidates.next() else {
         return Ok(json!({
             "ok": true,
             "available": false,
@@ -377,32 +388,23 @@ pub fn execute_gis_raster_probe_source(
             "reason_code": "DEM_INVALID_RASTER",
             "reason": "DEM_INVALID_RASTER: 任务输出目录中未找到可供像元采样的 GeoTIFF 影像",
         }));
-    }
-    let engine = discover_native_gis_engine();
-    let mut last_error = None;
+    };
+    let mut last_error = match engine.inspect_raster_source(&first) {
+        Ok(_) => return Ok(available(first)),
+        Err(error) => error,
+    };
     for resolved in candidates {
         match engine.inspect_raster_source(&resolved) {
-            Ok(_) => {
-                return Ok(json!({
-                    "ok": true,
-                    "available": true,
-                    "source_path": resolved,
-                    "reason_code": null,
-                    "reason": null,
-                }));
-            }
-            Err(error) => last_error = Some(error),
+            Ok(_) => return Ok(available(resolved)),
+            Err(error) => last_error = error,
         }
     }
-    let Some(error) = last_error else {
-        return Err("DEM_INVALID_RASTER: no raster candidate was available".to_owned());
-    };
     Ok(json!({
         "ok": true,
         "available": false,
         "source_path": null,
-        "reason_code": error.code().as_str(),
-        "reason": error.to_string(),
+        "reason_code": last_error.code().as_str(),
+        "reason": last_error.to_string(),
     }))
 }
 

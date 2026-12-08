@@ -355,6 +355,17 @@ fn archived_completed_dem_source_survives_active_only_restore_and_reopen() {
             &custom_input_path,
             &custom_output_root,
         );
+        store
+            .save_task_transfer_telemetry_with_network(
+                &insar_store::StoreTaskTransferTelemetryUpdate {
+                    task_id: "archived-source".to_owned(),
+                    expected_revision: 0,
+                    transfer_active_millis: 1_234,
+                    updated_at: "2026-08-17T00:00:30Z".to_owned(),
+                },
+                Some(5_678),
+            )
+            .expect("save archived task network telemetry");
         complete(&mut store, "archived-source", "2026-08-17T00:01:00Z");
         archive(&mut store, "archived-source", "2026-08-17T00:02:00Z");
         assert!(store
@@ -382,6 +393,7 @@ fn archived_completed_dem_source_survives_active_only_restore_and_reopen() {
             .as_ref()
             .expect("archived operation metadata");
         assert_eq!(operation.source_provider.as_deref(), Some(PROVIDER));
+        assert_eq!(history.items[0].task.network_bytes_received, Some(5_678));
         assert_eq!(
             operation.bbox.as_deref(),
             Some([100.0, 30.0, 101.0, 31.0].as_slice())

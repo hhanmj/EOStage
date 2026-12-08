@@ -5,8 +5,12 @@ import React from "react";
 import { cleanup, render } from "../../test-utils/render-harness";
 import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
 import type { ApplicationTask } from "../../shell/api/types";
+import { setCurrentLocale } from "../../i18n/index.ts";
 
-test.afterEach(cleanup);
+test.afterEach(() => {
+  cleanup();
+  setCurrentLocale("zh-CN");
+});
 
 function demTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
   return {
@@ -46,6 +50,22 @@ test("running DEM speed slot stays present when a fresh sample is absent", () =>
   view.rerender(<DesktopDownloadDrawer open variant="page" tasks={[{ ...initial, speed_formatted: undefined }]} />);
   assert.ok(view.getByText(/速度 --/));
   assert.ok(view.getByText(/网络已接收 12\.0 KB/));
+});
+
+test("tasks without operation metadata do not show a data-channel badge", () => {
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[demTask()]} />);
+  assert.equal(view.queryByTestId("task-data-channel-badge") === null, true);
+});
+
+test("download telemetry and badge copy localize in English", () => {
+  setCurrentLocale("en");
+  const view = render(
+    <DesktopDownloadDrawer open variant="page" tasks={[demTask({ data_channel: "FUTURE_PROVIDER" })]} />,
+  );
+  assert.ok(view.getByText(/Network received 12\.0 KB/));
+  assert.ok(view.getByText(/Speed --/));
+  assert.ok(view.getByText("Unknown channel"));
+  assert.equal(view.getByTestId("task-data-channel-badge").getAttribute("title"), "Data channel (not network proxy)");
 });
 
 test("unknown frozen channels never fall back to the merged DEM route", () => {

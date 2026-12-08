@@ -356,7 +356,7 @@ const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
 };
 
 const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
-  "compat.dem": "未知渠道",
+  get "compat.dem"() { return t("downloads.row.unknownChannel"); },
   "compat.sar": "NASA ASF DAAC",
   "compat.optical": "光学卫星归档中心",
   "compat.gacos": "GACOS 官方申请",
@@ -398,8 +398,8 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
 /** Strict badge mapping: a routing alias or unmapped code is never a channel guess. */
 export function taskDataChannelLabel(provider: string | null | undefined): string {
   const raw = (provider || "").trim();
-  if (!raw) return "未知渠道";
-  return CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? "未知渠道";
+  if (!raw) return t("downloads.row.unknownChannel");
+  return CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? t("downloads.row.unknownChannel");
 }
 
 /**

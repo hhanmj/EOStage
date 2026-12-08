@@ -65,7 +65,7 @@ function parseTaskOverviewBbox(raw: unknown): [number, number, number, number] |
     throw new Error("TASK_OVERVIEW_INVALID: operation.bbox must contain four finite numbers");
   }
   const [west, south, east, north] = raw as [number, number, number, number];
-  if (west < -180 || west > 180 || east < -180 || east > 180 || south < -90 || south > 90 || north < -90 || north > 90 || south >= north || west === east) {
+  if (west < -180 || west > 180 || east < -180 || east > 180 || south < -90 || south > 90 || north < -90 || north > 90 || south >= north || west >= east) {
     throw new Error("TASK_OVERVIEW_INVALID: operation.bbox is out of range");
   }
   return [west, south, east, north];

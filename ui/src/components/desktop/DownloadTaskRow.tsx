@@ -472,7 +472,8 @@ export function DownloadTaskRow({
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
   const dataChannelLabel = taskDataChannelLabel(task.data_channel);
-  const dataChannelKnown = dataChannelLabel !== "未知渠道";
+  const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
+  const showDataChannel = task.data_channel !== undefined;
   const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
   const dataType =
@@ -566,11 +567,13 @@ export function DownloadTaskRow({
     if (showFinalSize && sizeText) line2Parts.push(sizeText);
     if (typeof task.network_bytes_received === "number" || isDem) {
       line2Parts.push(
-        `网络已接收 ${typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--"}`,
+        t("downloads.row.networkReceived", {
+          bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
+        }),
       );
     }
     if (task.status === "running") {
-      line2Parts.push(`速度 ${task.speed_formatted ?? "--"}`);
+      line2Parts.push(t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }));
     }
     if (task.status === "running" && eta.kind !== "hidden") {
       line2Parts.push(eta.textZh);
@@ -662,18 +665,20 @@ export function DownloadTaskRow({
                   </span>
                 )}
               </span>
-              <span
-                data-testid="task-data-channel-badge"
-                title="数据渠道（不是网络代理）"
-                className={cn(
-                  "inline-flex shrink-0 rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold leading-tight",
-                  dataChannelKnown
-                    ? "bg-sp-success-bg text-sp-success-text"
-                    : "bg-sp-surface-muted text-sp-text-muted",
-                )}
-              >
-                {dataChannelLabel}
-              </span>
+              {showDataChannel && (
+                <span
+                  data-testid="task-data-channel-badge"
+                  title={t("downloads.row.dataChannelTitle")}
+                  className={cn(
+                    "inline-flex shrink-0 rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold leading-tight",
+                    dataChannelKnown
+                      ? "bg-sp-success-bg text-sp-success-text"
+                      : "bg-sp-surface-muted text-sp-text-muted",
+                  )}
+                >
+                  {dataChannelLabel}
+                </span>
+              )}
               {priority === "high" && (
                 <span
                   data-testid="task-priority-badge"

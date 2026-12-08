@@ -1136,6 +1136,7 @@ impl TaskStore {
                 item.task.other_bytes = telemetry.other_bytes;
                 item.task.transferred_bytes = telemetry.transferred_bytes;
                 item.task.total_bytes = telemetry.total_bytes;
+                item.task.network_bytes_received = telemetry.network_bytes_received;
             }
         }
         Ok(StoreTaskHistoryPage {
@@ -3104,11 +3105,31 @@ fn validate_task_operation_bbox(values: Vec<f64>) -> Option<Vec<f64>> {
         || !(-90.0..=90.0).contains(south)
         || !(-90.0..=90.0).contains(north)
         || south >= north
-        || west == east
+        || west >= east
     {
         return None;
     }
     Some(values)
+}
+
+#[cfg(test)]
+mod operation_bbox_tests {
+    use super::*;
+
+    #[test]
+    fn inverted_task_bbox_is_rejected() {
+        let operation: insar_core::TaskOperationDescriptor =
+            serde_json::from_value(serde_json::json!({
+                "operation_id": "op-inverted-bbox",
+                "kind": "dem",
+                "phase": "download",
+                "region_id": "region-1",
+                "approved_worker_operation": "dem_download",
+                "payload": { "bbox": [110.0, 0.0, 100.0, 10.0] }
+            }))
+            .unwrap();
+        assert_eq!(task_operation_bbox(Some(&operation)), None);
+    }
 }
 
 fn task_dataset_id_with_operation(

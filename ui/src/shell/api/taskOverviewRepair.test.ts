@@ -61,6 +61,19 @@ test("strict operation parsing rejects non-string provider metadata", () => {
   assert.throws(() => parseStoreTaskSummary(raw), /operation.source_provider/);
 });
 
+test("inverted task bbox is rejected instead of treated as antimeridian", () => {
+  const raw = summary();
+  (raw.operation as Record<string, unknown>).bbox = [110, 0, 100, 10];
+  assert.throws(() => parseStoreTaskSummary(raw), /operation.bbox is out of range/);
+});
+
+test("an existing operation with unknown provider keeps an explicit unknown channel", () => {
+  const raw = summary();
+  (raw.operation as Record<string, unknown>).source_provider = null;
+  const parsed = parseStoreTaskSummary(raw);
+  assert.equal(mapStoreTaskSummaryToApplicationTask(parsed).data_channel, "");
+});
+
 test("old operation payloads remain readable without bbox", () => {
   const raw = summary();
   delete (raw.operation as Record<string, unknown>).bbox;

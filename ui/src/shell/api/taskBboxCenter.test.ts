@@ -6,8 +6,8 @@ test("task bbox center uses the frozen WGS84 bounds", () => {
   assert.deepEqual(taskBboxCenter([116.5, 31.25, 117.75, 32.25]), { lon: 117.125, lat: 31.75 });
 });
 
-test("antimeridian bbox center wraps to the geographic center", () => {
-  assert.deepEqual(taskBboxCenter([170, -10, -170, 10]), { lon: 180, lat: 0 });
+test("inverted bbox has no guessed center", () => {
+  assert.equal(taskBboxCenter([170, -10, -170, 10]), null);
 });
 
 test("absent or invalid bbox has no guessed center", () => {

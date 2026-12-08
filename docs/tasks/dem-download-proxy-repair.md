@@ -46,11 +46,11 @@ This is a bounded repair of existing download, settings, task-overview and raste
 1. Two unequal cumulative transfer chunks accumulate to their sum and yield a positive measured rate. DEM tile events and optical-derived events use one documented cumulative semantic.
 2. A running DEM drawer/task row shows `网络已接收 …` from `network_bytes_received`; it does not label those bytes as final output size or a percentage.
 3. While running, the speed line remains present. A missing fresh sample displays `速度 --`; no rate is invented.
-4. The task badge uses the frozen `operation.source_provider` through a reviewed strict code-to-zh-CN map. Known DEM/source routes are distinguished; absent, unknown and unmapped values show `未知渠道`. Mixed multi-item tasks do not borrow an item-specific route.
+4. The task badge uses the frozen `operation.source_provider` through a reviewed strict code-to-zh-CN map. Known DEM/source routes are distinguished; when operation metadata is absent no badge is shown, and when operation exists with an unknown/unmapped provider the badge shows the localized `未知渠道` label. Mixed multi-item tasks do not borrow an item-specific route.
 5. After saving Direct and leaving/re-entering settings from another page, the first render shows Direct rather than System; the queued backend read reconciles external changes.
 6. Saved proxy copy says new requests use the saved route and active tasks adopt it at the next safe boundary. Task-overview polling drives pending policy application after activity ends.
 7. Existing frozen DEM snapshots remain readable and safe to resume. DEM execution/resume/retry reads current product proxy settings at execution start; Direct-to-System adoption is covered without changing an in-flight response or `.part`/Range identity.
-8. A completed task shows the probe only when a supported readable raster is actually present. ZIP/TAR/H5-only output does not show it. Known bbox centers become default longitude/latitude; the legacy fallback is used only when bbox is absent.
+8. A completed task shows the probe only when a supported readable raster is actually present. ZIP/TAR/H5-only output does not show it. Known bbox centers become default longitude/latitude; a missing bbox leaves both probe inputs empty rather than using a hardcoded Hefei fallback.
 9. Probe failures retain typed code and bounded real reason, including `GIS_ENGINE_UNAVAILABLE` and `DEM_INVALID_RASTER`; unsupported host, out-of-bounds coordinates and no-GeoTIFF paths have explicit interaction coverage.
 
 ### Reproduction and focused RED-to-GREEN plan
