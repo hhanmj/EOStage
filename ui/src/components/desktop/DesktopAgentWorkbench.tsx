@@ -604,6 +604,18 @@ function normalizeInlineReasoning(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/** 同一回合的 message/conclusion 终态可能重复投递同一份终稿，仅用于精确去重。 */
+function normalizeTerminalReplyText(text: string): string {
+  return normalizeInlineReasoning(text);
+}
+
+function terminalReplyText(item: StreamItem): string | null {
+  return item.kind === "conclusion" ||
+    (item.kind === "message" && item.role === "assistant")
+    ? item.text
+    : null;
+}
+
 export function DesktopAgentWorkbench({
   defaultDownloadDir = "",
   sourceNames,
@@ -3340,12 +3352,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     >();
     const suppressedConclusionIndices = new Set<number>();
+    const suppressedDuplicateTerminalIndices = new Set<number>();
+    const finalReplyIdxByItemIdx = new Map<number, number>();
     const activeRunIdsWithHeader = new Set<string>();
     const collapsedActiveRunIds = new Set<string>();
     if (forcedSubscene || classifiedItems.length === 0) {
       return {
         byItemIdx,
         suppressedConclusionIndices,
+        suppressedDuplicateTerminalIndices,
+        finalReplyIdxByItemIdx,
         activeRunIdsWithHeader,
         collapsedActiveRunIds,
       };
@@ -3372,21 +3388,40 @@ function saveStoredSessionDraft(key: string, value: string): void {
         (activeRunId !== null && turnRunIds.has(activeRunId)) ||
         runs.some((r) => r.status === "running" && turnRunIds.has(r.run_id));
 
-      let finalReplyIdx = -1;
-      for (let i = range.end; i >= range.start; i--) {
-        if (classifiedItems[i].kind === "conclusion") {
-          finalReplyIdx = i;
-          break;
+      // 完成态按事件顺序选择最后一条终态：混合 message/conclusion 终态可能分别到达。
+      // 若固定优先 conclusion，后到正文会被误当作中间回复，导致终稿顺序颠倒、
+      // 全部回复模式下重复显示/重复结束控件。运行中仍只把已到达的 conclusion 视作终态，
+      // 避免流式 assistant message 被提前当作最终回答而脱离工作过程。
+      const terminalReplyIndices: number[] = [];
+      let activeConclusionIdx = -1;
+      for (let i = range.start; i <= range.end; i++) {
+        const it = classifiedItems[i];
+        if (
+          it.kind === "conclusion" ||
+          (it.kind === "message" && it.role === "assistant")
+        ) {
+          terminalReplyIndices.push(i);
+          if (it.kind === "conclusion") activeConclusionIdx = i;
         }
       }
-      if (!isTurnActive && finalReplyIdx === -1) {
-        for (let i = range.end; i >= range.start; i--) {
-          const it = classifiedItems[i];
-          if (it.kind === "message" && it.role === "assistant") {
-            finalReplyIdx = i;
-            break;
-          }
+      const finalReplyIdx = isTurnActive
+        ? activeConclusionIdx
+        : (terminalReplyIndices.at(-1) ?? -1);
+      const finalReplyText =
+        finalReplyIdx >= 0 ? terminalReplyText(classifiedItems[finalReplyIdx]) : null;
+      for (const terminalIdx of terminalReplyIndices) {
+        if (terminalIdx === finalReplyIdx) continue;
+        const terminalText = terminalReplyText(classifiedItems[terminalIdx]);
+        if (
+          finalReplyText !== null &&
+          terminalText !== null &&
+          normalizeTerminalReplyText(terminalText) === normalizeTerminalReplyText(finalReplyText)
+        ) {
+          suppressedDuplicateTerminalIndices.add(terminalIdx);
         }
+      }
+      for (let i = range.start; i <= range.end; i++) {
+        if (finalReplyIdx >= 0) finalReplyIdxByItemIdx.set(i, finalReplyIdx);
       }
 
       const collapsibleIndices: number[] = [];
@@ -3466,6 +3501,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           const replyItem = classifiedItems[replyIdx];
           if (
             replyItem.kind === "message" &&
+            !suppressedDuplicateTerminalIndices.has(replyIdx) &&
             shouldFoldIntermediateReplyToTrace({
               role: replyItem.role,
               isFinalReply: replyIdx === finalReplyIdx,
@@ -3595,6 +3631,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
     return {
       byItemIdx,
       suppressedConclusionIndices,
+      suppressedDuplicateTerminalIndices,
+      finalReplyIdxByItemIdx,
       activeRunIdsWithHeader,
       collapsedActiveRunIds,
     };
@@ -5782,6 +5820,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   ) : (
                     <>
                       {classifiedItems.map((item, idx) => {
+                      if (turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) return null;
                       const foldMeta = turnProcessMeta.byItemIdx.get(idx);
                       const foldToggle =
                         foldMeta && foldMeta.isFirst ? (
@@ -5828,6 +5867,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       switch (item.kind) {
                         case "message": {
                           const isUser = item.role === "user";
+                          const selectedFinalReplyIdx = turnProcessMeta.finalReplyIdxByItemIdx.get(idx);
+                          const isFinalReply =
+                            selectedFinalReplyIdx === idx ||
+                            (selectedFinalReplyIdx === undefined &&
+                              lastTerminalIdxByRunId.get(item.run_id) === idx);
                           // 是否为同一回合中、后续仍有最终回答/结论的中间助手回复。
                           // 用于 (a) 「仅最终回答」折叠隐藏判定，及 (b) 「全部回复」模式下不给中间回复重复挂操作栏。
                           let hasLaterAssistantReplyInTurn = false;
@@ -6055,9 +6099,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   }
                                 />
                                 <AgentMarkdownRenderer content={item.text} />
-                                {!(
-                                  foldedReplies === "all" && hasLaterAssistantReplyInTurn
-                                ) && (
+                                {isFinalReply && (
                                   <AgentMessageActionBar
                                     role="assistant"
                                     content={item.text}
@@ -6279,7 +6321,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 isEvidenceExpanded={expandedEvidences[item.run_id] || false}
                                 onToggleEvidenceExpand={toggleEvidenceExpand}
                                 onTaskAction={onTaskAction}
-                                showActionBar
+                                showActionBar={
+                                  turnProcessMeta.finalReplyIdxByItemIdx.get(idx) === idx ||
+                                  (!turnProcessMeta.finalReplyIdxByItemIdx.has(idx) &&
+                                    lastTerminalIdxByRunId.get(item.run_id) === idx)
+                                }
                                 turnIndex={idx}
                                 isRunning={activeRunId === item.run_id}
                                 onRetryTurn={() => handleRetryTurn(item.run_id)}

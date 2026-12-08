@@ -256,6 +256,139 @@ function installHistory(events: AgentStreamEvent[]) {
   });
 }
 
+const EXPORT_REQUEST = "导出表格并写成文档";
+const EXPORT_ADVICE = "文档写入失败，我将重试并改用导出目录。";
+const EXPORT_FINAL = "已导出表格并写入文档，共 2 个产物。";
+
+/** Owner 报告的真实双工具导出回合；终态消息与结论可能分别到达。 */
+function buildExportTurnEvents(
+  finalKinds: Array<"message" | "conclusion"> = ["conclusion"]
+): AgentStreamEvent[] {
+  const events: AgentStreamEvent[] = [
+    {
+      seq: 1,
+      ts: "2026-11-11T00:00:01Z",
+      kind: "message",
+      payload: { run_id: "run-1", role: "user", text: EXPORT_REQUEST, context: null },
+    },
+    {
+      seq: 2,
+      ts: "2026-11-11T00:00:02Z",
+      kind: "message",
+      payload: {
+        run_id: "run-1",
+        role: "assistant",
+        text: "我先导出结果表格。",
+        thinking_text: "先导出表格。",
+        thinking_ms: 300,
+        context: null,
+      },
+    },
+    {
+      seq: 3,
+      ts: "2026-11-11T00:00:03Z",
+      kind: "tool_round",
+      payload: {
+        run_id: "run-1",
+        call_id: "call-1",
+        tool_id: "export_local_table",
+        status: "done",
+        duration_ms: 900,
+      },
+    },
+    {
+      seq: 4,
+      ts: "2026-11-11T00:00:05Z",
+      kind: "tool_round",
+      payload: {
+        run_id: "run-1",
+        call_id: "call-2",
+        tool_id: "write_local_document",
+        status: "failed",
+        duration_ms: 700,
+      },
+    },
+    {
+      seq: 5,
+      ts: "2026-11-11T00:00:06Z",
+      kind: "message",
+      payload: {
+        run_id: "run-1",
+        role: "assistant",
+        text: EXPORT_ADVICE,
+        thinking_text: "写入失败，重试。",
+        thinking_ms: 400,
+        context: null,
+      },
+    },
+  ];
+  finalKinds.forEach((kind, index) => {
+    const seq = 6 + index;
+    events.push(
+      kind === "message"
+        ? {
+            seq,
+            ts: `2026-11-11T00:00:0${6 + index}Z`,
+            kind: "message",
+            payload: {
+              run_id: "run-1",
+              role: "assistant",
+              text: EXPORT_FINAL,
+              thinking_text: "整理产物。",
+              thinking_ms: 500,
+              context: null,
+            },
+          }
+        : {
+            seq,
+            ts: `2026-11-11T00:00:0${6 + index}Z`,
+            kind: "conclusion",
+            payload: { run_id: "run-1", text: EXPORT_FINAL, claims: [] },
+          }
+    );
+  });
+  return events;
+}
+
+function installExportEvents(events: AgentStreamEvent[]) {
+  installBridge({
+    streamPoll: async (_sid, cursor) => {
+      const top = events.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
+      return cursor === 0 ? { events, cursor: top } : { events: [], cursor: top };
+    },
+    runsList: async () => [
+      {
+        run_id: "run-1",
+        session_id: "sess-coalesce",
+        status: "completed",
+        started_at: "2026-11-11T00:00:00Z",
+        ended_at: "2026-11-11T00:00:26Z",
+        usage_total: { prompt: 1200, completion: 180, total: 1380 },
+      },
+    ],
+  });
+}
+
+function installExportTurn(finalKinds: Array<"message" | "conclusion">) {
+  installExportEvents(buildExportTurnEvents(finalKinds));
+}
+
+/** 混合终态乱序到达：结论先到，随后才补回中间过程和同文 assistant 终稿。 */
+function buildEarlyConclusionExportEvents(): AgentStreamEvent[] {
+  const events = buildExportTurnEvents(["message"]);
+  const earlyConclusion: AgentStreamEvent = {
+    seq: 2,
+    ts: "2026-11-11T00:00:02Z",
+    kind: "conclusion",
+    payload: { run_id: "run-1", text: EXPORT_FINAL, claims: [] },
+  };
+  return [
+    events[0],
+    earlyConclusion,
+    ...events.slice(1).map((event) => ({ ...event, seq: (event.seq ?? 0) + 1 })),
+  ];
+}
+
 test("多步工具调用回合中间回复折入工作过程时间线", async (suite) => {
   await suite.test(
     "1. 默认（仅最终回答）折叠态只渲染唯一工作过程开关 + 唯一最终回答 + 唯一操作栏",
@@ -898,21 +1031,101 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       installHistory(buildMultiStepEvents());
       const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
 
-      // 工作过程开关仍存在（工具/思考仍可折叠）。
       await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
-      // 「全部回复」：两段中间回复逐条展示在时间线外。
       const outlines = await waitFor(() => view.getAllByTestId("agent-assistant-message"));
       assert.equal(outlines.length, 2, "全部回复模式应逐条展示 2 段中间回复");
       assert.ok(
         (view.container.textContent || "").includes("我来读取当前对话工作台里的检索批次信息。"),
         "全部回复模式应可见第一段中间回复"
       );
-      // 仍只有一个操作栏（中间回复不重复挂操作栏）。
       assert.equal(
         view.queryAllByTestId("agent-assistant-turn-actions").length,
         1,
         "全部回复模式也只能有唯一一个操作栏"
       );
+    }
+  );
+
+  await suite.test(
+    "9. 真实双工具导出回合：过程在前，唯一最终回答、操作栏和用量在后",
+    async () => {
+      for (const finalKinds of [["message"], ["conclusion"]] as const) {
+        installExportTurn([...finalKinds]);
+        const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+        const finalNode = await waitFor(() =>
+          view.getByText(EXPORT_FINAL, { selector: "[data-testid='agent-markdown-renderer'] *" })
+        );
+        const toggle = view.getByTestId("agent-turn-process-toggle");
+        assert.ok(
+          toggle.compareDocumentPosition(finalNode) & Node.DOCUMENT_POSITION_FOLLOWING,
+          `${finalKinds[0]} 终态应在工作过程之后`
+        );
+        assert.match(toggle.textContent || "", /2 个步骤/);
+        assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
+        assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
+        assert.equal(
+          (view.container.textContent || "").split(EXPORT_FINAL).length - 1,
+          1,
+          "最终回答正文只能出现一次"
+        );
+        cleanup();
+      }
+    }
+  );
+
+  await suite.test(
+    "10. 混合 message/conclusion 终态在全部回复模式下只保留一份终稿和一份结束控件",
+    async () => {
+      setWorkStepsPrefs({
+        stepDetailMode: "concise",
+        collapseTiming: "completion",
+        foldedReplies: "all",
+      });
+      for (const finalKinds of [["message", "conclusion"], ["conclusion", "message"]] as const) {
+        installExportTurn([...finalKinds]);
+        const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+        await waitFor(() => assert.ok((view.container.textContent || "").includes(EXPORT_FINAL)));
+        assert.equal(
+          (view.container.textContent || "").split(EXPORT_FINAL).length - 1,
+          1,
+          `${finalKinds.join("→")} 的重复终稿只能渲染一次`
+        );
+        assert.equal(
+          view.queryAllByTestId("agent-assistant-turn-actions").length,
+          1,
+          `${finalKinds.join("→")} 只能有一个结束操作栏`
+        );
+        assert.equal(
+          view.queryAllByTestId("btn-turn-usage-icon").length,
+          1,
+          `${finalKinds.join("→")} 只能有一个用量入口`
+        );
+        assert.ok(
+          (view.container.textContent || "").includes("我先导出结果表格。") &&
+            (view.container.textContent || "").includes(EXPORT_ADVICE),
+          "全部回复设置仍应展示中间回复"
+        );
+        cleanup();
+      }
+    }
+  );
+
+  await suite.test(
+    "11. 结论先到、过程与同文终稿后到时仍按过程→终稿渲染且不重复结束控件",
+    async () => {
+      installExportEvents(buildEarlyConclusionExportEvents());
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      const finalNode = await waitFor(() =>
+        view.getByText(EXPORT_FINAL, { selector: "[data-testid='agent-markdown-renderer'] *" })
+      );
+      const toggle = view.getByTestId("agent-turn-process-toggle");
+      assert.ok(
+        toggle.compareDocumentPosition(finalNode) & Node.DOCUMENT_POSITION_FOLLOWING,
+        "先到的结论不能把工作过程挤到终稿之后"
+      );
+      assert.equal((view.container.textContent || "").split(EXPORT_FINAL).length - 1, 1);
+      assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
+      assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
     }
   );
 });
