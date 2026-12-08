@@ -198,6 +198,30 @@ test("first send creates an ephemeral session and carries insar_context plus the
   }
 });
 
+test("completed send restores the ready control and an empty click only focuses the composer", async () => {
+  const recorder = makeRecorder();
+  const view = render(
+    React.createElement(FloatingAgentDialog, { ...baseProps(), agentBridgeOverride: recorder.bridge }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    const input = view.getByTestId("floating-agent-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Check readiness" } });
+    fireEvent.click(view.getByTestId("floating-agent-send-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-msg-assistant") !== null));
+
+    const sendButton = view.getByTestId("floating-agent-send-btn") as HTMLButtonElement;
+    await waitFor(() => assert.equal(sendButton.disabled, false));
+    assert.equal(input.value, "");
+    fireEvent.click(sendButton);
+    assert.equal(recorder.sendCalls.length, 1, "an empty composer must not resubmit the previous turn");
+    assert.equal(document.activeElement, input);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
 test("saving promotes the ephemeral session, clears the temporary badge and refreshes saved history", async () => {
   const recorder = makeRecorder({
     sessionsList: async (options) => {

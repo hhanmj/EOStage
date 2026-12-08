@@ -1078,7 +1078,11 @@ export function FloatingAgentDialog({
   );
 
   const bridge = resolveBridge();
-  const canSend = Boolean(draft.trim()) && !sending && channelReady === true;
+  const hasDraft = Boolean(draft.trim());
+  // Native readiness must recover after a completed turn even though sending
+  // clears the draft. Empty submits stay guarded and return focus to the
+  // composer instead of leaving the control looking permanently unavailable.
+  const canSend = !sending && channelReady === true;
   const canSave =
     Boolean(sessionId) &&
     phase === "active_ephemeral" &&
@@ -1090,10 +1094,9 @@ export function FloatingAgentDialog({
   const statusCapsule = useMemo(() => {
     const latestError = insarContext?.recent_errors?.[0];
     if (typeof latestError === "string" && latestError.trim().length > 0) {
-      const detail = latestError.length > 36 ? `${latestError.slice(0, 36)}…` : latestError;
       return {
         tone: "warning" as const,
-        label: t("panels.hyp3.floatingAgentStatusIssue", { detail }),
+        label: t("panels.hyp3.floatingAgentStatusIssue", { detail: latestError.trim() }),
       };
     }
     const rawReady = insarSnapshotReadiness(insarContext);
@@ -1617,14 +1620,23 @@ export function FloatingAgentDialog({
                 type="button"
                 data-testid="floating-agent-send-btn"
                 disabled={!canSend}
-                onClick={() => void handleSendText(draft)}
+                aria-disabled={!hasDraft}
+                onClick={() => {
+                  if (!hasDraft) {
+                    textareaRef.current?.focus();
+                    return;
+                  }
+                  void handleSendText(draft);
+                }}
                 title={t("panels.hyp3.floatingAgentSendBtn")}
                 aria-label={t("panels.hyp3.floatingAgentSendBtn")}
                 className={cn(
                   "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors",
-                  canSend
+                  canSend && hasDraft
                     ? "bg-sp-accent-fill text-sp-canvas hover:opacity-90 cursor-pointer"
-                    : "bg-sp-surface-muted text-sp-text-muted opacity-60 cursor-not-allowed",
+                    : canSend
+                      ? "bg-sp-surface-muted text-sp-text-muted opacity-60 cursor-text"
+                      : "bg-sp-surface-muted text-sp-text-muted opacity-60 cursor-not-allowed",
                 )}
               >
                 <ArrowUp className="h-4 w-4" strokeWidth={2} />

@@ -16152,6 +16152,32 @@ fn unix_now_ms() -> u64 {
 }
 
 #[test]
+fn gc_store_error_keeps_an_ephemeral_session() {
+    let f = fixture("gc-store-error", vec![]);
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    // Force the authoritative run-index read itself to fail, rather than
+    // simulating an unavailable Store connection. GC must propagate the
+    // error and leave the ephemeral session untouched.
+    f.sql("DROP TABLE agent_runs");
+    assert!(matches!(
+        f.host
+            .delete_ephemeral_session_if_residue(&scratch.session_id, unix_now_ms()),
+        Err(HostError::Store(_))
+    ));
+    assert_eq!(f.host.purge_stale_ephemeral_sessions().unwrap(), 0);
+    assert!(f.host.stream_poll(&scratch.session_id, 0).is_ok());
+    assert!(f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id && summary.ephemeral));
+}
+
+#[test]
 fn gc_final_check_spares_a_run_that_just_started() {
     let f = fixture(
         "gc-run-race",

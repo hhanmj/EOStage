@@ -3151,3 +3151,141 @@ test("page keeps newest-first real error identities and forwards production read
     cleanup();
   }
 });
+
+test("page moves a recurring A→B→A error back to newest and Floating shows A again", async () => {
+  const issuedAccountErrors = [
+    { code: "HYP3_ACCOUNT_A", message: "account failure A" },
+    { code: "HYP3_ACCOUNT_B", message: "account failure B" },
+    { code: "HYP3_ACCOUNT_A", message: "account failure A" },
+  ];
+  let accountCalls = 0;
+  const sentContexts: AgentInsarLiveContextSnapshot[] = [];
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+      jobs: [],
+      active_downloads: [],
+    }),
+    refreshAccountAndCosts: async () => {
+      const error = issuedAccountErrors[Math.min(accountCalls, issuedAccountErrors.length - 1)];
+      accountCalls += 1;
+      throw Object.assign(new Error(error.message), { code: error.code });
+    },
+  });
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      manifest_path: "/tmp/ifg_product_manifest.v1.json",
+      reconciled_hyp3_count: 0,
+      stacks: [],
+    }),
+  });
+
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: async () => ({
+          installed: true,
+          conda_environments: [
+            { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+          ],
+        }),
+        floatingAgentBridgeOverride: {
+          channelsGet: async () => [{
+            id: "recurrence-openai",
+            display_name: "Recurrence",
+            protocol: "openai_chat_completions",
+            base_url: "https://example.invalid/v1",
+            model: "recurrence-model",
+            models: [{ id: "recurrence-model", input_types: ["text"], reasoning_levels: [] }],
+            key_ready: true,
+            is_default: true,
+          }],
+          disabledItemsGet: async () => ({
+            disabled_providers: [],
+            disabled_models: [],
+            disabled_skills: [],
+          }),
+          sessionsList: async () => [],
+          sessionsCreate: async () => ({ session_id: "recurrence-session", ephemeral: true }) as never,
+          send: async (_sessionId, _text, context) => {
+            const insarContext = context?.insar_context;
+            assert.ok(insarContext);
+            sentContexts.push(insarContext);
+            return `recurrence-run-${sentContexts.length}`;
+          },
+          streamPoll: async (_sessionId, cursor) => ({
+            cursor: cursor + 1,
+            events: [{
+              seq: cursor + 1,
+              kind: "conclusion",
+              payload: { run_id: `recurrence-run-${sentContexts.length}`, text: "ok", claims: [] },
+            }],
+          }),
+          runCancel: async () => true,
+        },
+      }),
+    );
+
+    const waitForAccountError = async (index: number) => {
+      await waitFor(() => {
+        assert.ok(accountCalls > index);
+        assert.ok(view.queryByText(issuedAccountErrors[index].message));
+      });
+    };
+    const captureContext = async () => {
+      const before = sentContexts.length;
+      fireEvent.change(view.getByTestId("floating-agent-input"), {
+        target: { value: "诊断当前错误" },
+      });
+      fireEvent.click(view.getByTestId("floating-agent-send-btn"));
+      await waitFor(() => assert.equal(sentContexts.length, before + 1));
+      await waitFor(() =>
+        assert.equal((view.getByTestId("floating-agent-send-btn") as HTMLButtonElement).disabled, false),
+      );
+      return sentContexts[sentContexts.length - 1];
+    };
+    const triggerAccountRefresh = async () => {
+      fireEvent.click(view.getByTestId("insar-module-03-btn"));
+      await waitFor(() => assert.ok(view.queryByTestId("insar-module-03-view")));
+      fireEvent.click(view.getByTestId("insar-compose-subview-plan"));
+    };
+
+    await waitForAccountError(0);
+    fireEvent.click(view.getByTestId("floating-agent-trigger"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill")));
+    const firstContext = await captureContext();
+    assert.ok(firstContext.recent_errors?.[0]?.includes("[01/HYP3_ACCOUNT_A]"));
+
+    await triggerAccountRefresh();
+    await waitForAccountError(1);
+    const secondContext = await captureContext();
+    assert.ok(secondContext.recent_errors?.[0]?.includes("[01/HYP3_ACCOUNT_B]"));
+    assert.ok(secondContext.recent_errors?.[1]?.includes("[01/HYP3_ACCOUNT_A]"));
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await triggerAccountRefresh();
+    await waitForAccountError(2);
+    const recurrentContext = await captureContext();
+    assert.equal(recurrentContext.recent_errors?.length, 2);
+    assert.ok(recurrentContext.recent_errors?.[0]?.includes("[01/HYP3_ACCOUNT_A]"));
+    assert.ok(recurrentContext.recent_errors?.[0]?.includes("account failure A"));
+    assert.ok(recurrentContext.recent_errors?.[1]?.includes("[01/HYP3_ACCOUNT_B]"));
+    assert.notEqual(
+      recurrentContext.recent_errors?.[0],
+      firstContext.recent_errors?.[0],
+      "a recurrent error receives a fresh occurredAt timestamp",
+    );
+    const capsule = view.getByTestId("floating-agent-status-capsule");
+    assert.ok(capsule.textContent?.includes("account failure A"));
+    assert.ok(!capsule.textContent?.includes("account failure B"));
+  } finally {
+    setHyp3TestAdapter(null);
+    setIfgManifestTestAdapterForTests(null);
+    cleanup();
+  }
+});

@@ -8512,9 +8512,9 @@ where
         // session instead of deleting usage or task ownership.
         let has_run_records = self
             .service
-            .with_store(|store| -> Result<bool, StoreError> {
+            .with_store(|store| -> Result<bool, HostError> {
                 Ok(!store.agent_session_run_ids(session_id)?.is_empty())
-            })?;
+            })??;
         if ephemeral_session_gc_decision(
             &summary,
             active_run_registered_at_ms,

@@ -1470,18 +1470,16 @@ export function InsarProcessingPage({
 
   // WS2: keep the last few real diagnostics with the module/time they occurred
   // in. Capturing at occurrence time means switching steps later cannot rewrite
-  // an old error's source module, and a missing time stays `unknown`.
+  // an old error's source module, and a missing time stays `unknown`. A recurring
+  // signature is moved to the front with a fresh timestamp instead of being
+  // suppressed forever by process-lifetime deduplication.
   const [insarErrorLog, setInsarErrorLog] = useState<InsarRecentErrorInput[]>([]);
   const activeModuleRef = useRef(activeModule);
   activeModuleRef.current = activeModule;
-  const seenInsarErrorKeys = useRef<Set<string>>(new Set());
   const recordInsarError = useCallback(
     (fallbackCode: string, message: string | null | undefined, realCode?: string | null) => {
       if (!message) return;
       const errorCode = realCode && realCode.trim() ? realCode.trim() : fallbackCode;
-      const key = `${errorCode}:${message}`;
-      if (seenInsarErrorKeys.current.has(key)) return;
-      seenInsarErrorKeys.current.add(key);
       setInsarErrorLog((prev) =>
         [
           {
@@ -1490,7 +1488,7 @@ export function InsarProcessingPage({
             message,
             occurredAt: new Date().toISOString(),
           },
-          ...prev,
+          ...prev.filter((item) => item.errorCode !== errorCode || item.message !== message),
         ].slice(0, INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS),
       );
     },
