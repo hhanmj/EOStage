@@ -901,6 +901,7 @@ export const panels: Messages["panels"] = {
     floatingAgentEphemeralBadge: "一時",
     floatingAgentContinueBtn: "会話を続ける",
     floatingAgentContinueBusy: "移動中…",
+    floatingAgentContinueTimeout: "ワークベンチへの移動がタイムアウトしました。再試行するか生成を停止してください。",
     floatingAgentSaveBtn: "会話を保存",
     floatingAgentSavingBtn: "保存中…",
     floatingAgentHistoryBtn: "保存済み会話",

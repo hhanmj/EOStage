@@ -91,12 +91,26 @@ interface CompanionMessage {
   retryText?: string;
 }
 
+interface PendingBoot {
+  promise: Promise<string | null>;
+  settle: (sessionId: string | null) => void;
+}
+
 type FloatingSessionPhase = "idle_draft" | "active_ephemeral" | "persisted";
 
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
 const MAX_COMPOSER_HEIGHT_PX = 112;
 const MODEL_SELECTION_STORAGE_KEY = "eostage.agent.modelSelection";
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
+const DEFAULT_BOOT_WAIT_TIMEOUT_MS = 15_000;
+
+let bootWaitTimeoutMs = DEFAULT_BOOT_WAIT_TIMEOUT_MS;
+
+/** Test seam: shorten the Continue boot wait so the timeout recovery path stays observable. */
+export function setFloatingAgentBootWaitTimeoutForTest(ms: number | null): void {
+  bootWaitTimeoutMs =
+    typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_BOOT_WAIT_TIMEOUT_MS;
+}
 
 function getReadableError(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
@@ -111,6 +125,39 @@ function readStoredModelSelection(): AgentModelSelection | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The picker persists every choice to localStorage without broadcasting, so the
+ * snapshot is the single source of truth for sends. Read it fresh whenever we
+ * probe readiness or send, so a model changed on another interface cannot leave
+ * a stale in-memory selection behind.
+ */
+function readLatestModelSelection(previous: AgentModelSelection | null): AgentModelSelection | null {
+  return readStoredModelSelection() ?? previous;
+}
+
+function waitForPendingBoot(
+  promise: Promise<string | null>,
+): Promise<{ sessionId: string | null; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ sessionId: null, timedOut: true });
+    }, bootWaitTimeoutMs);
+    const finish = (sessionId: string | null, timedOut: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ sessionId, timedOut });
+    };
+    promise.then(
+      (sessionId) => finish(sessionId, false),
+      () => finish(null, false),
+    );
+  });
 }
 
 /**
@@ -214,7 +261,8 @@ export function FloatingAgentDialog({
   const sendAttemptSeqRef = useRef(0);
   const inFlightSendTokenRef = useRef<number | null>(null);
   const abortedSendTokensRef = useRef<Set<number>>(new Set());
-  const pendingSessionBootPromiseRef = useRef<Promise<string | null> | null>(null);
+  const pendingBootRef = useRef<PendingBoot | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const internalTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -237,10 +285,51 @@ export function FloatingAgentDialog({
     }
   }, []);
 
+  const resolveBridge = useCallback((): FloatingAgentBridgeSlice | null => {
+    if (agentBridgeOverride) return agentBridgeOverride;
+    try {
+      const b = getDesktopShellBridge();
+      return b?.agent ?? null;
+    } catch {
+      return null;
+    }
+  }, [agentBridgeOverride]);
+
+  const setActiveRun = useCallback((runId: string | null) => {
+    activeRunIdRef.current = runId;
+    setActiveRunId(runId);
+  }, []);
+
+  /** Aborts the in-flight send token and cancels the live run so a transition never orphans it. */
+  const cancelRunForTransition = useCallback((): string | null => {
+    if (inFlightSendTokenRef.current !== null) {
+      abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
+      inFlightSendTokenRef.current = null;
+    }
+    const runId = activeRunIdRef.current;
+    activeRunIdRef.current = null;
+    setActiveRunId(null);
+    if (!runId) return null;
+    const bridge = resolveBridge();
+    if (bridge) {
+      void bridge.runCancel(runId).catch(() => {});
+    }
+    return runId;
+  }, [resolveBridge]);
+
+  /** Always resolves the boot promise so Continue can never hang on a stale first send. */
+  const settlePendingBoot = useCallback((sessionId: string | null) => {
+    const pending = pendingBootRef.current;
+    pendingBootRef.current = null;
+    pending?.settle(sessionId);
+  }, []);
+
   const closeAndRestoreFocus = useCallback(() => {
     handoffGenRef.current += 1;
     setHandoffBusy(false);
     setHistoryOpen(false);
+    settlePendingBoot(null);
+    cancelRunForTransition();
     shouldRestoreTriggerFocusRef.current = true;
     setOpen(false);
     const externalTrigger = triggerRef?.current;
@@ -248,7 +337,7 @@ export function FloatingAgentDialog({
       externalTrigger.focus({ preventScroll: true });
       shouldRestoreTriggerFocusRef.current = false;
     }
-  }, [setOpen, triggerRef]);
+  }, [cancelRunForTransition, setOpen, settlePendingBoot, triggerRef]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -260,10 +349,24 @@ export function FloatingAgentDialog({
       historyLoadGenRef.current += 1;
       if (inFlightSendTokenRef.current !== null) {
         abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
+        inFlightSendTokenRef.current = null;
+      }
+      const pending = pendingBootRef.current;
+      pendingBootRef.current = null;
+      pending?.settle(null);
+      const runId = activeRunIdRef.current;
+      activeRunIdRef.current = null;
+      if (runId) {
+        // Unmounting is a transition too: a scratch run must be cancelled, not orphaned.
+        try {
+          void resolveBridge()?.runCancel(runId).catch(() => {});
+        } catch {
+          /* Bridge teardown is best effort. */
+        }
       }
       stopPolling();
     };
-  }, [stopPolling]);
+  }, [resolveBridge, stopPolling]);
 
   // Focus composer textarea on open without scrolling; invalidate pending handoff & restore trigger focus on close
   useEffect(() => {
@@ -333,16 +436,6 @@ export function FloatingAgentDialog({
     el.style.height = `${Math.max(nextHeight, 22)}px`;
   }, [draft, open]);
 
-  const resolveBridge = useCallback((): FloatingAgentBridgeSlice | null => {
-    if (agentBridgeOverride) return agentBridgeOverride;
-    try {
-      const b = getDesktopShellBridge();
-      return b?.agent ?? null;
-    } catch {
-      return null;
-    }
-  }, [agentBridgeOverride]);
-
   const probeChannels = useCallback(async () => {
     const probeGen = (channelProbeGenRef.current += 1);
     channelReadyRef.current = null;
@@ -398,8 +491,11 @@ export function FloatingAgentDialog({
       setChannelReason(readiness.reason_zh || "");
       channelViewsRef.current = enabledViews;
       setChannelViews(enabledViews);
-      // Auto-fallback: coerce a now-disabled stored selection to the first usable model.
-      const fallback = resolveFloatingSendModel(enabledViews, modelSelectionRef.current);
+      // Auto-fallback: read the persisted choice fresh (another interface may have
+      // changed it without broadcasting) and coerce a now-disabled one to the first
+      // usable model.
+      const latestSelection = readLatestModelSelection(modelSelectionRef.current);
+      const fallback = resolveFloatingSendModel(enabledViews, latestSelection);
       modelSelectionRef.current = fallback;
       setModelSelection(fallback);
     } catch (err) {
@@ -443,9 +539,28 @@ export function FloatingAgentDialog({
       modelSelectionRef.current = next;
       setModelSelection(next);
     };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== MODEL_SELECTION_STORAGE_KEY) return;
+      const next = parseStoredModelSelection(ev.newValue);
+      modelSelectionRef.current = next;
+      setModelSelection(next);
+    };
     window.addEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
-    return () => window.removeEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
+
+  // Reopening the floating window re-reads the persisted picker choice, so the
+  // pill and the next send can never disagree with a cross-interface switch.
+  useEffect(() => {
+    if (!open) return;
+    const latest = readStoredModelSelection();
+    modelSelectionRef.current = latest;
+    setModelSelection(latest);
+  }, [open]);
 
   const scrollToBottom = useCallback((smooth = false) => {
     isNearBottomRef.current = true;
@@ -606,7 +721,7 @@ export function FloatingAgentDialog({
       if (attemptsLeft <= 0 || !mountedRef.current || gen !== sessionGenRef.current) {
         if (mountedRef.current && gen === sessionGenRef.current) {
           setSending(false);
-          setActiveRunId(null);
+          setActiveRun(null);
         }
         return;
       }
@@ -623,7 +738,7 @@ export function FloatingAgentDialog({
           if (done) {
             if (mountedRef.current && gen === sessionGenRef.current) {
               setSending(false);
-              setActiveRunId(null);
+              setActiveRun(null);
             }
             return;
           }
@@ -635,27 +750,22 @@ export function FloatingAgentDialog({
         }
       }, 450);
     },
-    [resolveBridge, stopPolling, syncFromEvents],
+    [resolveBridge, setActiveRun, stopPolling, syncFromEvents],
   );
 
   const handleResetChat = useCallback(() => {
-    const bridge = resolveBridge();
-    const runId = activeRunId;
-    if (inFlightSendTokenRef.current !== null) {
-      abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
-    }
     sessionGenRef.current += 1;
     handoffGenRef.current += 1;
     historyLoadGenRef.current += 1;
+    settlePendingBoot(null);
+    cancelRunForTransition();
     sessionIdRef.current = null;
     phaseRef.current = "idle_draft";
-    pendingSessionBootPromiseRef.current = null;
     stopPolling();
     setSessionId(null);
     setSessionPhase("idle_draft");
     setMessages([]);
     setSending(false);
-    setActiveRunId(null);
     setHandoffBusy(false);
     setSavingSession(false);
     setHistoryOpen(false);
@@ -668,31 +778,17 @@ export function FloatingAgentDialog({
     rawEventsRef.current = [];
     optimisticUsersRef.current = [];
     lastSubmittedTextRef.current = "";
-    if (bridge && runId) {
-      void bridge.runCancel(runId).catch(() => {});
-    }
-  }, [activeRunId, resolveBridge, setSessionPhase, stopPolling]);
+  }, [cancelRunForTransition, setSessionPhase, settlePendingBoot, stopPolling]);
 
   const handleStopRun = useCallback(async () => {
-    const bridge = resolveBridge();
-    const runId = activeRunId;
-    if (inFlightSendTokenRef.current !== null) {
-      abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
-    }
     sessionGenRef.current += 1;
     handoffGenRef.current += 1;
+    settlePendingBoot(null);
+    cancelRunForTransition();
     stopPolling();
     setSending(false);
-    setActiveRunId(null);
     setHandoffBusy(false);
-    if (bridge && runId) {
-      try {
-        await bridge.runCancel(runId);
-      } catch {
-        // Ignore cancel failures cleanly
-      }
-    }
-  }, [activeRunId, resolveBridge, stopPolling]);
+  }, [cancelRunForTransition, settlePendingBoot, stopPolling]);
 
   const refreshSavedSessions = useCallback(async () => {
     const bridge = resolveBridge();
@@ -728,13 +824,14 @@ export function FloatingAgentDialog({
     async (targetSessionId: string) => {
       const bridge = resolveBridge();
       if (!bridge || !targetSessionId) return;
+      settlePendingBoot(null);
+      cancelRunForTransition();
       sessionGenRef.current += 1;
       handoffGenRef.current += 1;
       const gen = sessionGenRef.current;
       stopPolling();
       setHistoryOpen(false);
       setSending(false);
-      setActiveRunId(null);
       setHandoffBusy(false);
       setStreamingAssistantText("");
       setActionError(null);
@@ -763,7 +860,7 @@ export function FloatingAgentDialog({
         setActionError(getReadableError(err));
       }
     },
-    [resolveBridge, setSessionPhase, stopPolling, syncFromEvents],
+    [cancelRunForTransition, resolveBridge, setSessionPhase, settlePendingBoot, stopPolling, syncFromEvents],
   );
 
   const handleSaveSession = useCallback(async () => {
@@ -791,14 +888,29 @@ export function FloatingAgentDialog({
 
   const handleContinue = useCallback(async () => {
     if (!onOpenFullAgent || handoffBusy) return;
-    const pendingBoot = pendingSessionBootPromiseRef.current;
+    const pendingBoot = pendingBootRef.current;
     const capturedSessionGen = sessionGenRef.current;
     const capturedHandoffGen = handoffGenRef.current;
+    setActionError(null);
     setHandoffBusy(true);
     try {
       let targetSid = sessionIdRef.current;
       if (pendingBoot) {
-        const bootedSessionId = await pendingBoot;
+        const { sessionId: bootedSessionId, timedOut } = await waitForPendingBoot(
+          pendingBoot.promise,
+        );
+        if (timedOut) {
+          if (
+            mountedRef.current &&
+            sessionGenRef.current === capturedSessionGen &&
+            handoffGenRef.current === capturedHandoffGen
+          ) {
+            // Drop the stuck boot so a later Continue is a fresh idle jump, not a hang.
+            settlePendingBoot(null);
+            setActionError(t("panels.hyp3.floatingAgentContinueTimeout"));
+          }
+          return;
+        }
         if (
           !mountedRef.current ||
           !openRef.current ||
@@ -828,13 +940,15 @@ export function FloatingAgentDialog({
       onOpenFullAgent(targetSid);
     } catch (err) {
       if (!mountedRef.current || handoffGenRef.current !== capturedHandoffGen) return;
+      // Promotion failed: keep the ephemeral state so Continue retries instead of
+      // navigating with a scratch session.
       setActionError(getReadableError(err));
     } finally {
       if (mountedRef.current && handoffGenRef.current === capturedHandoffGen) {
         setHandoffBusy(false);
       }
     }
-  }, [handoffBusy, onOpenFullAgent, resolveBridge, setSessionPhase]);
+  }, [handoffBusy, onOpenFullAgent, resolveBridge, setSessionPhase, settlePendingBoot, t]);
 
   const handleSendText = useCallback(
     async (rawInput: string) => {
@@ -852,13 +966,14 @@ export function FloatingAgentDialog({
       const bootPromise = new Promise<string | null>((resolve) => {
         resolveBoot = resolve;
       });
-      pendingSessionBootPromiseRef.current = bootPromise;
+      const boot: PendingBoot = { promise: bootPromise, settle: resolveBoot };
+      pendingBootRef.current = boot;
       let bootSettled = false;
       const finishBoot = (sid: string | null) => {
         if (bootSettled) return;
         bootSettled = true;
-        if (pendingSessionBootPromiseRef.current === bootPromise) {
-          pendingSessionBootPromiseRef.current = null;
+        if (pendingBootRef.current === boot) {
+          pendingBootRef.current = null;
         }
         resolveBoot(sid);
       };
@@ -906,8 +1021,10 @@ export function FloatingAgentDialog({
 
         const modelForSend = resolveFloatingSendModel(
           channelViewsRef.current,
-          modelSelectionRef.current,
+          readLatestModelSelection(modelSelectionRef.current),
         );
+        modelSelectionRef.current = modelForSend;
+        setModelSelection(modelForSend);
         const runId = await bridge.send(
           targetSid,
           trimmed,
@@ -927,7 +1044,7 @@ export function FloatingAgentDialog({
 
         finishBoot(targetSid);
         optEntry.runId = runId;
-        setActiveRunId(runId);
+        setActiveRun(runId);
 
         const firstPage = await bridge.streamPoll(targetSid, cursorRef.current);
         if (
@@ -944,7 +1061,7 @@ export function FloatingAgentDialog({
         if (done) {
           if (mountedRef.current && gen === sessionGenRef.current) {
             setSending(false);
-            setActiveRunId(null);
+            setActiveRun(null);
           }
         } else {
           schedulePoll(targetSid, runId, 120, gen);
@@ -960,7 +1077,7 @@ export function FloatingAgentDialog({
         }
         stopPolling();
         setSending(false);
-        setActiveRunId(null);
+        setActiveRun(null);
         setMessages((prev) => [
           ...prev,
           {
@@ -985,6 +1102,7 @@ export function FloatingAgentDialog({
       resolveBridge,
       schedulePoll,
       sending,
+      setActiveRun,
       setSessionPhase,
       stopPolling,
       syncFromEvents,
@@ -1198,7 +1316,12 @@ export function FloatingAgentDialog({
         <div
           role="menu"
           data-testid="floating-agent-history-menu"
-          className="absolute right-3 top-[52px] z-40 flex w-[280px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-xl border border-sp-line bg-sp-surface shadow-overlay"
+          className={cn(
+            "absolute right-3 z-40 flex w-[280px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden overscroll-contain rounded-xl border border-sp-line bg-sp-surface shadow-overlay",
+            expanded
+              ? "top-[92px] max-h-[calc(100%-7rem)]"
+              : "top-[52px] max-h-[calc(100%-4rem)]",
+          )}
         >
           <div className="flex items-center justify-between gap-2 border-b border-sp-line/70 px-2.5 py-1.5">
             <span className="min-w-0 truncate text-xs font-semibold text-sp-text">
@@ -1213,7 +1336,10 @@ export function FloatingAgentDialog({
               {t("panels.hyp3.floatingAgentHistoryNewEphemeral")}
             </button>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-1">
+          <div
+            data-testid="floating-agent-history-list"
+            className="min-h-0 flex-1 overflow-y-auto p-1"
+          >
             {historyLoading ? (
               <div
                 data-testid="floating-agent-history-loading"

@@ -6,6 +6,16 @@ import "@/index.css";
 
 const params = new URLSearchParams(window.location.search);
 const modelId = params.get("model") ?? "demo-chat-model";
+const historyCount = Number(params.get("history") ?? "0");
+
+const historySessions = Array.from({ length: historyCount }, (_, index) => ({
+  session_id: `geometry-saved-${index}`,
+  title: `Saved thread ${index}`,
+  created_at: "2026-02-01T00:00:00Z",
+  updated_at: "2026-02-02T00:00:00Z",
+  run_ids: [],
+  ephemeral: false,
+}));
 
 createRoot(document.getElementById("root")!).render(
   <I18nProvider>
@@ -35,6 +45,15 @@ createRoot(document.getElementById("root")!).render(
             is_default: true,
           }],
           sessionsCreate: async () => ({ session_id: "geometry-session" }),
+          sessionsPromote: async (sessionId) => ({
+            session_id: sessionId,
+            title: "geometry",
+            created_at: "2026-02-01T00:00:00Z",
+            updated_at: "2026-02-02T00:00:00Z",
+            run_ids: [],
+            ephemeral: false,
+          }),
+          sessionsList: async () => historySessions,
           send: async () => "geometry-run",
           streamPoll: async () => ({ cursor: 0, events: [] }),
           runCancel: async () => ({ cancelled: true }),

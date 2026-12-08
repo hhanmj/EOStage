@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { FloatingAgentDialog, type FloatingAgentBridgeSlice } from "./FloatingAgentDialog";
+import {
+  FloatingAgentDialog,
+  setFloatingAgentBootWaitTimeoutForTest,
+  type FloatingAgentBridgeSlice,
+} from "./FloatingAgentDialog";
 import type { AgentChannelView, AgentStreamEvent } from "@/shell/api/agentBridgeTypes";
 import { CHANNEL_PREFERENCES_CHANGED_EVENT } from "@/lib/channelPreferences";
 
@@ -488,6 +492,369 @@ test("header keeps four actions with expand demoted, continue primary, and statu
       "Check baseline",
       "ready context falls back to step prompts",
     );
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+function OpenHarness({
+  bridge,
+  opened,
+}: {
+  bridge: FloatingAgentBridgeSlice;
+  opened: Array<string | null | undefined>;
+}) {
+  const [open, setOpen] = React.useState(false);
+  return React.createElement(
+    "div",
+    null,
+    React.createElement(
+      "button",
+      { type: "button", "data-testid": "harness-open-btn", onClick: () => setOpen(true) },
+      "Open",
+    ),
+    React.createElement(FloatingAgentDialog, {
+      ...baseProps(),
+      open,
+      onOpenChange: setOpen,
+      agentBridgeOverride: bridge,
+      onOpenFullAgent: (sid) => opened.push(sid),
+    }),
+  );
+}
+
+test("switching interface changes the model persists into pill and send on reopen", async () => {
+  const opened: Array<string | null | undefined> = [];
+  const recorder = makeRecorder();
+  window.localStorage.setItem(
+    "eostage.agent.modelSelection",
+    JSON.stringify({ channel_id: "custom-openai", model_id: "model-b" }),
+  );
+  const view = render(React.createElement(OpenHarness, { bridge: recorder.bridge, opened }));
+  try {
+    fireEvent.click(view.getByTestId("harness-open-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    await waitFor(() =>
+      assert.ok(view.getByTestId("agent-model-picker-label").textContent?.includes("model-b")),
+    );
+
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.equal(recorder.sendCalls.length, 1));
+    assert.equal(
+      recorder.sendCalls[0].modelId,
+      "model-b",
+      "send must use the model the reopened pill shows",
+    );
+  } finally {
+    view.unmount();
+    cleanup();
+    window.localStorage.removeItem("eostage.agent.modelSelection");
+  }
+});
+
+test("switching saved history cancels the live run instead of orphaning it", async () => {
+  const cancelledRuns: string[] = [];
+  let resolveSlowPoll: ((value: { cursor: number; events: AgentStreamEvent[] }) => void) | null = null;
+  const recorder = makeRecorder({
+    send: async () => "run-orphan-risk",
+    streamPoll: async (sid, cursor) => {
+      recorder.pollCalls.push({ sid, cursor });
+      if (sid === "sess-saved") {
+        return {
+          cursor: 3,
+          events: [conclusionEvent(1, "run-saved", "Replayed answer")],
+        };
+      }
+      return await new Promise((resolve) => {
+        resolveSlowPoll = resolve;
+      });
+    },
+    sessionsList: async (options) => {
+      recorder.listCalls.push(options);
+      return [
+        {
+          session_id: "sess-saved",
+          title: "Saved thread",
+          created_at: "2026-02-01T00:00:00Z",
+          updated_at: "2026-02-02T00:00:00Z",
+          run_ids: ["run-saved"],
+          ephemeral: false,
+        },
+      ] as never;
+    },
+    runCancel: async (runId) => {
+      cancelledRuns.push(runId);
+      return true;
+    },
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, { ...baseProps(), agentBridgeOverride: recorder.bridge }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null));
+
+    fireEvent.click(view.getByTestId("floating-agent-history-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-history-item-0") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-history-item-0"));
+
+    await waitFor(() => assert.deepEqual(cancelledRuns, ["run-orphan-risk"]));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-msg-assistant") !== null));
+    assert.ok(
+      view.getAllByTestId("floating-agent-msg-assistant")[0]?.textContent?.includes(
+        "Replayed answer",
+      ),
+    );
+    assert.equal(view.queryByTestId("floating-agent-stop-btn"), null);
+    await act(async () => {
+      resolveSlowPoll?.({ cursor: 9, events: [conclusionEvent(9, "run-orphan-risk", "STALE")] });
+      await Promise.resolve();
+    });
+    assert.ok(!view.container.textContent?.includes("STALE"), "stale live poll must be discarded");
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("Stop settles the pending boot so Continue never hangs on a stale first send", async () => {
+  const opened: Array<string | null | undefined> = [];
+  const recorder = makeRecorder({
+    sessionsCreate: async () => await new Promise(() => {}),
+    send: async () => "run-never",
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      ...baseProps(),
+      agentBridgeOverride: recorder.bridge,
+      onOpenFullAgent: (sid) => opened.push(sid),
+    }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-stop-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-send-btn") !== null));
+
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
+    await waitFor(() => assert.deepEqual(opened, [null]));
+    assert.equal(
+      (view.getByTestId("floating-agent-continue-btn") as HTMLButtonElement).disabled,
+      false,
+      "Continue returns to idle instead of staying busy",
+    );
+    assert.equal(view.queryByTestId("floating-agent-action-error"), null);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("switching history settles a pending boot instead of letting it swallow Continue", async () => {
+  const opened: Array<string | null | undefined> = [];
+  let resolveCreate!: (value: { session_id: string; ephemeral: boolean }) => void;
+  const recorder = makeRecorder({
+    sessionsCreate: async () => await new Promise((resolve) => { resolveCreate = resolve; }),
+    sessionsList: async (options) => {
+      recorder.listCalls.push(options);
+      return [
+        {
+          session_id: "sess-saved-boot",
+          title: "Saved boot thread",
+          created_at: "2026-02-01T00:00:00Z",
+          updated_at: "2026-02-02T00:00:00Z",
+          run_ids: ["run-saved-boot"],
+          ephemeral: false,
+        },
+      ] as never;
+    },
+    streamPoll: async (sid, cursor) => {
+      recorder.pollCalls.push({ sid, cursor });
+      if (sid === "sess-saved-boot") {
+        return { cursor: 2, events: [conclusionEvent(1, "run-saved-boot", "Boot replaced")] };
+      }
+      return { cursor, events: [] };
+    },
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      ...baseProps(),
+      agentBridgeOverride: recorder.bridge,
+      onOpenFullAgent: (sid) => opened.push(sid),
+    }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null));
+
+    fireEvent.click(view.getByTestId("floating-agent-history-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-history-item-0") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-history-item-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-msg-assistant") !== null));
+
+    await act(async () => {
+      resolveCreate({ session_id: "sess-stale-boot", ephemeral: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
+    await waitFor(() => assert.deepEqual(opened, ["sess-saved-boot"]));
+    assert.equal(recorder.promoteCalls.length, 0);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("Continue recovers from a boot that never resolves with a timeout error and idle retry", async () => {
+  const opened: Array<string | null | undefined> = [];
+  setFloatingAgentBootWaitTimeoutForTest(60);
+  const recorder = makeRecorder({
+    sessionsCreate: async () => await new Promise(() => {}),
+    send: async () => "run-never",
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      ...baseProps(),
+      agentBridgeOverride: recorder.bridge,
+      onOpenFullAgent: (sid) => opened.push(sid),
+    }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null));
+
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-action-error") !== null));
+    assert.ok(view.getByTestId("floating-agent-action-error").textContent?.includes("超时"));
+    assert.deepEqual(opened, []);
+    assert.equal((view.getByTestId("floating-agent-continue-btn") as HTMLButtonElement).disabled, false);
+
+    // The stuck boot was dropped: a second Continue is a plain idle jump.
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
+    await waitFor(() => assert.deepEqual(opened, [null]));
+  } finally {
+    view.unmount();
+    cleanup();
+    setFloatingAgentBootWaitTimeoutForTest(null);
+  }
+});
+
+test("promote failure keeps the ephemeral session and Continue retries successfully", async () => {
+  const opened: Array<string | null | undefined> = [];
+  let promoteAttempts = 0;
+  const recorder = makeRecorder({
+    sessionsPromote: async (sid) => {
+      promoteAttempts += 1;
+      recorder.promoteCalls.push(sid);
+      if (promoteAttempts === 1) throw new Error("promote boom");
+      return { session_id: sid, ephemeral: false } as never;
+    },
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      ...baseProps(),
+      agentBridgeOverride: recorder.bridge,
+      onOpenFullAgent: (sid) => opened.push(sid),
+    }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-msg-assistant") !== null));
+
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-action-error") !== null));
+    assert.ok(view.getByTestId("floating-agent-action-error").textContent?.includes("promote boom"));
+    assert.deepEqual(opened, []);
+    assert.ok(view.queryByTestId("floating-agent-ephemeral-badge") !== null);
+    assert.equal((view.getByTestId("floating-agent-continue-btn") as HTMLButtonElement).disabled, false);
+
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
+    await waitFor(() => assert.deepEqual(opened, ["sess-ephemeral-1"]));
+    assert.deepEqual(recorder.promoteCalls, ["sess-ephemeral-1", "sess-ephemeral-1"]);
+    assert.equal(view.queryByTestId("floating-agent-ephemeral-badge"), null);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("long saved history uses a bounded scroll menu with every entry reachable", async () => {
+  const recorder = makeRecorder({
+    sessionsList: async (options) => {
+      recorder.listCalls.push(options);
+      return Array.from({ length: 30 }, (_, index) => ({
+        session_id: `sess-${index}`,
+        title: `Saved thread ${index}`,
+        created_at: "2026-02-01T00:00:00Z",
+        updated_at: "2026-02-02T00:00:00Z",
+        run_ids: [],
+        ephemeral: false,
+      })) as never;
+    },
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, { ...baseProps(), agentBridgeOverride: recorder.bridge }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-history-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-history-item-29") !== null));
+
+    const menu = view.getByTestId("floating-agent-history-menu");
+    assert.ok(menu.className.includes("max-h-[calc(100%-4rem)]"));
+    assert.ok(view.getByTestId("floating-agent-history-list").className.includes("overflow-y-auto"));
+    assert.equal(view.getAllByTestId(/floating-agent-history-item-/).length, 30);
+
+    fireEvent.click(view.getByTestId("floating-agent-expand-btn"));
+    assert.ok(menu.className.includes("max-h-[calc(100%-7rem)]"));
+    assert.ok(menu.className.includes("top-[92px]"), "expanded menu clears the wrapped model pill");
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("New Chat and Escape close cancel the live run through the generation guard", async () => {
+  const cancelledRuns: string[] = [];
+  let runSeq = 0;
+  const recorder = makeRecorder({
+    send: async () => `run-live-${(runSeq += 1)}`,
+    streamPoll: async () =>
+      await new Promise<{ cursor: number; events: AgentStreamEvent[] }>(() => {}),
+    runCancel: async (runId) => {
+      cancelledRuns.push(runId);
+      return true;
+    },
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      ...baseProps(),
+      agentBridgeOverride: recorder.bridge,
+      onOpenFullAgent: () => {},
+    }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null));
+
+    fireEvent.click(view.getByTestId("floating-agent-new-btn"));
+    await waitFor(() => assert.deepEqual(cancelledRuns, ["run-live-1"]));
+    assert.ok(view.queryByTestId("floating-agent-empty-state") !== null);
+
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null));
+
+    (view.getByTestId("floating-agent-input") as HTMLTextAreaElement).focus();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => assert.deepEqual(cancelledRuns, ["run-live-1", "run-live-2"]));
   } finally {
     view.unmount();
     cleanup();

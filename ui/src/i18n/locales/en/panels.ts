@@ -904,6 +904,7 @@ export const panels: Messages["panels"] = {
     floatingAgentEphemeralBadge: "Temporary",
     floatingAgentContinueBtn: "Continue",
     floatingAgentContinueBusy: "Opening…",
+    floatingAgentContinueTimeout: "Opening the workbench timed out. Retry or stop the current run.",
     floatingAgentSaveBtn: "Save session",
     floatingAgentSavingBtn: "Saving…",
     floatingAgentHistoryBtn: "Saved sessions",

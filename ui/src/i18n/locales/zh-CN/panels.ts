@@ -899,6 +899,7 @@ export const panels = {
     floatingAgentEphemeralBadge: "临时",
     floatingAgentContinueBtn: "继续对话",
     floatingAgentContinueBusy: "正在进入…",
+    floatingAgentContinueTimeout: "进入工作台超时，请重试或停止当前生成",
     floatingAgentSaveBtn: "保存会话",
     floatingAgentSavingBtn: "正在保存…",
     floatingAgentHistoryBtn: "已保存会话",
