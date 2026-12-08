@@ -120,7 +120,12 @@ function fakeRuntime(styleLoaded = true) {
     }
     setPaintProperty(id: string, property: string, value: any) { state.paints.set(`${id}:${property}`, value); }
     removeLayer(id: string) { layers.delete(id); const idx = state.layerOrder.indexOf(id); if (idx >= 0) state.layerOrder.splice(idx, 1); }
-    removeSource(id: string) { sources.delete(id); }
+    removeSource(id: string) {
+      // Real MapLibre refuses removeSource while any layer still references it.
+      const stillReferenced = Array.from(layers.values()).some((layer) => (layer as any).source === id);
+      if (stillReferenced) throw new Error(`removeSource("${id}") refused: a layer still references it`);
+      sources.delete(id);
+    }
     isStyleLoaded() { return styleLoaded; }
     fitBounds(bounds: unknown, options: unknown) {
       state.fits.push({ bounds, options });
@@ -1152,7 +1157,7 @@ test("3D preview overlays render exactly once in store order", async () => {
   assert.equal(previewImageLayers.length, 1, "store preview must render exactly once (no duplicate fallback copy)");
 });
 
-test("3D footprint opacity slider updates scene fill & line paint in 3D", async () => {
+test("3D footprint opacity slider restores and hides fill, outline and halos at every step", async () => {
   resetMapLayerStoreForTest();
   syncDerivedMapLayers("manual", [
     {
@@ -1188,18 +1193,30 @@ test("3D footprint opacity slider updates scene fill & line paint in 3D", async 
   }]} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill")));
-  assert.equal(globe.state.paints.get("globe-scene-fill:fill-opacity"), undefined, "baseline 0.5 scale applied at creation");
-  await act(async () => {
-    setLayerOpacity("manual", "workbench:scene-footprints", 0.2);
-  });
-  await waitFor(() => {
-    const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity");
-    assert.ok(Array.isArray(fillOpacity), "scene fill opacity must update in 3D");
-    assert.deepEqual((fillOpacity as any[])[2], 0, "selected branch stays 0");
-    const generalBranch = (fillOpacity as any[])[4] as any[];
-    assert.deepEqual(generalBranch[2], 0.14 * 0.2, "general hovered branch must scale");
-    const lineOpacity = globe.state.paints.get("globe-scene-fill-outline:line-opacity");
-    assert.ok(Array.isArray(lineOpacity), "scene line opacity must update in 3D");
-    assert.deepEqual((lineOpacity as any[])[5], 0.82 * 0.2, "line default branch must scale");
-  });
+
+  const walk = async (opacity: number) => {
+      await act(async () => {
+      setLayerOpacity("manual", "workbench:scene-footprints", opacity);
+    });
+    await waitFor(() => {
+      const scale = opacity;
+      const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity") as any[];
+      assert.ok(Array.isArray(fillOpacity), "scene fill opacity must track the slider");
+      assert.deepEqual(fillOpacity[2], 0, "selected branch stays 0");
+      assert.deepEqual(fillOpacity[4][2], 0.14 * scale, "fill general hovered branch must scale");
+      const outlineOpacity = globe.state.paints.get("globe-scene-fill-outline:line-opacity") as any[];
+      assert.ok(Array.isArray(outlineOpacity), "scene outline opacity must track the slider");
+      assert.deepEqual(outlineOpacity[5], 0.82 * scale, "outline default branch must scale");
+      const hoverHalo = globe.state.paints.get("globe-hovered-halo:line-opacity");
+      assert.equal(hoverHalo, 0.9 * scale, "hover halo opacity must track the slider");
+      const selectedHalo = globe.state.paints.get("globe-selected-halo:line-opacity");
+      assert.equal(selectedHalo, 0.92 * scale, "selected halo opacity must track the slider");
+    });
+  };
+
+  // 100% -> 20% -> 100% must restore full opacity; 0% must hide halos too
+  await walk(1);
+  await walk(0.2);
+  await walk(1);
+  await walk(0);
 });

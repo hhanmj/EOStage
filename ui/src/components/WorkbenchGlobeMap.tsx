@@ -698,7 +698,8 @@ function syncSceneCollection(
         ] as never,
       },
     });
-  } else if (sceneScale !== 1) {
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
     map.setPaintProperty(layerId, "fill-opacity", [
       "case",
       ["boolean", ["get", "selected"], false],
@@ -718,9 +719,12 @@ function syncSceneCollection(
       paint: {
         "line-color": "#fde047",
         "line-width": 7,
-        "line-opacity": 0.9,
+        "line-opacity": 0.9 * sceneScale,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the halo
+    map.setPaintProperty(hoverHaloId, "line-opacity", 0.9 * sceneScale);
   }
   const lineId = `${layerId}-outline`;
   if (!map.getLayer(lineId)) {
@@ -748,7 +752,8 @@ function syncSceneCollection(
         ] as never,
       },
     });
-  } else if (sceneScale !== 1) {
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
     map.setPaintProperty(lineId, "line-opacity", [
       "case",
       ["boolean", ["get", "hovered"], false],
@@ -787,7 +792,8 @@ function syncSelectedSceneCollection(
         ] as never,
       },
     });
-  } else if (sceneScale !== 1) {
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the fill
     map.setPaintProperty(layerId, "fill-opacity", [
       "case",
       ["boolean", ["get", "isGeneral"], false],
@@ -804,9 +810,12 @@ function syncSelectedSceneCollection(
       paint: {
         "line-color": "#ffffff",
         "line-width": 9,
-        "line-opacity": 0.92,
+        "line-opacity": 0.92 * sceneScale,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the halo
+    map.setPaintProperty(haloId, "line-opacity", 0.92 * sceneScale);
   }
   const lineId = `${layerId}-outline`;
   if (!map.getLayer(lineId)) {
@@ -820,7 +829,8 @@ function syncSelectedSceneCollection(
         "line-opacity": sceneScale,
       },
     });
-  } else if (sceneScale !== 1) {
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
     map.setPaintProperty(lineId, "line-opacity", sceneScale);
   }
 }
@@ -835,14 +845,20 @@ const externalVectorState = new WeakMap<MapLibreMap, Map<string, { opacity: numb
 
 function syncExternalVectors(map: MapLibreMap, vectors: readonly { id: string; geojson: unknown; opacity: number }[]) {
   const desiredFillIds = new Set(vectors.map((entry) => `globe-external-vector:${entry.id}`));
+  // Real MapLibre refuses removeSource while any layer still references it, so
+  // remove ALL dependent layers (fill + outline) before removing sources.
+  const removedSourceIds = new Set<string>();
   for (const layer of map.getStyle().layers) {
     if (!layer.id.startsWith("globe-external-vector:")) continue;
     const isOutline = layer.id.endsWith("-outline");
     const baseId = isOutline ? layer.id.slice(0, -"-outline".length) : layer.id;
     if (!desiredFillIds.has(baseId)) {
       map.removeLayer(layer.id);
-      if (!isOutline && map.getSource(layer.id)) map.removeSource(layer.id);
+      if (!isOutline) removedSourceIds.add(layer.id);
     }
+  }
+  for (const sourceId of removedSourceIds) {
+    if (map.getSource(sourceId)) map.removeSource(sourceId);
   }
   let state = externalVectorState.get(map);
   if (!state) {
