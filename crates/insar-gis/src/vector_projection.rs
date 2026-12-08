@@ -69,33 +69,42 @@ impl Default for Crs {
 pub(crate) fn try_transform_geojson_with_wkt(value: &mut Value, wkt: &str) -> Result<bool, String> {
     let mut crs = Crs::parse(wkt)?;
     let Some(projection) = crs.projection.as_deref() else {
-        if find_call(wkt, "PROJCS").is_some() || find_call(wkt, "PROJCRS").is_some() {
+        let geographic = find_call(wkt, "GEOGCS").is_some()
+            || find_call(wkt, "GEOGCRS").is_some()
+            || find_call(wkt, "GEODCRS").is_some()
+            || wkt.trim().eq_ignore_ascii_case("EPSG:4326");
+        if !geographic {
             return Ok(false);
         }
         transform_positions(value, &|x, y| {
-            Ok([
-                x * crs.angular_unit_to_degrees + crs.prime_meridian_degrees,
-                y * crs.angular_unit_to_degrees,
-            ])
+            let longitude = x * crs.angular_unit_to_degrees + crs.prime_meridian_degrees;
+            let latitude = y * crs.angular_unit_to_degrees;
+            apply_datum_shift(&crs, longitude, latitude)
         })?;
         return Ok(true);
     };
     let normalized = normalize_name(projection);
-    if normalized.contains("auxiliarysphere") || normalized.contains("pseudomercator") {
+    let kind = match normalized.as_str() {
+        "transversemercator"
+        | "transversemercatorsouthorientated"
+        | "gausskruger"
+        | "tmerc"
+        | "utm" => ProjectionKind::TransverseMercator,
+        "albers" | "albersconicequalarea" => ProjectionKind::Albers,
+        "mercator"
+        | "mercator1sp"
+        | "mercator2sp"
+        | "mercatorauxiliarysphere"
+        | "popularvisualisationpseudomercator"
+        | "pseudomercator" => ProjectionKind::Mercator,
+        _ => return Ok(false),
+    };
+    if matches!(
+        normalized.as_str(),
+        "mercatorauxiliarysphere" | "popularvisualisationpseudomercator" | "pseudomercator"
+    ) {
         crs.ellipsoid = Ellipsoid::sphere();
     }
-    let kind = if normalized.contains("transversemercator")
-        || normalized.contains("gausskruger")
-        || normalized == "tmerc"
-    {
-        ProjectionKind::TransverseMercator
-    } else if normalized.contains("albers") {
-        ProjectionKind::Albers
-    } else if normalized.contains("mercator") {
-        ProjectionKind::Mercator
-    } else {
-        return Ok(false);
-    };
 
     transform_positions(value, &|x, y| {
         let easting = x * crs.linear_unit_to_meters;
@@ -107,7 +116,7 @@ pub(crate) fn try_transform_geojson_with_wkt(value: &mut Value, wkt: &str) -> Re
             ProjectionKind::Mercator => inverse_mercator(&crs, easting, northing)?,
             ProjectionKind::Albers => inverse_albers(&crs, easting, northing)?,
         };
-        apply_datum_shift(&crs, longitude, latitude)
+        apply_datum_shift(&crs, longitude + crs.prime_meridian_degrees, latitude)
     })?;
     Ok(true)
 }
@@ -545,8 +554,13 @@ fn forward_transverse_mercator(crs: &Crs, longitude: f64, latitude: f64) -> (f64
 fn inverse_mercator(crs: &Crs, x: f64, y: f64) -> Result<(f64, f64), String> {
     let ellipsoid = crs.ellipsoid;
     let e = ellipsoid.e2().sqrt();
-    let scaled_y =
-        (y - crs.false_northing * crs.linear_unit_to_meters) / (crs.scale_factor * ellipsoid.a);
+    let standard_parallel = crs.standard_parallel_1.to_radians();
+    let k0 = if standard_parallel.abs() > 1e-12 {
+        standard_parallel.cos() / (1.0 - ellipsoid.e2() * standard_parallel.sin().powi(2)).sqrt()
+    } else {
+        crs.scale_factor
+    };
+    let scaled_y = (y - crs.false_northing * crs.linear_unit_to_meters) / (k0 * ellipsoid.a);
     let t = (-scaled_y).exp();
     let mut phi = PI / 2.0 - 2.0 * t.atan();
     if e > 0.0 {
@@ -562,7 +576,7 @@ fn inverse_mercator(crs: &Crs, x: f64, y: f64) -> Result<(f64, f64), String> {
         }
     }
     let longitude = crs.central_meridian.to_radians()
-        + (x - crs.false_easting * crs.linear_unit_to_meters) / (crs.scale_factor * ellipsoid.a);
+        + (x - crs.false_easting * crs.linear_unit_to_meters) / (k0 * ellipsoid.a);
     Ok((longitude.to_degrees(), phi.to_degrees()))
 }
 
@@ -574,7 +588,9 @@ fn inverse_albers(crs: &Crs, x: f64, y: f64) -> Result<(f64, f64), String> {
     let m2 = authalic_m(ellipsoid, phi2);
     let q1 = authalic_q(ellipsoid, phi1);
     let q2 = authalic_q(ellipsoid, phi2);
-    let n = if ellipsoid.e2().abs() < 1e-15 {
+    let n = if (phi1 - phi2).abs() < 1e-12 {
+        phi1.sin()
+    } else if ellipsoid.e2().abs() < 1e-15 {
         (phi1.sin() + phi2.sin()) / 2.0
     } else {
         (m1 * m1 - m2 * m2) / (q2 - q1)
@@ -746,6 +762,64 @@ mod tests {
             3_776_444.350_896_25,
         );
         assert!((point[0] - 118.5).abs() < 0.0001 && (point[1] - 32.1).abs() < 0.0001);
+    }
+
+    fn is_supported(wkt: &str) -> bool {
+        let mut value =
+            json!({"type":"Polygon","coordinates":[[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,0.0]]]});
+        try_transform_geojson_with_wkt(&mut value, wkt).unwrap()
+    }
+
+    #[test]
+    fn oblique_mercator_methods_are_unsupported() {
+        for method in ["Hotine_Oblique_Mercator", "Oblique_Mercator"] {
+            let wkt = format!(
+                r#"PROJCS["oblique",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["{method}"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],UNIT["Meter",1.0]]"#
+            );
+            assert!(
+                !is_supported(&wkt),
+                "{method} must use native PROJ fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn mercator_2sp_honors_standard_parallel_scale() {
+        let wkt = r#"PROJCS["Mercator_2SP",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Mercator_2SP"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],PARAMETER["Standard_Parallel_1",30.0],UNIT["Meter",1.0]]"#;
+        let point = transform_one(wkt, 964_862.802_508_965_1, 0.0);
+        assert!((point[0] - 10.0).abs() < 0.0001, "{point:?}");
+        assert!(point[1].abs() < 0.0001, "{point:?}");
+    }
+
+    #[test]
+    fn geographic_towgs84_shift_is_applied() {
+        let wkt = r#"GEOGCS["GCS_shifted",DATUM["D_shifted",SPHEROID["WGS_1984",6378137.0,298.257223563],TOWGS84[0,100,0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let point = transform_one(wkt, 0.0, 0.0);
+        assert!((point[0] - 0.000_898_315).abs() < 1e-9, "{point:?}");
+        assert!(point[1].abs() < 1e-9, "{point:?}");
+    }
+
+    #[test]
+    fn unknown_epsg_and_arbitrary_crs_are_unsupported() {
+        assert!(!is_supported("EPSG:27700"));
+        assert!(!is_supported("not a recognized CRS"));
+        assert!(!is_supported(r#"PROJCS["unknown projected fixture"]"#));
+    }
+
+    #[test]
+    fn projected_crs_applies_nonzero_prime_meridian() {
+        let wkt = r#"PROJCS["Paris TM",GEOGCS["GCS_Paris",DATUM["D_Paris",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Paris",2.33722917],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",0.0],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+        let point = transform_one(wkt, 500_000.0, 0.0);
+        assert!((point[0] - 2.337_229_17).abs() < 0.0001, "{point:?}");
+        assert!(point[1].abs() < 0.0001, "{point:?}");
+    }
+
+    #[test]
+    fn tangent_albers_with_equal_standard_parallels_reprojects() {
+        let wkt = r#"PROJCS["Tangent Albers",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",105.0],PARAMETER["Standard_Parallel_1",35.0],PARAMETER["Standard_Parallel_2",35.0],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+        let point = transform_one(wkt, 0.0, 3_690_834.924_816_056_6);
+        assert!((point[0] - 105.0).abs() < 0.0001, "{point:?}");
+        assert!((point[1] - 35.0).abs() < 0.0001, "{point:?}");
     }
 
     #[test]
