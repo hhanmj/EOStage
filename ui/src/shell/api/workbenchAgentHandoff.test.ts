@@ -10,6 +10,7 @@ import {
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentComposerTotalSceneCount,
   resolveAgentReverseSyncFromWorkspace,
+  resolveManualWorkbenchHandoffSelectedSceneIds,
   resolvePendingWorkbenchHandoffForSession,
   restoreScopedWorkbenchHandoffIfEmpty,
 } from "./workbenchAgentHandoff.ts";
@@ -137,6 +138,28 @@ test("computeManualWorkbenchHandoffAvailability reflects empty vs populated resu
   assert.equal(populated.hasResults, true);
   assert.equal(populated.totalCount, 265);
   assert.equal(populated.selectedCount, 4);
+});
+
+test("all-matching handoff selection includes every loaded scene minus exclusions", () => {
+  const scenes = [makeScene(1), makeScene(2), makeScene(3)];
+  assert.deepEqual(
+    resolveManualWorkbenchHandoffSelectedSceneIds({
+      scenes,
+      checkedSceneIds: new Set<string>(),
+      allMatchingSelected: true,
+      excludedSceneIds: new Set([scenes[1].scene_id]),
+    }),
+    [scenes[0].scene_id, scenes[2].scene_id]
+  );
+  assert.deepEqual(
+    resolveManualWorkbenchHandoffSelectedSceneIds({
+      scenes,
+      checkedSceneIds: new Set([scenes[2].scene_id]),
+      allMatchingSelected: false,
+      excludedSceneIds: new Set([scenes[2].scene_id]),
+    }),
+    [scenes[2].scene_id]
+  );
 });
 
 test("session-scoped handoff isolation, clear layers, draft rebind, and conditional dismiss", () => {

@@ -1118,6 +1118,116 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
       clearTestDesktopShellBridge();
     }
   });
+
+  await t.test("9. Queued steering activates its captured handoff before sending after a newer import", async () => {
+    clearAgentSessionWorkspaceCache();
+    const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
+    const deliveryEvents: string[] = [];
+    let runningStatus: "running" | "completed" = "running";
+    const sessionEvents: any[] = [
+      { seq: 1, ts: "2026-12-07T00:00:00Z", kind: "user_message", payload: { text: "历史消息" } },
+    ];
+    const baseAgentBridge = createRecordingAgentBridge(sentPayloads);
+    const agentBridge: DesktopAgentBridge = {
+      ...baseAgentBridge,
+      runsList: async () => [
+        {
+          run_id: "run-active-1",
+          session_id: "sess-handoff-1",
+          status: runningStatus,
+          started_at: "2026-12-07T00:00:00Z",
+          ended_at: runningStatus === "completed" ? "2026-12-07T00:00:05Z" : null,
+        } as any,
+      ],
+      streamPoll: async (_sid, afterSeq) => {
+        const filtered = sessionEvents.filter((event) => event.seq > (afterSeq ?? 0));
+        const cursor = sessionEvents.length > 0 ? sessionEvents[sessionEvents.length - 1].seq : 0;
+        return { events: filtered, cursor, has_more: false };
+      },
+      runCancel: async () => {
+        runningStatus = "completed";
+        sessionEvents.push({
+          seq: sessionEvents.length + 1,
+          ts: "2026-12-07T00:00:06Z",
+          kind: "conclusion",
+          payload: { run_id: "run-active-1" },
+        });
+      },
+      send: async (sid, text, context) => {
+        deliveryEvents.push("send");
+        return baseAgentBridge.send(sid, text, context);
+      },
+    } as unknown as DesktopAgentBridge;
+    registerTestDesktopShellBridge({
+      ...createWorkbenchTestDesktopShellBridge(),
+      agent: agentBridge,
+    });
+
+    const handoffA = createWorkbenchHandoffSnapshot({
+      sourceBatchId: "manual-a",
+      importedBatchId: "agent-batch-a",
+      sourceId: "science.sentinel-1.standard.v1",
+      sourceLabel: "Queued Batch A",
+      scenes: [makeScene(1)],
+      totalCount: 1,
+    })!;
+    const handoffB = createWorkbenchHandoffSnapshot({
+      sourceBatchId: "manual-b",
+      importedBatchId: "agent-batch-b",
+      sourceId: "science.sentinel-1.standard.v1",
+      sourceLabel: "Newer Batch B",
+      scenes: [makeScene(2)],
+      totalCount: 1,
+    })!;
+
+    function CapturedHandoffHarness() {
+      const [scopedHandoff, setScopedHandoff] = useState<ScopedWorkbenchHandoff | null>(null);
+      const activeSid = "sess-handoff-1";
+      return (
+        <div>
+          <button type="button" data-testid="captured-attach-a" onClick={() => setScopedHandoff({ scopeSessionId: activeSid, snapshot: handoffA })}>A</button>
+          <button type="button" data-testid="captured-attach-b" onClick={() => setScopedHandoff({ scopeSessionId: activeSid, snapshot: handoffB })}>B</button>
+          <DesktopAgentWorkbench
+            openSessionId={activeSid}
+            pendingWorkbenchHandoff={resolvePendingWorkbenchHandoffForSession(scopedHandoff, activeSid)}
+            onDismissWorkbenchHandoff={(expectedId) =>
+              setScopedHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedId))
+            }
+            onActivateWorkbenchHandoff={async (snapshot) => {
+              deliveryEvents.push(`activate:${snapshot.importedBatchId}`);
+            }}
+          />
+        </div>
+      );
+    }
+
+    try {
+      const view = render(<CapturedHandoffHarness />);
+      await waitFor(() => {
+        assert.equal(view.getByTestId("agent-send-btn").getAttribute("data-action-mode"), "stop");
+      });
+      fireEvent.click(view.getByTestId("captured-attach-a"));
+      await waitFor(() => assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null));
+      const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "分析队首批次" } });
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      await waitFor(() => assert.ok(view.queryByTestId("agent-queued-messages-eyebrow") !== null));
+      fireEvent.click(view.getByTestId("captured-attach-b"));
+      await waitFor(() => {
+        assert.ok((view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Newer Batch B"));
+      });
+      fireEvent.click(view.getByTestId("btn-steer-queued-msg"));
+      await waitFor(() => assert.ok(deliveryEvents.length > 0, JSON.stringify(deliveryEvents)), {
+        timeout: 3000,
+      });
+      assert.deepEqual(deliveryEvents, ["activate:agent-batch-a", "send"]);
+      assert.equal(sentPayloads.length, 1);
+      assert.ok((view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Newer Batch B"));
+    } finally {
+      cleanup();
+      clearTestDesktopShellBridge();
+    }
+  });
 });
 
 test("Production handoff orchestration prevents stale installs and serializes backend mutations", async (t) => {

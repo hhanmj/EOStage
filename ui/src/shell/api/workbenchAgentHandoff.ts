@@ -12,6 +12,8 @@ export interface WorkbenchHandoffSnapshot {
   id: string;
   /** Frozen Manual Workbench batch cloned by the explicit backend command. */
   sourceBatchId: string;
+  /** Detached Agent-session batch identity, present after backend import. */
+  importedBatchId?: string;
   sourceId: string;
   sourceLabel: string;
   totalCount: number;
@@ -34,6 +36,7 @@ export interface ManualWorkbenchHandoffAvailability {
 
 export interface CreateWorkbenchHandoffInput {
   sourceBatchId?: string;
+  importedBatchId?: string;
   sourceId: string;
   sourceLabel: string;
   scenes: readonly SceneRow[];
@@ -125,6 +128,7 @@ export function createWorkbenchHandoffSnapshot(
   return {
     id: `wb-handoff-${nowMs.toString(36)}-${handoffSeq}`,
     sourceBatchId: (input.sourceBatchId || "").trim(),
+    ...(input.importedBatchId ? { importedBatchId: input.importedBatchId.trim() } : {}),
     sourceId: (input.sourceId || "").trim(),
     sourceLabel: (input.sourceLabel || input.sourceId || "").trim(),
     totalCount,
@@ -160,6 +164,24 @@ export function computeManualWorkbenchHandoffAvailability(input: {
     totalCount,
     selectedCount,
   };
+}
+
+/** Resolves explicit and all-matching Manual Workbench selections to scene IDs. */
+export function resolveManualWorkbenchHandoffSelectedSceneIds(input: {
+  scenes: readonly SceneRow[];
+  checkedSceneIds: ReadonlySet<string> | readonly string[];
+  allMatchingSelected: boolean;
+  excludedSceneIds: ReadonlySet<string>;
+}): string[] {
+  if (!input.allMatchingSelected) return normalizeSelectedIds(input.checkedSceneIds);
+  return input.scenes
+    .filter(
+      (scene) =>
+        !input.excludedSceneIds.has(scene.scene_id) &&
+        !input.excludedSceneIds.has(scene.product_key ?? "")
+    )
+    .map((scene) => scene.scene_id)
+    .filter((id) => id.trim().length > 0);
 }
 
 /** Keeps the composer chip aligned with the backend pagination total. */
@@ -253,6 +275,7 @@ export interface WorkbenchHandoffOrchestrator {
   switchSession(): void;
   clear<T>(persist: () => Promise<T>): Promise<T>;
   initializeSession<T>(initialize: () => Promise<T>): Promise<T | undefined>;
+  activateBatch<T>(activate: () => Promise<T>): Promise<T | undefined>;
   importBatch<T, R>(
     execute: () => Promise<T>,
     commit: (value: T) => R
@@ -286,6 +309,7 @@ export function createWorkbenchHandoffOrchestrator(): WorkbenchHandoffOrchestrat
       return enqueue(persist);
     },
     initializeSession: runCurrent,
+    activateBatch: runCurrent,
     importBatch: (execute, commit) => {
       const importGeneration = ++generation;
       return enqueue(async () => {

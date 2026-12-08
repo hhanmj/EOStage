@@ -468,6 +468,12 @@ pub struct SessionWorkspaceState {
     /// session-owned structured metadata rather than a truncated attachment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_item_ids: Vec<String>,
+    /// Batch that owns `selected_item_ids`; selections never move with active batch changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_item_batch_id: Option<String>,
+    /// Imported batches remain session-owned after another batch becomes active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_batch_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -8786,6 +8792,35 @@ where
                     ws.active_batch_id = target_batch_id.clone();
                     ws.active_resource_id = target_resource_id.clone();
                     ws.active_batch_revision = target_batch_rev;
+                    if let Some(ws_obj) = snapshot_ws_to_restore.as_ref().and_then(Value::as_object)
+                    {
+                        ws.selected_item_ids = ws_obj
+                            .get("selected_item_ids")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        ws.selected_item_batch_id = ws_obj
+                            .get("selected_item_batch_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        ws.imported_batch_ids = ws_obj
+                            .get("imported_batch_ids")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
                 })
                 .is_ok()
             {
@@ -8854,6 +8889,8 @@ where
                 cleared_event_seq: None,
                 workspace_generation: 0,
                 selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8889,6 +8926,8 @@ where
                 cleared_event_seq: None,
                 workspace_generation: 0,
                 selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8925,6 +8964,8 @@ where
                 cleared_event_seq: None,
                 workspace_generation: 0,
                 selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         if state.workspace_generation != expected_generation {
             return Ok(None);
@@ -8962,6 +9003,8 @@ where
                 cleared_event_seq: None,
                 workspace_generation: 0,
                 selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         if !state.initialized {
             state.session_id = session_id.to_owned();
@@ -8986,6 +9029,10 @@ where
         self.read_workspace_state_unlocked(session_id)
             .ok()
             .flatten()
+            .filter(|state| {
+                state.selected_item_batch_id.is_some()
+                    && state.selected_item_batch_id == state.active_batch_id
+            })
             .map(|state| state.selected_item_ids)
             .unwrap_or_default()
     }
@@ -9006,6 +9053,12 @@ where
                     .filter(|s| !s.is_empty())
                 {
                     owned.insert(bid.to_owned());
+                }
+                for bid in &ws.imported_batch_ids {
+                    let trimmed = bid.trim();
+                    if !trimmed.is_empty() {
+                        owned.insert(trimmed.to_owned());
+                    }
                 }
             }
         }
@@ -9234,10 +9287,14 @@ where
             } else {
                 json!({"state": "none"})
             };
-            ws.active_batch_id = Some(batch_id);
+            if !ws.imported_batch_ids.iter().any(|owned| owned == &batch_id) {
+                ws.imported_batch_ids.push(batch_id.clone());
+            }
+            ws.active_batch_id = Some(batch_id.clone());
             ws.active_resource_id = resource_id;
             ws.active_batch_revision = Some(0);
             ws.selected_item_ids = selected_item_ids.clone();
+            ws.selected_item_batch_id = Some(batch_id);
             ws.cleared_event_seq = None;
             ws.workspace_generation = ws.workspace_generation.saturating_add(1);
         })?;
@@ -9274,6 +9331,8 @@ where
             cleared_event_seq: None,
             workspace_generation: 0,
             selected_item_ids: Vec::new(),
+            selected_item_batch_id: None,
+            imported_batch_ids: Vec::new(),
         };
         if let Ok(page) = self.stream_poll(session_id, 0) {
             for event in page.events.iter().rev() {
@@ -9402,6 +9461,7 @@ where
                 if trimmed.is_empty() {
                     ws.active_batch_id = None;
                     ws.selected_item_ids.clear();
+                    ws.selected_item_batch_id = None;
                     if active_batch_revision.is_none() {
                         ws.active_batch_revision = None;
                     }
@@ -9410,6 +9470,7 @@ where
                 } else {
                     if ws.active_batch_id.as_deref() != Some(trimmed) {
                         ws.selected_item_ids.clear();
+                        ws.selected_item_batch_id = None;
                     }
                     ws.active_batch_id = Some(trimmed.to_owned());
                 }
@@ -12315,6 +12376,12 @@ where
                     expected_generation,
                     |ws| {
                         ws.session_id = session_id.to_owned();
+                        if ws.active_batch_id.as_deref() != Some(batch.as_str())
+                            && ws.selected_item_batch_id.is_some()
+                        {
+                            ws.selected_item_ids.clear();
+                            ws.selected_item_batch_id = None;
+                        }
                         ws.active_batch_id = Some(batch.clone());
                         if resource_id.is_some() {
                             ws.active_resource_id = resource_id.clone();

@@ -15082,6 +15082,14 @@ fn explicit_workbench_import_clones_all_250_scenes_and_is_session_isolated() {
     assert_eq!(imported.workspace.working_aoi["display_name"], "合肥市");
     assert_eq!(imported.workspace.selected_item_ids.len(), 2);
     assert_eq!(
+        imported.workspace.selected_item_batch_id.as_deref(),
+        imported.workspace.active_batch_id.as_deref()
+    );
+    assert!(imported
+        .workspace
+        .imported_batch_ids
+        .contains(imported.workspace.active_batch_id.as_ref().unwrap()));
+    assert_eq!(
         f.fake
             .store
             .lock()
@@ -15174,6 +15182,98 @@ fn explicit_workbench_import_clones_all_250_scenes_and_is_session_isolated() {
         .unwrap();
     assert_eq!(page_b.payload["summary"]["total_count"], 0);
     assert!(page_b.payload["summary"]["batch_id"].is_null());
+}
+
+#[test]
+fn agent_search_replacement_clears_selection_but_keeps_imported_batch_owned() {
+    let f = fixture("import-ownership-after-search", vec![]);
+    seed_batch(&f, "manual-imported", json!({}), sar_products(), &[]);
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-imported".into(),
+                source_resource_id: Some("science.sentinel-1.standard.v1".into()),
+                selected_item_ids: vec!["B1".into(), "B2".into()],
+                aoi_geojson: None,
+                aoi_bbox: Some(vec![117.0, 31.5, 117.6, 32.1]),
+                aoi_label: Some("合肥市".into()),
+            },
+        )
+        .unwrap();
+    let imported_batch_id = imported.workspace.active_batch_id.clone().unwrap();
+
+    seed_batch(
+        &f,
+        "batch-agent-s2",
+        json!({}),
+        vec![product("S2-1", json!({})), product("S2-2", json!({}))],
+        &[],
+    );
+    f.fake.search_start_terminal.store(true, Ordering::SeqCst);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-agent-s2".into());
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("replacement-search"),
+        tool_turn(
+            "replacement-workbench-page",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        raw_turn("新检索已完成"),
+    ]);
+    let search_run = f
+        .host
+        .send(&f.session, "检索另一批影像", with_aoi())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    assert_eq!(f.run_status(&search_run), "completed");
+    let search_detail = f.host.run_open(&search_run).unwrap();
+    let replacement_page = search_detail
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .unwrap();
+    assert_eq!(
+        replacement_page.payload["summary"]["selected_item_ids"],
+        json!([])
+    );
+    assert_eq!(replacement_page.payload["summary"]["selected_count"], 0);
+
+    let workspace = f.host.session_workspace_state(&f.session).unwrap();
+    assert_eq!(workspace.active_batch_id.as_deref(), Some("batch-agent-s2"));
+    assert!(workspace.selected_item_ids.is_empty());
+    assert_eq!(workspace.selected_item_batch_id, None);
+    assert!(workspace.imported_batch_ids.contains(&imported_batch_id));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "read-imported-after-replacement",
+            "batch_page",
+            json!({"batch_id": imported_batch_id, "revision": 0, "page": 0, "page_size": 100}),
+        ),
+        raw_turn("已读取此前导入的批次"),
+    ]);
+    let read_run = f
+        .host
+        .send(
+            &f.session,
+            "读取此前导入的 Sentinel-1 批次",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 2);
+    assert_eq!(f.run_status(&read_run), "completed");
+    let detail = f.host.run_open(&read_run).unwrap();
+    assert!(!detail.events.iter().any(|event| {
+        event.kind == "tool_denied" && event.payload["reason"] == "batch_outside_session"
+    }));
+    let page = detail
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "batch_page")
+        .unwrap();
+    assert_eq!(page.payload["summary"]["total_count"], 3);
 }
 
 #[test]

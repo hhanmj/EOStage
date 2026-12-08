@@ -396,6 +396,7 @@ export interface DesktopAgentWorkbenchProps {
   pendingWorkbenchHandoff?: WorkbenchHandoffSnapshot | null;
   onDismissWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
   onRestoreWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => void;
+  onActivateWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => Promise<void>;
   manualWorkbenchHandoffAvailability?: ManualWorkbenchHandoffAvailability | null;
   onPullFromManualWorkbench?: () => void;
   drawMode?: WorkbenchDrawMode;
@@ -651,6 +652,7 @@ export function DesktopAgentWorkbench({
   pendingWorkbenchHandoff = null,
   onDismissWorkbenchHandoff,
   onRestoreWorkbenchHandoff,
+  onActivateWorkbenchHandoff,
   manualWorkbenchHandoffAvailability = null,
   onPullFromManualWorkbench,
   drawMode = "rect",
@@ -3649,6 +3651,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       clearAttachmentsOnSuccess?: boolean;
       clearWorkbenchHandoffSnapshotId?: string;
       restoreWorkbenchHandoffOnError?: WorkbenchHandoffSnapshot;
+      workbenchHandoff?: WorkbenchHandoffSnapshot;
       restoreComposerOnError?: {
         text: string;
         attachments?: readonly ComposerAttachment[];
@@ -3769,6 +3772,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         setActiveSessionId(created.session_id);
         await refreshSessions(created.session_id);
+        if (!isSendStillCurrent()) return;
+      }
+
+      // Queued/steering turns are bound to the handoff captured when they were
+      // queued, not to whichever batch happens to be active when they fire.
+      if (options?.workbenchHandoff?.importedBatchId) {
+        if (!onActivateWorkbenchHandoff) {
+          throw new Error("AGENT_HANDOFF_ACTIVATION_UNAVAILABLE");
+        }
+        await onActivateWorkbenchHandoff(options.workbenchHandoff);
         if (!isSendStillCurrent()) return;
       }
 
@@ -3963,6 +3976,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         clearComposerOnSuccess: true,
         clearAttachmentsOnSuccess: true,
         clearWorkbenchHandoffSnapshotId: sentHandoffSnapshotId,
+        workbenchHandoff: pendingHandoff?.importedBatchId ? pendingHandoff : undefined,
         attachments: effectiveSendAttachments,
       });
       return;
@@ -4034,6 +4048,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             retryOnBusy: true,
             attachments: nextSteer.attachments,
             restoreWorkbenchHandoffOnError: nextSteer.workbenchHandoff,
+            workbenchHandoff: nextSteer.workbenchHandoff,
             restoreComposerOnError: {
               text: nextSteer.text,
               attachments: nextSteer.attachments,
@@ -4083,6 +4098,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         retryOnBusy: true,
         attachments: steerPayload.attachments,
         restoreWorkbenchHandoffOnError: steerPayload.workbenchHandoff,
+        workbenchHandoff: steerPayload.workbenchHandoff,
         restoreComposerOnError: {
           text: steerPayload.text,
           attachments: steerPayload.attachments,
@@ -4097,6 +4113,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         retryOnBusy: true,
         attachments: first.attachments,
         restoreWorkbenchHandoffOnError: first.workbenchHandoff,
+        workbenchHandoff: first.workbenchHandoff,
         restoreComposerOnError: {
           text: first.text,
           attachments: first.attachments,
