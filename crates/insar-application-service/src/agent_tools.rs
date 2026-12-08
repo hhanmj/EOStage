@@ -227,8 +227,6 @@ impl AgentApplication {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let checked: std::collections::HashSet<&str> =
-            checked_item_ids.iter().map(String::as_str).collect();
         let store = self.0.store_handle()?;
         let guard = store
             .lock()
@@ -236,6 +234,19 @@ impl AgentApplication {
         let loaded = guard
             .load_search_batch(trimmed)
             .map_err(ApplicationServiceError::from)?;
+        let workbench = guard
+            .load_workbench()
+            .map_err(ApplicationServiceError::from)?;
+        let workbench = workbench.filter(|workbench| workbench.state.batch_id == trimmed);
+        let checked: std::collections::HashSet<String> = checked_item_ids
+            .iter()
+            .cloned()
+            .chain(
+                workbench
+                    .iter()
+                    .flat_map(|workbench| workbench.state.checked_item_ids.iter().cloned()),
+            )
+            .collect();
         Ok(loaded.map(|frozen| {
             frozen
                 .candidates
@@ -258,7 +269,7 @@ impl AgentApplication {
                     }
                     // Wire actual checked scene IDs so selected_only filters
                     // by the real workbench selection, not a missing flag.
-                    if checked.contains(&item.item_id.as_str()) {
+                    if checked.contains(&item.item_id) {
                         map.insert("selected".to_owned(), json!(true));
                     }
                     Value::Object(map)
@@ -1112,6 +1123,19 @@ impl UnifiedApplication for AgentApplication {
     fn application_search_batch(&self, request_id: &str) -> Result<Option<String>, ErrorClass> {
         Ok(self.0.search_batch_id(request_id))
     }
+    fn application_agent_checked_item_ids(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        let workbench = self
+            .with_task_store(|store| store.load_workbench())
+            .map_err(service_error)?
+            .map_err(|_| ErrorClass::Unsupported)?;
+        Ok(workbench
+            .filter(|workbench| workbench.state.batch_id == batch_id)
+            .map(|workbench| workbench.state.checked_item_ids)
+            .unwrap_or_default())
+    }
     fn application_load_agent_batch(
         &self,
         batch_id: &str,
@@ -1682,34 +1706,34 @@ mod tests {
                 batch: batch.clone(),
                 workbench: SearchWorkbenchState {
                     batch_id: batch.batch_id.clone(),
-                    checked_item_ids: vec![],
+                    checked_item_ids: vec!["S1A".to_owned()],
                     page_index: 0,
                     page_size: 24,
                     revision: 0,
                 },
-                activate_workbench: false,
+                activate_workbench: true,
             })
             .unwrap();
         drop(store);
 
-        // Load directly through the store (same path as load_agent_batch_items).
-        let store = TaskStore::open(&db_path).unwrap();
-        let loaded = store.load_search_batch("batch-1").unwrap();
-        assert!(loaded.is_some(), "batch must be persisted");
-        let frozen = loaded.unwrap();
-        assert_eq!(frozen.candidates.len(), 2);
-
-        // Verify the checked_item_ids → selected:true logic that load_agent_batch_items uses.
-        let checked: std::collections::HashSet<&str> = vec!["S1A"].into_iter().collect();
-        for item in &frozen.candidates {
-            let selected = checked.contains(&item.item_id.as_str());
-            if item.item_id == "S1A" {
-                assert!(selected, "S1A must be selected when in checked set");
-            } else {
-                assert!(!selected, "S1B must not be selected");
-            }
-        }
-        drop(store);
+        // Exercise the production application loader and its Store workbench read.
+        let app = AgentApplication(Arc::new(ApplicationService::new(
+            crate::ApplicationServiceConfig::store(&db_path),
+        )));
+        let checked = app.application_agent_checked_item_ids("batch-1").unwrap();
+        assert_eq!(checked, vec!["S1A"]);
+        let loaded = app
+            .load_agent_batch_items("batch-1", &checked)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0]["selected"], true);
+        assert!(loaded[1].get("selected").is_none());
+        // The loader also resolves the persisted checked set when a caller
+        // cannot supply it, so selected_only cannot silently become empty.
+        let reloaded = app.load_agent_batch_items("batch-1", &[]).unwrap().unwrap();
+        assert_eq!(reloaded[0]["selected"], true);
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

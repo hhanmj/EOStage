@@ -7106,6 +7106,24 @@
         }
       }
     },
+    "AgentExportCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "filename",
+        "format"
+      ],
+      "properties": {
+        "path": {"type": "string"},
+        "filename": {"type": "string"},
+        "format": {"type": "string"},
+        "row_count": {"type": ["integer", "null"], "minimum": 0, "default": null},
+        "feature_count": {"type": ["integer", "null"], "minimum": 0, "default": null},
+        "size_bytes": {"type": ["integer", "null"], "minimum": 0, "default": null},
+        "renamed_from_existing": {"type": ["boolean", "null"], "default": null}
+      }
+    },
     "AgentToolRoundStatus": {
       "type": "string",
       "enum": [
@@ -7232,6 +7250,12 @@
           ],
           "default": null,
           "description": "Optional display name for admin_boundary_search map preview."
+        },
+        "export_card": {
+          "$ref": "#/$defs/AgentExportCard",
+          "x-insar-nullable": true,
+          "default": null,
+          "description": "Facts for a completed local file export, used by the host to render open and reveal actions."
         }
       }
     },

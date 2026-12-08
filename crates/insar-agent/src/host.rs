@@ -118,6 +118,14 @@ pub trait UnifiedApplication: Send {
     fn application_export_spatial_vector(&self, _input: &Value) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
+    /// Checked scene ids persisted for the active workbench batch, if it
+    /// matches `batch_id`; empty when no matching workbench exists.
+    fn application_agent_checked_item_ids(
+        &self,
+        _batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        Ok(Vec::new())
+    }
     /// Load the frozen batch items of one session-owned batch for the Agent
     /// batch export tools (zero LLM copying). `checked_item_ids` sets
     /// `selected: true` on matching items so `selected_only` filters by the
@@ -468,7 +476,7 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
                 )?;
                 require(
                     (r.features.is_object() || r.features.is_array())
-                        && r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()),
+                        || r.batch_id.as_deref().is_some_and(|id| id.trim().is_empty()),
                     "batch_id and features cannot be given together; use batch_id alone or features alone",
                 )?;
                 Ok(())

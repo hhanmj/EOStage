@@ -1664,6 +1664,16 @@ export type AgentWorkspaceSyncPayload = {
   total_count?: number | null;
 };
 
+export type AgentExportCard = {
+  path: string;
+  filename: string;
+  format: string;
+  row_count?: number | null;
+  feature_count?: number | null;
+  size_bytes?: number | null;
+  renamed_from_existing?: boolean | null;
+};
+
 export type AgentToolRoundStatus = "running" | "done" | "failed";
 
 export type AgentToolRoundPayload = {
@@ -1970,14 +1980,4 @@ export type AgentChannelTest = {
   model_count: number | null;
   latency_ms?: number | null;
   message?: string | null;
-};
-
-export type AgentExportCard = {
-  path?: string;
-  filename?: string;
-  format?: string;
-  row_count?: number | null;
-  feature_count?: number | null;
-  size_bytes?: number | null;
-  renamed_from_existing?: boolean | null;
 };

@@ -29,6 +29,7 @@ import type {
   AgentQuestionAnswer,
   AgentQuestionStatus,
   AgentWorkspaceSyncAction,
+  AgentExportCard,
 } from "../../lib/generated/v3-contracts.ts";
 import { t } from "../../i18n/index.ts";
 import { normalizeCardApproval } from "./approvalLogic.ts";
@@ -338,9 +339,14 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           payload.preview_display_name.trim().length > 0
             ? payload.preview_display_name.trim()
             : undefined;
-        const export_card =
-          payload.export_card && typeof payload.export_card === "object"
-            ? (payload.export_card as Record<string, unknown>)
+        const candidate = payload.export_card;
+        const export_card: AgentExportCard | null =
+          candidate &&
+          typeof candidate === "object" &&
+          typeof (candidate as Record<string, unknown>).path === "string" &&
+          typeof (candidate as Record<string, unknown>).filename === "string" &&
+          typeof (candidate as Record<string, unknown>).format === "string"
+            ? (candidate as AgentExportCard)
             : null;
 
         const roundPayload: AgentToolRoundPayload = {

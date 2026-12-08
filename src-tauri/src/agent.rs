@@ -384,8 +384,15 @@ fn project_local_raster_inspection(raw: &Value) -> Value {
 /// not name `output_dir`: the configured download/export directory when the
 /// desktop service exposes one, otherwise none (the tool then requires an
 /// explicit authorized directory).
-pub fn default_agent_export_root() -> Option<String> {
-    None
+pub fn default_agent_export_root(
+    state: &crate::application::ApplicationServiceState,
+) -> Option<String> {
+    state
+        .agent_application()
+        .application_default_output_root()
+        .ok()
+        .flatten()
+        .filter(|root| !root.trim().is_empty())
 }
 
 impl StoreAccess for DesktopGeeAgentService {
@@ -506,6 +513,20 @@ impl UnifiedApplication for DesktopGeeAgentService {
     }
     fn application_default_output_root(&self) -> Result<Option<String>, ErrorClass> {
         self.inner.application_default_output_root()
+    }
+    fn application_agent_checked_item_ids(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        self.inner.application_agent_checked_item_ids(batch_id)
+    }
+    fn application_load_agent_batch(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        self.inner
+            .application_load_agent_batch(batch_id, checked_item_ids)
     }
     fn application_search_batch(&self, request_id: &str) -> Result<Option<String>, ErrorClass> {
         self.inner.application_search_batch(request_id)

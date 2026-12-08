@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
 import { I18nProvider, getCurrentLocale, setCurrentLocale } from "../../i18n";
 import { ExportedFileCard } from "./ExportedFileCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
@@ -101,6 +102,28 @@ test("AgentToolGroupCard renders the exported file card inside the tool row", ()
   assert.ok(
     container.querySelector('[data-testid="btn-export-card-reveal"]'),
   );
+});
+
+test("ExportedFileCard stacks an open failure below the actions", async () => {
+  const { container } = render(
+    <I18nProvider locale="zh-CN">
+      <ExportedFileCard
+        card={CARD as never}
+        onOpenFile={async () => {
+          throw new Error("V3_LOCAL_FILE_ROOT_DENIED");
+        }}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(container.querySelector('[data-testid="btn-export-card-open"]')!);
+  await waitFor(() => {
+    assert.ok(container.querySelector('[data-testid="exported-file-card-error"]'));
+  });
+  const error = container.querySelector('[data-testid="exported-file-card-error"]');
+  assert.equal(error?.textContent, "V3_LOCAL_FILE_ROOT_DENIED");
+  assert.equal(error?.getAttribute("role"), "alert");
+  const card = container.querySelector('[data-testid="exported-file-card"]')!;
+  assert.ok(card.classList.contains("flex-col"));
 });
 
 test("AgentToolGroupCard renders no file card for read-only tool rows", () => {

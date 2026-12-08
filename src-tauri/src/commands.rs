@@ -10350,7 +10350,10 @@ pub async fn application_export_local_table(
         let request: insar_agent::local_files::ExportTableInput =
             serde_json::from_value(request)
                 .map_err(|_| ShellError::application_service("V3_EXPORT_TABLE_INVALID_REQUEST"))?;
-        let default_root = crate::agent::default_agent_export_root();
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
         insar_agent::local_files::export_local_table(&request, default_root.as_deref())
             .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
             .map_err(|error| {
@@ -10373,7 +10376,10 @@ pub async fn application_write_local_document(
     tauri::async_runtime::spawn_blocking(move || {
         let request: insar_agent::local_files::WriteDocumentInput = serde_json::from_value(request)
             .map_err(|_| ShellError::application_service("V3_WRITE_DOCUMENT_INVALID_REQUEST"))?;
-        let default_root = crate::agent::default_agent_export_root();
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
         insar_agent::local_files::write_local_document(&request, default_root.as_deref())
             .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
             .map_err(|error| {
@@ -10396,7 +10402,10 @@ pub async fn application_export_spatial_vector(
     tauri::async_runtime::spawn_blocking(move || {
         let request: insar_agent::local_files::ExportVectorInput = serde_json::from_value(request)
             .map_err(|_| ShellError::application_service("V3_EXPORT_VECTOR_INVALID_REQUEST"))?;
-        let default_root = crate::agent::default_agent_export_root();
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
         insar_agent::local_files::export_spatial_vector(&request, default_root.as_deref())
             .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
             .map_err(|error| {
@@ -10416,8 +10425,16 @@ pub async fn application_open_local_file(
     path: String,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
-    let resolved = crate::local_file_actions::validate_local_file_action_target(&path, true)
-        .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::local_file_actions::open_local_file(&resolved).map_err(|error| {
@@ -10435,8 +10452,16 @@ pub async fn application_reveal_local_file(
     path: String,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
-    let resolved = crate::local_file_actions::validate_local_file_action_target(&path, false)
-        .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        false,
+        default_root.as_deref(),
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
     let directory = resolved
         .parent()

@@ -140,24 +140,24 @@ fn sensitive_reason(path: &Path) -> Option<String> {
         }
     }
     // macOS sensitive roots
-    #[cfg(target_os = "macos")]
+    // macOS aliases /private/var -> /var and the user's Library both need
+    // component-aware checks; raw substring checks miss nested credential roots.
+    if components
+        .iter()
+        .any(|part| part.eq_ignore_ascii_case("private"))
+        && components.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case("private") && pair[1].eq_ignore_ascii_case("etc")
+        })
     {
-        if components.first().is_some_and(|first| {
-            first.eq_ignore_ascii_case("private")
-                && components
-                    .get(1)
-                    .is_some_and(|second| second.eq_ignore_ascii_case("etc"))
-        }) {
-            return Some("private/etc is a protected system location".to_owned());
-        }
-        if components
-            .first()
-            .is_some_and(|first| first.eq_ignore_ascii_case("library"))
-        {
+        return Some("private/etc is a protected system location".to_owned());
+    }
+    for (index, part) in components.iter().enumerate() {
+        if part.eq_ignore_ascii_case("library") {
             for sensitive in ["keychains", "application support"] {
-                if components.get(1).is_some_and(|second| {
-                    second.to_ascii_lowercase().eq_ignore_ascii_case(sensitive)
-                }) {
+                if components
+                    .get(index + 1)
+                    .is_some_and(|next| next.to_ascii_lowercase().eq_ignore_ascii_case(sensitive))
+                {
                     return Some(format!(
                         "~/Library/{} is a protected credential location",
                         sensitive
@@ -1141,7 +1141,9 @@ pub fn render_table(
 pub struct ExportTableInput {
     pub filename: String,
     pub format: String,
+    #[serde(default)]
     pub columns: Vec<String>,
+    #[serde(default)]
     pub rows: Vec<Value>,
     #[serde(default)]
     pub sheet_name: Option<String>,
@@ -1321,6 +1323,7 @@ pub fn export_local_table(
 pub struct WriteDocumentInput {
     pub filename: String,
     pub format: String,
+    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub output_dir: Option<String>,
@@ -1387,6 +1390,7 @@ pub struct ExportVectorInput {
     pub filename: String,
     pub format: String,
     /// A GeoJSON FeatureCollection, or an array of features.
+    #[serde(default)]
     pub features: Value,
     #[serde(default)]
     pub output_dir: Option<String>,
@@ -1458,7 +1462,7 @@ pub fn normalize_features(raw: &Value) -> Result<Vec<Value>, LocalFileError> {
             .ok_or_else(|| {
                 LocalFileError::Invalid(
                     "features",
-                    "each feature needs a geometry object such as {\"type\":\"Point\",\"coordinates\":[lng,lat]}".into(),
+                    "each feature needs a non-empty geometry object with a supported type and coordinates".into(),
                 )
             })?;
         let kind = geometry
@@ -1466,67 +1470,62 @@ pub fn normalize_features(raw: &Value) -> Result<Vec<Value>, LocalFileError> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let valid = matches!(
-            kind.as_str(),
-            "point" | "multipoint" | "linestring" | "multilinestring" | "polygon" | "multipolygon"
-        );
-        if !valid {
-            return Err(LocalFileError::Invalid(
-                "features",
-                "geometry types are limited to point, multipoint, linestring, multilinestring, polygon and multipolygon; fix the geometry type".into(),
-            ));
-        }
-        let coordinates = geometry.get("coordinates");
-        if kind == "point"
-            && !coordinates.is_some_and(|c| {
-                c.as_array()
-                    .and_then(|pair| pair.get(1))
-                    .and_then(Value::as_f64)
-                    .is_some()
-            })
-        {
-            return Err(LocalFileError::Invalid(
-                "features",
-                "a point geometry needs two coordinates [lng, lat]".into(),
-            ));
-        }
-        if kind == "linestring"
-            && coordinates.is_some_and(|c| {
-                c.as_array()
-                    .map(|positions| {
-                        positions
-                            .first()
-                            .and_then(Value::as_array)
-                            .is_none_or(|first| first.len() != 2)
-                    })
-                    .unwrap_or(true)
-            })
-        {
-            return Err(LocalFileError::Invalid(
-                "features",
-                "a linestring needs positions of two coordinates each".into(),
-            ));
-        }
-        if kind == "polygon"
-            && coordinates.is_some_and(|c| {
-                c.as_array()
-                    .map(|rings| {
-                        !rings.first().and_then(Value::as_array).is_some_and(|ring| {
-                            ring.first()
-                                .and_then(Value::as_array)
-                                .is_some_and(|position| position.len() == 2)
-                        })
-                    })
-                    .unwrap_or(true)
-            })
-        {
-            return Err(LocalFileError::Invalid(
-                "features",
-                "a polygon needs rings of positions of two coordinates each".into(),
-            ));
-        }
+        let depth = match kind.as_str() {
+            "point" => 0,
+            "multipoint" | "linestring" => 1,
+            "multilinestring" | "polygon" => 2,
+            "multipolygon" => 3,
+            _ => {
+                return Err(LocalFileError::Invalid(
+                    "features",
+                    "geometry types are limited to point, multipoint, linestring, multilinestring, polygon and multipolygon; fix the geometry type".into(),
+                ));
+            }
+        };
+        let coordinates = geometry.get("coordinates").ok_or_else(|| {
+            LocalFileError::Invalid("features", "geometry coordinates must not be empty".into())
+        })?;
+        validate_coordinates(coordinates, depth, kind.as_str())?;
     }
     Ok(features)
+}
+
+fn validate_coordinates(value: &Value, depth: usize, kind: &str) -> Result<(), LocalFileError> {
+    let invalid = || {
+        LocalFileError::Invalid(
+            "features",
+            format!(
+                "{kind} coordinates must be non-empty arrays of finite longitude/latitude pairs"
+            ),
+        )
+    };
+    if depth == 0 {
+        let position = value.as_array().ok_or_else(invalid)?;
+        match [position.first(), position.get(1)] {
+            [Some(x), Some(y)] => match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {}
+                _ => return Err(invalid()),
+            },
+            _ => return Err(invalid()),
+        }
+        return Ok(());
+    }
+    let arrays = value.as_array().ok_or_else(invalid)?;
+    if arrays.is_empty() {
+        return Err(invalid());
+    }
+    for child in arrays {
+        validate_coordinates(child, depth - 1, kind)?;
+    }
+    let minimum = match kind {
+        "linestring" | "multilinestring" if depth == 1 => 2,
+        "polygon" | "multipolygon" if depth == 1 => 4,
+        _ => 1,
+    };
+    if arrays.len() < minimum {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn property_string(feature: &Value, key: &str) -> Option<String> {
@@ -1625,19 +1624,18 @@ pub fn render_kml(features: &[Value]) -> Result<Vec<u8>, LocalFileError> {
                     .iter()
                     .filter_map(|position| {
                         let pair = position.as_array()?;
-                        Some(format!(" {},{}0", pair.first()?, pair.get(1)?))
+                        Some(format!(
+                            "<Point><coordinates>{},{},0</coordinates></Point>",
+                            pair.first()?,
+                            pair.get(1)?
+                        ))
                     })
                     .collect::<Vec<_>>()
-                    .join(" ");
+                    .join("");
                 format!(
                     "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
-<MultiGeometry>{}</MultiGeometry></Placemark>",
-                    xml_escape(&feature_label(feature)),
-                    points
-                        .split(" ")
-                        .map(|p| format!("<Point><coordinates>{p}</coordinates></Point>"))
-                        .collect::<Vec<_>>()
-                        .join("")
+<MultiGeometry>{points}</MultiGeometry></Placemark>",
+                    xml_escape(&feature_label(feature))
                 )
             }
             ("multilinestring", Some(Value::Array(items))) => {
@@ -1759,7 +1757,7 @@ pub fn render_kml(features: &[Value]) -> Result<Vec<u8>, LocalFileError> {
             placemark.replace(
                 "</Placemark>",
                 &format!(
-                    "<ExtendedData><description>{}</description></ExtendedData></Placemark>",
+                    "<description>{}</description></Placemark>",
                     xml_escape(&description)
                 ),
             )
@@ -1799,10 +1797,10 @@ fn record_shx_entry(offset_words: u32, length_words: u32) -> Vec<u8> {
     entry
 }
 
-fn shape_record(shape_type: i32, payload: &[u8]) -> Vec<u8> {
-    let mut record = Vec::with_capacity(8 + payload.len());
-    record.extend_from_slice(&1u32.to_be_bytes());
-    record.extend_from_slice(&((payload.len() as u32) / 2).to_be_bytes());
+fn shape_record(record_number: u32, shape_type: i32, payload: &[u8]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(12 + payload.len());
+    record.extend_from_slice(&record_number.to_be_bytes());
+    record.extend_from_slice(&(((4 + payload.len()) as u32) / 2).to_be_bytes());
     record.extend_from_slice(&shape_type.to_le_bytes());
     record.extend_from_slice(payload);
     record
@@ -1815,42 +1813,68 @@ fn point_payload(x: f64, y: f64) -> Vec<u8> {
     payload
 }
 
-fn polyline_payload(parts: &[Vec<[f64; 2]>]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    let num_parts = parts.len() as i32;
-    let num_points: i32 = parts.iter().map(|part| part.len() as i32).sum();
-    payload.extend_from_slice(&num_parts.to_le_bytes());
-    payload.extend_from_slice(&num_points.to_le_bytes());
-    for part in parts {
-        payload
-            .extend_from_slice(&(part.first().map(|p| p[0]).unwrap_or(0.0) as i32).to_le_bytes());
+fn parts_bbox(parts: &[Vec<[f64; 2]>]) -> [f64; 4] {
+    let points: Vec<[f64; 2]> = parts.iter().flatten().copied().collect();
+    [
+        points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+        points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+        points
+            .iter()
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max),
+        points
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max),
+    ]
+}
+
+fn append_bbox(payload: &mut Vec<u8>, bbox: [f64; 4]) {
+    for value in bbox {
+        payload.extend_from_slice(&value.to_le_bytes());
     }
+}
+
+fn multipart_payload(parts: &[Vec<[f64; 2]>]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    append_bbox(&mut payload, parts_bbox(parts));
+    payload.extend_from_slice(&(parts.len() as i32).to_le_bytes());
+    payload.extend_from_slice(&(parts.iter().map(Vec::len).sum::<usize>() as i32).to_le_bytes());
+    let mut offset = 0i32;
     for part in parts {
-        for point in part {
-            payload.extend_from_slice(&point[0].to_le_bytes());
-            payload.extend_from_slice(&point[1].to_le_bytes());
-        }
+        payload.extend_from_slice(&offset.to_le_bytes());
+        offset += part.len() as i32;
+    }
+    for point in parts.iter().flatten() {
+        payload.extend_from_slice(&point[0].to_le_bytes());
+        payload.extend_from_slice(&point[1].to_le_bytes());
+    }
+    payload
+}
+
+fn multipoint_payload(points: &[[f64; 2]]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    append_bbox(&mut payload, parts_bbox(&[points.to_vec()]));
+    payload.extend_from_slice(&(points.len() as i32).to_le_bytes());
+    for point in points {
+        payload.extend_from_slice(&point[0].to_le_bytes());
+        payload.extend_from_slice(&point[1].to_le_bytes());
     }
     payload
 }
 
 fn polygon_payload(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    let num_parts = rings.len() as i32;
-    let num_points: i32 = rings.iter().map(|ring| ring.len() as i32).sum();
-    payload.extend_from_slice(&num_parts.to_le_bytes());
-    payload.extend_from_slice(&num_points.to_le_bytes());
-    for ring in rings {
-        payload
-            .extend_from_slice(&(ring.first().map(|p| p[0]).unwrap_or(0.0) as i32).to_le_bytes());
-    }
-    for ring in rings {
-        for point in ring {
-            payload.extend_from_slice(&point[0].to_le_bytes());
-            payload.extend_from_slice(&point[1].to_le_bytes());
-        }
-    }
-    payload
+    let closed: Vec<Vec<[f64; 2]>> = rings
+        .iter()
+        .map(|ring| {
+            let mut ring = ring.clone();
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
+            ring
+        })
+        .collect();
+    multipart_payload(&closed)
 }
 
 fn pair_of(position: &Value) -> Option<[f64; 2]> {
@@ -1879,15 +1903,17 @@ fn geometry_parts(feature: &Value) -> Option<(i32, Vec<u8>)> {
         }
         "multipoint" => Some((
             8,
-            polyline_payload(&[coordinates
-                .as_array()?
-                .iter()
-                .filter_map(pair_of)
-                .collect::<Vec<_>>()]),
+            multipoint_payload(
+                &coordinates
+                    .as_array()?
+                    .iter()
+                    .filter_map(pair_of)
+                    .collect::<Vec<_>>(),
+            ),
         )),
         "linestring" => Some((
             3,
-            polyline_payload(&[coordinates
+            multipart_payload(&[coordinates
                 .as_array()?
                 .iter()
                 .filter_map(pair_of)
@@ -1895,7 +1921,7 @@ fn geometry_parts(feature: &Value) -> Option<(i32, Vec<u8>)> {
         )),
         "multilinestring" => Some((
             3,
-            polyline_payload(
+            multipart_payload(
                 &coordinates
                     .as_array()?
                     .iter()
@@ -1912,13 +1938,20 @@ fn geometry_parts(feature: &Value) -> Option<(i32, Vec<u8>)> {
         )),
         "polygon" => Some((
             5,
-            polygon_payload(&[coordinates
-                .as_array()?
-                .first()?
-                .as_array()?
-                .iter()
-                .filter_map(pair_of)
-                .collect::<Vec<_>>()]),
+            polygon_payload(
+                &coordinates
+                    .as_array()?
+                    .iter()
+                    .filter_map(|ring| {
+                        Some(
+                            ring.as_array()?
+                                .iter()
+                                .filter_map(pair_of)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
         )),
         "multipolygon" => Some((
             5,
@@ -1927,7 +1960,15 @@ fn geometry_parts(feature: &Value) -> Option<(i32, Vec<u8>)> {
                     .as_array()?
                     .iter()
                     .filter_map(|polygon| polygon.as_array())
-                    .map(|ring| ring.iter().filter_map(pair_of).collect::<Vec<_>>())
+                    .flat_map(|polygon| polygon.iter())
+                    .filter_map(|ring| {
+                        Some(
+                            ring.as_array()?
+                                .iter()
+                                .filter_map(pair_of)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             ),
         )),
@@ -1979,10 +2020,11 @@ fn dbf_fields(features: &[Value]) -> (Vec<DbfField>, HashMap<String, String>) {
                 let mut truncated_name = col_name.clone();
                 let mut tcounter = 1;
                 while order.contains(&truncated_name) {
+                    let suffix = format!("_{tcounter}");
+                    let prefix_len = 10usize.saturating_sub(suffix.len());
                     truncated_name = format!(
-                        "{}_{}",
-                        col_name.chars().take(7).collect::<String>(),
-                        tcounter
+                        "{}{suffix}",
+                        col_name.chars().take(prefix_len).collect::<String>()
                     );
                     tcounter += 1;
                 }
@@ -1992,6 +2034,9 @@ fn dbf_fields(features: &[Value]) -> (Vec<DbfField>, HashMap<String, String>) {
             }
         }
     }
+    if order.is_empty() {
+        order.push("fid".to_owned());
+    }
     let fields = order
         .into_iter()
         .map(|name| DbfField { name, width: 254 })
@@ -1999,13 +2044,15 @@ fn dbf_fields(features: &[Value]) -> (Vec<DbfField>, HashMap<String, String>) {
     (fields, key_to_col)
 }
 
-/// Truncate a UTF-8 string to at most `max_chars` characters. The result is
-/// always valid UTF-8 (chars() ensures complete codepoints). Pads with
-/// spaces to fill the fixed DBF field width.
-fn truncate_utf8(value: &str, max_chars: usize) -> Vec<u8> {
-    let cell: String = value.chars().take(max_chars).collect();
-    let mut encoded = cell.into_bytes();
-    encoded.resize(254, b' ');
+/// Truncate to at most `max_bytes` without splitting a UTF-8 codepoint,
+/// then pad to the fixed DBF field width.
+fn truncate_utf8(value: &str, max_bytes: usize) -> Vec<u8> {
+    let mut end = value.floor_char_boundary(max_bytes.min(value.len()));
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut encoded = value.as_bytes()[..end].to_vec();
+    encoded.resize(max_bytes, b' ');
     encoded
 }
 
@@ -2064,14 +2111,24 @@ fn dbf_payload(
                         }
                     })
                 })
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let encoded = truncate_utf8(value, field.width);
+                .map(dbf_value_string)
+                .unwrap_or_default();
+            let encoded = truncate_utf8(&value, field.width);
             record.extend_from_slice(&encoded);
         }
         records.push(record);
     }
     (header, records)
+}
+
+fn dbf_value_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 /// Compute the bounding box (min/max X/Y) from all geometry parts.
@@ -2097,12 +2154,11 @@ fn compute_bbox(records: &[Vec<u8>], shape_types: &[i32]) -> [f64; 4] {
                 xmax = xmax.max(x);
                 ymax = ymax.max(y);
             }
-            3 | 5 | 8 if payload.len() >= 8 => {
-                // Polyline/Polygon/MultiPoint: num_parts (i32), num_points (i32),
-                // then part offsets (i32 each), then points (2 x f64 each).
-                let num_parts = i32::from_le_bytes(payload[0..4].try_into().unwrap());
-                let num_points = i32::from_le_bytes(payload[4..8].try_into().unwrap());
-                let point_start = 8 + (num_parts as usize) * 4;
+            3 | 5 if payload.len() >= 44 => {
+                // 32-byte bbox, num_parts, num_points, part offsets, then points.
+                let num_parts = i32::from_le_bytes(payload[32..36].try_into().unwrap());
+                let num_points = i32::from_le_bytes(payload[36..40].try_into().unwrap());
+                let point_start = 40 + (num_parts as usize) * 4;
                 if payload.len() >= point_start + (num_points as usize) * 16 {
                     for j in 0..num_points as usize {
                         let off = point_start + j * 16;
@@ -2115,6 +2171,21 @@ fn compute_bbox(records: &[Vec<u8>], shape_types: &[i32]) -> [f64; 4] {
                     }
                 }
             }
+            8 if payload.len() >= 40 => {
+                let num_points = i32::from_le_bytes(payload[32..36].try_into().unwrap());
+                for j in 0..num_points as usize {
+                    let off = 36 + j * 16;
+                    if off + 16 > payload.len() {
+                        break;
+                    }
+                    let x = f64::from_le_bytes(payload[off..off + 8].try_into().unwrap());
+                    let y = f64::from_le_bytes(payload[off + 8..off + 16].try_into().unwrap());
+                    xmin = xmin.min(x);
+                    ymin = ymin.min(y);
+                    xmax = xmax.max(x);
+                    ymax = ymax.max(y);
+                }
+            }
             _ => {}
         }
     }
@@ -2125,16 +2196,16 @@ fn compute_bbox(records: &[Vec<u8>], shape_types: &[i32]) -> [f64; 4] {
     }
 }
 
-/// Shapefile header: file code, unused, version, shape type, file length
-/// (in 16-bit words), XY bounding box (f64), ZM bounding box (f64).
+/// Shapefile header: file code, unused, file length (in 16-bit words,
+/// big-endian), version, shape type, XY bounding box (f64), ZM bounding box.
 /// Total: 100 bytes. No record count field — it is implicit from file length.
 fn shp_header(shape_type: i32, file_len_words: u32, bbox: [f64; 4]) -> Vec<u8> {
     let mut header = Vec::with_capacity(100);
     header.extend_from_slice(&9_994_i32.to_be_bytes()); // file code
     header.extend_from_slice(&[0u8; 20]); // unused
+    header.extend_from_slice(&file_len_words.to_be_bytes()); // file length in words
     header.extend_from_slice(&1_000_i32.to_le_bytes()); // version
     header.extend_from_slice(&shape_type.to_le_bytes()); // shape type
-    header.extend_from_slice(&file_len_words.to_le_bytes()); // file length in words
     header.extend_from_slice(&bbox[0].to_le_bytes()); // Xmin (f64)
     header.extend_from_slice(&bbox[1].to_le_bytes()); // Ymin (f64)
     header.extend_from_slice(&bbox[2].to_le_bytes()); // Xmax (f64)
@@ -2153,7 +2224,7 @@ fn write_shapefile_bundle(
     dir: &Path,
     filename: &str,
     features: &[Value],
-) -> Result<(PathBuf, Vec<String>), LocalFileError> {
+) -> Result<(PathBuf, Vec<String>, bool), LocalFileError> {
     // First pass: compute geometry parts to detect mixed types.
     let mut geometry_data: Vec<(i32, Vec<u8>)> = Vec::with_capacity(features.len());
     for feature in features {
@@ -2165,13 +2236,51 @@ fn write_shapefile_bundle(
         })?;
         geometry_data.push((shape_type, payload));
     }
-    // Detect mixed geometry types: if types differ, set header to null (0).
-    let first_type = geometry_data.first().map(|(t, _)| *t).unwrap_or(0);
-    let all_same = geometry_data.iter().all(|(t, _)| *t == first_type);
-    let file_shape_type = if all_same { first_type } else { 0 };
+    // ESRI shapefiles have one geometry type per file; reject mixed layers.
+    let file_shape_type = geometry_data.first().map(|(t, _)| *t).unwrap_or(0);
+    if geometry_data.iter().any(|(t, _)| *t != file_shape_type) {
+        return Err(LocalFileError::Invalid(
+            "features",
+            "a shapefile cannot mix geometry types; export each geometry type separately".into(),
+        ));
+    }
+
+    // Render every payload before creating the output directory.
+    let (fields, key_to_col) = dbf_fields(features);
+    let mut shp_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
+    let mut shx_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
+    let mut content_len = 0u32;
+    let mut next_offset = 50u32;
+    for (index, (shape_type, payload)) in geometry_data.iter().enumerate() {
+        let record = shape_record(index as u32 + 1, *shape_type, payload);
+        let record_words = (record.len() as u32) / 2;
+        let content_words = (record.len() as u32 - 8) / 2;
+        content_len = content_len.saturating_add(record_words);
+        shx_records.push(record_shx_entry(next_offset, content_words));
+        next_offset = next_offset.saturating_add(record_words);
+        shp_records.push(record);
+    }
+    let bbox = compute_bbox(&shp_records, &vec![file_shape_type; shp_records.len()]);
+    let shp_file_len = 50 + content_len;
+    let mut shp = shp_header(file_shape_type, shp_file_len, bbox);
+    for record in &shp_records {
+        shp.extend_from_slice(record);
+    }
+    let shx_file_len = 50 + shx_records.len() as u32 * 4;
+    let mut shx = shp_header(file_shape_type, shx_file_len, bbox);
+    for record in &shx_records {
+        shx.extend_from_slice(record);
+    }
+    let (dbf_header, dbf_records) = dbf_payload(features, &fields, &key_to_col);
+    let mut dbf = dbf_header;
+    for record in dbf_records {
+        dbf.extend_from_slice(&record);
+    }
+    dbf.push(0x1A);
 
     // Allocate ONE collision-free stem across ALL companion extensions.
     let mut stem_candidates: Vec<String> = Vec::new();
+    let mut renamed = false;
     {
         let (stem, _ext) = split_name(filename);
         for index in 0..=MAX_SUFFIX_ATTEMPTS {
@@ -2188,6 +2297,7 @@ fn write_shapefile_bundle(
                 .into_iter()
                 .all(|ext| !dir.join(format!("{candidate_stem}.{ext}")).exists());
             if all_free {
+                renamed = index > 0;
                 stem_candidates.push(candidate_stem);
                 break;
             }
@@ -2206,48 +2316,7 @@ fn write_shapefile_bundle(
         .collect();
     let primary = dir.join(format!("{stem}.shp"));
 
-    let (fields, key_to_col) = dbf_fields(features);
-    let mut shp_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
-    let mut shx_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
-    let mut content_len = 0u32;
-    let mut next_offset = 50u32; // 100-byte header = 50 words
-    let mut shape_types: Vec<i32> = Vec::with_capacity(features.len());
-    for (shape_type, payload) in &geometry_data {
-        let record = shape_record(*shape_type, payload);
-        let record_words = (record.len() as u32) / 2;
-        content_len = content_len.saturating_add(record_words);
-        shx_records.push(record_shx_entry(next_offset, record_words));
-        next_offset = next_offset.saturating_add(record_words);
-        shape_types.push(*shape_type);
-        shp_records.push(record);
-    }
-    let bbox = compute_bbox(&shp_records, &shape_types);
-    let shp_file_len = 50 + content_len;
-    let shp = {
-        let mut bytes = shp_header(file_shape_type, shp_file_len, bbox);
-        for record in &shp_records {
-            bytes.extend_from_slice(record);
-        }
-        bytes
-    };
-    let shx_file_len = 50 + shx_records.len() as u32 * 4;
-    let shx = {
-        let mut bytes = shp_header(0, shx_file_len, [0.0, 0.0, 0.0, 0.0]);
-        for record in &shx_records {
-            bytes.extend_from_slice(record);
-        }
-        bytes
-    };
-    let (dbf_header, dbf_records) = dbf_payload(features, &fields, &key_to_col);
-    let dbf = {
-        let mut bytes = dbf_header;
-        for record in &dbf_records {
-            bytes.extend_from_slice(record);
-        }
-        bytes.push(0x1A);
-        bytes
-    };
-
+    fs::create_dir_all(dir)?;
     for (suffix, payload) in [
         ("shp", shp),
         ("shx", shx),
@@ -2258,7 +2327,7 @@ fn write_shapefile_bundle(
         let name = format!("{stem}.{suffix}");
         write_atomic(dir, &dir.join(&name), payload)?;
     }
-    Ok((primary, companion_names))
+    Ok((primary, companion_names, renamed))
 }
 
 pub fn export_spatial_vector(
@@ -2306,7 +2375,7 @@ pub fn export_spatial_vector(
 
     if input.format == "shp" {
         // write_shapefile_bundle handles its own atomic writes.
-        let (primary, companions) = write_shapefile_bundle(&dir, &filename, &features)?;
+        let (primary, companions, renamed) = write_shapefile_bundle(&dir, &filename, &features)?;
         let metadata = fs::metadata(&primary)?;
         return Ok((
             primary.clone(),
@@ -2319,7 +2388,7 @@ pub fn export_spatial_vector(
                 format: "shp".to_owned(),
                 feature_count: features.len(),
                 size_bytes: metadata.len(),
-                renamed_from_existing: false,
+                renamed_from_existing: renamed,
                 companion_files: companions,
                 skipped_without_geometry_count: 0,
             },
@@ -2500,7 +2569,11 @@ pub fn batch_features(items: &[Value], selected_only: bool) -> Result<Value, Loc
     }) {
         // Only use real geometry from the batch; never fabricate fake footprints.
         let geometry = match item.get("footprint") {
-            Some(geo) if geo.is_object() => geo.clone(),
+            Some(geo)
+                if normalize_features(&json!([{"type": "Feature", "geometry": geo}])).is_ok() =>
+            {
+                geo.clone()
+            }
             _ => {
                 skipped += 1;
                 continue;
@@ -2642,8 +2715,10 @@ pub fn export_spatial_vector_from_batch(
                 "the batch materialization produced no feature array".into(),
             )
         })?;
+    let feature_array = normalize_features(&Value::Array(feature_array.clone()))?;
     if format == "shp" {
-        let (primary, companions) = write_shapefile_bundle(&dir, &filename, feature_array)?;
+        let (primary, companions, renamed) =
+            write_shapefile_bundle(&dir, &filename, &feature_array)?;
         let metadata = fs::metadata(&primary)?;
         return Ok((
             primary.clone(),
@@ -2656,16 +2731,16 @@ pub fn export_spatial_vector_from_batch(
                 format: "shp".to_owned(),
                 feature_count: feature_array.len(),
                 size_bytes: metadata.len(),
-                renamed_from_existing: false,
+                renamed_from_existing: renamed,
                 companion_files: companions,
                 skipped_without_geometry_count: skipped,
             },
         ));
     }
     let payload = match format {
-        "geojson" => render_geojson(feature_array)?,
-        "kml" => render_kml(feature_array)?,
-        "kmz" => render_kmz(render_kml(feature_array)?.as_slice())?,
+        "geojson" => render_geojson(&feature_array)?,
+        "kml" => render_kml(&feature_array)?,
+        "kmz" => render_kmz(render_kml(&feature_array)?.as_slice())?,
         _ => unreachable!("validated above"),
     };
     fs::create_dir_all(&dir)?;
@@ -2962,7 +3037,7 @@ mod tests {
         let (path, exported) =
             export_local_table(&table_input(&dir, "scenes", "csv"), None).unwrap();
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("csv"));
-        assert_eq!(exported.renamed_from_existing, false);
+        assert!(!exported.renamed_from_existing);
         assert_eq!(exported.row_count, 3);
         assert_eq!(exported.column_count, 3);
         let bytes = fs::read(&path).unwrap();
@@ -2996,8 +3071,8 @@ mod tests {
         // The original file is untouched and the second file is complete.
         let original = fs::read(&path).unwrap();
         let again = fs::read(path2).unwrap();
-        assert!(original.len() > 0);
-        assert!(again.len() > 0);
+        assert!(!original.is_empty());
+        assert!(!again.is_empty());
         let (path3, _) = export_local_table(&table_input(&dir, "scenes", "csv"), None).unwrap();
         assert_eq!(
             path3.file_name().and_then(|n| n.to_str()),
@@ -3175,7 +3250,7 @@ mod tests {
                 && text.contains("<Polygon>")
                 && text.contains("<outerBoundaryIs>")
         );
-        assert!(text.contains("<ExtendedData><description>scene_id: S1A | date: 2025-12-15"));
+        assert!(text.contains("<description>scene_id: S1A | date: 2025-12-15"));
     }
 
     #[test]
@@ -3209,7 +3284,7 @@ mod tests {
     #[test]
     fn export_shp_writes_a_readable_bundle() {
         let dir = unique_dir("shp");
-        let features = vec![point_feature("S1A"), polygon_feature("S1B")];
+        let features = vec![polygon_feature("S1A"), polygon_feature("S1B")];
         let (path, exported) = export_spatial_vector(
             &ExportVectorInput {
                 filename: "footprints".to_owned(),
@@ -3242,12 +3317,12 @@ mod tests {
         // Read the .shp header back: file code, version, shape type, count.
         let shp = fs::read(&path).unwrap();
         assert_eq!(&shp[0..4], &9_994_i32.to_be_bytes());
-        assert_eq!(&shp[24..28], &1_000_i32.to_le_bytes());
         assert_eq!(
-            &shp[28..32],
-            &0_i32.to_le_bytes(),
-            "mixed geometry types → null shape type"
+            u32::from_be_bytes(shp[24..28].try_into().unwrap()) as usize * 2,
+            shp.len()
         );
+        assert_eq!(&shp[28..32], &1_000_i32.to_le_bytes());
+        assert_eq!(&shp[32..36], &5_i32.to_le_bytes());
 
         // Read the .shx back: record offsets in words.
         let shx = fs::read(stem.with_extension("shx")).unwrap();
@@ -3540,6 +3615,15 @@ mod tests {
         let shp = fs::read(&path).unwrap();
         let shx = fs::read(stem.with_extension("shx")).unwrap();
         let dbf = fs::read(stem.with_extension("dbf")).unwrap();
+        assert_eq!(
+            shp.len(),
+            u32::from_be_bytes(shp[24..28].try_into().unwrap()) as usize * 2
+        );
+        assert_eq!(
+            shx.len(),
+            u32::from_be_bytes(shx[24..28].try_into().unwrap()) as usize * 2
+        );
+        assert_eq!(&shx[32..36], &5i32.to_le_bytes());
         assert_eq!(i32::from_le_bytes(dbf[4..8].try_into().unwrap()), 250);
     }
 
@@ -3591,7 +3675,7 @@ mod tests {
         assert_eq!(exported.feature_count, 6);
 
         // Unknown fields are refused, not silently empty.
-        assert!(batch_table_rows(&items, false, Some(&vec!["bogus".to_owned()])).is_err());
+        assert!(batch_table_rows(&items, false, Some(&["bogus".to_owned()])).is_err());
         // An empty batch is refused.
         assert!(batch_table_rows(&[], false, None).is_err());
         assert!(batch_document_content(&[], false).is_err());
@@ -3678,17 +3762,32 @@ mod tests {
         let shp_bytes = fs::read(&path).unwrap();
         let stem = path.with_extension("");
         let dbf_bytes = fs::read(stem.with_extension("dbf")).unwrap();
+        let shx_bytes = fs::read(stem.with_extension("shx")).unwrap();
         let prj_bytes = fs::read(stem.with_extension("prj")).unwrap();
         let bundle: Vec<(String, Vec<u8>)> = vec![
             ("footprints.shp".to_owned(), shp_bytes.clone()),
+            ("footprints.shx".to_owned(), shx_bytes),
             ("footprints.dbf".to_owned(), dbf_bytes.clone()),
             ("footprints.prj".to_owned(), prj_bytes.clone()),
         ];
+        let parsed = insar_gis::import_vector("footprints.shp", &shp_bytes, &bundle)
+            .expect("exported Shapefile must parse through insar_gis::import_vector");
+        assert_eq!(parsed["features"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["features"][0]["properties"]["scene_id"], "S1A");
+        assert_eq!(
+            parsed["geojson"]["features"][1]["geometry"]["type"],
+            "Polygon"
+        );
         // Verify SHP header manually: file code 9994, version 1000, shape type 5.
         assert_eq!(&shp_bytes[0..4], &9_994_i32.to_be_bytes(), "file code");
-        assert_eq!(&shp_bytes[24..28], &1_000_i32.to_le_bytes(), "version");
         assert_eq!(
-            &shp_bytes[28..32],
+            u32::from_be_bytes(shp_bytes[24..28].try_into().unwrap()) as usize * 2,
+            shp_bytes.len(),
+            "file length"
+        );
+        assert_eq!(&shp_bytes[28..32], &1_000_i32.to_le_bytes(), "version");
+        assert_eq!(
+            &shp_bytes[32..36],
             &5_i32.to_le_bytes(),
             "shape type is Polygon"
         );
@@ -3737,7 +3836,7 @@ mod tests {
         let parsed_features = parsed["features"].as_array().unwrap();
         assert_eq!(parsed_features.len(), 1);
         // KML parser extracts features; verify at least one exists.
-        assert!(parsed_features.len() >= 1);
+        assert!(!parsed_features.is_empty());
     }
 
     // ---- Major 3: DBF field collision + UTF-8 truncation ----
@@ -3756,14 +3855,18 @@ mod tests {
             }
         })];
         let (fields, key_to_col) = dbf_fields(&features);
+        assert_eq!(fields.len(), 4);
+        let (empty_fields, _) = dbf_fields(&[json!({"type": "Feature"})]);
+        assert_eq!(empty_fields[0].name, "fid");
         // Long colliding names must be deduplicated.
         let col_a = key_to_col.get("very_long_property_name_a").unwrap();
         let col_b = key_to_col.get("very_long_property_name_b").unwrap();
         assert_ne!(col_a, col_b, "colliding 10-char names must be deduplicated");
         // Chinese keys must map to distinct columns.
         let col_cn1 = key_to_col.get("中文属性键").unwrap();
+        assert_eq!(col_cn1, "f3");
         // Verify UTF-8 truncation is on char boundaries.
-        let cell = truncate_utf8("景一景二景三景四景五", 3);
+        let cell = truncate_utf8("景一景二景三景四景五", 9);
         let text = String::from_utf8(cell.clone()).unwrap();
         assert_eq!(text.trim(), "景一景");
         // Verify the cell is valid UTF-8 (never mid-codepoint).
@@ -3845,6 +3948,140 @@ mod tests {
     }
 
     // ---- Minor 13: CSV formula injection ----
+
+    #[test]
+    fn macos_library_roots_are_sensitive_at_exact_paths() {
+        for path in [
+            "/Users/alice/Library/Keychains",
+            "/Users/alice/Library/Keychains/login.keychain-db",
+            "/Users/alice/Library/Application Support",
+            "/Users/alice/Library/Application Support/EOStage/store.sqlite3",
+            "/private/etc/ssh",
+        ] {
+            assert!(sensitive_reason(Path::new(path)).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn dbf_long_chinese_text_stays_valid_utf8_and_preserves_scalars() {
+        let dir = unique_dir("dbf-chinese");
+        let text = "遥感影像".repeat(100);
+        let (path, _) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "attributes".into(),
+                format: "shp".into(),
+                features: json!([{"type": "Feature", "geometry": {"type": "Polygon", "coordinates":
+                    [[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,0.0]]]},
+                    "properties": {"name": text, "relative_orbit": 42, "selected": true}}]),
+                output_dir: Some(dir.to_string_lossy().into()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        let dbf = fs::read(path.with_extension("dbf")).unwrap();
+        let shp = fs::read(&path).unwrap();
+        let parsed =
+            insar_gis::import_vector("attributes.shp", &shp, &[("attributes.dbf".into(), dbf)])
+                .unwrap();
+        let properties = &parsed["features"][0]["properties"];
+        let name = properties["name"].as_str().unwrap();
+        assert!(name.chars().count() >= 80 && name.chars().count() < 100);
+        assert_eq!(properties["relative_o"], "42");
+        assert_eq!(properties["selected"], "true");
+        let raw = truncate_utf8(&"景".repeat(100), 254);
+        assert_eq!(raw.len(), 254);
+        assert!(String::from_utf8(raw).is_ok());
+    }
+
+    #[test]
+    fn shapefile_rejects_mixed_types_and_writes_multipart_layouts() {
+        let mixed = json!([point_feature("A"), polygon_feature("B")]);
+        assert!(normalize_features(&mixed).is_ok());
+        let dir = unique_dir("shp-mixed");
+        let error = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "mixed".into(),
+                format: "shp".into(),
+                features: mixed,
+                output_dir: Some(dir.to_string_lossy().into()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot mix geometry types"));
+        let (shape_type, payload) = geometry_parts(&json!({"geometry": {"type": "MultiPolygon",
+            "coordinates": [[[[0.0,0.0],[2.0,0.0],[2.0,2.0],[0.0,0.0]]],
+                [[[3.0,3.0],[4.0,3.0],[4.0,4.0],[3.0,3.0]]]]}}))
+        .unwrap();
+        assert_eq!(shape_type, 5);
+        assert_eq!(i32::from_le_bytes(payload[32..36].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(payload[36..40].try_into().unwrap()), 8);
+        assert_eq!(i32::from_le_bytes(payload[40..44].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(payload[44..48].try_into().unwrap()), 4);
+        assert_eq!(f64::from_le_bytes(payload[48..56].try_into().unwrap()), 0.0);
+        let (shape_type, payload) = geometry_parts(&json!({"geometry": {"type": "MultiPoint",
+            "coordinates": [[116.4,39.0],[117.5,40.0]]}}))
+        .unwrap();
+        assert_eq!(shape_type, 8);
+        assert_eq!(i32::from_le_bytes(payload[32..36].try_into().unwrap()), 2);
+        assert_eq!(
+            f64::from_le_bytes(payload[36..44].try_into().unwrap()),
+            116.4
+        );
+        let first = shape_record(7, shape_type, &payload);
+        assert_eq!(&first[..4], &7u32.to_be_bytes());
+        assert_eq!(
+            u32::from_be_bytes(first[4..8].try_into().unwrap()) as usize * 2,
+            first.len() - 8
+        );
+    }
+
+    #[test]
+    fn shapefile_creates_parent_and_reports_collision() {
+        let dir = unique_dir("shp-parent").join("new/nested");
+        let input = |filename: &str| ExportVectorInput {
+            filename: filename.into(),
+            format: "shp".into(),
+            features: json!([{"type": "Feature", "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}}]),
+            output_dir: Some(dir.to_string_lossy().into()),
+            batch_id: None,
+            selected_only: None,
+        };
+        let (_, first) = export_spatial_vector(&input("scene"), None).unwrap();
+        assert!(!first.renamed_from_existing);
+        let (path, second) = export_spatial_vector(&input("scene"), None).unwrap();
+        assert!(second.renamed_from_existing);
+        assert!(path.ends_with("scene_1.shp"));
+    }
+
+    #[test]
+    fn kml_multipoint_coordinates_and_kmz_round_trip() {
+        let multipoint = vec![json!({"type": "Feature", "geometry": {"type": "MultiPoint",
+            "coordinates": [[116.4, 39.0], [117.5, 40.25]]}})];
+        let kml = String::from_utf8(render_kml(&multipoint).unwrap()).unwrap();
+        assert!(kml.contains("<coordinates>116.4,39.0,0</coordinates>"));
+        assert!(kml.contains("<coordinates>117.5,40.25,0</coordinates>"));
+        assert!(!kml.contains("<coordinates></coordinates>"));
+        let polygon = vec![
+            json!({"type": "Feature", "geometry": {"type": "Polygon", "coordinates":
+            [[[116.0,39.0],[117.0,39.0],[117.0,40.0],[116.0,40.0],[116.0,39.0]]]}}),
+        ];
+        for (format, bytes, name) in [
+            ("kml", render_kml(&polygon).unwrap(), "scene.kml"),
+            (
+                "kmz",
+                render_kmz(&render_kml(&polygon).unwrap()).unwrap(),
+                "scene.kmz",
+            ),
+        ] {
+            let parsed = insar_gis::import_vector(name, &bytes, &[]).unwrap();
+            assert_eq!(parsed["features"].as_array().unwrap().len(), 1, "{format}");
+        }
+    }
 
     #[test]
     fn csv_field_neutralizes_formula_injection() {

@@ -371,6 +371,30 @@ impl UnifiedApplication for Fake {
             batches.get(request_id).cloned()
         })
     }
+    fn application_agent_checked_item_ids(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        if batch_id == "batch-export" {
+            Ok(vec!["S1A".to_owned()])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+    fn application_load_agent_batch(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        if batch_id != "batch-export" {
+            return Ok(None);
+        }
+        assert_eq!(checked_item_ids, &["S1A"]);
+        Ok(Some(vec![
+            json!({"item_id": "S1A", "scene_id": "S1A", "selected": true}),
+            json!({"item_id": "S1B", "scene_id": "S1B"}),
+        ]))
+    }
     fn application_selection_accounts_ready(
         &self,
         _: &str,
@@ -12330,6 +12354,32 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
             .any(|d| d.contains("与当前请求地名不匹配")),
         "wrong city in same province must report mismatch: {refused_details2:?}"
     );
+}
+
+#[test]
+fn batch_only_export_wires_persisted_selection_through_the_session_tool_path() {
+    let f = fixture("batch-only-export", vec![]);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-export".into());
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("seed-search"),
+        tool_turn(
+            "seed-progress",
+            "search_progress",
+            json!({"request_id": "req-latest"}),
+        ),
+        tool_turn(
+            "export-selected",
+            "export_local_table",
+            json!({"filename": "selected", "format": "csv", "batch_id": "batch-export",
+                "selected_only": true, "output_dir": f.root.join("out").to_string_lossy()}),
+        ),
+        raw_turn("已导出勾选场景。"),
+    ]);
+    let _run = f.host.send(&f.session, "导出勾选场景", with_aoi()).unwrap();
+    events_of(&f, "conclusion", 1);
+    let csv = fs::read_to_string(f.root.join("out/selected.csv")).unwrap();
+    assert!(csv.contains("S1A"));
+    assert!(!csv.contains("S1B"));
 }
 
 #[test]

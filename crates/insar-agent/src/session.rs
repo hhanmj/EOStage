@@ -1475,7 +1475,7 @@ fn input_schema(tool_id: &str) -> Value {
             }),
         ),
         "export_local_table" => (
-            json!(["filename", "format", "columns", "rows"]),
+            json!(["filename", "format"]),
             json!({
                 "filename": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "文件名（不含扩展名），例如 scenes_summary；扩展名按 format 自动补齐"},
@@ -1495,7 +1495,7 @@ fn input_schema(tool_id: &str) -> Value {
                 "output_dir": {"type": "string", "maxLength": 1024,
                     "description": "可选；导出目录的绝对路径，省略时用配置的导出目录"},
                 "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
-                    "description": "可选；直接读取本会话冻结批次的全部景并导出（零手工复制，避免长文件名截断）；给出时不得同时给 rows"},
+                    "description": "可选；直接读取本会话冻结批次的全部景并导出（零手工复制，避免长文件名截断）；给出时不得同时给 rows 或 columns"},
                 "selected_only": {"type": "boolean",
                     "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
                 "fields": {"type": "array", "items": {"type": "string"},
@@ -1503,7 +1503,7 @@ fn input_schema(tool_id: &str) -> Value {
             }),
         ),
         "write_local_document" => (
-            json!(["filename", "format", "content"]),
+            json!(["filename", "format"]),
             json!({
                 "filename": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "文件名（不含扩展名），例如 insar_report；扩展名按 format 自动补齐"},
@@ -1513,13 +1513,13 @@ fn input_schema(tool_id: &str) -> Value {
                 "output_dir": {"type": "string", "maxLength": 1024,
                     "description": "可选；导出目录的绝对路径，省略时用配置的导出目录"},
                 "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
-                    "description": "可选；直接读取本会话冻结批次的全部景足迹并导出（零手工复制）；给出时不得同时给 features"},
+                    "description": "可选；直接读取本会话冻结批次的全部景并生成 Markdown 清单（零手工复制）；给出时不得同时给 content"},
                 "selected_only": {"type": "boolean",
                     "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
             }),
         ),
         "export_spatial_vector" => (
-            json!(["filename", "format", "features"]),
+            json!(["filename", "format"]),
             json!({
                 "filename": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "文件名（不含扩展名），例如 footprints；扩展名按 format 自动补齐"},
@@ -1533,7 +1533,7 @@ fn input_schema(tool_id: &str) -> Value {
                 "output_dir": {"type": "string", "maxLength": 1024,
                     "description": "可选；导出目录的绝对路径，省略时用配置的导出目录"},
                 "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
-                    "description": "可选；直接读取本会话冻结批次的全部景并生成清单（零手工复制）；给出时不得同时给 content"},
+                    "description": "可选；直接读取本会话冻结批次中带真实足迹的景并导出（零手工复制）；给出时不得同时给 features"},
                 "selected_only": {"type": "boolean",
                     "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
             }),
@@ -6317,12 +6317,21 @@ where
         }
         // Collect checked item IDs from the session workbench state so
         // selected_only filters by the real checked set.
-        let checked_item_ids: Vec<String> = self
+        let checked_item_ids = self
             .host
-            .session_owned_batches(&self.session_id, Some(&self.run_id))
-            .into_iter()
-            .flat_map(|_| Vec::new())
-            .collect();
+            .service()
+            .application_agent_checked_item_ids(&batch_id)
+            .map_err(|error| {
+                json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_UNAVAILABLE",
+                    "tool_id": call.name,
+                    "message_zh": "本机数据库暂时不可用，无法读取批次勾选状态；稍后再试。",
+                    "hint_zh": "重试一次；若持续失败请联系桌面端服务状态。",
+                    "reason": format!("{error:?}"),
+                })
+            })?;
         let items = match self
             .host
             .service
@@ -7984,6 +7993,10 @@ where
             workspace_publication: Mutex::new(()),
         });
         Ok(host)
+    }
+
+    pub fn service(&self) -> &S {
+        &self.service
     }
 
     pub fn max_steps(&self) -> usize {
