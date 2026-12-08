@@ -403,70 +403,128 @@ fn split_name(filename: &str) -> (String, String) {
     }
 }
 
-/// Allocate `dir/filename` without ever overwriting: `foo.csv` existing
-/// yields `foo_1.csv`, then `foo_2.csv`, ... Returns the original name while
-/// free so the common case costs one `exists` probe.
-pub fn allocate_unique_file(dir: &Path, filename: &str) -> Result<(PathBuf, bool), LocalFileError> {
-    let target = dir.join(filename);
-    if !target.exists() {
-        return Ok((target, false));
-    }
-    let (stem, ext) = split_name(filename);
-    for index in 1..=MAX_SUFFIX_ATTEMPTS {
-        let candidate = format!("{stem}_{index}.{ext}");
-        if candidate.len() > MAX_FILENAME_CHARS {
-            break;
-        }
-        let path = dir.join(&candidate);
-        if !path.exists() {
-            return Ok((path, true));
-        }
-    }
-    Err(LocalFileError::Invalid(
-        "filename",
-        "too many files with the same name already exist; pick a different file name".into(),
-    ))
-}
+static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Write bytes atomically: build a hidden temp file in the same directory,
-/// then rename it onto the target. Uses create_new to avoid symlink/TOCTOU
-/// races: the temp file is created with a unique nonce so concurrent exports
-/// cannot collide or follow a symlink. A failed or interrupted export can
-/// never leave a half-written file behind (the temp name is cleaned up on error).
-pub fn write_atomic(dir: &Path, target: &Path, payload: Vec<u8>) -> Result<(), LocalFileError> {
+fn write_temp_file(dir: &Path, target: &Path, payload: &[u8]) -> Result<PathBuf, LocalFileError> {
     use std::io::Write as _;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let pid = std::process::id();
+    let sequence = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp_name = format!(
-        ".{}.tmp-{}-{}",
+        ".{}.tmp-{}-{nonce}-{sequence}",
         target
             .file_name()
             .and_then(|part| part.to_str())
             .unwrap_or("export"),
-        pid,
-        nonce
+        std::process::id()
     );
-    let temp = dir.join(&temp_name);
+    let temp = dir.join(temp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
     let result = (|| -> Result<(), LocalFileError> {
-        // create_new(true) fails if the file already exists, preventing
-        // symlink follow and concurrent collision.
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
-        file.write_all(&payload)?;
+        file.write_all(payload)?;
         file.flush()?;
-        drop(file);
-        fs::rename(&temp, target)?;
         Ok(())
     })();
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(temp)
+}
+
+/// Claim a candidate without replacing an existing path. Hard-link publication
+/// is atomic and keeps the fully written temp inode visible under its final
+/// name. The fallback is only for filesystems without hard-link support; the
+/// temp is in the same directory, so normal macOS/Linux/Windows NTFS exports
+/// never take that path.
+fn claim_temp_file(temp: &Path, candidate: &Path) -> Result<(), LocalFileError> {
+    match fs::hard_link(temp, candidate) {
+        Ok(()) => {
+            fs::remove_file(temp)?;
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error.into()),
+        Err(_) => {}
+    }
+
+    use std::io::Write as _;
+    let mut source = fs::File::open(temp)?;
+    let mut created = match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(candidate)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error.into()),
+        Err(error) => return Err(error.into()),
+    };
+    let result = (|| -> Result<(), LocalFileError> {
+        std::io::copy(&mut source, &mut created)?;
+        created.flush()?;
+        Ok(())
+    })();
+    drop(created);
+    if let Err(error) = result {
+        let _ = fs::remove_file(candidate);
+        return Err(error);
+    }
+    fs::remove_file(temp)?;
+    Ok(())
+}
+
+/// Publish bytes at exactly `target`, refusing to overwrite any existing path.
+pub fn write_atomic(dir: &Path, target: &Path, payload: Vec<u8>) -> Result<(), LocalFileError> {
+    let temp = write_temp_file(dir, target, &payload)?;
+    let result = claim_temp_file(&temp, target);
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Write and atomically claim `dir/filename`, bumping `_1`, `_2`, ... when a
+/// concurrent exporter already owns the candidate. Allocation and publication
+/// are one operation, so two writers can never select the same final name.
+pub fn write_atomic_unique(
+    dir: &Path,
+    filename: &str,
+    payload: Vec<u8>,
+) -> Result<(PathBuf, bool), LocalFileError> {
+    let requested = dir.join(filename);
+    let temp = write_temp_file(dir, &requested, &payload)?;
+    let (stem, ext) = split_name(filename);
+    for index in 0..=MAX_SUFFIX_ATTEMPTS {
+        let candidate_name = if index == 0 {
+            filename.to_owned()
+        } else {
+            format!("{stem}_{index}.{ext}")
+        };
+        if candidate_name.len() > MAX_FILENAME_CHARS {
+            break;
+        }
+        let candidate = dir.join(candidate_name);
+        match claim_temp_file(&temp, &candidate) {
+            Ok(()) => return Ok((candidate, index > 0)),
+            Err(error) => {
+                let already_exists = matches!(&error, LocalFileError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists);
+                if !already_exists {
+                    let _ = fs::remove_file(&temp);
+                    return Err(error);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&temp);
+    Err(LocalFileError::Invalid(
+        "filename",
+        "too many files with the same name already exist; pick a different file name".into(),
+    ))
 }
 
 fn rfc3339_from_unix(secs: u64) -> String {
@@ -1206,8 +1264,7 @@ pub fn write_new_file(
         },
     };
     fs::create_dir_all(&dir)?;
-    let (target, renamed) = allocate_unique_file(&dir, &filename)?;
-    write_atomic(&dir, &target, payload)?;
+    let (target, renamed) = write_atomic_unique(&dir, &filename, payload)?;
     let metadata = fs::metadata(&target)?;
     Ok((
         target.clone(),
@@ -1863,18 +1920,31 @@ fn multipoint_payload(points: &[[f64; 2]]) -> Vec<u8> {
     payload
 }
 
-fn polygon_payload(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
-    let closed: Vec<Vec<[f64; 2]>> = rings
+fn polygon_payload(polygons: &[Vec<Vec<[f64; 2]>>]) -> Vec<u8> {
+    // GeoJSON and ESRI use opposite winding conventions. Keep each polygon's
+    // [exterior, hole, ...] grouping explicit: flattening first would mistake
+    // the second hole of a multi-hole polygon for another exterior ring.
+    let wound: Vec<Vec<[f64; 2]>> = polygons
         .iter()
-        .map(|ring| {
+        .flat_map(|rings| rings.iter().enumerate())
+        .map(|(index, ring)| {
             let mut ring = ring.clone();
             if ring.first() != ring.last() {
                 ring.push(ring[0]);
             }
+            let area = ring
+                .windows(2)
+                .map(|pair| pair[0][0] * pair[1][1] - pair[1][0] * pair[0][1])
+                .sum::<f64>()
+                / 2.0;
+            let exterior = index == 0;
+            if (exterior && area > 0.0) || (!exterior && area < 0.0) {
+                ring.reverse();
+            }
             ring
         })
         .collect();
-    multipart_payload(&closed)
+    multipart_payload(&wound)
 }
 
 fn pair_of(position: &Value) -> Option<[f64; 2]> {
@@ -1936,23 +2006,21 @@ fn geometry_parts(feature: &Value) -> Option<(i32, Vec<u8>)> {
                     .collect::<Vec<_>>(),
             ),
         )),
-        "polygon" => Some((
-            5,
-            polygon_payload(
-                &coordinates
-                    .as_array()?
-                    .iter()
-                    .filter_map(|ring| {
-                        Some(
-                            ring.as_array()?
-                                .iter()
-                                .filter_map(pair_of)
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-        )),
+        "polygon" => {
+            let rings = coordinates
+                .as_array()?
+                .iter()
+                .filter_map(|ring| {
+                    Some(
+                        ring.as_array()?
+                            .iter()
+                            .filter_map(pair_of)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Some((5, polygon_payload(std::slice::from_ref(&rings))))
+        }
         "multipolygon" => Some((
             5,
             polygon_payload(
@@ -1960,14 +2028,18 @@ fn geometry_parts(feature: &Value) -> Option<(i32, Vec<u8>)> {
                     .as_array()?
                     .iter()
                     .filter_map(|polygon| polygon.as_array())
-                    .flat_map(|polygon| polygon.iter())
-                    .filter_map(|ring| {
-                        Some(
-                            ring.as_array()?
-                                .iter()
-                                .filter_map(pair_of)
-                                .collect::<Vec<_>>(),
-                        )
+                    .map(|polygon| {
+                        polygon
+                            .iter()
+                            .filter_map(|ring| {
+                                Some(
+                                    ring.as_array()?
+                                        .iter()
+                                        .filter_map(pair_of)
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -2278,54 +2350,62 @@ fn write_shapefile_bundle(
     }
     dbf.push(0x1A);
 
-    // Allocate ONE collision-free stem across ALL companion extensions.
-    let mut stem_candidates: Vec<String> = Vec::new();
-    let mut renamed = false;
-    {
-        let (stem, _ext) = split_name(filename);
-        for index in 0..=MAX_SUFFIX_ATTEMPTS {
-            let candidate_stem = if index == 0 {
-                stem.clone()
-            } else {
-                format!("{stem}_{index}")
-            };
-            if candidate_stem.len() > MAX_FILENAME_CHARS {
+    // Claim the .shp final name atomically before publishing any companion.
+    // The exists() preflight also avoids orphaned companion names; the hard-link
+    // claim below is the authoritative allocation when exporters race.
+    fs::create_dir_all(dir)?;
+    let (requested_stem, _) = split_name(filename);
+    let mut claimed = None;
+    for index in 0..=MAX_SUFFIX_ATTEMPTS {
+        let candidate_stem = if index == 0 {
+            requested_stem.clone()
+        } else {
+            format!("{requested_stem}_{index}")
+        };
+        if candidate_stem.len() > MAX_FILENAME_CHARS {
+            break;
+        }
+        let all_free = ["shp", "shx", "dbf", "prj", "cpg"]
+            .into_iter()
+            .all(|ext| !dir.join(format!("{candidate_stem}.{ext}")).exists());
+        if !all_free {
+            continue;
+        }
+        let primary = dir.join(format!("{candidate_stem}.shp"));
+        match write_atomic(dir, &primary, shp.clone()) {
+            Ok(()) => {
+                claimed = Some((candidate_stem, primary, index > 0));
                 break;
             }
-            // Check ALL companion extensions for this stem.
-            let all_free = ["shp", "shx", "dbf", "prj", "cpg"]
-                .into_iter()
-                .all(|ext| !dir.join(format!("{candidate_stem}.{ext}")).exists());
-            if all_free {
-                renamed = index > 0;
-                stem_candidates.push(candidate_stem);
-                break;
-            }
+            Err(LocalFileError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
     }
-    if stem_candidates.is_empty() {
-        return Err(LocalFileError::Invalid(
+    let (stem, primary, renamed) = claimed.ok_or_else(|| {
+        LocalFileError::Invalid(
             "filename",
             "too many files with the same name already exist; pick a different file name".into(),
-        ));
-    }
-    let stem = stem_candidates[0].clone();
+        )
+    })?;
     let companion_names: Vec<String> = ["shx", "dbf", "prj", "cpg"]
         .into_iter()
         .map(|ext| format!("{stem}.{ext}"))
         .collect();
-    let primary = dir.join(format!("{stem}.shp"));
-
-    fs::create_dir_all(dir)?;
+    let mut published = vec![primary.clone()];
     for (suffix, payload) in [
-        ("shp", shp),
         ("shx", shx),
         ("dbf", dbf),
         ("prj", WGS84_PRJ.as_bytes().to_vec()),
         ("cpg", b"UTF-8".to_vec()),
     ] {
-        let name = format!("{stem}.{suffix}");
-        write_atomic(dir, &dir.join(&name), payload)?;
+        let path = dir.join(format!("{stem}.{suffix}"));
+        if let Err(error) = write_atomic(dir, &path, payload) {
+            for path in published.into_iter().rev() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        published.push(path);
     }
     Ok((primary, companion_names, renamed))
 }
@@ -2402,8 +2482,7 @@ pub fn export_spatial_vector(
         _ => unreachable!("validated above"),
     };
     fs::create_dir_all(&dir)?;
-    let (target, renamed) = allocate_unique_file(&dir, &filename)?;
-    write_atomic(&dir, &target, payload)?;
+    let (target, renamed) = write_atomic_unique(&dir, &filename, payload)?;
     let metadata = fs::metadata(&target)?;
     Ok((
         target.clone(),
@@ -2744,8 +2823,7 @@ pub fn export_spatial_vector_from_batch(
         _ => unreachable!("validated above"),
     };
     fs::create_dir_all(&dir)?;
-    let (target, renamed) = allocate_unique_file(&dir, &filename)?;
-    write_atomic(&dir, &target, payload)?;
+    let (target, renamed) = write_atomic_unique(&dir, &filename, payload)?;
     let metadata = fs::metadata(&target)?;
     Ok((
         target.clone(),
@@ -4081,6 +4159,216 @@ mod tests {
             let parsed = insar_gis::import_vector(name, &bytes, &[]).unwrap();
             assert_eq!(parsed["features"].as_array().unwrap().len(), 1, "{format}");
         }
+    }
+
+    fn signed_ring_area(ring: &[[f64; 2]]) -> f64 {
+        ring.windows(2)
+            .map(|pair| pair[0][0] * pair[1][1] - pair[1][0] * pair[0][1])
+            .sum::<f64>()
+            / 2.0
+    }
+
+    fn reverse_ring(ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        let mut reversed = ring.to_vec();
+        reversed.reverse();
+        reversed
+    }
+
+    fn binary_polygon_rings(bytes: &[u8], record_index: usize) -> Vec<Vec<[f64; 2]>> {
+        let mut cursor = 100usize;
+        let mut index = 0usize;
+        while cursor + 8 <= bytes.len() {
+            let words =
+                u32::from_be_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+            let content = &bytes[cursor + 8..cursor + 8 + words * 2];
+            if index == record_index {
+                let parts = i32::from_le_bytes(content[36..40].try_into().unwrap()) as usize;
+                let points = i32::from_le_bytes(content[40..44].try_into().unwrap()) as usize;
+                let points_start = 44 + parts * 4;
+                let starts: Vec<usize> = (0..parts)
+                    .map(|part| {
+                        i32::from_le_bytes(
+                            content[44 + part * 4..48 + part * 4].try_into().unwrap(),
+                        ) as usize
+                    })
+                    .collect();
+                return (0..parts)
+                    .map(|part| {
+                        let end = starts.get(part + 1).copied().unwrap_or(points);
+                        (starts[part]..end)
+                            .map(|point| {
+                                let offset = points_start + point * 16;
+                                [
+                                    f64::from_le_bytes(
+                                        content[offset..offset + 8].try_into().unwrap(),
+                                    ),
+                                    f64::from_le_bytes(
+                                        content[offset + 8..offset + 16].try_into().unwrap(),
+                                    ),
+                                ]
+                            })
+                            .collect()
+                    })
+                    .collect();
+            }
+            cursor += 8 + words * 2;
+            index += 1;
+        }
+        panic!("missing polygon record {record_index}");
+    }
+
+    #[test]
+    fn shapefile_polygon_rings_use_esri_winding_and_preserve_hole_groups() {
+        let dir = unique_dir("shp-winding");
+        let shell = vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0]];
+        let hole = vec![[1.0, 1.0], [1.0, 3.0], [3.0, 3.0], [3.0, 1.0], [1.0, 1.0]];
+        let shell_two = vec![
+            [10.0, 0.0],
+            [16.0, 0.0],
+            [16.0, 6.0],
+            [10.0, 6.0],
+            [10.0, 0.0],
+        ];
+        let hole_two: Vec<[f64; 2]> = hole.iter().map(|p| [p[0] + 10.0, p[1]]).collect();
+        let hole_extra = vec![
+            [14.0, 1.0],
+            [14.0, 2.0],
+            [15.0, 2.0],
+            [15.0, 1.0],
+            [14.0, 1.0],
+        ];
+        let shell_three: Vec<[f64; 2]> = shell.iter().map(|p| [p[0] + 20.0, p[1]]).collect();
+        let hole_three: Vec<[f64; 2]> = hole.iter().map(|p| [p[0] + 20.0, p[1]]).collect();
+        assert!(signed_ring_area(&shell) > 0.0);
+        assert!(signed_ring_area(&hole) < 0.0);
+        assert!(signed_ring_area(&shell_two) > 0.0);
+        assert!(signed_ring_area(&hole_two) < 0.0);
+        assert!(signed_ring_area(&hole_extra) < 0.0);
+        let features = json!([
+            {"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [shell, hole]}},
+            {"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": [[shell_two, hole_two, hole_extra], [shell_three, hole_three]]}},
+        ]);
+        let (path, exported) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "winding".into(),
+                format: "shp".into(),
+                features,
+                output_dir: Some(dir.to_string_lossy().into()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.feature_count, 2);
+        let bytes = fs::read(path).unwrap();
+        let first = binary_polygon_rings(&bytes, 0);
+        assert_eq!(first, vec![reverse_ring(&shell), reverse_ring(&hole)]);
+        assert_eq!(first.len(), 2);
+        assert!(signed_ring_area(&first[0]) < 0.0);
+        assert!(signed_ring_area(&first[1]) > 0.0);
+        let second = binary_polygon_rings(&bytes, 1);
+        assert_eq!(
+            second,
+            vec![
+                reverse_ring(&shell_two),
+                reverse_ring(&hole_two),
+                reverse_ring(&hole_extra),
+                reverse_ring(&shell_three),
+                reverse_ring(&hole_three),
+            ]
+        );
+        assert_eq!(second.len(), 5);
+        for (index, ring) in second.iter().enumerate() {
+            if index == 0 || index == 3 {
+                assert!(signed_ring_area(ring) < 0.0, "exterior ring {index}");
+            } else {
+                assert!(signed_ring_area(ring) > 0.0, "hole ring {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_document_exports_claim_distinct_final_names() {
+        let dir = unique_dir("parallel-document");
+        let barrier = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let export = |value: &str| {
+                barrier.wait();
+                write_local_document(
+                    &WriteDocumentInput {
+                        filename: "race".into(),
+                        format: "txt".into(),
+                        content: format!("{value}{}", "x".repeat(1_000_000)),
+                        output_dir: Some(dir.to_string_lossy().into()),
+                        batch_id: None,
+                        selected_only: None,
+                    },
+                    None,
+                )
+                .unwrap()
+            };
+            let left = scope.spawn(move || export("left"));
+            let right = scope.spawn(move || export("right"));
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        assert_ne!(left.1.path, right.1.path);
+        let mut paths = [left.1.path, right.1.path];
+        paths.sort();
+        assert!(paths[0].ends_with("race.txt"));
+        assert!(paths[1].ends_with("race_1.txt"));
+        let contents: Vec<String> = paths
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect();
+        assert!(contents.iter().any(|text| text.contains("left")));
+        assert!(contents.iter().any(|text| text.contains("right")));
+    }
+
+    #[test]
+    fn parallel_shapefile_exports_claim_distinct_bundle_stems() {
+        let dir = unique_dir("parallel-shp");
+        let barrier = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let export = |name: &str| {
+                barrier.wait();
+                export_spatial_vector(
+                    &ExportVectorInput {
+                        filename: "race".into(),
+                        format: "shp".into(),
+                        features: json!([{"type": "Feature", "geometry": {"type": "Point", "coordinates": [1.0, 2.0]},
+                            "properties": {"name": name}}]),
+                        output_dir: Some(dir.to_string_lossy().into()),
+                        batch_id: None,
+                        selected_only: None,
+                    },
+                    None,
+                )
+                .unwrap()
+            };
+            let left = scope.spawn(move || export("left"));
+            let right = scope.spawn(move || export("right"));
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        assert_ne!(left.1.path, right.1.path);
+        let mut paths = [left.1.path, right.1.path];
+        paths.sort();
+        assert!(paths[0].ends_with("race.shp"));
+        assert!(paths[1].ends_with("race_1.shp"));
+        let mut attributes = Vec::new();
+        for path in paths {
+            let stem = PathBuf::from(path).with_extension("");
+            for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
+                assert!(stem.with_extension(extension).is_file());
+            }
+            attributes.push(fs::read(stem.with_extension("dbf")).unwrap());
+        }
+        assert!(attributes
+            .iter()
+            .any(|bytes| bytes.windows(4).any(|window| window == b"left")));
+        assert!(attributes
+            .iter()
+            .any(|bytes| bytes.windows(5).any(|window| window == b"right")));
     }
 
     #[test]
