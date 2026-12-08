@@ -31,8 +31,7 @@ const emptyDisabled: AgentDisabledItems = {
 };
 
 const props = {
-  moduleTitle: "InSAR Companion", contextBadge: "04 · MintPy", contextPayload: "Active Step: 04",
-  quickPrompts: ["Check"], open: true, hideTrigger: true,
+  moduleTitle: "InSAR Companion", contextBadge: "04 · MintPy",   quickPrompts: ["Check"], open: true, hideTrigger: true,
 };
 
 test("probe revokes ready synchronously so a quick prompt cannot send during refresh", async () => {

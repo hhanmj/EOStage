@@ -80,7 +80,6 @@ test("FloatingAgentDialog recognizes guest free official models as ready and blo
     React.createElement(FloatingAgentDialog, {
       moduleTitle: "InSAR Companion",
       contextBadge: "04 · MintPy",
-      contextPayload: "Active Step: 04 MintPy",
       quickPrompts: ["Prompt A", "Prompt B", "Prompt C"],
       open: true,
       hideTrigger: true,
@@ -119,7 +118,6 @@ test("FloatingAgentDialog recognizes guest free official models as ready and blo
       React.createElement(FloatingAgentDialog, {
         moduleTitle: "InSAR Companion",
         contextBadge: "04 · MintPy",
-        contextPayload: "Active Step: 04 MintPy",
         quickPrompts: ["Prompt A"],
         open: true,
         hideTrigger: true,
@@ -284,7 +282,6 @@ test("FloatingAgentDialog supports stop button runCancel, New Chat generation is
     React.createElement(FloatingAgentDialog, {
       moduleTitle: "InSAR Companion",
       contextBadge: "05 · Velocity",
-      contextPayload: "Results: ready",
       quickPrompts: ["Analyze subsidence"],
       open: openState,
       onOpenChange: (next) => {
@@ -370,7 +367,6 @@ test("FloatingAgentDialog cancels orphaned backend run if Stop is clicked before
     React.createElement(FloatingAgentDialog, {
       moduleTitle: "InSAR Companion",
       contextBadge: "04 · MintPy",
-      contextPayload: "Active Step: 04",
       quickPrompts: ["Run diagnostics"],
       open: true,
       hideTrigger: true,
@@ -434,7 +430,6 @@ test("FloatingAgentDialog awaits in-flight first-turn sessionsCreate + send befo
     React.createElement(FloatingAgentDialog, {
       moduleTitle: "InSAR Companion",
       contextBadge: "03 · Stack",
-      contextPayload: "Active Step: 03",
       quickPrompts: ["Inspect stack"],
       open: true,
       hideTrigger: true,
@@ -529,7 +524,6 @@ test("FloatingAgentDialog scopes Escape away from external modals / defaultPreve
       React.createElement(FloatingAgentDialog, {
         moduleTitle: "InSAR Companion",
         contextBadge: "01 · Pairing",
-        contextPayload: "Active Step: 01",
         quickPrompts: ["Prompt"],
         open,
         onOpenChange: setOpen,
@@ -590,7 +584,6 @@ test("FloatingAgentDialog invalidates pending full-Agent handoff when New Chat o
     React.createElement(FloatingAgentDialog, {
       moduleTitle: "InSAR Companion",
       contextBadge: "03 · Stack",
-      contextPayload: "Active Step: 03",
       quickPrompts: ["Inspect stack"],
       open: true,
       hideTrigger: true,
@@ -650,7 +643,6 @@ test("FloatingAgentDialog cancels pending full-Agent handoff and keeps visible e
     React.createElement(FloatingAgentDialog, {
       moduleTitle: "InSAR Companion",
       contextBadge: "04 · MintPy",
-      contextPayload: "Active Step: 04",
       quickPrompts: ["Check tropo"],
       open: true,
       hideTrigger: true,

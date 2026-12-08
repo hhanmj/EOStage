@@ -90,19 +90,8 @@ import {
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
 import {
   buildInsarLiveContextSnapshot,
-  type AgentInsarLiveContextSnapshot,
   type InsarRecentErrorInput,
 } from "@/lib/insarLiveContext";
-
-// WS3 seam: WS3 extends FloatingAgentDialog with an optional structured
-// `insarContext` prop. Until that branch lands, widen the call-site type here
-// so WS2 stays compilable without editing the dialog, which WS3 owns.
-type FloatingAgentDialogWithContextProps = Parameters<typeof FloatingAgentDialog>[0] & {
-  insarContext?: AgentInsarLiveContextSnapshot | null;
-};
-const FloatingAgentDialogWithContext = FloatingAgentDialog as unknown as (
-  props: FloatingAgentDialogWithContextProps,
-) => ReturnType<typeof FloatingAgentDialog>;
 
 export type InsarTabKey = "compose" | "inversion";
 
@@ -1448,22 +1437,6 @@ export function InsarProcessingPage({
           ? ` · ${scenes.length} scenes`
           : ""
   }`;
-
-  const floatingContextPayload = [
-    `Active Step: ${activeModule} ${stepHeaderTitle}`,
-    `Earthdata Ready: ${earthdataReady ? "yes" : "no"} (${creditsSummary})`,
-    `MintPy Ready: ${effectiveMintpyReady ? "yes" : "no"} (${effectiveMintpyLabel || "n/a"})`,
-    `Staged Scenes: ${scenes.length}, Active Pairs: ${activePairCount}, Est Credits: ${estimatedCredits}`,
-    `Cloud Jobs: ${localJobs.length} total, ${succeededJobCount} succeeded, ${activeCloudJobCount} active`,
-    inversionRuntime?.activeStackName
-      ? `Active Stack: ${inversionRuntime.activeStackName}, Pipeline: ${inversionRuntime.pipelineState ?? "idle"}, Results: ${inversionRuntime.resultMeta ?? "pending"}`
-      : null,
-    inversionRuntime?.activeError
-      ? `Latest Diagnostic: ${inversionRuntime.activeError}`
-      : null,
-  ]
-    .filter(Boolean)
-    .join("\n");
 
   // WS2: keep the last few real diagnostics with the module/time they occurred
   // in. Capturing at occurrence time means switching steps later cannot rewrite
@@ -2904,15 +2877,11 @@ export function InsarProcessingPage({
           </div>
         )}
 
-        <FloatingAgentDialogWithContext
+        <FloatingAgentDialog
           moduleTitle={t("panels.hyp3.floatingAgentTitle")}
           contextBadge={floatingContextBadge}
-          // WS3 seam: structured passive snapshot (preferred). FloatingAgentDialog
-          // will accept this optional prop in WS3 and pass it to the send context.
+          // Read-only structured snapshot; forwarded as `insar_context` on every send.
           insarContext={floatingInsarContext}
-          // Deprecated: legacy multi-line string kept only for WS2/WS3 integration
-          // compatibility; removed once WS3 consumes insarContext.
-          contextPayload={floatingContextPayload}
           quickPrompts={floatingQuickPrompts}
           onOpenModelSettings={onOpenModelSettings}
           onOpenFullAgent={onOpenFullAgent}

@@ -13,7 +13,7 @@ use crate::{
     guardrails::{self, S1PolarizationDecision, SearchCircuitBreaker},
     history,
     host::{self, HostPort, UnifiedApplication},
-    message_dir, outbound,
+    insar_knowledge, message_dir, outbound,
     permission::{
         self, CardReason, OutputDir, PermissionMode, PermissionModeView, Step, StopAllResult, Tier,
         Verdict,
@@ -9774,14 +9774,20 @@ where
         // Contract validation and re-sanitization happen before any run, file
         // or Store side effect: an invalid or oversized snapshot is refused
         // without creating a run, a directory or a row.
-        let passive_insar_block = match context.insar_context.as_ref() {
+        let (passive_insar_block, passive_knowledge_block) = match context.insar_context.as_ref() {
             Some(snapshot) => {
                 snapshot.validate().map_err(|_| HostError::Invalid)?;
                 let sanitized = context_sanitize::sanitize_insar_context(snapshot)
                     .map_err(|_| HostError::Invalid)?;
-                Some(context_sanitize::passive_context_block(&sanitized))
+                let block = context_sanitize::passive_context_block(&sanitized);
+                // WS4 wiring: the sanitized snapshot routes at most two skills
+                // plus public docs index hits into a separate read-only block.
+                // It is reference only and authorizes nothing.
+                let knowledge = insar_knowledge::knowledge_reference_block(&sanitized.value)
+                    .map(|reference| reference.block);
+                (Some(block), knowledge)
             }
-            None => None,
+            None => (None, None),
         };
         let non_attachment_ctx = SendContext {
             aoi: context.aoi.clone(),
@@ -9876,6 +9882,7 @@ where
             text,
             context,
             passive_insar_block,
+            passive_knowledge_block,
             run_epoch,
             truncated,
             cancel_tasks_on_truncate,
@@ -10464,6 +10471,7 @@ where
         text: &str,
         context: SendContext,
         passive_insar_block: Option<String>,
+        passive_knowledge_block: Option<String>,
         run_epoch: u64,
         truncated: Arc<AtomicBool>,
         cancel_tasks_on_truncate: Arc<AtomicBool>,
@@ -10904,6 +10912,16 @@ where
                 messages.push(Message {
                     role: "system".into(),
                     content: block,
+                });
+            }
+            // WS4: routed skill bodies and public docs index hits are a second
+            // read-only system block. Like the passive block, it is never part
+            // of the user body and grants no write, paid-call or delete
+            // permission; online search stays disabled (offline stub only).
+            if let Some(reference) = passive_knowledge_block {
+                messages.push(Message {
+                    role: "system".into(),
+                    content: reference,
                 });
             }
             messages.extend(earlier);

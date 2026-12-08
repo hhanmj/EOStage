@@ -70,12 +70,6 @@ export type FloatingAgentBridgeSlice = Pick<
 export interface FloatingAgentDialogProps {
   moduleTitle: string;
   contextBadge: string;
-  /**
-   * @deprecated WS1 replaced the string payload with the structured `insarContext`
-   * snapshot. This prop is never read, concatenated, sent, or displayed; it only
-   * remains until the WS2 page integration drops it.
-   */
-  contextPayload?: string;
   /** Read-only process snapshot forwarded as `insar_context` on every send. */
   insarContext?: AgentInsarLiveContextSnapshot | null;
   quickPrompts: readonly string[];
@@ -148,8 +142,6 @@ function resolveFloatingSendModel(
 export function FloatingAgentDialog({
   moduleTitle,
   contextBadge,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- kept only for WS2 source compatibility
-  contextPayload: _deprecatedContextPayload,
   insarContext = null,
   quickPrompts,
   onOpenModelSettings,

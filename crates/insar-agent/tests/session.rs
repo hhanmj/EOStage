@@ -15895,6 +15895,130 @@ fn promoting_an_ephemeral_session_keeps_its_id_events_and_run_ids() {
 }
 
 #[test]
+fn a_routed_knowledge_reference_is_a_separate_read_only_system_block() {
+    let f = fixture(
+        "knowledge-context",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {
+            "active_module": "02",
+            "stage": "cloud_jobs_sync",
+            "stage_label": "云量作业同步"
+        },
+        "recent_errors": ["[02/HYP3_UNAUTHORIZED] 凭证无效 @2026-10-01T00:00:00Z"],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "这些作业为什么一直失败",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+
+    let body = first_outbound(&f, &run_id);
+    let messages = body["messages"].as_array().unwrap();
+    let knowledge: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.contains("[insar-knowledge-reference]"))
+        .collect();
+    assert_eq!(knowledge.len(), 1, "exactly one knowledge block");
+    let block = knowledge[0];
+    assert!(block.contains("read_only=true"), "{block}");
+    assert!(block.contains("authorization=none"), "{block}");
+    assert!(block.contains("web_search=disabled"), "{block}");
+    assert!(
+        block.contains("[skill] id=hyp3-jobs-and-credits"),
+        "HYP3_UNAUTHORIZED must inject the HyP3 skill: {block}"
+    );
+    assert!(block.contains("[docs] id="), "{block}");
+
+    // The reference never joins a user bubble, and the user body keeps no
+    // diagnostic or skill text at all.
+    let user_bodies: Vec<String> = messages
+        .iter()
+        .filter(|message| message["role"] == "user" || message["role"] == "user_multimodal")
+        .map(|message| message["content"].to_string())
+        .collect();
+    assert!(!user_bodies.is_empty());
+    for user in user_bodies {
+        assert!(!user.contains("[insar-knowledge-reference]"), "{user}");
+        assert!(!user.contains("HYP3_UNAUTHORIZED"), "{user}");
+    }
+}
+
+#[test]
+fn no_insar_context_never_injects_a_knowledge_reference() {
+    let f = fixture(
+        "knowledge-absent",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let run_id = f
+        .host
+        .send(&f.session, "你好", SendContext::default())
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+    let body = first_outbound(&f, &run_id);
+    assert!(
+        !body.to_string().contains("[insar-knowledge-reference]"),
+        "no snapshot must mean no knowledge block"
+    );
+}
+
+#[test]
+fn knowledge_routing_never_injects_more_than_two_skills() {
+    let f = fixture(
+        "knowledge-cap",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {
+            "active_module": "04",
+            "stage": "inversion_pipeline",
+            "stage_label": "反演管线"
+        },
+        "recent_errors": [
+            "[01/EARTHDATA_TOKEN_MISSING] 令牌缺失 @unknown",
+            "[02/HYP3_UNAUTHORIZED] 凭证无效 @unknown",
+            "[04/MINTPY_REFERENCE_POINT_MISSING] 参考点缺失 @unknown"
+        ],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "诊断一下",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+    let body = first_outbound(&f, &run_id).to_string();
+    assert!(body.contains("[insar-knowledge-reference]"), "{body}");
+    assert!(
+        body.matches("[skill] id=").count() <= 2,
+        "at most two skills are ever routed"
+    );
+}
+
+#[test]
 fn a_passive_process_snapshot_never_joins_the_user_body() {
     let f = fixture(
         "passive-context",

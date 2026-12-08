@@ -27,8 +27,7 @@ function makeBridge(overrides: Partial<FloatingAgentBridgeSlice> = {}): Floating
 }
 
 const baseProps = {
-  moduleTitle: "InSAR Companion", contextBadge: "04 · MintPy", contextPayload: "Active Step: 04",
-  quickPrompts: ["Check"], open: true, hideTrigger: true,
+  moduleTitle: "InSAR Companion", contextBadge: "04 · MintPy",   quickPrompts: ["Check"], open: true, hideTrigger: true,
 };
 
 test("assistant and streaming Markdown reuse the renderer without a card and confine wide blocks", async () => {
