@@ -337,11 +337,14 @@ fn validate_shapefile_crs(
             "Shapefile 坐标超出经纬度范围且缺少同名 .prj，无法安全转换",
         ));
     };
-    let prj_text = String::from_utf8_lossy(prj).to_ascii_lowercase();
-    let looks_wgs84 = prj_text.contains("wgs_1984")
-        || prj_text.contains("wgs 84")
-        || (prj_text.contains("epsg") && prj_text.contains("4326"));
-    if !looks_wgs84 {
+    let prj_text = String::from_utf8_lossy(prj);
+    // A projected WKT can contain `WGS_1984` in its name/geographic datum
+    // while its coordinates are still metres. Never use that substring as a
+    // reason to skip reprojection. Standard projections use the built-in
+    // dependency-free inverse formulas; uncommon CRSs fall back to native PROJ.
+    if !super::vector_projection::try_transform_geojson_with_wkt(value, &prj_text)
+        .map_err(|reason| error(NativeGisErrorCode::AoiGeometryInvalid, reason))?
+    {
         let Some(runtime) = runtime else {
             return Err(error(
                 NativeGisErrorCode::GisEngineUnavailable,

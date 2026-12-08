@@ -264,6 +264,39 @@ fn invalid_and_truncated_vector_files_return_actionable_errors() {
 }
 
 #[test]
+fn nanjing_utm50n_esri_wkt_reprojects_in_plain_binary_without_runtime() {
+    let points = vec![
+        [660_584.494_923_552_6, 3_541_698.358_126_461],
+        [660_304.887_208_645_3, 3_559_436.804_046_209],
+        [671_547.082_563_182_3, 3_564_056.706_933_618_5],
+        [679_323.590_949_269_6, 3_550_882.628_664_517_3],
+        [660_584.494_923_552_6, 3_541_698.358_126_461],
+    ];
+    let shp = shapefile_with_rings(&[vec![points]]);
+    let prj = r#"PROJCS["WGS_1984_UTM_Zone_50N",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",117.0],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+    let archive = zip(&[
+        ("nanjing_utm50n.shp", &shp),
+        ("nanjing_utm50n.prj", prj.as_bytes()),
+    ]);
+    let preview = import_vector("nanjing_utm50n.zip", &archive, &[])
+        .expect("built-in WGS84 UTM reprojection");
+    let actual = preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+        .as_array()
+        .unwrap();
+    let expected = [
+        [118.7, 32.0],
+        [118.7, 32.16],
+        [118.82, 32.2],
+        [118.9, 32.08],
+        [118.7, 32.0],
+    ];
+    for (point, expected) in actual.iter().zip(expected) {
+        assert!((point[0].as_f64().unwrap() - expected[0]).abs() < 0.0001);
+        assert!((point[1].as_f64().unwrap() - expected[1]).abs() < 0.0001);
+    }
+}
+
+#[test]
 #[ignore = "requires INSAR_GIS_RUNTIME_ROOT with the product PROJ runtime"]
 fn projected_shapefile_sidecar_reprojects_to_wgs84() {
     let shp = shapefile_xy(1, 500_000.0, 3_000_000.0);
