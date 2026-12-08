@@ -766,11 +766,15 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
 
     // 2. Open basemap popover: concise descriptions + hover title + workbench jump button, zero inline download
     fireEvent.click(view.getByRole("button", { name: "切换底图" }));
+    fireEvent.click(await view.findByTestId("gis-basemap-tiles-toggle"));
     const jumpBtn = await view.findByTestId("map-open-tile-download-workbench-btn");
     assert.equal(view.queryByTestId("map-download-satellite-tiles-btn"), null);
     assert.equal(view.queryByTestId("map-tile-download-source-select"), null);
     assert.doesNotMatch(view.container.textContent ?? "", /审查后的预览来源/);
-    const cartoBtn = view.getByText(/Carto Light/i).closest("button");
+    const cartoBtn = Array.from(
+      view.getByTestId("gis-basemap-tiles-body").querySelectorAll('button[role="radio"]'),
+    ).find((btn) => btn.textContent?.trim() === "Carto Light") as HTMLElement | undefined;
+    assert.ok(cartoBtn, "Carto Light basemap radio must render in the expanded grid");
     assert.ok(cartoBtn?.getAttribute("title")?.includes("浅色极简底图"));
     assert.equal(cartoBtn?.getAttribute("title")?.includes("已切换 Esri"), false);
     fireEvent.click(jumpBtn);
@@ -2520,6 +2524,13 @@ test("[REDLINE-4] WorkbenchMap invalidates late inspectLocalPmTiles callback aft
       assert.ok(layerBtn, "layers toggle button must exist");
       await act(async () => {
         fireEvent.click(layerBtn);
+      });
+      const basemapToggle = await waitFor(() =>
+        view.container.querySelector('[data-testid="gis-basemap-tiles-toggle"]') as HTMLButtonElement | null,
+      );
+      assert.ok(basemapToggle, "basemap accordion toggle must exist");
+      await act(async () => {
+        fireEvent.click(basemapToggle);
       });
       const pickBtn = await waitFor(() =>
         view.container.querySelector('[data-testid="map-load-local-pmtiles-btn"]') as HTMLButtonElement | null,

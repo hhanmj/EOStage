@@ -6496,9 +6496,25 @@ function WorkbenchMapComponent({
           <GisLayerManagerPanel
             workspaceId={mapWorkspaceId}
             swipeSupported={!globeMode && mapWorkspaceId === "manual"}
+            footerSummary={{
+              basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
+              labelsLabel: t(
+                placeLabelMode === "off"
+                  ? "panels.map.basemapLabelsNone"
+                  : placeLabelMode === "image"
+                    ? "panels.map.basemapLabelsImage"
+                    : placeLabelMode === "vector"
+                      ? "panels.map.basemapLabelsVector"
+                      : "panels.map.basemapLabelsTerrain",
+              ),
+            }}
             footer={
-          <div className="shrink-0 space-y-2 border-t border-sp-line bg-sp-card/90 px-2.5 py-2">
-            <div className="flex flex-wrap gap-1" role="radiogroup" aria-label={t("panels.map.basemap")}>
+          <div className="space-y-2 px-2.5 py-2">
+            <div className="space-y-1">
+              <span className="block text-[10px] font-medium uppercase tracking-wide text-sp-text-muted">
+                {t("panels.map.basemap")}
+              </span>
+              <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label={t("panels.map.basemap")}>
               {MAP_PROVIDERS.map((provider) => {
                 const item = MAP_LAYERS[provider.key];
                 const active = provider.key === effectiveLayerKey;
@@ -6529,7 +6545,7 @@ function WorkbenchMapComponent({
                       window.requestAnimationFrame(() => onLayerChange(provider.key));
                     }}
                     className={cn(
-                      "rounded-sp-sm px-2 py-0.5 text-xs transition-colors cursor-pointer",
+                      "flex h-7 w-full min-w-0 items-center justify-center truncate rounded-sp-sm px-1.5 text-xs transition-colors cursor-pointer",
                       active
                         ? "bg-sp-accent-fill font-medium text-sp-accent-ink"
                         : "border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
@@ -6541,7 +6557,11 @@ function WorkbenchMapComponent({
                 );
               })}
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
+            </div>
+            <div className="space-y-1">
+              <span className="block text-[10px] font-medium uppercase tracking-wide text-sp-text-muted">
+                {t("panels.map.placeLabels")}
+              </span>
               <div
                 data-testid="gis-place-labels-control"
                 role="radiogroup"
@@ -6577,7 +6597,8 @@ function WorkbenchMapComponent({
                 })}
               </div>
             </div>
-            <div className="flex flex-col gap-1.5 pt-1">
+            <div className="border-t border-sp-line/70" aria-hidden="true" />
+            <div className="flex flex-col gap-1">
               {hasLocalPmTilesSupport && (
                 <button
                   type="button"
@@ -6587,7 +6608,7 @@ function WorkbenchMapComponent({
                     event.stopPropagation();
                     void handlePickLocalPmTiles();
                   }}
-                  className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+                  className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1.5 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
                 >
                   <span>{t("panels.map.loadLocalPmTiles")}</span>
                   <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
@@ -6604,17 +6625,19 @@ function WorkbenchMapComponent({
                   setLayersOpen(false);
                   onOpenTileDownloadWorkbench?.(resolvedCurrentKey);
                 }}
-                className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+                className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1.5 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
               >
                 <span>{t("panels.map.openTileDownloadWorkbench")}</span>
                 <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
               </button>
             </div>
-            <div className="text-[11px] leading-5 text-sp-text-muted">
-              {t("panels.map.tiandituNote")}
-            </div>
+            {effectiveLayerKey.startsWith("tianditu") && (
+              <div className="text-[10.5px] leading-4 text-sp-text-muted">
+                {t("panels.map.tiandituNote")}
+              </div>
+            )}
             {tiandituToken.trim().length === 0 && (
-              <div className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg p-2 text-[11px] leading-relaxed text-sp-warning-text">
+              <div className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-1.5 text-[10.5px] leading-relaxed text-sp-warning-text">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <div className="min-w-0 flex-1">
                   <span>{t("panels.map.tiandituSharedKeyNotice")} </span>

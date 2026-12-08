@@ -160,6 +160,38 @@ test("production layer manager renders grouped stack rows and hides footer-manag
   assert.ok(view.getByTestId("gis-layer-group-vector"));
 });
 
+test("basemap / tiles footer starts collapsed and expands only from its summary row", () => {
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      footerSummary={{ basemapLabel: "ArcGIS 卫星", labelsLabel: "影像注记" }}
+      footer={<div data-testid="stub-basemap-footer">basemap grid</div>}
+    />,
+  );
+  // The popover opens laser-focused on the layer stack: the active rows render
+  // while the basemap / tiles controls stay folded away.
+  assert.ok(view.getByTestId("gis-layer-row-gee:ndvi"));
+  const section = view.getByTestId("gis-basemap-tiles-section");
+  assert.equal(section.getAttribute("data-expanded"), "false");
+  const toggle = view.getByTestId("gis-basemap-tiles-toggle");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  const summary = view.getByTestId("gis-basemap-tiles-summary");
+  assert.ok(summary.textContent?.includes("ArcGIS 卫星"));
+  assert.ok(summary.textContent?.includes("影像注记"));
+  assert.equal(view.queryByTestId("gis-basemap-tiles-body"), null);
+  assert.equal(view.queryByTestId("stub-basemap-footer"), null);
+
+  fireEvent.click(toggle);
+  assert.equal(view.getByTestId("gis-basemap-tiles-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(view.getByTestId("gis-basemap-tiles-section").getAttribute("data-expanded"), "true");
+  assert.ok(view.getByTestId("gis-basemap-tiles-body"));
+  assert.ok(view.getByTestId("stub-basemap-footer"));
+
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
+  assert.equal(view.getByTestId("gis-basemap-tiles-toggle").getAttribute("aria-expanded"), "false");
+  assert.equal(view.queryByTestId("stub-basemap-footer"), null);
+});
+
 test("visibility toggle drives the unified store and fires GEE / Agent callbacks", () => {
   const geeCalls: any[][] = [];
   const agentCalls: any[][] = [];

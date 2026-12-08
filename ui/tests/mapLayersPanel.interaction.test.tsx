@@ -96,7 +96,12 @@ test("Layers button opens the production Variant A manager backed by the unified
   assert.ok(panel);
   assert.ok(view.getByTestId("gis-layer-row-aoi:active"));
   assert.ok(view.getByTestId("gis-layer-row-workbench:scene-footprints"));
-  // Footer strip keeps basemap chips and the tile download workbench entry
+  // Basemap / tile / workbench controls stay folded behind a compact summary row
+  assert.equal(view.queryByTestId("map-open-tile-download-workbench-btn"), null);
+  assert.ok(view.getByTestId("gis-basemap-tiles-summary"));
+  assert.ok(view.container.textContent?.includes("底图与注记"));
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
+  // Expanded footer keeps basemap chips and the tile download workbench entry
   assert.ok(view.getByTestId("map-open-tile-download-workbench-btn"));
   assert.ok(view.container.textContent?.includes("底图"));
 

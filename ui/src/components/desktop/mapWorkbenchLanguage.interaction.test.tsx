@@ -373,6 +373,7 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
   // Basemap switcher renders localized Japanese basemap & annotation titles and tooltips (zero Simplified Chinese)
   const layersBtn = view.getByTestId("map-tool-btn-layers");
   fireEvent.click(layersBtn);
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
   const fullTextAfterLayers = view.container.textContent || "";
   const fullTitlesAfterLayers = Array.from(view.container.querySelectorAll("*"))
     .map((el) => el.getAttribute("title") || "")

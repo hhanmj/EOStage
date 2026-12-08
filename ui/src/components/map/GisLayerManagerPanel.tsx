@@ -52,6 +52,12 @@ export interface GisLayerManagerPanelProps {
    */
   footer?: ReactNode;
   /**
+   * Compact summary for the collapsed "底图与注记" accordion header, e.g.
+   * `{ basemapLabel: "ArcGIS 卫星", labelsLabel: "影像注记" }`. When present the
+   * footer is collapsed by default and only revealed by the toggle row.
+   */
+  footerSummary?: { basemapLabel: string; labelsLabel: string };
+  /**
    * True only when the active renderer genuinely supports swipe comparison
    * (2D GEE raster layers). Zero dead swipe buttons in 3D or for unsupported layers.
    */
@@ -202,6 +208,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   });
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  // Basemap / tiles / workbench / token controls stay collapsed by default so the
+  // popover opens laser-focused on the active map-layer stack.
+  const [basemapOpen, setBasemapOpen] = useState(false);
 
   const visibleCount = orderedLayers.filter((layer) =>
     isLayerEffectivelyVisible(workspace, layer),
@@ -784,7 +793,54 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         })}
       </div>
 
-      {props.footer && <div className="shrink-0">{props.footer}</div>}
+      {props.footer && (
+        <div
+          data-testid="gis-basemap-tiles-section"
+          data-expanded={basemapOpen}
+          className="shrink-0 border-t border-sp-line bg-sp-card/90"
+        >
+          <button
+            type="button"
+            data-testid="gis-basemap-tiles-toggle"
+            aria-expanded={basemapOpen}
+            aria-controls={`${panelId}-basemap-body`}
+            aria-label={t("panels.map.basemapSectionTitle")}
+            onClick={() => setBasemapOpen((prev) => !prev)}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-sp-hover cursor-pointer transition-colors"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <MapIcon className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+              <span className="shrink-0 text-xs font-medium text-sp-text">
+                {t("panels.map.basemapSectionTitle")}
+              </span>
+              {props.footerSummary && (
+                <span
+                  data-testid="gis-basemap-tiles-summary"
+                  className="min-w-0 truncate rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-[11px] leading-none text-sp-text-muted"
+                  title={`${props.footerSummary.basemapLabel} · ${props.footerSummary.labelsLabel}`}
+                >
+                  {props.footerSummary.basemapLabel} · {props.footerSummary.labelsLabel}
+                </span>
+              )}
+            </span>
+            <ChevronDown
+              className={cn(
+                "h-3.5 w-3.5 shrink-0 text-sp-text-muted transition-transform",
+                !basemapOpen && "-rotate-90",
+              )}
+            />
+          </button>
+          {basemapOpen && (
+            <div
+              id={`${panelId}-basemap-body`}
+              data-testid="gis-basemap-tiles-body"
+              className="max-h-[min(46vh,20rem)] overflow-y-auto border-t border-sp-line/70"
+            >
+              {props.footer}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

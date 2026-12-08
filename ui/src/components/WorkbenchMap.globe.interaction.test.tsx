@@ -769,11 +769,38 @@ test("3D right-click opens the shared coordinate menu and ignores outer space", 
 });
 
 
+test("basemap / tiles / PMTiles / token controls stay collapsed by default in the layers popover", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} token="" />);
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  const popover = within(view.getByTestId("map-layers-popover"));
+
+  // The popover opens laser-focused on the active map-layer stack.
+  assert.ok(popover.getByTestId("gis-layer-manager"));
+  const toggle = popover.getByTestId("gis-basemap-tiles-toggle");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.ok(popover.getByTestId("gis-basemap-tiles-summary"));
+  assert.equal(popover.queryByTestId("gis-basemap-tiles-body"), null);
+  assert.equal(popover.queryByRole("radiogroup", { name: "底图" }), null);
+  assert.equal(popover.queryByTestId("gis-place-labels-control"), null);
+  assert.equal(popover.queryByTestId("map-open-tile-download-workbench-btn"), null);
+  // Collapsed basemap section must not leak the orange token warning.
+  assert.equal(popover.queryByText(/公开共享 Key/), null);
+
+  fireEvent.click(toggle);
+  assert.equal(popover.getByTestId("gis-basemap-tiles-toggle").getAttribute("aria-expanded"), "true");
+  assert.ok(popover.getByRole("radiogroup", { name: "底图" }));
+  assert.ok(popover.getByTestId("gis-place-labels-control"));
+  assert.ok(popover.getByTestId("map-open-tile-download-workbench-btn"));
+  assert.ok(popover.getByText(/公开共享 Key/));
+});
+
 test("Tianditu 4-mode place-labels control switches off/cia/cva/cta in both 2D and 3D without rebuilding 3D style", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   // 2D mode: verify default cia_w tile layer and switching to cva_w, cta_w, off
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
   const popover2d = within(view.getByTestId("map-layers-popover"));
   assert.equal(popover2d.queryByRole("checkbox") === null, true, "duplicate annotation checkboxes must be removed");
   const radioGroup = popover2d.getByRole("radiogroup", { name: "地名注记" });
@@ -808,6 +835,7 @@ test("Tianditu 4-mode place-labels control switches off/cia/cva/cta in both 2D a
   assert.ok(style0.sources["place-labels-terrain"].tiles.every((u: string) => u.includes("cta_w")));
 
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
   const popover = within(view.getByTestId("map-layers-popover"));
   const labels = popover.getByTestId("gis-place-labels-option-image");
   const stylesBefore = globe.state.styles.length;
@@ -958,6 +986,7 @@ test("annotation controls are enabled on OSM and locked only for Google Hybrid",
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} layerKey="osm" />);
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
   const labels = within(view.getByTestId("map-layers-popover")).getByTestId("gis-place-labels-option-image");
   assert.equal((labels as HTMLButtonElement).disabled, false);
   view.rerender(<Harness globe={globe} layerKey="googleHybrid" />);
