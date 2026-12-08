@@ -92,6 +92,10 @@ export interface InsarInversionRuntimeSummary {
   hasResults: boolean;
   resultMeta: string | null;
   activeError: string | null;
+  // Real machine error code for the active inversion diagnostic (for example
+  // `MINTPY_ENV_MISSING` / `INSAR_DISCONNECTED_NETWORK`), kept separate from
+  // the user-visible `activeError` summary so the snapshot preserves identity.
+  activeErrorCode: string | null;
   // WS2: real stack readiness + network identity + pipeline stage records so
   // the passive snapshot never guesses from a stack name or staged scenes.
   stackReady: boolean;
@@ -481,6 +485,7 @@ export function InsarInversionTab({
       hasResults: Boolean(overviewData && activePipelineWs),
       resultMeta: resultMetaText,
       activeError: pipelinePrescription?.summary ?? pipelineError ?? manifestError ?? workspaceError ?? null,
+      activeErrorCode: pipelinePrescription?.code ?? null,
       stackReady: activeStackReady,
       epochCount: activeStackEpochCount,
       pairCount: activeStackPairCount,

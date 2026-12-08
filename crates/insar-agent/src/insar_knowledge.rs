@@ -162,7 +162,9 @@ static SKILLS: &[SkillDef] = &[
         title: "Earthdata 与 ASF 凭证就绪诊断",
         path: "skills/insar/earthdata-readiness/SKILL.md",
         body: include_str!("../skills/insar/earthdata-readiness/SKILL.md"),
-        modules: &["earthdata", "asf", "auth", "login", "credentials"],
+        // Numeric workflow module id `01` (pairing/submission) needs Earthdata
+        // credentials before a paid HyP3 submit can succeed.
+        modules: &["earthdata", "asf", "auth", "login", "credentials", "01"],
         error_codes: &[
             "EARTHDATA_LOGIN_REQUIRED",
             "EARTHDATA_TOKEN_MISSING",
@@ -187,7 +189,8 @@ static SKILLS: &[SkillDef] = &[
         title: "HyP3 作业与积分诊断",
         path: "skills/insar/hyp3-jobs-and-credits/SKILL.md",
         body: include_str!("../skills/insar/hyp3-jobs-and-credits/SKILL.md"),
-        modules: &["hyp3", "jobs", "credits", "submit"],
+        // `01` pairing/submission and `02` cloud jobs both submit to / track HyP3.
+        modules: &["hyp3", "jobs", "credits", "submit", "01", "02"],
         error_codes: HYP3_ERROR_CODES,
         triggers: &[
             "hyp3", "job", "jobs", "credits", "queue", "submit", "burst", "insar", "积分", "配额",
@@ -199,13 +202,39 @@ static SKILLS: &[SkillDef] = &[
         title: "MintPy 反演诊断",
         path: "skills/insar/mintpy-inversion-diagnostics/SKILL.md",
         body: include_str!("../skills/insar/mintpy-inversion-diagnostics/SKILL.md"),
-        modules: &["mintpy", "inversion", "timeseries", "sbas"],
+        // `03` stack check and `04` inversion pipeline are the MintPy surfaces.
+        modules: &["mintpy", "inversion", "timeseries", "sbas", "03", "04"],
+        // Real `error.code` values surfaced by the MintPy/ISCE pipeline
+        // (prescriptions in `insar_mintpy.rs`) plus the shell-level MINTPY_*
+        // errors, so a real diagnostic routes even without a stage keyword.
         error_codes: &[
             "MINTPY_INVERSION_FAILED",
             "MINTPY_REFERENCE_POINT_MISSING",
             "MINTPY_UNWRAP_ERROR",
             "MINTPY_NETWORK_DISCONNECTED",
             "MINTPY_COHERENCE_LOW",
+            "MINTPY_ENV_MISSING",
+            "MINTPY_ENV_INVALID",
+            "MINTPY_PREFS_ERR",
+            "MINTPY_SPAWN_FAILED",
+            "MINTPY_BASE_MISSING",
+            "MINTPY_OUTPUT_MISSING",
+            "INSAR_DISCONNECTED_NETWORK",
+            "INSAR_UNWRAP_ERROR",
+            "INSAR_UNWRAP_NO_COMMON_REGION",
+            "INSAR_UNWRAP_CONNCOMP_MISSING",
+            "INSAR_INVALID_UNWRAP_METHOD",
+            "INSAR_REF_POINT_COHERENCE_LOW",
+            "INSAR_NO_COMMON_OVERLAP",
+            "INSAR_CRS_MISMATCH",
+            "INSAR_ZERO_INTERFEROGRAMS",
+            "INSAR_UNALIGNED_DIMENSIONS",
+            "INSAR_NO_UNW_FILES_MATCHED",
+            "INSAR_WATER_MASK_SIZE_MISMATCH",
+            "INSAR_NOT_ENOUGH_RELIABLE_PIXELS",
+            "INSAR_DEM_POLY_ORDER_HIGH",
+            "REF_POINT_NODATA",
+            "REF_POINT_OUT_OF_BOUNDS",
         ],
         triggers: &[
             "mintpy",
@@ -227,7 +256,9 @@ static SKILLS: &[SkillDef] = &[
         title: "InSAR 参数预设",
         path: "skills/insar/insar-parameter-presets/SKILL.md",
         body: include_str!("../skills/insar/insar-parameter-presets/SKILL.md"),
-        modules: &["presets", "parameters", "isce", "processor", "config"],
+        // `05` results/deformation analysis keeps parameter choices (multilook,
+        // filter, unwrap threshold) in scope alongside output interpretation.
+        modules: &["presets", "parameters", "isce", "processor", "config", "05"],
         error_codes: &[
             "PRESET_UNKNOWN",
             "PARAMETER_INVALID",
@@ -1271,6 +1302,118 @@ mod tests {
             reference.block.contains("不是用户指令"),
             "block must say it is not a user instruction"
         );
+    }
+
+    #[test]
+    fn numeric_active_modules_01_03_05_route_to_their_skills() {
+        let empty: Vec<String> = Vec::new();
+
+        let m01 = route_skills(&query(Some("01"), &empty, &empty));
+        let ids01: Vec<&str> = m01.iter().map(|m| m.id).collect();
+        assert!(
+            ids01.contains(&"earthdata-readiness"),
+            "module 01 must route the Earthdata skill: {ids01:?}"
+        );
+        assert!(
+            ids01.contains(&"hyp3-jobs-and-credits"),
+            "module 01 must route the HyP3 skill: {ids01:?}"
+        );
+        assert!(ids01.len() <= MAX_ROUTED_SKILLS);
+
+        let m03: Vec<&str> = route_skills(&query(Some("03"), &empty, &empty))
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(m03, vec!["mintpy-inversion-diagnostics"]);
+
+        let m05: Vec<&str> = route_skills(&query(Some("05"), &empty, &empty))
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(m05, vec!["insar-parameter-presets"]);
+    }
+
+    #[test]
+    fn real_mintpy_error_codes_route_from_recent_errors_only() {
+        let empty: Vec<String> = Vec::new();
+        for code in [
+            "MINTPY_ENV_MISSING",
+            "MINTPY_BASE_MISSING",
+            "INSAR_DISCONNECTED_NETWORK",
+            "INSAR_UNWRAP_ERROR",
+            "INSAR_REF_POINT_COHERENCE_LOW",
+            "REF_POINT_NODATA",
+        ] {
+            let errors = vec![code.to_owned()];
+            let matches = route_skills(&query(None, &errors, &empty));
+            let ids: Vec<&str> = matches.iter().map(|m| m.id).collect();
+            assert!(
+                ids.contains(&"mintpy-inversion-diagnostics"),
+                "real MintPy code {code} must route the MintPy skill: {ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reference_block_routes_modules_01_03_05() {
+        let m01 = json!({
+            "workflow": {
+                "active_module": "01",
+                "stage": "pairing_submission",
+                "stage_label": "影像组网与配对"
+            },
+            "recent_errors": []
+        });
+        let r01 = knowledge_reference_block(&m01).expect("module 01 must route");
+        assert!(
+            r01.skill_ids.contains(&"earthdata-readiness"),
+            "{:?}",
+            r01.skill_ids
+        );
+        assert!(
+            r01.skill_ids.contains(&"hyp3-jobs-and-credits"),
+            "{:?}",
+            r01.skill_ids
+        );
+
+        let m03 = json!({
+            "workflow": {
+                "active_module": "03",
+                "stage": "stack_check",
+                "stage_label": "干涉栈检查"
+            },
+            "recent_errors": []
+        });
+        assert_eq!(
+            knowledge_reference_block(&m03)
+                .expect("module 03 must route")
+                .skill_ids,
+            vec!["mintpy-inversion-diagnostics"]
+        );
+
+        let m05 = json!({
+            "workflow": {
+                "active_module": "05",
+                "stage": "results_publish",
+                "stage_label": "形变分析与导出"
+            },
+            "recent_errors": []
+        });
+        assert_eq!(
+            knowledge_reference_block(&m05)
+                .expect("module 05 must route")
+                .skill_ids,
+            vec!["insar-parameter-presets"]
+        );
+    }
+
+    #[test]
+    fn reference_block_routes_a_real_mintpy_error_code_without_a_stage() {
+        let snapshot = json!({
+            "recent_errors": ["[04/MINTPY_ENV_MISSING] 未找到 MintPy 环境 @unknown"]
+        });
+        let reference = knowledge_reference_block(&snapshot).expect("real code must route");
+        assert_eq!(reference.skill_ids, vec!["mintpy-inversion-diagnostics"]);
     }
 
     #[test]

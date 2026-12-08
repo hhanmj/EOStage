@@ -427,3 +427,25 @@ test("a 230-char diagnostic trimmed to 211 chars still marks truncated", () => {
   assert.equal(Array.from(body).length, 211);
   assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
 });
+
+test("preserves real Hyp3/MintPy error codes in the recent_errors identity", () => {
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "04",
+      recentErrors: [
+        { module: "01", errorCode: "HYP3_UNAUTHORIZED", message: "认证无效", occurredAt: CAPTURED_AT },
+        { module: "04", errorCode: "MINTPY_ENV_MISSING", message: "未找到 MintPy 环境", occurredAt: CAPTURED_AT },
+        { module: "03", errorCode: "INSAR_DISCONNECTED_NETWORK", message: "干涉网络断链", occurredAt: CAPTURED_AT },
+      ],
+    }),
+  );
+  assert.ok(snapshot.recent_errors);
+  const entries = snapshot.recent_errors ?? [];
+  assert.equal(entries.length, 3);
+  assert.ok(entries.some((e) => e.includes("[01/HYP3_UNAUTHORIZED]")), entries.join(" | "));
+  assert.ok(entries.some((e) => e.includes("[04/MINTPY_ENV_MISSING]")), entries.join(" | "));
+  assert.ok(
+    entries.some((e) => e.includes("[03/INSAR_DISCONNECTED_NETWORK]")),
+    entries.join(" | "),
+  );
+});

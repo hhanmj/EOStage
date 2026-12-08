@@ -39,6 +39,7 @@ import {
   estimateBatchCredits,
   extractHyp3CandidateFromScene,
   extractHyp3ErrorMessage,
+  extractInsarErrorCode,
   getHyp3DefaultCosts,
   hyp3GetState,
   hyp3RefreshAccountAndCosts,
@@ -369,14 +370,24 @@ export function InsarProcessingPage({
   const [validateBanner, setValidateBanner] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // Real machine `error.code` captured alongside each user-visible message so
+  // the passive snapshot keeps the true diagnostic identity instead of a
+  // generic label like "submit"/"baseline"/"account" (WS2 review).
+  const insarErrorCodeRef = useRef<Record<"submit" | "baseline" | "account", string | null>>({
+    submit: null,
+    baseline: null,
+    account: null,
+  });
 
   const loadAccount = useCallback(async (dep: Hyp3Deployment) => {
     setLoadingAccount(true);
     setAccountError(null);
+    insarErrorCodeRef.current.account = null;
     try {
       const res = await hyp3RefreshAccountAndCosts(dep);
       setAccountCosts(res);
     } catch (err) {
+      insarErrorCodeRef.current.account = extractInsarErrorCode(err);
       setAccountError(extractHyp3ErrorMessage(err));
     } finally {
       setLoadingAccount(false);
@@ -468,6 +479,7 @@ export function InsarProcessingPage({
     setDeployment(next);
     setValidateBanner(null);
     setSubmitError(null);
+    insarErrorCodeRef.current.submit = null;
     const updatedPrefs: Hyp3Prefs = { ...prefs, deployment: next };
     setPrefs(updatedPrefs);
     try {
@@ -557,6 +569,7 @@ export function InsarProcessingPage({
     if (activeTab !== "compose" || jobType === "RTC_GAMMA" || !activeStack || activeStack.dates.length < 2) {
       setBaselinesLoading(false);
       setBaselinesError(null);
+      insarErrorCodeRef.current.baseline = null;
       return;
     }
     const repIds = activeStack.dates
@@ -573,6 +586,7 @@ export function InsarProcessingPage({
         (cached.result.unresolved_ids.length > 0 &&
           Object.keys(cached.result.baselines).length < 2);
       setBaselinesLoading(false);
+      insarErrorCodeRef.current.baseline = null;
       setBaselinesError(
         hasInsufficientBaselines
           ? `unresolved: ${cached.result.unresolved_ids.length}`
@@ -584,9 +598,11 @@ export function InsarProcessingPage({
     let cancelled = false;
     setBaselinesLoading(true);
     setBaselinesError(null);
+    insarErrorCodeRef.current.baseline = null;
     void hyp3ResolveBaselines(repIds, refGranuleId)
       .then((res) => {
         if (cancelled) return;
+        insarErrorCodeRef.current.baseline = null;
         setResolvedBaselinesByStack((prev) => ({
           ...prev,
           [activeStack.stackKey]: { signature, result: res },
@@ -601,6 +617,7 @@ export function InsarProcessingPage({
       })
       .catch((err) => {
         if (cancelled) return;
+        insarErrorCodeRef.current.baseline = extractInsarErrorCode(err);
         setBaselinesError(extractHyp3ErrorMessage(err));
       })
       .finally(() => {
@@ -1241,6 +1258,7 @@ export function InsarProcessingPage({
     setValidating(true);
     setValidateBanner(null);
     setSubmitError(null);
+    insarErrorCodeRef.current.submit = null;
     try {
       const res = await hyp3ValidateJobs(deployment, builtJobs);
       setValidateBanner(
@@ -1249,6 +1267,7 @@ export function InsarProcessingPage({
         })
       );
     } catch (err) {
+      insarErrorCodeRef.current.submit = extractInsarErrorCode(err);
       setSubmitError(extractHyp3ErrorMessage(err));
     } finally {
       setValidating(false);
@@ -1260,9 +1279,11 @@ export function InsarProcessingPage({
     setSubmitting(true);
     setValidateBanner(null);
     setSubmitError(null);
+    insarErrorCodeRef.current.submit = null;
     try {
       const res = await hyp3SubmitJobs(deployment, builtJobs);
       if (res.partial_error) {
+        insarErrorCodeRef.current.submit = null;
         setSubmitError(
           t("panels.hyp3.partialSubmitNotice", {
             count: String(res.submitted_jobs.length),
@@ -1282,6 +1303,7 @@ export function InsarProcessingPage({
       void refreshLocalState();
       onSubmitted?.();
     } catch (err) {
+      insarErrorCodeRef.current.submit = extractInsarErrorCode(err);
       setSubmitError(extractHyp3ErrorMessage(err));
     } finally {
       setSubmitting(false);
@@ -1453,8 +1475,9 @@ export function InsarProcessingPage({
   activeModuleRef.current = activeModule;
   const seenInsarErrorKeys = useRef<Set<string>>(new Set());
   const recordInsarError = useCallback(
-    (errorCode: string, message: string | null | undefined) => {
+    (fallbackCode: string, message: string | null | undefined, realCode?: string | null) => {
       if (!message) return;
+      const errorCode = realCode && realCode.trim() ? realCode.trim() : fallbackCode;
       const key = `${errorCode}:${message}`;
       if (seenInsarErrorKeys.current.has(key)) return;
       seenInsarErrorKeys.current.add(key);
@@ -1473,16 +1496,20 @@ export function InsarProcessingPage({
     [],
   );
   useEffect(() => {
-    recordInsarError("inversion_diagnostic", inversionRuntime?.activeError);
-  }, [inversionRuntime?.activeError, recordInsarError]);
+    recordInsarError(
+      "inversion_diagnostic",
+      inversionRuntime?.activeError,
+      inversionRuntime?.activeErrorCode,
+    );
+  }, [inversionRuntime?.activeError, inversionRuntime?.activeErrorCode, recordInsarError]);
   useEffect(() => {
-    recordInsarError("submit", submitError);
+    recordInsarError("submit", submitError, insarErrorCodeRef.current.submit);
   }, [submitError, recordInsarError]);
   useEffect(() => {
-    recordInsarError("baseline", baselinesError);
+    recordInsarError("baseline", baselinesError, insarErrorCodeRef.current.baseline);
   }, [baselinesError, recordInsarError]);
   useEffect(() => {
-    recordInsarError("account", accountError);
+    recordInsarError("account", accountError, insarErrorCodeRef.current.account);
   }, [accountError, recordInsarError]);
 
   // WS2: rebuild the structured, whitelist-only snapshot from the latest state
@@ -2374,6 +2401,7 @@ export function InsarProcessingPage({
                             setJobType(v as JobTypeOption);
                             setValidateBanner(null);
                             setSubmitError(null);
+                            insarErrorCodeRef.current.submit = null;
                           }}
                           options={jobTypeOptions}
                           data-testid="hyp3-job-type-select"

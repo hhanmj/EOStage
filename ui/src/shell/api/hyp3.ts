@@ -379,6 +379,21 @@ export function extractHyp3ErrorMessage(err: unknown, fallback = "HyP3 操作失
   return fallback;
 }
 
+/**
+ * Extracts the real machine `error.code` from a shell error object so the
+ * passive InSAR snapshot keeps the true diagnostic identity (for example
+ * `HYP3_UNAUTHORIZED` or `MINTPY_ENV_MISSING`) instead of a generic label.
+ * This never alters the user-visible message returned by
+ * [`extractHyp3ErrorMessage`].
+ */
+export function extractInsarErrorCode(err: unknown): string | null {
+  if (err && typeof err === "object") {
+    const code = (err as Record<string, unknown>).code;
+    if (typeof code === "string" && code.trim()) return code.trim();
+  }
+  return null;
+}
+
 export function isHyp3UnauthorizedError(err: unknown): boolean {
   if (err && typeof err === "object") {
     const code = (err as Record<string, unknown>).code;

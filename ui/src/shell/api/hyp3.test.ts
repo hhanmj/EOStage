@@ -10,6 +10,8 @@ import {
   estimateBatchCredits,
   estimateJobCredits,
   extractHyp3CandidateFromScene,
+  extractHyp3ErrorMessage,
+  extractInsarErrorCode,
   summarizeHyp3CandidatesAndGroups,
   type Hyp3CostTable,
 } from "./hyp3.ts";
@@ -319,4 +321,27 @@ test("buildSbasThresholdPairs filters monotonically by Δt and |ΔB⊥| while pa
   for (const p of bothFiltered) {
     assert.ok(temporalSet.has(p.id), `Expected monotonic subset inclusion for ${p.id}`);
   }
+});
+
+test("extractInsarErrorCode keeps the real machine code without touching the user message", () => {
+  // A real shell error keeps its code and its user-visible context text.
+  const hyp3Err = { code: "HYP3_UNAUTHORIZED", message_key: "hyp3.error", context: "Earthdata 认证无效或已过期" };
+  assert.equal(extractInsarErrorCode(hyp3Err), "HYP3_UNAUTHORIZED");
+  assert.equal(extractHyp3ErrorMessage(hyp3Err), "Earthdata 认证无效或已过期");
+
+  const mintpyErr = { code: "MINTPY_ENV_MISSING", message_key: "hyp3.error", context: "未找到包含 MintPy 的科学计算环境。" };
+  assert.equal(extractInsarErrorCode(mintpyErr), "MINTPY_ENV_MISSING");
+  assert.equal(extractHyp3ErrorMessage(mintpyErr), "未找到包含 MintPy 的科学计算环境。");
+
+  // Whitespace is trimmed, never returned as a bare code.
+  assert.equal(extractInsarErrorCode({ code: "  INSAR_UNWRAP_ERROR  " }), "INSAR_UNWRAP_ERROR");
+
+  // Missing / non-string / non-object inputs yield null and never invent a code.
+  assert.equal(extractInsarErrorCode({ code: "" }), null);
+  assert.equal(extractInsarErrorCode({ code: 42 }), null);
+  assert.equal(extractInsarErrorCode({}), null);
+  assert.equal(extractInsarErrorCode(new Error("plain error")), null);
+  assert.equal(extractInsarErrorCode("HYP3_UNAUTHORIZED"), null);
+  assert.equal(extractInsarErrorCode(null), null);
+  assert.equal(extractInsarErrorCode(undefined), null);
 });
