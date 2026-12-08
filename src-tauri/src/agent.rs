@@ -380,6 +380,14 @@ fn project_local_raster_inspection(raw: &Value) -> Value {
     })
 }
 
+/// Default export workspace for the Agent local file tools when a caller does
+/// not name `output_dir`: the configured download/export directory when the
+/// desktop service exposes one, otherwise none (the tool then requires an
+/// explicit authorized directory).
+pub fn default_agent_export_root() -> Option<String> {
+    None
+}
+
 impl StoreAccess for DesktopGeeAgentService {
     fn with_store<T>(&self, operation: impl FnOnce(&mut TaskStore) -> T) -> Result<T, HostError> {
         self.inner.with_store(operation)
@@ -535,6 +543,37 @@ impl UnifiedApplication for DesktopGeeAgentService {
     }
     fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
         crate::geodata_tools::execute_coordinate_convert(input).map_err(|_| ErrorClass::Unsupported)
+    }
+    fn application_scan_local_directory(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::ScanDirectoryInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        insar_agent::local_files::scan_local_directory(&request)
+            .map(|summary| serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
+    }
+    fn application_export_local_table(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::ExportTableInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        let root = self.inner.application_default_output_root().ok().flatten();
+        insar_agent::local_files::export_local_table(&request, root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
+    }
+    fn application_write_local_document(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::WriteDocumentInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        let root = self.inner.application_default_output_root().ok().flatten();
+        insar_agent::local_files::write_local_document(&request, root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
+    }
+    fn application_export_spatial_vector(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::ExportVectorInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        let root = self.inner.application_default_output_root().ok().flatten();
+        insar_agent::local_files::export_spatial_vector(&request, root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
     }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.inner.application_preview_working_aoi_set(input)

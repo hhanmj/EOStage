@@ -14,6 +14,7 @@ pub mod external_gis_bridge;
 mod external_url;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
+mod local_file_actions;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
@@ -2375,6 +2376,12 @@ fn run_desktop_with_application_service(
             commands::application_conda_install_geo_package,
             commands::application_lbs_coord_transform,
             commands::application_coordinate_convert,
+            commands::application_scan_local_directory,
+            commands::application_export_local_table,
+            commands::application_write_local_document,
+            commands::application_export_spatial_vector,
+            commands::application_open_local_file,
+            commands::application_reveal_local_file,
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,

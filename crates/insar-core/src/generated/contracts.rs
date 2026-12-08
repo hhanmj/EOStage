@@ -7464,6 +7464,7 @@ pub struct AgentToolRoundPayload {
     pub preview_provider: Option<String>,
     #[serde(default)]
     pub preview_display_name: Option<String>,
+    pub export_card: Option<AgentExportCard>,
 }
 
 impl AgentToolRoundPayload {
@@ -7491,6 +7492,11 @@ impl AgentToolRoundPayload {
             if value.len() > 4 {
                 return Err("preview_bbox must contain at most 4 items".to_string());
             }
+        }
+        if let Some(value) = &self.export_card {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "export_card", error))?;
         }
         Ok(())
     }
@@ -8591,6 +8597,24 @@ impl AgentChannelTest {
                 return Err("latency_ms must be >= 0".to_string());
             }
         }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExportCard {
+    pub path: String,
+    pub filename: String,
+    pub format: String,
+    pub row_count: Option<i64>,
+    pub feature_count: Option<i64>,
+    pub size_bytes: Option<i64>,
+    pub renamed_from_existing: Option<bool>,
+}
+
+impl AgentExportCard {
+    pub fn validate(&self) -> Result<(), String> {
         Ok(())
     }
 }

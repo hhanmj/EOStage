@@ -3848,6 +3848,30 @@ export async function openPath(path: string): Promise<SimpleOk> {
   return { ok: true, path };
 }
 
+/** Open an exported local file with the operating system default app. */
+export async function openLocalFile(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.openLocalFile;
+    if (!route) return demProtocolError("open_local_file");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持打开本机文件", code: "GUI003" };
+}
+
+/** Reveal an exported local file in Finder / Explorer. */
+export async function revealLocalFile(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.revealLocalFile;
+    if (!route) return demProtocolError("reveal_local_file");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持在本机文件夹中显示文件", code: "GUI003" };
+}
+
 export async function minimizeNativeWindow(): Promise<SimpleOk> {
   return getDesktopShellBridge().window.minimize();
 }

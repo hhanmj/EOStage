@@ -57,6 +57,10 @@ const REGISTERED_READ_COMMANDS: &[&str] = &[
     "application_search_progress",
     "application_gis_raster_inspect",
     "application_coordinate_convert",
+    "application_scan_local_directory",
+    "application_export_local_table",
+    "application_write_local_document",
+    "application_export_spatial_vector",
 ];
 // Provider requests or disclosed workspace mutations: disclosed per plan, never silent.
 const REGISTERED_DISCLOSE_COMMANDS: &[&str] =

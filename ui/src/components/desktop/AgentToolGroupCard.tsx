@@ -11,6 +11,8 @@ import { ChevronRight, Loader2, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { AgentToolRoundPayload } from "@/lib/generated/v3-contracts";
+import { ExportedFileCard } from "./ExportedFileCard";
+import type { ExportedFileCardProps } from "./ExportedFileCard";
 import type { StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
@@ -353,6 +355,10 @@ export function AgentToolGroupCard({
               const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
               const displayBrief = row.summaryZh || meta.defaultBriefZh;
               const rawRec = rawRound as Record<string, unknown> | undefined;
+              const exportCard =
+                rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
+                  ? (rawRec.export_card as ExportedFileCardProps["card"])
+                  : null;
               const targetLabel =
                 row.targetLabel ??
                 (typeof rawRec?.target_label === "string" && rawRec.target_label.trim()
@@ -576,6 +582,9 @@ export function AgentToolGroupCard({
                           </div>
                         )}
                       </div>
+                    )}
+                    {exportCard && (
+                      <ExportedFileCard card={exportCard} />
                     )}
                   </div>
                 </div>

@@ -215,6 +215,50 @@ impl AgentApplication {
         Ok(operation(&mut guard))
     }
 
+    /// Load the frozen items of one search batch as plain JSON values for the
+    /// Agent batch export tools (zero LLM copying). The caller must have
+    /// verified session ownership first; this only reads the frozen batch.
+    pub fn load_agent_batch_items(
+        &self,
+        batch_id: &str,
+    ) -> Result<Option<Vec<Value>>, ApplicationServiceError> {
+        let trimmed = batch_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let store = self.0.store_handle()?;
+        let guard = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let loaded = guard
+            .load_search_batch(trimmed)
+            .map_err(ApplicationServiceError::from)?;
+        Ok(loaded.map(|frozen| {
+            frozen
+                .candidates
+                .into_iter()
+                .map(|item| {
+                    let mut map = Map::new();
+                    map.insert("item_id".to_owned(), json!(item.item_id));
+                    map.insert("scene_id".to_owned(), json!(item.item_id));
+                    map.insert("name".to_owned(), json!(item.display_name));
+                    if let Some(acquired) = item.acquisition_datetime {
+                        map.insert("acquisition_datetime".to_owned(), json!(acquired));
+                    }
+                    for (key, value) in &item.metadata {
+                        if !map.contains_key(key) {
+                            map.insert(key.clone(), value.clone());
+                        }
+                    }
+                    if let Some(footprint) = &item.footprint_geojson {
+                        map.insert("footprint".to_owned(), Value::Object(footprint.clone()));
+                    }
+                    Value::Object(map)
+                })
+                .collect()
+        }))
+    }
+
     fn task_revision(&self, task_id: &str) -> Result<u64, ErrorClass> {
         self.with_task_store(|store| store.load_task_record(task_id))
             .map_err(service_error)?
@@ -1059,6 +1103,13 @@ impl UnifiedApplication for AgentApplication {
     }
     fn application_search_batch(&self, request_id: &str) -> Result<Option<String>, ErrorClass> {
         Ok(self.0.search_batch_id(request_id))
+    }
+    fn application_load_agent_batch(
+        &self,
+        batch_id: &str,
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        self.load_agent_batch_items(batch_id)
+            .map_err(|_| ErrorClass::Unsupported)
     }
     fn application_selection_accounts_ready(
         &self,

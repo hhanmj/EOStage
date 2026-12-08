@@ -104,6 +104,29 @@ pub trait UnifiedApplication: Send {
     fn application_local_raster_inspect(&self, _path: &Path) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
+    /// Agent sandboxed local file tools (Slice 1): directory scan and the
+    /// three non-destructive exporters. Pure Rust inside the desktop host.
+    fn application_scan_local_directory(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_export_local_table(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_write_local_document(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_export_spatial_vector(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    /// Load the frozen batch items of one session-owned batch for the Agent
+    /// batch export tools (zero LLM copying). `None` when the batch does not
+    /// exist; session ownership is verified by the caller before this runs.
+    fn application_load_agent_batch(
+        &self,
+        _batch_id: &str,
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
     fn application_coordinate_convert(&self, _input: &Value) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
@@ -368,6 +391,85 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
             }
             Ok(())
         }),
+        "scan_local_directory" => parse::<crate::local_files::ScanDirectoryInput>(input)
+            .and_then(|r| {
+                require(
+                    !r.directory.trim().is_empty(),
+                    "directory must not be empty",
+                )?;
+                require(
+                    r.max_entries.is_none_or(|count| (1..=crate::local_files::MAX_SCAN_ENTRIES as u32).contains(&count)),
+                    "max_entries must be 1 to 500",
+                )?;
+                Ok(())
+            }),
+        "export_local_table" => parse::<crate::local_files::ExportTableInput>(input)
+            .and_then(|r| {
+                require(!r.filename.trim().is_empty(), "filename must not be empty")?;
+                require(
+                    crate::local_files::TABLE_FORMATS.contains(&r.format.as_str()),
+                    "format must be csv, xlsx, json or md",
+                )?;
+                require(
+                    !r.rows.is_empty()
+                        || r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+                    "pass rows to export a hand-built table, or batch_id to export a frozen session batch",
+                )?;
+                require(
+                    r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()) || r.rows.is_empty(),
+                    "batch_id and rows cannot be given together; use batch_id alone or rows alone",
+                )?;
+                require(
+                    r.columns.len() <= crate::local_files::MAX_TABLE_COLUMNS,
+                    "columns must name at most 64 columns",
+                )?;
+                require(
+                    r.rows.len() <= crate::local_files::MAX_TABLE_ROWS,
+                    "rows must carry at most 10000 rows",
+                )?;
+                Ok(())
+            }),
+        "write_local_document" => parse::<crate::local_files::WriteDocumentInput>(input)
+            .and_then(|r| {
+                require(!r.filename.trim().is_empty(), "filename must not be empty")?;
+                require(
+                    crate::local_files::DOCUMENT_FORMATS.contains(&r.format.as_str()),
+                    "format must be md or txt",
+                )?;
+                require(
+                    !r.content.is_empty()
+                        || r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+                    "pass content to export a hand-written report, or batch_id to export a frozen session batch scene list",
+                )?;
+                require(
+                    r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()) || r.content.is_empty(),
+                    "batch_id and content cannot be given together; use batch_id alone or content alone",
+                )?;
+                require(
+                    r.content.chars().count() <= crate::local_files::MAX_DOCUMENT_CHARS,
+                    "content must be at most 2000000 characters",
+                )?;
+                Ok(())
+            }),
+        "export_spatial_vector" => parse::<crate::local_files::ExportVectorInput>(input)
+            .and_then(|r| {
+                require(!r.filename.trim().is_empty(), "filename must not be empty")?;
+                require(
+                    crate::local_files::VECTOR_FORMATS.contains(&r.format.as_str()),
+                    "format must be geojson, kml, kmz or shp",
+                )?;
+                require(
+                    (r.features.is_object() || r.features.is_array())
+                        || r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+                    "pass features to export hand-built geometries, or batch_id to export a frozen session batch",
+                )?;
+                require(
+                    (r.features.is_object() || r.features.is_array())
+                        && r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()),
+                    "batch_id and features cannot be given together; use batch_id alone or features alone",
+                )?;
+                Ok(())
+            }),
         _ => Err("tool is not in the catalog".to_owned()),
     };
     checked.err()
@@ -561,6 +663,45 @@ pub fn account_categories(raw: &Value) -> Value {
     Value::Object(output)
 }
 
+/// Shared desktop path for the three non-destructive export tools: parse the
+/// bounded input once, run the pure-Rust writer with the configured default
+/// export directory, and return the file card facts (never a raw path list).
+fn local_file_export<S: UnifiedApplication>(
+    service: &mut S,
+    tool_id: &str,
+    input: &Value,
+) -> Result<Value, ErrorClass> {
+    let default_root = service
+        .application_default_output_root()
+        .ok()
+        .flatten()
+        .map(|path| path.to_string());
+    let result = match tool_id {
+        "export_local_table" => {
+            let request: crate::local_files::ExportTableInput =
+                serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+            let (_path, exported) =
+                crate::local_files::export_local_table(&request, default_root.as_deref())?;
+            json!({"ok": true, "export": exported})
+        }
+        "write_local_document" => {
+            let request: crate::local_files::WriteDocumentInput =
+                serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+            let (_path, exported) =
+                crate::local_files::write_local_document(&request, default_root.as_deref())?;
+            json!({"ok": true, "export": exported})
+        }
+        _ => {
+            let request: crate::local_files::ExportVectorInput =
+                serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+            let (_path, exported) =
+                crate::local_files::export_spatial_vector(&request, default_root.as_deref())?;
+            json!({"ok": true, "export": exported})
+        }
+    };
+    crate::run::safe_value(&sanitize(&result)).map_err(|_| ErrorClass::Permission)
+}
+
 /// Only tools registered by the catalog are executable. Approval is enforced by
 /// `Executor` before `submit` is reached; this port checks catalog tier and
 /// bounded arguments again so it is never a generic command passthrough.
@@ -656,6 +797,13 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                 self.service.application_admin_boundary_search(input)?,
             ),
             "coordinate_convert" => self.service.application_coordinate_convert(input)?,
+            "scan_local_directory" => crate::run::safe_value(&sanitize(
+                &self.service.application_scan_local_directory(input)?,
+            ))
+            .map_err(|_| ErrorClass::Permission)?,
+            "export_local_table" | "write_local_document" | "export_spatial_vector" => {
+                local_file_export(&mut self.service, &tool.tool_id, input)?
+            }
             "credential_readiness" => self.service.application_credential_categories()?,
             "workbench_page" => {
                 let page_index = number("page_index");

@@ -674,6 +674,8 @@ type ApplicationCommand =
   | "application_download_task_event_page"
   | "application_open_download_task_output"
   | "application_open_external_url"
+  | "application_open_local_file"
+  | "application_reveal_local_file"
   | "application_update_workbench_selection"
   | "application_workspace_open"
   | "application_project_create"
@@ -3269,6 +3271,28 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const openLocalFile = async (path: string) => {
+    try {
+      const record = asRecord(await dependencies.invoke("application_open_local_file", { path }));
+      return record?.path === path && record.ok === true
+        ? { ok: true as const, path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const revealLocalFile = async (path: string) => {
+    try {
+      const record = asRecord(await dependencies.invoke("application_reveal_local_file", { path }));
+      return record?.path === path && record.ok === true
+        ? { ok: true as const, path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
   const openExternalUrl = async (url: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_open_external_url", { url }));
@@ -4247,6 +4271,8 @@ export function createTauriDesktopShellBridge(
       getSarDownloadPolicySettings,
       saveSarDownloadPolicySettings,
       openExternalUrl,
+      openLocalFile,
+      revealLocalFile,
       standaloneDem,
       createStandaloneDemTask,
       importScenes,

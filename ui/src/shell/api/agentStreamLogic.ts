@@ -338,6 +338,10 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           payload.preview_display_name.trim().length > 0
             ? payload.preview_display_name.trim()
             : undefined;
+        const export_card =
+          payload.export_card && typeof payload.export_card === "object"
+            ? (payload.export_card as Record<string, unknown>)
+            : null;
 
         const roundPayload: AgentToolRoundPayload = {
           run_id: runId,
@@ -355,6 +359,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           ...(preview_admin_code !== undefined ? { preview_admin_code } : {}),
           ...(preview_provider !== undefined ? { preview_provider } : {}),
           ...(preview_display_name !== undefined ? { preview_display_name } : {}),
+          ...(export_card ? { export_card } : {}),
         };
 
         const recomputeGroupStatus = (group: StreamToolGroupItem) => {
@@ -417,6 +422,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
               ...(roundPayload.preview_display_name === undefined && prevRound.preview_display_name
                 ? { preview_display_name: prevRound.preview_display_name }
                 : {}),
+              ...(roundPayload.export_card ? { export_card: roundPayload.export_card } : {}),
             };
           }
           recomputeGroupStatus(existingGroupForCall);

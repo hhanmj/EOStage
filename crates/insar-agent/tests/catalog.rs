@@ -23,6 +23,10 @@ fn catalog_read_tools_are_safe_registered_and_tier_zero() {
         "application_admin_boundary_search",
         "application_gis_raster_inspect",
         "application_coordinate_convert",
+        "application_scan_local_directory",
+        "application_export_local_table",
+        "application_write_local_document",
+        "application_export_spatial_vector",
     ]
     .into_iter()
     .collect();
@@ -147,6 +151,10 @@ fn no_tool_runs_commands_deletes_results_or_the_store_or_writes_credentials() {
             "local_raster_inspect",
             "coordinate_convert",
             "working_aoi_set",
+            "scan_local_directory",
+            "export_local_table",
+            "write_local_document",
+            "export_spatial_vector",
         ],
         "a new tool must be reviewed against the permission-mode floor"
     );

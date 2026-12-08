@@ -48,6 +48,12 @@ pub fn classify(code: &str) -> ErrorClass {
         _ => ErrorClass::Internal,
     }
 }
+impl From<crate::local_files::LocalFileError> for ErrorClass {
+    fn from(error: crate::local_files::LocalFileError) -> Self {
+        error.error_class()
+    }
+}
+
 pub fn recovery(class: ErrorClass) -> Recovery {
     match class {
         ErrorClass::Transient => Recovery::RetryBounded,

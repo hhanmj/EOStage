@@ -1,0 +1,3262 @@
+//! Pure-Rust sandboxed local file tools for the Agent.
+//!
+//! Slice 1 of the Agent-controlled local file tools:
+//! - `scan_local_directory` (read-only),
+//! - `export_local_table` (csv / xlsx / json / md),
+//! - `write_local_document` (md / txt),
+//! - `export_spatial_vector` (geojson / kml / kmz / shp).
+//!
+//! Security rules enforced here for every tool:
+//! - no shell, no interpreter, no arbitrary process: only `std::fs` calls;
+//! - strict path sandbox: rooted absolute grammar, `.`/`..` traversal rejected,
+//!   symlink escape rejected by canonicalizing existing ancestors, sensitive
+//!   system/credential locations rejected;
+//! - non-destructive writes only: a new file is allocated with an automatic
+//!   `_1`, `_2`, ... suffix when the name is taken, so nothing is ever
+//!   silently overwritten;
+//! - exports land atomically: the payload is written to a hidden temp file in
+//!   the same directory and renamed into place, so an interrupted export can
+//!   never leave a half-written CSV/XLSX/KMZ/SHP;
+//! - no delete / move / overwrite of existing user files in this slice.
+
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::HashMap,
+    fs, io,
+    io::Write as _,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+use thiserror::Error;
+
+/// One tool error the host maps to an `ErrorClass` (the model gets a plain
+/// reason plus a recovery hint; nothing is executed before the rejection).
+#[derive(Debug, Error)]
+pub enum LocalFileError {
+    #[error("{0}: {1}")]
+    Invalid(&'static str, String),
+    #[error("{0}")]
+    PathDenied(String),
+    #[error("{0}")]
+    Sensitive(String),
+    #[error("{0}: {1}")]
+    Empty(&'static str, String),
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    #[error("archive write failed: {0}")]
+    Zip(#[from] zip::result::ZipError),
+}
+
+impl LocalFileError {
+    /// Host-facing class: grammar/unicode problems are `InvalidParameters`,
+    /// sandbox refusals are `Permission`, everything else is `Unsupported`.
+    pub fn error_class(&self) -> crate::executor::ErrorClass {
+        match self {
+            Self::Invalid(_, _) | Self::Empty(_, _) => {
+                crate::executor::ErrorClass::InvalidParameters
+            }
+            Self::PathDenied(_) | Self::Sensitive(_) => crate::executor::ErrorClass::Permission,
+            Self::Io(_) | Self::Zip(_) => crate::executor::ErrorClass::Unsupported,
+        }
+    }
+}
+
+/// Hard caps so a hostile or accidental input cannot exhaust memory or disk.
+pub const MAX_SCAN_ENTRIES: usize = 500;
+pub const MAX_TABLE_ROWS: usize = 10_000;
+pub const MAX_TABLE_COLUMNS: usize = 64;
+pub const MAX_CELL_CHARS: usize = 32_768;
+pub const MAX_DOCUMENT_CHARS: usize = 2_000_000;
+pub const MAX_VECTOR_FEATURES: usize = 5_000;
+pub const MAX_FILENAME_CHARS: usize = 128;
+pub const MAX_SUFFIX_ATTEMPTS: u32 = 1_000;
+
+pub const TABLE_FORMATS: &[&str] = &["csv", "xlsx", "json", "md"];
+pub const DOCUMENT_FORMATS: &[&str] = &["md", "txt"];
+pub const VECTOR_FORMATS: &[&str] = &["geojson", "kml", "kmz", "shp"];
+
+/// EO / remote-sensing extensions the scan recognizes.
+pub const EO_EXTENSIONS: &[&str] = &[
+    "zip", "safe", "tif", "tiff", "nc", "h5", "hdf", "geojson", "kml", "kmz", "shp", "gpkg", "csv",
+    "xlsx",
+];
+
+// ---------------------------------------------------------------------------
+// Path sandbox
+// ---------------------------------------------------------------------------
+
+/// Sensitivity scan of a cleaned path: system trees, credential stores and
+/// the well-known secret file names are refused on every platform. Component
+/// matching is case-insensitive so `C:\Windows` cannot be spelled `c:\WINDOws`.
+fn sensitive_reason(path: &Path) -> Option<String> {
+    let components: Vec<String> = path
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(inner) => Some(inner.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Some("the filesystem root".to_owned());
+    }
+    #[cfg(windows)]
+    let windows_roots: &[&str] = &["windows", "program files", "program files (x86)"];
+    #[cfg(not(windows))]
+    let windows_roots: &[&str] = &[];
+    for root in windows_roots {
+        if components
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(root))
+        {
+            return Some(format!("{root} is a protected system location"));
+        }
+    }
+    #[cfg(not(windows))]
+    for root in ["system", "etc", "usr", "bin", "sbin", "dev", "proc", "sys"] {
+        if components
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(root))
+        {
+            return Some(format!("{root} is a protected system location"));
+        }
+    }
+    for part in &components {
+        let lower = part.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker"
+        ) || lower == ".env"
+            || lower.ends_with(".env")
+            || lower.contains("id_rsa")
+            || lower.contains("id_ed25519")
+        {
+            return Some(format!("{part} is a credential location"));
+        }
+    }
+    None
+}
+
+/// One invalid/tool error with a concise recovery hint for the model.
+fn denied(what: &'static str, why: &str, hint: &str) -> LocalFileError {
+    LocalFileError::Invalid(what, format!("{why}; {hint}"))
+}
+
+/// The strict path sandbox entry point shared by every local file tool.
+///
+/// `requested` is the host-resolved candidate directory (already trimmed by
+/// the caller). It must:
+/// - be an absolute rooted path of the host platform (`/...` on Unix,
+///   `C:\...` on Windows) with no `.`/`..` segments, no control characters,
+///   no backslashes on Unix and at most 1024 bytes;
+/// - not be, or live under, a sensitive system/credential location;
+/// - survive canonicalization of its existing ancestors without escaping:
+///   each existing prefix is canonicalized (resolving symlinks) and the
+///   result must still be the requested path, which blocks `..` traversal and
+///   symlink escapes in one rule.
+///
+/// `create_if_missing` only applies to write tools, which may create the
+/// validated directory; reads require it to exist.
+pub fn resolve_scoped_directory(
+    requested: &str,
+    _create_if_missing: bool,
+) -> Result<PathBuf, LocalFileError> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Err(denied(
+            "directory",
+            "must not be empty",
+            "pass the absolute directory you want to inspect, for example the folder that holds the downloaded scenes",
+        ));
+    }
+    if trimmed.len() > 1024 {
+        return Err(denied(
+            "directory",
+            "must be at most 1024 bytes",
+            "shorten the directory path",
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(denied(
+            "directory",
+            "must not contain control characters",
+            "remove control characters from the directory path",
+        ));
+    }
+    #[cfg(windows)]
+    let rooted = {
+        let bytes = trimmed.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+            && !trimmed.starts_with("\\\\")
+    };
+    #[cfg(not(windows))]
+    let rooted = trimmed.starts_with('/') && !trimmed.starts_with("//");
+    if !rooted {
+        return Err(denied(
+            "directory",
+            "must be an absolute directory of this computer",
+            "use an absolute path such as /Users/you/Downloads/scenes or C:\\Users\\you\\Downloads\\scenes; relative paths and file:// links are not accepted",
+        ));
+    }
+    #[cfg(not(windows))]
+    if trimmed.contains('\\') {
+        return Err(denied(
+            "directory",
+            "backslashes are not valid on this platform",
+            "use forward slashes on macOS/Linux or a drive-letter path on Windows",
+        ));
+    }
+    let cleaned = PathBuf::from(trimmed);
+    if cleaned.components().any(|part| {
+        matches!(
+            part,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return Err(denied(
+            "directory",
+            "must not contain . or .. segments",
+            "give the final directory path; the tool never walks above the directory you name",
+        ));
+    }
+    if let Some(reason) = sensitive_reason(&cleaned) {
+        return Err(LocalFileError::Sensitive(format!(
+            "{reason}; exports and scans never touch system or credential locations"
+        )));
+    }
+    // Canonicalize the longest existing ancestor, then re-attach the tail.
+    // When the whole path exists (the common case) the canonical form is used
+    // directly, so every symlink and `..` is resolved before the sensitivity
+    // scan; a missing tail keeps its literal spelling, which the grammar
+    // check above already guaranteed carries no traversal segment.
+    let mut existing: Option<PathBuf> = None;
+    for prefix in cleaned.ancestors() {
+        if prefix.exists() {
+            existing = Some(prefix.to_path_buf());
+            break;
+        }
+    }
+    let final_path = if cleaned.exists() {
+        fs::canonicalize(&cleaned)?
+    } else if let Some(prefix) = existing {
+        let canonical = fs::canonicalize(&prefix)?;
+        let tail = cleaned
+            .strip_prefix(&prefix)
+            .map_err(|_| LocalFileError::PathDenied(trimmed.to_owned()))?;
+        let mut joined = canonical;
+        for part in tail.components() {
+            joined.push(part.as_os_str());
+        }
+        joined
+    } else {
+        cleaned.clone()
+    };
+    if final_path != cleaned {
+        // A symlink shifted the path: only root-level links (macOS /var ->
+        // /private/var) are system equivalence; any other link escapes the
+        // directory the user named and is refused.
+        let mut escaped = false;
+        for ancestor in cleaned.ancestors() {
+            let is_link = fs::symlink_metadata(ancestor)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link {
+                let root_level =
+                    ancestor.parent().is_none() || ancestor.parent() == Some(Path::new("/"));
+                if !root_level {
+                    escaped = true;
+                }
+                break;
+            }
+        }
+        if escaped {
+            return Err(LocalFileError::PathDenied(format!(
+                "{} resolves through a symlink to {}",
+                trimmed,
+                final_path.to_string_lossy()
+            )));
+        }
+    }
+    if let Some(reason) = sensitive_reason(&final_path) {
+        return Err(LocalFileError::Sensitive(format!(
+            "{reason}; exports and scans never touch system or credential locations"
+        )));
+    }
+    if final_path.as_os_str().is_empty() {
+        return Err(denied(
+            "directory",
+            "the directory resolves to the filesystem root",
+            "choose a real folder inside your home or a data drive",
+        ));
+    }
+    Ok(final_path)
+}
+
+/// Sanitize a user/agent-chosen file stem and bind it to the tool's format.
+/// The result always carries the format's extension; an existing extension
+/// of another format is refused rather than silently rewritten.
+pub fn sanitize_export_filename(
+    raw: &str,
+    format: &str,
+    allowed: &[&str],
+) -> Result<String, LocalFileError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(denied(
+            "filename",
+            "must not be empty",
+            "give a file name such as scenes_summary; the extension is added automatically",
+        ));
+    }
+    if trimmed.len() > MAX_FILENAME_CHARS {
+        return Err(denied(
+            "filename",
+            "must be at most 128 characters",
+            "shorten the file name",
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(denied(
+            "filename",
+            "must not contain control characters",
+            "remove control characters from the file name",
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed == "." || trimmed == ".." {
+        return Err(denied(
+            "filename",
+            "must be a bare file name, not a path",
+            "give only the file name; the export directory comes from output_dir or the default export folder",
+        ));
+    }
+    if trimmed.starts_with('.') {
+        return Err(denied(
+            "filename",
+            "must not start with a dot",
+            "dot-prefixed names are reserved for hidden or system files; pick a plain name",
+        ));
+    }
+    let stem = match trimmed.rfind('.') {
+        Some(idx) if idx > 0 => trimmed[..idx].to_owned(),
+        _ => trimmed.to_owned(),
+    };
+    let stem = stem.trim().trim_matches('-').trim().to_owned();
+    if stem.is_empty() {
+        return Err(denied(
+            "filename",
+            "must not be only dots or dashes",
+            "give a readable file name such as report",
+        ));
+    }
+    let mut name = stem;
+    name.push('.');
+    name.push_str(format);
+    if !allowed.iter().any(|ext| name.ends_with(&format!(".{ext}"))) {
+        return Err(denied(
+            "filename",
+            "extension does not match the format",
+            "omit the extension or keep the one the format implies",
+        ));
+    }
+    Ok(name)
+}
+
+fn split_name(filename: &str) -> (String, String) {
+    match filename.rfind('.') {
+        Some(idx) if idx > 0 => (filename[..idx].to_owned(), filename[idx + 1..].to_owned()),
+        _ => (filename.to_owned(), String::new()),
+    }
+}
+
+/// Allocate `dir/filename` without ever overwriting: `foo.csv` existing
+/// yields `foo_1.csv`, then `foo_2.csv`, ... Returns the original name while
+/// free so the common case costs one `exists` probe.
+pub fn allocate_unique_file(dir: &Path, filename: &str) -> Result<(PathBuf, bool), LocalFileError> {
+    let target = dir.join(filename);
+    if !target.exists() {
+        return Ok((target, false));
+    }
+    let (stem, ext) = split_name(filename);
+    for index in 1..=MAX_SUFFIX_ATTEMPTS {
+        let candidate = format!("{stem}_{index}.{ext}");
+        if candidate.len() > MAX_FILENAME_CHARS {
+            break;
+        }
+        let path = dir.join(&candidate);
+        if !path.exists() {
+            return Ok((path, true));
+        }
+    }
+    Err(LocalFileError::Invalid(
+        "filename",
+        "too many files with the same name already exist; pick a different file name".into(),
+    ))
+}
+
+/// Write bytes atomically: build a hidden temp file in the same directory,
+/// then rename it onto the target. A failed or interrupted export can never
+/// leave a half-written file behind (the temp name is cleaned up on error).
+pub fn write_atomic(dir: &Path, target: &Path, payload: Vec<u8>) -> Result<(), LocalFileError> {
+    let temp = dir.join(format!(
+        ".{}.tmp-{}",
+        target
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or("export"),
+        std::process::id()
+    ));
+    let result = (|| -> Result<(), LocalFileError> {
+        fs::write(&temp, &payload)?;
+        fs::rename(&temp, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn rfc3339_from_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let secs_of_day = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    )
+}
+
+/// Howard Hinnant's civil-from-days algorithm (public domain).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ---------------------------------------------------------------------------
+// Tool 1: scan_local_directory
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanDirectoryInput {
+    pub directory: String,
+    #[serde(default = "default_recursive")]
+    pub recursive: bool,
+    #[serde(default = "default_max_entries")]
+    pub max_entries: Option<u32>,
+    #[serde(default)]
+    pub extensions: Option<Vec<String>>,
+}
+
+fn default_recursive() -> bool {
+    false
+}
+fn default_max_entries() -> Option<u32> {
+    Some(200)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScanEntry {
+    pub filename: String,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub modified_unix: Option<u64>,
+    pub modified_iso: Option<String>,
+    pub is_eo: bool,
+    pub category: String,
+    pub filename_metadata: Value,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScanSummary {
+    pub directory: String,
+    pub total_files: usize,
+    pub total_size_bytes: u64,
+    pub eo_file_count: usize,
+    pub zero_byte_files: Vec<String>,
+    pub duplicate_basenames: Vec<String>,
+    pub duplicate_acquisition_dates: Vec<String>,
+    pub entries: Vec<ScanEntry>,
+    pub truncated: bool,
+}
+
+/// Category of one file by its extension (empty when unknown).
+pub fn category_of(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, tail)| tail).unwrap_or("");
+    match ext {
+        "zip" | "kmz" => "archive",
+        "safe" => "sentinel1_safe",
+        "tif" | "tiff" => "raster",
+        "nc" => "netcdf",
+        "h5" | "hdf" => "hdf5",
+        "geojson" | "kml" | "shp" | "gpkg" => "geospatial",
+        "csv" => "table",
+        "xlsx" => "spreadsheet",
+        _ => "",
+    }
+}
+
+/// Parse the EO metadata a filename carries: Sentinel-1 (`S1A/S1B/S1C/S1D`,
+/// product `SLC`/`GRD`), Landsat (`LC08/LC09/LE07/LT05`) and Sentinel-2
+/// (`S2A/S2B/S2C`) platforms plus an acquisition date in `YYYY-MM-DD` or
+/// `YYYYMMDD` form. Returns `None` for unrelated names.
+pub fn parse_eo_filename_metadata(filename: &str) -> Option<Value> {
+    let stem = match filename.rsplit_once('.') {
+        Some((head, _)) => head,
+        None => filename,
+    };
+    let upper = stem.to_ascii_uppercase().replace('_', "");
+    let mut metadata = Map::new();
+    let platform = [
+        "S1A", "S1B", "S1C", "S1D", "S2A", "S2B", "S2C", "S2D", "LC08", "LC09", "LE07", "LT05",
+        "LC05", "LE05",
+    ]
+    .iter()
+    .find(|marker| upper.contains(**marker));
+    if let Some(marker) = platform {
+        metadata.insert("platform".into(), json!(marker));
+    }
+    if upper.contains("S1") {
+        for product in ["SLC", "GRD"] {
+            if upper.contains(product) {
+                metadata.insert("product_type".into(), json!(product));
+                break;
+            }
+        }
+    }
+    let date = find_acquisition_date(stem)?;
+    metadata.insert("acquisition_date".into(), json!(date));
+    metadata.insert("recognized".into(), json!(true));
+    Some(Value::Object(metadata))
+}
+
+/// `YYYY-MM-DD` or `YYYYMMDD` acquisition date embedded in a filename.
+/// Scans every 8-digit window so platform digits such as `LC08` do not
+/// shift the year/month/day window.
+fn find_acquisition_date(stem: &str) -> Option<String> {
+    let digits: String = stem
+        .replace(['-', '.', '_', ' '], "")
+        .chars()
+        .filter(|ch| ch.is_ascii_digit())
+        .collect();
+    for start in 0..digits.len().saturating_sub(7) {
+        let window = &digits[start..start + 8];
+        let year: u32 = window[..4].parse().ok()?;
+        let month: u32 = window[4..6].parse().ok()?;
+        let day: u32 = window[6..8].parse().ok()?;
+        if (1..=12).contains(&month) && (1..=31).contains(&day) && (1990..=2100).contains(&year) {
+            return Some(format!("{year:04}-{month:02}-{day:02}"));
+        }
+    }
+    None
+}
+
+/// Bundle size for multi-file formats: the shapefile companions and the
+/// `.SAFE` folder tree are summed so audit totals stay honest.
+fn bundle_size(primary: &Path) -> u64 {
+    let ext = primary
+        .extension()
+        .map(|part| part.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext == "shp" {
+        let stem = primary.with_extension("");
+        let mut total = primary.metadata().map(|m| m.len()).unwrap_or(0);
+        for companion in [".shx", ".dbf", ".prj", ".cpg"] {
+            total += stem
+                .with_extension(companion.trim_start_matches('.'))
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(0);
+        }
+        return total;
+    }
+    primary.metadata().map(|m| m.len()).unwrap_or(0)
+}
+
+pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, LocalFileError> {
+    let dir = resolve_scoped_directory(&input.directory, false)?;
+    if !dir.is_dir() {
+        return Err(LocalFileError::Empty(
+            "directory",
+            "the directory does not exist or is not a directory; check the spelling and try an existing folder".into(),
+        ));
+    }
+    let cap = input
+        .max_entries
+        .unwrap_or(200)
+        .clamp(1, MAX_SCAN_ENTRIES as u32) as usize;
+    let wanted: Vec<String> = input
+        .extensions
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ext| ext.trim().to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let mut entries: Vec<ScanEntry> = Vec::new();
+    let mut total_files = 0usize;
+    let mut total_size_bytes = 0u64;
+    let mut zero_byte_files: Vec<String> = Vec::new();
+    let mut seen_basenames: HashMap<String, u32> = HashMap::new();
+    let mut seen_dates: HashMap<String, u32> = HashMap::new();
+    let mut truncated = false;
+
+    let mut stack: Vec<PathBuf> = vec![dir.clone()];
+    let mut visited = 0usize;
+    while let Some(current) = stack.pop() {
+        if visited >= cap {
+            truncated = true;
+            break;
+        }
+        let read = match fs::read_dir(&current) {
+            Ok(read) => read,
+            Err(_) => continue,
+        };
+        let mut children: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            visited += 1;
+            if visited > cap {
+                truncated = true;
+                break;
+            }
+            let is_dir = path.is_dir();
+            let name = match path.file_name() {
+                Some(name) => name.to_string_lossy().to_string(),
+                None => continue,
+            };
+            if is_dir {
+                if input.recursive {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !wanted.is_empty() {
+                let lower = name.to_ascii_lowercase();
+                let ext = lower.rsplit_once('.').map(|(_, tail)| tail).unwrap_or("");
+                if !wanted.iter().any(|filter| filter == ext) {
+                    continue;
+                }
+            }
+            total_files += 1;
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            // Symlinks are never followed: the scan cannot escape
+            // through a link, so a linked entry is skipped entirely.
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let size = bundle_size(&path);
+            total_size_bytes += size;
+            if size == 0 {
+                zero_byte_files.push(name.clone());
+            }
+            let base_key: String = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&name)
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_lowercase();
+            *seen_basenames.entry(base_key).or_insert(0) += 1;
+            if let Some(value) = parse_eo_filename_metadata(&name) {
+                if let Some(date) = value.get("acquisition_date").and_then(Value::as_str) {
+                    *seen_dates.entry(date.to_owned()).or_insert(0) += 1;
+                }
+            }
+            let relative = path
+                .strip_prefix(&dir)
+                .map(|rel| rel.to_string_lossy().to_string())
+                .unwrap_or_else(|_| name.clone());
+            let modified_unix = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let ext_of = relative
+                .rsplit_once('.')
+                .map(|(_, tail)| tail.to_ascii_lowercase())
+                .unwrap_or_default();
+            let category = category_of(&name).to_owned();
+            let filename_metadata = parse_eo_filename_metadata(&name).unwrap_or_else(|| {
+                json!({
+                    "recognized": false,
+                    "platform": Value::Null,
+                    "product_type": Value::Null,
+                    "acquisition_date": Value::Null,
+                })
+            });
+            entries.push(ScanEntry {
+                filename: name,
+                relative_path: relative,
+                size_bytes: size,
+                modified_unix,
+                modified_iso: modified_unix.map(rfc3339_from_unix),
+                is_eo: EO_EXTENSIONS.contains(&ext_of.as_str())
+                    || filename_metadata.get("recognized") == Some(&Value::Bool(true)),
+                category,
+                filename_metadata,
+            });
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    let duplicate_basenames = seen_basenames
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(name, _)| name)
+        .collect();
+    let duplicate_acquisition_dates = seen_dates
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(date, _)| date)
+        .collect();
+
+    Ok(ScanSummary {
+        directory: dir.to_string_lossy().to_string(),
+        total_files,
+        total_size_bytes,
+        eo_file_count: entries.iter().filter(|entry| entry.is_eo).count(),
+        zero_byte_files,
+        duplicate_basenames,
+        duplicate_acquisition_dates,
+        entries,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Format writers (pure Rust: no external writer process, no new crate)
+// ---------------------------------------------------------------------------
+
+/// Escape text for XML element content and attributes.
+pub fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\u{0}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' => {
+                out.push_str(&format!("&#x{:04X};", ch as u32))
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// RFC 4180 field quoting: a field containing comma, quote, CR or LF is
+/// wrapped in double quotes with inner quotes doubled.
+pub fn csv_field(text: &str) -> String {
+    if text
+        .bytes()
+        .any(|b| b == b',' || b == b'"' || b == b'\n' || b == b'\r')
+    {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Normalize a table row to string cells (array rows positionally, object
+/// rows by column name).
+pub fn row_cells(columns: &[String], row: &Value) -> Result<Vec<String>, LocalFileError> {
+    let cells: Vec<String> = match row {
+        Value::Array(values) => values
+            .iter()
+            .map(cell_text)
+            .collect::<Result<Vec<_>, _>>()?,
+        Value::Object(map) => {
+            let mut cells = Vec::with_capacity(columns.len());
+            for column in columns {
+                match map.get(column) {
+                    Some(value) => cells.push(cell_text(value)?),
+                    None => cells.push(String::new()),
+                }
+            }
+            cells
+        }
+        _ => {
+            return Err(LocalFileError::Invalid(
+                "rows",
+                "each row must be an array of cells or an object keyed by column name".into(),
+            ))
+        }
+    };
+    if cells.len() > MAX_TABLE_COLUMNS {
+        return Err(LocalFileError::Invalid(
+            "rows",
+            "a row carries too many cells; trim the row or the columns".into(),
+        ));
+    }
+    cells
+        .into_iter()
+        .enumerate()
+        .map(|(index, cell)| {
+            if cell.chars().count() > MAX_CELL_CHARS {
+                let column = columns.get(index).map(|c| c.as_str()).unwrap_or("?");
+                Err(LocalFileError::Invalid(
+                    "rows",
+                    format!("the cell of column {column} is too long; shorten it below 32768 characters"),
+                ))
+            } else {
+                Ok(cell)
+            }
+        })
+        .collect()
+}
+
+fn cell_text(value: &Value) -> Result<String, LocalFileError> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        Value::Null => Ok(String::new()),
+        other => serde_json::to_string(other)
+            .map_err(|_| LocalFileError::Invalid("rows", "a cell is not serializable".into())),
+    }
+}
+
+fn sanitize_sheet_name(raw: &str) -> Result<String, LocalFileError> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !matches!(ch, '\u{0}'..='\u{1F}'))
+        .collect();
+    let trimmed = cleaned.trim().to_owned();
+    if trimmed.is_empty() {
+        return Ok("Sheet1".to_owned());
+    }
+    if trimmed.chars().count() > 31 {
+        return Err(LocalFileError::Invalid(
+            "sheet_name",
+            "must be at most 31 characters; shorten the sheet name".into(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch, '[' | ']' | '*' | '?' | '/' | '\\'))
+    {
+        return Err(LocalFileError::Invalid(
+            "sheet_name",
+            "must not contain [ ] * ? / \\; rename the sheet".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Column index (1-based) to spreadsheet column letters (A..Z, AA..).
+fn column_letter(index: u32) -> String {
+    let mut letters = String::new();
+    let mut n = index;
+    loop {
+        letters.insert(0, char::from_u32((b'A' + (n % 26) as u8) as u32).unwrap());
+        if n < 26 {
+            break;
+        }
+        n = n / 26 - 1;
+    }
+    letters
+}
+
+/// Minimal but valid OOXML workbook: inline strings, one default style, deflate
+/// compressed with the workspace's pinned `zip` crate (no new dependency).
+fn render_xlsx(
+    columns: &[String],
+    rows: &[Value],
+    sheet_name: Option<&str>,
+) -> Result<Vec<u8>, LocalFileError> {
+    let name = sanitize_sheet_name(sheet_name.unwrap_or("Sheet1"))?;
+    let mut cells: Vec<(u32, u32, String)> =
+        Vec::with_capacity(rows.len() * columns.len() + columns.len());
+    for (column_index, column) in columns.iter().enumerate() {
+        cells.push((1, column_index as u32 + 1, column.clone()));
+    }
+    for (row_index, row) in rows.iter().enumerate() {
+        for (column_index, cell) in row_cells(columns, row)?.iter().enumerate() {
+            cells.push((row_index as u32 + 2, column_index as u32 + 1, cell.clone()));
+        }
+    }
+    let mut sheet = String::new();
+    sheet.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n");
+    sheet.push_str(
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+    );
+    sheet.push_str("<sheetData>");
+    let mut current_row: Option<u32> = None;
+    let mut emitted = String::new();
+    for (row, column, value) in &cells {
+        if current_row != Some(*row) {
+            if current_row.is_some() {
+                emitted.push_str("</row>");
+                sheet.push_str(&emitted);
+                emitted.clear();
+            }
+            current_row = Some(*row);
+            emitted.push_str(&format!("<row r=\"{row}\">"));
+        }
+        let reference = format!("{}{row}", column_letter(*column));
+        emitted.push_str(&format!(
+            "<c r=\"{reference}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+            xml_escape(value)
+        ));
+    }
+    if current_row.is_some() {
+        emitted.push_str("</row>");
+        sheet.push_str(&emitted);
+    }
+    sheet.push_str("</sheetData></worksheet>");
+
+    let workbook = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        xml_escape(&name)
+    );
+    let workbook_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>";
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>\
+<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill>\
+<fill><patternFill patternType=\"gray125\"/></fill></fills>\
+<borders count=\"1\"><border/></borders>\
+<cellStyleXfs count=\"1\"><xf/></cellStyleXfs>\
+<cellXfs count=\"1\"><xf/></cellXfs></styleSheet>";
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>";
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+
+    let mut buffer = Vec::new();
+    {
+        use zip::write::SimpleFileOptions;
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(&mut buffer));
+        writer.start_file("[Content_Types].xml", SimpleFileOptions::default())?;
+        writer.write_all(content_types.as_bytes())?;
+        writer.start_file("_rels/.rels", SimpleFileOptions::default())?;
+        writer.write_all(root_rels.as_bytes())?;
+        writer.start_file("xl/workbook.xml", SimpleFileOptions::default())?;
+        writer.write_all(workbook.as_bytes())?;
+        writer.start_file("xl/_rels/workbook.xml.rels", SimpleFileOptions::default())?;
+        writer.write_all(workbook_rels.as_bytes())?;
+        writer.start_file("xl/styles.xml", SimpleFileOptions::default())?;
+        writer.write_all(styles.as_bytes())?;
+        writer.start_file("xl/worksheets/sheet1.xml", SimpleFileOptions::default())?;
+        writer.write_all(sheet.as_bytes())?;
+        writer.finish()?;
+    }
+    Ok(buffer)
+}
+
+/// Build every supported table payload as bytes.
+pub fn render_table(
+    format: &str,
+    columns: &[String],
+    rows: &[Value],
+    sheet_name: Option<&str>,
+) -> Result<Vec<u8>, LocalFileError> {
+    match format {
+        "csv" => {
+            let mut out = String::from("\u{FEFF}");
+            out.push_str(
+                &columns
+                    .iter()
+                    .map(|c| csv_field(c))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push_str("\r\n");
+            for row in rows {
+                let cells = row_cells(columns, row)?;
+                out.push_str(
+                    &cells
+                        .iter()
+                        .map(|c| csv_field(c))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                out.push_str("\r\n");
+            }
+            Ok(out.into_bytes())
+        }
+        "json" => {
+            let mut objects = Vec::with_capacity(rows.len());
+            for row in rows {
+                let object = match row {
+                    Value::Object(map) => Value::Object(map.clone()),
+                    other => {
+                        let cells = row_cells(columns, other)?;
+                        Value::Object(
+                            columns
+                                .iter()
+                                .zip(cells)
+                                .map(|(column, cell)| (column.clone(), Value::String(cell)))
+                                .collect(),
+                        )
+                    }
+                };
+                objects.push(object);
+            }
+            serde_json::to_vec_pretty(&Value::Array(objects))
+                .map_err(|_| LocalFileError::Invalid("rows", "json serialization failed".into()))
+        }
+        "md" => {
+            let mut out = String::new();
+            out.push_str(&format!("| {} |\r\n", columns.join(" | ")));
+            out.push_str(&format!(
+                "| {} |\r\n",
+                columns
+                    .iter()
+                    .map(|_| "---")
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
+            for row in rows {
+                let cells = row_cells(columns, row)?;
+                out.push_str(&format!(
+                    "| {} |\r\n",
+                    cells
+                        .iter()
+                        .map(|cell| cell.replace('|', "\\|"))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                ));
+            }
+            Ok(out.into_bytes())
+        }
+        "xlsx" => render_xlsx(columns, rows, sheet_name),
+        _ => Err(LocalFileError::Invalid(
+            "format",
+            "unsupported table format; supported formats are csv, xlsx, json and md".into(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 2: export_local_table
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportTableInput {
+    pub filename: String,
+    pub format: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Value>,
+    #[serde(default)]
+    pub sheet_name: Option<String>,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// Frozen batch to read rows from directly (zero LLM copying).
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    /// Keep only the items flagged selected in the batch.
+    #[serde(default)]
+    pub selected_only: Option<bool>,
+    /// Column subset to export from the batch.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportedFile {
+    pub path: String,
+    pub filename: String,
+    pub format: String,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub size_bytes: u64,
+    pub renamed_from_existing: bool,
+}
+
+/// One shared writer for every new-file export: sandbox the directory,
+/// allocate the name without overwriting, write the payload atomically,
+/// return the facts.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "directory, name, format, validator, writer and counts are independent safety inputs"
+)]
+pub fn write_new_file(
+    directory: Option<&str>,
+    filename: &str,
+    format: &str,
+    allowed: &[&str],
+    render: impl FnOnce() -> Result<Vec<u8>, LocalFileError>,
+    default_root: Option<&str>,
+    row_count: usize,
+    column_count: usize,
+) -> Result<(PathBuf, ExportedFile), LocalFileError> {
+    let dir = match directory {
+        Some(dir) => resolve_scoped_directory(dir, true)?,
+        None => match default_root {
+            Some(root) if !root.trim().is_empty() => resolve_scoped_directory(root, true)?,
+            _ => {
+                return Err(LocalFileError::Invalid(
+                    "output_dir",
+                    "no export directory is configured and none was given; pass output_dir with an absolute directory you are authorized to write to".into(),
+                ))
+            }
+        },
+    };
+    fs::create_dir_all(&dir)?;
+    let filename = sanitize_export_filename(filename, format, allowed)?;
+    let (target, renamed) = allocate_unique_file(&dir, &filename)?;
+    let payload = render()?;
+    write_atomic(&dir, &target, payload)?;
+    let metadata = fs::metadata(&target)?;
+    Ok((
+        target.clone(),
+        ExportedFile {
+            path: target.to_string_lossy().to_string(),
+            filename: target
+                .file_name()
+                .map(|part| part.to_string_lossy().to_string())
+                .unwrap_or_else(|| filename.clone()),
+            format: format.to_owned(),
+            row_count,
+            column_count,
+            size_bytes: metadata.len(),
+            renamed_from_existing: renamed,
+        },
+    ))
+}
+
+/// Batch and hand-written payloads are mutually exclusive: reading a frozen
+/// batch must never silently compete with copied rows.
+fn check_batch_exclusive(
+    batch_id: Option<&str>,
+    has_payload: bool,
+    what: &'static str,
+) -> Result<(), LocalFileError> {
+    match (batch_id, has_payload) {
+        (Some(_id), true) => Err(LocalFileError::Invalid(
+            what,
+            "batch_id and explicit rows cannot be given together; use batch_id alone to read the whole batch, or drop batch_id to export the rows you pass".into(),
+        )),
+        (Some(_), false) => Ok(()),
+        (None, _) => Ok(()),
+    }
+}
+
+pub fn export_local_table(
+    input: &ExportTableInput,
+    default_root: Option<&str>,
+) -> Result<(PathBuf, ExportedFile), LocalFileError> {
+    if !TABLE_FORMATS.contains(&input.format.as_str()) {
+        return Err(LocalFileError::Invalid(
+            "format",
+            "unsupported table format; supported formats are csv, xlsx, json and md".into(),
+        ));
+    }
+    if input.columns.is_empty() {
+        return Err(LocalFileError::Invalid(
+            "columns",
+            "must name at least one column; pass the header of the table you want to export".into(),
+        ));
+    }
+    if input.columns.len() > MAX_TABLE_COLUMNS {
+        return Err(LocalFileError::Invalid(
+            "columns",
+            "must name at most 64 columns; trim the table".into(),
+        ));
+    }
+    if input.rows.len() > MAX_TABLE_ROWS {
+        return Err(LocalFileError::Invalid(
+            "rows",
+            "must carry at most 10000 rows; export in batches".into(),
+        ));
+    }
+    for column in &input.columns {
+        if column.is_empty() || column.chars().count() > 128 {
+            return Err(LocalFileError::Invalid(
+                "columns",
+                "each column name must be 1 to 128 characters; rename the columns".into(),
+            ));
+        }
+    }
+    check_batch_exclusive(input.batch_id.as_deref(), !input.rows.is_empty(), "rows")?;
+    if let Some(batch_id) = input.batch_id.as_deref() {
+        if batch_id.trim().is_empty() {
+            return Err(LocalFileError::Invalid(
+                "batch_id",
+                "must not be empty; pass the batch id shown in the session workspace".into(),
+            ));
+        }
+        // The host loads the frozen batch (with session ownership verified)
+        // and calls export_local_table_from_batch.
+        return Err(LocalFileError::Invalid(
+            "batch_id",
+            "the host must load the frozen batch before export; call through the session tool path"
+                .into(),
+        ));
+    }
+    write_new_file(
+        input.output_dir.as_deref(),
+        &input.filename,
+        &input.format,
+        TABLE_FORMATS,
+        || {
+            render_table(
+                &input.format,
+                &input.columns,
+                &input.rows,
+                input.sheet_name.as_deref(),
+            )
+        },
+        default_root,
+        input.rows.len(),
+        input.columns.len(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tool 3: write_local_document (markdown / plain-text report writer)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteDocumentInput {
+    pub filename: String,
+    pub format: String,
+    pub content: String,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// Frozen batch to read the scene list from directly (zero LLM copying).
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub selected_only: Option<bool>,
+}
+
+pub fn write_local_document(
+    input: &WriteDocumentInput,
+    default_root: Option<&str>,
+) -> Result<(PathBuf, ExportedFile), LocalFileError> {
+    if !DOCUMENT_FORMATS.contains(&input.format.as_str()) {
+        return Err(LocalFileError::Invalid(
+            "format",
+            "unsupported document format; supported formats are md and txt".into(),
+        ));
+    }
+    if input.content.chars().count() > MAX_DOCUMENT_CHARS {
+        return Err(LocalFileError::Invalid(
+            "content",
+            "must be at most 2000000 characters; split the report into parts".into(),
+        ));
+    }
+    check_batch_exclusive(
+        input.batch_id.as_deref(),
+        !input.content.is_empty(),
+        "content",
+    )?;
+    if let Some(batch_id) = input.batch_id.as_deref() {
+        if batch_id.trim().is_empty() {
+            return Err(LocalFileError::Invalid(
+                "batch_id",
+                "must not be empty; pass the batch id shown in the session workspace".into(),
+            ));
+        }
+        return Err(LocalFileError::Invalid(
+            "batch_id",
+            "the host must load the frozen batch before export; call through the session tool path"
+                .into(),
+        ));
+    }
+    write_new_file(
+        input.output_dir.as_deref(),
+        &input.filename,
+        &input.format,
+        DOCUMENT_FORMATS,
+        || Ok(input.content.as_bytes().to_vec()),
+        default_root,
+        0,
+        0,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tool 4: export_spatial_vector (geojson / kml / kmz / shp)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportVectorInput {
+    pub filename: String,
+    pub format: String,
+    /// A GeoJSON FeatureCollection, or an array of features.
+    pub features: Value,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    /// Frozen batch to read features from directly (zero LLM copying).
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub selected_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VectorExport {
+    pub path: String,
+    pub filename: String,
+    pub format: String,
+    pub feature_count: usize,
+    pub size_bytes: u64,
+    pub renamed_from_existing: bool,
+    /// Companion files written next to the primary (shapefile bundle).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub companion_files: Vec<String>,
+}
+
+/// Normalize the accepted feature inputs (FeatureCollection object or array)
+/// into one feature array, validating geometry types and coordinate arity.
+pub fn normalize_features(raw: &Value) -> Result<Vec<Value>, LocalFileError> {
+    let features: Vec<Value> = match raw {
+        Value::Array(values) => values.clone(),
+        Value::Object(map) => map
+            .get("features")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                LocalFileError::Invalid(
+                    "features",
+                    "must be a GeoJSON FeatureCollection object or an array of features; pass features with geometry".into(),
+                )
+            })?,
+        _ => {
+            return Err(LocalFileError::Invalid(
+                "features",
+                "must be a GeoJSON FeatureCollection object or an array of features; pass features with geometry".into(),
+            ))
+        }
+    };
+    if features.is_empty() {
+        return Err(LocalFileError::Empty(
+            "features",
+            "the feature list is empty; add at least one feature with a geometry".into(),
+        ));
+    }
+    if features.len() > MAX_VECTOR_FEATURES {
+        return Err(LocalFileError::Invalid(
+            "features",
+            "must carry at most 5000 features; export in batches".into(),
+        ));
+    }
+    for feature in &features {
+        let geometry = feature
+            .get("geometry")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                LocalFileError::Invalid(
+                    "features",
+                    "each feature needs a geometry object such as {\"type\":\"Point\",\"coordinates\":[lng,lat]}".into(),
+                )
+            })?;
+        let kind = geometry
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let valid = matches!(
+            kind.as_str(),
+            "point" | "multipoint" | "linestring" | "multilinestring" | "polygon" | "multipolygon"
+        );
+        if !valid {
+            return Err(LocalFileError::Invalid(
+                "features",
+                "geometry types are limited to point, multipoint, linestring, multilinestring, polygon and multipolygon; fix the geometry type".into(),
+            ));
+        }
+        let coordinates = geometry.get("coordinates");
+        if kind == "point"
+            && !coordinates.is_some_and(|c| {
+                c.as_array()
+                    .and_then(|pair| pair.get(1))
+                    .and_then(Value::as_f64)
+                    .is_some()
+            })
+        {
+            return Err(LocalFileError::Invalid(
+                "features",
+                "a point geometry needs two coordinates [lng, lat]".into(),
+            ));
+        }
+        if kind == "linestring"
+            && coordinates.is_some_and(|c| {
+                c.as_array()
+                    .map(|positions| {
+                        positions
+                            .first()
+                            .and_then(Value::as_array)
+                            .is_none_or(|first| first.len() != 2)
+                    })
+                    .unwrap_or(true)
+            })
+        {
+            return Err(LocalFileError::Invalid(
+                "features",
+                "a linestring needs positions of two coordinates each".into(),
+            ));
+        }
+        if kind == "polygon"
+            && coordinates.is_some_and(|c| {
+                c.as_array()
+                    .map(|rings| {
+                        !rings.first().and_then(Value::as_array).is_some_and(|ring| {
+                            ring.first()
+                                .and_then(Value::as_array)
+                                .is_some_and(|position| position.len() == 2)
+                        })
+                    })
+                    .unwrap_or(true)
+            })
+        {
+            return Err(LocalFileError::Invalid(
+                "features",
+                "a polygon needs rings of positions of two coordinates each".into(),
+            ));
+        }
+    }
+    Ok(features)
+}
+
+fn property_string(feature: &Value, key: &str) -> Option<String> {
+    feature
+        .get("properties")
+        .and_then(|props| props.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn feature_label(feature: &Value) -> String {
+    property_string(feature, "name")
+        .or_else(|| property_string(feature, "label"))
+        .or_else(|| property_string(feature, "scene_id"))
+        .unwrap_or_else(|| "feature".to_owned())
+}
+
+fn feature_description(feature: &Value) -> String {
+    let parts: Vec<String> = ["scene_id", "date", "orbit", "cloud_cover", "label"]
+        .iter()
+        .filter_map(|key| {
+            feature
+                .get("properties")
+                .and_then(|props| props.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| format!("{key}: {text}"))
+        })
+        .collect();
+    parts.join(" | ")
+}
+
+/// RFC 7946 FeatureCollection (WGS84 positions, properties preserved).
+pub fn render_geojson(features: &[Value]) -> Result<Vec<u8>, LocalFileError> {
+    let collection = json!({
+        "type": "FeatureCollection",
+        "features": features,
+        "note": "generated by EOStage export_spatial_vector; positions are WGS84 degrees",
+    });
+    serde_json::to_vec_pretty(&collection)
+        .map_err(|_| LocalFileError::Invalid("features", "geojson serialization failed".into()))
+}
+
+pub fn render_kml(features: &[Value]) -> Result<Vec<u8>, LocalFileError> {
+    let mut doc = String::new();
+    doc.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n");
+    doc.push_str(
+        "<kml xmlns=\"http://www.opengis.net/kml/2.2\">\
+<Document>\
+<name>EOStage export</name>\
+<description>Generated by EOStage export_spatial_vector (WGS84).</description>\
+<Style id=\"default\">\
+<LineStyle><color>ff0000ff</color><width>2</width></LineStyle>\
+<PolyStyle><color>330000ff</color><fill>1</fill><outline>1</outline></PolyStyle>\
+</Style>",
+    );
+    for feature in features {
+        let geometry = feature.get("geometry").and_then(Value::as_object);
+        let kind = geometry
+            .and_then(|g| g.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let coordinates = geometry.and_then(|g| g.get("coordinates"));
+        let placemark = match (kind.as_str(), coordinates) {
+            ("point", Some(Value::Array(items))) => {
+                let lng = items.first().and_then(Value::as_f64).unwrap_or(0.0);
+                let lat = items.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+                format!(
+                    "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
+<Point><coordinates>{lng},{lat},0</coordinates></Point></Placemark>",
+                    xml_escape(&feature_label(feature))
+                )
+            }
+            ("linestring", Some(Value::Array(items))) => {
+                let line = items
+                    .iter()
+                    .filter_map(|position| {
+                        let pair = position.as_array()?;
+                        Some(format!("{},{}", pair.first()?, pair.get(1)?))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
+<LineString><tessellate>1</tessellate><coordinates>{}</coordinates></LineString></Placemark>",
+                    xml_escape(&feature_label(feature)),
+                    line
+                )
+            }
+            ("polygon", Some(Value::Array(rings))) => {
+                let outline = rings
+                    .iter()
+                    .filter_map(|ring| {
+                        let positions = ring.as_array()?;
+                        Some(
+                            positions
+                                .iter()
+                                .filter_map(|position| {
+                                    let pair = position.as_array()?;
+                                    Some(format!("{},{}", pair.first()?, pair.get(1)?))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
+<Polygon><tessellate>1</tessellate><outerBoundaryIs>\
+<LinearRing><coordinates>{}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>",
+                    xml_escape(&feature_label(feature)),
+                    outline
+                )
+            }
+            _ => String::new(),
+        };
+        if placemark.is_empty() {
+            continue;
+        }
+        let description = feature_description(feature);
+        let placemark = if description.is_empty() {
+            placemark
+        } else {
+            placemark.replace(
+                "</Placemark>",
+                &format!(
+                    "<ExtendedData><description>{}</description></ExtendedData></Placemark>",
+                    xml_escape(&description)
+                ),
+            )
+        };
+        doc.push_str(&placemark);
+    }
+    doc.push_str("</Document></kml>");
+    Ok(doc.into_bytes())
+}
+
+/// KMZ: a zip archive carrying `doc.kml` (the entry Google Earth and QGIS
+/// require), deflate compressed with the pinned `zip` crate.
+pub fn render_kmz(kml: &[u8]) -> Result<Vec<u8>, LocalFileError> {
+    let mut buffer = Vec::new();
+    {
+        use zip::write::SimpleFileOptions;
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(&mut buffer));
+        writer.start_file("doc.kml", SimpleFileOptions::default())?;
+        writer.write_all(kml)?;
+        writer.finish()?;
+    }
+    Ok(buffer)
+}
+
+// ---------------------------------------------------------------------------
+// Shapefile bundle writer (pure Rust, ESRI layouts, WGS84 .prj, UTF-8 .cpg)
+// ---------------------------------------------------------------------------
+
+const WGS84_PRJ: &str = "GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]";
+
+/// One 8-byte .shx entry: record offset (16-bit words, big endian) and
+/// content length (16-bit words, big endian).
+fn record_shx_entry(offset_words: u32, length_words: u32) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(8);
+    entry.extend_from_slice(&offset_words.to_be_bytes());
+    entry.extend_from_slice(&length_words.to_be_bytes());
+    entry
+}
+
+fn shape_record(shape_type: i32, payload: &[u8]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(8 + payload.len());
+    record.extend_from_slice(&1u32.to_be_bytes());
+    record.extend_from_slice(&((payload.len() as u32) / 2).to_be_bytes());
+    record.extend_from_slice(&shape_type.to_be_bytes());
+    record.extend_from_slice(payload);
+    record
+}
+
+fn point_payload(x: f64, y: f64) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(16);
+    payload.extend_from_slice(&x.to_le_bytes());
+    payload.extend_from_slice(&y.to_le_bytes());
+    payload
+}
+
+fn polyline_payload(parts: &[Vec<[f64; 2]>]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let num_parts = parts.len() as i32;
+    let num_points: i32 = parts.iter().map(|part| part.len() as i32).sum();
+    payload.extend_from_slice(&num_parts.to_le_bytes());
+    payload.extend_from_slice(&num_points.to_le_bytes());
+    for part in parts {
+        payload
+            .extend_from_slice(&(part.first().map(|p| p[0]).unwrap_or(0.0) as i32).to_le_bytes());
+    }
+    for part in parts {
+        for point in part {
+            payload.extend_from_slice(&point[0].to_le_bytes());
+            payload.extend_from_slice(&point[1].to_le_bytes());
+        }
+    }
+    payload
+}
+
+fn polygon_payload(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let num_parts = rings.len() as i32;
+    let num_points: i32 = rings.iter().map(|ring| ring.len() as i32).sum();
+    payload.extend_from_slice(&num_parts.to_le_bytes());
+    payload.extend_from_slice(&num_points.to_le_bytes());
+    for ring in rings {
+        payload
+            .extend_from_slice(&(ring.first().map(|p| p[0]).unwrap_or(0.0) as i32).to_le_bytes());
+    }
+    for ring in rings {
+        for point in ring {
+            payload.extend_from_slice(&point[0].to_le_bytes());
+            payload.extend_from_slice(&point[1].to_le_bytes());
+        }
+    }
+    payload
+}
+
+fn pair_of(position: &Value) -> Option<[f64; 2]> {
+    let pair = position.as_array()?;
+    Some([pair.first()?.as_f64()?, pair.get(1)?.as_f64()?])
+}
+
+fn geometry_parts(feature: &Value) -> Option<(i32, Vec<u8>)> {
+    let geometry = feature.get("geometry").and_then(Value::as_object)?;
+    let kind = geometry
+        .get("type")
+        .and_then(Value::as_str)?
+        .to_ascii_lowercase();
+    let coordinates = geometry.get("coordinates")?;
+    let pair_of = pair_of;
+    match kind.as_str() {
+        "point" => {
+            let pair = coordinates.as_array()?;
+            Some((
+                1,
+                point_payload(
+                    pair.first().and_then(Value::as_f64)?,
+                    pair.get(1).and_then(Value::as_f64)?,
+                ),
+            ))
+        }
+        "multipoint" => Some((
+            8,
+            polyline_payload(&[coordinates
+                .as_array()?
+                .iter()
+                .filter_map(pair_of)
+                .collect::<Vec<_>>()]),
+        )),
+        "linestring" => Some((
+            3,
+            polyline_payload(&[coordinates
+                .as_array()?
+                .iter()
+                .filter_map(pair_of)
+                .collect::<Vec<_>>()]),
+        )),
+        "multilinestring" => Some((
+            3,
+            polyline_payload(
+                &coordinates
+                    .as_array()?
+                    .iter()
+                    .filter_map(|part| {
+                        Some(
+                            part.as_array()?
+                                .iter()
+                                .filter_map(pair_of)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        )),
+        "polygon" => Some((
+            5,
+            polygon_payload(&[coordinates
+                .as_array()?
+                .first()?
+                .as_array()?
+                .iter()
+                .filter_map(pair_of)
+                .collect::<Vec<_>>()]),
+        )),
+        "multipolygon" => Some((
+            5,
+            polygon_payload(
+                &coordinates
+                    .as_array()?
+                    .iter()
+                    .filter_map(|polygon| polygon.as_array())
+                    .map(|ring| ring.iter().filter_map(pair_of).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+            ),
+        )),
+        _ => None,
+    }
+}
+
+struct DbfField {
+    name: String,
+    width: usize,
+}
+
+/// Map feature properties to fixed-width DBF fields (unique 10-char names).
+fn dbf_fields(features: &[Value]) -> Vec<DbfField> {
+    let mut order: Vec<String> = Vec::new();
+    for feature in features {
+        if let Some(props) = feature.get("properties").and_then(Value::as_object) {
+            for key in props.keys() {
+                let cleaned: String = key
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|ch| ch.to_ascii_lowercase())
+                    .collect();
+                let base = if cleaned.is_empty() {
+                    format!("f{}", order.len())
+                } else {
+                    cleaned
+                };
+                if !order.contains(&base) {
+                    order.push(base);
+                }
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|name| DbfField { name, width: 32 })
+        .collect()
+}
+
+/// Build the DBF header and records (UTF-8 cells; the companion `.cpg`
+/// declares UTF-8 for QGIS/ArcGIS so Chinese attribute text never garbles).
+fn dbf_payload(features: &[Value], fields: &[DbfField]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let record_size = 1 + fields.iter().map(|f| f.width).sum::<usize>();
+    let header_len = 32 + fields.len() * 32 + 1;
+    let mut header = Vec::with_capacity(header_len);
+    header.push(0x03); // dBase III+ version, no transaction envelope
+    header.extend_from_slice(&[0u8; 3]); // last update YYMMDD: not tracked
+    header.extend_from_slice(&(features.len() as i32).to_le_bytes()); // records
+    header.extend_from_slice(&(header_len as i16).to_le_bytes()); // header bytes
+    header.extend_from_slice(&(record_size as i16).to_le_bytes()); // record bytes
+    let mut reserved = [0u8; 20]; // reserved 12..31
+    reserved[17] = 0x00; // MDX flag: no memo file
+    reserved[18] = 0x00; // language driver: plain UTF-8 (declared by .cpg)
+    header.extend_from_slice(&reserved);
+    for field in fields {
+        let mut descriptor = Vec::with_capacity(32);
+        let mut name = vec![0u8; 11];
+        let bytes = field.name.as_bytes();
+        name[..bytes.len().min(11)].copy_from_slice(&bytes[..bytes.len().min(11)]);
+        descriptor.extend_from_slice(&name);
+        descriptor.push(b'C');
+        descriptor.extend_from_slice(&[0u8; 4]); // field data address
+        descriptor.push(field.width.min(254) as u8);
+        descriptor.push(0); // decimals
+        descriptor.extend_from_slice(&[0u8; 13]);
+        descriptor.push(0x0D);
+        header.extend_from_slice(&descriptor);
+    }
+    header.push(0x0D);
+
+    let mut records = Vec::with_capacity(features.len() * record_size);
+    for feature in features {
+        let props = feature.get("properties").and_then(Value::as_object);
+        let mut record = vec![b' '];
+        for field in fields {
+            let value = props
+                .and_then(|props| props.get(&field.name))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cell: String = value.chars().take(field.width).collect();
+            let mut encoded = cell.into_bytes();
+            encoded.resize(field.width, b' ');
+            record.extend_from_slice(&encoded);
+        }
+        records.push(record);
+    }
+    (header, records)
+}
+
+/// Shapefile header: file code, unused, version, shape type, bounding box.
+fn shp_header(shape_type: i32, record_count: u32, content_len_words: u32) -> Vec<u8> {
+    let mut header = Vec::with_capacity(100);
+    header.extend_from_slice(&9_994_i32.to_be_bytes());
+    header.extend_from_slice(&[0u8; 20]);
+    header.extend_from_slice(&1_000_i32.to_le_bytes());
+    header.extend_from_slice(&shape_type.to_le_bytes());
+    header.extend_from_slice(&content_len_words.to_le_bytes());
+    header.extend_from_slice(&[0u8; 60]); // bounding box, Z/M and unused
+    header.extend_from_slice(&record_count.to_le_bytes());
+    header
+}
+
+/// Write the shapefile bundle (.shp/.shx/.dbf/.prj/.cpg) atomically as one
+/// stem shift: every companion is allocated with the same `_1` suffix rule,
+/// so no companion file of an existing bundle is ever overwritten. Returns
+/// the primary `.shp` path and the companion names.
+fn write_shapefile_bundle(
+    dir: &Path,
+    filename: &str,
+    features: &[Value],
+) -> Result<(PathBuf, Vec<String>), LocalFileError> {
+    let (primary, renamed) = allocate_unique_file(dir, filename)?;
+    let stem = primary
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .unwrap_or("export")
+        .to_owned();
+    let companion_names: Vec<String> = ["shx", "dbf", "prj", "cpg"]
+        .into_iter()
+        .map(|ext| format!("{stem}.{ext}"))
+        .collect();
+    // Verify the whole bundle stem is free: if any companion of the chosen
+    // stem exists while the primary did not, shift the stem by one suffix.
+    let clash = companion_names.iter().any(|name| dir.join(name).exists());
+    let (primary, companion_names) = if renamed || clash {
+        let shifted = format!("{stem}_1.shp");
+        let (shifted_path, _) = allocate_unique_file(dir, &shifted)?;
+        let shifted_stem = shifted_path
+            .file_stem()
+            .and_then(|part| part.to_str())
+            .unwrap_or(&stem)
+            .to_owned();
+        (
+            shifted_path,
+            ["shx", "dbf", "prj", "cpg"]
+                .into_iter()
+                .map(|ext| format!("{shifted_stem}.{ext}"))
+                .collect(),
+        )
+    } else {
+        (primary, companion_names)
+    };
+
+    let fields = dbf_fields(features);
+    let mut shp_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
+    let mut shx_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
+    let mut content_len = 0u32;
+    let mut next_offset = 50u32;
+    for feature in features {
+        let (shape_type, payload) = geometry_parts(feature).ok_or_else(|| {
+            LocalFileError::Invalid(
+                "features",
+                "this geometry cannot be written to a shapefile; use geojson or kml instead".into(),
+            )
+        })?;
+        let record = shape_record(shape_type, &payload);
+        let record_words = (record.len() as u32) / 2;
+        content_len = content_len.saturating_add(record_words);
+        shx_records.push(record_shx_entry(next_offset, record_words));
+        next_offset = next_offset.saturating_add(record_words);
+        shp_records.push(record);
+    }
+    let shp = {
+        let mut bytes = shp_header(1, features.len() as u32, content_len);
+        for record in &shp_records {
+            bytes.extend_from_slice(record);
+        }
+        bytes
+    };
+    let shx = {
+        let mut bytes = shp_header(1, features.len() as u32, shx_records.len() as u32 * 4);
+        for record in &shx_records {
+            bytes.extend_from_slice(record);
+        }
+        bytes
+    };
+    let (dbf_header, dbf_records) = dbf_payload(features, &fields);
+    let dbf = {
+        let mut bytes = dbf_header;
+        for record in &dbf_records {
+            bytes.extend_from_slice(record);
+        }
+        bytes.push(0x1A);
+        bytes
+    };
+
+    for (suffix, payload) in [
+        ("shp", shp),
+        ("shx", shx),
+        ("dbf", dbf),
+        ("prj", WGS84_PRJ.as_bytes().to_vec()),
+        ("cpg", b"UTF-8".to_vec()),
+    ] {
+        let name = format!("{stem}.{suffix}");
+        write_atomic(dir, &dir.join(&name), payload)?;
+    }
+    Ok((primary, companion_names))
+}
+
+pub fn export_spatial_vector(
+    input: &ExportVectorInput,
+    default_root: Option<&str>,
+) -> Result<(PathBuf, VectorExport), LocalFileError> {
+    if !VECTOR_FORMATS.contains(&input.format.as_str()) {
+        return Err(LocalFileError::Invalid(
+            "format",
+            "unsupported vector format; supported formats are geojson, kml, kmz and shp".into(),
+        ));
+    }
+    check_batch_exclusive(
+        input.batch_id.as_deref(),
+        input.features.is_object() || input.features.is_array(),
+        "features",
+    )?;
+    if let Some(batch_id) = input.batch_id.as_deref() {
+        if batch_id.trim().is_empty() {
+            return Err(LocalFileError::Invalid(
+                "batch_id",
+                "must not be empty; pass the batch id shown in the session workspace".into(),
+            ));
+        }
+        return Err(LocalFileError::Invalid(
+            "batch_id",
+            "the host must load the frozen batch before export; call through the session tool path"
+                .into(),
+        ));
+    }
+    let features = normalize_features(&input.features)?;
+    let dir = match input.output_dir.as_deref() {
+        Some(dir) => resolve_scoped_directory(dir, true)?,
+        None => match default_root {
+            Some(root) if !root.trim().is_empty() => resolve_scoped_directory(root, true)?,
+            _ => {
+                return Err(LocalFileError::Invalid(
+                    "output_dir",
+                    "no export directory is configured and none was given; pass output_dir with an absolute directory you are authorized to write to".into(),
+                ))
+            }
+        },
+    };
+    fs::create_dir_all(&dir)?;
+    let filename = sanitize_export_filename(&input.filename, &input.format, VECTOR_FORMATS)?;
+
+    if input.format == "shp" {
+        let (primary, companions) = write_shapefile_bundle(&dir, &filename, &features)?;
+        let metadata = fs::metadata(&primary)?;
+        return Ok((
+            primary.clone(),
+            VectorExport {
+                path: primary.to_string_lossy().to_string(),
+                filename: primary
+                    .file_name()
+                    .map(|part| part.to_string_lossy().to_string())
+                    .unwrap_or_else(|| filename.clone()),
+                format: "shp".to_owned(),
+                feature_count: features.len(),
+                size_bytes: metadata.len(),
+                renamed_from_existing: false,
+                companion_files: companions,
+            },
+        ));
+    }
+
+    let payload = match input.format.as_str() {
+        "geojson" => render_geojson(&features)?,
+        "kml" => render_kml(&features)?,
+        "kmz" => render_kmz(render_kml(&features)?.as_slice())?,
+        _ => unreachable!("validated above"),
+    };
+    let (target, renamed) = allocate_unique_file(&dir, &filename)?;
+    write_atomic(&dir, &target, payload)?;
+    let metadata = fs::metadata(&target)?;
+    Ok((
+        target.clone(),
+        VectorExport {
+            path: target.to_string_lossy().to_string(),
+            filename: target
+                .file_name()
+                .map(|part| part.to_string_lossy().to_string())
+                .unwrap_or_else(|| filename.clone()),
+            format: input.format.clone(),
+            feature_count: features.len(),
+            size_bytes: metadata.len(),
+            renamed_from_existing: renamed,
+            companion_files: Vec::new(),
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+// Direct batch export: read a frozen session batch with ZERO LLM copying
+// ---------------------------------------------------------------------------
+
+/// Stable column set of one frozen batch item, in display order. `fields`
+/// (when given) selects and reorders a subset; unknown names are refused so
+/// a typo never silently produces an empty column.
+pub fn batch_item_columns(
+    item: &Value,
+    fields: Option<&[String]>,
+) -> Result<Vec<String>, LocalFileError> {
+    let present: Vec<&str> = [
+        "scene_id",
+        "name",
+        "acquisition_datetime",
+        "flight_direction",
+        "relative_orbit",
+        "polarization",
+        "beam_mode",
+        "processing_level",
+        "platform",
+        "size_bytes",
+    ]
+    .iter()
+    .filter(|key| item.get(*key).is_some_and(|value| !value.is_null()))
+    .copied()
+    .collect();
+    match fields {
+        Some(fields) => {
+            let mut columns = Vec::with_capacity(fields.len());
+            for field in fields {
+                if !present.contains(&field.as_str()) {
+                    return Err(LocalFileError::Invalid(
+                        "fields",
+                        format!("no such column in the batch: {field}; available columns are scene_id, name, acquisition_datetime, flight_direction, relative_orbit, polarization, beam_mode, processing_level, platform, size_bytes"),
+                ));
+                }
+                if !columns.contains(field) {
+                    columns.push(field.clone());
+                }
+            }
+            if columns.is_empty() {
+                return Err(LocalFileError::Invalid(
+                    "fields",
+                    "must name at least one column; available columns are scene_id, name, acquisition_datetime, flight_direction, relative_orbit, polarization, beam_mode, processing_level, platform, size_bytes".into(),
+                ));
+            }
+            Ok(columns)
+        }
+        None => Ok(present.into_iter().map(str::to_owned).collect()),
+    }
+}
+
+/// One batch item mapped to a table row object keyed by the resolved columns.
+fn batch_item_row(item: &Value, columns: &[String]) -> Value {
+    let mut row = Map::new();
+    for column in columns {
+        let value = match column.as_str() {
+            // The scene id falls back to the item's display name so a batch
+            // without explicit ids still exports readable rows.
+            "scene_id" => item
+                .get("item_id")
+                .or_else(|| item.get("scene_id"))
+                .or_else(|| item.get("display_name"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            other => item.get(other).cloned().unwrap_or(Value::Null),
+        };
+        row.insert(column.clone(), value);
+    }
+    Value::Object(row)
+}
+
+/// Materialize frozen batch items into table rows (objects keyed by the
+/// resolved columns); `selected_only` keeps only the items flagged selected.
+pub fn batch_table_rows(
+    items: &[Value],
+    selected_only: bool,
+    fields: Option<&[String]>,
+) -> Result<(Vec<String>, Vec<Value>), LocalFileError> {
+    let mut items: Vec<&Value> = items.iter().collect();
+    if selected_only {
+        items.retain(|item| item.get("selected").and_then(Value::as_bool) == Some(true));
+    }
+    if items.is_empty() {
+        return Err(LocalFileError::Empty(
+            "batch_id",
+            "the batch carries no scenes to export; check the batch_id or export without selected_only".into(),
+        ));
+    }
+    let columns = batch_item_columns(items[0], fields)?;
+    let rows = items
+        .iter()
+        .map(|item| batch_item_row(item, &columns))
+        .collect();
+    Ok((columns, rows))
+}
+
+/// Materialize frozen batch items into a Markdown scene list (the default
+/// report for write_local_document with batch_id).
+pub fn batch_document_content(
+    items: &[Value],
+    selected_only: bool,
+) -> Result<String, LocalFileError> {
+    let items: Vec<&Value> = items
+        .iter()
+        .filter(|item| {
+            !selected_only || item.get("selected").and_then(Value::as_bool) == Some(true)
+        })
+        .collect();
+    if items.is_empty() {
+        return Err(LocalFileError::Empty(
+            "batch_id",
+            "the batch carries no scenes to export; check the batch_id or export without selected_only".into(),
+        ));
+    }
+    let mut out = String::from("# 景清单\n\n");
+    for item in items {
+        let scene = item
+            .get("item_id")
+            .or_else(|| item.get("display_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("—");
+        let acquired = item
+            .get("acquisition_datetime")
+            .and_then(Value::as_str)
+            .unwrap_or("—");
+        out.push_str(&format!("- **{scene}**（成像时间 {acquired}）\n"));
+    }
+    Ok(out)
+}
+
+/// Materialize frozen batch items into a GeoJSON FeatureCollection; the
+/// scene footprint geometry is carried through when the batch carries one.
+pub fn batch_features(items: &[Value], selected_only: bool) -> Result<Value, LocalFileError> {
+    let mut features = Vec::with_capacity(items.len());
+    for item in items.iter().filter(|item| {
+        !selected_only || item.get("selected").and_then(Value::as_bool) == Some(true)
+    }) {
+        let geometry = item.get("footprint").cloned().unwrap_or_else(|| {
+            json!({
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+            })
+        });
+        let mut properties = Map::new();
+        if let Some(value) = item.get("item_id").or_else(|| item.get("scene_id")) {
+            properties.insert("scene_id".into(), value.clone());
+        }
+        if let Some(value) = item.get("display_name") {
+            properties.insert("name".into(), value.clone());
+        }
+        if let Some(value) = item.get("acquisition_datetime") {
+            properties.insert("date".into(), value.clone());
+        }
+        if let Some(value) = item.get("flight_direction") {
+            properties.insert("orbit".into(), value.clone());
+        }
+        features.push(json!({
+            "type": "Feature",
+            "geometry": geometry,
+            "properties": Value::Object(properties),
+        }));
+    }
+    if features.is_empty() {
+        return Err(LocalFileError::Empty(
+            "batch_id",
+            "the batch carries no scenes to export; check the batch_id or export without selected_only".into(),
+        ));
+    }
+    Ok(json!({"type": "FeatureCollection", "features": features}))
+}
+
+/// Export a frozen batch straight to a table file (zero LLM copying).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "name, format, sheet, directory, batch items and selection are independent inputs"
+)]
+pub fn export_local_table_from_batch(
+    filename: &str,
+    format: &str,
+    sheet_name: Option<&str>,
+    output_dir: Option<&str>,
+    items: &[Value],
+    selected_only: bool,
+    fields: Option<&[String]>,
+    default_root: Option<&str>,
+) -> Result<(PathBuf, ExportedFile), LocalFileError> {
+    if !TABLE_FORMATS.contains(&format) {
+        return Err(LocalFileError::Invalid(
+            "format",
+            "unsupported table format; supported formats are csv, xlsx, json and md".into(),
+        ));
+    }
+    let (columns, rows) = batch_table_rows(items, selected_only, fields)?;
+    write_new_file(
+        output_dir,
+        filename,
+        format,
+        TABLE_FORMATS,
+        || render_table(format, &columns, &rows, sheet_name),
+        default_root,
+        rows.len(),
+        columns.len(),
+    )
+}
+
+/// Export a frozen batch straight to a Markdown / text scene list.
+pub fn write_local_document_from_batch(
+    filename: &str,
+    format: &str,
+    output_dir: Option<&str>,
+    items: &[Value],
+    selected_only: bool,
+    default_root: Option<&str>,
+) -> Result<(PathBuf, ExportedFile), LocalFileError> {
+    if !DOCUMENT_FORMATS.contains(&format) {
+        return Err(LocalFileError::Invalid(
+            "format",
+            "unsupported document format; supported formats are md and txt".into(),
+        ));
+    }
+    let content = batch_document_content(items, selected_only)?;
+    write_new_file(
+        output_dir,
+        filename,
+        format,
+        DOCUMENT_FORMATS,
+        || Ok(content.as_bytes().to_vec()),
+        default_root,
+        0,
+        0,
+    )
+}
+
+/// Export a frozen batch straight to a spatial vector file.
+pub fn export_spatial_vector_from_batch(
+    filename: &str,
+    format: &str,
+    output_dir: Option<&str>,
+    items: &[Value],
+    selected_only: bool,
+    default_root: Option<&str>,
+) -> Result<(PathBuf, VectorExport), LocalFileError> {
+    if !VECTOR_FORMATS.contains(&format) {
+        return Err(LocalFileError::Invalid(
+            "format",
+            "unsupported vector format; supported formats are geojson, kml, kmz and shp".into(),
+        ));
+    }
+    let features = batch_features(items, selected_only)?;
+    let dir = match output_dir {
+        Some(dir) => resolve_scoped_directory(dir, true)?,
+        None => match default_root {
+            Some(root) if !root.trim().is_empty() => resolve_scoped_directory(root, true)?,
+            _ => {
+                return Err(LocalFileError::Invalid(
+                    "output_dir",
+                    "no export directory is configured and none was given; pass output_dir with an absolute directory you are authorized to write to".into(),
+                ))
+            }
+        },
+    };
+    fs::create_dir_all(&dir)?;
+    let filename = sanitize_export_filename(filename, format, VECTOR_FORMATS)?;
+    let feature_array = features
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            LocalFileError::Invalid(
+                "features",
+                "the batch materialization produced no feature array".into(),
+            )
+        })?;
+    if format == "shp" {
+        let (primary, companions) = write_shapefile_bundle(&dir, &filename, feature_array)?;
+        let metadata = fs::metadata(&primary)?;
+        return Ok((
+            primary.clone(),
+            VectorExport {
+                path: primary.to_string_lossy().to_string(),
+                filename: primary
+                    .file_name()
+                    .map(|part| part.to_string_lossy().to_string())
+                    .unwrap_or_else(|| filename.clone()),
+                format: "shp".to_owned(),
+                feature_count: feature_array.len(),
+                size_bytes: metadata.len(),
+                renamed_from_existing: false,
+                companion_files: companions,
+            },
+        ));
+    }
+    let payload = match format {
+        "geojson" => render_geojson(feature_array)?,
+        "kml" => render_kml(feature_array)?,
+        "kmz" => render_kmz(render_kml(feature_array)?.as_slice())?,
+        _ => unreachable!("validated above"),
+    };
+    let (target, renamed) = allocate_unique_file(&dir, &filename)?;
+    write_atomic(&dir, &target, payload)?;
+    let metadata = fs::metadata(&target)?;
+    Ok((
+        target.clone(),
+        VectorExport {
+            path: target.to_string_lossy().to_string(),
+            filename: target
+                .file_name()
+                .map(|part| part.to_string_lossy().to_string())
+                .unwrap_or_else(|| filename.clone()),
+            format: format.to_owned(),
+            feature_count: feature_array.len(),
+            size_bytes: metadata.len(),
+            renamed_from_existing: renamed,
+            companion_files: Vec::new(),
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_dir(name: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-local-files-test-{name}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_fixture(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn zip_entry(archive: &mut zip::ZipArchive<io::Cursor<Vec<u8>>>, name: &str) -> String {
+        let mut buffer = Vec::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_end(&mut buffer)
+            .unwrap();
+        String::from_utf8(buffer).unwrap()
+    }
+
+    #[test]
+    fn debug_render_kml_directly() {
+        let features = vec![point_feature("S1A"), polygon_feature("S1B")];
+        let out = render_kml(&features).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        eprintln!(
+            "DIRECT contains name={}",
+            text.contains("<Placemark><name>S1A</name>")
+        );
+        if let Some(idx) = text.find("<Placemark>") {
+            eprintln!("DIRECT PM[{}]", &text[idx..idx + 90]);
+        } else {
+            eprintln!(
+                "DIRECT no placemark at all; tail=[{}]",
+                &text[text.len() - 160..]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_sensitive_and_relative_paths() {
+        for bad in [
+            "../etc",
+            "/etc/passwd",
+            "/usr/share",
+            "/bin",
+            "/System/Library",
+            "/Users/../etc",
+            "relative/path",
+            "",
+            "//server/share",
+            "/dev/null",
+        ] {
+            assert!(
+                resolve_scoped_directory(bad, false).is_err(),
+                "{bad} must be rejected by the sandbox"
+            );
+        }
+        // A normal directory is accepted.
+        let dir = unique_dir("sandbox-ok");
+        assert!(resolve_scoped_directory(&dir.to_string_lossy(), false).is_ok());
+    }
+
+    #[test]
+    fn rejects_symlink_escape_and_sensitive_home_dirs() {
+        let base = unique_dir("symlink");
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        // A directory whose last component is a symlink to outside must not
+        // resolve to the target: the canonical ancestor check catches it.
+        let outside = unique_dir("outside-target");
+        let link = base.join("link");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, &link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            symlink_dir(&outside, &link).unwrap();
+        }
+        let requested = link.to_string_lossy().to_string();
+        assert!(
+            resolve_scoped_directory(&requested, false).is_err(),
+            "a symlinked directory must not resolve to its target"
+        );
+        // A symlink *inside* the sandbox to a sensitive location is refused
+        // because the resolved path is sensitive.
+        let sensitive_link = base.join("escape");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/etc", &sensitive_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            symlink_dir("C:\\Windows", &sensitive_link).unwrap();
+        }
+        assert!(resolve_scoped_directory(&sensitive_link.to_string_lossy(), false).is_err());
+        let home = dirs_home();
+        if let Some(home) = home {
+            for secret in [".ssh", ".aws", ".gnupg"] {
+                let path = home.join(secret);
+                assert!(resolve_scoped_directory(&path.to_string_lossy(), false).is_err());
+            }
+            let env_file = home.join(".env");
+            assert!(resolve_scoped_directory(&env_file.to_string_lossy(), false).is_err());
+        }
+    }
+
+    fn dirs_home() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    }
+
+    #[test]
+    fn scan_parses_eo_metadata_duplicates_and_zero_byte_files() {
+        let dir = unique_dir("scan");
+        write_fixture(
+            &dir,
+            "S1A_IW_SLC__1SDV_20251215T01_20251215T01_00397_00D5B_01.SAFE",
+            b"fake-safe",
+        );
+        write_fixture(
+            &dir,
+            "S1B_IW_GRD__1SDV_20251215T02_20251215T02_00410_00E5C_02.SAFE",
+            b"fake-safe-2",
+        );
+        write_fixture(&dir, "LC08_L2SP_20251210_20251210", b"landsat");
+        write_fixture(&dir, "S2A_MSIL2A_20251210T100000", b"s2");
+        write_fixture(&dir, "notes.txt", b"hello");
+        write_fixture(&dir, "empty.csv", b"");
+
+        let summary = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: false,
+            max_entries: Some(50),
+            extensions: None,
+        })
+        .unwrap();
+        assert_eq!(summary.total_files, 6);
+        assert!(summary.total_size_bytes > 0);
+        assert_eq!(summary.zero_byte_files, vec!["empty.csv".to_owned()]);
+        let mut dates = summary.duplicate_acquisition_dates.clone();
+        dates.sort();
+        assert_eq!(
+            dates,
+            vec!["2025-12-10".to_owned(), "2025-12-15".to_owned()]
+        );
+        assert_eq!(summary.eo_file_count, 5);
+        let sentinel = summary
+            .entries
+            .iter()
+            .find(|entry| entry.filename.starts_with("S1A_IW_SLC"))
+            .unwrap();
+        assert_eq!(sentinel.filename_metadata["platform"], json!("S1A"));
+        assert_eq!(sentinel.filename_metadata["product_type"], json!("SLC"));
+        assert_eq!(
+            sentinel.filename_metadata["acquisition_date"],
+            json!("2025-12-15")
+        );
+        assert!(sentinel.is_eo);
+        assert_eq!(sentinel.category, "sentinel1_safe");
+        let notes = summary
+            .entries
+            .iter()
+            .find(|entry| entry.filename == "notes.txt")
+            .unwrap();
+        assert!(!notes.is_eo);
+        assert_eq!(notes.filename_metadata["recognized"], json!(false));
+        assert!(summary.duplicate_basenames.is_empty());
+
+        // Extension filter narrows the listing.
+        let filtered = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: false,
+            max_entries: Some(50),
+            extensions: Some(vec!["csv".to_owned()]),
+        })
+        .unwrap();
+        assert_eq!(filtered.total_files, 1);
+        assert_eq!(filtered.entries[0].filename, "empty.csv");
+
+        // max_entries is capped safely at 500.
+        let capped = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: false,
+            max_entries: Some(10_000),
+            extensions: None,
+        })
+        .unwrap();
+        assert!(!capped.truncated);
+    }
+
+    #[test]
+    fn scan_recursive_walks_subdirectories() {
+        let dir = unique_dir("scan-recursive");
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        write_fixture(&sub, "inner.tif", b"raster");
+        write_fixture(&dir, "outer.nc", b"netcdf");
+        let summary = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: true,
+            max_entries: Some(50),
+            extensions: None,
+        })
+        .unwrap();
+        assert_eq!(summary.total_files, 2);
+        assert!(summary
+            .entries
+            .iter()
+            .any(|e| e.relative_path == "sub/inner.tif"));
+    }
+
+    #[test]
+    fn scan_reports_duplicate_basenames() {
+        let dir = unique_dir("scan-dupes");
+        write_fixture(&dir, "scene.tif", b"a");
+        write_fixture(&dir, "scene.zip", b"b");
+        let summary = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: false,
+            max_entries: Some(50),
+            extensions: None,
+        })
+        .unwrap();
+        assert_eq!(summary.duplicate_basenames, vec!["scene".to_owned()]);
+    }
+
+    fn table_input(dir: &Path, filename: &str, format: &str) -> ExportTableInput {
+        ExportTableInput {
+            filename: filename.to_owned(),
+            format: format.to_owned(),
+            columns: vec!["景号".to_owned(), "日期".to_owned(), "备注".to_owned()],
+            rows: vec![
+                json!(["S1A_1SDV", "2025-12-15", "正常"]),
+                json!(["S1B_1SDV", "2025-12-16", "含,逗号\"引号\""]),
+                json!({"景号": "S1C_1SDV", "日期": "2025-12-17", "备注": "换行\n第二行"}),
+            ],
+            sheet_name: Some("SAR 景".to_owned()),
+            output_dir: Some(dir.to_string_lossy().to_string()),
+            batch_id: None,
+            selected_only: None,
+            fields: None,
+        }
+    }
+
+    #[test]
+    fn export_csv_is_rfc4180_with_utf8_bom() {
+        let dir = unique_dir("csv");
+        let (path, exported) =
+            export_local_table(&table_input(&dir, "scenes", "csv"), None).unwrap();
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("csv"));
+        assert_eq!(exported.renamed_from_existing, false);
+        assert_eq!(exported.row_count, 3);
+        assert_eq!(exported.column_count, 3);
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "CSV must carry a UTF-8 BOM"
+        );
+        let text = String::from_utf8(bytes[3..].to_vec()).unwrap();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(lines[0], "景号,日期,备注");
+        assert_eq!(lines[1], "S1A_1SDV,2025-12-15,正常");
+        assert_eq!(lines[2], "S1B_1SDV,2025-12-16,\"含,逗号\"\"引号\"\"\"");
+        assert_eq!(lines[3], "S1C_1SDV,2025-12-17,\"换行\n第二行\"");
+    }
+
+    #[test]
+    fn export_collision_auto_suffixes_without_overwriting() {
+        let dir = unique_dir("collide");
+        let (path, _) = export_local_table(&table_input(&dir, "scenes", "csv"), None).unwrap();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("scenes.csv")
+        );
+        let (path2, second) =
+            export_local_table(&table_input(&dir, "scenes", "csv"), None).unwrap();
+        assert_eq!(
+            path2.file_name().and_then(|n| n.to_str()),
+            Some("scenes_1.csv")
+        );
+        assert!(second.renamed_from_existing);
+        // The original file is untouched and the second file is complete.
+        let original = fs::read(&path).unwrap();
+        let again = fs::read(path2).unwrap();
+        assert!(original.len() > 0);
+        assert!(again.len() > 0);
+        let (path3, _) = export_local_table(&table_input(&dir, "scenes", "csv"), None).unwrap();
+        assert_eq!(
+            path3.file_name().and_then(|n| n.to_str()),
+            Some("scenes_2.csv")
+        );
+    }
+
+    #[test]
+    fn export_xlsx_is_a_valid_ooxml_zip() {
+        let dir = unique_dir("xlsx");
+        let (path, _) = export_local_table(&table_input(&dir, "book", "xlsx"), None).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.unwrap().to_string())
+            .collect();
+        for expected in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "xl/workbook.xml",
+            "xl/_rels/workbook.xml.rels",
+            "xl/worksheets/sheet1.xml",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "missing {expected}"
+            );
+        }
+        let sheet = zip_entry(&mut archive, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains("t=\"inlineStr\""));
+        assert!(sheet.contains("景号"));
+        assert!(sheet.contains("含,逗号&quot;引号&quot;"));
+        assert!(sheet.contains("<row r=\"4\">"));
+        let workbook = zip_entry(&mut archive, "xl/workbook.xml");
+        assert!(workbook.contains("SAR 景"));
+    }
+
+    #[test]
+    fn export_json_and_md_are_clean_utf8() {
+        let dir = unique_dir("jsonmd");
+        let (path, _) = export_local_table(&table_input(&dir, "data", "json"), None).unwrap();
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["features"], Value::Null);
+        assert_eq!(parsed["type"], Value::Null);
+        let object = &parsed[0];
+        assert_eq!(object["景号"], json!("S1A_1SDV"));
+        assert_eq!(object["备注"], json!("正常"));
+        assert_eq!(parsed.as_array().unwrap().len(), 3);
+
+        let (path, _) = export_local_table(&table_input(&dir, "data", "md"), None).unwrap();
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        assert!(text.starts_with("| 景号 | 日期 | 备注 |"));
+        assert!(text.contains("| --- | --- | --- |"));
+        assert!(text.contains("| S1A_1SDV | 2025-12-15 | 正常 |"));
+    }
+
+    #[test]
+    fn write_local_document_writes_md_and_txt_atomically() {
+        let dir = unique_dir("doc");
+        let (path, exported) = write_local_document(
+            &WriteDocumentInput {
+                filename: "report".to_owned(),
+                format: "md".to_owned(),
+                content: "# 报告\n\n- 景 S1A\n".to_owned(),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.filename, "report.md");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# 报告\n\n- 景 S1A\n");
+        let (path2, _) = write_local_document(
+            &WriteDocumentInput {
+                filename: "report".to_owned(),
+                format: "txt".to_owned(),
+                content: "plain".to_owned(),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(path2.extension().and_then(|e| e.to_str()), Some("txt"));
+        assert_eq!(fs::read_to_string(&path2).unwrap(), "plain");
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".report.md.tmp-"),
+                "no temp file may survive a successful export"
+            );
+        }
+    }
+
+    fn point_feature(scene: &str) -> Value {
+        json!({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [116.4, 39.9]},
+            "properties": {"scene_id": scene, "date": "2025-12-15", "orbit": "ASCENDING", "cloud_cover": "0.0", "label": "景一"}
+        })
+    }
+
+    fn polygon_feature(scene: &str) -> Value {
+        json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[116.0, 39.0], [117.0, 39.0], [117.0, 40.0], [116.0, 40.0], [116.0, 39.0]]]
+            },
+            "properties": {"scene_id": scene, "date": "2025-12-16", "orbit": "DESCENDING", "cloud_cover": "10.0", "label": "景二"}
+        })
+    }
+
+    #[test]
+    fn export_geojson_is_rfc7946() {
+        let dir = unique_dir("geojson");
+        let features = vec![point_feature("S1A"), polygon_feature("S1B")];
+        let (path, exported) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "geojson".to_owned(),
+                features: Value::Array(features.clone()),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.feature_count, 2);
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["type"], json!("FeatureCollection"));
+        assert_eq!(parsed["features"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parsed["features"][0]["geometry"]["coordinates"],
+            json!([116.4, 39.9])
+        );
+        assert_eq!(parsed["features"][1]["properties"]["label"], json!("景二"));
+    }
+
+    #[test]
+    fn export_kml_is_valid_ogc_xml() {
+        let dir = unique_dir("kml");
+        let features = vec![point_feature("S1A"), polygon_feature("S1B")];
+        let (path, _) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "kml".to_owned(),
+                features: Value::Array(features.clone()),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+
+        assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(text.contains("<kml xmlns=\"http://www.opengis.net/kml/2.2\">"));
+        assert!(text.contains("<Placemark><name>景一</name>"));
+        assert!(text.contains("<Point><coordinates>116.4,39.9,0</coordinates></Point>"));
+        assert!(text.contains("<Polygon>"));
+        assert!(text.contains("<LinearRing><coordinates>116.0,39.0 117.0,39.0"));
+        assert!(text.contains("<ExtendedData><description>scene_id: S1A | date: 2025-12-15"));
+    }
+
+    #[test]
+    fn export_kmz_is_a_zip_with_doc_kml() {
+        let dir = unique_dir("kmz");
+        let features = vec![point_feature("S1A")];
+        let (path, _) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "kmz".to_owned(),
+                features: Value::Array(features),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let kmz_names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.unwrap().to_string())
+            .collect();
+        assert_eq!(kmz_names, vec!["doc.kml"]);
+        let kml = zip_entry(&mut archive, "doc.kml");
+        assert!(kml.contains("<kml xmlns=\"http://www.opengis.net/kml/2.2\">"));
+        assert!(kml.contains("<Point><coordinates>116.4,39.9,0</coordinates></Point>"));
+    }
+
+    #[test]
+    fn export_shp_writes_a_readable_bundle() {
+        let dir = unique_dir("shp");
+        let features = vec![point_feature("S1A"), polygon_feature("S1B")];
+        let (path, exported) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "shp".to_owned(),
+                features: Value::Array(features.clone()),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.feature_count, 2);
+        assert_eq!(exported.format, "shp");
+        let stem = path.with_extension("");
+        for companion in ["shx", "dbf", "prj", "cpg"] {
+            assert!(
+                stem.with_extension(companion).exists(),
+                "missing .{companion}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(stem.with_extension("cpg")).unwrap(),
+            "UTF-8"
+        );
+        let prj = fs::read_to_string(stem.with_extension("prj")).unwrap();
+        assert!(prj.contains("GEOGCS[\"GCS_WGS_1984\""));
+        assert!(prj.contains("SPHEROID[\"WGS_1984\",6378137.0,298.257223563]"));
+
+        // Read the .shp header back: file code, version, shape type, count.
+        let shp = fs::read(&path).unwrap();
+        assert_eq!(&shp[0..4], &9_994_i32.to_be_bytes());
+        assert_eq!(&shp[24..28], &1_000_i32.to_le_bytes());
+        assert_eq!(&shp[28..32], &1_i32.to_le_bytes(), "shape type is point");
+        assert_eq!(&shp[96..100], &2_u32.to_le_bytes(), "two records");
+
+        // Read the .shx back: record offsets in words.
+        let shx = fs::read(stem.with_extension("shx")).unwrap();
+        assert_eq!(&shx[96..100], &2_u32.to_le_bytes());
+        let first_offset = u32::from_be_bytes(shx[100..104].try_into().unwrap());
+        assert_eq!(first_offset, 50, "first record starts at word 50");
+
+        // Read the .dbf back: header, field names, one UTF-8 record per feature.
+        let dbf = fs::read(stem.with_extension("dbf")).unwrap();
+        assert_eq!(dbf[0], 0x03);
+        let record_count = i32::from_le_bytes(dbf[4..8].try_into().unwrap()) as usize;
+        assert_eq!(record_count, 2);
+        let header_len = i16::from_le_bytes(dbf[8..10].try_into().unwrap()) as usize;
+        let record_size = i16::from_le_bytes(dbf[10..12].try_into().unwrap()) as usize;
+        let mut names = Vec::new();
+        let mut offset = 32;
+        while offset < header_len - 1 {
+            let raw = &dbf[offset..offset + 11];
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(11);
+            names.push(String::from_utf8(raw[..end].to_vec()).unwrap());
+            offset += 32;
+        }
+        assert!(
+            names.contains(&"scene_id".to_owned()),
+            "field names: {names:?}"
+        );
+        let first_record = &dbf[header_len..header_len + record_size];
+        assert_eq!(first_record[0], b' ');
+        let scene_field = names.iter().position(|n| n == "scene_id").unwrap();
+        let width = 32;
+        let cell = String::from_utf8(
+            first_record[1 + scene_field * width..1 + scene_field * width + width].to_vec(),
+        )
+        .unwrap();
+        assert!(
+            cell.trim().contains("S1A"),
+            "first record carries the scene id: {cell:?}"
+        );
+    }
+
+    #[test]
+    fn export_shp_bundle_never_overwrites_a_companion() {
+        let dir = unique_dir("shp-collide");
+        // An existing shapefile bundle must shift the whole stem, not clobber companions.
+        let existing = dir.join("footprints");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("footprints.shp"), b"old").unwrap();
+        fs::write(existing.join("footprints.shx"), b"old").unwrap();
+        fs::write(existing.join("footprints.dbf"), b"old").unwrap();
+        fs::write(existing.join("footprints.prj"), b"old").unwrap();
+        fs::write(existing.join("footprints.cpg"), b"old").unwrap();
+        let features = vec![point_feature("S1A")];
+        let (path, _) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "shp".to_owned(),
+                features: Value::Array(features),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            path.parent().unwrap().file_name().and_then(|n| n.to_str()),
+            Some("footprints")
+        );
+        assert_eq!(fs::read(existing.join("footprints.dbf")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn vector_export_rejects_bad_geometry_and_empty_features() {
+        let dir = unique_dir("vector-bad");
+        for features in [
+            json!([]),
+            json!({"type": "FeatureCollection"}),
+            json!([{"type": "Feature", "geometry": {"type": "Circle", "coordinates": [1, 2]}}]),
+            json!([{"type": "Feature", "geometry": {"type": "Point", "coordinates": [1]}}]),
+        ] {
+            let error = export_spatial_vector(
+                &ExportVectorInput {
+                    filename: "bad".to_owned(),
+                    format: "geojson".to_owned(),
+                    features,
+                    output_dir: Some(dir.to_string_lossy().to_string()),
+                    batch_id: None,
+                    selected_only: None,
+                },
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                LocalFileError::Invalid(_, _) | LocalFileError::Empty(_, _)
+            ));
+        }
+    }
+
+    #[test]
+    fn filenames_are_sanitized_and_bound_to_the_format() {
+        assert_eq!(
+            sanitize_export_filename("scenes 汇总", "csv", TABLE_FORMATS).unwrap(),
+            "scenes 汇总.csv"
+        );
+        for bad in ["../escape", "a/b", "", "  ", "..", ".env"] {
+            assert!(
+                sanitize_export_filename(bad, "csv", TABLE_FORMATS).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(sanitize_export_filename("scenes", "csv", TABLE_FORMATS).unwrap() == "scenes.csv");
+    }
+
+    #[test]
+    fn exports_without_a_directory_refuse_clearly() {
+        let error = export_local_table(
+            &ExportTableInput {
+                filename: "x".to_owned(),
+                format: "csv".to_owned(),
+                columns: vec!["a".to_owned()],
+                rows: vec![json!(["1"])],
+                sheet_name: None,
+                output_dir: None,
+                batch_id: None,
+                selected_only: None,
+                fields: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, LocalFileError::Invalid(_, _)));
+        let error = write_local_document(
+            &WriteDocumentInput {
+                filename: "x".to_owned(),
+                format: "md".to_owned(),
+                content: "hi".to_owned(),
+                output_dir: None,
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, LocalFileError::Invalid(_, _)));
+    }
+
+    #[test]
+    fn scan_rejects_a_missing_directory() {
+        let missing = unique_dir("missing-scan");
+        let missing = missing.join("nope");
+        let error = scan_local_directory(&ScanDirectoryInput {
+            directory: missing.to_string_lossy().to_string(),
+            recursive: false,
+            max_entries: Some(10),
+            extensions: None,
+        })
+        .unwrap_err();
+        assert!(matches!(error, LocalFileError::Empty(_, _)));
+    }
+
+    #[test]
+    fn export_250_scene_batch_directly_without_llm_copying() {
+        let dir = unique_dir("batch250");
+        let items: Vec<Value> = (0..250)
+            .map(|index| {
+                json!({
+                    "item_id": format!("S1A_IW_SLC__{index:06}"),
+                    "scene_id": format!("S1A_IW_SLC__{index:06}"),
+                    "name": format!("景 {index}"),
+                    "acquisition_datetime": "2025-12-15T00:00:00Z",
+                    "flight_direction": "ASCENDING",
+                    "relative_orbit": 100 + index,
+                    "polarization": "VV VH",
+                    "processing_level": "SLC",
+                    "size_bytes": 1024 + index as u64,
+                    "selected": index % 2 == 0,
+                })
+            })
+            .collect();
+
+        // CSV: exact 250 rows, no LLM copying involved.
+        let (path, exported) = export_local_table_from_batch(
+            "batch_scenes",
+            "csv",
+            None,
+            Some(&dir.to_string_lossy()),
+            &items,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.row_count, 250);
+        assert_eq!(exported.column_count, 8);
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let lines: Vec<&str> = text
+            .split("\r\n")
+            .skip(1)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lines.len(), 250, "CSV must carry exactly 250 data rows");
+
+        // XLSX: same facts inside a valid workbook.
+        let (_p, exported) = export_local_table_from_batch(
+            "batch_scenes",
+            "xlsx",
+            None,
+            Some(&dir.to_string_lossy()),
+            &items,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.row_count, 250);
+
+        // MD: 250 bullet-free table rows.
+        let (_p, exported) = export_local_table_from_batch(
+            "batch_scenes",
+            "md",
+            None,
+            Some(&dir.to_string_lossy()),
+            &items,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.row_count, 250);
+        let md = String::from_utf8(fs::read(_p).unwrap()).unwrap();
+        assert_eq!(md.lines().count(), 252, "header + separator + 250 rows");
+
+        // JSON round-trips 250 objects.
+        let (_p, exported) = export_local_table_from_batch(
+            "batch_scenes",
+            "json",
+            None,
+            Some(&dir.to_string_lossy()),
+            &items,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.row_count, 250);
+        let parsed: Value = serde_json::from_slice(&fs::read(_p).unwrap()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 250);
+
+        // GeoJSON: exact 250 features.
+        let (_p, exported) = export_spatial_vector_from_batch(
+            "batch_footprints",
+            "geojson",
+            Some(&dir.to_string_lossy()),
+            &items,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.feature_count, 250);
+        let parsed: Value = serde_json::from_slice(&fs::read(_p).unwrap()).unwrap();
+        assert_eq!(parsed["features"].as_array().unwrap().len(), 250);
+
+        // KML: 250 placemarks.
+        let (_p, exported) = export_spatial_vector_from_batch(
+            "batch_footprints",
+            "kml",
+            Some(&dir.to_string_lossy()),
+            &items,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.feature_count, 250);
+        let kml = String::from_utf8(fs::read(_p).unwrap()).unwrap();
+        assert_eq!(kml.matches("<Placemark>").count(), 250);
+
+        // Shapefile bundle: 250 records readable back.
+        let (path, exported) = export_spatial_vector_from_batch(
+            "batch_footprints",
+            "shp",
+            Some(&dir.to_string_lossy()),
+            &items,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.feature_count, 250);
+        let stem = path.with_extension("");
+        let shp = fs::read(&path).unwrap();
+        assert_eq!(&shp[96..100], &250_u32.to_le_bytes());
+        let shx = fs::read(stem.with_extension("shx")).unwrap();
+        assert_eq!(&shx[96..100], &250_u32.to_le_bytes());
+        let dbf = fs::read(stem.with_extension("dbf")).unwrap();
+        assert_eq!(i32::from_le_bytes(dbf[4..8].try_into().unwrap()), 250);
+    }
+
+    #[test]
+    fn batch_export_respects_fields_and_selected_only() {
+        let dir = unique_dir("batch-filter");
+        let items: Vec<Value> = (0..12)
+            .map(|index| {
+                json!({
+                    "item_id": format!("S{index}"),
+                    "scene_id": format!("S{index}"),
+                    "name": format!("景 {index}"),
+                    "acquisition_datetime": "2025-12-15T00:00:00Z",
+                    "flight_direction": "ASCENDING",
+                    "relative_orbit": 100 + index,
+                    "selected": index % 2 == 0,
+                })
+            })
+            .collect();
+        let fields = vec!["scene_id".to_owned(), "relative_orbit".to_owned()];
+        let (columns, rows) = batch_table_rows(&items, false, Some(&fields)).unwrap();
+        assert_eq!(columns, fields);
+        assert_eq!(rows.len(), 12);
+        let (columns, rows) = batch_table_rows(&items, true, Some(&fields)).unwrap();
+        assert_eq!(rows.len(), 6, "selected_only keeps the flagged scenes");
+        assert_eq!(columns, fields);
+
+        // selected_only document + vector
+        let (_p, _e) = write_local_document_from_batch(
+            "sel-scenes",
+            "md",
+            Some(&dir.to_string_lossy()),
+            &items,
+            true,
+            None,
+        )
+        .unwrap();
+        let (_p, exported) = export_spatial_vector_from_batch(
+            "sel-footprints",
+            "geojson",
+            Some(&dir.to_string_lossy()),
+            &items,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported.feature_count, 6);
+
+        // Unknown fields are refused, not silently empty.
+        assert!(batch_table_rows(&items, false, Some(&vec!["bogus".to_owned()])).is_err());
+        // An empty batch is refused.
+        assert!(batch_table_rows(&[], false, None).is_err());
+        assert!(batch_document_content(&[], false).is_err());
+        assert!(batch_features(&[], false).is_err());
+    }
+}

@@ -10317,3 +10317,155 @@ mod commands_error_mapping_tests {
         assert_eq!(shell.context.as_deref(), Some("formal_dem_credential"));
     }
 }
+
+#[tauri::command]
+pub async fn application_scan_local_directory(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ScanDirectoryInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_SCAN_DIRECTORY_INVALID_REQUEST"))?;
+        insar_agent::local_files::scan_local_directory(&request)
+            .map(|summary| serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_SCAN_DIRECTORY_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_export_local_table(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ExportTableInput =
+            serde_json::from_value(request)
+                .map_err(|_| ShellError::application_service("V3_EXPORT_TABLE_INVALID_REQUEST"))?;
+        let default_root = crate::agent::default_agent_export_root();
+        insar_agent::local_files::export_local_table(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_TABLE_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_write_local_document(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::WriteDocumentInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_WRITE_DOCUMENT_INVALID_REQUEST"))?;
+        let default_root = crate::agent::default_agent_export_root();
+        insar_agent::local_files::write_local_document(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_WRITE_DOCUMENT_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_export_spatial_vector(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ExportVectorInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_EXPORT_VECTOR_INVALID_REQUEST"))?;
+        let default_root = crate::agent::default_agent_export_root();
+        insar_agent::local_files::export_spatial_vector(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_VECTOR_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Validate a user-clicked local file action target: an existing absolute
+/// regular file with a sane name. The Agent card only ever offers this for
+/// a file an export tool just wrote.
+fn validate_local_file_action_target(path: &str) -> Result<std::path::PathBuf, ShellError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return Err(ShellError::application_service(
+            "V3_LOCAL_FILE_INVALID_PATH",
+        ));
+    }
+    let resolved = std::path::PathBuf::from(trimmed);
+    if !resolved.is_absolute() || !resolved.is_file() {
+        return Err(ShellError::application_service("V3_LOCAL_FILE_NOT_FOUND"));
+    }
+    Ok(resolved)
+}
+
+#[tauri::command]
+pub async fn application_open_local_file(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let resolved = validate_local_file_action_target(&path)?;
+    let path_for_ack = resolved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::open_local_file(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_OPEN_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({"ok": true, "path": path_for_ack.to_string_lossy().to_string()}))
+}
+
+#[tauri::command]
+pub async fn application_reveal_local_file(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let resolved = validate_local_file_action_target(&path)?;
+    let path_for_ack = resolved.clone();
+    let directory = resolved
+        .parent()
+        .map(|dir| dir.to_string_lossy().to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::reveal_local_file(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_REVEAL_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+        "directory": directory.unwrap_or_default(),
+    }))
+}
