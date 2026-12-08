@@ -1736,7 +1736,7 @@ fn unified_sar_continuation_uses_expanding_limit_when_coverage_order_is_not_time
 #[test]
 fn unified_sar_continuation_budget_stops_pathological_provider_with_incomplete_result() {
     let db = TempStore::new();
-    let make_product = |call: u64, idx: usize| -> insar_core::SarProduct {
+    fn make_product(call: u64, idx: usize) -> insar_core::SarProduct {
         serde_json::from_value(json!({
             "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::MINT-{call}-{idx}"),
             "product_id": format!("MINT-{call}-{idx}"),
@@ -1758,7 +1758,7 @@ fn unified_sar_continuation_budget_stops_pathological_provider_with_incomplete_r
             "file_size_remote": 1024
         }))
         .unwrap()
-    };
+    }
 
     struct MintingAsf {
         calls: AtomicU64,
@@ -1785,14 +1785,15 @@ fn unified_sar_continuation_budget_stops_pathological_provider_with_incomplete_r
             };
             let returned = u64::try_from(products.len()).unwrap();
             let requested = request.query.max_results.unwrap_or(250).max(1);
+            let total_count = (call != 0).then_some(1);
             let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
                 "requested_limit": requested,
                 "query_limit": requested,
-                "total_count": if call == 0 { null } else { 1 },
+                "total_count": total_count,
                 "candidate_count": if call == 0 { 251 } else { 1 },
                 "returned_count": returned,
                 "source": "ASF_BATCH",
-                "matched_count": if call == 0 { null } else { 1 },
+                "matched_count": total_count,
                 "fetched_record_count": if call == 0 { 251 } else { 1 },
                 "mapped_record_count": if call == 0 { 251 } else { 1 },
                 "unique_provider_product_count": if call == 0 { 251 } else { 1 },
