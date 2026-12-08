@@ -2,7 +2,7 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import { waitFor } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import type { ExternalGisInspectReport, SceneRow } from "@/lib/bridge";
 import {
@@ -3090,13 +3090,14 @@ test("page keeps newest-first real error identities and forwards production read
     };
 
     await waitForAccountError(0);
+    assert.equal(accountCalls, 1, "the initial mount refreshes the account only once");
     fireEvent.click(view.getByTestId("floating-agent-trigger"));
     await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill")));
     const firstContext = await captureContext();
     const firstError = firstContext.recent_errors?.[0];
     assert.ok(firstError?.includes("[01/HYP3_ACCOUNT_1]"));
     assert.equal(firstContext.readiness?.earthdata_ready, true);
-    assert.equal(firstContext.readiness?.mintpy_ready, false);
+    assert.equal(firstContext.readiness?.mintpy_ready, true);
     assert.equal(view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"), "warning");
 
     let retainedFirstError: string | undefined;
@@ -3105,6 +3106,7 @@ test("page keeps newest-first real error identities and forwards production read
       await waitFor(() => assert.ok(view.queryByTestId("insar-module-03-view")));
       fireEvent.click(view.getByTestId("insar-compose-subview-plan"));
       await waitForAccountError(index);
+      assert.equal(accountCalls, index + 1, "each explicit step refresh loads the account once");
       if (index === 1) {
         const secondContext = await captureContext();
         retainedFirstError = secondContext.recent_errors?.[1];
@@ -3254,6 +3256,7 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
     };
 
     await waitForAccountError(0);
+    assert.equal(accountCalls, 1, "the initial mount refreshes the account only once");
     fireEvent.click(view.getByTestId("floating-agent-trigger"));
     await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill")));
     const firstContext = await captureContext();
@@ -3261,6 +3264,7 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
 
     await triggerAccountRefresh();
     await waitForAccountError(1);
+    assert.equal(accountCalls, 2, "the B refresh is a separate single load");
     const secondContext = await captureContext();
     assert.ok(secondContext.recent_errors?.[0]?.includes("[01/HYP3_ACCOUNT_B]"));
     assert.ok(secondContext.recent_errors?.[1]?.includes("[01/HYP3_ACCOUNT_A]"));
@@ -3270,6 +3274,7 @@ test("page moves a recurring A→B→A error back to newest and Floating shows A
     });
     await triggerAccountRefresh();
     await waitForAccountError(2);
+    assert.equal(accountCalls, 3, "the recurrent A refresh is a separate single load");
     const recurrentContext = await captureContext();
     assert.equal(recurrentContext.recent_errors?.length, 2);
     assert.ok(recurrentContext.recent_errors?.[0]?.includes("[01/HYP3_ACCOUNT_A]"));

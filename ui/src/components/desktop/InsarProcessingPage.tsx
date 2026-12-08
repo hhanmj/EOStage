@@ -182,9 +182,6 @@ export function InsarProcessingPage({
   const activeTab: InsarTabKey =
     activeModule === "01" || activeModule === "02" ? "compose" : "inversion";
   const composeView: "plan" | "jobs" = activeModule === "02" ? "jobs" : "plan";
-  const activeTabRef = useRef<InsarTabKey>(activeTab);
-  activeTabRef.current = activeTab;
-
   const [entryMintpyProbing, setEntryMintpyProbing] = useState<boolean>(false);
   const [entryMintpyReady, setEntryMintpyReady] = useState<boolean>(false);
   const [entryMintpyLabel, setEntryMintpyLabel] = useState<string>("");
@@ -379,8 +376,11 @@ export function InsarProcessingPage({
     baseline: null,
     account: null,
   });
+  const accountLoadInFlightRef = useRef(false);
 
   const loadAccount = useCallback(async (dep: Hyp3Deployment) => {
+    if (accountLoadInFlightRef.current) return;
+    accountLoadInFlightRef.current = true;
     setLoadingAccount(true);
     setAccountError(null);
     insarErrorCodeRef.current.account = null;
@@ -391,6 +391,7 @@ export function InsarProcessingPage({
       insarErrorCodeRef.current.account = extractInsarErrorCode(err);
       setAccountError(extractHyp3ErrorMessage(err));
     } finally {
+      accountLoadInFlightRef.current = false;
       setLoadingAccount(false);
     }
   }, []);
@@ -424,9 +425,6 @@ export function InsarProcessingPage({
         setPrefs(snap.prefs);
         setDeployment(snap.prefs.deployment);
         setLocalJobs(snap.jobs);
-        if (snap.earthdata_readiness === "ready" && activeTabRef.current === "compose") {
-          void loadAccount(snap.prefs.deployment);
-        }
       })
       .catch(() => {});
     return () => {
@@ -434,16 +432,17 @@ export function InsarProcessingPage({
     };
   }, [loadAccount]);
 
+  // One effect owns automatic account refresh; loadAccount coalesces any
+  // overlapping explicit request without letting completion retry a failure.
   useEffect(() => {
     if (
       activeTab === "compose" &&
       readiness === "ready" &&
-      !accountCosts &&
-      !loadingAccount
+      !accountCosts
     ) {
       void loadAccount(deployment);
     }
-  }, [activeTab, readiness, accountCosts, loadingAccount, deployment, loadAccount]);
+  }, [activeTab, readiness, accountCosts, deployment, loadAccount]);
 
   useEffect(() => {
     if (activeTab === "inversion") {

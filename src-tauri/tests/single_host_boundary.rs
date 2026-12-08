@@ -488,6 +488,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "check_existing_downloaded_scenes",
         "agent_sessions_list",
         "agent_sessions_create",
+        "agent_sessions_promote",
         "agent_sessions_delete",
         "agent_sessions_rename",
         "agent_sessions_set_pinned",
@@ -927,6 +928,7 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
     for command in [
         "agent_sessions_list",
         "agent_sessions_create",
+        "agent_sessions_promote",
         "agent_sessions_delete",
         "agent_sessions_rename",
         "agent_sessions_set_pinned",
