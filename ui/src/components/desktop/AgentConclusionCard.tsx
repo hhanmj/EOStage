@@ -92,7 +92,7 @@ export function AgentConclusionCard({
   item,
   agentTasks = [],
   onTaskAction,
-  showActionBar = false,
+  showActionBar,
   turnIndex,
   isRunning = false,
   onRetryTurn,
@@ -159,7 +159,7 @@ export function AgentConclusionCard({
   const taskRefs = projEvidence.refs.filter((r) => r.kind === "task");
   const taskModels = buildTaskCardModels(taskRefs, agentTasks);
   const shouldRenderActionBar =
-    showActionBar || Boolean(onRetryTurn || onStopRun || usageTotal || citationEvidence);
+    showActionBar ?? Boolean(onRetryTurn || onStopRun || usageTotal || citationEvidence);
 
   return (
     <div

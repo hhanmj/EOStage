@@ -3354,6 +3354,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const suppressedConclusionIndices = new Set<number>();
     const suppressedDuplicateTerminalIndices = new Set<number>();
     const finalReplyIdxByItemIdx = new Map<number, number>();
+    const renderItemIndices: number[] = [];
     const activeRunIdsWithHeader = new Set<string>();
     const collapsedActiveRunIds = new Set<string>();
     if (forcedSubscene || classifiedItems.length === 0) {
@@ -3362,6 +3363,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         suppressedConclusionIndices,
         suppressedDuplicateTerminalIndices,
         finalReplyIdxByItemIdx,
+        renderItemIndices: classifiedItems.map((_, idx) => idx),
         activeRunIdsWithHeader,
         collapsedActiveRunIds,
       };
@@ -3423,12 +3425,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
       for (let i = range.start; i <= range.end; i++) {
         if (finalReplyIdx >= 0) finalReplyIdxByItemIdx.set(i, finalReplyIdx);
       }
+      // 渲染顺序以“完整过程 → 唯一终稿”为准，而不是事件到达顺序；迟到工具/结论不能
+      // 把过程挤到终稿之后。用户消息仍留在本轮起点，其他项目保持原有相对顺序。
+      for (let i = range.start; i <= range.end; i++) {
+        if (i !== finalReplyIdx) renderItemIndices.push(i);
+      }
+      if (finalReplyIdx >= 0) renderItemIndices.push(finalReplyIdx);
 
       const collapsibleIndices: number[] = [];
       // 工具调用前模型输出的过渡性正文（同轮、非最终回答）：先单独收集，
       // 待确认本轮存在工作步骤（工具/思考/计划）后，再按时间顺序统一折入工作过程时间线，
       // 避免每个过渡正文都渲染成带重复 [复制][重试] 操作栏的独立气泡。
       const intermediateAssistantReplyIndices: number[] = [];
+      const intermediateConclusionIndices: number[] = [];
       let hasProcessItem = false;
       let hasStandaloneThinking = false;
       let toolStepCount = 0;
@@ -3488,8 +3497,27 @@ function saveStoredSessionDraft(key: string, value: string): void {
           // 「全部回复」(all) 则由用户显式选择，仍然在时间线外逐条展示中间回复。
           intermediateAssistantReplyIndices.push(i);
         } else if (it.kind === "conclusion") {
-          if (typeof it.thinking_ms === "number" && it.thinking_ms > 0 && !hasStandaloneThinking) {
+          if (i !== finalReplyIdx && !suppressedDuplicateTerminalIndices.has(i)) {
+            intermediateConclusionIndices.push(i);
+          }
+          if (
+            i === finalReplyIdx &&
+            typeof it.thinking_ms === "number" &&
+            it.thinking_ms > 0 &&
+            !hasStandaloneThinking
+          ) {
             sumThinkingMs += it.thinking_ms;
+          }
+        }
+      }
+
+      // 非选中的不同结论仍是有效内容：默认折入工作过程，展开后可查看；显式「全部回复」
+      // 则保留在时间线外。无论哪种展示，都不再给它第二套结束操作栏。
+      if (hasProcessItem && foldedReplies !== "all") {
+        for (const conclusionIdx of intermediateConclusionIndices) {
+          if (!collapsibleIndices.includes(conclusionIdx)) {
+            collapsibleIndices.push(conclusionIdx);
+            suppressedConclusionIndices.add(conclusionIdx);
           }
         }
       }
@@ -3513,6 +3541,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
             collapsibleIndices.push(replyIdx);
           }
         }
+        collapsibleIndices.sort((a, b) => a - b);
+      }
+      if (intermediateConclusionIndices.length > 0) {
         collapsibleIndices.sort((a, b) => a - b);
       }
 
@@ -3633,6 +3664,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       suppressedConclusionIndices,
       suppressedDuplicateTerminalIndices,
       finalReplyIdxByItemIdx,
+      renderItemIndices,
       activeRunIdsWithHeader,
       collapsedActiveRunIds,
     };
@@ -5819,7 +5851,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     )
                   ) : (
                     <>
-                      {classifiedItems.map((item, idx) => {
+                      {turnProcessMeta.renderItemIndices.map((idx) => {
+                      const item = classifiedItems[idx];
                       if (turnProcessMeta.suppressedDuplicateTerminalIndices.has(idx)) return null;
                       const foldMeta = turnProcessMeta.byItemIdx.get(idx);
                       const foldToggle =

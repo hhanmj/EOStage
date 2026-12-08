@@ -389,6 +389,37 @@ function buildEarlyConclusionExportEvents(): AgentStreamEvent[] {
   ];
 }
 
+const DISTINCT_CONCLUSION = "导出目录已确认，文档将写入备用位置。";
+
+function buildDistinctMixedExportEvents(): AgentStreamEvent[] {
+  return buildExportTurnEvents(["conclusion", "message"]).map((event) =>
+    event.kind === "conclusion"
+      ? {
+          ...event,
+          payload: { ...event.payload, text: DISTINCT_CONCLUSION },
+        }
+      : event
+  );
+}
+
+function buildLateToolExportEvents(): AgentStreamEvent[] {
+  return [
+    ...buildExportTurnEvents(["message"]),
+    {
+      seq: 7,
+      ts: "2026-11-11T00:00:08Z",
+      kind: "tool_round",
+      payload: {
+        run_id: "run-1",
+        call_id: "call-late",
+        tool_id: "export_local_table",
+        status: "done",
+        duration_ms: 250,
+      },
+    },
+  ];
+}
+
 test("多步工具调用回合中间回复折入工作过程时间线", async (suite) => {
   await suite.test(
     "1. 默认（仅最终回答）折叠态只渲染唯一工作过程开关 + 唯一最终回答 + 唯一操作栏",
@@ -1126,6 +1157,66 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       assert.equal((view.container.textContent || "").split(EXPORT_FINAL).length - 1, 1);
       assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
       assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
+    }
+  );
+
+  await suite.test(
+    "12. 不同正文的混合终态保留早期内容为过程内容，且只有一套结束控件",
+    async () => {
+      installExportEvents(buildDistinctMixedExportEvents());
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      const finalNode = await waitFor(() =>
+        view.getByText(EXPORT_FINAL, { selector: "[data-testid='agent-markdown-renderer'] *" })
+      );
+      assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
+      assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
+      assert.equal(
+        (view.container.textContent || "").includes(DISTINCT_CONCLUSION),
+        false,
+        "非选中的不同结论应默认折入工作过程"
+      );
+
+      fireEvent.click(view.getByTestId("agent-turn-process-toggle"));
+      await waitFor(() =>
+        assert.ok(
+          (view.container.textContent || "").includes(DISTINCT_CONCLUSION),
+          "展开工作过程后应保留非选中的不同结论正文"
+        )
+      );
+      assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
+      assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
+      assert.ok(
+        view.getByTestId("agent-turn-process-toggle").compareDocumentPosition(finalNode) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        "最终回答应位于完整工作过程之后"
+      );
+    }
+  );
+
+  await suite.test(
+    "13. 最终回答后到达的迟到工具步骤仍渲染在最终回答之前",
+    async () => {
+      installExportEvents(buildLateToolExportEvents());
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      const finalNode = await waitFor(() =>
+        view.getByText(EXPORT_FINAL, { selector: "[data-testid='agent-markdown-renderer'] *" })
+      );
+      const toggle = view.getByTestId("agent-turn-process-toggle");
+      assert.ok(
+        toggle.compareDocumentPosition(finalNode) & Node.DOCUMENT_POSITION_FOLLOWING,
+        "迟到工具步骤不能把工作过程开关挤到最终回答之后"
+      );
+      assert.match(toggle.textContent || "", /3 个步骤/);
+      assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
+      assert.equal(view.queryAllByTestId("btn-turn-usage-icon").length, 1);
+
+      fireEvent.click(toggle);
+      const toolGroups = view.getAllByTestId("agent-tool-group-card");
+      assert.ok(
+        toolGroups[toolGroups.length - 1].compareDocumentPosition(finalNode) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        "迟到工具步骤的完整卡片也必须位于最终回答之前"
+      );
     }
   );
 });
