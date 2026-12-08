@@ -59,7 +59,14 @@ impl UnifiedApplication for FakeService {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(json!({}))
     }
-    fn application_batch_page(&self, _: &str, _: u64, _: u32, _: u32) -> Result<Value, ErrorClass> {
+    fn application_batch_page(
+        &self,
+        _: &str,
+        _: u64,
+        _: u32,
+        _: u32,
+        _: Option<&[String]>,
+    ) -> Result<Value, ErrorClass> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(json!({}))
     }
