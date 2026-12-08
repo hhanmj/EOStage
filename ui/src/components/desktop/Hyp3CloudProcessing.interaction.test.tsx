@@ -2890,3 +2890,64 @@ test("InsarInversionTab reports real stack readiness and pair/epoch counts, neve
     cleanup();
   }
 });
+
+test("Hyp3JobsPanel does not loop getState when parent callbacks change identity", async () => {
+  let getStateCalls = 0;
+  const stableJobs: Hyp3TrackedJob[] = [
+    {
+      deployment: "basic",
+      last_synced_at: "2026-12-03T01:00:00Z",
+      local_project_name: "batch-loop",
+      job: {
+        job_id: "job-loop-1",
+        job_type: "INSAR_GAMMA",
+        name: "batch-loop",
+        status_code: "RUNNING",
+        credit_cost: 1,
+        job_parameters: {},
+        files: [],
+      },
+      local_downloads: {},
+    },
+  ];
+  setHyp3TestAdapter({
+    getState: async () => {
+      getStateCalls += 1;
+      return {
+        earthdata_readiness: "ready",
+        prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+        jobs: stableJobs,
+        active_downloads: [],
+      };
+    },
+  });
+
+  const jobUpdates: Hyp3TrackedJob[][] = [];
+  // Harness mirrors the page: onJobsChange updates parent state, which
+  // re-renders this component with fresh inline callback identities.
+  function Harness() {
+    const [, setTick] = React.useState(0);
+    return React.createElement(Hyp3JobsPanel, {
+      active: true,
+      hideHeader: true,
+      onJobsChange: (next: Hyp3TrackedJob[]) => {
+        jobUpdates.push(next);
+        setTick((value) => value + 1);
+      },
+      onDownloadCompleted: () => {},
+    });
+  }
+
+  try {
+    const view = render(React.createElement(Harness));
+    await waitFor(() => assert.ok(jobUpdates.length >= 1));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(jobUpdates.length, 1, `jobs reported ${jobUpdates.length} times`);
+    assert.ok(getStateCalls <= 3, `getState called ${getStateCalls} times`);
+    cleanup();
+    void view;
+  } finally {
+    setHyp3TestAdapter(null);
+    cleanup();
+  }
+});

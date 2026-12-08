@@ -404,3 +404,26 @@ test("recent_errors is optional for validation", () => {
   );
   assert.equal(validation.ok, true, validation.errors.join("; "));
 });
+
+test("a 230-char diagnostic trimmed to 211 chars still marks truncated", () => {
+  const message = "d".repeat(230);
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "03",
+      recentErrors: [
+        { module: "03", errorCode: "E", message, occurredAt: CAPTURED_AT },
+      ],
+    }),
+  );
+  assert.equal(snapshot.truncated, true);
+  assert.ok(snapshot.recent_errors);
+  const entry = snapshot.recent_errors[0];
+  // prefix "[03/E] " (7) + 211-char body + suffix " @2026-10-01T00:00:00Z" (22) = 240
+  assert.equal(Array.from(entry).length, 240);
+  const body = entry.slice(
+    "[03/E] ".length,
+    entry.length - " @2026-10-01T00:00:00Z".length,
+  );
+  assert.equal(Array.from(body).length, 211);
+  assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+});

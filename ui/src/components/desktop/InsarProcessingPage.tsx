@@ -396,6 +396,13 @@ export function InsarProcessingPage({
     }
   }, []);
 
+  // Stable callback so Hyp3JobsPanel's local-load effect is not re-created on
+  // every page render (which could otherwise re-issue getState repeatedly).
+  const handlePanelDownloadCompleted = useCallback(() => {
+    void refreshLocalState();
+    onDownloadCompleted?.();
+  }, [refreshLocalState, onDownloadCompleted]);
+
   useEffect(() => {
     let cancelled = false;
     hyp3GetState()
@@ -1733,10 +1740,7 @@ export function InsarProcessingPage({
               onOpenAccountSettings={onOpenAccountSettings}
               onJobsChange={setLocalJobs}
               onAccountChange={setAccountCosts}
-              onDownloadCompleted={() => {
-                void refreshLocalState();
-                onDownloadCompleted?.();
-              }}
+              onDownloadCompleted={handlePanelDownloadCompleted}
               onSendToInversion={(batchName, allJobs) => {
                 setLocalJobs(allJobs);
                 setSelectedInversionBatch(batchName);

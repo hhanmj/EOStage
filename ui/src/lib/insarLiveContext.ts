@@ -504,10 +504,15 @@ function buildRecentErrors(
       0,
       INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS - charLength(prefix) - charLength(suffix),
     );
+    // The message is often already <=240 on its own but still has to be cut to
+    // make room for the source/time prefix and suffix; that cut must flip the
+    // truncated flag too (e.g. a 230-char diagnostic shrinks to 211 chars).
+    if (charLength(message) > room) flags.truncated = true;
     const summarized = takeChars(message, room) + suffix;
     const entry = prefix + summarized;
-    if (charLength(entry) > INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS) flags.truncated = true;
-    out.push(takeChars(entry, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS));
+    const boundedEntry = takeChars(entry, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS);
+    if (charLength(boundedEntry) < charLength(entry)) flags.truncated = true;
+    out.push(boundedEntry);
   }
   return out;
 }

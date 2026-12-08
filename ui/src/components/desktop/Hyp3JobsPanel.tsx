@@ -94,6 +94,24 @@ export function Hyp3JobsPanel({
   const showSyncSpinner = useDelayedFlag(syncing, 300);
 
   const completedKeysRef = useRef<Set<string>>(new Set());
+  // De-dupe parent job notifications by a stable signature so a parent re-render
+  // (or a redundant local getState) cannot bounce back into a setState loop.
+  const lastReportedJobsSigRef = useRef<string | null>(null);
+  const reportJobs = useCallback(
+    (next: Hyp3TrackedJob[]) => {
+      if (!onJobsChange) return;
+      const signature = next
+        .map(
+          (item) =>
+            `${item.deployment}|${item.job.job_id}|${item.job.status_code}|${item.last_synced_at}`,
+        )
+        .join("\n");
+      if (signature === lastReportedJobsSigRef.current) return;
+      lastReportedJobsSigRef.current = signature;
+      onJobsChange(next);
+    },
+    [onJobsChange],
+  );
 
   const applySnapshot = useCallback(
     (snap: {
@@ -106,7 +124,7 @@ export function Hyp3JobsPanel({
       setPrefs(snap.prefs);
       setJobs(snap.jobs);
       setActiveDownloads(snap.active_downloads);
-      onJobsChange?.(snap.jobs);
+      reportJobs(snap.jobs);
 
       let sawNewComplete = false;
       for (const dl of snap.active_downloads) {
@@ -122,7 +140,7 @@ export function Hyp3JobsPanel({
         onDownloadCompleted?.();
       }
     },
-    [onDownloadCompleted, onJobsChange]
+    [onDownloadCompleted, reportJobs]
   );
 
   const loadLocalState = useCallback(async () => {
@@ -151,7 +169,7 @@ export function Hyp3JobsPanel({
         ]);
         setJobs(syncRes.jobs);
         setSyncTruncated(Boolean(syncRes.truncated));
-        onJobsChange?.(syncRes.jobs);
+        reportJobs(syncRes.jobs);
         if (accountRes) {
           setUserProfile(accountRes.user);
           onAccountChange?.(accountRes);
@@ -166,7 +184,7 @@ export function Hyp3JobsPanel({
         setSyncing(false);
       }
     },
-    [onAccountChange, onJobsChange]
+    [onAccountChange, reportJobs]
   );
 
   const hasNonTerminalJobs = useMemo(
