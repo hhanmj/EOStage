@@ -87,6 +87,7 @@ function fakeRuntime(styleLoaded = true) {
     getLayer(id: string) { return layers.get(id); }
     addLayer(layer: unknown) { layers.set((layer as any).id, layer); }
     moveLayer() {}
+    setPaintProperty() {}
     removeLayer(id: string) { layers.delete(id); }
     removeSource(id: string) { sources.delete(id); }
     isStyleLoaded() { return styleLoaded; }
@@ -728,7 +729,7 @@ test("Tianditu label visibility toggles in 3D without rebuilding the style", asy
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   const popover = within(view.getByTestId("map-layers-popover"));
-  const labels = popover.getByRole("checkbox", { name: /天地图影像注记/ });
+  const labels = popover.getByTestId("gis-place-labels-switch");
   const stylesBefore = globe.state.styles.length;
   assert.equal(labels.getAttribute("aria-checked"), "true");
   fireEvent.click(labels);
@@ -745,9 +746,9 @@ test("annotation controls are enabled on OSM and locked only for Google Hybrid",
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} layerKey="osm" />);
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-  const labels = within(view.getByTestId("map-layers-popover")).getByRole("checkbox", { name: /天地图影像注记/ });
+  const labels = within(view.getByTestId("map-layers-popover")).getByTestId("gis-place-labels-switch");
   assert.equal((labels as HTMLButtonElement).disabled, false);
   view.rerender(<Harness globe={globe} layerKey="googleHybrid" />);
-  const hybridLabels = within(view.getByTestId("map-layers-popover")).getByRole("checkbox", { name: /天地图影像注记/ });
+  const hybridLabels = within(view.getByTestId("map-layers-popover")).getByTestId("gis-place-labels-switch");
   assert.equal((hybridLabels as HTMLButtonElement).disabled, true);
 });

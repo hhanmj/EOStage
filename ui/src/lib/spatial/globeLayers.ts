@@ -10,6 +10,7 @@ export type GlobeRasterOverlay = {
   tileUrlTemplate?: string | null;
   maxZoom?: number;
   attribution?: string;
+  opacity?: number;
 };
 
 export type GlobeLayers = {
@@ -17,6 +18,8 @@ export type GlobeLayers = {
   scenes: FeatureCollection;
   selectedScenes: FeatureCollection;
   images: GlobeRasterOverlay[];
+  aoiOpacity?: number;
+  scenesOpacity?: number;
 };
 
 function validBbox(bbox: Bbox | null | undefined): bbox is Bbox {
@@ -72,6 +75,8 @@ export function buildGlobeLayers(input: {
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
   images?: readonly GlobeRasterOverlay[];
+  aoiOpacity?: number;
+  scenesOpacity?: number;
 }): GlobeLayers {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
   const sceneFeatures = input.scenes.flatMap((scene) => {
@@ -97,6 +102,8 @@ export function buildGlobeLayers(input: {
     scenes: collection(sceneFeatures),
     selectedScenes: collection(sceneFeatures.filter((feature) => feature.properties.selected)),
     images: (input.images ?? []).filter((image) => validBbox(image.bbox) && Boolean(image.url || image.tileUrlTemplate)),
+    aoiOpacity: input.aoiOpacity,
+    scenesOpacity: input.scenesOpacity,
   };
 }
 

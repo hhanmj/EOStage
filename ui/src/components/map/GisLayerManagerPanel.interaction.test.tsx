@@ -1,0 +1,280 @@
+import "../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test, { beforeEach } from "node:test";
+import React from "react";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { LOCALE_STORAGE_KEY } from "../../i18n";
+import {
+  getMapLayerStoreSnapshot,
+  registerExternalMapLayer,
+  resetMapLayerStoreForTest,
+  selectOrderedLayers,
+  syncDerivedMapLayers,
+  type DerivedMapLayerInput,
+} from "../../lib/mapLayerStore";
+import { GisLayerManagerPanel } from "./GisLayerManagerPanel";
+
+const BBOX = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" as const };
+
+function seedLayers(): DerivedMapLayerInput[] {
+  return [
+    {
+      id: "aoi:active",
+      kind: "aoi",
+      group: "vector",
+      origin: "aoi",
+      title: "Workspace AOI",
+      persistence: "system",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "AOI", color: "#eab308" }] },
+      source: { bbox: BBOX },
+    },
+    {
+      id: "workbench:scene-footprints",
+      kind: "scene_footprint",
+      group: "vector",
+      origin: "workbench",
+      title: "工作台检索足迹",
+      persistence: "system",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "升轨", color: "#2563eb" }] },
+      source: { bbox: BBOX },
+    },
+    {
+      id: "gee:ndvi",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "NDVI",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.88,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: -0.2, max: 0.85, unit: "NDVI", palette: ["#8c510a", "#1b6b4a"] } },
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,AA==", geeLayerId: "ndvi" },
+    },
+    {
+      id: "preview:s1",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Sentinel-1 Quicklook",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: false,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "Quicklook", color: "#0284c7" }] },
+      source: { bbox: BBOX, imageUrl: "https://example.invalid/s1.png", sceneId: "s1" },
+    },
+    {
+      id: "agent:s1",
+      kind: "agent_synced",
+      group: "vector",
+      origin: "agent",
+      title: "Synced Agent Layer",
+      persistence: "persistent",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: false },
+      legend: { items: [{ label: "Agent", color: "#8b5cf6" }] },
+      source: { bbox: BBOX, agentLayerId: "s1" },
+    },
+  ];
+}
+
+beforeEach(() => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  resetMapLayerStoreForTest();
+  syncDerivedMapLayers("manual", seedLayers());
+});
+
+test.afterEach(() => {
+  cleanup();
+});
+
+function rowButton(row: HTMLElement, fragment: string): HTMLElement {
+  const button = Array.from(row.querySelectorAll("button"))
+    .find((item) => (item.getAttribute("aria-label") ?? "").includes(fragment));
+  if (!button) throw new Error(`button containing ${fragment} not found`);
+  return button;
+}
+
+test("production layer manager renders grouped stack rows and hides footer-managed kinds", () => {
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  assert.ok(view.getByTestId("gis-layer-manager"));
+  for (const id of ["aoi:active", "workbench:scene-footprints", "gee:ndvi", "preview:s1", "agent:s1"]) {
+    assert.ok(view.getByTestId(`gis-layer-row-${id}`), `missing row ${id}`);
+  }
+  // Footer-managed kinds (basemap / place labels / terrain) never render as stack rows
+  assert.equal(view.queryByTestId("gis-layer-row-system:basemap"), null);
+  assert.equal(view.queryByTestId("gis-layer-row-system:place-labels"), null);
+  assert.equal(view.queryByTestId("gis-layer-row-system:terrain"), null);
+  assert.ok(view.getByTestId("gis-layer-group-overlay"));
+  assert.ok(view.getByTestId("gis-layer-group-vector"));
+});
+
+test("visibility toggle drives the unified store and fires GEE / Agent callbacks", () => {
+  const geeCalls: any[][] = [];
+  const agentCalls: any[][] = [];
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      onToggleGeeLayer={(geeLayerId, visible) => geeCalls.push([geeLayerId, visible])}
+      onToggleAgentLayer={(agentLayerId) => agentCalls.push([agentLayerId])}
+    />,
+  );
+  fireEvent.click(rowButton(view.getByTestId("gis-layer-row-gee:ndvi"), "NDVI"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"]?.visible, false);
+  assert.deepEqual(geeCalls, [["ndvi", false]]);
+
+  fireEvent.click(rowButton(view.getByTestId("gis-layer-row-agent:s1"), "Synced Agent Layer"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["agent:s1"]?.visible, false);
+  assert.deepEqual(agentCalls, [["s1"]]);
+});
+
+test("live opacity slider writes the unified store", () => {
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const row = view.getByTestId("gis-layer-row-gee:ndvi");
+  fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+  const slider = row.querySelector('input[type="range"]') as HTMLInputElement;
+  fireEvent.change(slider, { target: { value: "45" } });
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"]?.opacity, 0.45);
+});
+
+test("up/down reorder buttons change store z-order", () => {
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const previewRow = view.getByTestId("gis-layer-row-preview:s1");
+  fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(previewRow, "上移"));
+  const order = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((layer) => layer.id);
+  assert.ok(order.indexOf("preview:s1") < order.indexOf("gee:ndvi"));
+});
+
+test("pin protects ephemeral layers from the clear sweep; remove fires the GEE callback", () => {
+  const geeRemoveCalls: any[][] = [];
+  const geeClearCalls: any[][] = [];
+  const previewClearCalls: any[][] = [];
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      onRemoveGeeLayer={(geeLayerId) => geeRemoveCalls.push([geeLayerId])}
+      onClearUnpinnedGeeLayers={() => geeClearCalls.push([])}
+      onClearPinnedPreviews={() => previewClearCalls.push([])}
+    />,
+  );
+  const geeRow = view.getByTestId("gis-layer-row-gee:ndvi");
+  fireEvent.click(rowButton(geeRow, "固定"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"]?.pinned, true);
+
+  fireEvent.click(
+    view.getByTestId("gis-layer-manager").querySelector('button[aria-label*="清空"]') as HTMLElement,
+  );
+  // Pinned GEE survives the sweep, so no GEE clear callback fires
+  assert.deepEqual(geeClearCalls, []);
+  assert.ok(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"], "pinned GEE must survive");
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["preview:s1"], undefined);
+  assert.deepEqual(previewClearCalls, [[]]);
+
+  // Unpinned GEE is removed by the next sweep and fires the GEE clear callback
+  fireEvent.click(rowButton(view.getByTestId("gis-layer-row-gee:ndvi"), "取消固定"));
+  fireEvent.click(
+    view.getByTestId("gis-layer-manager").querySelector('button[aria-label*="清空"]') as HTMLElement,
+  );
+  assert.deepEqual(geeClearCalls, [[]]);
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"], undefined);
+});
+
+test("conditional swipe slots assign store slots and sync GEE swipe state", () => {
+  const swipeCalls: any[][] = [];
+  const view = render(
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      onSwipeGeeChange={(patch) => swipeCalls.push([patch])}
+    />,
+  );
+  const geeRow = view.getByTestId("gis-layer-row-gee:ndvi");
+  fireEvent.click(geeRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(geeRow, "卷帘 L"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.swipe.leftLayerId, "gee:ndvi");
+  assert.deepEqual(swipeCalls, [[{ enabled: false, leftLayerId: "ndvi", rightLayerId: null, positionPct: 50 }]]);
+
+  const previewRow = view.getByTestId("gis-layer-row-preview:s1");
+  fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(previewRow, "卷帘 R"));
+  const ws = getMapLayerStoreSnapshot().workspaces.manual;
+  assert.equal(ws.swipe.enabled, true);
+  assert.equal(ws.swipe.leftLayerId, "gee:ndvi");
+  assert.equal(ws.swipe.rightLayerId, "preview:s1");
+});
+
+test("zoom-to-layer fires focusBounds for bbox-backed layers", () => {
+  const calls: any[][] = [];
+  const view = render(<GisLayerManagerPanel workspaceId="manual" onFocusBounds={(bbox) => calls.push([bbox])} />);
+  const row = view.getByTestId("gis-layer-row-preview:s1");
+  fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(row, "缩放到"));
+  assert.deepEqual(calls, [[BBOX]]);
+});
+
+test("declarative external overlay rows render and survive derived re-syncs", () => {
+  registerExternalMapLayer("manual", {
+    id: "insar:los-velocity",
+    providerId: "insar-velocity-plugin",
+    kind: "external_raster",
+    title: "InSAR LOS Velocity",
+    subtitle: "MintPy mean velocity (mm/yr)",
+    persistence: "persistent",
+    opacity: 0.75,
+    legend: {
+      continuous: { min: -40, max: 40, unit: "mm/yr", palette: ["#b91c1c", "#f8fafc", "#1d4ed8"] },
+    },
+    source: { bbox: BBOX, tileUrlTemplate: "https://example.invalid/insar/{z}/{x}/{y}.png", maxZoom: 16 },
+  });
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
+  const row = view.getByTestId("gis-layer-row-insar:los-velocity");
+  assert.ok(row);
+  assert.equal(row.getAttribute("data-origin"), "external");
+  syncDerivedMapLayers("manual", seedLayers());
+  assert.ok(getMapLayerStoreSnapshot().workspaces.manual.layersById["insar:los-velocity"]);
+});
+
+test("remove button drops the store record and fires the GEE callback", () => {
+  const geeRemoveCalls: any[][] = [];
+  const view = render(
+    <GisLayerManagerPanel workspaceId="manual" onRemoveGeeLayer={(geeLayerId) => geeRemoveCalls.push([geeLayerId])} />,
+  );
+  const geeRow = view.getByTestId("gis-layer-row-gee:ndvi");
+  fireEvent.click(geeRow.querySelector("button[aria-expanded]") as HTMLElement);
+  fireEvent.click(rowButton(geeRow, "移除"));
+  assert.equal(getMapLayerStoreSnapshot().workspaces.manual.layersById["gee:ndvi"], undefined);
+  assert.deepEqual(geeRemoveCalls, [["ndvi"]]);
+});

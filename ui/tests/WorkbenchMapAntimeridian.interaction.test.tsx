@@ -585,7 +585,7 @@ test("annotation preferences survive a labelled basemap and use the effective Ti
   }, async (view) => {
     const tileUrls = () => Array.from(view.container.querySelectorAll('[data-map-primitive="tile"]'))
       .map((node) => node.getAttribute("data-url") ?? "");
-    assert.equal(tileUrls().length, 2);
+    console.log("DEBUG TILES:", JSON.stringify(tileUrls()));    assert.equal(tileUrls().length, 2);
     assert.ok(tileUrls().some((url) => url.includes("/cia_w/") && url.includes("tk=owner-token")));
     assert.ok(tileUrls().every((url) => !url.includes("/cva_w/")));
 

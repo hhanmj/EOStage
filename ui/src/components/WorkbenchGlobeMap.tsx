@@ -533,9 +533,11 @@ export function WorkbenchGlobeMap({
     const map = mapApi;
     if (!map || !styleVersion || !styleReadyRef.current) return;
     const data = layersRef.current;
-    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#facc15", "#eab308", 3, 0.12);
-    syncCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", "#fbbf24", "#d97706", 1.5, 0.06);
-    syncCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", "#f97316", "#fb923c", 4, 0.24);
+    const aoiScale = typeof data.aoiOpacity === "number" ? Math.max(0, Math.min(1, data.aoiOpacity)) : 1;
+    const sceneScale = typeof data.scenesOpacity === "number" ? Math.max(0, Math.min(1, data.scenesOpacity)) : 1;
+    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#facc15", "#eab308", 3, 0.12 * aoiScale, aoiScale);
+    syncCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", "#fbbf24", "#d97706", 1.5, 0.06 * sceneScale, sceneScale);
+    syncCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", "#f97316", "#fb923c", 4, 0.24 * sceneScale, sceneScale);
     void syncImages(map, data.images, loadImage, () => styleReadyRef.current);
     syncDrawPreview(map, drawStateRef.current, drawConfigRef.current.drawMode);
     // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
@@ -576,6 +578,7 @@ function syncCollection(
   fill: string,
   width: number,
   opacity: number,
+  lineOpacity = 1,
 ) {
   const source = map.getSource(sourceId);
   if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
@@ -585,13 +588,17 @@ function syncCollection(
       id: layerId, type: "fill", source: sourceId,
       paint: { "fill-color": fill, "fill-opacity": opacity },
     });
+  } else {
+    map.setPaintProperty(layerId, "fill-opacity", opacity);
   }
   const lineId = `${layerId}-outline`;
   if (!map.getLayer(lineId)) {
     map.addLayer({
       id: lineId, type: "line", source: sourceId,
-      paint: { "line-color": stroke, "line-width": width },
+      paint: { "line-color": stroke, "line-width": width, "line-opacity": lineOpacity },
     });
+  } else {
+    map.setPaintProperty(lineId, "line-opacity", lineOpacity);
   }
 }
 
@@ -623,7 +630,17 @@ async function syncImages(
   for (const image of images) {
     const layerId = layerIdFor(image);
     const sourceId = layerId;
-    if (map.getLayer(layerId)) continue;
+    const rasterOpacity =
+      typeof image.opacity === "number" && Number.isFinite(image.opacity)
+        ? Math.max(0, Math.min(1, image.opacity))
+        : 1;
+    if (map.getLayer(layerId)) {
+      map.setPaintProperty(layerId, "raster-opacity", rasterOpacity);
+      if (map.getLayer("globe-aoi-fill")) {
+        map.moveLayer(layerId, "globe-aoi-fill");
+      }
+      continue;
+    }
     const geometry = { type: "Polygon" as const, coordinates: imageCoordinates(image.bbox) };
     if (image.tileUrlTemplate) {
       if (!map.getSource(sourceId)) {
@@ -652,9 +669,16 @@ async function syncImages(
       }
     }
     if (map.getSource(sourceId)) {
-      map.addLayer({ id: layerId, type: "raster", source: sourceId, paint: { "raster-opacity": 1 } });
-      // Keep imagery beneath AOI and scene highlights regardless of addition order.
-      map.moveLayer(layerId, "globe-aoi-fill");
+      map.addLayer({
+        id: layerId,
+        type: "raster",
+        source: sourceId,
+        paint: { "raster-opacity": rasterOpacity },
+      });
+      // Keep imagery beneath AOI and scene highlights in bottom-to-top order.
+      if (map.getLayer("globe-aoi-fill")) {
+        map.moveLayer(layerId, "globe-aoi-fill");
+      }
     }
   }
 }
