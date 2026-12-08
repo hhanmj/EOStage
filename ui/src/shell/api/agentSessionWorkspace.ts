@@ -571,6 +571,25 @@ export interface AgentSessionWorkspacePatch {
   clearedEventSeq?: number | null;
 }
 
+export interface ImportAgentWorkbenchBatchInput {
+  sessionId: string;
+  sourceBatchId: string;
+  sourceResourceId: string | null;
+  selectedSceneIds: readonly string[];
+  workingAoi: Bbox | null;
+  workingGeometry: Record<string, unknown> | null;
+  aoiLabel: string;
+}
+
+export interface ImportedAgentWorkbenchBatch {
+  state: AgentSessionWorkspaceState;
+  batchId: string;
+  totalCount: number;
+  selectedCount: number;
+}
+
+type AgentWorkspaceInvoker = (command: string, args: Record<string, unknown>) => Promise<unknown>;
+
 const memoryWorkspaceBySession = new Map<string, AgentSessionWorkspaceState>();
 
 function isTauriRuntime(): boolean {
@@ -587,6 +606,91 @@ async function invokeTauri<T>(command: string, args: Record<string, unknown>): P
   } catch {
     return null;
   }
+}
+
+/**
+ * Explicit backend handoff. The command clones the full frozen source batch;
+ * no scene list is sent through the model composer or truncated into Markdown.
+ */
+export async function importAgentWorkbenchBatch(
+  input: ImportAgentWorkbenchBatchInput,
+  invoke?: AgentWorkspaceInvoker
+): Promise<ImportedAgentWorkbenchBatch> {
+  const sessionId = input.sessionId.trim();
+  const sourceBatchId = input.sourceBatchId.trim();
+  if (!sessionId || !sourceBatchId) {
+    throw new Error("AGENT_IMPORT_INVALID_REQUEST");
+  }
+  const run = invoke ?? (async (command: string, args: Record<string, unknown>) => {
+    if (!isTauriRuntime()) throw new Error("AGENT_IMPORT_TAURI_UNAVAILABLE");
+    const mod = await import("@tauri-apps/api/core");
+    return mod.invoke(command, args);
+  });
+  const raw = await run("agent_import_workbench_batch", {
+    sessionId,
+    // Nested request fields are Rust serde names (`deny_unknown_fields`);
+    // only the Tauri command argument `sessionId` uses IPC camelCase.
+    request: {
+      source_batch_id: sourceBatchId,
+      source_resource_id: input.sourceResourceId,
+      selected_item_ids: [...input.selectedSceneIds],
+      aoi_geojson: input.workingGeometry,
+      aoi_bbox: input.workingAoi
+        ? [input.workingAoi.west, input.workingAoi.south, input.workingAoi.east, input.workingAoi.north]
+        : null,
+      aoi_label: input.aoiLabel || null,
+    },
+  }) as { workspace?: unknown; total_count?: unknown; selected_count?: unknown } | null;
+  const state = normalizeRemoteState(sessionId, raw?.workspace);
+  const batchId = state?.batchId;
+  if (!state || !batchId) throw new Error("AGENT_IMPORT_INVALID_RESPONSE");
+  return {
+    state,
+    batchId,
+    totalCount: typeof raw?.total_count === "number" ? raw.total_count : 0,
+    selectedCount: typeof raw?.selected_count === "number" ? raw.selected_count : 0,
+  };
+}
+
+export interface CacheImportedAgentWorkbenchBatchOptions {
+  scenes?: SceneRow[];
+  rowStates?: Map<string, RowTaskState>;
+  selectedSceneId?: string | null;
+  batches?: AgentSessionBatchEntry[];
+  activeBatchFilter?: "all" | string;
+}
+
+/**
+ * Cache-only commit for a successful backend import. The import command already
+ * persisted AOI/batch/resource identity, so this must never issue a second
+ * `agent_session_set_working_aoi` write.
+ */
+export function cacheImportedAgentWorkbenchBatch(
+  imported: ImportedAgentWorkbenchBatch,
+  options: CacheImportedAgentWorkbenchBatchOptions = {}
+): AgentSessionWorkspaceState {
+  const importedBatch: AgentSessionBatchEntry = {
+    batchId: imported.batchId,
+    resourceId: imported.state.resourceId,
+    revision: 0,
+    scenes: options.scenes ?? [],
+    rowStates: options.rowStates ?? new Map<string, RowTaskState>(),
+    totalCount: imported.totalCount,
+    updatedAtMs: Date.now(),
+  };
+  return setAgentSessionWorkspaceCacheState(imported.state.sessionId, {
+    workingAoi: imported.state.workingAoi,
+    workingGeometry: imported.state.workingGeometry,
+    aoiLabel: imported.state.aoiLabel,
+    batchId: imported.batchId,
+    resourceId: imported.state.resourceId,
+    scenes: options.scenes,
+    rowStates: options.rowStates,
+    batchTotalCount: imported.totalCount,
+    selectedSceneId: options.selectedSceneId,
+    batches: options.batches ?? [importedBatch],
+    activeBatchFilter: options.activeBatchFilter,
+  });
 }
 
 function parseBbox(raw: unknown): Bbox | null {
@@ -755,13 +859,14 @@ export async function getAgentSessionWorkspaceState(
 }
 
 /**
- * Updates cached & backend-persisted isolated workspace state for `sessionId`.
- * Never mutates Manual Workbench state or other sessions.
+ * Updates only the per-session UI cache. Used after `agent_import_workbench_batch`
+ * has already persisted the authoritative backend workspace, avoiding a second
+ * racing backend write.
  */
-export async function setAgentSessionWorkspaceState(
+export function setAgentSessionWorkspaceCacheState(
   sessionId: string,
   patch: AgentSessionWorkspacePatch
-): Promise<AgentSessionWorkspaceState> {
+): AgentSessionWorkspaceState {
   const sid = sessionId.trim();
   const prev = memoryWorkspaceBySession.get(sid) ?? {
     sessionId: sid,
@@ -792,6 +897,19 @@ export async function setAgentSessionWorkspaceState(
       patch.clearedEventSeq !== undefined ? patch.clearedEventSeq : prev.clearedEventSeq,
   };
   memoryWorkspaceBySession.set(sid, next);
+  return next;
+}
+
+/**
+ * Updates cached & backend-persisted isolated workspace state for `sessionId`.
+ * Never mutates Manual Workbench state or other sessions.
+ */
+export async function setAgentSessionWorkspaceState(
+  sessionId: string,
+  patch: AgentSessionWorkspacePatch
+): Promise<AgentSessionWorkspaceState> {
+  const sid = sessionId.trim();
+  const next = setAgentSessionWorkspaceCacheState(sid, patch);
 
   if (
     patch.workingAoi !== undefined ||

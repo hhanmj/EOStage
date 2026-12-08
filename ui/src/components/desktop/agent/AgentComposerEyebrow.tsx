@@ -13,6 +13,7 @@ import {
   Layers,
   Loader2,
   MapPin,
+  Paperclip,
   Pencil,
   X,
   Zap,
@@ -44,6 +45,11 @@ export interface AgentComposerEyebrowProps {
   onSteerQueued: (id: string) => void;
   onEditQueued: (id: string) => void;
   onRemoveQueued: (id: string) => void;
+  workbenchHandoff?: {
+    label: string;
+    onDismiss: () => void;
+    onOpenMap?: () => void;
+  } | null;
 }
 
 export function AgentComposerEyebrow({
@@ -64,6 +70,7 @@ export function AgentComposerEyebrow({
   onSteerQueued,
   onEditQueued,
   onRemoveQueued,
+  workbenchHandoff = null,
 }: AgentComposerEyebrowProps) {
   const { t } = useI18n();
 
@@ -141,6 +148,36 @@ export function AgentComposerEyebrow({
             ))}
           </div>
         )}
+        {workbenchHandoff && (
+          <div className="flex items-center gap-1.5 pt-0.5 text-xs">
+            <div
+              data-testid="agent-workbench-handoff-chip"
+              className="inline-flex items-center gap-1 min-w-0 rounded-full bg-sp-hover/70 px-2 py-0.5 text-sp-text"
+            >
+              <button
+                type="button"
+                onClick={workbenchHandoff.onOpenMap ?? onOpenMap}
+                title={t("agent.liveContext.viewWorkbenchHandoffOnMap")}
+                className="inline-flex items-center gap-1 min-w-0 text-left hover:text-sp-accent cursor-pointer transition-colors"
+              >
+                <Paperclip className="h-3 w-3 text-sp-accent shrink-0" />
+                <span className="max-w-[260px] truncate font-medium tabular-nums">
+                  {workbenchHandoff.label}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="btn-dismiss-workbench-handoff"
+                onClick={workbenchHandoff.onDismiss}
+                aria-label={t("agent.liveContext.dismissWorkbenchHandoff")}
+                title={t("agent.liveContext.dismissWorkbenchHandoff")}
+                className="rounded-full p-0.5 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -195,7 +232,37 @@ export function AgentComposerEyebrow({
         </button>
       )}
 
-      {scenesCount > 0 && (
+      {workbenchHandoff ? (
+        <>
+          <span className="text-sp-line">·</span>
+          <div
+            data-testid="agent-workbench-handoff-chip"
+            className="inline-flex items-center gap-1 min-w-0 rounded-full bg-sp-hover/70 px-2 py-0.5 text-sp-text"
+          >
+            <button
+              type="button"
+              onClick={workbenchHandoff.onOpenMap ?? onOpenMap}
+              title={t("agent.liveContext.viewWorkbenchHandoffOnMap")}
+              className="inline-flex items-center gap-1 min-w-0 text-left hover:text-sp-accent cursor-pointer transition-colors"
+            >
+              <Paperclip className="h-3 w-3 text-sp-accent shrink-0" />
+              <span className="max-w-[260px] truncate font-medium tabular-nums">
+                {workbenchHandoff.label}
+              </span>
+            </button>
+            <button
+              type="button"
+              data-testid="btn-dismiss-workbench-handoff"
+              onClick={workbenchHandoff.onDismiss}
+              aria-label={t("agent.liveContext.dismissWorkbenchHandoff")}
+              title={t("agent.liveContext.dismissWorkbenchHandoff")}
+              className="rounded-full p-0.5 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        </>
+      ) : scenesCount > 0 ? (
         <>
           <span className="text-sp-line">·</span>
           <button
@@ -205,7 +272,7 @@ export function AgentComposerEyebrow({
             className="inline-flex items-center gap-1 text-sp-text hover:text-sp-accent cursor-pointer transition-colors"
           >
             <Layers className="h-3.5 w-3.5 text-sp-accent shrink-0" />
-            <span className="max-w-[210px] truncate font-medium">
+            <span className="max-w-[210px] truncate font-medium tabular-nums">
               {t("agent.liveContext.batchInline", {
                 name: sourceLabel || t("agent.liveContext.currentResults"),
                 count: scenesCount,
@@ -213,7 +280,7 @@ export function AgentComposerEyebrow({
             </span>
           </button>
         </>
-      )}
+      ) : null}
 
       {checkedCount > 0 && (
         <>

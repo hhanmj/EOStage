@@ -27,7 +27,9 @@ use insar_agent_model::{
     block_on, privacy, CancellationToken, Completion, ErrorKind, Message, ModelError, ModelEvent,
     ToolCall, ToolDescription,
 };
-use insar_core::{SnapshotItem, TaskLifecycleStatus};
+use insar_core::{
+    SearchWorkbenchState, SnapshotItem, StoreSearchBatchRequest, TaskLifecycleStatus,
+};
 use insar_store::{AgentApprovalRow, AgentPlanRow, AgentRunFlags, AgentRunRow, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -462,7 +464,101 @@ pub struct SessionWorkspaceState {
     pub cleared_event_seq: Option<u64>,
     #[serde(default)]
     pub workspace_generation: u64,
+    /// Explicitly handed-off scene IDs, surfaced by `workbench_page` as
+    /// session-owned structured metadata rather than a truncated attachment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_item_ids: Vec<String>,
+    /// Batch that owns `selected_item_ids`; selections never move with active batch changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_item_batch_id: Option<String>,
+    /// Imported batches remain session-owned after another batch becomes active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_batch_ids: Vec<String>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentImportWorkbenchBatchRequest {
+    pub source_batch_id: String,
+    pub source_resource_id: Option<String>,
+    #[serde(default)]
+    pub selected_item_ids: Vec<String>,
+    pub aoi_geojson: Option<serde_json::Map<String, Value>>,
+    pub aoi_bbox: Option<Vec<f64>>,
+    pub aoi_label: Option<String>,
+}
+
+impl AgentImportWorkbenchBatchRequest {
+    fn validate(&self) -> Result<(), HostError> {
+        let scalar = |value: &str, max: usize| {
+            !value.is_empty()
+                && value.len() <= max
+                && value == value.trim()
+                && !value.chars().any(char::is_control)
+        };
+        if !scalar(&self.source_batch_id, 128)
+            || self.selected_item_ids.len() > 250
+            || !self
+                .selected_item_ids
+                .iter()
+                .all(|item_id| scalar(item_id, 256))
+        {
+            return Err(HostError::Invalid);
+        }
+        let unique = self.selected_item_ids.iter().collect::<HashSet<_>>().len();
+        if unique != self.selected_item_ids.len() {
+            return Err(HostError::Invalid);
+        }
+        if let Some(resource_id) = self.source_resource_id.as_deref() {
+            if !scalar(resource_id, 128) {
+                return Err(HostError::Invalid);
+            }
+        }
+        if let Some(label) = self.aoi_label.as_deref() {
+            if label.chars().count() > 160 || label.chars().any(char::is_control) {
+                return Err(HostError::Invalid);
+            }
+        }
+        if let Some(bbox) = &self.aoi_bbox {
+            if bbox.len() != 4 || !bbox.iter().all(|value| value.is_finite()) {
+                return Err(HostError::Invalid);
+            }
+            let (west, south, east, north) = (bbox[0], bbox[1], bbox[2], bbox[3]);
+            if !(-180.0..=180.0).contains(&west)
+                || !(-180.0..=180.0).contains(&east)
+                || west >= east
+                || !(-90.0..=90.0).contains(&south)
+                || !(-90.0..=90.0).contains(&north)
+                || south >= north
+            {
+                return Err(HostError::Invalid);
+            }
+        }
+        if let Some(geometry) = &self.aoi_geojson {
+            if !matches!(
+                geometry.get("type").and_then(Value::as_str),
+                Some(
+                    "Polygon"
+                        | "MultiPolygon"
+                        | "Feature"
+                        | "FeatureCollection"
+                        | "GeometryCollection"
+                )
+            ) {
+                return Err(HostError::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentImportWorkbenchBatchResult {
+    pub workspace: SessionWorkspaceState,
+    pub total_count: u64,
+    pub selected_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunSummary {
     pub run_id: String,
@@ -7191,6 +7287,7 @@ where
                 Some(&self.run_id),
                 self.workspace_generation,
             );
+            let selected_item_ids = self.host.session_selected_item_ids(&self.session_id);
             let resolved = match session_batch {
                 Some((batch_id, rev)) => {
                     let page_u32 = u32::try_from(page_index).unwrap_or(u32::MAX);
@@ -7203,6 +7300,8 @@ where
                         Ok(mut val) => {
                             if let Some(obj) = val.as_object_mut() {
                                 obj.insert("scope".into(), json!("agent_session"));
+                                obj.insert("selected_item_ids".into(), json!(selected_item_ids));
+                                obj.insert("selected_count".into(), json!(selected_item_ids.len()));
                             }
                             Ok(val)
                         }
@@ -7221,6 +7320,8 @@ where
                     "page_index": page_index,
                     "page_size": page_size,
                     "scope": "agent_session",
+                    "selected_item_ids": [],
+                    "selected_count": 0,
                 })),
             };
             return match resolved {
@@ -8691,6 +8792,35 @@ where
                     ws.active_batch_id = target_batch_id.clone();
                     ws.active_resource_id = target_resource_id.clone();
                     ws.active_batch_revision = target_batch_rev;
+                    if let Some(ws_obj) = snapshot_ws_to_restore.as_ref().and_then(Value::as_object)
+                    {
+                        ws.selected_item_ids = ws_obj
+                            .get("selected_item_ids")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        ws.selected_item_batch_id = ws_obj
+                            .get("selected_item_batch_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        ws.imported_batch_ids = ws_obj
+                            .get("imported_batch_ids")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
                 })
                 .is_ok()
             {
@@ -8758,6 +8888,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8792,6 +8925,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8827,6 +8963,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         if state.workspace_generation != expected_generation {
             return Ok(None);
@@ -8863,6 +9002,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         if !state.initialized {
             state.session_id = session_id.to_owned();
@@ -8882,6 +9024,19 @@ where
             .map(|state| state.working_aoi)
     }
 
+    fn session_selected_item_ids(&self, session_id: &str) -> Vec<String> {
+        let _files = lock(&self.files);
+        self.read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()
+            .filter(|state| {
+                state.selected_item_batch_id.is_some()
+                    && state.selected_item_batch_id == state.active_batch_id
+            })
+            .map(|state| state.selected_item_ids)
+            .unwrap_or_default()
+    }
+
     fn session_owned_batches(
         &self,
         session_id: &str,
@@ -8898,6 +9053,12 @@ where
                     .filter(|s| !s.is_empty())
                 {
                     owned.insert(bid.to_owned());
+                }
+                for bid in &ws.imported_batch_ids {
+                    let trimmed = bid.trim();
+                    if !trimmed.is_empty() {
+                        owned.insert(trimmed.to_owned());
+                    }
                 }
             }
         }
@@ -9031,6 +9192,119 @@ where
         latest_from_events.map(|bid| (bid, 0))
     }
 
+    /// Clones the complete frozen Manual Workbench batch into this Agent
+    /// session as a detached snapshot. The global workbench selection is never
+    /// activated or mutated.
+    pub fn session_import_workbench_batch(
+        &self,
+        session_id: &str,
+        request: AgentImportWorkbenchBatchRequest,
+    ) -> Result<AgentImportWorkbenchBatchResult, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        let _ = self.session_dir(session_id)?;
+        request.validate()?;
+        let source_batch_id = request.source_batch_id.trim().to_owned();
+        let (mut cloned, source_aoi) = self.service.with_store(|store| {
+            let source = store
+                .load_search_batch(&source_batch_id)?
+                .ok_or(StoreError::NotFound)?;
+            Ok::<_, StoreError>((source.clone(), source.aoi_geojson.clone()))
+        })??;
+        let candidate_ids = cloned
+            .candidates
+            .iter()
+            .map(|item| item.item_id.clone())
+            .collect::<HashSet<_>>();
+        if request
+            .selected_item_ids
+            .iter()
+            .any(|item_id| !candidate_ids.contains(item_id))
+        {
+            return Err(HostError::Invalid);
+        }
+        let batch_id = self.new_id("agent-batch");
+        cloned.batch_id = batch_id.clone();
+        cloned.created_at = rfc3339(std::time::SystemTime::now());
+        if let Some(geometry) = request.aoi_geojson.as_ref() {
+            cloned.aoi_geojson = Some(geometry.clone());
+        }
+        if let Some(label) = request
+            .aoi_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            cloned.aoi_name = label.to_owned();
+        }
+        let total_count = cloned.candidates.len() as u64;
+        let selected_item_ids = request.selected_item_ids.clone();
+        let resource_id = request
+            .source_resource_id
+            .clone()
+            .or_else(|| source_resource_id(&cloned.provider_id, &cloned.query));
+        let store_request = StoreSearchBatchRequest {
+            batch: cloned,
+            workbench: SearchWorkbenchState {
+                batch_id: batch_id.clone(),
+                checked_item_ids: selected_item_ids.clone(),
+                page_index: 0,
+                page_size: 100,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        self.service
+            .with_store(|store| store.save_search_batch(&store_request))??;
+
+        let aoi_bbox = request.aoi_bbox.clone();
+        let aoi_geometry = request.aoi_geojson.clone().or(source_aoi);
+        let aoi_label = request
+            .aoi_label
+            .clone()
+            .unwrap_or_else(|| store_request.batch.aoi_name.clone());
+        let workspace = self.update_workspace_state(session_id, |ws| {
+            ws.initialized = true;
+            ws.working_aoi = if let Some(geometry) = aoi_geometry {
+                json!({
+                    "state": "active",
+                    "source_kind": "manual_workbench_handoff",
+                    "geometry": geometry,
+                    "bbox": aoi_bbox,
+                    "crs": "EPSG:4326",
+                    "display_name": aoi_label,
+                })
+            } else if let Some(bbox) = aoi_bbox {
+                json!({
+                    "state": "active",
+                    "source_kind": "manual_workbench_handoff",
+                    "geometry": Value::Null,
+                    "bbox": bbox,
+                    "crs": "EPSG:4326",
+                    "display_name": aoi_label,
+                })
+            } else {
+                json!({"state": "none"})
+            };
+            if !ws.imported_batch_ids.iter().any(|owned| owned == &batch_id) {
+                ws.imported_batch_ids.push(batch_id.clone());
+            }
+            ws.active_batch_id = Some(batch_id.clone());
+            ws.active_resource_id = resource_id;
+            ws.active_batch_revision = Some(0);
+            ws.selected_item_ids = selected_item_ids.clone();
+            ws.selected_item_batch_id = Some(batch_id);
+            ws.cleared_event_seq = None;
+            ws.workspace_generation = ws.workspace_generation.saturating_add(1);
+        })?;
+        Ok(AgentImportWorkbenchBatchResult {
+            workspace,
+            total_count,
+            selected_count: selected_item_ids.len() as u64,
+        })
+    }
+
     pub fn session_workspace_state(
         &self,
         session_id: &str,
@@ -9056,6 +9330,9 @@ where
             active_batch_revision: None,
             cleared_event_seq: None,
             workspace_generation: 0,
+            selected_item_ids: Vec::new(),
+            selected_item_batch_id: None,
+            imported_batch_ids: Vec::new(),
         };
         if let Ok(page) = self.stream_poll(session_id, 0) {
             for event in page.events.iter().rev() {
@@ -9183,12 +9460,18 @@ where
                 let trimmed = batch.trim();
                 if trimmed.is_empty() {
                     ws.active_batch_id = None;
+                    ws.selected_item_ids.clear();
+                    ws.selected_item_batch_id = None;
                     if active_batch_revision.is_none() {
                         ws.active_batch_revision = None;
                     }
                     ws.cleared_event_seq = cleared_seq;
                     ws.workspace_generation = ws.workspace_generation.saturating_add(1);
                 } else {
+                    if ws.active_batch_id.as_deref() != Some(trimmed) {
+                        ws.selected_item_ids.clear();
+                        ws.selected_item_batch_id = None;
+                    }
                     ws.active_batch_id = Some(trimmed.to_owned());
                 }
             }
@@ -12093,6 +12376,12 @@ where
                     expected_generation,
                     |ws| {
                         ws.session_id = session_id.to_owned();
+                        if ws.active_batch_id.as_deref() != Some(batch.as_str())
+                            && ws.selected_item_batch_id.is_some()
+                        {
+                            ws.selected_item_ids.clear();
+                            ws.selected_item_batch_id = None;
+                        }
                         ws.active_batch_id = Some(batch.clone());
                         if resource_id.is_some() {
                             ws.active_resource_id = resource_id.clone();
