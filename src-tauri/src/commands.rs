@@ -10410,30 +10410,14 @@ pub async fn application_export_spatial_vector(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
-/// Validate a user-clicked local file action target: an existing absolute
-/// regular file with a sane name. The Agent card only ever offers this for
-/// a file an export tool just wrote.
-fn validate_local_file_action_target(path: &str) -> Result<std::path::PathBuf, ShellError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
-        return Err(ShellError::application_service(
-            "V3_LOCAL_FILE_INVALID_PATH",
-        ));
-    }
-    let resolved = std::path::PathBuf::from(trimmed);
-    if !resolved.is_absolute() || !resolved.is_file() {
-        return Err(ShellError::application_service("V3_LOCAL_FILE_NOT_FOUND"));
-    }
-    Ok(resolved)
-}
-
 #[tauri::command]
 pub async fn application_open_local_file(
     window: tauri::WebviewWindow,
     path: String,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
-    let resolved = validate_local_file_action_target(&path)?;
+    let resolved = crate::local_file_actions::validate_local_file_action_target(&path, true)
+        .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::local_file_actions::open_local_file(&resolved).map_err(|error| {
@@ -10451,7 +10435,8 @@ pub async fn application_reveal_local_file(
     path: String,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
-    let resolved = validate_local_file_action_target(&path)?;
+    let resolved = crate::local_file_actions::validate_local_file_action_target(&path, false)
+        .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
     let directory = resolved
         .parent()

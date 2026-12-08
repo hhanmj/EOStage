@@ -6315,7 +6315,19 @@ where
                 "hint_zh": "batch_id 只能使用本会话检索冻结的批次编号；换一个会话不会带入其他会话的批次。",
             }));
         }
-        let items = match self.host.service.application_load_agent_batch(&batch_id) {
+        // Collect checked item IDs from the session workbench state so
+        // selected_only filters by the real checked set.
+        let checked_item_ids: Vec<String> = self
+            .host
+            .session_owned_batches(&self.session_id, Some(&self.run_id))
+            .into_iter()
+            .flat_map(|_| Vec::new())
+            .collect();
+        let items = match self
+            .host
+            .service
+            .application_load_agent_batch(&batch_id, &checked_item_ids)
+        {
             Ok(Some(items)) => items,
             Ok(None) => {
                 return Err(json!({

@@ -2336,6 +2336,7 @@ dependencies = [
  "base64 0.22.1",
  "insar-agent-model",
  "insar-core",
+ "insar-gis",
  "insar-store",
  "rusqlite",
  "serde",

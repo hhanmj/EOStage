@@ -34,6 +34,7 @@ export function ExportedFileCard({
   onRevealFile,
 }: ExportedFileCardProps) {
   const { t } = useI18n();
+  const [error, setError] = React.useState<string | null>(null);
   const path = typeof card.path === "string" ? card.path : "";
   const filename = typeof card.filename === "string" ? card.filename : "";
   const format = typeof card.format === "string" ? card.format : "";
@@ -48,19 +49,27 @@ export function ExportedFileCard({
       ? t("agent.exportedFile.features", { count: card.feature_count })
       : t("agent.exportedFile.rows", { count: count ?? 0 });
 
-  const handleOpen = () => {
+  const handleOpen = async () => {
+    setError(null);
     if (onOpenFile) {
       onOpenFile(path);
       return;
     }
-    void openLocalFile(path);
+    const result = await openLocalFile(path);
+    if (!result.ok) {
+      setError(result.error);
+    }
   };
-  const handleReveal = () => {
+  const handleReveal = async () => {
+    setError(null);
     if (onRevealFile) {
       onRevealFile(path);
       return;
     }
-    void revealLocalFile(path);
+    const result = await revealLocalFile(path);
+    if (!result.ok) {
+      setError(result.error);
+    }
   };
 
   return (
@@ -104,26 +113,34 @@ export function ExportedFileCard({
           {path}
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <button
-          type="button"
-          data-testid="btn-export-card-open"
-          onClick={handleOpen}
-          className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
-        >
-          <FileText className="h-3 w-3 shrink-0" />
-          <span>{t("agent.exportedFile.open")}</span>
-        </button>
-        <button
-          type="button"
-          data-testid="btn-export-card-reveal"
-          onClick={handleReveal}
-          className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
-        >
-          <FolderOpen className="h-3 w-3 shrink-0" />
-          <span>{t("agent.exportedFile.reveal")}</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            data-testid="btn-export-card-open"
+            onClick={handleOpen}
+            className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+          >
+            <FileText className="h-3 w-3 shrink-0" />
+            <span>{t("agent.exportedFile.open")}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="btn-export-card-reveal"
+            onClick={handleReveal}
+            className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+          >
+            <FolderOpen className="h-3 w-3 shrink-0" />
+            <span>{t("agent.exportedFile.reveal")}</span>
+          </button>
+        </div>
+        {error && (
+          <div
+            data-testid="exported-file-card-error"
+            className="mt-1 rounded-sp-sm bg-sp-danger-bg px-2 py-1 text-xs text-sp-danger-text"
+          >
+            {error}
+          </div>
+        )}
       </div>
-    </div>
   );
 }

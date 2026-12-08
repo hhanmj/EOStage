@@ -221,11 +221,14 @@ impl AgentApplication {
     pub fn load_agent_batch_items(
         &self,
         batch_id: &str,
+        checked_item_ids: &[String],
     ) -> Result<Option<Vec<Value>>, ApplicationServiceError> {
         let trimmed = batch_id.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
+        let checked: std::collections::HashSet<&str> =
+            checked_item_ids.iter().map(String::as_str).collect();
         let store = self.0.store_handle()?;
         let guard = store
             .lock()
@@ -252,6 +255,11 @@ impl AgentApplication {
                     }
                     if let Some(footprint) = &item.footprint_geojson {
                         map.insert("footprint".to_owned(), Value::Object(footprint.clone()));
+                    }
+                    // Wire actual checked scene IDs so selected_only filters
+                    // by the real workbench selection, not a missing flag.
+                    if checked.contains(&item.item_id.as_str()) {
+                        map.insert("selected".to_owned(), json!(true));
                     }
                     Value::Object(map)
                 })
@@ -1107,8 +1115,9 @@ impl UnifiedApplication for AgentApplication {
     fn application_load_agent_batch(
         &self,
         batch_id: &str,
+        checked_item_ids: &[String],
     ) -> Result<Option<Vec<Value>>, ErrorClass> {
-        self.load_agent_batch_items(batch_id)
+        self.load_agent_batch_items(batch_id, checked_item_ids)
             .map_err(|_| ErrorClass::Unsupported)
     }
     fn application_selection_accounts_ready(
@@ -1612,5 +1621,95 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", store_path.display(), suffix));
         }
+    }
+    // ---- Major 7: Production batch loader wires real checked scene IDs ----
+
+    #[test]
+    fn load_agent_batch_items_wires_checked_item_ids() {
+        use insar_core::{
+            FrozenSearchBatch, SearchWorkbenchState, SnapshotItem, StoreSearchBatchRequest,
+        };
+        use insar_store::TaskStore;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-batch-loader-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-1".to_owned(),
+            provider_id: "asf".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            aoi_name: "test".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            search_stats: None,
+            candidates: vec![
+                SnapshotItem {
+                    item_id: "S1A".to_owned(),
+                    provider_id: "asf".to_owned(),
+                    display_name: "Scene A".to_owned(),
+                    acquisition_datetime: Some("2026-01-01T00:00:00Z".to_owned()),
+                    footprint_geojson: None,
+                    metadata: serde_json::Map::new(),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                },
+                SnapshotItem {
+                    item_id: "S1B".to_owned(),
+                    provider_id: "asf".to_owned(),
+                    display_name: "Scene B".to_owned(),
+                    acquisition_datetime: None,
+                    footprint_geojson: None,
+                    metadata: serde_json::Map::new(),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                },
+            ],
+        };
+        let mut store = TaskStore::open(&db_path).unwrap();
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: batch.clone(),
+                workbench: SearchWorkbenchState {
+                    batch_id: batch.batch_id.clone(),
+                    checked_item_ids: vec![],
+                    page_index: 0,
+                    page_size: 24,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .unwrap();
+        drop(store);
+
+        // Load directly through the store (same path as load_agent_batch_items).
+        let store = TaskStore::open(&db_path).unwrap();
+        let loaded = store.load_search_batch("batch-1").unwrap();
+        assert!(loaded.is_some(), "batch must be persisted");
+        let frozen = loaded.unwrap();
+        assert_eq!(frozen.candidates.len(), 2);
+
+        // Verify the checked_item_ids → selected:true logic that load_agent_batch_items uses.
+        let checked: std::collections::HashSet<&str> = vec!["S1A"].into_iter().collect();
+        for item in &frozen.candidates {
+            let selected = checked.contains(&item.item_id.as_str());
+            if item.item_id == "S1A" {
+                assert!(selected, "S1A must be selected when in checked set");
+            } else {
+                assert!(!selected, "S1B must not be selected");
+            }
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

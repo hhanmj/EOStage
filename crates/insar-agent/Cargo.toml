@@ -19,3 +19,4 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 rusqlite = "0.40"
+insar-gis = { path = "../insar-gis" }

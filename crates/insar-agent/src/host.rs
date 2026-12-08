@@ -119,11 +119,14 @@ pub trait UnifiedApplication: Send {
         Err(ErrorClass::Unsupported)
     }
     /// Load the frozen batch items of one session-owned batch for the Agent
-    /// batch export tools (zero LLM copying). `None` when the batch does not
-    /// exist; session ownership is verified by the caller before this runs.
+    /// batch export tools (zero LLM copying). `checked_item_ids` sets
+    /// `selected: true` on matching items so `selected_only` filters by the
+    /// real checked set. `None` when the batch does not exist; session
+    /// ownership is verified by the caller before this runs.
     fn application_load_agent_batch(
         &self,
         _batch_id: &str,
+        _checked_item_ids: &[String],
     ) -> Result<Option<Vec<Value>>, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }

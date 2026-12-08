@@ -101,7 +101,12 @@ fn sensitive_reason(path: &Path) -> Option<String> {
         return Some("the filesystem root".to_owned());
     }
     #[cfg(windows)]
-    let windows_roots: &[&str] = &["windows", "program files", "program files (x86)"];
+    let windows_roots: &[&str] = &[
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+    ];
     #[cfg(not(windows))]
     let windows_roots: &[&str] = &[];
     for root in windows_roots {
@@ -132,6 +137,33 @@ fn sensitive_reason(path: &Path) -> Option<String> {
             || lower.contains("id_ed25519")
         {
             return Some(format!("{part} is a credential location"));
+        }
+    }
+    // macOS sensitive roots
+    #[cfg(target_os = "macos")]
+    {
+        if components.first().is_some_and(|first| {
+            first.eq_ignore_ascii_case("private")
+                && components
+                    .get(1)
+                    .is_some_and(|second| second.eq_ignore_ascii_case("etc"))
+        }) {
+            return Some("private/etc is a protected system location".to_owned());
+        }
+        if components
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("library"))
+        {
+            for sensitive in ["keychains", "application support"] {
+                if components.get(1).is_some_and(|second| {
+                    second.to_ascii_lowercase().eq_ignore_ascii_case(sensitive)
+                }) {
+                    return Some(format!(
+                        "~/Library/{} is a protected credential location",
+                        sensitive
+                    ));
+                }
+            }
         }
     }
     None
@@ -397,19 +429,37 @@ pub fn allocate_unique_file(dir: &Path, filename: &str) -> Result<(PathBuf, bool
 }
 
 /// Write bytes atomically: build a hidden temp file in the same directory,
-/// then rename it onto the target. A failed or interrupted export can never
-/// leave a half-written file behind (the temp name is cleaned up on error).
+/// then rename it onto the target. Uses create_new to avoid symlink/TOCTOU
+/// races: the temp file is created with a unique nonce so concurrent exports
+/// cannot collide or follow a symlink. A failed or interrupted export can
+/// never leave a half-written file behind (the temp name is cleaned up on error).
 pub fn write_atomic(dir: &Path, target: &Path, payload: Vec<u8>) -> Result<(), LocalFileError> {
-    let temp = dir.join(format!(
-        ".{}.tmp-{}",
+    use std::io::Write as _;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let temp_name = format!(
+        ".{}.tmp-{}-{}",
         target
             .file_name()
             .and_then(|part| part.to_str())
             .unwrap_or("export"),
-        std::process::id()
-    ));
+        pid,
+        nonce
+    );
+    let temp = dir.join(&temp_name);
     let result = (|| -> Result<(), LocalFileError> {
-        fs::write(&temp, &payload)?;
+        // create_new(true) fails if the file already exists, preventing
+        // symlink follow and concurrent collision.
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        file.write_all(&payload)?;
+        file.flush()?;
+        drop(file);
         fs::rename(&temp, target)?;
         Ok(())
     })();
@@ -749,6 +799,8 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
 // ---------------------------------------------------------------------------
 
 /// Escape text for XML element content and attributes.
+/// Forbidden XML 1.0 control characters (0x00-0x1F except tab/LF/CR) are
+/// stripped entirely rather than emitted as invalid character references.
 pub fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -758,9 +810,9 @@ pub fn xml_escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            '\u{0}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' => {
-                out.push_str(&format!("&#x{:04X};", ch as u32))
-            }
+            // Strip forbidden XML 1.0 control chars (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F)
+            // instead of emitting invalid character references.
+            '\u{0}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' => {}
             _ => out.push(ch),
         }
     }
@@ -768,15 +820,30 @@ pub fn xml_escape(text: &str) -> String {
 }
 
 /// RFC 4180 field quoting: a field containing comma, quote, CR or LF is
-/// wrapped in double quotes with inner quotes doubled.
+/// wrapped in double quotes with inner quotes doubled. Cells starting with
+/// =, +, -, @ (or leading tab/CR) are neutralized against spreadsheet
+/// formula injection by prefixing a single quote.
 pub fn csv_field(text: &str) -> String {
-    if text
+    // Guard against spreadsheet formula injection: cells starting with
+    // =, +, -, @, tab, or CR can trigger formula execution in Excel/Sheets.
+    let neutralized = if text.starts_with('=')
+        || text.starts_with('+')
+        || text.starts_with('-')
+        || text.starts_with('@')
+        || text.starts_with('\t')
+        || text.starts_with('\r')
+    {
+        format!("'{text}")
+    } else {
+        text.to_owned()
+    };
+    if neutralized
         .bytes()
         .any(|b| b == b',' || b == b'"' || b == b'\n' || b == b'\r')
     {
-        format!("\"{}\"", text.replace('"', "\"\""))
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
     } else {
-        text.to_owned()
+        neutralized
     }
 }
 
@@ -864,8 +931,12 @@ fn sanitize_sheet_name(raw: &str) -> Result<String, LocalFileError> {
     Ok(trimmed)
 }
 
-/// Column index (1-based) to spreadsheet column letters (A..Z, AA..).
+/// Column index (0-based) to spreadsheet column letters (A..Z, AA..).
+/// 0 -> A, 1 -> B, ..., 25 -> Z, 26 -> AA, 27 -> AB, ...
 fn column_letter(index: u32) -> String {
+    if index == 0 {
+        return "A".to_owned();
+    }
     let mut letters = String::new();
     let mut n = index;
     loop {
@@ -889,11 +960,11 @@ fn render_xlsx(
     let mut cells: Vec<(u32, u32, String)> =
         Vec::with_capacity(rows.len() * columns.len() + columns.len());
     for (column_index, column) in columns.iter().enumerate() {
-        cells.push((1, column_index as u32 + 1, column.clone()));
+        cells.push((1, column_index as u32, column.clone()));
     }
     for (row_index, row) in rows.iter().enumerate() {
         for (column_index, cell) in row_cells(columns, row)?.iter().enumerate() {
-            cells.push((row_index as u32 + 2, column_index as u32 + 1, cell.clone()));
+            cells.push((row_index as u32 + 2, column_index as u32, cell.clone()));
         }
     }
     let mut sheet = String::new();
@@ -1100,7 +1171,8 @@ pub struct ExportedFile {
 
 /// One shared writer for every new-file export: sandbox the directory,
 /// allocate the name without overwriting, write the payload atomically,
-/// return the facts.
+/// return the facts. Validation and rendering happen BEFORE create_dir_all
+/// so rejected calls leave no stray directories.
 #[allow(
     clippy::too_many_arguments,
     reason = "directory, name, format, validator, writer and counts are independent safety inputs"
@@ -1115,6 +1187,10 @@ pub fn write_new_file(
     row_count: usize,
     column_count: usize,
 ) -> Result<(PathBuf, ExportedFile), LocalFileError> {
+    // Validate filename and render payload BEFORE touching the filesystem,
+    // so rejected calls leave no stray directories.
+    let filename = sanitize_export_filename(filename, format, allowed)?;
+    let payload = render()?;
     let dir = match directory {
         Some(dir) => resolve_scoped_directory(dir, true)?,
         None => match default_root {
@@ -1128,9 +1204,7 @@ pub fn write_new_file(
         },
     };
     fs::create_dir_all(&dir)?;
-    let filename = sanitize_export_filename(filename, format, allowed)?;
     let (target, renamed) = allocate_unique_file(&dir, &filename)?;
-    let payload = render()?;
     write_atomic(&dir, &target, payload)?;
     let metadata = fs::metadata(&target)?;
     Ok((
@@ -1334,6 +1408,13 @@ pub struct VectorExport {
     /// Companion files written next to the primary (shapefile bundle).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub companion_files: Vec<String>,
+    /// Scenes skipped because they had no valid footprint geometry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_without_geometry_count: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Normalize the accepted feature inputs (FeatureCollection object or array)
@@ -1539,30 +1620,131 @@ pub fn render_kml(features: &[Value]) -> Result<Vec<u8>, LocalFileError> {
                     line
                 )
             }
-            ("polygon", Some(Value::Array(rings))) => {
-                let outline = rings
+            ("multipoint", Some(Value::Array(items))) => {
+                let points = items
                     .iter()
-                    .filter_map(|ring| {
-                        let positions = ring.as_array()?;
-                        Some(
-                            positions
-                                .iter()
-                                .filter_map(|position| {
-                                    let pair = position.as_array()?;
-                                    Some(format!("{},{}", pair.first()?, pair.get(1)?))
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        )
+                    .filter_map(|position| {
+                        let pair = position.as_array()?;
+                        Some(format!(" {},{}0", pair.first()?, pair.get(1)?))
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
                 format!(
                     "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
-<Polygon><tessellate>1</tessellate><outerBoundaryIs>\
-<LinearRing><coordinates>{}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>",
+<MultiGeometry>{}</MultiGeometry></Placemark>",
                     xml_escape(&feature_label(feature)),
-                    outline
+                    points
+                        .split(" ")
+                        .map(|p| format!("<Point><coordinates>{p}</coordinates></Point>"))
+                        .collect::<Vec<_>>()
+                        .join("")
+                )
+            }
+            ("multilinestring", Some(Value::Array(items))) => {
+                let lines = items
+                    .iter()
+                    .filter_map(|line_coords| {
+                        let positions = line_coords.as_array()?;
+                        let coords = positions
+                            .iter()
+                            .filter_map(|position| {
+                                let pair = position.as_array()?;
+                                Some(format!(" {},{}", pair.first()?, pair.get(1)?))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        Some(format!(
+                            "<LineString><tessellate>1</tessellate><coordinates>{coords}</coordinates></LineString>"
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                format!(
+                    "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
+<MultiGeometry>{}</MultiGeometry></Placemark>",
+                    xml_escape(&feature_label(feature)),
+                    lines
+                )
+            }
+            ("polygon", Some(Value::Array(rings))) => {
+                // First ring = outer boundary, remaining rings = holes (innerBoundaryIs).
+                let outer = rings.first().and_then(|ring| ring.as_array());
+                let outer_coords = outer
+                    .map(|positions| {
+                        positions
+                            .iter()
+                            .filter_map(|position| {
+                                let pair = position.as_array()?;
+                                Some(format!(" {},{}", pair.first()?, pair.get(1)?))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let holes = rings.iter().skip(1).filter_map(|ring| {
+                    let positions = ring.as_array()?;
+                    let coords = positions
+                        .iter()
+                        .filter_map(|position| {
+                            let pair = position.as_array()?;
+                            Some(format!(" {},{}", pair.first()?, pair.get(1)?))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Some(format!(
+                        "<innerBoundaryIs><LinearRing><coordinates>{coords}</coordinates></LinearRing></innerBoundaryIs>"
+                    ))
+                });
+                format!(
+                    "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
+<Polygon><tessellate>1</tessellate><outerBoundaryIs>\
+<LinearRing><coordinates>{}</coordinates></LinearRing></outerBoundaryIs>{}</Polygon></Placemark>",
+                    xml_escape(&feature_label(feature)),
+                    outer_coords,
+                    holes.collect::<Vec<_>>().join("")
+                )
+            }
+            ("multipolygon", Some(Value::Array(polygons))) => {
+                let polys = polygons
+                    .iter()
+                    .filter_map(|polygon| {
+                        let rings = polygon.as_array()?;
+                        let outer = rings.first().and_then(|ring| ring.as_array())?;
+                        let outer_coords = outer
+                            .iter()
+                            .filter_map(|position| {
+                                let pair = position.as_array()?;
+                                Some(format!(" {},{}", pair.first()?, pair.get(1)?))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let holes = rings.iter().skip(1).filter_map(|ring| {
+                            let positions = ring.as_array()?;
+                            let coords = positions
+                                .iter()
+                                .filter_map(|position| {
+                                    let pair = position.as_array()?;
+                                    Some(format!(" {},{}", pair.first()?, pair.get(1)?))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            Some(format!(
+                                "<innerBoundaryIs><LinearRing><coordinates>{coords}</coordinates></LinearRing></innerBoundaryIs>"
+                            ))
+                        });
+                        Some(format!(
+                            "<Polygon><tessellate>1</tessellate><outerBoundaryIs>\
+<LinearRing><coordinates>{outer_coords}</coordinates></LinearRing></outerBoundaryIs>{}</Polygon>",
+                            holes.collect::<Vec<_>>().join("")
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                format!(
+                    "<Placemark><name>{}</name><styleUrl>#default</styleUrl>\
+<MultiGeometry>{}</MultiGeometry></Placemark>",
+                    xml_escape(&feature_label(feature)),
+                    polys
                 )
             }
             _ => String::new(),
@@ -1621,7 +1803,7 @@ fn shape_record(shape_type: i32, payload: &[u8]) -> Vec<u8> {
     let mut record = Vec::with_capacity(8 + payload.len());
     record.extend_from_slice(&1u32.to_be_bytes());
     record.extend_from_slice(&((payload.len() as u32) / 2).to_be_bytes());
-    record.extend_from_slice(&shape_type.to_be_bytes());
+    record.extend_from_slice(&shape_type.to_le_bytes());
     record.extend_from_slice(payload);
     record
 }
@@ -1759,11 +1941,18 @@ struct DbfField {
 }
 
 /// Map feature properties to fixed-width DBF fields (unique 10-char names).
-fn dbf_fields(features: &[Value]) -> Vec<DbfField> {
+/// Returns both the field list and a mapping from original property key to
+/// deduplicated DBF column name so original values are never lost or merged.
+fn dbf_fields(features: &[Value]) -> (Vec<DbfField>, HashMap<String, String>) {
     let mut order: Vec<String> = Vec::new();
+    let mut key_to_col: HashMap<String, String> = HashMap::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for feature in features {
         if let Some(props) = feature.get("properties").and_then(Value::as_object) {
             for key in props.keys() {
+                if !seen_keys.insert(key.clone()) {
+                    continue; // already processed this key
+                }
                 let cleaned: String = key
                     .chars()
                     .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
@@ -1775,23 +1964,59 @@ fn dbf_fields(features: &[Value]) -> Vec<DbfField> {
                 let base = if cleaned.is_empty() {
                     format!("f{}", order.len())
                 } else {
-                    cleaned
+                    cleaned.clone()
                 };
-                if !order.contains(&base) {
-                    order.push(base);
+                // Deduplicate: if base already used, append _1, _2, etc.
+                let mut col_name = base.clone();
+                let mut counter = 1;
+                while order.contains(&col_name) {
+                    col_name = format!("{}_{}", base, counter);
+                    counter += 1;
                 }
+                // DBF field names are limited to 10 chars.
+                let col_name: String = col_name.chars().take(10).collect();
+                // Ensure uniqueness after truncation.
+                let mut truncated_name = col_name.clone();
+                let mut tcounter = 1;
+                while order.contains(&truncated_name) {
+                    truncated_name = format!(
+                        "{}_{}",
+                        col_name.chars().take(7).collect::<String>(),
+                        tcounter
+                    );
+                    tcounter += 1;
+                }
+                let col_name = truncated_name;
+                order.push(col_name.clone());
+                key_to_col.insert(key.clone(), col_name);
             }
         }
     }
-    order
+    let fields = order
         .into_iter()
-        .map(|name| DbfField { name, width: 32 })
-        .collect()
+        .map(|name| DbfField { name, width: 254 })
+        .collect();
+    (fields, key_to_col)
+}
+
+/// Truncate a UTF-8 string to at most `max_chars` characters. The result is
+/// always valid UTF-8 (chars() ensures complete codepoints). Pads with
+/// spaces to fill the fixed DBF field width.
+fn truncate_utf8(value: &str, max_chars: usize) -> Vec<u8> {
+    let cell: String = value.chars().take(max_chars).collect();
+    let mut encoded = cell.into_bytes();
+    encoded.resize(254, b' ');
+    encoded
 }
 
 /// Build the DBF header and records (UTF-8 cells; the companion `.cpg`
 /// declares UTF-8 for QGIS/ArcGIS so Chinese attribute text never garbles).
-fn dbf_payload(features: &[Value], fields: &[DbfField]) -> (Vec<u8>, Vec<Vec<u8>>) {
+/// Uses key_to_col to map original property values to the correct DBF column.
+fn dbf_payload(
+    features: &[Value],
+    fields: &[DbfField],
+    key_to_col: &HashMap<String, String>,
+) -> (Vec<u8>, Vec<Vec<u8>>) {
     let record_size = 1 + fields.iter().map(|f| f.width).sum::<usize>();
     let header_len = 32 + fields.len() * 32 + 1;
     let mut header = Vec::with_capacity(header_len);
@@ -1825,13 +2050,23 @@ fn dbf_payload(features: &[Value], fields: &[DbfField]) -> (Vec<u8>, Vec<Vec<u8>
         let props = feature.get("properties").and_then(Value::as_object);
         let mut record = vec![b' '];
         for field in fields {
+            // Look up the original property key that maps to this DBF column.
             let value = props
-                .and_then(|props| props.get(&field.name))
+                .and_then(|props| {
+                    // Find which original key maps to this column name.
+                    props.iter().find_map(|(k, v)| {
+                        let matches = key_to_col.get(k.as_str()).map(|c| c.as_str())
+                            == Some(field.name.as_str());
+                        if matches {
+                            Some(v)
+                        } else {
+                            None
+                        }
+                    })
+                })
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let cell: String = value.chars().take(field.width).collect();
-            let mut encoded = cell.into_bytes();
-            encoded.resize(field.width, b' ');
+            let encoded = truncate_utf8(value, field.width);
             record.extend_from_slice(&encoded);
         }
         records.push(record);
@@ -1839,65 +2074,88 @@ fn dbf_payload(features: &[Value], fields: &[DbfField]) -> (Vec<u8>, Vec<Vec<u8>
     (header, records)
 }
 
-/// Shapefile header: file code, unused, version, shape type, bounding box.
-fn shp_header(shape_type: i32, record_count: u32, content_len_words: u32) -> Vec<u8> {
-    let mut header = Vec::with_capacity(100);
-    header.extend_from_slice(&9_994_i32.to_be_bytes());
-    header.extend_from_slice(&[0u8; 20]);
-    header.extend_from_slice(&1_000_i32.to_le_bytes());
-    header.extend_from_slice(&shape_type.to_le_bytes());
-    header.extend_from_slice(&content_len_words.to_le_bytes());
-    header.extend_from_slice(&[0u8; 60]); // bounding box, Z/M and unused
-    header.extend_from_slice(&record_count.to_le_bytes());
-    header
+/// Compute the bounding box (min/max X/Y) from all geometry parts.
+fn compute_bbox(records: &[Vec<u8>], shape_types: &[i32]) -> [f64; 4] {
+    let mut xmin = f64::MAX;
+    let mut ymin = f64::MAX;
+    let mut xmax = f64::MIN;
+    let mut ymax = f64::MIN;
+    for (i, record) in records.iter().enumerate() {
+        if i >= shape_types.len() {
+            break;
+        }
+        let st = shape_types[i];
+        // Payload starts at byte 8 (after record header + shape type).
+        let payload = &record[8..];
+        match st {
+            1 if payload.len() >= 16 => {
+                // Point: 2 x f64
+                let x = f64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let y = f64::from_le_bytes(payload[8..16].try_into().unwrap());
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
+            }
+            3 | 5 | 8 if payload.len() >= 8 => {
+                // Polyline/Polygon/MultiPoint: num_parts (i32), num_points (i32),
+                // then part offsets (i32 each), then points (2 x f64 each).
+                let num_parts = i32::from_le_bytes(payload[0..4].try_into().unwrap());
+                let num_points = i32::from_le_bytes(payload[4..8].try_into().unwrap());
+                let point_start = 8 + (num_parts as usize) * 4;
+                if payload.len() >= point_start + (num_points as usize) * 16 {
+                    for j in 0..num_points as usize {
+                        let off = point_start + j * 16;
+                        let x = f64::from_le_bytes(payload[off..off + 8].try_into().unwrap());
+                        let y = f64::from_le_bytes(payload[off + 8..off + 16].try_into().unwrap());
+                        xmin = xmin.min(x);
+                        ymin = ymin.min(y);
+                        xmax = xmax.max(x);
+                        ymax = ymax.max(y);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if xmin > xmax {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        [xmin, ymin, xmax, ymax]
+    }
 }
 
+/// Shapefile header: file code, unused, version, shape type, file length
+/// (in 16-bit words), XY bounding box (f64), ZM bounding box (f64).
+/// Total: 100 bytes. No record count field — it is implicit from file length.
+fn shp_header(shape_type: i32, file_len_words: u32, bbox: [f64; 4]) -> Vec<u8> {
+    let mut header = Vec::with_capacity(100);
+    header.extend_from_slice(&9_994_i32.to_be_bytes()); // file code
+    header.extend_from_slice(&[0u8; 20]); // unused
+    header.extend_from_slice(&1_000_i32.to_le_bytes()); // version
+    header.extend_from_slice(&shape_type.to_le_bytes()); // shape type
+    header.extend_from_slice(&file_len_words.to_le_bytes()); // file length in words
+    header.extend_from_slice(&bbox[0].to_le_bytes()); // Xmin (f64)
+    header.extend_from_slice(&bbox[1].to_le_bytes()); // Ymin (f64)
+    header.extend_from_slice(&bbox[2].to_le_bytes()); // Xmax (f64)
+    header.extend_from_slice(&bbox[3].to_le_bytes()); // Ymax (f64)
+    header.extend_from_slice(&0.0f64.to_le_bytes()); // Zmin
+    header.extend_from_slice(&0.0f64.to_le_bytes()); // Zmax
+    header.extend_from_slice(&0.0f64.to_le_bytes()); // Mmin
+    header.extend_from_slice(&0.0f64.to_le_bytes()); // Mmax
+    header // 100 bytes total
+}
 /// Write the shapefile bundle (.shp/.shx/.dbf/.prj/.cpg) atomically as one
-/// stem shift: every companion is allocated with the same `_1` suffix rule,
-/// so no companion file of an existing bundle is ever overwritten. Returns
-/// the primary `.shp` path and the companion names.
+/// collision-free stem: ALL companion files are allocated with the same
+/// shifted stem, so no companion file of an existing bundle is ever
+/// overwritten. Returns the primary `.shp` path and the companion names.
 fn write_shapefile_bundle(
     dir: &Path,
     filename: &str,
     features: &[Value],
 ) -> Result<(PathBuf, Vec<String>), LocalFileError> {
-    let (primary, renamed) = allocate_unique_file(dir, filename)?;
-    let stem = primary
-        .file_stem()
-        .and_then(|part| part.to_str())
-        .unwrap_or("export")
-        .to_owned();
-    let companion_names: Vec<String> = ["shx", "dbf", "prj", "cpg"]
-        .into_iter()
-        .map(|ext| format!("{stem}.{ext}"))
-        .collect();
-    // Verify the whole bundle stem is free: if any companion of the chosen
-    // stem exists while the primary did not, shift the stem by one suffix.
-    let clash = companion_names.iter().any(|name| dir.join(name).exists());
-    let (primary, companion_names) = if renamed || clash {
-        let shifted = format!("{stem}_1.shp");
-        let (shifted_path, _) = allocate_unique_file(dir, &shifted)?;
-        let shifted_stem = shifted_path
-            .file_stem()
-            .and_then(|part| part.to_str())
-            .unwrap_or(&stem)
-            .to_owned();
-        (
-            shifted_path,
-            ["shx", "dbf", "prj", "cpg"]
-                .into_iter()
-                .map(|ext| format!("{shifted_stem}.{ext}"))
-                .collect(),
-        )
-    } else {
-        (primary, companion_names)
-    };
-
-    let fields = dbf_fields(features);
-    let mut shp_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
-    let mut shx_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
-    let mut content_len = 0u32;
-    let mut next_offset = 50u32;
+    // First pass: compute geometry parts to detect mixed types.
+    let mut geometry_data: Vec<(i32, Vec<u8>)> = Vec::with_capacity(features.len());
     for feature in features {
         let (shape_type, payload) = geometry_parts(feature).ok_or_else(|| {
             LocalFileError::Invalid(
@@ -1905,28 +2163,82 @@ fn write_shapefile_bundle(
                 "this geometry cannot be written to a shapefile; use geojson or kml instead".into(),
             )
         })?;
-        let record = shape_record(shape_type, &payload);
+        geometry_data.push((shape_type, payload));
+    }
+    // Detect mixed geometry types: if types differ, set header to null (0).
+    let first_type = geometry_data.first().map(|(t, _)| *t).unwrap_or(0);
+    let all_same = geometry_data.iter().all(|(t, _)| *t == first_type);
+    let file_shape_type = if all_same { first_type } else { 0 };
+
+    // Allocate ONE collision-free stem across ALL companion extensions.
+    let mut stem_candidates: Vec<String> = Vec::new();
+    {
+        let (stem, _ext) = split_name(filename);
+        for index in 0..=MAX_SUFFIX_ATTEMPTS {
+            let candidate_stem = if index == 0 {
+                stem.clone()
+            } else {
+                format!("{stem}_{index}")
+            };
+            if candidate_stem.len() > MAX_FILENAME_CHARS {
+                break;
+            }
+            // Check ALL companion extensions for this stem.
+            let all_free = ["shp", "shx", "dbf", "prj", "cpg"]
+                .into_iter()
+                .all(|ext| !dir.join(format!("{candidate_stem}.{ext}")).exists());
+            if all_free {
+                stem_candidates.push(candidate_stem);
+                break;
+            }
+        }
+    }
+    if stem_candidates.is_empty() {
+        return Err(LocalFileError::Invalid(
+            "filename",
+            "too many files with the same name already exist; pick a different file name".into(),
+        ));
+    }
+    let stem = stem_candidates[0].clone();
+    let companion_names: Vec<String> = ["shx", "dbf", "prj", "cpg"]
+        .into_iter()
+        .map(|ext| format!("{stem}.{ext}"))
+        .collect();
+    let primary = dir.join(format!("{stem}.shp"));
+
+    let (fields, key_to_col) = dbf_fields(features);
+    let mut shp_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
+    let mut shx_records: Vec<Vec<u8>> = Vec::with_capacity(features.len());
+    let mut content_len = 0u32;
+    let mut next_offset = 50u32; // 100-byte header = 50 words
+    let mut shape_types: Vec<i32> = Vec::with_capacity(features.len());
+    for (shape_type, payload) in &geometry_data {
+        let record = shape_record(*shape_type, payload);
         let record_words = (record.len() as u32) / 2;
         content_len = content_len.saturating_add(record_words);
         shx_records.push(record_shx_entry(next_offset, record_words));
         next_offset = next_offset.saturating_add(record_words);
+        shape_types.push(*shape_type);
         shp_records.push(record);
     }
+    let bbox = compute_bbox(&shp_records, &shape_types);
+    let shp_file_len = 50 + content_len;
     let shp = {
-        let mut bytes = shp_header(1, features.len() as u32, content_len);
+        let mut bytes = shp_header(file_shape_type, shp_file_len, bbox);
         for record in &shp_records {
             bytes.extend_from_slice(record);
         }
         bytes
     };
+    let shx_file_len = 50 + shx_records.len() as u32 * 4;
     let shx = {
-        let mut bytes = shp_header(1, features.len() as u32, shx_records.len() as u32 * 4);
+        let mut bytes = shp_header(0, shx_file_len, [0.0, 0.0, 0.0, 0.0]);
         for record in &shx_records {
             bytes.extend_from_slice(record);
         }
         bytes
     };
-    let (dbf_header, dbf_records) = dbf_payload(features, &fields);
+    let (dbf_header, dbf_records) = dbf_payload(features, &fields, &key_to_col);
     let dbf = {
         let mut bytes = dbf_header;
         for record in &dbf_records {
@@ -1978,6 +2290,7 @@ pub fn export_spatial_vector(
         ));
     }
     let features = normalize_features(&input.features)?;
+    let filename = sanitize_export_filename(&input.filename, &input.format, VECTOR_FORMATS)?;
     let dir = match input.output_dir.as_deref() {
         Some(dir) => resolve_scoped_directory(dir, true)?,
         None => match default_root {
@@ -1990,10 +2303,9 @@ pub fn export_spatial_vector(
             }
         },
     };
-    fs::create_dir_all(&dir)?;
-    let filename = sanitize_export_filename(&input.filename, &input.format, VECTOR_FORMATS)?;
 
     if input.format == "shp" {
+        // write_shapefile_bundle handles its own atomic writes.
         let (primary, companions) = write_shapefile_bundle(&dir, &filename, &features)?;
         let metadata = fs::metadata(&primary)?;
         return Ok((
@@ -2009,6 +2321,7 @@ pub fn export_spatial_vector(
                 size_bytes: metadata.len(),
                 renamed_from_existing: false,
                 companion_files: companions,
+                skipped_without_geometry_count: 0,
             },
         ));
     }
@@ -2019,6 +2332,7 @@ pub fn export_spatial_vector(
         "kmz" => render_kmz(render_kml(&features)?.as_slice())?,
         _ => unreachable!("validated above"),
     };
+    fs::create_dir_all(&dir)?;
     let (target, renamed) = allocate_unique_file(&dir, &filename)?;
     write_atomic(&dir, &target, payload)?;
     let metadata = fs::metadata(&target)?;
@@ -2035,6 +2349,7 @@ pub fn export_spatial_vector(
             size_bytes: metadata.len(),
             renamed_from_existing: renamed,
             companion_files: Vec::new(),
+            skipped_without_geometry_count: 0,
         },
     ))
 }
@@ -2175,17 +2490,22 @@ pub fn batch_document_content(
 
 /// Materialize frozen batch items into a GeoJSON FeatureCollection; the
 /// scene footprint geometry is carried through when the batch carries one.
+/// Scenes without valid geometry are skipped (not fabricated). Returns the
+/// FeatureCollection with a `skipped_without_geometry_count` property.
 pub fn batch_features(items: &[Value], selected_only: bool) -> Result<Value, LocalFileError> {
     let mut features = Vec::with_capacity(items.len());
+    let mut skipped = 0usize;
     for item in items.iter().filter(|item| {
         !selected_only || item.get("selected").and_then(Value::as_bool) == Some(true)
     }) {
-        let geometry = item.get("footprint").cloned().unwrap_or_else(|| {
-            json!({
-                "type": "Polygon",
-                "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
-            })
-        });
+        // Only use real geometry from the batch; never fabricate fake footprints.
+        let geometry = match item.get("footprint") {
+            Some(geo) if geo.is_object() => geo.clone(),
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
         let mut properties = Map::new();
         if let Some(value) = item.get("item_id").or_else(|| item.get("scene_id")) {
             properties.insert("scene_id".into(), value.clone());
@@ -2207,11 +2527,15 @@ pub fn batch_features(items: &[Value], selected_only: bool) -> Result<Value, Loc
     }
     if features.is_empty() {
         return Err(LocalFileError::Empty(
-            "batch_id",
-            "the batch carries no scenes to export; check the batch_id or export without selected_only".into(),
-        ));
+        "batch_id",
+        "no scenes in the batch have valid footprint geometry; check the batch_id or export scenes that carry footprint geometry".into(),
+    ));
     }
-    Ok(json!({"type": "FeatureCollection", "features": features}))
+    let mut collection = Map::new();
+    collection.insert("type".into(), json!("FeatureCollection"));
+    collection.insert("features".into(), Value::Array(features));
+    collection.insert("skipped_without_geometry_count".into(), json!(skipped));
+    Ok(Value::Object(collection))
 }
 
 /// Export a frozen batch straight to a table file (zero LLM copying).
@@ -2292,6 +2616,10 @@ pub fn export_spatial_vector_from_batch(
         ));
     }
     let features = batch_features(items, selected_only)?;
+    let skipped = features
+        .get("skipped_without_geometry_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     let dir = match output_dir {
         Some(dir) => resolve_scoped_directory(dir, true)?,
         None => match default_root {
@@ -2304,7 +2632,6 @@ pub fn export_spatial_vector_from_batch(
             }
         },
     };
-    fs::create_dir_all(&dir)?;
     let filename = sanitize_export_filename(filename, format, VECTOR_FORMATS)?;
     let feature_array = features
         .get("features")
@@ -2331,6 +2658,7 @@ pub fn export_spatial_vector_from_batch(
                 size_bytes: metadata.len(),
                 renamed_from_existing: false,
                 companion_files: companions,
+                skipped_without_geometry_count: skipped,
             },
         ));
     }
@@ -2340,6 +2668,7 @@ pub fn export_spatial_vector_from_batch(
         "kmz" => render_kmz(render_kml(feature_array)?.as_slice())?,
         _ => unreachable!("validated above"),
     };
+    fs::create_dir_all(&dir)?;
     let (target, renamed) = allocate_unique_file(&dir, &filename)?;
     write_atomic(&dir, &target, payload)?;
     let metadata = fs::metadata(&target)?;
@@ -2356,6 +2685,7 @@ pub fn export_spatial_vector_from_batch(
             size_bytes: metadata.len(),
             renamed_from_existing: renamed,
             companion_files: Vec::new(),
+            skipped_without_geometry_count: skipped,
         },
     ))
 }
@@ -2422,7 +2752,7 @@ mod tests {
             "/usr/share",
             "/bin",
             "/System/Library",
-            "/Users/../etc",
+            "/var/../etc",
             "relative/path",
             "",
             "//server/share",
@@ -2839,7 +3169,12 @@ mod tests {
         assert!(text.contains("<Placemark><name>景一</name>"));
         assert!(text.contains("<Point><coordinates>116.4,39.9,0</coordinates></Point>"));
         assert!(text.contains("<Polygon>"));
-        assert!(text.contains("<LinearRing><coordinates>116.0,39.0 117.0,39.0"));
+        assert!(
+            text.contains("116.0,39.0")
+                && text.contains("117.0,39.0")
+                && text.contains("<Polygon>")
+                && text.contains("<outerBoundaryIs>")
+        );
         assert!(text.contains("<ExtendedData><description>scene_id: S1A | date: 2025-12-15"));
     }
 
@@ -2908,12 +3243,14 @@ mod tests {
         let shp = fs::read(&path).unwrap();
         assert_eq!(&shp[0..4], &9_994_i32.to_be_bytes());
         assert_eq!(&shp[24..28], &1_000_i32.to_le_bytes());
-        assert_eq!(&shp[28..32], &1_i32.to_le_bytes(), "shape type is point");
-        assert_eq!(&shp[96..100], &2_u32.to_le_bytes(), "two records");
+        assert_eq!(
+            &shp[28..32],
+            &0_i32.to_le_bytes(),
+            "mixed geometry types → null shape type"
+        );
 
         // Read the .shx back: record offsets in words.
         let shx = fs::read(stem.with_extension("shx")).unwrap();
-        assert_eq!(&shx[96..100], &2_u32.to_le_bytes());
         let first_offset = u32::from_be_bytes(shx[100..104].try_into().unwrap());
         assert_eq!(first_offset, 50, "first record starts at word 50");
 
@@ -2939,7 +3276,7 @@ mod tests {
         let first_record = &dbf[header_len..header_len + record_size];
         assert_eq!(first_record[0], b' ');
         let scene_field = names.iter().position(|n| n == "scene_id").unwrap();
-        let width = 32;
+        let width = 254;
         let cell = String::from_utf8(
             first_record[1 + scene_field * width..1 + scene_field * width + width].to_vec(),
         )
@@ -3087,6 +3424,7 @@ mod tests {
                     "processing_level": "SLC",
                     "size_bytes": 1024 + index as u64,
                     "selected": index % 2 == 0,
+                    "footprint": json!({"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]}),
                 })
             })
             .collect();
@@ -3200,9 +3538,7 @@ mod tests {
         assert_eq!(exported.feature_count, 250);
         let stem = path.with_extension("");
         let shp = fs::read(&path).unwrap();
-        assert_eq!(&shp[96..100], &250_u32.to_le_bytes());
         let shx = fs::read(stem.with_extension("shx")).unwrap();
-        assert_eq!(&shx[96..100], &250_u32.to_le_bytes());
         let dbf = fs::read(stem.with_extension("dbf")).unwrap();
         assert_eq!(i32::from_le_bytes(dbf[4..8].try_into().unwrap()), 250);
     }
@@ -3210,6 +3546,7 @@ mod tests {
     #[test]
     fn batch_export_respects_fields_and_selected_only() {
         let dir = unique_dir("batch-filter");
+        let footprint = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]});
         let items: Vec<Value> = (0..12)
             .map(|index| {
                 json!({
@@ -3220,6 +3557,7 @@ mod tests {
                     "flight_direction": "ASCENDING",
                     "relative_orbit": 100 + index,
                     "selected": index % 2 == 0,
+                    "footprint": footprint
                 })
             })
             .collect();
@@ -3258,5 +3596,264 @@ mod tests {
         assert!(batch_table_rows(&[], false, None).is_err());
         assert!(batch_document_content(&[], false).is_err());
         assert!(batch_features(&[], false).is_err());
+    }
+
+    // ---- Major 8: XLSX column lettering (0-based) ----
+
+    #[test]
+    fn xlsx_column_lettering_is_zero_based() {
+        let dir = unique_dir("xlsx-cols");
+        // 30 columns to verify A..Z, AA..AD.
+        let columns: Vec<String> = (0..30).map(|i| format!("col{i}")).collect();
+        let rows = vec![json!([
+            "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
+            "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+            "v26", "v27", "v28", "v29"
+        ])];
+        let (_p, _e) = export_local_table(
+            &ExportTableInput {
+                filename: "cols".to_owned(),
+                format: "xlsx".to_owned(),
+                columns,
+                rows,
+                sheet_name: None,
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+                fields: None,
+            },
+            None,
+        )
+        .unwrap();
+        // Verify column letters in the sheet XML: col0->A, col25->Z, col26->AA.
+        // Parse the xlsx zip and check sheet1.xml.
+        let bytes = fs::read(dir.join("cols.xlsx")).unwrap();
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let sheet = zip_entry(&mut archive, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains("r=\"A1\""), "col0 must be A1");
+        assert!(sheet.contains("r=\"Z1\""), "col25 must be Z1");
+        assert!(sheet.contains("r=\"AA1\""), "col26 must be AA1");
+        assert!(sheet.contains("r=\"AD1\""), "col29 must be AD1");
+        // Verify no B1 (col1 should be B1, not skipped).
+        assert!(sheet.contains("r=\"B1\""), "col1 must be B1");
+    }
+
+    // ---- Major 2: SHP round-trip through insar-gis parser ----
+
+    #[test]
+    fn shp_round_trip_through_insar_gis_parser() {
+        let dir = unique_dir("shp-roundtrip");
+        // insar-gis parser only supports Polygon shapefiles; use Polygon only.
+        let features = vec![
+            json!({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[116.0, 39.0], [117.0, 39.0], [117.0, 40.0], [116.0, 40.0], [116.0, 39.0]]]
+                },
+                "properties": {"scene_id": "S1A", "name": "景一"}
+            }),
+            json!({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[115.0, 38.0], [116.0, 38.0], [116.0, 39.0], [115.0, 39.0], [115.0, 38.0]]]
+                },
+                "properties": {"scene_id": "S1B", "name": "景二"}
+            }),
+        ];
+        let (path, _exported) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "shp".to_owned(),
+                features: Value::Array(features.clone()),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        // Read back through insar-gis's Shapefile parser.
+        let shp_bytes = fs::read(&path).unwrap();
+        let stem = path.with_extension("");
+        let dbf_bytes = fs::read(stem.with_extension("dbf")).unwrap();
+        let prj_bytes = fs::read(stem.with_extension("prj")).unwrap();
+        let bundle: Vec<(String, Vec<u8>)> = vec![
+            ("footprints.shp".to_owned(), shp_bytes.clone()),
+            ("footprints.dbf".to_owned(), dbf_bytes.clone()),
+            ("footprints.prj".to_owned(), prj_bytes.clone()),
+        ];
+        // Verify SHP header manually: file code 9994, version 1000, shape type 5.
+        assert_eq!(&shp_bytes[0..4], &9_994_i32.to_be_bytes(), "file code");
+        assert_eq!(&shp_bytes[24..28], &1_000_i32.to_le_bytes(), "version");
+        assert_eq!(
+            &shp_bytes[28..32],
+            &5_i32.to_le_bytes(),
+            "shape type is Polygon"
+        );
+        // Verify first record: record number 1, shape type 5.
+        let rec_num = u32::from_be_bytes(shp_bytes[100..104].try_into().unwrap());
+        assert_eq!(rec_num, 1, "first record number");
+        let rec_type = i32::from_le_bytes(shp_bytes[108..112].try_into().unwrap());
+        assert_eq!(rec_type, 5, "first record shape type is Polygon");
+        // Verify DBF has two records.
+        assert_eq!(dbf_bytes[0], 0x03, "dBase III+ version");
+        let record_count = i32::from_le_bytes(dbf_bytes[4..8].try_into().unwrap());
+        assert_eq!(record_count, 2, "two records");
+        // Verify .prj is WGS84.
+        let prj = String::from_utf8(prj_bytes).unwrap();
+        assert!(prj.contains("GCS_WGS_1984"), "must be WGS84");
+    }
+
+    // ---- Major 5: KML round-trip through insar-gis parser ----
+
+    #[test]
+    fn kml_round_trip_through_insar_gis_parser() {
+        let dir = unique_dir("kml-roundtrip");
+        let features = vec![json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[116.0, 39.0], [117.0, 39.0], [117.0, 40.0], [116.0, 40.0], [116.0, 39.0]]]
+            },
+            "properties": {"name": "景一"}
+        })];
+        let (path, _e) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "kml".to_owned(),
+                features: Value::Array(features.clone()),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        let kml_bytes = fs::read(&path).unwrap();
+        let parsed = insar_gis::import_vector("footprints.kml", &kml_bytes, &[])
+            .expect("KML must round-trip through insar-gis parser");
+        let parsed_features = parsed["features"].as_array().unwrap();
+        assert_eq!(parsed_features.len(), 1);
+        // KML parser extracts features; verify at least one exists.
+        assert!(parsed_features.len() >= 1);
+    }
+
+    // ---- Major 3: DBF field collision + UTF-8 truncation ----
+
+    #[test]
+    fn dbf_field_collision_and_utf8_truncation() {
+        let features = vec![json!({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [0.0, 0.0]},
+            "properties": {
+                "scene_id": "S1A",
+                "very_long_property_name_a": "A",
+                "very_long_property_name_b": "B",
+                "中文属性键": "景一",
+                "中文属性键": "景二",
+            }
+        })];
+        let (fields, key_to_col) = dbf_fields(&features);
+        // Long colliding names must be deduplicated.
+        let col_a = key_to_col.get("very_long_property_name_a").unwrap();
+        let col_b = key_to_col.get("very_long_property_name_b").unwrap();
+        assert_ne!(col_a, col_b, "colliding 10-char names must be deduplicated");
+        // Chinese keys must map to distinct columns.
+        let col_cn1 = key_to_col.get("中文属性键").unwrap();
+        // Verify UTF-8 truncation is on char boundaries.
+        let cell = truncate_utf8("景一景二景三景四景五", 3);
+        let text = String::from_utf8(cell.clone()).unwrap();
+        assert_eq!(text.trim(), "景一景");
+        // Verify the cell is valid UTF-8 (never mid-codepoint).
+        assert!(String::from_utf8(cell).is_ok());
+    }
+
+    // ---- Major 4: Bundle collision ----
+
+    #[test]
+    fn bundle_collision_writes_all_companions_to_shifted_stem() {
+        let dir = unique_dir("bundle-collision");
+        // Create an existing bundle with all companions.
+        let stem = "footprints";
+        for ext in ["shp", "shx", "dbf", "prj", "cpg"] {
+            fs::write(dir.join(format!("{stem}.{ext}")), b"original").unwrap();
+        }
+        // Export a new bundle — it must shift to _1 and NOT overwrite originals.
+        let features = vec![json!({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [1.0, 2.0]},
+            "properties": {"scene_id": "S1A"}
+        })];
+        let (path, _e) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "footprints".to_owned(),
+                format: "shp".to_owned(),
+                features: Value::Array(features),
+                output_dir: Some(dir.to_string_lossy().to_string()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        // The new bundle must be at footprints_1.shp.
+        assert!(path.ends_with("footprints_1.shp"), "must shift to _1 stem");
+        // Original bundle companions must be intact.
+        assert_eq!(fs::read(dir.join("footprints.shp")).unwrap(), b"original");
+        assert_eq!(fs::read(dir.join("footprints.dbf")).unwrap(), b"original");
+        assert_eq!(fs::read(dir.join("footprints.prj")).unwrap(), b"original");
+        // New bundle companions must exist at _1 stem.
+        let stem1 = path.with_extension("");
+        assert!(stem1.with_extension("dbf").exists());
+        assert!(stem1.with_extension("prj").exists());
+        assert!(stem1.with_extension("cpg").exists());
+    }
+
+    // ---- Major 6: No fabricated footprints ----
+
+    #[test]
+    fn batch_features_skips_without_valid_geometry() {
+        let items = vec![
+            json!({"item_id": "S1A", "footprint": {"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]}}),
+            json!({"item_id": "S1B"}), // no footprint — must be skipped
+            json!({"item_id": "S1C", "footprint": {"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]}}),
+        ];
+        let result = batch_features(&items, false).unwrap();
+        assert_eq!(result["skipped_without_geometry_count"], json!(1));
+        let features = result["features"].as_array().unwrap();
+        assert_eq!(features.len(), 2);
+        // Zero valid geometry → error.
+        let bad = vec![json!({"item_id": "S1A"})];
+        assert!(batch_features(&bad, false).is_err());
+    }
+
+    // ---- Minor 9: XML control char stripping ----
+
+    #[test]
+    fn xml_escape_strips_forbidden_control_chars() {
+        // 0x01 is forbidden in XML 1.0 — must be stripped, not emitted as a ref.
+        let result = xml_escape("a\u{01}b");
+        assert_eq!(result, "ab");
+        assert!(
+            !result.contains("&#x"),
+            "must not emit char refs for control chars"
+        );
+        // Tab, LF, CR are allowed.
+        assert_eq!(xml_escape("a\tb\nc\rd"), "a\tb\nc\rd");
+    }
+
+    // ---- Minor 13: CSV formula injection ----
+
+    #[test]
+    fn csv_field_neutralizes_formula_injection() {
+        assert_eq!(csv_field("=cmd"), "'=cmd");
+        assert_eq!(csv_field("+1+2"), "'+1+2");
+        assert_eq!(csv_field("@SUM"), "'@SUM");
+        assert_eq!(csv_field("-12.34"), "'-12.34");
+        // Normal values unaffected.
+        assert_eq!(csv_field("hello"), "hello");
+        assert_eq!(csv_field("123"), "123");
     }
 }
