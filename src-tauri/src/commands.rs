@@ -4357,6 +4357,26 @@ pub async fn agent_session_truncate(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+/// Explicitly clones the complete Manual Workbench batch into one Agent
+/// session without activating or mutating the global workbench.
+#[tauri::command]
+pub async fn agent_import_workbench_batch(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    request: crate::agent::AgentImportWorkbenchBatchRequest,
+) -> Result<crate::agent::AgentImportWorkbenchBatchResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .host()?
+            .session_import_workbench_batch(&session_id, request)
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 /// Reads per-session isolated workspace state (`<session_dir>/workspace_state.json`).
 #[tauri::command]
 pub async fn agent_session_workspace_state(
@@ -9071,6 +9091,23 @@ pub fn dispatch_macos_cdp_command(
                 arg_before_seq,
                 arg_restore_aoi,
                 arg_restore_workspace,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_import_workbench_batch" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            let request: crate::agent::AgentImportWorkbenchBatchRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(agent_import_workbench_batch(
+                window.clone(),
+                arg_session_id,
+                request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
