@@ -100,3 +100,19 @@ Each implementation slice is an independently revertible commit: telemetry/displ
 - Raster-presence detection must not claim readability from an extension alone; native typed failures remain visible.
 - Row density and error length must be checked at the supported window size.
 - Heavy Rust/Tauri work must remain serialized with other active workers; an isolated target may require a clean native build.
+
+## Implementation and verification record
+
+- Candidate source: `418c978ab05f6532275f9838a20a2e3c058a13e4` on `hhanmj/fix-dem-download-proxy`.
+- Status: implemented and verified-offline; selected real-desktop scenarios verified-runtime; not packaged, not Owner-accepted and not release-approved.
+- `npm run test:all` from `ui`: exit 0; 1,807 unit tests and 1,196 interaction tests discovered/executed, 0 failed, 0 skipped.
+- `npm run build:tauri` from `ui`: exit 0.
+- Rust focused tests: exit 0; 100 tests executed across transfer activity, Store DEM history, application telemetry/network routes, generated-contract parity, Tauri DEM progress, raster-source gating and the single-host command boundary; 0 failed, 0 ignored.
+- `cargo clippy` for the affected crates and Tauri all-targets with `-D warnings`: exit 0.
+- `cargo build --locked --manifest-path src-tauri/Cargo.toml --bin eostage-desktop` with a separate target directory: exit 0.
+- `cargo fmt --all -- --check`, `node scripts/generate_v3_contracts.mjs --check`, public hygiene, governance `--scope all` and `git diff --check`: exit 0.
+- Real-desktop L4 used an isolated profile and scratch output. Verified: real DEM network bytes and stable speed slot; pause with 67.5 MB measured network bytes; Direct-to-System save while paused; resume and completion under the saved System setting; settings leave/re-entry with Direct active on the first render; completed DEM probe defaults at the task bounds center and a real pixel result; ZIP-only output showing no probe; induced missing-raster failure showing `DEM_INVALID_RASTER: 本地栅格文件不可读` without a duplicated code.
+- L4 not executed: an exact completed SAR ZIP task (the ZIP-only no-probe gate was exercised instead), a live `GIS_ENGINE_UNAVAILABLE` failure (covered by the typed interaction test), and direct packet-level proof that an open socket kept its route (the client remains constructed once per execution and existing route tests passed).
+- Memory impact exited 1 because existing evidence digests are stale. It printed no Current Accepted Product Behavior IDs and flagged SAR-REG-001/004/007/008/009/010, TASK-REG-002/003/008/009/014/016, DEM-REG-001/002/003, AOI-REG-001, UI-REG-003, AUTH-REG-001, PRIV-REG-002, GACOS-REG-001, NISAR-REG-001/002/003, UA-REG-001, OPT-REG-001 and AGENT-REG-001.
+- Memory follow-up: in a safe isolated governance worktree, run `scripts/reverify_memory_contract.py --contract <ID> --code-root <public-code-root>` for every affected critical contract, at minimum DEM-REG-003, and commit the resulting evidence separately. The dirty governance checkout was not modified.
+- Independent post-implementation review remains required before packaging; the pre-implementation supervision report does not replace it.
