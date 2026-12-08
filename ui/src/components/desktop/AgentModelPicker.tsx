@@ -29,7 +29,6 @@ import {
   filterEnabledChannelGroups,
   isOfficialChannelId,
   modelSelectionLabel,
-  parseStoredModelSelection,
   resolveActiveModelMeta,
   resolveEffectiveModelSelection,
 } from "@/shell/api/channelModels";
@@ -45,35 +44,15 @@ import {
   loadDisabledProviders,
 } from "@/lib/channelPreferences";
 import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
+import {
+  AGENT_MODEL_GLOBAL_SESSION as GLOBAL_SESSION,
+  AGENT_MODEL_SELECTION_STORAGE_KEY as STORAGE_KEY,
+  AGENT_MODEL_SELECTION_SYNC_EVENT as MODEL_SELECTION_SYNC_EVENT,
+  getAgentModelSelection,
+  setAgentModelSelection,
+} from "./agentModelSelection";
 
-const STORAGE_KEY = "eostage.agent.modelSelection";
-const GLOBAL_SESSION = "__global__";
-const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
-
-const sessionSelections: Record<string, AgentModelSelection | null> = {};
-
-/** Synchronize both per-session and global default model selection from external switches (e.g. ErrorCard fallback). */
-export function syncAgentModelSelection(
-  sessionId: string | null,
-  next: AgentModelSelection | null
-): void {
-  const key = sessionId || GLOBAL_SESSION;
-  sessionSelections[key] = next;
-  sessionSelections[GLOBAL_SESSION] = next;
-  try {
-    if (typeof window !== "undefined") {
-      if (next) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      else window.localStorage.removeItem(STORAGE_KEY);
-      window.dispatchEvent(
-        new CustomEvent(MODEL_SELECTION_SYNC_EVENT, {
-          detail: { sessionKey: key, selection: next },
-        })
-      );
-    }
-  } catch {
-    /* Storage and event dispatch are optional. */
-  }
-}
+export { syncAgentModelSelection } from "./agentModelSelection";
 
 export interface AgentModelPickerProps {
   channels: AgentChannelView[];
@@ -293,50 +272,50 @@ export function AgentModelPicker({
   useEffect(() => {
     const bump = () => setPrefRevision((prev) => prev + 1);
     const onExternalSync = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ sessionKey?: string; selection?: AgentModelSelection | null }>).detail;
+      const detail = (
+        ev as CustomEvent<{
+          sessionKey?: string;
+          selection?: AgentModelSelection | null;
+          updateGlobal?: boolean;
+        }>
+      ).detail;
       if (!detail) return;
       const syncKey = detail.sessionKey || GLOBAL_SESSION;
       const sel = detail.selection ?? null;
-      sessionSelections[syncKey] = sel;
-      sessionSelections[GLOBAL_SESSION] = sel;
-      const next = { ...memoryRef.current, [syncKey]: sel, [GLOBAL_SESSION]: sel };
+      const updateGlobal = detail.updateGlobal !== false;
+      setAgentModelSelection(
+        syncKey === GLOBAL_SESSION ? null : syncKey,
+        sel,
+        { broadcast: false, updateGlobal },
+      );
+      const next = {
+        ...memoryRef.current,
+        [syncKey]: sel,
+        ...(updateGlobal ? { [GLOBAL_SESSION]: sel } : {}),
+      };
+      memoryRef.current = next;
+      setMemory(next);
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== STORAGE_KEY) return;
+      const next = { ...memoryRef.current, [GLOBAL_SESSION]: getAgentModelSelection(null) ?? null };
       memoryRef.current = next;
       setMemory(next);
     };
     window.addEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, bump);
     window.addEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+    window.addEventListener("storage", onStorage);
     void hydrateDisabledPreferencesFromBackend();
     return () => {
       window.removeEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, bump);
       window.removeEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+      window.removeEventListener("storage", onStorage);
     };
   }, []);
 
   useEffect(() => {
-    let stored: AgentModelSelection | null = null;
-    if (Object.prototype.hasOwnProperty.call(sessionSelections, sessionKey)) {
-      stored = sessionSelections[sessionKey];
-    } else if (
-      sessionKey === GLOBAL_SESSION &&
-      Object.prototype.hasOwnProperty.call(memoryRef.current, GLOBAL_SESSION)
-    ) {
-      stored = memoryRef.current[GLOBAL_SESSION];
-    } else {
-      try {
-        stored = parseStoredModelSelection(window.localStorage.getItem(STORAGE_KEY));
-      } catch {
-        /* Storage is optional. */
-      }
-    }
-    const existingHasKey = Object.prototype.hasOwnProperty.call(memoryRef.current, sessionKey);
-    if (existingHasKey && sessionKey !== GLOBAL_SESSION) return;
-    if (
-      existingHasKey &&
-      JSON.stringify(memoryRef.current[sessionKey] ?? null) === JSON.stringify(stored ?? null)
-    ) {
-      return;
-    }
-    const next = { ...memoryRef.current, [sessionKey]: stored };
+    const stored = getAgentModelSelection(sessionKey === GLOBAL_SESSION ? null : sessionKey);
+    const next = { ...memoryRef.current, [sessionKey]: stored ?? null };
     memoryRef.current = next;
     setMemory(next);
   }, [sessionKey]);
@@ -445,18 +424,21 @@ export function AgentModelPicker({
   }, [activeGroup, selection, preferVision]);
 
   const choose = useCallback(
-    (next: AgentModelSelection | null, shouldClose: boolean = true) => {
-      sessionSelections[sessionKey] = next;
-      sessionSelections[GLOBAL_SESSION] = next;
-      const updated = { ...memoryRef.current, [sessionKey]: next, [GLOBAL_SESSION]: next };
+    (
+      next: AgentModelSelection | null,
+      shouldClose: boolean = true,
+      updateGlobal: boolean = true,
+    ) => {
+      setAgentModelSelection(sessionKey === GLOBAL_SESSION ? null : sessionKey, next, {
+        updateGlobal,
+      });
+      const updated = {
+        ...memoryRef.current,
+        [sessionKey]: next,
+        ...(updateGlobal ? { [GLOBAL_SESSION]: next } : {}),
+      };
       memoryRef.current = updated;
       setMemory(updated);
-      try {
-        if (next) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-        else window.localStorage.removeItem(STORAGE_KEY);
-      } catch {
-        /* Storage is optional. */
-      }
       if (shouldClose) {
         setOpen(false);
         triggerRef.current?.focus();
@@ -469,13 +451,13 @@ export function AgentModelPicker({
   // Persisted paid/removed choices (and text-only guest choices after an image
   // is attached) must be replaced, not merely hidden behind a fallback label.
   useEffect(() => {
-    if (!selection || (!requested && !preferVision)) return;
+    if (!selection) return;
     const changed = !requested
       || requested.channel_id !== selection.channel_id
       || requested.model_id !== selection.model_id
       || (requested.reasoning_level ?? null) !== (selection.reasoning_level ?? null);
-    if (changed) choose(selection, false);
-  }, [choose, preferVision, requested, selection]);
+    if (changed) choose(selection, false, sessionKey === GLOBAL_SESSION);
+  }, [choose, requested, selection, sessionKey]);
 
   // Keep parent dispatch routing synchronized with the displayed pill whenever switching sessions or clicking "New Chat".
   useEffect(() => {

@@ -14,6 +14,7 @@ import {
   buildInsarLiveContextSnapshot,
   type InsarLiveContextInput,
 } from "@/lib/insarLiveContext";
+import { syncAgentModelSelection } from "./AgentModelPicker";
 
 function makeSnapshot(overrides: Partial<InsarLiveContextInput> = {}) {
   return buildInsarLiveContextSnapshot({
@@ -393,7 +394,7 @@ test("model switches follow the picker sync event and disabled preferences fall 
       window.dispatchEvent(
         new window.CustomEvent("eostage:agent-model-selection-sync", {
           detail: {
-            sessionKey: "__global__",
+            sessionKey: "sess-ephemeral-1",
             selection: { channel_id: "custom-openai", model_id: "model-b" },
           },
         }),
@@ -561,6 +562,106 @@ function OpenHarness({
     }),
   );
 }
+
+test("saved session model selection wins over the global default for pill and send", async () => {
+  const recorder = makeRecorder({
+    sessionsList: async (options) => {
+      recorder.listCalls.push(options);
+      return [
+        {
+          session_id: "sess-model-a",
+          title: "Session A",
+          created_at: "2026-02-01T00:00:00Z",
+          updated_at: "2026-02-02T00:00:00Z",
+          run_ids: [],
+          ephemeral: false,
+        },
+      ] as never;
+    },
+    streamPoll: async (sid, cursor) => {
+      recorder.pollCalls.push({ sid, cursor });
+      if (sid === "sess-model-a" && cursor === 0) {
+        return { cursor: 1, events: [conclusionEvent(1, "run-old-a", "Session A answer")] };
+      }
+      const sendCount = recorder.sendCalls.length;
+      if (sendCount > 0 && cursor < sendCount * 10) {
+        return {
+          cursor: sendCount * 10,
+          events: [conclusionEvent(sendCount * 2, `run-${sendCount}`, "Reply ok")],
+        };
+      }
+      return { cursor, events: [] };
+    },
+  });
+  syncAgentModelSelection("sess-model-a", {
+    channel_id: "custom-openai",
+    model_id: "model-a",
+  });
+  syncAgentModelSelection(null, {
+    channel_id: "custom-openai",
+    model_id: "model-b",
+  });
+  const view = render(
+    React.createElement(FloatingAgentDialog, { ...baseProps(), agentBridgeOverride: recorder.bridge }),
+  );
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-history-btn"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-history-item-0") !== null));
+    fireEvent.click(view.getByTestId("floating-agent-history-item-0"));
+    await waitFor(() =>
+      assert.ok(view.getByTestId("agent-model-picker-label").textContent?.includes("model-a")),
+    );
+
+    fireEvent.change(view.getByTestId("floating-agent-input"), {
+      target: { value: "Continue session A" },
+    });
+    fireEvent.click(view.getByTestId("floating-agent-send-btn"));
+    await waitFor(() => assert.equal(recorder.sendCalls.length, 1));
+    assert.equal(
+      recorder.sendCalls[0].modelId,
+      "model-a",
+      "send must use the saved session selection shown by the pill, not the global default",
+    );
+    assert.equal(
+      JSON.parse(window.localStorage.getItem("eostage.agent.modelSelection") ?? "null")?.model_id,
+      "model-b",
+      "sending in a saved session must not overwrite the global draft default",
+    );
+    await waitFor(() =>
+      assert.ok(view.getAllByTestId("floating-agent-msg-assistant").length >= 2),
+    );
+
+    await act(async () => {
+      syncAgentModelSelection("sess-model-a", {
+        channel_id: "custom-openai",
+        model_id: "model-b",
+      });
+      syncAgentModelSelection(null, {
+        channel_id: "custom-openai",
+        model_id: "model-a",
+      });
+    });
+    await waitFor(() =>
+      assert.ok(view.getByTestId("agent-model-picker-label").textContent?.includes("model-b")),
+    );
+    fireEvent.change(view.getByTestId("floating-agent-input"), {
+      target: { value: "Use the latest session model" },
+    });
+    fireEvent.click(view.getByTestId("floating-agent-send-btn"));
+    await waitFor(() => assert.equal(recorder.sendCalls.length, 2));
+    assert.equal(
+      recorder.sendCalls[1].modelId,
+      "model-b",
+      "a cross-interface session switch must update both pill and the next send",
+    );
+  } finally {
+    view.unmount();
+    cleanup();
+    syncAgentModelSelection(null, null);
+    window.localStorage.removeItem("eostage.agent.modelSelection");
+  }
+});
 
 test("switching interface changes the model persists into pill and send on reopen", async () => {
   const opened: Array<string | null | undefined> = [];

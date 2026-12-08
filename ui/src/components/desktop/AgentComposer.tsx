@@ -55,11 +55,9 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
+import { getAgentModelSelection } from "./agentModelSelection";
 import { AgentContextHud } from "./AgentContextHud";
-import {
-  parseStoredModelSelection,
-  resolveActiveModelMeta,
-} from "@/shell/api/channelModels";
+import { resolveActiveModelMeta } from "@/shell/api/channelModels";
 import {
   getPerformanceAndUsagePrefs,
   subscribePerformanceAndUsagePrefs,
@@ -230,15 +228,12 @@ export function AgentComposer({
   const [hudMode, setHudMode] = useState<ContextHudMode>(
     () => getPerformanceAndUsagePrefs().hudMode
   );
-  const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(() => {
-    try {
-      return typeof window !== "undefined"
-        ? parseStoredModelSelection(window.localStorage.getItem("eostage.agent.modelSelection"))
-        : null;
-    } catch {
-      return null;
-    }
-  });
+  const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(
+    () => getAgentModelSelection(sessionId) ?? null,
+  );
+  useEffect(() => {
+    setSelectedModel(getAgentModelSelection(sessionId) ?? null);
+  }, [sessionId]);
   const hasImageAttachments = sessionHasImages || effectiveAttachments.some(
     (attachment) => attachment.kind === "image"
   );

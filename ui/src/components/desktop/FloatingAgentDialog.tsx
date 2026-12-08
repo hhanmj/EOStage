@@ -39,7 +39,6 @@ import {
   filterEnabledChannelGroups,
   groupChannelModels,
   isOfficialChannelId,
-  parseStoredModelSelection,
   resolveEffectiveModelSelection,
 } from "@/shell/api/channelModels";
 import { subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
@@ -50,6 +49,7 @@ import {
 } from "@/lib/channelPreferences";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import { AgentModelPicker } from "./AgentModelPicker";
+import { getAgentModelSelection, setAgentModelSelection } from "./agentModelSelection";
 import {
   createImeEnterGuardState,
   onImeCompositionEnd,
@@ -115,8 +115,6 @@ type FloatingSessionPhase = "idle_draft" | "active_ephemeral" | "persisted";
 
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
 const MAX_COMPOSER_HEIGHT_PX = 112;
-const MODEL_SELECTION_STORAGE_KEY = "eostage.agent.modelSelection";
-const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
 const DEFAULT_BOOT_WAIT_TIMEOUT_MS = 15_000;
 
 let bootWaitTimeoutMs = DEFAULT_BOOT_WAIT_TIMEOUT_MS;
@@ -131,25 +129,6 @@ function getReadableError(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
   if (typeof err === "string" && err.trim()) return err;
   return "Unknown error";
-}
-
-function readStoredModelSelection(): AgentModelSelection | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return parseStoredModelSelection(window.localStorage.getItem(MODEL_SELECTION_STORAGE_KEY));
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The picker persists every choice to localStorage without broadcasting, so the
- * snapshot is the single source of truth for sends. Read it fresh whenever we
- * probe readiness or send, so a model changed on another interface cannot leave
- * a stale in-memory selection behind.
- */
-function readLatestModelSelection(previous: AgentModelSelection | null): AgentModelSelection | null {
-  return readStoredModelSelection() ?? previous;
 }
 
 function waitForPendingBoot(
@@ -236,9 +215,6 @@ export function FloatingAgentDialog({
   const [channelReady, setChannelReady] = useState<boolean | null>(null);
   const [channelReason, setChannelReason] = useState<string>("");
   const [channelViews, setChannelViews] = useState<AgentChannelView[]>([]);
-  const [modelSelection, setModelSelection] = useState<AgentModelSelection | null>(() =>
-    readStoredModelSelection(),
-  );
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [phase, setPhase] = useState<FloatingSessionPhase>("idle_draft");
@@ -266,8 +242,6 @@ export function FloatingAgentDialog({
   const historyLoadGenRef = useRef(0);
   const channelReadyRef = useRef<boolean | null>(null);
   const channelViewsRef = useRef<AgentChannelView[]>([]);
-  const modelSelectionRef = useRef<AgentModelSelection | null>(modelSelection);
-  modelSelectionRef.current = modelSelection;
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cursorRef = useRef<number>(0);
   const rawEventsRef = useRef<AgentStreamEvent[]>([]);
@@ -506,13 +480,13 @@ export function FloatingAgentDialog({
       setChannelReason(readiness.reason_zh || "");
       channelViewsRef.current = enabledViews;
       setChannelViews(enabledViews);
-      // Auto-fallback: read the persisted choice fresh (another interface may have
-      // changed it without broadcasting) and coerce a now-disabled one to the first
-      // usable model.
-      const latestSelection = readLatestModelSelection(modelSelectionRef.current);
+      // Resolve from the active session's owning selection. The global picker
+      // default is consulted only while this dialog is still an unsent draft.
+      const latestSelection = getAgentModelSelection(sessionIdRef.current) ?? null;
       const fallback = resolveFloatingSendModel(enabledViews, latestSelection);
-      modelSelectionRef.current = fallback;
-      setModelSelection(fallback);
+      if (enabledViews.length > 0 && (fallback !== null || latestSelection === null)) {
+        setAgentModelSelection(sessionIdRef.current, fallback, { updateGlobal: false });
+      }
     } catch (err) {
       if (!mountedRef.current || probeGen !== channelProbeGenRef.current) return;
       channelReadyRef.current = false;
@@ -542,40 +516,6 @@ export function FloatingAgentDialog({
       window.removeEventListener("eostage-host:agent:channels-updated", refresh);
     };
   }, [open, probeChannels]);
-
-  // External model switches (e.g. settings fallback) must update the send payload.
-  useEffect(() => {
-    const onExternalSync = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{ sessionKey?: string; selection?: AgentModelSelection | null }>
-      ).detail;
-      if (!detail) return;
-      const next = detail.selection ?? null;
-      modelSelectionRef.current = next;
-      setModelSelection(next);
-    };
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== MODEL_SELECTION_STORAGE_KEY) return;
-      const next = parseStoredModelSelection(ev.newValue);
-      modelSelectionRef.current = next;
-      setModelSelection(next);
-    };
-    window.addEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      window.removeEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, []);
-
-  // Reopening the floating window re-reads the persisted picker choice, so the
-  // pill and the next send can never disagree with a cross-interface switch.
-  useEffect(() => {
-    if (!open) return;
-    const latest = readStoredModelSelection();
-    modelSelectionRef.current = latest;
-    setModelSelection(latest);
-  }, [open]);
 
   const scrollToBottom = useCallback((smooth = false) => {
     isNearBottomRef.current = true;
@@ -1026,7 +966,17 @@ export function FloatingAgentDialog({
             finishBoot(null);
             return;
           }
+          const requestedDraftSelection = getAgentModelSelection(null) ?? null;
+          const draftSelection = resolveFloatingSendModel(
+            channelViewsRef.current,
+            requestedDraftSelection,
+          );
           targetSid = created.session_id;
+          setAgentModelSelection(
+            targetSid,
+            draftSelection ?? requestedDraftSelection,
+            { updateGlobal: false },
+          );
           sessionIdRef.current = created.session_id;
           setSessionId(created.session_id);
           setSessionPhase(created.ephemeral === false ? "persisted" : "active_ephemeral");
@@ -1034,12 +984,14 @@ export function FloatingAgentDialog({
           rawEventsRef.current = [];
         }
 
+        const requestedModelSelection = getAgentModelSelection(targetSid) ?? null;
         const modelForSend = resolveFloatingSendModel(
           channelViewsRef.current,
-          readLatestModelSelection(modelSelectionRef.current),
+          requestedModelSelection,
         );
-        modelSelectionRef.current = modelForSend;
-        setModelSelection(modelForSend);
+        if (modelForSend !== null || requestedModelSelection === null) {
+          setAgentModelSelection(targetSid, modelForSend, { updateGlobal: false });
+        }
         const runId = await bridge.send(
           targetSid,
           trimmed,
@@ -1247,10 +1199,6 @@ export function FloatingAgentDialog({
                 ready={channelReady === true}
                 compact
                 onGoSettings={onOpenModelSettings}
-                onChange={(selection) => {
-                  modelSelectionRef.current = selection;
-                  setModelSelection(selection);
-                }}
               />
             </div>
           )}
