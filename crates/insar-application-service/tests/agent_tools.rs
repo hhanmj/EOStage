@@ -634,3 +634,80 @@ fn batch_page_unknown_fields_are_ignored_with_a_warning_and_never_panic() {
     assert!(error.is_err(), "all-unknown fields must be refused");
     service.shutdown().unwrap();
 }
+
+/// P2 (selection accuracy): `selected` must reflect the real stored workbench
+/// checked set for the batch, not provider metadata.
+#[test]
+fn batch_page_selected_reflects_stored_workbench_checked_scenes() {
+    let db = TempStore::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            batch: FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "checked-batch".to_owned(),
+                provider_id: "asf.catalog".to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                aoi_name: "fixture".to_owned(),
+                aoi_geojson: Some(aoi()),
+                query: json!({"logical_dataset": "sar.sentinel1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                search_stats: None,
+                candidates: (0..3).map(large_item).collect(),
+            },
+            workbench: SearchWorkbenchState {
+                batch_id: "checked-batch".to_owned(),
+                checked_item_ids: vec!["scene-000".to_owned(), "scene-002".to_owned()],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+    drop(store);
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog(fixture())),
+        Arc::new(HeldWorker),
+    ));
+    let mut port = HostPort::new(AgentApplication(Arc::clone(&service)));
+    let batch = read(
+        &mut port,
+        "application_batch_page",
+        json!({
+            "batch_id": "checked-batch", "revision": 0, "page": 0, "page_size": 10,
+            "fields": ["filename", "selected"]
+        }),
+    );
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[0]["selected"], true,
+        "checked scene 0: {:?}",
+        items[0]
+    );
+    assert_eq!(
+        items[1]["selected"], false,
+        "unchecked scene 1: {:?}",
+        items[1]
+    );
+    assert_eq!(
+        items[2]["selected"], true,
+        "checked scene 2: {:?}",
+        items[2]
+    );
+    // The default (no fields) projection also reflects the stored selection.
+    let default = read(
+        &mut port,
+        "application_batch_page",
+        json!({"batch_id": "checked-batch", "revision": 0, "page": 0, "page_size": 10}),
+    );
+    let default_items = default["items"].as_array().unwrap();
+    assert_eq!(default_items[0]["selected"], true);
+    assert_eq!(default_items[1]["selected"], false);
+    service.shutdown().unwrap();
+}

@@ -7488,15 +7488,114 @@ fn sanitize_incomplete_tool_tail(msgs: &mut Vec<Message>) {
     }
 }
 
+/// Whether a tool result is a structured scene-page result (`batch_page` /
+/// `workbench_page`): an object carrying a `batch_id` and an `items` array.
+/// These carry the exact scene list the model must read, so history compaction
+/// must never collapse them to a tiny raw prefix (which showed only 2-3 scenes).
+fn is_structured_scene_page_result(result: &Value) -> bool {
+    result.as_object().is_some_and(|obj| {
+        obj.get("items").is_some_and(Value::is_array)
+            && obj.get("batch_id").and_then(Value::as_str).is_some()
+    })
+}
+
+/// JSON-aware compaction of a structured scene-page tool message that is too
+/// large for the retained turn budget. Keeps valid JSON and explicit counts
+/// (`truncated`, `returned_count`, `omitted_count`, `page_item_count`), the
+/// `batch_id`, and a note that older history rows were compacted with how to
+/// re-page or export. Returns `false` for anything that is not a scene-page
+/// result so the caller can use its generic path.
+fn compact_scene_page_tool_message(payload: &mut Value, budget: usize) -> bool {
+    let Some(result_obj) = payload.get("result").and_then(Value::as_object).cloned() else {
+        return false;
+    };
+    if !is_structured_scene_page_result(&Value::Object(result_obj.clone())) {
+        return false;
+    }
+    // Already fits the per-message allowance: keep every scene.
+    if serde_json::to_vec(&*payload).is_ok_and(|bytes| bytes.len() <= budget) {
+        return true;
+    }
+    let items = result_obj
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let page_item_count = result_obj
+        .get("page_item_count")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(items.len())
+        .max(items.len());
+    let outer_template = payload.clone();
+    let build = |kept: &[Value]| -> Value {
+        let mut obj = result_obj.clone();
+        // Task row states are advisory and bulky; drop them when compacting.
+        obj.remove("rows");
+        obj.insert("items".to_owned(), Value::Array(kept.to_vec()));
+        obj.insert("returned_count".to_owned(), Value::from(kept.len()));
+        obj.insert("page_item_count".to_owned(), Value::from(page_item_count));
+        obj.insert(
+            "omitted_count".to_owned(),
+            Value::from(page_item_count - kept.len()),
+        );
+        obj.insert("truncated".to_owned(), Value::Bool(true));
+        obj.insert("history_compacted".to_owned(), Value::Bool(true));
+        obj.insert(
+            "history_compaction_note".to_owned(),
+            Value::String(
+                "较早的历史轮次超出上下文预算，已保留有效 JSON 并压缩该批次结果：仅保留前若干景，其余省略；\
+                 请以 returned_count/omitted_count 为准。如需完整清单，请按 page_size 分页重新读取该 batch_page，\
+                 或直接用 batch_id 触发导出。"
+                    .to_owned(),
+            ),
+        );
+        let mut outer = outer_template.clone();
+        if let Some(outer_obj) = outer.as_object_mut() {
+            outer_obj.insert("result".to_owned(), Value::Object(obj));
+        }
+        outer
+    };
+    // Largest prefix of scenes that fits the per-message budget. Always keeps
+    // the structured envelope (counts + note) even at zero scenes.
+    let mut best = build(&[]);
+    let mut low = 0usize;
+    let mut high = items.len();
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let candidate = build(&items[..mid]);
+        if serde_json::to_vec(&candidate).is_ok_and(|bytes| bytes.len() <= budget) {
+            best = candidate;
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    *payload = best;
+    true
+}
+
 fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
     let char_len =
         |slice: &[Message]| -> usize { slice.iter().map(|m| m.content.chars().count()).sum() };
     if char_len(msgs) <= max_chars {
         return;
     }
+    // Give structured scene-page results most of the turn budget instead of
+    // collapsing them into a raw ~1200-char prefix (the original 2-3 scene bug).
+    let tool_budget = (max_chars.saturating_mul(3) / 4)
+        .max(4_000)
+        .min(max_chars.max(512));
     for msg in msgs.iter_mut() {
-        if msg.role == "tool" && msg.content.chars().count() > 2_000 {
-            if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
+        if msg.role != "tool" || msg.content.chars().count() <= 2_000 {
+            continue;
+        }
+        if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
+            if compact_scene_page_tool_message(&mut payload, tool_budget) {
+                msg.content = payload.to_string();
+            } else {
                 let snippet = clip_summary_text(&payload["result"].to_string(), 1_200);
                 payload["result"] = json!({"truncated_for_budget": true, "summary": snippet});
                 msg.content = payload.to_string();
@@ -7504,7 +7603,17 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
         }
     }
     while char_len(msgs) > max_chars {
-        if let Some(pos) = msgs.iter().position(|m| m.role == "assistant_tool_calls") {
+        // Prefer dropping blocks that carry no structured scene-page result, so
+        // a recent batch_page listing survives as long as possible instead of
+        // being the first thing discarded.
+        let mut chosen: Option<(usize, usize)> = None;
+        let mut fallback: Option<(usize, usize)> = None;
+        let mut search_from = 0usize;
+        while let Some(relative) = msgs[search_from..]
+            .iter()
+            .position(|m| m.role == "assistant_tool_calls")
+        {
+            let pos = search_from + relative;
             let mut end = pos + 1;
             while end < msgs.len() && msgs[end].role == "tool" {
                 end += 1;
@@ -7517,10 +7626,26 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
             {
                 end += 1;
             }
-            msgs.drain(pos..end);
-        } else {
-            break;
+            if fallback.is_none() {
+                fallback = Some((pos, end));
+            }
+            let keeps_scene_page = msgs[pos + 1..end].iter().any(|m| {
+                m.role == "tool"
+                    && serde_json::from_str::<Value>(&m.content)
+                        .ok()
+                        .and_then(|v| v.get("result").cloned())
+                        .is_some_and(|result| is_structured_scene_page_result(&result))
+            });
+            if !keeps_scene_page {
+                chosen = Some((pos, end));
+                break;
+            }
+            search_from = pos + 1;
         }
+        let Some((pos, end)) = chosen.or(fallback) else {
+            break;
+        };
+        msgs.drain(pos..end);
     }
     while char_len(msgs) > max_chars && msgs.len() > 2 {
         msgs.remove(1);
@@ -14899,6 +15024,110 @@ mod tests {
         assert_eq!(msgs[0].content, "Extract water");
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[1].content, "Done.");
+    }
+
+    /// Build a realistic `batch_page` (fields=filename,acquisition_date) tool
+    /// message for `count` scenes, wrapped exactly as `resume_with_vision` writes
+    /// it (`{"id":..., "result": <envelope>}`).
+    fn batch_page_tool_message(count: usize) -> Message {
+        let items: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "filename": format!("S1A_IW_SLC__1SDV_20260101T110626_{i:03}.zip"),
+                    "acquisition_date": format!("2026-01-{:02}T11:06:26Z", (i % 28) + 1),
+                })
+            })
+            .collect();
+        Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "bp1",
+                "result": {
+                    "search_batch_id": "batch-250", "batch_id": "batch-250",
+                    "revision": 0, "page": 0, "page_size": 100,
+                    "total_count": 250, "returned_count": count,
+                    "requested_page_size": 100, "page_item_count": count,
+                    "truncated": false, "omitted_count": 0, "items": items,
+                }
+            })
+            .to_string(),
+        }
+    }
+
+    /// P1 regression: history compaction of a 100-scene batch_page result must
+    /// keep valid JSON with exact counts, not a deceptive 2-3 scene raw prefix.
+    #[test]
+    fn compact_scene_page_tool_message_keeps_valid_json_and_exact_counts() {
+        let mut payload: Value =
+            serde_json::from_str(&batch_page_tool_message(100).content).unwrap();
+        let changed = compact_scene_page_tool_message(&mut payload, 6_000);
+        assert!(changed, "a batch_page result is handled structurally");
+        let result = &payload["result"];
+        assert_eq!(result["batch_id"], "batch-250", "{result}");
+        assert_eq!(result["history_compacted"], true, "{result}");
+        assert_eq!(result["truncated"], true, "{result}");
+        let returned = result["returned_count"].as_u64().unwrap();
+        let omitted = result["omitted_count"].as_u64().unwrap();
+        assert!(
+            returned > 10,
+            "must keep many scenes, not a 2-3 row snippet: {returned}"
+        );
+        assert_eq!(returned + omitted, 100, "counts reconcile: {result}");
+        assert_eq!(result["page_item_count"].as_u64().unwrap(), 100);
+        assert!(
+            result["history_compaction_note"]
+                .as_str()
+                .unwrap()
+                .contains("batch_id"),
+            "{result}"
+        );
+        assert!(result.get("truncated_for_budget").is_none());
+        let reparsed: Value = serde_json::from_str(&payload.to_string()).unwrap();
+        assert_eq!(reparsed["result"]["returned_count"], json!(returned));
+    }
+
+    /// P1 regression end-to-end through the turn budget pass: a 100-scene
+    /// batch_page result must survive as structured JSON with many scenes (never
+    /// the old ~1200-char `truncated_for_budget` summary of 2-3 scenes).
+    #[test]
+    fn clip_oversized_single_turn_does_not_collapse_batch_page_into_a_broken_prefix() {
+        let mut msgs = vec![
+            Message {
+                role: "user".into(),
+                content: "列出这批影像的文件名".into(),
+            },
+            Message {
+                role: "assistant_tool_calls".into(),
+                content: json!({
+                    "text": "",
+                    "tool_calls": [{"id": "bp1", "name": "batch_page",
+                        "arguments": {"batch_id": "batch-250", "revision": 0, "page": 0,
+                            "page_size": 100, "fields": ["filename", "acquisition_date"]}}]
+                })
+                .to_string(),
+            },
+            batch_page_tool_message(100),
+            Message {
+                role: "assistant".into(),
+                content: "完成".into(),
+            },
+        ];
+        assert!(msgs[2].content.chars().count() > 2_000);
+        clip_oversized_single_turn(&mut msgs, 6_000);
+        let tool = msgs
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("the batch_page result must not be silently dropped");
+        let payload: Value = serde_json::from_str(&tool.content).expect("valid JSON");
+        let result = &payload["result"];
+        assert_eq!(result["history_compacted"], true, "{result}");
+        let returned = result["returned_count"].as_u64().unwrap();
+        assert!(
+            returned > 10,
+            "must keep many scenes, not a 2-3 row snippet: {returned}"
+        );
+        assert_eq!(returned + result["omitted_count"].as_u64().unwrap(), 100);
+        assert!(result.get("truncated_for_budget").is_none(), "{result}");
     }
 
     #[test]
