@@ -6545,14 +6545,14 @@ function WorkbenchMapComponent({
                       window.requestAnimationFrame(() => onLayerChange(provider.key));
                     }}
                     className={cn(
-                      "flex h-7 w-full min-w-0 items-center justify-center truncate rounded-sp-sm px-1.5 text-xs transition-colors cursor-pointer",
+                      "flex h-7 w-full min-w-0 items-center justify-center rounded-sp-sm px-1.5 text-xs transition-colors cursor-pointer",
                       active
                         ? "bg-sp-accent-fill font-medium text-sp-accent-ink"
                         : "border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
                       locked && "opacity-50",
                     )}
                   >
-                    {item.label}
+                    <span className="truncate">{item.label}</span>
                   </button>
                 );
               })}
@@ -6636,7 +6636,9 @@ function WorkbenchMapComponent({
                 {t("panels.map.tiandituNote")}
               </div>
             )}
-            {tiandituToken.trim().length === 0 && (
+            {tiandituToken.trim().length === 0 &&
+              (effectiveLayerKey.startsWith("tianditu") ||
+                (placeLabelMode !== "off" && effectiveLayerKey !== "googleHybrid")) && (
               <div className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-1.5 text-[10.5px] leading-relaxed text-sp-warning-text">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <div className="min-w-0 flex-1">

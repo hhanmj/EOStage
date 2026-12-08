@@ -141,7 +141,7 @@ export const panels: Messages["panels"] = {
     basemapLabelTiandituSatellite: "Tianditu Satellite",
     basemapLabelTiandituVector: "Tianditu Vector",
     basemapLabelTiandituTerrain: "Tianditu Terrain",
-    basemapLabelEoxSentinel2: "EOX Sentinel-2 Cloudless",
+    basemapLabelEoxSentinel2: "EOX Sentinel-2",
     basemapLabelNasaBlueMarble: "NASA Blue Marble",
     annotationLabelTiandituImage: "Tianditu Image Labels",
     annotationLabelTiandituVector: "Tianditu Vector Labels",

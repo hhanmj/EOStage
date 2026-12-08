@@ -140,7 +140,7 @@ export const panels: Messages["panels"] = {
     basemapLabelTiandituSatellite: "天地図 衛星",
     basemapLabelTiandituVector: "天地図 ベクタ",
     basemapLabelTiandituTerrain: "天地図 地形",
-    basemapLabelEoxSentinel2: "EOX Sentinel-2 雲なし合成",
+    basemapLabelEoxSentinel2: "EOX Sentinel-2",
     basemapLabelNasaBlueMarble: "NASA ブルーマーブル",
     annotationLabelTiandituImage: "天地図 画像注記",
     annotationLabelTiandituVector: "天地図 ベクタ注記",

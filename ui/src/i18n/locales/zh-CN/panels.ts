@@ -138,7 +138,7 @@ export const panels = {
     basemapLabelTiandituSatellite: "天地图卫星",
     basemapLabelTiandituVector: "天地图矢量",
     basemapLabelTiandituTerrain: "天地图地形",
-    basemapLabelEoxSentinel2: "EOX Sentinel-2 无云合成",
+    basemapLabelEoxSentinel2: "EOX Sentinel-2",
     basemapLabelNasaBlueMarble: "NASA 蓝弹珠",
     annotationLabelTiandituImage: "天地图影像注记",
     annotationLabelTiandituVector: "天地图矢量注记",

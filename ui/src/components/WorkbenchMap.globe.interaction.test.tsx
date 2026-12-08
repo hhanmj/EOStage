@@ -194,7 +194,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,BB==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[] }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[] }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -207,7 +207,7 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
       geodataRasterOverlay={overlayEnabled ? overlay : null} pinnedPreviews={pinnedPreviews}
       swipeLeftLayer={swipeLeftLayer}
       chrome={chrome} declutter={declutter}
-      layerKey={layerKey} tiandituToken={token} onLayerChange={() => {}}
+      layerKey={layerKey} tiandituToken={token} onLayerChange={() => {}} placeLabelMode={placeLabelMode}
       drawMode={drawMode} drawActive={drawActive} onDrawModeChange={setDrawMode} onDrawActiveChange={setDrawActive}
       onClearLayers={() => { setDrawnAoi(null); setDrawActive(false); }}
       onRectDraw={(next) => { setDrawnAoi({ kind: "bbox", bbox: next }); setDrawActive(false); }}
@@ -792,7 +792,20 @@ test("basemap / tiles / PMTiles / token controls stay collapsed by default in th
   assert.ok(popover.getByRole("radiogroup", { name: "底图" }));
   assert.ok(popover.getByTestId("gis-place-labels-control"));
   assert.ok(popover.getByTestId("map-open-tile-download-workbench-btn"));
+  // Owner copy fix: the long EOX label is shortened so it fits the 2-column grid.
+  assert.ok(popover.getByText("EOX Sentinel-2"));
+  assert.equal(popover.queryByText(/EOX Sentinel-2 无云合成/), null);
   assert.ok(popover.getByText(/公开共享 Key/));
+});
+
+test("Tianditu shared-key warning hides for a non-Tianditu basemap with place labels off", () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} token="" placeLabelMode="off" />);
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
+  const popover = within(view.getByTestId("map-layers-popover"));
+  assert.ok(popover.getByTestId("gis-basemap-tiles-body"));
+  assert.equal(popover.queryByText(/公开共享 Key/), null);
 });
 
 test("Tianditu 4-mode place-labels control switches off/cia/cva/cta in both 2D and 3D without rebuilding 3D style", async () => {
