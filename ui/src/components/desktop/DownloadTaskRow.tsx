@@ -470,6 +470,7 @@ export function DownloadTaskRow({
   const isHistoryRow = isTaskHistoryRow(task);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
   const dataType =
     badgeMeta.label === "精密轨道 POEORB" && badgeMeta.label === displayTitle
@@ -558,9 +559,15 @@ export function DownloadTaskRow({
       );
     }
     const sizeText = taskCardSizeLine(task, formatBytes);
-    if (sizeText) line2Parts.push(sizeText);
-    if (task.status === "running" && task.speed_formatted) {
-      line2Parts.push(task.speed_formatted);
+    const showFinalSize = !isDem || task.status === "completed";
+    if (showFinalSize && sizeText) line2Parts.push(sizeText);
+    if (typeof task.network_bytes_received === "number" || isDem) {
+      line2Parts.push(
+        `网络已接收 ${typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--"}`,
+      );
+    }
+    if (task.status === "running") {
+      line2Parts.push(`速度 ${task.speed_formatted ?? "--"}`);
     }
     if (task.status === "running" && eta.kind !== "hidden") {
       line2Parts.push(eta.textZh);

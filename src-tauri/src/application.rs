@@ -264,7 +264,7 @@ fn native_optical_derived_execute(
                 if delta > 0 {
                     last_bytes = prog.bytes_written_estimate;
                     progress(insar_application_service::DemTransferEvent::BytesReceived(
-                        delta,
+                        last_bytes,
                     ));
                 }
             })
@@ -300,7 +300,7 @@ fn native_optical_derived_execute(
                         if delta > 0 {
                             last_bytes = prog.bytes_written_estimate;
                             progress(insar_application_service::DemTransferEvent::BytesReceived(
-                                delta,
+                                last_bytes,
                             ));
                         }
                     })

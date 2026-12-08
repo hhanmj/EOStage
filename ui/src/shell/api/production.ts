@@ -364,6 +364,7 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     done_bytes: summary.transferred_bytes,
     total_bytes: summary.total_bytes,
     source_total_bytes: summary.source_total_bytes ?? null,
+    network_bytes_received: summary.network_bytes_received ?? null,
     speed_formatted: summary.bytes_per_second ? `${formatBytes(summary.bytes_per_second)}/s` : undefined,
     items_count: summary.selected_count,
     ...(isExpandedAssetBatch ? { items_unit: "files" as const } : {}),

@@ -53,7 +53,7 @@ function expectNumber(v: unknown, field: string): number {
 
 function expectNullableNumber(v: unknown, field: string): number | null {
   if (v === undefined || v === null) return null;
-  if (typeof v !== "number" || Number.isNaN(v)) {
+  if (typeof v !== "number" || !Number.isFinite(v)) {
     throw new Error(`TASK_OVERVIEW_INVALID: ${field} must be number or null`);
   }
   return v;
@@ -151,6 +151,10 @@ export function parseStoreTaskSummary(raw: unknown): StoreTaskSummary {
     transferred_bytes: expectNumber(raw.transferred_bytes, "transferred_bytes"),
     total_bytes: expectNullableNumber(raw.total_bytes, "total_bytes"),
     source_total_bytes: expectNullableNumber(raw.source_total_bytes, "source_total_bytes"),
+    network_bytes_received: expectNullableNumber(
+      raw.network_bytes_received,
+      "network_bytes_received",
+    ),
     bytes_per_second: expectNullableNumber(raw.bytes_per_second, "bytes_per_second") ?? undefined,
     transfer_active_millis: expectNullableNumber(raw.transfer_active_millis, "transfer_active_millis") ?? undefined,
     failure: parseTaskFailureSummary(raw.failure),

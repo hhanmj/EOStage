@@ -187,6 +187,8 @@ export interface StoreTaskSummary {
   transferred_bytes: number;
   total_bytes: number | null;
   source_total_bytes?: number | null;
+  /** Actual HTTP body bytes observed by the native transfer engine. */
+  network_bytes_received?: number | null;
   bytes_per_second?: number;
   transfer_active_millis?: number;
   failure?: TaskFailureSummary | null;
@@ -365,6 +367,8 @@ export interface ApplicationTask {
   done_bytes: number;
   total_bytes?: number | null;
   source_total_bytes?: number | null;
+  /** Actual network body bytes, never the final cropped-raster size. */
+  network_bytes_received?: number | null;
   /**
    * false：字节字段不是后端上报值。归档历史摘要的字节字段由后端写死为 0 / null
    * （core_restore.rs history_summary_from_sql），只在 history_page 条目上设置；队列条目不设。
