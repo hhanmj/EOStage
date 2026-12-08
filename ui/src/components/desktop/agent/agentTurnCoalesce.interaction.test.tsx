@@ -1,8 +1,8 @@
 /**
  * agentTurnCoalesce.interaction.test.tsx
- * Item 29 回归：多步工具调用回合的中间过渡回复必须折入「轮次工作过程时间线」，
- * 折叠态外层只保留唯一最终回答 + 唯一 [复制]/[重试] 操作栏，展开态仍可逐条查看
- * 中间步骤正文、推理与工具调用。
+ * 多步工具调用回合的中间过渡回复必须折入「轮次工作过程时间线」：折叠态外层只保留唯一
+ * 最终回答 + 唯一 [复制]/[重试] 操作栏，展开态仍可逐条查看中间步骤正文、推理与工具调用；
+ * 「收起后显示的回复」设置为「全部回复」时则逐条展示中间回复，且仍不产生重复操作栏。
  */
 
 import "../../../test-utils/setup-dom";
@@ -144,16 +144,16 @@ function installBridge(overrides: Partial<DesktopAgentBridge>) {
 test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
-  // 复位工作步骤设置到「全部回复」，确保测试覆盖 owner 反馈的默认（非 final）场景。
+  // 复位到默认「仅最终回答」，与产品默认一致。
   setWorkStepsPrefs({
     stepDetailMode: "concise",
     collapseTiming: "completion",
-    foldedReplies: "all",
+    foldedReplies: "final_only",
   });
 });
 
 /**
- * 复刻 owner 截图：一次用户提问 + 3 次 workbench_page 工具调用，
+ * 复刻多步工具调用回合：一次用户提问 + 3 次 workbench_page 工具调用，
  * 工具前有 2 段「推理 + 过渡正文」中间回复，最后是唯一最终回答。
  */
 function buildMultiStepEvents(): AgentStreamEvent[] {
@@ -169,7 +169,6 @@ function buildMultiStepEvents(): AgentStreamEvent[] {
         context: null,
       },
     },
-    // 第 1 步：推理 + 过渡正文（调用工具前）
     {
       seq: 2,
       ts: "2026-11-11T00:00:02Z",
@@ -196,7 +195,6 @@ function buildMultiStepEvents(): AgentStreamEvent[] {
         result_count: 100,
       },
     },
-    // 第 2 步：推理 + 过渡正文（调用工具前）
     {
       seq: 4,
       ts: "2026-11-11T00:00:05Z",
@@ -236,7 +234,6 @@ function buildMultiStepEvents(): AgentStreamEvent[] {
         result_count: 100,
       },
     },
-    // 唯一最终回答
     {
       seq: 7,
       ts: "2026-11-11T00:00:08Z",
@@ -250,25 +247,22 @@ function buildMultiStepEvents(): AgentStreamEvent[] {
   ];
 }
 
-test("Item 29 多步工具调用回合中间回复折入工作过程时间线", async (suite) => {
-  setWorkStepsPrefs({
-    stepDetailMode: "concise",
-    collapseTiming: "completion",
-    foldedReplies: "all",
+function installHistory(events: AgentStreamEvent[]) {
+  installBridge({
+    streamPoll: async (_sid, cursor) =>
+      cursor === 0
+        ? { events, cursor: events.reduce((m, e) => Math.max(m, e.seq ?? 0), 0) }
+        : { events: [], cursor: events.reduce((m, e) => Math.max(m, e.seq ?? 0), 0) },
   });
+}
 
+test("多步工具调用回合中间回复折入工作过程时间线", async (suite) => {
   await suite.test(
-    "1. 多步工具调用回合折叠态只渲染唯一工作过程开关 + 唯一最终回答 + 唯一操作栏",
+    "1. 默认（仅最终回答）折叠态只渲染唯一工作过程开关 + 唯一最终回答 + 唯一操作栏",
     async () => {
-      const events = buildMultiStepEvents();
-      installBridge({
-        streamPoll: async (_sid, cursor) =>
-          cursor === 0 ? { events, cursor: events.length } : { events: [], cursor: events.length },
-      });
-
+      installHistory(buildMultiStepEvents());
       const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
 
-      // 唯一的工作过程开关出现。
       const toggles = await waitFor(() => view.getAllByTestId("agent-turn-process-toggle"));
       assert.equal(toggles.length, 1, "整轮应只有唯一一个工作过程开关");
       const toggleText = toggles[0].textContent || "";
@@ -280,9 +274,11 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
         "完成后默认折叠工作过程时间线"
       );
 
-      // 折叠态外层只保留唯一一个最终回答的操作栏，且没有中间过渡气泡。
-      const actionBars = view.queryAllByTestId("agent-assistant-turn-actions");
-      assert.equal(actionBars.length, 1, "折叠态外层应只有唯一一个 [复制][重试] 操作栏");
+      assert.equal(
+        view.queryAllByTestId("agent-assistant-turn-actions").length,
+        1,
+        "折叠态外层应只有唯一一个 [复制][重试] 操作栏"
+      );
       assert.equal(
         view.queryAllByTestId("agent-assistant-message").length,
         0,
@@ -294,7 +290,6 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
         "折叠态外层不应出现中间过渡正文"
       );
 
-      // 最终回答正文可见，中间过渡正文此时不可见。
       assert.ok(
         (view.container.textContent || "").includes("三页共检索到"),
         "最终回答正文应能在折叠态直接看到"
@@ -313,12 +308,7 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
   await suite.test(
     "2. 展开工作过程时间线后，按时间顺序可查看每段中间正文与每步推理",
     async () => {
-      const events = buildMultiStepEvents();
-      installBridge({
-        streamPoll: async (_sid, cursor) =>
-          cursor === 0 ? { events, cursor: events.length } : { events: [], cursor: events.length },
-      });
-
+      installHistory(buildMultiStepEvents());
       const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
       const toggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
       fireEvent.click(toggle);
@@ -336,7 +326,6 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
         `第二段中间正文顺序/内容错误：${second}`
       );
 
-      // 每段中间正文内的推理默认收起，展开后可见对应推理文本（per-step reasoning）。
       const thinkToggles = Array.from(
         view.container.querySelectorAll<HTMLElement>('[data-testid="agent-thinking-toggle"]')
       );
@@ -349,13 +338,11 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
         )
       );
 
-      // 展开后依然只有唯一一个最终操作栏（中间正文不产生重复操作栏）。
       assert.equal(
         view.queryAllByTestId("agent-assistant-turn-actions").length,
         1,
         "展开工作过程后仍应只有唯一一个最终操作栏"
       );
-      // 工具步骤卡片出现在时间线中。
       assert.ok(
         view.queryAllByTestId("agent-tool-group-card").length >= 1,
         "展开后应能看到工具步骤卡片"
@@ -371,12 +358,7 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
           seq: 1,
           ts: "2026-11-11T00:00:01Z",
           kind: "message",
-          payload: {
-            run_id: "run-single",
-            role: "user",
-            text: "你好，介绍一下你自己",
-            context: null,
-          },
+          payload: { run_id: "run-single", role: "user", text: "你好，介绍一下你自己", context: null },
         },
         {
           seq: 2,
@@ -428,31 +410,26 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
   );
 
   await suite.test(
-    "4. 失败/中止回合仍渲染错误卡与重试入口，中间正文不产生重复操作栏",
+    "4. 失败回合点击错误卡真实「重试」按钮可重新发起请求",
     async () => {
+      const sendCalls: string[] = [];
       const failedEvents: AgentStreamEvent[] = [
         {
           seq: 1,
           ts: "2026-11-11T00:00:01Z",
           kind: "message",
-          payload: {
-            run_id: "run-fail",
-            role: "user",
-            text: "帮我检索数据",
-            context: null,
-          },
+          payload: { run_id: "run-fail", role: "user", text: "帮我检索数据", context: null },
         },
         {
           seq: 2,
           ts: "2026-11-11T00:00:02Z",
-          kind: "message",
+          kind: "thinking",
           payload: {
             run_id: "run-fail",
-            role: "assistant",
-            text: "我先解析研究区范围。",
-            thinking_text: "解析研究区。",
+            step_index: 0,
+            status: "done",
+            text: "先解析研究区。",
             thinking_ms: 400,
-            context: null,
           },
         },
         {
@@ -482,9 +459,7 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
       ];
       installBridge({
         streamPoll: async (_sid, cursor) =>
-          cursor === 0
-            ? { events: failedEvents, cursor: failedEvents.length }
-            : { events: [], cursor: failedEvents.length },
+          cursor === 0 ? { events: failedEvents, cursor: 4 } : { events: [], cursor: 4 },
         runsList: async () => [
           {
             run_id: "run-fail",
@@ -494,6 +469,16 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
             ended_at: "2026-11-11T00:00:05Z",
           },
         ],
+        sessionTruncate: (async (_sid: string, beforeSeq: number) => ({
+          cursor: Math.max(0, beforeSeq - 1),
+          aoi_restored: false,
+          workspace_restored: false,
+          cancelled_task_ids: [],
+        })) as any,
+        send: (async (_sid: string, text: string) => {
+          sendCalls.push(text);
+          return "run-retry";
+        }) as any,
       });
 
       const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
@@ -503,34 +488,25 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
           "失败回合应显示错误卡信息"
         )
       );
-      assert.ok(
-        view.queryAllByTestId("agent-intermediate-reply").length === 0,
-        "失败回合折叠态外层不应出现中间过渡气泡"
-      );
-      // 重试入口存在（错误卡重试或最终回答重试）。
-      assert.ok(
-        view.queryAllByTestId("btn-retry-turn").length >= 1 ||
-          view.queryAllByTestId("agent-turn-process-toggle").length >= 1,
-        "失败回合应提供可重试入口"
-      );
+      const retryBtn = await waitFor(() => view.getByTestId("btn-error-retry"));
+      fireEvent.click(retryBtn);
+      await waitFor(() => assert.equal(sendCalls.length, 1, "点击错误卡重试应重新发起请求"));
+      assert.equal(sendCalls[0], "帮我检索数据", "重试应重发原始用户输入");
     }
   );
 
   await suite.test(
-    "5. 活动流式期间中间步骤正文不遗留孤立的 [复制][重试] 操作栏",
+    "5. 运行中点击「停止」可取消，取消后输出干净且可重试恢复",
     async () => {
-      // run 仍处于 running：思考 + 已落盘的中间过渡正文 + 仍在流式的实时正文。
-      const activeEvents: AgentStreamEvent[] = [
+      const sendCalls: string[] = [];
+      const cancelCalls: string[] = [];
+      let runStatus = "running";
+      let liveEvents: AgentStreamEvent[] = [
         {
           seq: 1,
           ts: "2026-11-11T00:00:01Z",
           kind: "message",
-          payload: {
-            run_id: "run-live",
-            role: "user",
-            text: "帮我分页查看批次",
-            context: null,
-          },
+          payload: { run_id: "run-live", role: "user", text: "帮我分页查看批次", context: null },
         },
         {
           seq: 2,
@@ -552,51 +528,289 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
             run_id: "run-live",
             role: "assistant",
             text: "我来读取第一页批次信息。",
+            thinking_text: "先读取第一页。",
+            thinking_ms: 300,
             context: null,
           },
         },
       ];
       installBridge({
-        streamPoll: async (_sid, cursor) =>
-          cursor === 0
-            ? { events: activeEvents, cursor: activeEvents.length }
-            : { events: [], cursor: activeEvents.length },
+        streamPoll: async (_sid, cursor) => {
+          const fresh = liveEvents.filter((e) => (e.seq ?? 0) > cursor);
+          const top = liveEvents.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
+          return { events: fresh, cursor: top };
+        },
         runsList: async () => [
           {
             run_id: "run-live",
             session_id: "sess-coalesce",
-            status: "running",
+            status: runStatus,
             started_at: "2026-11-11T00:00:01Z",
-            ended_at: null,
+            ended_at: runStatus === "running" ? null : "2026-11-11T00:00:04Z",
+          },
+        ],
+        runCancel: (async (runId: string) => {
+          cancelCalls.push(runId);
+          runStatus = "cancelled";
+          liveEvents = [
+            ...liveEvents,
+            {
+              seq: 4,
+              ts: "2026-11-11T00:00:04Z",
+              kind: "error",
+              payload: {
+                run_id: "run-live",
+                code: "cancelled",
+                status: "cancelled",
+                plan_id: null,
+              },
+            },
+          ];
+          return true;
+        }) as any,
+        sessionTruncate: (async (_sid: string, beforeSeq: number) => ({
+          cursor: Math.max(0, beforeSeq - 1),
+          aoi_restored: false,
+          workspace_restored: false,
+          cancelled_task_ids: [],
+        })) as any,
+        send: (async (_sid: string, text: string) => {
+          sendCalls.push(text);
+          return "run-recover";
+        }) as any,
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      const stopBtn = view
+        .getAllByTestId("agent-send-btn")
+        .find((b) => b.getAttribute("data-action-mode") === "stop");
+      assert.ok(stopBtn, "运行中应出现停止按钮");
+      fireEvent.click(stopBtn as HTMLElement);
+      await waitFor(() => assert.equal(cancelCalls.length, 1, "点击停止应调用 runCancel"));
+
+      // 模拟宿主推送取消终态，触发一次即时轮询收敛到取消态。
+      await act(async () => {
+        emitLocalDesktopHostEvent("agent:stream-event", { session_id: "sess-coalesce" });
+      });
+      const errorCard = await waitFor(() => view.getByTestId("agent-error-card"));
+      assert.ok(errorCard.textContent && errorCard.textContent.length > 0, "取消回合应显示终止卡");
+      // 输出干净：最多一个助手操作栏（部分正文）+ 取消卡本身不带重复操作栏。
+      assert.ok(
+        view.queryAllByTestId("agent-assistant-turn-actions").length <= 1,
+        "取消回合外层不应出现重复操作栏"
+      );
+      assert.equal(
+        view.queryAllByTestId("agent-intermediate-reply").length,
+        0,
+        "取消回合折叠态外层不应泄漏中间过渡气泡"
+      );
+
+      // 重试恢复：点击部分回复上的重试按钮重新发起。
+      const retryBtn = await waitFor(() => view.getByTestId("btn-retry-turn"));
+      fireEvent.click(retryBtn);
+      await waitFor(() => assert.equal(sendCalls.length, 1, "取消后重试应重新发起请求"));
+      assert.equal(sendCalls[0], "帮我分页查看批次");
+    }
+  );
+
+  await suite.test(
+    "6. 混合「步骤0独立思考 + 步骤1独有内联推理」时两者都保留、且重复推理只出现一次",
+    async () => {
+      const STEP0 = "步骤一：先打开工作台读取批次";
+      const STEP1 = "步骤二：继续翻到下一页核对";
+      const mixedEvents: AgentStreamEvent[] = [
+        {
+          seq: 1,
+          ts: "2026-11-11T00:00:01Z",
+          kind: "message",
+          payload: { run_id: "run-mix", role: "user", text: "分页查看批次", context: null },
+        },
+        // 步骤 0：独立思考块（文本 STEP0）
+        {
+          seq: 2,
+          ts: "2026-11-11T00:00:02Z",
+          kind: "thinking",
+          payload: {
+            run_id: "run-mix",
+            step_index: 0,
+            status: "done",
+            text: STEP0,
+            thinking_ms: 300,
+          },
+        },
+        // 步骤 0 中间正文：内联推理与独立思考块相同 → 应去重（不重复渲染 STEP0）
+        {
+          seq: 3,
+          ts: "2026-11-11T00:00:03Z",
+          kind: "message",
+          payload: {
+            run_id: "run-mix",
+            role: "assistant",
+            text: "我来读取批次信息。",
+            thinking_text: STEP0,
+            thinking_ms: 300,
+            context: null,
+          },
+        },
+        {
+          seq: 4,
+          ts: "2026-11-11T00:00:04Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-mix",
+            call_id: "call-1",
+            tool_id: "workbench_page",
+            status: "done",
+            duration_ms: 500,
+          },
+        },
+        // 步骤 1 中间正文：独有内联推理 STEP1（无独立思考块）→ 必须保留
+        {
+          seq: 5,
+          ts: "2026-11-11T00:00:05Z",
+          kind: "message",
+          payload: {
+            run_id: "run-mix",
+            role: "assistant",
+            text: "第一页返回 100 景。",
+            thinking_text: STEP1,
+            thinking_ms: 900,
+            context: null,
+          },
+        },
+        {
+          seq: 6,
+          ts: "2026-11-11T00:00:06Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-mix",
+            call_id: "call-2",
+            tool_id: "workbench_page",
+            status: "done",
+            duration_ms: 400,
+          },
+        },
+        {
+          seq: 7,
+          ts: "2026-11-11T00:00:07Z",
+          kind: "conclusion",
+          payload: { run_id: "run-mix", text: "汇总完成。", claims: [] },
+        },
+      ];
+      installBridge({
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0 ? { events: mixedEvents, cursor: 7 } : { events: [], cursor: 7 },
+        runsList: async () => [
+          {
+            run_id: "run-mix",
+            session_id: "sess-coalesce",
+            status: "completed",
+            started_at: "2026-11-11T00:00:00Z",
+            ended_at: "2026-11-11T00:00:08Z",
           },
         ],
       });
 
       const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
-      // 活动期已落盘的中间步骤正文应折入时间线，不会作为带操作栏的独立气泡。
       const toggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
-      assert.equal(toggle.getAttribute("data-turn-active"), "true");
+      fireEvent.click(toggle);
+
+      // 展开所有思考/推理切换行，露出各自推理正文。
+      const thinkToggles = Array.from(
+        view.container.querySelectorAll<HTMLElement>('[data-testid="agent-thinking-toggle"]')
+      );
+      assert.equal(thinkToggles.length, 2, "应恰好有 2 条独立可展开推理行（步骤0独立 + 步骤1内联）");
+      for (const t of thinkToggles) fireEvent.click(t);
+
+      await waitFor(() => {
+        const text = view.container.textContent || "";
+        const countOf = (needle: string) => text.split(needle).length - 1;
+        assert.equal(countOf(STEP0), 1, "步骤0推理被独立思考块与内联重复时应只出现一次");
+        assert.equal(countOf(STEP1), 1, "步骤1独有的内联推理必须保留且只出现一次");
+      });
+    }
+  );
+
+  await suite.test(
+    "7. 实时流式（工具/正文交错）平滑过渡到完成态后仍只有唯一开关与唯一操作栏",
+    async () => {
+      const STEP1 = "步骤二：读取第二页。";
+      let runStatus = "running";
+      let liveEvents: AgentStreamEvent[] = [
+        {
+          seq: 1,
+          ts: "2026-11-11T00:00:01Z",
+          kind: "message",
+          payload: { run_id: "run-flow", role: "user", text: "分页查看批次", context: null },
+        },
+        {
+          seq: 2,
+          ts: "2026-11-11T00:00:02Z",
+          kind: "thinking",
+          payload: {
+            run_id: "run-flow",
+            step_index: 0,
+            status: "done",
+            text: "步骤一：打开第一页。",
+            thinking_ms: 300,
+          },
+        },
+        {
+          seq: 3,
+          ts: "2026-11-11T00:00:03Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-flow",
+            call_id: "call-1",
+            tool_id: "workbench_page",
+            status: "done",
+            duration_ms: 500,
+          },
+        },
+      ];
+      installBridge({
+        streamPoll: async (_sid, cursor) => {
+          const fresh = liveEvents.filter((e) => (e.seq ?? 0) > cursor);
+          const top = liveEvents.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
+          return { events: fresh, cursor: top };
+        },
+        runsList: async () => [
+          {
+            run_id: "run-flow",
+            session_id: "sess-coalesce",
+            status: runStatus,
+            started_at: "2026-11-11T00:00:01Z",
+            ended_at: runStatus === "running" ? null : "2026-11-11T00:00:09Z",
+          },
+        ],
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      // 流式阶段：活动开关，无最终操作栏。
+      const activeToggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      assert.equal(activeToggle.getAttribute("data-turn-active"), "true");
       assert.equal(
         view.queryAllByTestId("agent-assistant-turn-actions").length,
         0,
-        "活动流式期间不应在中间步骤正文上渲染 [复制][重试] 操作栏"
+        "流式阶段不应出现操作栏"
       );
 
-      // 实时正文增量只以 Markdown 预览呈现，不附带操作栏。
+      // 流式正文增量（工具与正文交错中的正文片段）。
       await act(async () => {
         emitLocalDesktopHostEvent("agent:live-delta", {
           session_id: "sess-coalesce",
-          run_id: "run-live",
+          run_id: "run-flow",
           step_index: 1,
           kind: "text",
-          delta: "正在读取下一页…",
-          started_at_ms: Date.now() - 500,
+          delta: "正在读取第二页…",
+          started_at_ms: Date.now() - 400,
         });
       });
       await waitFor(() =>
         assert.ok(
           (view.queryByTestId("agent-live-delta-preview")?.textContent || "").includes(
-            "正在读取下一页"
+            "正在读取第二页"
           ),
           "实时增量正文应显示在流式预览中"
         )
@@ -604,7 +818,100 @@ test("Item 29 多步工具调用回合中间回复折入工作过程时间线", 
       assert.equal(
         view.queryAllByTestId("agent-assistant-turn-actions").length,
         0,
-        "实时流式期间同样不应出现孤立的 [复制][重试] 操作栏"
+        "流式阶段不应出现操作栏"
+      );
+
+      // 完成：追加中间正文 + 工具 + 最终结论，切换 run 状态为 completed，触发即时轮询。
+      liveEvents = [
+        ...liveEvents,
+        {
+          seq: 4,
+          ts: "2026-11-11T00:00:05Z",
+          kind: "message",
+          payload: {
+            run_id: "run-flow",
+            role: "assistant",
+            text: "第一页返回 100 景，继续下一页。",
+            thinking_text: STEP1,
+            thinking_ms: 700,
+            context: null,
+          },
+        },
+        {
+          seq: 5,
+          ts: "2026-11-11T00:00:06Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-flow",
+            call_id: "call-2",
+            tool_id: "workbench_page",
+            status: "done",
+            duration_ms: 400,
+          },
+        },
+        {
+          seq: 6,
+          ts: "2026-11-11T00:00:07Z",
+          kind: "conclusion",
+          payload: { run_id: "run-flow", text: "两页共 200 景，已汇总。", claims: [] },
+        },
+      ];
+      runStatus = "completed";
+      await act(async () => {
+        emitLocalDesktopHostEvent("agent:stream-event", { session_id: "sess-coalesce" });
+      });
+
+      await waitFor(() =>
+        assert.ok(
+          (view.container.textContent || "").includes("两页共 200 景"),
+          "完成后最终回答应可见"
+        )
+      );
+      const settledToggle = view.getByTestId("agent-turn-process-toggle");
+      assert.equal(settledToggle.getAttribute("data-turn-active"), "false");
+      assert.equal(
+        view.queryAllByTestId("agent-assistant-turn-actions").length,
+        1,
+        "完成后应只有唯一一个最终操作栏"
+      );
+      assert.equal(
+        view.queryAllByTestId("agent-intermediate-reply").length,
+        0,
+        "完成后折叠态外层不应泄漏中间正文"
+      );
+      assert.equal(
+        view.queryAllByTestId("agent-turn-process-toggle").length,
+        1,
+        "完成态仍只有唯一一个工作过程开关"
+      );
+    }
+  );
+
+  await suite.test(
+    "8. 用户显式选择「全部回复」时中间回复逐条可见，但仍不产生重复操作栏（设置真实生效）",
+    async () => {
+      setWorkStepsPrefs({
+        stepDetailMode: "concise",
+        collapseTiming: "completion",
+        foldedReplies: "all",
+      });
+      installHistory(buildMultiStepEvents());
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+
+      // 工作过程开关仍存在（工具/思考仍可折叠）。
+      await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      // 「全部回复」：两段中间回复逐条展示在时间线外。
+      const outlines = await waitFor(() => view.getAllByTestId("agent-assistant-message"));
+      assert.equal(outlines.length, 2, "全部回复模式应逐条展示 2 段中间回复");
+      assert.ok(
+        (view.container.textContent || "").includes("我来读取当前对话工作台里的检索批次信息。"),
+        "全部回复模式应可见第一段中间回复"
+      );
+      // 仍只有一个操作栏（中间回复不重复挂操作栏）。
+      assert.equal(
+        view.queryAllByTestId("agent-assistant-turn-actions").length,
+        1,
+        "全部回复模式也只能有唯一一个操作栏"
       );
     }
   );

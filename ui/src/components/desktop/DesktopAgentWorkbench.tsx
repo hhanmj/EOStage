@@ -585,6 +585,14 @@ const EMPTY_SCENES: SceneRow[] = [];
 const EMPTY_ROW_STATES: Map<string, RowTaskState> = new Map();
 const EMPTY_STRING_SET: Set<string> = new Set();
 
+/**
+ * 归一化推理文本，仅用于「独立思考块」与「中间正文内联推理」的精确去重：
+ * 折叠空白并裁掉首尾空格，保证两段来源相同但排版略有差异的推理能被识别为同一条。
+ */
+function normalizeInlineReasoning(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 export function DesktopAgentWorkbench({
   defaultDownloadDir = "",
   sourceNames,
@@ -3138,6 +3146,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
     return set;
   }, [classifiedItems]);
 
+  // 每个 run 下已存在独立思考块的归一化文本集合，用于中间正文内联推理的精确去重：
+  // 只有当内联 thinking_text 与某条已存在的独立思考块文本一致时才抑制内联重复，
+  // 绝不因同 run 存在任意独立思考块就压掉其它步骤独有的内联推理（每步推理都要保留）。
+  const standaloneThinkingTextsByRunId = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const item of classifiedItems) {
+      if (item.kind === "thinking" && item.run_id && item.text.trim().length > 0) {
+        const set = map.get(item.run_id) ?? new Set<string>();
+        set.add(normalizeInlineReasoning(item.text));
+        map.set(item.run_id, set);
+      }
+    }
+    return map;
+  }, [classifiedItems]);
+
   // 检测尚未回答且未在本机被动关闭的最后一张 ask_user_question 卡（停靠在输入框上方）
   const questionStateKey = useCallback(
     (item: { run_id?: string | null; seq: number; question_zh: string }, idx: number) =>
@@ -3381,9 +3404,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
           it.role === "assistant" &&
           i !== finalReplyIdx
         ) {
-          // 中间过渡正文一律先收集，是否折入时间线在其后按 hasProcessItem 判定。
-          // 无论 foldedReplies 为 "all" 还是 "final" 都统一收纳：
-          // 折叠态外层只保留唯一最终回答及其唯一操作栏，展开态仍可逐条查看过渡正文与推理。
+          // 中间过渡正文一律先收集，是否折入时间线在其后按 hasProcessItem 与 foldedReplies 判定：
+          // 「仅最终回答」(final_only，默认) 折入时间线，折叠态外层只保留唯一最终回答及其唯一操作栏；
+          // 「全部回复」(all) 则由用户显式选择，仍然在时间线外逐条展示中间回复。
           intermediateAssistantReplyIndices.push(i);
         } else if (it.kind === "conclusion") {
           if (typeof it.thinking_ms === "number" && it.thinking_ms > 0 && !hasStandaloneThinking) {
@@ -3403,6 +3426,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               role: replyItem.role,
               isFinalReply: replyIdx === finalReplyIdx,
               hasProcessItem,
+              foldedReplies,
             }) &&
             !collapsibleIndices.includes(replyIdx)
           ) {
@@ -5648,8 +5672,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       switch (item.kind) {
                         case "message": {
                           const isUser = item.role === "user";
+                          // 是否为同一回合中、后续仍有最终回答/结论的中间助手回复。
+                          // 用于 (a) 「仅最终回答」折叠隐藏判定，及 (b) 「全部回复」模式下不给中间回复重复挂操作栏。
+                          let hasLaterAssistantReplyInTurn = false;
                           if (!isUser && !foldMeta) {
-                            let hasLaterAssistantReplyInTurn = false;
                             let isWorkStepsCollapsed = stepDetailMode === "concise";
                             for (let nextIdx = idx + 1; nextIdx < classifiedItems.length; nextIdx++) {
                               const nextItem = classifiedItems[nextIdx];
@@ -5835,7 +5861,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               className="w-full px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text flex flex-col gap-1"
                             >
                               {item.thinking_text &&
-                                !runsWithStandaloneThinkingCard.has(item.run_id) && (
+                                !standaloneThinkingTextsByRunId
+                                  .get(item.run_id)
+                                  ?.has(normalizeInlineReasoning(item.thinking_text)) && (
                                   <AgentThinkingCard
                                     status="done"
                                     thinkingText={item.thinking_text}
@@ -5871,20 +5899,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   }
                                 />
                                 <AgentMarkdownRenderer content={item.text} />
-                                <AgentMessageActionBar
-                                  role="assistant"
-                                  content={item.text}
-                                  turnIndex={idx}
-                                  runId={item.run_id}
-                                  isRunning={activeRunId === item.run_id}
-                                  onRetryTurn={() => handleRetryTurn(item.run_id)}
-                                  onStopRun={() => handleCancelRun()}
-                                  usageTotal={
-                                    lastTerminalIdxByRunId.get(item.run_id) === idx
-                                      ? (usageTotalByRun.get(item.run_id) ?? null)
-                                      : null
-                                  }
-                                />
+                                {!(
+                                  foldedReplies === "all" && hasLaterAssistantReplyInTurn
+                                ) && (
+                                  <AgentMessageActionBar
+                                    role="assistant"
+                                    content={item.text}
+                                    turnIndex={idx}
+                                    runId={item.run_id}
+                                    isRunning={activeRunId === item.run_id}
+                                    onRetryTurn={() => handleRetryTurn(item.run_id)}
+                                    onStopRun={() => handleCancelRun()}
+                                    usageTotal={
+                                      lastTerminalIdxByRunId.get(item.run_id) === idx
+                                        ? (usageTotalByRun.get(item.run_id) ?? null)
+                                        : null
+                                    }
+                                  />
+                                )}
                               </div>
                             </div>
                           );

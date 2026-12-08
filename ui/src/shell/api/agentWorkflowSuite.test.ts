@@ -118,7 +118,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     setWorkStepsPrefs({
       stepDetailMode: "detailed",
       collapseTiming: "next-input",
-      foldedReplies: "final",
+      foldedReplies: "final_only",
     });
     assert.equal(workStepsNotifyCount, 1);
     unsubscribeWorkSteps();
@@ -126,10 +126,10 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.deepEqual(getWorkStepsPrefs(), {
       stepDetailMode: "detailed",
       collapseTiming: "next-input",
-      foldedReplies: "final",
+      foldedReplies: "final_only",
     });
 
-    // 非法输入值安全归一化回退到默认简洁态
+    // 非法输入值安全归一化回退到默认简洁态（foldedReplies 默认 final_only）
     setPerformanceOnlyPrefs({ hudMode: "invalid" as any });
     setWorkStepsPrefs({
       stepDetailMode: "invalid" as any,
@@ -140,7 +140,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.deepEqual(getWorkStepsPrefs(), {
       stepDetailMode: "concise",
       collapseTiming: "completion",
-      foldedReplies: "all",
+      foldedReplies: "final_only",
     });
   });
 
@@ -196,7 +196,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.equal(
       shouldHideIntermediateReply({
         stepDetailMode: "concise",
-        foldedReplies: "final",
+        foldedReplies: "final_only",
         isWorkStepsCollapsed: true,
         hasLaterAssistantReplyInTurn: true,
       }),
@@ -214,16 +214,27 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
   });
 
   await suite.test(
-    "1.2c Item 29 中间过渡回复折入时间线策略 (shouldFoldIntermediateReplyToTrace)",
+    "1.2c 中间过渡回复折入时间线策略 (shouldFoldIntermediateReplyToTrace)",
     () => {
-      // 多步工具回合：非最终助手正文 + 存在工作步骤 → 折入时间线（不再孤立成气泡）
+      // 默认「仅最终回答」(final_only)：非最终助手正文 + 存在工作步骤 → 折入时间线（不再孤立成气泡）
       assert.equal(
         shouldFoldIntermediateReplyToTrace({
           role: "assistant",
           isFinalReply: false,
           hasProcessItem: true,
+          foldedReplies: "final_only",
         }),
         true
+      );
+      // 用户显式选择「全部回复」(all)：不折入，仍逐条展示中间回复（设置真实生效）
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: false,
+          hasProcessItem: true,
+          foldedReplies: "all",
+        }),
+        false
       );
       // 单步纯文本：无工作步骤，不折入
       assert.equal(
@@ -231,6 +242,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
           role: "assistant",
           isFinalReply: false,
           hasProcessItem: false,
+          foldedReplies: "final_only",
         }),
         false
       );
@@ -240,6 +252,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
           role: "assistant",
           isFinalReply: true,
           hasProcessItem: true,
+          foldedReplies: "final_only",
         }),
         false
       );
@@ -249,6 +262,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
           role: "user",
           isFinalReply: false,
           hasProcessItem: true,
+          foldedReplies: "final_only",
         }),
         false
       );
