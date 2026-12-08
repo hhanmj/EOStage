@@ -84,6 +84,7 @@ export interface MapContainerProps {
   scrollWheelZoom?: boolean;
   zoomControl?: boolean;
   attributionControl?: boolean;
+  trackResize?: boolean;
   className?: string;
   style?: CSSProperties;
   children?: ReactNode;
@@ -99,6 +100,7 @@ export function MapContainer({
   scrollWheelZoom,
   zoomControl,
   attributionControl,
+  trackResize,
   className,
   style,
   children,
@@ -116,6 +118,7 @@ export function MapContainer({
       scrollWheelZoom,
       zoomControl: zoomControl ?? true,
       attributionControl: attributionControl ?? true,
+      trackResize,
       ...(rest as MapOptions),
     });
 

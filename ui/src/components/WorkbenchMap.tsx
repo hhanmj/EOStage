@@ -1,4 +1,7 @@
 import { formatByteSize } from "@/lib/formatByteSize";
+import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
+import { metersPerPixel, resolveMetricScale } from "@/lib/mapScale";
+import { uniqueAttributionLinks } from "@/lib/mapAttribution";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
 import { defaultMapFitReporter } from "@/shell/api/mapFitReporter";
 import {
@@ -141,6 +144,17 @@ import {
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import {
+  isOpticalScene,
+  MAP_ASC_COLOR,
+  MAP_DESC_COLOR,
+  MAP_GENERAL_FOOTPRINT_COLOR,
+  orbitDirectionColor,
+  sceneFootprintColor,
+} from "@/lib/sceneFootprintColor";
+
+export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
 
 export type { MapSwipeLayerSpec };
 
@@ -588,11 +602,15 @@ const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Record<
   terrainAnnotation: "terrain",
 };
 
-const DEFAULT_ANNOTATION_PREFERENCE: AnnotationOverlayPreference = {
-  image: true,
-  vector: false,
-  terrain: false,
-};
+const PLACE_LABEL_OPTIONS: ReadonlyArray<{
+  mode: PlaceLabelMode;
+  labelKey: "panels.map.placeLabelsOff" | "panels.map.placeLabelsImage" | "panels.map.placeLabelsVector" | "panels.map.placeLabelsTerrain";
+}> = [
+  { mode: "off", labelKey: "panels.map.placeLabelsOff" },
+  { mode: "image", labelKey: "panels.map.placeLabelsImage" },
+  { mode: "vector", labelKey: "panels.map.placeLabelsVector" },
+  { mode: "terrain", labelKey: "panels.map.placeLabelsTerrain" },
+];
 
 const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Record<MapProviderKey, string> = {
   osm: "osm",
@@ -809,17 +827,6 @@ function polarizationLabel(value: string | null | undefined, missing = "-"): str
     SH: "HH",
   };
   return labels[upper] ? `${labels[upper]} (${upper})` : upper || missing;
-}
-
-export const MAP_ASC_COLOR = "#2563eb";
-export const MAP_DESC_COLOR = "#f97316";
-export const MAP_GENERAL_FOOTPRINT_COLOR = "#22d3ee";
-
-function orbitDirectionColor(value: string | null | undefined): string {
-  const upper = (value || "").toUpperCase();
-  if (upper === "ASCENDING" || upper === "A") return MAP_ASC_COLOR;
-  if (upper === "DESCENDING" || upper === "D") return MAP_DESC_COLOR;
-  return MAP_GENERAL_FOOTPRINT_COLOR;
 }
 
 function unionBbox(boxes: (Bbox | null | undefined)[]): Bbox | null {
@@ -1054,28 +1061,6 @@ function kmlDocument(name: string, bbox: Bbox, polygons: string[]): string {
   ].join("\n");
 }
 
-function isOpticalScene(scene: SceneRow): boolean {
-  const dataset = String(scene.dataset ?? "").trim().toLowerCase();
-  const provider = String(scene.provider ?? "").trim().toLowerCase();
-  const productType = String(scene.product_type ?? "").trim().toUpperCase();
-  const family = String(scene.product_family ?? "").trim().toLowerCase();
-  const platform = String(scene.platform ?? "").trim().toLowerCase();
-  const nativeLogical = String(
-    (scene.native_metadata as Record<string, unknown> | undefined)?.logical_dataset ?? "",
-  ).trim().toLowerCase();
-  return dataset.startsWith("optical.")
-    || nativeLogical.startsWith("optical.")
-    || family.startsWith("optical")
-    || /(^|[^a-z])(hls|landsat|sentinel-2|modis)([^a-z]|$)/.test(dataset)
-    || /^(landsat|sentinel-2|hls)/.test(platform)
-    || platform === "terra" || platform === "aqua"
-    || provider === "copernicus.dataspace.odata"
-    || provider === "element84.earth-search"
-    || provider === "usgs.eros.m2m"
-    || (provider === "microsoft.planetary-computer"
-      && (dataset.includes("landsat") || dataset.includes("sentinel-2") || productType.startsWith("S2MSI")));
-}
-
 function sceneDownloadEntryLabel(scene: SceneRow): string {
   if (scene.has_url && scene.download_url?.trim()) return translateNow("panels.map.downloadEntryFrozen");
   const provider = String(scene.provider ?? "").trim().toLowerCase();
@@ -1237,9 +1222,7 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
   ) => void;
   onTooltipHide: () => void;
 }) {
-  const footprintColor = isOpticalScene(scene)
-    ? "#8b5cf6"
-    : orbitDirectionColor(scene.orbit_direction);
+  const footprintColor = sceneFootprintColor(scene);
   return (
     <SceneFootprintLayer
       scene={scene}
@@ -1522,46 +1505,16 @@ function MapApiBridge({ onReady }: { onReady: (map: LeafletMap | null) => void }
   return null;
 }
 
-function ResizeMapWithContainer() {
+function ResizeMapWithContainer({ suspended = false }: { suspended?: boolean }) {
   const map = useMap();
-
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return;
-    const container = map.getContainer();
-    const schedule =
-      typeof window.requestAnimationFrame === "function"
-        ? window.requestAnimationFrame.bind(window)
-        : (cb: FrameRequestCallback) => window.setTimeout(() => cb(Date.now()), 0);
-    const cancel =
-      typeof window.cancelAnimationFrame === "function"
-        ? window.cancelAnimationFrame.bind(window)
-        : (handle: number) => window.clearTimeout(handle);
-    let frame = 0;
-    const syncInvalidate = () => {
-      map.invalidateSize({ animate: false, pan: true });
-      const rect = container.getBoundingClientRect();
-      markUiSmoke("map_width", Math.round(rect.width));
-      markUiSmoke("map_height", Math.round(rect.height));
-      markUiSmoke("map_resized", true);
-    };
-    const invalidate = () => {
-      syncInvalidate();
-      cancel(frame);
-      frame = schedule(() => {
-        syncInvalidate();
-      });
-    };
-    const observer = new ResizeObserver(invalidate);
-    observer.observe(container);
-    window.addEventListener("resize", invalidate);
-    invalidate();
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", invalidate);
-      cancel(frame);
-    };
+  const invalidate = useCallback(() => {
+    map.invalidateSize({ animate: false, pan: true });
+    const rect = map.getContainer().getBoundingClientRect();
+    markUiSmoke("map_width", Math.round(rect.width));
+    markUiSmoke("map_height", Math.round(rect.height));
+    markUiSmoke("map_resized", true);
   }, [map]);
-
+  useDeferredMapResize(map, invalidate, suspended);
   return null;
 }
 
@@ -2579,10 +2532,12 @@ function MapProviderStatusOverlay({
   status,
   chrome = "default",
   declutter = false,
+  embedded = false,
 }: {
   status: MapRuntimeStatus;
   chrome?: "default" | "panel";
   declutter?: boolean;
+  embedded?: boolean;
 }) {
   const { t } = useI18n();
   // 底图加载完成后立即自动隐藏；异常状态照常醒目提示
@@ -2601,16 +2556,20 @@ function MapProviderStatusOverlay({
     <div
       data-map-status={status}
       className={cn(
-        "absolute left-3 z-[520] max-w-[min(28rem,calc(100%-1.5rem))] rounded-sp-sm border border-sp-line/80 bg-sp-surface/85 backdrop-blur-md px-2 py-1 text-[11px] shadow-overlay select-none transition-opacity",
+        embedded
+          ? "flex max-w-[min(28rem,calc(100vw-1.5rem))] items-center gap-1.5 rounded-sp-sm border border-sp-line/80 bg-sp-surface/85 px-2 py-1 text-[11px] shadow-overlay select-none backdrop-blur-md"
+          : cn(
+              "absolute left-3 z-[520] max-w-[min(28rem,calc(100%-1.5rem))] rounded-sp-sm border border-sp-line/80 bg-sp-surface/85 backdrop-blur-md px-2 py-1 text-[11px] shadow-overlay select-none transition-opacity",
+              declutter || chrome === "panel" ? "bottom-11" : "",
+            ),
         blocked
           ? "pointer-events-auto text-sp-text"
           : "pointer-events-none text-sp-text-secondary",
-        declutter || chrome === "panel" ? "bottom-11" : "",
       )}
       style={
-        declutter || chrome === "panel"
-          ? undefined
-          : { bottom: "max(3.25rem, calc(env(safe-area-inset-bottom) + 3.25rem))" }
+        !embedded && !(declutter || chrome === "panel")
+          ? { bottom: "max(3.25rem, calc(env(safe-area-inset-bottom) + 3.25rem))" }
+          : undefined
       }
       role={blocked ? "alert" : "status"}
       aria-live="polite"
@@ -2625,6 +2584,55 @@ function MapProviderStatusOverlay({
       </div>
     </div>
   );
+}
+
+function MetricScaleBar({ resolution }: { resolution: number }) {
+  const scale = resolveMetricScale(resolution);
+  return (
+    <div
+      data-testid="map-scale-bar"
+      aria-label={`比例尺 ${scale.label}`}
+      className={cn(
+        MAP_CHIP_BASE_CLASS,
+        "pointer-events-none flex shrink-0 select-none flex-col items-center justify-center gap-0.5 px-2 text-[10px] leading-none font-medium tabular-nums text-sp-text backdrop-blur-md",
+      )}
+    >
+      <span className="whitespace-nowrap text-sp-text">{scale.label}</span>
+      <span className="block border-x border-b border-sp-text" style={{ width: `${scale.widthPx}px`, height: 4 }} />
+    </div>
+  );
+}
+
+function LeafletMetricScaleBar({ onResolutionChange }: { onResolutionChange?: (resolution: number) => void }) {
+  const map = useMap();
+  const readResolution = useCallback(() => {
+    if (typeof map.getCenter !== "function" || typeof map.getZoom !== "function") return 0;
+    const center = map.getCenter();
+    return metersPerPixel(center.lat, map.getZoom());
+  }, [map]);
+  useEffect(() => {
+    const update = () => {
+      const next = readResolution();
+      if (next > 0) onResolutionChange?.(next);
+    };
+    if (typeof map.on !== "function") {
+      update();
+      return;
+    }
+    map.on("move zoom moveend zoomend resize", update);
+    update();
+    return () => {
+      if (typeof map.off === "function") map.off("move zoom moveend zoomend resize", update);
+    };
+  }, [map, readResolution, onResolutionChange]);
+  return null;
+}
+
+function GlobeMetricScaleBar({ status }: { status: GlobeMapStatus }) {
+  const resolution = typeof status.resolution === "number" && Number.isFinite(status.resolution) && status.resolution > 0
+    ? status.resolution
+    : metersPerPixel(status.center[1], status.zoom, 512);
+  return <MetricScaleBar resolution={resolution} />;
 }
 
 function UiSmokeMapChecks({ aoiOverlayRendered }: { aoiOverlayRendered: boolean }) {
@@ -2759,8 +2767,21 @@ export interface WorkbenchMapProps {
   /** Runtime injection keeps the WebGL boundary replaceable in interaction tests. */
   globeRuntimeLoader?: () => Promise<GlobeRuntime>;
   globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
-  /** Enable the pure basemap view switch only on the main manual map workbench. */
+  /** Enable the 2D/3D globe view switch on workbenches that support 3D mode. */
   globeToggleEnabled?: boolean;
+  /** Controlled 2D/3D globe mode (falls back to internal state when omitted). */
+  globeMode?: boolean;
+  onGlobeModeChange?: (enabled: boolean) => void;
+  /** Controlled 3D terrain toggle (falls back to internal state when omitted). */
+  terrainEnabled?: boolean;
+  onTerrainEnabledChange?: (enabled: boolean) => void;
+  /** Controlled Tianditu place-label mode (falls back to internal state when omitted). */
+  placeLabelMode?: PlaceLabelMode;
+  onPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  /** Override top offset class for the declutter same-frame stack popover (e.g. top-14 to clear Agent top toggle bar). */
+  stackPopoverTopClass?: string;
+  /** Suppresses framebuffer resizing while a splitter or sidebar is moving. */
+  resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
 }
@@ -2838,6 +2859,14 @@ function WorkbenchMapComponent({
   globeRuntimeLoader,
   globeImageLoader,
   globeToggleEnabled = false,
+  globeMode: globeModeProp,
+  onGlobeModeChange,
+  terrainEnabled: terrainEnabledProp,
+  onTerrainEnabledChange,
+  placeLabelMode: placeLabelModeProp,
+  onPlaceLabelModeChange,
+  stackPopoverTopClass = "top-2",
+  resizeSuspended = false,
   extraFootprintLayers = [],
 }: WorkbenchMapProps) {
   const { t, locale } = useI18n();
@@ -3064,13 +3093,34 @@ function WorkbenchMapComponent({
     : requestedLayerKey;
   const layer = MAP_LAYERS[effectiveLayerKey];
   const providerCrs = layer.crs;
-  const [annotationPreference, setAnnotationPreference] = useState<AnnotationOverlayPreference>(
-    DEFAULT_ANNOTATION_PREFERENCE,
+  const [uncontrolledPlaceLabelMode, setUncontrolledPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const placeLabelMode = placeLabelModeProp ?? uncontrolledPlaceLabelMode;
+  const setPlaceLabelMode = useCallback(
+    (next: PlaceLabelMode) => {
+      if (placeLabelModeProp === undefined) setUncontrolledPlaceLabelMode(next);
+      onPlaceLabelModeChange?.(next);
+    },
+    [placeLabelModeProp, onPlaceLabelModeChange],
   );
-  const effectiveAnnotations = effectiveAnnotationOverlays(
-    annotationPreference,
-    effectiveLayerKey === "googleHybrid",
+  const annotationPreference = useMemo<AnnotationOverlayPreference>(
+    () => ({
+      image: placeLabelMode === "image",
+      vector: placeLabelMode === "vector",
+      terrain: placeLabelMode === "terrain",
+    }),
+    [placeLabelMode],
   );
+  const effectiveAnnotations = useMemo(
+    () => effectiveAnnotationOverlays(annotationPreference, effectiveLayerKey === "googleHybrid"),
+    [annotationPreference, effectiveLayerKey],
+  );
+  const effectivePlaceLabelMode: PlaceLabelMode = effectiveAnnotations.image
+    ? "image"
+    : effectiveAnnotations.vector
+      ? "vector"
+      : effectiveAnnotations.terrain
+        ? "terrain"
+        : "off";
   const aoiEnvelope = useMemo(
     () => aoiDisplayAuthority?.envelope ?? (aoiGeometry ? deriveWrappedAoiEnvelope(aoiGeometry) : null),
     [aoiDisplayAuthority, aoiGeometry],
@@ -3221,11 +3271,30 @@ function WorkbenchMapComponent({
     [displayFitBbox, providerCrs],
   );
   const [mapStatus, setMapStatus] = useState<MapRuntimeStatus>("map_initializing");
-  const [globeMode, setGlobeMode] = useState(false);
+  const [uncontrolledGlobeMode, setUncontrolledGlobeMode] = useState(false);
+  const globeMode = globeToggleEnabled ? (globeModeProp ?? uncontrolledGlobeMode) : false;
+  const setGlobeMode = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(globeMode) : next;
+      if (globeModeProp === undefined) setUncontrolledGlobeMode(resolved);
+      onGlobeModeChange?.(resolved);
+    },
+    [globeMode, globeModeProp, onGlobeModeChange],
+  );
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const [leafletScaleResolution, setLeafletScaleResolution] = useState(0);
   const [mapContextMenu, setMapContextMenu] = useState<MapContextMenuState | null>(null);
-  const [terrainEnabled, setTerrainEnabled] = useState(true);
+  const [uncontrolledTerrainEnabled, setUncontrolledTerrainEnabled] = useState(true);
+  const terrainEnabled = terrainEnabledProp ?? uncontrolledTerrainEnabled;
+  const setTerrainEnabled = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(terrainEnabled) : next;
+      if (terrainEnabledProp === undefined) setUncontrolledTerrainEnabled(resolved);
+      onTerrainEnabledChange?.(resolved);
+    },
+    [terrainEnabled, terrainEnabledProp, onTerrainEnabledChange],
+  );
   const [mapClearEpoch, setMapClearEpoch] = useState(0);
   const clearMapLayers = useCallback(() => {
     setMapClearEpoch((value) => value + 1);
@@ -3250,6 +3319,9 @@ function WorkbenchMapComponent({
     getGeeLayerStoreSnapshot,
   );
   const hasVisibleGeeRasterOverlay = geeLayerSnap.layers.some((layer) => layer.visible);
+  const hasGlobeGeeConflict = globeMode && (
+    hasVisibleGeeRasterOverlay || Boolean(swipeLeftLayer || swipeRightLayer)
+  );
   const renderedGeodataOverlayBbox = useMemo(() => {
     const rawBbox = effectiveGeodataOverlay?.bbox ?? null;
     if (!isValidBbox(rawBbox)) return null;
@@ -3407,12 +3479,26 @@ function WorkbenchMapComponent({
     if (!activeStackScenes) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        setMapHoveredSceneId(null);
         setActiveStackScenes(null);
       }
     };
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as (Node & { closest?: (selector: string) => Element | null }) | null;
+      if (target && stackPopoverRef.current?.contains(target)) {
+        return;
+      }
+      if (typeof target?.closest === "function" && target.closest(".scene-footprint")) {
+        return;
+      }
+      setMapHoveredSceneId(null);
+      setActiveStackScenes(null);
+    };
     window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown, true);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
     };
   }, [activeStackScenes]);
 
@@ -3651,14 +3737,20 @@ function WorkbenchMapComponent({
       const maxDockW = narrowShortVerticalDockActive
         ? 116
         : containerWidth > 0
-          ? Math.max(88, containerWidth - 68)
+          ? Math.min(448, Math.max(88, containerWidth - 68))
           : 320;
       const leftW = leftEl && leftEl.scrollWidth > 0
         ? Math.ceil(leftEl.scrollWidth)
         : 44 + declutterLegendItems.length * 12;
       const closedW = Math.min(maxDockW, Math.max(88, leftW + 38));
-      const gridW = gridEl && gridEl.scrollWidth > 0 ? Math.ceil(gridEl.scrollWidth) + 2 : 176;
-      const gridH = gridEl && gridEl.scrollHeight > 0 ? Math.ceil(gridEl.scrollHeight) : 52;
+      const measuredGridW = gridEl
+        ? Math.max(gridEl.scrollWidth, Math.ceil(gridEl.getBoundingClientRect().width))
+        : 0;
+      const measuredGridH = gridEl
+        ? Math.max(gridEl.scrollHeight, Math.ceil(gridEl.getBoundingClientRect().height))
+        : 0;
+      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 4 : 176;
+      const gridH = measuredGridH > 0 ? Math.ceil(measuredGridH) : 52;
       const openW = Math.min(maxDockW, Math.max(closedW + 12, gridW));
       const openH = 28 + gridH + 2;
       setDockMetrics((prev) =>
@@ -3930,7 +4022,6 @@ function WorkbenchMapComponent({
       : layer.attributionFull || effectiveBaseAttribution;
 
   const attributionLayerCredits = useMemo(() => {
-    if (!declutter) return [];
     const credits: string[] = [];
     const clean = (text: string) =>
       text
@@ -3945,10 +4036,12 @@ function WorkbenchMapComponent({
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
     if (globeMode) {
-      if (effectiveAnnotations.image) {
-        const imageLabels = MAP_ANNOTATION_PROVIDERS.find((annotation) => annotation.key === "tiandituImageLabels");
-        const cleaned = imageLabels ? clean(imageLabels.attribution) : "";
-        if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+      for (const annotation of MAP_ANNOTATION_PROVIDERS) {
+        const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
+        if (enabled && hasTiandituToken && annotation.attribution) {
+          const cleaned = clean(annotation.attribution);
+          if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+        }
       }
       if (terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) credits.push(TERRAIN_ATTRIBUTION);
       return credits;
@@ -3972,7 +4065,6 @@ function WorkbenchMapComponent({
     }
     return credits;
   }, [
-    declutter,
     effectiveBaseAttribution,
     globeMode,
     globeAttributionLayer,
@@ -3989,7 +4081,6 @@ function WorkbenchMapComponent({
   ]);
 
   const attributionCreditsText = useMemo(() => {
-    if (!declutter) return "";
     const fullBase = (globeMode ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution : effectiveBaseAttributionFull)
       .replaceAll("&copy;", "©")
       .replaceAll("&amp;", "&")
@@ -3999,7 +4090,14 @@ function WorkbenchMapComponent({
     const extraCredits = attributionLayerCredits.slice(1);
     const parts = [globeMode ? "MapLibre" : "Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
     return parts.join(" · ");
-  }, [declutter, globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+  }, [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+
+  const attributionLinks = useMemo(() => uniqueAttributionLinks([
+    globeMode
+      ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution
+      : effectiveBaseAttributionFull,
+    ...attributionLayerCredits,
+  ]), [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits]);
 
   useEffect(() => {
     if (baseTileRuntime.status === "loading") {
@@ -4086,25 +4184,9 @@ function WorkbenchMapComponent({
   const suppressHorizontalDockForPopoverRef = useRef(false);
 
   useEffect(() => {
-    if (!hasDeclutterTopRightDock || verticalTopRightControls) {
-      setHorizontalDockBottomPx(0);
-      return;
-    }
-    if (legendOpen) return;
-    const el = topRightDockRef.current;
-    if (!el) return;
-    const measureHorizontalDock = () => {
-      if (suppressHorizontalDockForPopoverRef.current && el.offsetHeight === 0) {
-        return;
-      }
-      const bottomPx = Math.ceil(el.offsetTop + el.offsetHeight);
-      setHorizontalDockBottomPx((prev) => (prev === bottomPx ? prev : bottomPx));
-    };
-    measureHorizontalDock();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measureHorizontalDock);
-    observer.observe(el);
-    return () => observer.disconnect();
+    // The former top-right dock now lives above the coordinate HUD; keep the
+    // layer popover anchored below the top-left toolbar instead of measuring it.
+    setHorizontalDockBottomPx(0);
   }, [hasDeclutterTopRightDock, verticalTopRightControls, legendOpen, containerWidth, topOverlayOffsetClass]);
 
   const isShortHeight = containerHeight > 0 && containerHeight < 340;
@@ -4130,16 +4212,16 @@ function WorkbenchMapComponent({
         ? "top-24"
         : "top-14";
   const declutterPopoverMaxHClass = !hasDeclutterTopRightDock
-    ? "max-h-[calc(100%-4rem)]"
+    ? "max-h-[calc(100%-10rem)]"
     : verticalTopRightControls
       ? isShortHeight
-        ? "max-h-[calc(100%-4rem)]"
+        ? "max-h-[calc(100%-10rem)]"
         : shiftedTopOverlay
           ? "max-h-[calc(100%-15.75rem)]"
           : "max-h-[calc(100%-13rem)]"
       : shiftedTopOverlay
         ? "max-h-[calc(100%-9.5rem)]"
-        : "max-h-[calc(100%-7rem)]";
+        : "max-h-[calc(100%-10rem)]";
   const declutterStackWidthClass =
     hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight
       ? isNarrowMap
@@ -4283,7 +4365,7 @@ function WorkbenchMapComponent({
           onStatusChange={setGlobeStatus}
           onContextMenuChange={setMapContextMenu}
           terrainEnabled={terrainEnabled}
-          placeLabelsEnabled={effectiveAnnotations.image}
+          placeLabelMode={effectivePlaceLabelMode}
           drawMode={drawMode}
           drawActive={drawDisabled ? false : drawActive}
           clearEpoch={mapClearEpoch}
@@ -4292,6 +4374,7 @@ function WorkbenchMapComponent({
           onDrawActiveChange={onDrawActiveChange}
           loadRuntime={globeRuntimeLoader}
           loadImage={globeImageLoader}
+          resizeSuspended={resizeSuspended}
         />
       ) : (
       <MapContainer
@@ -4301,6 +4384,7 @@ function WorkbenchMapComponent({
         scrollWheelZoom
         zoomControl={false}
         attributionControl={false}
+        trackResize={false}
         className={cn("relative z-0 isolate h-full w-full", drawActive && "cursor-crosshair")}
       >
         {!declutter && <AttributionControl />}
@@ -4663,7 +4747,7 @@ function WorkbenchMapComponent({
           );
         })}
         <MapApiBridge onReady={setMapApi} />
-        <ResizeMapWithContainer />
+        <ResizeMapWithContainer suspended={resizeSuspended} />
         <FitToData
           bbox={fitBbox}
           aoiFocusBbox={aoiFocusBbox}
@@ -5086,6 +5170,7 @@ function WorkbenchMapComponent({
         />
         <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
         <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} onContextMenuChange={setMapContextMenu} />
+        <LeafletMetricScaleBar onResolutionChange={setLeafletScaleResolution} />
       </MapContainer>
       )}
 
@@ -5101,12 +5186,19 @@ function WorkbenchMapComponent({
         />
       )}
 
-      {globeToggleEnabled && globeMode && globeBasemapFallback && (
+      {globeToggleEnabled && globeMode && globeBasemapFallback && !declutter && (
         <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-14 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
           {t("panels.map.globeGcj02FallbackHint")}
         </div>
       )}
 
+      {hasGlobeGeeConflict && !declutter && (
+        <div role="status" data-testid="globe-gee-2d-hint" className="pointer-events-none absolute bottom-[8.5rem] left-3 z-[700] max-w-[min(26rem,calc(100%-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+          {t("panels.map.globeGee2dOnlyHint")}
+        </div>
+      )}
+
+      {!hasGlobeGeeConflict && (
       <GeeLayerStackHud
         swipeLeftLayer={swipeLeftLayer}
         swipeRightLayer={swipeRightLayer}
@@ -5114,6 +5206,7 @@ function WorkbenchMapComponent({
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
       />
+      )}
 
       <BoundedSceneTooltip
         map={mapApi}
@@ -5136,7 +5229,7 @@ function WorkbenchMapComponent({
         areaKm2={aoiAreaKm2}
       />
 
-      {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />}
+      {!declutter && chrome !== "panel" && !globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />}
 
       {((chrome === "panel" && footprintCount > 0 && !declutter) || Boolean(activeStackScenes)) && (
         <div
@@ -5144,7 +5237,7 @@ function WorkbenchMapComponent({
           className={cn(
             "pointer-events-none absolute bottom-3 overflow-hidden z-[550] flex flex-col items-start gap-2",
             declutter
-              ? cn("left-14", declutterStackWidthClass, declutterPopoverTopClass)
+              ? cn("left-14", stackPopoverTopClass, declutterStackWidthClass)
               : chrome === "panel"
                 ? cn(
                     "left-3 w-[min(360px,calc(100%-4.75rem))]",
@@ -5299,14 +5392,14 @@ function WorkbenchMapComponent({
       )}
 
       {chrome === "panel" && !declutter && geodataOverlayToggleChip && (
-        <div className="pointer-events-auto absolute right-14 top-3 z-[500] flex max-w-[calc(100%-4.75rem)] items-center gap-1.5 overflow-hidden">
+        <div className="pointer-events-auto absolute left-14 top-3 z-[500] flex max-w-[calc(100%-4.75rem)] items-center gap-1.5 overflow-hidden">
           {geodataOverlayToggleChip}
         </div>
       )}
 
       {chrome === "panel" && !declutter && (
         <div
-          className="pointer-events-auto absolute right-3 top-3 z-[760] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line p-1"
+          className="pointer-events-auto absolute left-3 top-3 z-[760] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line p-1"
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
         >
@@ -5348,8 +5441,10 @@ function WorkbenchMapComponent({
 
       {chrome === "panel" && !declutter && (
         <div
-          className="pointer-events-none absolute left-3 bottom-3 z-[500] flex items-center gap-3 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line px-3 py-1 text-xs text-sp-text-secondary select-none flex-wrap max-w-[calc(100%-1.5rem)]"
+          data-testid="map-bottom-left-dock"
+          className="pointer-events-none absolute bottom-11 left-3 z-[500] flex max-w-[calc(100%-1.5rem)] flex-col items-start gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-3 py-1 text-xs text-sp-text-secondary shadow-overlay select-none"
         >
+          {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} embedded />}
           <span className="inline-flex items-center gap-1.5 shrink-0">
             <span className="w-2 h-2 rounded-full" style={{ background: MAP_ASC_COLOR }} />
             <span>Ascending</span>
@@ -5368,20 +5463,12 @@ function WorkbenchMapComponent({
       )}
 
       {declutter ? (
-        (!hideDefaultLegend && declutterLegendItems.length > 0) || topControls || geodataOverlayToggleChip ? (
+        (!hideDefaultLegend && declutterLegendItems.length > 0) || topControls || geodataOverlayToggleChip || mapStatus !== "external_tiles_ready" || (globeMode && globeBasemapFallback) || hasGlobeGeeConflict ? (
           <div
             ref={topRightDockRef}
-            data-testid={verticalTopRightControls ? "agent-map-vertical-toolbar" : "map-declutter-top-right-dock"}
-            data-suppressed-for-popover={suppressHorizontalDockForPopover ? "true" : undefined}
-            aria-hidden={suppressHorizontalDockForPopover || undefined}
+            data-testid="map-bottom-left-dock"
             className={cn(
-              "absolute right-3 z-[760] flex",
-              compactVerticalDockForShortNarrow
-                ? "max-w-[7.25rem] overflow-hidden"
-                : "max-w-[calc(100%-4.25rem)]",
-              suppressHorizontalDockForPopover ? "invisible pointer-events-none" : "pointer-events-auto",
-              verticalTopRightControls ? "flex-col items-end gap-1.5" : "flex-wrap items-start justify-end gap-1.5",
-              topOverlayOffsetClass,
+              "pointer-events-auto absolute bottom-11 left-3 z-[760] flex max-w-[calc(100%-4.25rem)] flex-col-reverse items-start gap-1.5",
             )}
           >
             {!hideDefaultLegend && declutterLegendItems.length > 0 && (
@@ -5399,7 +5486,7 @@ function WorkbenchMapComponent({
                   } as React.CSSProperties
                 }
                 className={cn(
-                  "sp-dock-legend select-none pointer-events-auto",
+                  "sp-dock-legend sp-dock-legend--up select-none pointer-events-auto",
                   legendOpen && "is-open",
                 )}
               >
@@ -5441,10 +5528,11 @@ function WorkbenchMapComponent({
                   <div className="sp-dock-grid-inner">
                     <div
                       ref={legendGridContentRef}
+                      data-testid="map-dock-legend-grid"
                       className={cn(
-                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max max-w-[min(20rem,100%)] overflow-x-auto border-t border-sp-divider",
+                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max min-w-full border-t border-sp-divider",
                         declutterLegendItems.length === 1
-                          ? "grid-cols-1"
+                          ? "grid-cols-[max-content]"
                           : "grid-cols-[max-content_max-content]"
                       )}
                     >
@@ -5458,7 +5546,7 @@ function WorkbenchMapComponent({
                           <span className="sp-dock-item-bg" />
                           <span className="relative z-10 flex items-center gap-2 min-w-0">
                             {item.dot}
-                            <span className="truncate text-sp-text">{item.label}</span>
+                            <span className="whitespace-nowrap text-sp-text">{item.label}</span>
                           </span>
                         </div>
                       ))}
@@ -5467,12 +5555,23 @@ function WorkbenchMapComponent({
                 </div>
               </div>
             )}
+            {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} embedded />}
+            {globeMode && globeBasemapFallback && (
+              <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none max-w-[min(26rem,calc(100vw-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+                {t("panels.map.globeGcj02FallbackHint")}
+              </div>
+            )}
+            {hasGlobeGeeConflict && (
+              <div role="status" data-testid="globe-gee-2d-hint" className="pointer-events-none max-w-[min(26rem,calc(100vw-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+                {t("panels.map.globeGee2dOnlyHint")}
+              </div>
+            )}
             {geodataOverlayToggleChip}
             {topControls}
           </div>
         ) : null
       ) : chrome === "default" ? (
-        <div className="pointer-events-none absolute right-3 top-3 z-[500] max-w-[min(44rem,calc(100%-5rem))] overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text shadow-overlay">
+        <div className="pointer-events-none absolute left-1/2 top-3 z-[500] w-max max-w-[calc(100%-5rem)] -translate-x-1/2 overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text shadow-overlay">
           <div className="flex min-w-0 flex-nowrap items-center justify-start gap-2 whitespace-nowrap">
             <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">
               <MapPinned className="h-4 w-4 text-primary" />
@@ -5535,21 +5634,23 @@ function WorkbenchMapComponent({
       ) : null}
 
       {globeMode && (
-        <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-12 z-[530] flex flex-col items-center gap-2">
-          <button
-            type="button"
-            data-testid="camera-dock-compass"
-            title={t("panels.map.resetNorthPitch")}
-            aria-label={t("panels.map.resetNorthPitch")}
-            onClick={() => globeZoomControls?.resetNorth()}
-            className="flex h-9 w-9 select-none items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus-visible:bg-sp-surface cursor-pointer"
-          >
-            <svg viewBox="0 0 24 24" className="pointer-events-none h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
-              <path d="M12 3 15 12 12 10 9 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
-              <path d="M12 21 9 12 12 14 15 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
-              <circle cx="12" cy="12" r="1.25" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
-            </svg>
-          </button>
+        <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-16 z-[530] flex flex-col items-center gap-2">
+          <div className="flex items-center justify-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+            <button
+              type="button"
+              data-testid="camera-dock-compass"
+              title={t("panels.map.resetNorthPitch")}
+              aria-label={t("panels.map.resetNorthPitch")}
+              onClick={() => globeZoomControls?.resetNorth()}
+              className="flex h-8 w-8 select-none items-center justify-center rounded-full bg-sp-surface text-sp-text-secondary transition-colors hover:bg-sp-surface-muted hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus:bg-sp-surface focus-visible:bg-sp-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent/40 cursor-pointer"
+            >
+              <svg viewBox="0 0 24 24" className="pointer-events-none h-[18px] w-[18px]" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
+                <path d="M12 2.75 15.25 12 12 10.25 8.75 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
+                <path d="M12 21.25 8.75 12 12 13.75 15.25 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
+                <circle cx="12" cy="12" r="1.4" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
+              </svg>
+            </button>
+          </div>
           <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
             <button
               type="button"
@@ -5588,35 +5689,61 @@ function WorkbenchMapComponent({
         </div>
       )}
 
-      {declutter && (
+      {(declutter || globeMode) && (
         <div
           ref={attributionRef}
           onMouseEnter={() => setAttributionHovered(true)}
           onMouseLeave={() => setAttributionHovered(false)}
           className="pointer-events-auto absolute right-3 bottom-3 z-[520] flex max-w-[calc(100%-1.5rem)] items-center justify-end gap-2 select-none"
         >
-          {attributionOpen && (
-            <div
-              className={cn(
-                MAP_CHIP_BASE_CLASS,
-                "sp-popover-blur-in origin-right flex min-w-0 max-w-[28rem] items-center gap-1 select-none",
-              )}
-              title={attributionCreditsText}
-            >
-              <a
-                href={globeMode ? "https://maplibre.org/" : "https://leafletjs.com"}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="shrink-0 text-sp-text hover:underline cursor-pointer"
-                onClick={(e) => e.stopPropagation()}
+          <div className="pointer-events-auto flex min-w-0 items-center gap-2">
+            {globeMode && globeStatus ? (
+              <GlobeMetricScaleBar status={globeStatus} />
+            ) : !globeMode && leafletScaleResolution > 0 ? (
+              <MetricScaleBar resolution={leafletScaleResolution} />
+            ) : null}
+            {attributionOpen && (
+              <div
+                className={cn(
+                  MAP_CHIP_BASE_CLASS,
+                  "sp-popover-blur-in origin-right flex min-w-0 max-w-[28rem] flex-wrap items-center gap-x-1 gap-y-0.5 text-[11px] select-none",
+                )}
+                title={attributionCreditsText}
               >
-                {globeMode ? "MapLibre" : "Leaflet"}
-              </a>
-              {attributionLayerCredits.length > 0 && (
-                <span className="min-w-0 truncate"> · {attributionLayerCredits.join(" · ")}</span>
-              )}
-            </div>
-          )}
+                <a
+                  href={globeMode ? "https://maplibre.org/" : "https://leafletjs.com"}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="shrink-0 text-sp-text hover:underline cursor-pointer"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void openExternalUrl(globeMode ? "https://maplibre.org/" : "https://leafletjs.com");
+                  }}
+                >
+                  {globeMode ? "MapLibre" : "Leaflet"}
+                </a>
+                {attributionLinks.map((link) => (
+                  <Fragment key={link.url}>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={link.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:underline cursor-pointer"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void openExternalUrl(link.url);
+                      }}
+                    >
+                      {link.label}
+                    </a>
+                  </Fragment>
+                ))}
+              </div>
+            )}
+          </div>
           <button
             ref={attributionButtonRef}
             type="button"
@@ -5696,26 +5823,72 @@ function WorkbenchMapComponent({
             {t("panels.map.mapLayers")}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
-          {globeMode && (
-            <div className="mb-2 flex items-center justify-between gap-3 border-b border-sp-line px-1.5 pb-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sp-text">
-                <Mountain className="h-3.5 w-3.5 text-sp-text-secondary" />
-                {t("panels.map.terrain3d")}
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={terrainEnabled}
-                aria-label={t("panels.map.terrain3d")}
-                data-testid="toggle-3d-terrain"
-                data-state={terrainEnabled ? "checked" : "unchecked"}
-                onClick={() => setTerrainEnabled((value) => !value)}
-                className="eo-settings-switch shrink-0 cursor-pointer"
+          {(() => {
+            const lockedByLabels = effectiveLayerKey === "googleHybrid";
+            const locked = !hasTiandituToken || lockedByLabels;
+            const statusReason = !hasTiandituToken
+              ? t("panels.map.tokenRequired")
+              : lockedByLabels
+                ? t("panels.map.annotationSuppressed")
+                : "";
+            return (
+              <div
+                data-testid="map-place-labels-control"
+                className="mb-2.5 border-b border-sp-line px-1 pb-2.5"
               >
-                <span className="eo-settings-switch-thumb" />
-              </button>
-            </div>
-          )}
+                <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+                  <span className="text-xs font-semibold text-sp-text-muted">
+                    {t("panels.map.placeLabels")}
+                  </span>
+                  {statusReason && (
+                    <span className="truncate text-[10px] text-sp-text-muted" title={statusReason}>
+                      {statusReason}
+                    </span>
+                  )}
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label={t("panels.map.placeLabels")}
+                  className={cn(
+                    "eo-segmented-track !flex w-full gap-0.5",
+                    locked && "opacity-60",
+                  )}
+                >
+                  {PLACE_LABEL_OPTIONS.map(({ mode, labelKey }) => {
+                    const selected = placeLabelMode === mode;
+                    const active = !locked && effectivePlaceLabelMode === mode;
+                    const label = t(labelKey);
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        data-testid={`place-labels-option-${mode}`}
+                        data-active={active ? "true" : "false"}
+                        disabled={locked}
+                        title={statusReason ? `${label} · ${statusReason}` : label}
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onPointerUp={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (locked) return;
+                          setPlaceLabelMode(mode);
+                        }}
+                        className={cn(
+                          "eo-segmented-pill flex-1 min-w-0 justify-center !h-6 !px-1 text-[11px] disabled:cursor-default",
+                          active && "eo-segmented-pill-active",
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
           <div className="px-1.5 pb-1 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.basemap")}</span></div>
           <div className="space-y-1">
             {MAP_PROVIDERS.map((provider) => {
@@ -5779,63 +5952,6 @@ function WorkbenchMapComponent({
                     >
                       {description}
                     </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="mt-3 border-t border-sp-line px-1.5 pb-1 pt-2 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.annotation")}</span></div>
-          <div className="space-y-1">
-            {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
-              const preferenceKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
-              const preferred = annotationPreference[preferenceKey];
-              const effective = effectiveAnnotations[preferenceKey];
-              const lockedByLabels = effectiveLayerKey === "googleHybrid";
-              const locked = !hasTiandituToken || lockedByLabels;
-              const description = !hasTiandituToken
-                ? t("panels.map.tokenRequired")
-                : lockedByLabels
-                  ? t("panels.map.annotationSuppressed")
-                  : effective ? t("panels.map.annotationShown") : t("panels.map.annotationHidden");
-              const annotationLabel = ANNOTATION_LABEL_KEYS[annotation.key]
-                ? t(ANNOTATION_LABEL_KEYS[annotation.key])
-                : annotation.display_name;
-              return (
-                <button
-                  key={annotation.key}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={preferred}
-                  title={`${annotationLabel} · ${description}`}
-                  disabled={locked}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onPointerUp={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (locked) return;
-                    setAnnotationPreference((value) => ({
-                      ...value,
-                      [preferenceKey]: !value[preferenceKey],
-                    }));
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-sp-sm border px-2 py-1.5 text-left text-xs transition-colors disabled:cursor-default",
-                    effective
-                      ? "border-sp-accent/30 bg-sp-selected text-sp-text"
-                      : "border-transparent hover:bg-sp-hover",
-                    locked && "opacity-50",
-                  )}
-                >
-                  <span className={cn(
-                    "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
-                    preferred ? "border-sp-accent bg-sp-accent-fill text-sp-accent-ink" : "border-sp-line",
-                  )}>
-                    {preferred && <Check className="h-3 w-3" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{annotationLabel}</span>
-                    <span className="block truncate text-[11px] text-sp-text-muted">{description}</span>
                   </span>
                 </button>
               );

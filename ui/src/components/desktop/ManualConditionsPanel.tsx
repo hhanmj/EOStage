@@ -695,6 +695,7 @@ export interface ManualConditionsPanelProps {
   onCollapsedChange?: (collapsed: boolean) => void;
   expandedColumnCount?: number;
   width?: number;
+  widthTransition?: boolean;
   focusCondition?: { group: ManualConditionsGroup; field?: string; requestId: string } | null;
   conditionsChanged?: boolean;
   scientificMode: any;
@@ -886,6 +887,7 @@ export function ManualConditionsPanel({
   onCollapsedChange,
   expandedColumnCount = 3,
   width = 320,
+  widthTransition = false,
   focusCondition = null,
   conditionsChanged = false,
   scientificMode,
@@ -2028,7 +2030,10 @@ export function ManualConditionsPanel({
       aria-label={t("mapWorkbench.conditions.search")}
       data-column="search"
       data-collapsed="false"
-      className="shrink-0 h-full flex flex-col bg-[#fafafa] dark:bg-[#141416] border-r border-sp-line overflow-hidden"
+      className={cn(
+        "shrink-0 h-full flex flex-col bg-[#fafafa] dark:bg-[#141416] border-r border-sp-line overflow-hidden",
+        widthTransition && "transition-[width] duration-[300ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+      )}
       style={{ width }}
     >
       {/* 头部 42px (EOStage Compact Panel Header) */}

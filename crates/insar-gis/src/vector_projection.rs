@@ -731,7 +731,7 @@ mod tests {
             (utm[0] - 118.7).abs() < 0.0001 && (utm[1] - 32.0).abs() < 0.0001,
             "{utm:?}"
         );
-        let southern = transform_one("EPSG:32750", 500_000.0, 6_459_564.306_717_207_7);
+        let southern = transform_one("EPSG:32750", 500_000.0, 6_459_564.306_717_208);
         assert!(
             (southern[0] - 117.0).abs() < 0.0001 && (southern[1] + 32.0).abs() < 0.0001,
             "{southern:?}"
@@ -826,7 +826,7 @@ mod tests {
     fn albers_and_geographic_wkt_are_recognized() {
         let albers = r#"PROJCS["Albers",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",105.0],PARAMETER["Standard_Parallel_1",25.0],PARAMETER["Standard_Parallel_2",47.0],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
         assert!(Crs::parse(albers).is_ok());
-        let albers_point = transform_one(albers, 0.0, 3_734_810.818_284_813_8);
+        let albers_point = transform_one(albers, 0.0, 3_734_810.818_284_814);
         assert!((albers_point[0] - 105.0).abs() < 0.0001, "{albers_point:?}");
         assert!((albers_point[1] - 35.0).abs() < 0.0001, "{albers_point:?}");
         let point = transform_one(

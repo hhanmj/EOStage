@@ -995,4 +995,30 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
     }
   });
 
+
+  await test(
+    "DesktopWorkbench decouples inactive-session hydration persistence from active-session UI state",
+    () => {
+      const desktopWorkbenchSrc = readFileSync(
+        fileURLToPath(new URL("../DesktopWorkbench.tsx", import.meta.url)),
+        "utf8"
+      );
+      const start = desktopWorkbenchSrc.indexOf("const hydrateAgentSessionBatch = useCallback(");
+      const end = desktopWorkbenchSrc.indexOf("const handleSelectAgentBatchFilter = useCallback(", start);
+      assert.ok(start >= 0 && end > start, "hydrateAgentSessionBatch block exists");
+      const body = desktopWorkbenchSrc.slice(start, end);
+      assert.ok(
+        body.includes("agentSessionClearGenerationsRef.current.current(sessionId)"),
+        "hydrateAgentSessionBatch must gate persistence on per-session clear generation"
+      );
+      assert.ok(
+        body.includes("isActiveSession: () => activeAgentSessionIdRef.current === sessionId"),
+        "hydrateAgentSessionBatch must gate only active-session UI state updates on activeAgentSessionIdRef"
+      );
+      assert.ok(
+        body.includes("onActiveSessionHydrated: (saved) =>") && body.includes("setAgentSessionWorkspace(saved)"),
+        "hydrateAgentSessionBatch must apply setAgentSessionWorkspace only through onActiveSessionHydrated"
+      );
+    }
+  );
 });

@@ -140,7 +140,7 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
         orbit_direction: "ASCENDING",
         relative_orbit: 84,
       }).groupLabel,
-      "Ascending (ASC) · Path 84 · 未确认同幅",
+      "ASC · P84 · 未确认同幅",
     );
     assert.equal(
       describeSceneStack({
@@ -148,7 +148,7 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
         relative_orbit: 128,
         frame: 84,
       }).groupLabel,
-      "Ascending (ASC) · Path 128 · Frame 84",
+      "ASC · P128 · F84",
     );
     // 携带 relative_orbit / path 的光学行（例如 GEE Sentinel-2）不能被 SAR 空单元分支提前短路
     assert.equal(

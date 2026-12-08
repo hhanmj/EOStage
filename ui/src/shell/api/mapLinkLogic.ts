@@ -274,12 +274,8 @@ export function describeSceneStack(row: StackableRowInput): {
   if (orbit !== undefined) {
     const unit = extractSarSpatialUnit(row, meta, props);
     const dirRaw = typeof row.orbit_direction === "string" ? row.orbit_direction.trim().toUpperCase() : "";
-    const dirLabel = dirRaw.startsWith("A")
-      ? "Ascending (ASC)"
-      : dirRaw.startsWith("D")
-        ? "Descending (DESC)"
-        : "Orbit";
-    const parts = [dirLabel, `Path ${orbit}`];
+    const directionTag = dirRaw.startsWith("A") ? "ASC" : dirRaw.startsWith("D") ? "DESC" : "ORBIT";
+    const compactPrefix = `${directionTag} · P${orbit}`;
     if (unit) {
       const coverage =
         (typeof row.frame_coverage === "string" && row.frame_coverage.trim()) ||
@@ -287,15 +283,13 @@ export function describeSceneStack(row: StackableRowInput): {
         strField(props, ["frame_coverage", "frameCoverage"]);
       const coverageTag = coverage ? ` (${coverage.toUpperCase()})` : "";
       if (unit.kind === "F") {
-        parts.push(`Frame ${unit.value}${coverageTag}`);
         return {
-          groupLabel: parts.join(" · "),
+          groupLabel: `${compactPrefix} · F${unit.value}${coverageTag}`,
           shortTag: `P${orbit}/F${unit.value}`,
         };
       }
-      parts.push(`Burst ${unit.value}${coverageTag}`);
       return {
-        groupLabel: parts.join(" · "),
+        groupLabel: `${compactPrefix} · B${unit.value}${coverageTag}`,
         shortTag: `P${orbit}/${unit.value}`,
       };
     }
@@ -304,7 +298,7 @@ export function describeSceneStack(row: StackableRowInput): {
     if (opticalFallback) return opticalFallback;
 
     return {
-      groupLabel: `${parts.join(" · ")} · 未确认同幅`,
+      groupLabel: `${compactPrefix} · 未确认同幅`,
       shortTag: "",
     };
   }

@@ -1580,8 +1580,8 @@ mod tests {
             .expect("click bytes payload");
         assert_eq!(imported["total_features"], 1);
 
-        // A projected polygon without its sibling .prj must fail with the
-        // real local cause, not a bare error code.
+        // A projected polygon without its sibling .prj must fail closed with
+        // the real local cause, not silently treat metre coordinates as degrees.
         let mut shp = Vec::new();
         shp.extend_from_slice(&9994i32.to_be_bytes());
         shp.extend_from_slice(&[0; 20]);
@@ -1611,6 +1611,26 @@ mod tests {
             shp.extend_from_slice(&point[0].to_le_bytes());
             shp.extend_from_slice(&point[1].to_le_bytes());
         }
+        let missing_prj = service
+            .aoi_import(&ApplicationAoiImportRequest {
+                source: "bundle".to_owned(),
+                files: Some(vec![super::ApplicationAoiBundleFile {
+                    name: "aoi.shp".to_owned(),
+                    base64: crate::BASE64_STANDARD.encode(&shp),
+                }]),
+                ..Default::default()
+            })
+            .expect_err("projected Shapefile requires its CRS");
+        match missing_prj {
+            crate::ApplicationServiceError::InvalidRequest { reason } => {
+                assert!(
+                    reason.contains(".prj"),
+                    "missing-CRS diagnostic survives: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
         let request = ApplicationAoiImportRequest {
             source: "bundle".to_owned(),
             files: Some(vec![
@@ -1625,18 +1645,19 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let err = service
+        let imported = service
             .aoi_import(&request)
-            .expect_err("projected Shapefile requires its CRS");
-        match err {
-            crate::ApplicationServiceError::InvalidRequest { reason } => {
-                assert!(
-                    reason.contains("runtime"),
-                    "real parser detail survives: {reason}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+            .expect("standard projected Shapefile imports without external PROJ");
+        assert_eq!(imported["total_features"], 1);
+        let ring = imported["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("polygon ring");
+        let first = ring[0].as_array().expect("position");
+        assert!((first[0].as_f64().unwrap() - 123.0).abs() < 1e-9);
+        assert!(first[1].as_f64().unwrap().abs() < 1e-9);
+        assert!(imported["features"][0]["bbox"]["west"]
+            .as_f64()
+            .is_some_and(|west| (west - 123.0).abs() < 1e-9));
     }
 
     #[test]

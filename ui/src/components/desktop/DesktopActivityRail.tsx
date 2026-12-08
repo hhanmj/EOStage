@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { type EOStageAccountStatus } from "@/shell/api/eostageAccount";
 import { cn } from "@/lib/utils";
+import { notifyMapResizeSettled, notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
 import { useI18n } from "@/i18n";
 import { modShortcut } from "@/lib/platformShortcuts";
 import type { SettingsCategory } from "../SettingsModal";
@@ -136,7 +137,7 @@ const COLLAPSED_RAIL_WIDTH = 52;
 const DRAG_COLLAPSE_BELOW = 150;
 const DRAG_EXPAND_ABOVE = 120;
 const DRAG_HYSTERESIS = 24;
-const SIDEBAR_MOTION_MS = 260;
+const SIDEBAR_MOTION_MS = 320;
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 function usePrefersReducedMotion(): boolean {
@@ -558,6 +559,7 @@ export function DesktopActivityRail({
       setIsDragging(false);
       setDragLiveWidth(null);
       setDragZoneExpanded(null);
+      notifyMapResizeSettledNextFrame();
 
       const finalRawW = startW + (ev.clientX - startX);
       if (expanded) {
@@ -855,6 +857,7 @@ export function DesktopActivityRail({
     };
 
     const finishWidthSpringSettle = () => {
+      notifyMapResizeSettledNextFrame();
       if (railRafRef.current !== null) {
         window.cancelAnimationFrame(railRafRef.current);
         railRafRef.current = null;
@@ -944,7 +947,7 @@ export function DesktopActivityRail({
     };
 
     railRafRef.current = window.requestAnimationFrame(tick);
-    railSettleTimerRef.current = window.setTimeout(finishWidthSpringSettle, 460);
+    railSettleTimerRef.current = window.setTimeout(finishWidthSpringSettle, 320);
   }, [activePrimaryNavIdx, activeRoute, currentWidth, effectiveWidth, fontScale, isDragging, reducedMotion, scaledCollapsedWidth, snapAnimating, targetExpanded]);
 
   // 主导航栏共享弹性跟随高亮条（悬停与激活态平滑拉伸切换；收放宽度动画进行中由连续形变循环统一接管）
@@ -1226,7 +1229,7 @@ export function DesktopActivityRail({
 
   const navMotionClass = cn(
     widthAnimating
-      ? "transition-[width] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+      ? "transition-[width] duration-[300ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
       : "transition-none",
     !springBrowserMode && [
       "[&_[data-rail-fade]]:transition-[opacity,transform] [&_[data-rail-fade]]:duration-[180ms] [&_[data-rail-fade]]:ease-[cubic-bezier(0.22,1,0.36,1)]",
@@ -1284,6 +1287,9 @@ export function DesktopActivityRail({
       data-spring-rail="true"
       aria-label={t("shell.nav.main")}
       onMouseLeave={() => setHoveredNavIdx(null)}
+      onTransitionEnd={(event) => {
+        if (event.propertyName === "width") notifyMapResizeSettled();
+      }}
       onPointerLeave={() => setHoveredNavIdx(null)}
       style={{ width: `${navStyleWidth}px` }}
       className={cn(

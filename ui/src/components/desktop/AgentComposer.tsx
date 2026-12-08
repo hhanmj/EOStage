@@ -715,8 +715,15 @@ export function AgentComposer({
     setIsDragOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
-    const vectorFiles = files.filter((file) => isAcceptedVectorFileName(file.name) || ["\.dbf", "\.shx", "\.prj", "\.cpg"].some((extension) => file.name.toLowerCase().endsWith(extension)));
+    const vectorFiles = files.filter((file) => {
+      const lowerName = file.name.toLowerCase();
+      const isExplicitVector = isAcceptedVectorFileName(file.name) && !lowerName.endsWith(".json");
+      const isShapefileSidecar = [".dbf", ".shx", ".prj", ".cpg"].some((extension) => lowerName.endsWith(extension));
+      return isExplicitVector || isShapefileSidecar;
+    });
     if (vectorFiles.length > 0 && (onVectorFiles || (onVectorFile && vectorFiles.length === 1 && isAcceptedVectorFileName(vectorFiles[0].name)))) {
+      const attachmentFiles = files.filter((file) => !vectorFiles.includes(file));
+      if (attachmentFiles.length > 0) void handleAddFiles(attachmentFiles);
       if (onVectorFiles) onVectorFiles(vectorFiles);
       else onVectorFile?.(vectorFiles[0]);
       return;

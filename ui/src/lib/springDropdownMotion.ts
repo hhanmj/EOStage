@@ -36,10 +36,10 @@ export const SPRING_PRESETS = {
   dockOpenHeight: { k: 280, c: 23 },
   /** Critically damped card-to-pill collapse (`ζ ≈ 1.01`, crisp ~320ms settle with zero undershoot or rebound). */
   pillCollapse: { k: 520, c: 46 },
-  /** Left sidebar width expansion (`52px -> 248px`, smooth critical damping `ζ ≈ 0.99`, zero overshoot rebound). */
-  sidebarExpand: { k: 260, c: 32 },
-  /** Left sidebar width collapse (`248px -> 52px`, smooth critical damping `ζ ≈ 0.99`, zero initial jolt and zero rebound). */
-  sidebarCollapse: { k: 260, c: 32 },
+  /** Left sidebar width expansion (`52px -> 248px`, critically damped ~320ms settle). */
+  sidebarExpand: { k: 520, c: 46 },
+  /** Left sidebar width collapse (`248px -> 52px`, critically damped ~320ms settle). */
+  sidebarCollapse: { k: 520, c: 46 },
   /** Trigger chevron & slot roll-up settle. */
   settle: { k: 280, c: 22 },
   /** Stretchy highlight leading edge (facing direction of travel). */
