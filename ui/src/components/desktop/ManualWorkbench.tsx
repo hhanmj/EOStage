@@ -24,6 +24,7 @@ import {
   RefreshCw,
   ChevronsDownUp,
   ChevronsUpDown,
+  MessageSquarePlus,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
@@ -342,6 +343,7 @@ export interface ManualWorkbenchProps {
   syncedAgentLayers?: readonly SyncedAgentMapLayer[];
   onToggleSyncedAgentLayer?: (layerId: string) => void;
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
+  onSendToAgent?: () => void;
   /** True only while a splitter owns the pointer; map framebuffer resizing waits for release. */
   resizeSuspended?: boolean;
   /** Shared map display preferences synced with Agent view (strictly UI/display only, never data/results). */
@@ -500,6 +502,7 @@ export function ManualWorkbench({
   syncedAgentLayers = [],
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
+  onSendToAgent,
   resizeSuspended = false,
   mapGlobeMode,
   onMapGlobeModeChange,
@@ -1806,6 +1809,34 @@ export function ManualWorkbench({
                   <span>{t("panels.opticalAoiClip.actionBatch")}</span>
                 </button>
               )}
+            {onSendToAgent && (
+              <button
+                type="button"
+                data-testid="btn-send-workbench-to-agent"
+                onClick={onSendToAgent}
+                disabled={scenes.length === 0}
+                title={
+                  scenes.length === 0
+                    ? t("mapWorkbench.results.askAgentEmptyTitle")
+                    : summary.count > 0
+                      ? t("mapWorkbench.results.askAgentTitleSelected", {
+                          total: counts.headline || scenes.length,
+                          selected: summary.count,
+                        })
+                      : t("mapWorkbench.results.askAgentTitle", {
+                          total: counts.headline || scenes.length,
+                        })
+                }
+                className="h-8 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5 text-sp-accent shrink-0" />
+                <span className="tabular-nums">
+                  {summary.count > 0
+                    ? t("mapWorkbench.results.askAgentWithSelected", { selected: summary.count })
+                    : t("mapWorkbench.results.askAgent")}
+                </span>
+              </button>
+            )}
             {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
             <button
               type="button"
