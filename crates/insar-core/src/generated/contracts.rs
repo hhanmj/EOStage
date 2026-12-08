@@ -8111,21 +8111,278 @@ impl AgentSendContext {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct AgentInsarWorkflow {
+    #[serde(default)]
+    pub active_module: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub stage_label: Option<String>,
+}
+
+impl AgentInsarWorkflow {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarReadiness {
+    #[serde(default)]
+    pub earthdata_ready: Option<bool>,
+    #[serde(default)]
+    pub earthdata_status: Option<String>,
+    #[serde(default)]
+    pub mintpy_ready: Option<bool>,
+    #[serde(default)]
+    pub mintpy_version: Option<String>,
+}
+
+impl AgentInsarReadiness {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarCredits {
+    #[serde(default)]
+    pub remaining_credits: Option<f64>,
+    #[serde(default)]
+    pub quota_limit: Option<f64>,
+    #[serde(default)]
+    pub estimated_pending_cost: Option<f64>,
+    #[serde(default)]
+    pub currency_unit: Option<String>,
+}
+
+impl AgentInsarCredits {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.remaining_credits {
+            if !value.is_finite() {
+                return Err("remaining_credits must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.quota_limit {
+            if !value.is_finite() {
+                return Err("quota_limit must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.estimated_pending_cost {
+            if !value.is_finite() {
+                return Err("estimated_pending_cost must be finite".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarSamplePair {
+    #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub secondary: Option<String>,
+}
+
+impl AgentInsarSamplePair {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarStaged {
+    #[serde(default)]
+    pub scene_count: Option<u64>,
+    #[serde(default)]
+    pub pair_count: Option<u64>,
+    #[serde(default)]
+    pub multi_burst_pair_count: Option<u64>,
+    #[serde(default)]
+    pub sample_pairs: Vec<AgentInsarSamplePair>,
+}
+
+impl AgentInsarStaged {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.scene_count {
+            if *value < 0 as _ {
+                return Err("scene_count must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.pair_count {
+            if *value < 0 as _ {
+                return Err("pair_count must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.multi_burst_pair_count {
+            if *value < 0 as _ {
+                return Err("multi_burst_pair_count must be >= 0".to_string());
+            }
+        }
+        for (index, value) in self.sample_pairs.iter().enumerate() {
+            let value_path = format!("{}[{}]", "sample_pairs", index);
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", value_path, error))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarRecentJob {
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub job_type: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub deployment: Option<String>,
+}
+
+impl AgentInsarRecentJob {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarCloudJobs {
+    #[serde(default)]
+    pub counts_by_status: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub recent_jobs: Vec<AgentInsarRecentJob>,
+}
+
+impl AgentInsarCloudJobs {
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, value) in self.recent_jobs.iter().enumerate() {
+            let value_path = format!("{}[{}]", "recent_jobs", index);
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", value_path, error))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarResultMetrics {
+    #[serde(default)]
+    pub rows: Option<f64>,
+    #[serde(default)]
+    pub cols: Option<f64>,
+    #[serde(default)]
+    pub epochs: Option<f64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub units: Option<String>,
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default)]
+    pub pairs: Option<f64>,
+    #[serde(default)]
+    pub steps_completed: Option<f64>,
+    #[serde(default)]
+    pub steps_total: Option<f64>,
+    #[serde(default)]
+    pub steps_failed: Option<f64>,
+}
+
+impl AgentInsarResultMetrics {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.rows {
+            if !value.is_finite() {
+                return Err("rows must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.cols {
+            if !value.is_finite() {
+                return Err("cols must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.epochs {
+            if !value.is_finite() {
+                return Err("epochs must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.pairs {
+            if !value.is_finite() {
+                return Err("pairs must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.steps_completed {
+            if !value.is_finite() {
+                return Err("steps_completed must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.steps_total {
+            if !value.is_finite() {
+                return Err("steps_total must be finite".to_string());
+            }
+        }
+        if let Some(value) = &self.steps_failed {
+            if !value.is_finite() {
+                return Err("steps_failed must be finite".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInsarInversion {
+    #[serde(default)]
+    pub stack_ready: Option<bool>,
+    #[serde(default)]
+    pub network_summary: Option<String>,
+    #[serde(default)]
+    pub pipeline_status: Option<String>,
+    #[serde(default)]
+    pub completed_steps: Vec<String>,
+    #[serde(default)]
+    pub result_metrics: Option<AgentInsarResultMetrics>,
+}
+
+impl AgentInsarInversion {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.result_metrics {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "result_metrics", error))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AgentInsarLiveContextSnapshot {
     pub schema_version: u64,
     pub captured_at: String,
     #[serde(default)]
-    pub workflow: Option<Map<String, Value>>,
+    pub workflow: Option<AgentInsarWorkflow>,
     #[serde(default)]
-    pub readiness: Option<Map<String, Value>>,
+    pub readiness: Option<AgentInsarReadiness>,
     #[serde(default)]
-    pub credits: Option<Map<String, Value>>,
+    pub credits: Option<AgentInsarCredits>,
     #[serde(default)]
-    pub staged: Option<Map<String, Value>>,
+    pub staged: Option<AgentInsarStaged>,
     #[serde(default)]
-    pub cloud_jobs: Option<Map<String, Value>>,
+    pub cloud_jobs: Option<AgentInsarCloudJobs>,
     #[serde(default)]
-    pub inversion: Option<Map<String, Value>>,
+    pub inversion: Option<AgentInsarInversion>,
     #[serde(default)]
     pub recent_errors: Vec<String>,
     #[serde(default)]
@@ -8139,6 +8396,36 @@ impl AgentInsarLiveContextSnapshot {
         }
         if self.captured_at.chars().count() < 1 {
             return Err("captured_at is too short".to_string());
+        }
+        if let Some(value) = &self.workflow {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "workflow", error))?;
+        }
+        if let Some(value) = &self.readiness {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "readiness", error))?;
+        }
+        if let Some(value) = &self.credits {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "credits", error))?;
+        }
+        if let Some(value) = &self.staged {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "staged", error))?;
+        }
+        if let Some(value) = &self.cloud_jobs {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "cloud_jobs", error))?;
+        }
+        if let Some(value) = &self.inversion {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "inversion", error))?;
         }
         Ok(())
     }

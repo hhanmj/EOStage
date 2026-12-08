@@ -16027,11 +16027,11 @@ fn a_passive_process_snapshot_never_joins_the_user_body() {
     let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
         "schema_version": 1,
         "captured_at": "2026-10-01T00:00:00Z",
-        "workflow": {"stage": "idle", "note": "passive-canary-value"},
-        "readiness": {"status": "ready"},
-        "credits": {"remaining": 3},
-        "staged": {"count": 0},
-        "cloud_jobs": {"jobs": []},
+        "workflow": {"stage": "idle", "stage_label": "passive-canary-value"},
+        "readiness": {"earthdata_status": "ready"},
+        "credits": {"remaining_credits": 3},
+        "staged": {"scene_count": 0},
+        "cloud_jobs": {"recent_jobs": []},
         "inversion": {"pipeline_status": "idle"},
         "recent_errors": [],
         "truncated": false
@@ -16191,19 +16191,21 @@ fn gc_final_check_spares_a_run_that_just_started() {
         .delete_ephemeral_session_if_residue(&scratch.session_id, now_ms)
         .unwrap());
     assert!(f.host.stream_poll(&scratch.session_id, 0).is_ok());
-    sender.join().unwrap().unwrap();
+    let run_id = sender.join().unwrap().unwrap();
     events_in(&f, &scratch.session_id, "conclusion", 1);
     f.replay.open_delay_ms.store(0, Ordering::SeqCst);
-    // Once the run has settled, the stale session is ordinary residue again.
+    // Once the run has settled, its persisted record still makes the hidden
+    // session non-empty: usage and task ownership must survive GC.
     let deadline = Instant::now() + Duration::from_secs(5);
     while f.host.activity_status().unwrap().live_runs > 0 {
         assert!(Instant::now() < deadline, "run never settled");
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(f
+    assert!(!f
         .host
         .delete_ephemeral_session_if_residue(&scratch.session_id, unix_now_ms())
         .unwrap());
+    assert!(f.host.run_open(&run_id).is_ok());
 }
 
 #[test]
@@ -16227,33 +16229,16 @@ fn send_refuses_an_invalid_snapshot_before_any_side_effect() {
             Err(HostError::Invalid)
         ));
     }
-    // A snapshot whose protected field cannot be brought under the byte
-    // ceiling is rejected here too, also before any side effect.
-    let mut oversized_field = serde_json::Map::new();
-    oversized_field.insert("k".repeat(7_000), json!("v"));
-    let oversized = insar_core::AgentInsarLiveContextSnapshot {
-        schema_version: 1,
-        captured_at: "2026-10-01T00:00:00Z".into(),
-        workflow: Some(oversized_field),
-        readiness: None,
-        credits: None,
-        staged: None,
-        cloud_jobs: None,
-        inversion: None,
-        recent_errors: vec![],
-        truncated: false,
-    };
-    assert!(matches!(
-        f.host.send(
-            &f.session,
-            "hi",
-            SendContext {
-                insar_context: Some(oversized),
-                ..SendContext::default()
-            }
-        ),
-        Err(HostError::Invalid)
-    ));
+    // Unknown nested keys are refused at the typed contract boundary, before
+    // a run or any other side effect can start.
+    assert!(serde_json::from_value::<SendContext>(json!({
+        "insar_context": {
+            "schema_version": 1,
+            "captured_at": "2026-10-01T00:00:00Z",
+            "workflow": {"stage": "idle", "note": "nested-canary"}
+        }
+    }))
+    .is_err());
     assert!(f.host.stream_poll(&f.session, 0).unwrap().events.is_empty());
     assert_eq!(f.host.activity_status().unwrap().live_runs, 0);
     let runs = f.root.join("agent").join("runs");
@@ -16276,16 +16261,18 @@ fn a_final_model_request_keeps_no_path_tail_or_email() {
         "schema_version": 1,
         "captured_at": "2026-10-01T00:00:00Z",
         "workflow": {
-            "macos_path": "/Users/审查/Application Support/LEAK-TAIL/out.tif",
-            "windows_path": "C:\\Users\\审查\\My Data\\LEAK-TAIL\\out.tif",
-            "volume_path": concat!("/Volumes/", "测试盘/External Disk/LEAK-TAIL/out.tif"),
-            "email": "请发到 user@example.com.",
-            "cjk_email": "联系 owner.name+tag@example.co.uk，谢谢",
-            "glued_email": "联系owner@example.com，谢谢",
-            "emoji_email": "🙂emoji@example.com。"
+            "stage_label": concat!(
+                "/Users/审查/Application Support/LEAK-TAIL/out.tif ",
+                "C:\\Users\\审查\\My Data\\LEAK-TAIL\\out.tif ",
+                "/Volumes/测试盘/External Disk/LEAK-TAIL/out.tif ",
+                "请发到 user@example.com. ",
+                "联系 owner.name+tag@example.co.uk，谢谢 ",
+                "联系owner@example.com，谢谢 ",
+                "🙂emoji@example.com。"
+            )
         },
-        "readiness": {"status": "ready"},
-        "credits": {"remaining": 1},
+        "readiness": {"earthdata_status": "ready"},
+        "credits": {"remaining_credits": 1},
         "staged": {},
         "cloud_jobs": {},
         "inversion": {"pipeline_status": "idle"},
@@ -16323,8 +16310,8 @@ fn a_final_model_request_keeps_no_path_tail_or_email() {
 }
 
 #[test]
-fn stop_all_sees_tasks_created_by_an_ephemeral_session() {
-    let f = fixture("stop-all-ephemeral", vec![]);
+fn gc_keeps_ephemeral_run_usage_and_task_ownership() {
+    let f = fixture("gc-keeps-ephemeral-run", vec![]);
     f.fake.create_ok.store(true, Ordering::SeqCst);
     seed_batch(&f, "batch-b", json!({}), sar_products(), &[]);
     let scratch = f
@@ -16332,15 +16319,16 @@ fn stop_all_sees_tasks_created_by_an_ephemeral_session() {
         .session_create_with(Some("临时".into()), None, true)
         .unwrap();
     f.replay.turns.lock().unwrap().extend([
-        tool_turn(
-            "p1",
-            "propose_plan",
-            json!({"steps": [{"tool_id": "create_task", "input": {
-                "batch_id": "batch-b", "revision": 0, "item_ids": ["B1", "B2"], "options": {}}}]}),
+        turn_with_usage(
+            json!({"tool_calls": [{"index": 0, "id": "p1", "function": {"name": "propose_plan", "arguments": json!({"steps": [{"tool_id": "create_task", "input": {
+                "batch_id": "batch-b", "revision": 0, "item_ids": ["B1", "B2"], "options": {}}}]}).to_string()}}]}),
+            70,
+            5,
         ),
         text_turn(json!({"text": "已提出下载", "claims": []})),
     ]);
-    f.host
+    let run_id = f
+        .host
         .send(&scratch.session_id, "下载这些", SendContext::default())
         .unwrap();
     let card = events_in(&f, &scratch.session_id, "confirm_card", 1)[0].clone();
@@ -16365,6 +16353,22 @@ fn stop_all_sees_tasks_created_by_an_ephemeral_session() {
         .filter(|id| id.starts_with("agent-task-"))
         .collect();
     assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(
+        serde_json::to_value(f.host.run_open(&run_id).unwrap().run).unwrap()["usage_total"],
+        json!({"prompt": 70, "completion": 5, "total": 75})
+    );
+    assert_eq!(f.host.purge_stale_ephemeral_sessions().unwrap(), 0);
+    assert!(f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id && summary.ephemeral));
+    assert_eq!(
+        serde_json::to_value(f.host.runs_list(&scratch.session_id).unwrap().remove(0)).unwrap()
+            ["usage_total"],
+        json!({"prompt": 70, "completion": 5, "total": 75})
+    );
     assert!(
         !f.host
             .sessions_list()

@@ -43,7 +43,14 @@ function baseInput(overrides: Partial<InsarLiveContextInput> = {}): InsarLiveCon
     networkSummary: "4 scenes / 3 pairs",
     pipelineStatus: "idle",
     completedSteps: ["load_data"],
-    resultMetrics: { rows: 10, cols: 12, epochs: 5, summary: "10 x 12 over 5 epochs" },
+    resultMetrics: {
+      rows: 10,
+      cols: 12,
+      epochs: 5,
+      summary: "10 x 12 over 5 epochs",
+      pairs: "wrong-type",
+      note: "metric-canary",
+    },
     recentErrors: [],
     ...overrides,
   };
@@ -94,6 +101,12 @@ test("produces every required section with the closed whitelist shape", () => {
   assert.equal(snapshot.readiness?.earthdata_status, "ready");
   assert.equal(snapshot.credits?.remaining_credits, 42);
   assert.equal(snapshot.inversion?.pipeline_status, "idle");
+  assert.deepEqual(snapshot.inversion?.result_metrics, {
+    rows: 10,
+    cols: 12,
+    epochs: 5,
+    summary: "10 x 12 over 5 epochs",
+  });
   assert.equal(snapshot.truncated, false);
 
   const validation = validateInsarLiveContextSnapshot(snapshot);

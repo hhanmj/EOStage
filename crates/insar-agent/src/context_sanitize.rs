@@ -101,10 +101,11 @@ pub fn sanitize_insar_context_value(
     value: Value,
     input_truncated: bool,
 ) -> Result<SanitizedInsarContext, InsarContextError> {
-    let mut value = value;
-    if !value.is_object() {
-        value = Value::Object(Map::new());
-    }
+    // Rebuild from the canonical nested whitelist before scrubbing. Typed
+    // deserialization already rejects unknown fields, but this value-based
+    // entry point is also used defensively and must never carry an unknown
+    // nested key into the passive system block.
+    let mut value = rebuild_whitelisted_context(value);
     // Whole-string masking happens before any token split: a path whose tail
     // follows a space would otherwise survive the model layer's word-based
     // scrubber. The model scrubber still runs afterwards as the safety net,
@@ -144,6 +145,250 @@ schema_version={schema_version}; captured_at={captured_at}; truncated={}\n\
         context.truncated,
         context.serialized()
     )
+}
+
+#[derive(Clone, Copy)]
+enum ContextField {
+    String,
+    NullableString,
+    Bool,
+    NullableBool,
+    NullableNumber,
+    NonNegativeInteger,
+    NullableNonNegativeInteger,
+    Strings,
+    SamplePairs,
+    StatusCounts,
+    RecentJobs,
+    ResultMetrics,
+}
+
+fn rebuild_whitelisted_context(value: Value) -> Value {
+    let Value::Object(source) = value else {
+        return Value::Object(Map::new());
+    };
+    let mut out = Map::new();
+    copy_context_field(
+        &source,
+        &mut out,
+        "schema_version",
+        ContextField::NonNegativeInteger,
+    );
+    copy_context_field(&source, &mut out, "captured_at", ContextField::String);
+    copy_context_section(
+        &source,
+        &mut out,
+        "workflow",
+        &[
+            ("active_module", ContextField::NullableString),
+            ("stage", ContextField::NullableString),
+            ("stage_label", ContextField::NullableString),
+        ],
+    );
+    copy_context_section(
+        &source,
+        &mut out,
+        "readiness",
+        &[
+            ("earthdata_ready", ContextField::NullableBool),
+            ("earthdata_status", ContextField::NullableString),
+            ("mintpy_ready", ContextField::NullableBool),
+            ("mintpy_version", ContextField::NullableString),
+        ],
+    );
+    copy_context_section(
+        &source,
+        &mut out,
+        "credits",
+        &[
+            ("remaining_credits", ContextField::NullableNumber),
+            ("quota_limit", ContextField::NullableNumber),
+            ("estimated_pending_cost", ContextField::NullableNumber),
+            ("currency_unit", ContextField::NullableString),
+        ],
+    );
+    copy_context_section(
+        &source,
+        &mut out,
+        "staged",
+        &[
+            ("scene_count", ContextField::NullableNonNegativeInteger),
+            ("pair_count", ContextField::NullableNonNegativeInteger),
+            (
+                "multi_burst_pair_count",
+                ContextField::NullableNonNegativeInteger,
+            ),
+            ("sample_pairs", ContextField::SamplePairs),
+        ],
+    );
+    copy_context_section(
+        &source,
+        &mut out,
+        "cloud_jobs",
+        &[
+            ("counts_by_status", ContextField::StatusCounts),
+            ("recent_jobs", ContextField::RecentJobs),
+        ],
+    );
+    copy_context_section(
+        &source,
+        &mut out,
+        "inversion",
+        &[
+            ("stack_ready", ContextField::NullableBool),
+            ("network_summary", ContextField::NullableString),
+            ("pipeline_status", ContextField::NullableString),
+            ("completed_steps", ContextField::Strings),
+            ("result_metrics", ContextField::ResultMetrics),
+        ],
+    );
+    copy_context_field(&source, &mut out, "recent_errors", ContextField::Strings);
+    copy_context_field(&source, &mut out, "truncated", ContextField::Bool);
+    Value::Object(out)
+}
+
+fn copy_context_section(
+    source: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    name: &str,
+    fields: &[(&str, ContextField)],
+) {
+    let Some(value) = source.get(name) else {
+        return;
+    };
+    if value.is_null() {
+        out.insert(name.to_owned(), Value::Null);
+        return;
+    }
+    let Value::Object(section) = value else {
+        return;
+    };
+    let mut rebuilt = Map::new();
+    for (field, kind) in fields {
+        copy_context_field(section, &mut rebuilt, field, *kind);
+    }
+    out.insert(name.to_owned(), Value::Object(rebuilt));
+}
+
+fn copy_context_field(
+    source: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    name: &str,
+    kind: ContextField,
+) {
+    let Some(value) = source.get(name) else {
+        return;
+    };
+    if matches!(
+        kind,
+        ContextField::NullableString
+            | ContextField::NullableBool
+            | ContextField::NullableNumber
+            | ContextField::NullableNonNegativeInteger
+    ) && value.is_null()
+    {
+        out.insert(name.to_owned(), Value::Null);
+        return;
+    }
+    let valid = match kind {
+        ContextField::String | ContextField::NullableString => value.is_string(),
+        ContextField::Bool | ContextField::NullableBool => value.is_boolean(),
+        ContextField::NullableNumber => value.as_f64().is_some_and(|number| number.is_finite()),
+        ContextField::NonNegativeInteger | ContextField::NullableNonNegativeInteger => {
+            value.as_u64().is_some()
+        }
+        ContextField::Strings => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string)),
+        ContextField::SamplePairs | ContextField::RecentJobs => value.is_array(),
+        ContextField::StatusCounts | ContextField::ResultMetrics => value.is_object(),
+    };
+    if valid {
+        if let Some(rebuilt) = rebuilt_context_value(kind, value) {
+            out.insert(name.to_owned(), rebuilt);
+        } else {
+            out.insert(name.to_owned(), value.clone());
+        }
+    }
+}
+
+fn rebuilt_context_value(kind: ContextField, value: &Value) -> Option<Value> {
+    match kind {
+        ContextField::SamplePairs => Some(Value::Array(
+            value
+                .as_array()?
+                .iter()
+                .filter_map(|item| item.as_object())
+                .map(|item| {
+                    let mut pair = Map::new();
+                    for field in ["reference", "secondary"] {
+                        copy_context_field(item, &mut pair, field, ContextField::NullableString);
+                    }
+                    Value::Object(pair)
+                })
+                .collect(),
+        )),
+        ContextField::StatusCounts => {
+            let mut rebuilt = Map::new();
+            for (status, count) in value.as_object()? {
+                if valid_status_key(status) && count.as_u64().is_some() {
+                    rebuilt.insert(status.clone(), count.clone());
+                }
+            }
+            Some(Value::Object(rebuilt))
+        }
+        ContextField::RecentJobs => Some(Value::Array(
+            value
+                .as_array()?
+                .iter()
+                .filter_map(|item| item.as_object())
+                .map(|job| {
+                    let mut rebuilt = Map::new();
+                    for field in ["job_id", "job_type", "status", "deployment"] {
+                        copy_context_field(job, &mut rebuilt, field, ContextField::NullableString);
+                    }
+                    Value::Object(rebuilt)
+                })
+                .collect(),
+        )),
+        ContextField::ResultMetrics => {
+            let mut rebuilt = Map::new();
+            for field in [
+                "rows",
+                "cols",
+                "epochs",
+                "pairs",
+                "steps_completed",
+                "steps_total",
+                "steps_failed",
+            ] {
+                let Some(value) = value.get(field) else {
+                    continue;
+                };
+                if value.as_f64().is_some_and(|number| number.is_finite()) {
+                    rebuilt.insert(field.to_owned(), value.clone());
+                }
+            }
+            for field in ["summary", "units", "stack"] {
+                let Some(value) = value.get(field) else {
+                    continue;
+                };
+                if value.is_string() {
+                    rebuilt.insert(field.to_owned(), value.clone());
+                }
+            }
+            Some(Value::Object(rebuilt))
+        }
+        _ => None,
+    }
+}
+
+fn valid_status_key(status: &str) -> bool {
+    !status.is_empty()
+        && status.len() <= 32
+        && status.bytes().all(|byte| {
+            byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
 }
 
 fn sanitize_value(value: &mut Value) {
@@ -686,22 +931,17 @@ mod tests {
     fn credentials_paths_url_queries_and_tracebacks_are_stripped() {
         let value = snapshot(json!({
             "workflow": {
+                "active_module": "02",
                 "stage": "search_ready",
-                "authorization": "Bearer fixture-access-token-value",
-                "api_key": "fixture-api-key-value",
-                "cookie": "fixture-cookie-value",
-                "owner": "owner@example.com",
-                "output": "/Users/demo/eostage/runs/r1/out",
-                "windows_output": "C:\\Users\\demo\\eostage\\out",
-                "job_url": "https://example.com/job?id=7&api_key=fixture-url-secret&page=2"
+                "stage_label": "Bearer fixture-access-token-value sk-fixture-api-key-value owner@example.com /Users/demo/eostage/runs/r1/out C:\\Users\\demo\\eostage\\out https://example.com/job?id=7&api_key=fixture-url-secret&page=2"
             },
-            "readiness": {"status": "ready"},
-            "credits": {"remaining": 2},
-            "staged": {"count": 1},
-            "cloud_jobs": {"jobs": [{"id": "job-1"}]},
+            "readiness": {"earthdata_status": "ready", "mintpy_version": "1.5"},
+            "credits": {"remaining_credits": 2},
+            "staged": {"scene_count": 1},
+            "cloud_jobs": {"recent_jobs": [{"job_id": "job-1"}]},
             "inversion": {
                 "pipeline_status": "idle",
-                "stderr": "Traceback (most recent call last):\n  File \"/Users/demo/app.py\", line 12, in main\n    raise RuntimeError('boom')\n  File \"/home/demo/app.py\", line 9\n"
+                "network_summary": "Traceback (most recent call last):\n  File \"/Users/demo/app.py\", line 12, in main\n    raise RuntimeError('boom')\n  File \"/home/demo/app.py\", line 9\n"
             },
             "recent_errors": ["owner@example.com failed at /home/demo/eostage/runs"]
         }));
@@ -710,7 +950,6 @@ mod tests {
         for forbidden in [
             "fixture-access-token-value",
             "fixture-api-key-value",
-            "fixture-cookie-value",
             "owner@example.com",
             "/Users/demo",
             "C:\\Users\\demo",
@@ -727,10 +966,10 @@ mod tests {
             !text.contains("api_key="),
             "secret query key dropped: {text}"
         );
-        assert_eq!(
-            context.value["workflow"]["authorization"],
-            json!("[redacted]")
-        );
+        let workflow = context.value["workflow"]["stage_label"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(workflow.contains("[redacted]"), "{workflow}");
     }
 
     #[test]
@@ -743,11 +982,19 @@ mod tests {
             .collect();
         let value = snapshot(json!({
             "workflow": {"stage": "inversion_ready"},
-            "readiness": {"status": "ready"},
-            "credits": {"remaining": 5},
-            "staged": {"items": jobs.clone()},
-            "cloud_jobs": {"jobs": jobs},
-            "inversion": {"pipeline_status": "running", "stderr": "z".repeat(2_000)},
+            "readiness": {"earthdata_status": "ready"},
+            "credits": {"remaining_credits": 5},
+            "staged": {"sample_pairs": jobs.iter().map(|job| json!({
+                "reference": job["id"],
+                "secondary": job["detail"]
+            })).collect::<Vec<_>>()},
+            "cloud_jobs": {"recent_jobs": jobs.iter().map(|job| json!({
+                "job_id": job["id"],
+                "job_type": "INSAR",
+                "status": "RUNNING",
+                "deployment": job["detail"]
+            })).collect::<Vec<_>>()},
+            "inversion": {"pipeline_status": "running", "network_summary": "z".repeat(2_000)},
             "recent_errors": errors
         }));
         let context = sanitize_insar_context_value(value, false).unwrap();
@@ -759,8 +1006,11 @@ mod tests {
         assert!(context.truncated);
         assert_eq!(context.value["truncated"], json!(true));
         assert_eq!(context.value["workflow"]["stage"], json!("inversion_ready"));
-        assert_eq!(context.value["readiness"]["status"], json!("ready"));
-        assert_eq!(context.value["credits"]["remaining"], json!(5));
+        assert_eq!(
+            context.value["readiness"]["earthdata_status"],
+            json!("ready")
+        );
+        assert_eq!(context.value["credits"]["remaining_credits"], json!(5));
         assert_eq!(
             context.value["inversion"]["pipeline_status"],
             json!("running")
@@ -801,9 +1051,11 @@ mod tests {
     fn a_local_path_with_spaces_is_masked_before_tokenization() {
         let value = snapshot(json!({
             "workflow": {
-                "note": "输出到 /Users/审查/Application Support/EOStage/run 1/out.tif，完成",
-                "windows": "C:\\Users\\审查\\My Data\\out.tif",
-                "volume": concat!("/Volumes/", "测试盘/External Disk/insar/out.tif")
+                "stage_label": concat!(
+                    "输出到 /Users/审查/Application Support/EOStage/run 1/out.tif，完成 ",
+                    "C:\\Users\\审查\\My Data\\out.tif ",
+                    "/Volumes/测试盘/External Disk/insar/out.tif"
+                )
             }
         }));
         let context = sanitize_insar_context_value(value, false).unwrap();
@@ -825,10 +1077,12 @@ mod tests {
     fn a_sentence_final_email_keeps_only_its_punctuation() {
         let value = snapshot(json!({
             "workflow": {
-                "note": "请发到 user@example.com.",
-                "cjk": "联系owner@example.com，谢谢",
-                "emoji": "🙂emoji@example.com。",
-                "parenthesized": "抄送 (ops@example.org)"
+                "stage_label": concat!(
+                    "请发到 user@example.com. ",
+                    "联系owner@example.com，谢谢 ",
+                    "🙂emoji@example.com。 ",
+                    "抄送 (ops@example.org)"
+                )
             }
         }));
         let context = sanitize_insar_context_value(value, false).unwrap();
@@ -845,30 +1099,22 @@ mod tests {
         assert!(text.contains("，谢谢"), "{text}");
     }
 
-    fn many_keys(prefix: &str, count: usize) -> Value {
-        let mut map = Map::new();
-        for index in 0..count {
-            map.insert(
-                format!("{prefix}_key_{index}"),
-                Value::String("x".repeat(800)),
-            );
-        }
-        Value::Object(map)
-    }
-
     #[test]
     fn oversized_mandatory_fields_keep_their_keys_and_fit_the_ceiling() {
-        let mut value = snapshot(json!({
-            "staged": {},
-            "cloud_jobs": {},
-            "recent_errors": [],
-            "inversion": {"pipeline_status": "running", "stderr": "q".repeat(9_000)}
+        let long = "x".repeat(2_000);
+        let value = snapshot(json!({
+            "workflow": {
+                "active_module": long,
+                "stage": long,
+                "stage_label": long
+            },
+            "readiness": {
+                "earthdata_status": long,
+                "mintpy_version": long
+            },
+            "credits": {"currency_unit": long},
+            "inversion": {"pipeline_status": "running", "network_summary": "q".repeat(9_000)}
         }));
-        // ~10 + ~18 + ~12 KiB of protected values: bigger than the whole
-        // ceiling before any byte budget applies.
-        value["workflow"] = many_keys("workflow", 12);
-        value["readiness"] = many_keys("readiness", 20);
-        value["credits"] = many_keys("credits", 14);
         let context = sanitize_insar_context_value(value, false).unwrap();
         assert!(
             context.len() <= MAX_INSAR_CONTEXT_BYTES,
@@ -884,14 +1130,56 @@ mod tests {
     }
 
     #[test]
-    fn a_mandatory_field_that_cannot_fit_is_rejected() {
-        let mut oversized = Map::new();
-        oversized.insert("k".repeat(7_000), json!("v"));
-        let mut value = snapshot(json!({"workflow": {}}));
-        value["workflow"] = Value::Object(oversized);
-        assert_eq!(
-            sanitize_insar_context_value(value, false),
-            Err(InsarContextError::TooLarge)
-        );
+    fn unknown_nested_keys_are_dropped_before_the_system_block() {
+        let context = sanitize_insar_context_value(
+            snapshot(json!({
+                "workflow": {
+                    "stage": "idle",
+                    "note": "workflow-canary"
+                },
+                "readiness": {"earthdata_status": "ready", "extra": "readiness-canary"},
+                "credits": {"remaining_credits": 2, "secret": "credits-canary"},
+                "staged": {"scene_count": 1, "sample_pairs": [{"reference": "a", "note": "pair-canary"}]},
+                "cloud_jobs": {
+                    "counts_by_status": {"RUNNING": 1, "cloud-canary": 2},
+                    "recent_jobs": [{"job_id": "job-1", "note": "job-canary"}]
+                },
+                "inversion": {
+                    "pipeline_status": "idle",
+                    "result_metrics": {"epochs": 2, "note": "metrics-canary"},
+                    "note": "inversion-canary"
+                },
+                "note": "top-canary"
+            })),
+            false,
+        )
+        .unwrap();
+        let block = passive_context_block(&context);
+        for canary in [
+            "workflow-canary",
+            "readiness-canary",
+            "credits-canary",
+            "pair-canary",
+            "cloud-canary",
+            "job-canary",
+            "metrics-canary",
+            "inversion-canary",
+            "top-canary",
+        ] {
+            assert!(!block.contains(canary), "{canary} leaked: {block}");
+        }
+        assert!(block.contains("\"stage\":\"idle\""), "{block}");
+        assert!(block.contains("\"RUNNING\":1"), "{block}");
+        assert!(block.contains("\"epochs\":2"), "{block}");
+    }
+
+    #[test]
+    fn an_unknown_mandatory_key_cannot_bypass_the_byte_ceiling() {
+        let mut workflow = Map::new();
+        workflow.insert("k".repeat(7_000), json!("v"));
+        let value = snapshot(json!({"workflow": workflow}));
+        let context = sanitize_insar_context_value(value, false).unwrap();
+        assert!(context.len() <= MAX_INSAR_CONTEXT_BYTES);
+        assert!(!context.serialized().contains(&"k".repeat(7_000)));
     }
 }

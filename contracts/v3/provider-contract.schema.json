@@ -8021,6 +8021,329 @@
         }
       }
     },
+    "AgentInsarWorkflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "active_module": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "stage_label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "AgentInsarReadiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "earthdata_ready": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "earthdata_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "mintpy_ready": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "mintpy_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "AgentInsarCredits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "remaining_credits": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "quota_limit": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "estimated_pending_cost": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "currency_unit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "AgentInsarSamplePair": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reference": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "secondary": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "AgentInsarStaged": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scene_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "default": null
+        },
+        "pair_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "default": null
+        },
+        "multi_burst_pair_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "default": null
+        },
+        "sample_pairs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentInsarSamplePair"
+          },
+          "default": []
+        }
+      }
+    },
+    "AgentInsarRecentJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "job_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "job_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "deployment": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "AgentInsarCloudJobs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "counts_by_status": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-insar-opaque-object": true,
+          "default": null,
+          "description": "Dynamic HyP3 status-code counts; keys are provider status codes and values are non-negative integers."
+        },
+        "recent_jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentInsarRecentJob"
+          },
+          "default": []
+        }
+      }
+    },
+    "AgentInsarResultMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rows": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "cols": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "epochs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "units": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "stack": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pairs": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "steps_completed": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "steps_total": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        },
+        "steps_failed": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "AgentInsarInversion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stack_ready": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "network_summary": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pipeline_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "completed_steps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "result_metrics": {
+          "$ref": "#/$defs/AgentInsarResultMetrics",
+          "x-insar-nullable": true,
+          "default": null
+        }
+      }
+    },
     "AgentInsarLiveContextSnapshot": {
       "type": "object",
       "additionalProperties": false,
@@ -8038,51 +8361,33 @@
           "minLength": 1
         },
         "workflow": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-insar-opaque-object": true,
+          "$ref": "#/$defs/AgentInsarWorkflow",
+          "x-insar-nullable": true,
           "default": null
         },
         "readiness": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-insar-opaque-object": true,
+          "$ref": "#/$defs/AgentInsarReadiness",
+          "x-insar-nullable": true,
           "default": null
         },
         "credits": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-insar-opaque-object": true,
+          "$ref": "#/$defs/AgentInsarCredits",
+          "x-insar-nullable": true,
           "default": null
         },
         "staged": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-insar-opaque-object": true,
+          "$ref": "#/$defs/AgentInsarStaged",
+          "x-insar-nullable": true,
           "default": null
         },
         "cloud_jobs": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-insar-opaque-object": true,
+          "$ref": "#/$defs/AgentInsarCloudJobs",
+          "x-insar-nullable": true,
           "default": null
         },
         "inversion": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-insar-opaque-object": true,
+          "$ref": "#/$defs/AgentInsarInversion",
+          "x-insar-nullable": true,
           "default": null
         },
         "recent_errors": {

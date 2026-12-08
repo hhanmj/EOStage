@@ -217,18 +217,16 @@ const STAGE_BY_MODULE: Record<string, string> = {
 };
 
 /** Allowed keys for `inversion.result_metrics`; everything else is dropped. */
-const RESULT_METRIC_KEYS = [
+const RESULT_METRIC_NUMBER_KEYS = [
   "rows",
   "cols",
   "epochs",
-  "summary",
-  "units",
-  "stack",
   "pairs",
   "steps_completed",
   "steps_total",
   "steps_failed",
 ] as const;
+const RESULT_METRIC_STRING_KEYS = ["summary", "units", "stack"] as const;
 
 /**
  * Builds the passive InSAR process snapshot from page state.
@@ -464,12 +462,17 @@ function buildResultMetrics(
 ): Record<string, unknown> | null {
   if (!metrics) return null;
   const out: Record<string, unknown> = {};
-  for (const key of RESULT_METRIC_KEYS) {
+  for (const key of RESULT_METRIC_NUMBER_KEYS) {
     if (!(key in metrics)) continue;
     const value = metrics[key];
     if (typeof value === "number" && Number.isFinite(value)) {
       out[key] = value;
-    } else if (typeof value === "string") {
+    }
+  }
+  for (const key of RESULT_METRIC_STRING_KEYS) {
+    if (!(key in metrics)) continue;
+    const value = metrics[key];
+    if (typeof value === "string") {
       out[key] = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
     }
   }

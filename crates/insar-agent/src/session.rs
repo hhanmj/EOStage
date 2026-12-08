@@ -321,27 +321,30 @@ pub struct SessionSummary {
 /// Why startup GC removes an ephemeral session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EphemeralGcReason {
-    /// No run is live for it; it is leftover scratch work.
+    /// It has no live or persisted run; it is leftover scratch work.
     Inactive,
-    /// Its last activity is older than the 24-hour ceiling.
+    /// Its live run is older than the 24-hour ceiling and no run record exists.
     Expired,
 }
 
-/// Ephemeral sessions older than this are residue even if a run is live.
+/// A live run older than this is residue only when no persisted run record exists.
 pub const EPHEMERAL_SESSION_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// The testable startup-GC decision. A persistent session is never removed.
-/// An ephemeral session is removed when it has no live run, or when the live
-/// run itself has been registered for more than 24 hours. A fresh run on an
-/// old ephemeral session is kept: the run's real registration time decides,
-/// not the session's `updated_at`, which a GC snapshot may have read before
-/// the run saved its own turn.
+/// An ephemeral session is removed only when it has no run records and no live
+/// run. A live run older than 24 hours is residue only when no persisted run
+/// record exists; once a run has settled, its usage/cost and Agent-created task
+/// ownership must survive restart, so GC leaves the hidden session in place.
+/// A fresh run on an old ephemeral session is kept: the run's real registration
+/// time decides, not the session's `updated_at`, which a GC snapshot may have
+/// read before the run saved its own turn.
 pub fn ephemeral_session_gc_decision(
     summary: &SessionSummary,
     active_run_registered_at_ms: Option<u64>,
+    has_run_records: bool,
     now_ms: u64,
 ) -> Option<EphemeralGcReason> {
-    if !summary.ephemeral {
+    if !summary.ephemeral || has_run_records || !summary.run_ids.is_empty() {
         return None;
     }
     let Some(registered_at_ms) = active_run_registered_at_ms else {
@@ -8478,11 +8481,11 @@ where
 
     /// Deletes one session only if it is still an ephemeral residue. The
     /// decision is made here, under the lifecycle lock, from the current
-    /// `session.json` and the current live runs: a list snapshot taken
-    /// earlier can never remove a session that was promoted meanwhile, and a
-    /// run that registered before this check, or registers while it waits,
-    /// keeps its session. A run that registers only after the deletion finds
-    /// the session gone and fails cleanly instead of being killed mid-run.
+    /// `session.json`, the Store run index and the current live runs: a list
+    /// snapshot taken earlier can never remove a session that was promoted
+    /// meanwhile, and any existing or live run keeps its session so usage and
+    /// task ownership survive. A run that registers only after the deletion
+    /// finds the session gone and fails cleanly instead of being killed mid-run.
     pub fn delete_ephemeral_session_if_residue(
         &self,
         session_id: &str,
@@ -8504,15 +8507,31 @@ where
                 .map(|run| run.registered_at_ms)
                 .max()
         };
-        if ephemeral_session_gc_decision(&summary, active_run_registered_at_ms, now_ms).is_none() {
+        // The summary can lag a run whose final write failed, so the Store is
+        // authoritative too. Fail closed: an unreadable run index keeps the
+        // session instead of deleting usage or task ownership.
+        let has_run_records = self
+            .service
+            .with_store(|store| -> Result<bool, StoreError> {
+                Ok(!store.agent_session_run_ids(session_id)?.is_empty())
+            })?;
+        if ephemeral_session_gc_decision(
+            &summary,
+            active_run_registered_at_ms,
+            has_run_records,
+            now_ms,
+        )
+        .is_none()
+        {
             return Ok(false);
         }
         self.session_delete_locked(session_id)?;
         Ok(true)
     }
 
-    /// Startup GC removes ephemeral residue only. A persistent session is
-    /// never a candidate, no matter how old or quiet it is.
+    /// Startup GC removes ephemeral residue only. A persistent session or an
+    /// ephemeral session with any run record is never a candidate, no matter
+    /// how old or quiet it is.
     pub fn purge_stale_ephemeral_sessions(&self) -> Result<usize, HostError> {
         let now_ms = unix_epoch_ms();
         let sessions = self.sessions_list_with_ephemeral(true, true)?;
@@ -15595,7 +15614,7 @@ mod ws1_contract_tests {
             title: "T".to_owned(),
             created_at: "2026-09-01T00:00:00Z".to_owned(),
             updated_at: updated_at.to_owned(),
-            run_ids: vec!["run-1".to_owned()],
+            run_ids: vec![],
             permission_mode: None,
             pinned_at: None,
             archived_at: None,
@@ -15633,13 +15652,34 @@ mod ws1_contract_tests {
         let hours = 60 * 60 * 1_000;
         // A persistent session is never a candidate, active or not.
         assert_eq!(
-            ephemeral_session_gc_decision(&summary(false, "2020-01-01T00:00:00Z"), None, now_ms),
+            ephemeral_session_gc_decision(
+                &summary(false, "2020-01-01T00:00:00Z"),
+                None,
+                false,
+                now_ms
+            ),
             None
         );
-        // Leftover scratch work with no live run goes.
+        // Leftover scratch work with no live or persisted run goes.
         assert_eq!(
-            ephemeral_session_gc_decision(&summary(true, "2026-10-02T11:59:00Z"), None, now_ms),
+            ephemeral_session_gc_decision(
+                &summary(true, "2026-10-02T11:59:00Z"),
+                None,
+                false,
+                now_ms
+            ),
             Some(EphemeralGcReason::Inactive)
+        );
+        // Any persisted run makes the session non-empty, even when the run is
+        // old and its usage/cost and created-task ownership must survive.
+        assert_eq!(
+            ephemeral_session_gc_decision(
+                &summary(true, "2020-01-01T00:00:00Z"),
+                None,
+                true,
+                now_ms
+            ),
+            None
         );
         // A run registered a minute ago keeps an old session alive, even if
         // the summary snapshot still says it was last touched long ago.
@@ -15647,6 +15687,7 @@ mod ws1_contract_tests {
             ephemeral_session_gc_decision(
                 &summary(true, "2020-01-01T00:00:00Z"),
                 Some(now_ms - 60 * 1_000),
+                false,
                 now_ms
             ),
             None
@@ -15656,6 +15697,7 @@ mod ws1_contract_tests {
             ephemeral_session_gc_decision(
                 &summary(true, "2026-10-02T11:00:00Z"),
                 Some(now_ms - 25 * hours),
+                false,
                 now_ms
             ),
             Some(EphemeralGcReason::Expired)
@@ -15677,10 +15719,10 @@ mod ws1_contract_tests {
             "schema_version": 1,
             "captured_at": "2026-10-01T00:00:00Z",
             "workflow": {"stage": "idle"},
-            "readiness": {"status": "ready"},
-            "credits": {"remaining": 2},
-            "staged": {},
-            "cloud_jobs": {},
+            "readiness": {"earthdata_status": "ready"},
+            "credits": {"remaining_credits": 2},
+            "staged": {"scene_count": 0},
+            "cloud_jobs": {"recent_jobs": []},
             "inversion": {"pipeline_status": "idle"},
             "recent_errors": [],
             "truncated": false

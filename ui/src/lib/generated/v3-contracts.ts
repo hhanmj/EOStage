@@ -1840,15 +1840,80 @@ export type AgentSendContext = {
   insar_context?: AgentInsarLiveContextSnapshot | null;
 };
 
+export type AgentInsarWorkflow = {
+  active_module?: string | null;
+  stage?: string | null;
+  stage_label?: string | null;
+};
+
+export type AgentInsarReadiness = {
+  earthdata_ready?: boolean | null;
+  earthdata_status?: string | null;
+  mintpy_ready?: boolean | null;
+  mintpy_version?: string | null;
+};
+
+export type AgentInsarCredits = {
+  remaining_credits?: number | null;
+  quota_limit?: number | null;
+  estimated_pending_cost?: number | null;
+  currency_unit?: string | null;
+};
+
+export type AgentInsarSamplePair = {
+  reference?: string | null;
+  secondary?: string | null;
+};
+
+export type AgentInsarStaged = {
+  scene_count?: number | null;
+  pair_count?: number | null;
+  multi_burst_pair_count?: number | null;
+  sample_pairs?: AgentInsarSamplePair[];
+};
+
+export type AgentInsarRecentJob = {
+  job_id?: string | null;
+  job_type?: string | null;
+  status?: string | null;
+  deployment?: string | null;
+};
+
+export type AgentInsarCloudJobs = {
+  counts_by_status?: Record<string, unknown> | null;
+  recent_jobs?: AgentInsarRecentJob[];
+};
+
+export type AgentInsarResultMetrics = {
+  rows?: number | null;
+  cols?: number | null;
+  epochs?: number | null;
+  summary?: string | null;
+  units?: string | null;
+  stack?: string | null;
+  pairs?: number | null;
+  steps_completed?: number | null;
+  steps_total?: number | null;
+  steps_failed?: number | null;
+};
+
+export type AgentInsarInversion = {
+  stack_ready?: boolean | null;
+  network_summary?: string | null;
+  pipeline_status?: string | null;
+  completed_steps?: string[];
+  result_metrics?: AgentInsarResultMetrics | null;
+};
+
 export type AgentInsarLiveContextSnapshot = {
   schema_version: number;
   captured_at: string;
-  workflow?: Record<string, unknown> | null;
-  readiness?: Record<string, unknown> | null;
-  credits?: Record<string, unknown> | null;
-  staged?: Record<string, unknown> | null;
-  cloud_jobs?: Record<string, unknown> | null;
-  inversion?: Record<string, unknown> | null;
+  workflow?: AgentInsarWorkflow | null;
+  readiness?: AgentInsarReadiness | null;
+  credits?: AgentInsarCredits | null;
+  staged?: AgentInsarStaged | null;
+  cloud_jobs?: AgentInsarCloudJobs | null;
+  inversion?: AgentInsarInversion | null;
   recent_errors?: string[];
   truncated?: boolean;
 };
