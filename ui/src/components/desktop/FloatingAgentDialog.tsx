@@ -67,6 +67,21 @@ export type FloatingAgentBridgeSlice = Pick<
   sessionsList?: DesktopAgentBridge["sessionsList"];
 };
 
+/** Production snapshots expose separate Earthdata and MintPy readiness flags. */
+function insarSnapshotReadiness(
+  insarContext: FloatingAgentDialogProps["insarContext"],
+): boolean | null {
+  const readiness = insarContext?.readiness;
+  if (
+    !readiness ||
+    typeof readiness.earthdata_ready !== "boolean" ||
+    typeof readiness.mintpy_ready !== "boolean"
+  ) {
+    return null;
+  }
+  return readiness.earthdata_ready && readiness.mintpy_ready;
+}
+
 export interface FloatingAgentDialogProps {
   moduleTitle: string;
   contextBadge: string;
@@ -1121,20 +1136,15 @@ export function FloatingAgentDialog({
   const showEphemeralBadge = phase !== "persisted";
 
   const statusCapsule = useMemo(() => {
-    const firstError = insarContext?.recent_errors?.find(
-      (item) => typeof item === "string" && item.trim().length > 0,
-    );
-    if (firstError) {
-      const detail = firstError.length > 36 ? `${firstError.slice(0, 36)}…` : firstError;
+    const latestError = insarContext?.recent_errors?.[0];
+    if (typeof latestError === "string" && latestError.trim().length > 0) {
+      const detail = latestError.length > 36 ? `${latestError.slice(0, 36)}…` : latestError;
       return {
         tone: "warning" as const,
         label: t("panels.hyp3.floatingAgentStatusIssue", { detail }),
       };
     }
-    const rawReady =
-      insarContext?.readiness && typeof insarContext.readiness.ready === "boolean"
-        ? insarContext.readiness.ready
-        : null;
+    const rawReady = insarSnapshotReadiness(insarContext);
     const stage =
       insarContext?.workflow && typeof insarContext.workflow.stage === "string"
         ? insarContext.workflow.stage
@@ -1155,10 +1165,7 @@ export function FloatingAgentDialog({
         (item) => typeof item === "string" && item.trim().length > 0,
       ),
     );
-    const rawReady =
-      insarContext?.readiness && typeof insarContext.readiness.ready === "boolean"
-        ? insarContext.readiness.ready
-        : null;
+    const rawReady = insarSnapshotReadiness(insarContext);
     const dynamic = hasErrors
       ? [t("panels.hyp3.floatingAgentPromptErrorDiag"), ...base]
       : rawReady === false

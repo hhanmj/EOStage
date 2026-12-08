@@ -10,15 +10,29 @@ import {
 } from "./FloatingAgentDialog";
 import type { AgentChannelView, AgentStreamEvent } from "@/shell/api/agentBridgeTypes";
 import { CHANNEL_PREFERENCES_CHANGED_EVENT } from "@/lib/channelPreferences";
+import {
+  buildInsarLiveContextSnapshot,
+  type InsarLiveContextInput,
+} from "@/lib/insarLiveContext";
 
-const snapshot = {
-  schema_version: 3,
-  captured_at: "2026-03-01T00:00:00Z",
-  workflow: { stage: "pairing" },
-  readiness: { ready: true },
-  staged: { scenes: 8, pairs: 14 },
-  recent_errors: [] as string[],
-};
+function makeSnapshot(overrides: Partial<InsarLiveContextInput> = {}) {
+  return buildInsarLiveContextSnapshot({
+    capturedAt: "2026-03-01T00:00:00Z",
+    activeModule: "04",
+    stageLabel: "MintPy inversion",
+    earthdataReady: true,
+    earthdataStatus: "ready",
+    mintpyReady: true,
+    mintpyVersion: "mintpy-1.5",
+    sceneCount: 8,
+    pairCount: 14,
+    stackReady: true,
+    recentErrors: [],
+    ...overrides,
+  });
+}
+
+const snapshot = makeSnapshot();
 
 const readyChannel: AgentChannelView = {
   id: "custom-openai",
@@ -446,7 +460,14 @@ test("all channels disabled blocks sending and shows the settings banner", async
 
 test("header keeps four actions with expand demoted, continue primary, and status/error capsule derived from context", async () => {
   const recorder = makeRecorder();
-  const errored = { ...snapshot, readiness: { ready: false }, recent_errors: ["Baseline network is disconnected"] };
+  const errored = {
+    ...snapshot,
+    readiness: { ...snapshot.readiness, earthdata_ready: false },
+    recent_errors: [
+      "[01/HYP3_UNAUTHORIZED] newest account failure",
+      "[01/HYP3_OLDER] older account failure",
+    ],
+  };
   const view = render(
     React.createElement(FloatingAgentDialog, {
       ...baseProps(),
@@ -466,7 +487,8 @@ test("header keeps four actions with expand demoted, continue primary, and statu
 
     const capsule = view.getByTestId("floating-agent-status-capsule");
     assert.equal(capsule.getAttribute("data-tone"), "warning");
-    assert.ok(capsule.textContent?.includes("Baseline network is disconnected"));
+    assert.ok(capsule.textContent?.includes("newest account failure"));
+    assert.ok(!capsule.textContent?.includes("older account failure"));
     assert.ok(
       view.getByTestId("floating-agent-quick-prompt-0").textContent?.includes("诊断最近一次报错"),
       "quick prompts react to the latest error",
@@ -474,6 +496,23 @@ test("header keeps four actions with expand demoted, continue primary, and statu
 
     fireEvent.click(view.getByTestId("floating-agent-expand-btn"));
     assert.ok(view.getByTestId("floating-agent-dialog").className.includes("w-[520px]"));
+
+    view.rerender(
+      React.createElement(FloatingAgentDialog, {
+        ...baseProps(),
+        insarContext: makeSnapshot({ mintpyReady: false, mintpyVersion: null }),
+        quickPrompts: ["Check baseline"],
+        agentBridgeOverride: recorder.bridge,
+        onOpenFullAgent: () => {},
+      }),
+    );
+    await waitFor(() => {
+      assert.equal(view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"), "warning");
+      assert.ok(
+        view.getByTestId("floating-agent-quick-prompt-0").textContent?.includes("检查当前步骤缺失的就绪条件"),
+        "MintPy not ready must trigger the readiness prompt",
+      );
+    });
 
     view.rerender(
       React.createElement(FloatingAgentDialog, {

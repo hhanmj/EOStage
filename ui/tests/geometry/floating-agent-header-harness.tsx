@@ -2,6 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { I18nProvider } from "@/i18n";
 import { FloatingAgentDialog } from "@/components/desktop/FloatingAgentDialog";
+import { buildInsarLiveContextSnapshot } from "@/lib/insarLiveContext";
 import "@/index.css";
 
 const params = new URLSearchParams(window.location.search);
@@ -23,12 +24,19 @@ createRoot(document.getElementById("root")!).render(
       <FloatingAgentDialog
         moduleTitle={params.get("title") ?? "InSAR Companion"}
         contextBadge="04 · MintPy"
-        insarContext={{
-          schema_version: 3,
-          captured_at: "2026-03-01T00:00:00Z",
-          workflow: { stage: "pairing" },
-          readiness: { ready: true },
-        }}
+        insarContext={buildInsarLiveContextSnapshot({
+          capturedAt: "2026-03-01T00:00:00Z",
+          activeModule: "04",
+          stageLabel: "MintPy inversion",
+          earthdataReady: true,
+          earthdataStatus: "ready",
+          mintpyReady: true,
+          mintpyVersion: "mintpy-1.5",
+          sceneCount: 8,
+          pairCount: 14,
+          stackReady: true,
+          recentErrors: [],
+        })}
         quickPrompts={["Check"]}
         open
         hideTrigger

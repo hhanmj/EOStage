@@ -127,6 +127,7 @@ export interface InsarLiveContextInput {
   completedSteps?: readonly string[];
   resultMetrics?: Readonly<Record<string, unknown>> | null;
 
+  /** Newest first; the builder keeps the first three for the wire snapshot. */
   recentErrors?: readonly InsarRecentErrorInput[];
 }
 
@@ -481,9 +482,10 @@ function buildResultMetrics(
 
 /**
  * Encodes each structured diagnostic into one bounded string for the wire
- * `recent_errors: string[]` field. Identity (`module`, `error_code`,
- * `occurred_at`) is preserved; an unknown time stays `unknown` and never
- * borrows the snapshot's `captured_at`.
+ * `recent_errors: string[]` field. Input is newest first and the first three
+ * are retained, so consumers can treat index 0 as the latest issue. Identity
+ * (`module`, `error_code`, `occurred_at`) is preserved; an unknown time stays
+ * `unknown` and never borrows the snapshot's `captured_at`.
  */
 function buildRecentErrors(
   errors: readonly InsarRecentErrorInput[] | undefined,

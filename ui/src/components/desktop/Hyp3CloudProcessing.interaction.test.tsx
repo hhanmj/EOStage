@@ -25,6 +25,7 @@ import {
 import { InsarProcessingPage } from "./InsarProcessingPage";
 import { InsarBaselineNetworkChart } from "./InsarBaselineNetworkChart";
 import { buildInsarBaselineNetwork } from "@/lib/insarBaselinePlot";
+import type { AgentInsarLiveContextSnapshot } from "@/lib/insarLiveContext";
 import { extractHyp3CandidateFromScene } from "@/shell/api/hyp3";
 import { Hyp3JobsPanel } from "./Hyp3JobsPanel";
 
@@ -2528,6 +2529,16 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
       jobs: [],
       active_downloads: [],
     }),
+    refreshAccountAndCosts: async () => ({
+      user: { user_id: "v2-user", credits_per_month: 8000, remaining_credits: 5000 },
+      costs: {
+        rtc_gamma_by_resolution: { "30": 5, "20": 15, "10": 60 },
+        insar_gamma_by_looks: { "20x4": 10, "10x2": 15 },
+        insar_isce_burst_cost: 1,
+        insar_isce_multi_burst_by_looks: {},
+      },
+      costs_from_server: true,
+    }),
   });
 
   setIfgManifestTestAdapterForTests({
@@ -2641,6 +2652,18 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
       React.createElement(InsarProcessingPage, {
         scenes: [],
         onOpenAccountSettings: () => {},
+        floatingAgentBridgeOverride: {
+          channelsGet: async () => [{
+            id: "integration-openai",
+            display_name: "Integration",
+            protocol: "openai_chat_completions",
+            base_url: "https://example.invalid/v1",
+            model: "integration-model",
+            models: [{ id: "integration-model", input_types: ["text"], reasoning_levels: [] }],
+            key_ready: true,
+            is_default: true,
+          }],
+        },
         inspectExternalGisOverride: async () => ({
           installed: true,
           conda_environments: [
@@ -2694,6 +2717,18 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
       assert.ok(view.getByTestId("insar-pipeline-step-load_data") !== null);
       assert.ok(view.getByTestId("insar-pipeline-step-invert_network") !== null);
     });
+
+    // Page -> real production snapshot -> Floating must agree that both
+    // Earthdata and MintPy are ready (the snapshot has no synthetic `ready`).
+    fireEvent.click(view.getByTestId("floating-agent-trigger"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("floating-agent-model-pill") !== null);
+      assert.equal(
+        view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"),
+        "ready",
+      );
+    });
+    fireEvent.click(view.getByTestId("floating-agent-trigger"));
 
     // 5. Running MintPy completes and auto-transitions cleanly to full-width Step 05
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
@@ -2948,6 +2983,171 @@ test("Hyp3JobsPanel does not loop getState when parent callbacks change identity
     void view;
   } finally {
     setHyp3TestAdapter(null);
+    cleanup();
+  }
+});
+
+test("page keeps newest-first real error identities and forwards production readiness to Floating", async () => {
+  let accountCalls = 0;
+  let failManifest = false;
+  const issuedAccountErrors: Array<{ code: string; message: string }> = [];
+  const sentContexts: AgentInsarLiveContextSnapshot[] = [];
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+      jobs: [],
+      active_downloads: [],
+    }),
+    refreshAccountAndCosts: async () => {
+      accountCalls += 1;
+      const code = `HYP3_ACCOUNT_${accountCalls}`;
+      const message = `account failure ${accountCalls}`;
+      issuedAccountErrors.push({ code, message });
+      throw Object.assign(new Error(message), { code });
+    },
+  });
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => {
+      if (failManifest) {
+        throw Object.assign(new Error("ISCE manifest rejected"), {
+          code: "ISCE_MANIFEST_INVALID",
+        });
+      }
+      return {
+        manifest_path: "/tmp/ifg_product_manifest.v1.json",
+        reconciled_hyp3_count: 0,
+        stacks: [],
+      };
+    },
+  });
+
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        onOpenAccountSettings: () => {},
+        inspectExternalGisOverride: async () => ({
+          installed: true,
+          conda_environments: [
+            { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+          ],
+        }),
+        floatingAgentBridgeOverride: {
+          channelsGet: async () => [{
+            id: "errors-openai",
+            display_name: "Errors",
+            protocol: "openai_chat_completions",
+            base_url: "https://example.invalid/v1",
+            model: "errors-model",
+            models: [{ id: "errors-model", input_types: ["text"], reasoning_levels: [] }],
+            key_ready: true,
+            is_default: true,
+          }],
+          disabledItemsGet: async () => ({
+            disabled_providers: [],
+            disabled_models: [],
+            disabled_skills: [],
+          }),
+          sessionsList: async () => [],
+          sessionsCreate: async () => ({ session_id: "errors-session", ephemeral: true }) as never,
+          send: async (_sessionId, _text, context) => {
+            const insarContext = context?.insar_context;
+            assert.ok(insarContext);
+            sentContexts.push(insarContext);
+            return `errors-run-${sentContexts.length}`;
+          },
+          streamPoll: async (_sessionId, cursor) => ({
+            cursor: cursor + 1,
+            events: [{
+              seq: cursor + 1,
+              kind: "conclusion",
+              payload: { run_id: `errors-run-${sentContexts.length}`, text: "ok", claims: [] },
+            }],
+          }),
+          runCancel: async () => true,
+        },
+      }),
+    );
+
+    const waitForAccountError = async (index: number) => {
+      await waitFor(() => {
+        assert.ok(issuedAccountErrors[index]);
+        assert.ok(view.queryByText(issuedAccountErrors[index].message));
+      });
+    };
+    const captureContext = async () => {
+      const before = sentContexts.length;
+      fireEvent.change(view.getByTestId("floating-agent-input"), {
+        target: { value: "诊断当前错误" },
+      });
+      fireEvent.click(view.getByTestId("floating-agent-send-btn"));
+      await waitFor(() => assert.equal(sentContexts.length, before + 1));
+      await waitFor(() =>
+        assert.equal((view.getByTestId("floating-agent-send-btn") as HTMLButtonElement).disabled, false),
+      );
+      return sentContexts[sentContexts.length - 1];
+    };
+
+    await waitForAccountError(0);
+    fireEvent.click(view.getByTestId("floating-agent-trigger"));
+    await waitFor(() => assert.ok(view.queryByTestId("floating-agent-model-pill")));
+    const firstContext = await captureContext();
+    const firstError = firstContext.recent_errors?.[0];
+    assert.ok(firstError?.includes("[01/HYP3_ACCOUNT_1]"));
+    assert.equal(firstContext.readiness?.earthdata_ready, true);
+    assert.equal(firstContext.readiness?.mintpy_ready, false);
+    assert.equal(view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"), "warning");
+
+    let retainedFirstError: string | undefined;
+    for (let index = 1; index < 4; index += 1) {
+      fireEvent.click(view.getByTestId("insar-module-03-btn"));
+      await waitFor(() => assert.ok(view.queryByTestId("insar-module-03-view")));
+      fireEvent.click(view.getByTestId("insar-compose-subview-plan"));
+      await waitForAccountError(index);
+      if (index === 1) {
+        const secondContext = await captureContext();
+        retainedFirstError = secondContext.recent_errors?.[1];
+      }
+    }
+
+    const newestContext = await captureContext();
+    const newestExpected = issuedAccountErrors.slice(-3).reverse();
+    assert.equal(newestContext.recent_errors?.length, 3);
+    newestExpected.forEach((error, index) => {
+      assert.ok(newestContext.recent_errors?.[index]?.startsWith(`[01/${error.code}] `));
+      assert.ok(newestContext.recent_errors?.[index]?.includes(error.message));
+    });
+    assert.equal(
+      newestContext.recent_errors?.find((entry) => entry.includes("account failure 1")),
+      undefined,
+      "the oldest error is evicted",
+    );
+    assert.equal(
+      view.getByTestId("floating-agent-status-capsule").textContent?.includes(
+        issuedAccountErrors[issuedAccountErrors.length - 1].message,
+      ),
+      true,
+      "Floating labels the truly latest error",
+    );
+
+    failManifest = true;
+    fireEvent.click(view.getByTestId("insar-module-03-btn"));
+    await waitFor(() => assert.ok(view.queryByText("ISCE manifest rejected")));
+    const isceContext = await captureContext();
+    assert.ok(isceContext.recent_errors?.[0]?.startsWith("[03/ISCE_MANIFEST_INVALID] "));
+    assert.ok(isceContext.recent_errors?.[0]?.includes("ISCE manifest rejected"));
+    assert.equal(isceContext.readiness?.earthdata_ready, true);
+    assert.equal(isceContext.readiness?.mintpy_ready, true);
+    assert.equal(isceContext.readiness?.ready, undefined, "production readiness has no synthetic ready flag");
+    assert.equal(view.getByTestId("floating-agent-status-capsule").getAttribute("data-tone"), "warning");
+
+    // Switching steps never mutates the first diagnostic's captured identity.
+    assert.equal(retainedFirstError, firstError);
+    assert.equal(newestContext.recent_errors?.[0], isceContext.recent_errors?.[1]);
+  } finally {
+    setHyp3TestAdapter(null);
+    setIfgManifestTestAdapterForTests(null);
     cleanup();
   }
 });

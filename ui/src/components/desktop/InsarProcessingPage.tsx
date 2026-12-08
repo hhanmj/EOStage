@@ -91,6 +91,7 @@ import {
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
 import {
   buildInsarLiveContextSnapshot,
+  INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS,
   type InsarRecentErrorInput,
 } from "@/lib/insarLiveContext";
 
@@ -1483,14 +1484,14 @@ export function InsarProcessingPage({
       seenInsarErrorKeys.current.add(key);
       setInsarErrorLog((prev) =>
         [
-          ...prev,
           {
             module: activeModuleRef.current,
             errorCode,
             message,
             occurredAt: new Date().toISOString(),
           },
-        ].slice(-8),
+          ...prev,
+        ].slice(0, INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS),
       );
     },
     [],

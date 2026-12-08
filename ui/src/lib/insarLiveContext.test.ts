@@ -234,13 +234,18 @@ test("trims each recent error summary to <=240 chars and keeps at most 3", () =>
   const errors: InsarRecentErrorInput[] = Array.from({ length: 5 }, (_, i) => ({
     module: "03",
     errorCode: `E${i}`,
-    message: longMessage,
+    message: `${i === 4 ? "newest" : "old"} ${i} ${longMessage}`,
     occurredAt: CAPTURED_AT,
-  }));
+  })).reverse();
   const snapshot = buildInsarLiveContextSnapshot(baseInput({ recentErrors: errors }));
 
   assert.ok(snapshot.recent_errors);
   assert.equal(snapshot.recent_errors.length, INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS);
+  assert.deepEqual(
+    snapshot.recent_errors.map((entry) => entry.slice(0, 8)),
+    ["[03/E4] ", "[03/E3] ", "[03/E2] "],
+    "recent_errors must be newest-first so the first entry is the latest issue",
+  );
   for (const entry of snapshot.recent_errors) {
     assert.equal(typeof entry, "string");
     assert.ok(

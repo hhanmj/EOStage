@@ -26,6 +26,7 @@ import {
 import { formatBytes } from "@/shell/api/rowProjection";
 import {
   extractHyp3ErrorMessage,
+  extractInsarErrorCode,
   hyp3OpenOutputDir,
   hyp3PrepareMintpyWorkspace,
   type Hyp3Deployment,
@@ -231,6 +232,7 @@ export function InsarInversionTab({
   const [usingBridgeFallback, setUsingBridgeFallback] = useState<boolean>(false);
   const [loadingManifest, setLoadingManifest] = useState<boolean>(false);
   const [manifestError, setManifestError] = useState<string | null>(null);
+  const [manifestErrorCode, setManifestErrorCode] = useState<string | null>(null);
   const [importPanelOpen, setImportPanelOpen] = useState<boolean>(false);
   const [importDirText, setImportDirText] = useState<string>("");
   const [importingLocal, setImportingLocal] = useState<boolean>(false);
@@ -250,12 +252,14 @@ export function InsarInversionTab({
   const [preparingWorkspace, setPreparingWorkspace] = useState<boolean>(false);
   const [workspaceResult, setWorkspaceResult] = useState<WorkspaceSummaryView | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [workspaceErrorCode, setWorkspaceErrorCode] = useState<string | null>(null);
 
   // Full MintPy pipeline + result interactive state
   const [runningPipeline, setRunningPipeline] = useState<boolean>(false);
   const [activePipelineWs, setActivePipelineWs] = useState<string>("");
   const [pipelineStatus, setPipelineStatus] = useState<InsarPipelineRunStatus | null>(null);
   const [pipelineError, setPipelineError] = useState<string | null>(null);
+  const [pipelineErrorCode, setPipelineErrorCode] = useState<string | null>(null);
   const [pipelinePrescription, setPipelinePrescription] = useState<InsarErrorPrescription | null>(null);
   const [overviewData, setOverviewData] = useState<MintpyOverviewData | null>(null);
   const [pixelData, setPixelData] = useState<MintpyPixelData | null>(null);
@@ -321,11 +325,13 @@ export function InsarInversionTab({
     setUsingBridgeFallback(false);
     setLoadingManifest(true);
     setManifestError(null);
+    setManifestErrorCode(null);
     try {
       const resp = await ifgManifestList();
       setManifestStacks(resp.stacks);
       setHasLoadedManifestOnce(true);
     } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
       setManifestError(extractHyp3ErrorMessage(err));
     } finally {
       setLoadingManifest(false);
@@ -357,6 +363,7 @@ export function InsarInversionTab({
     setWorkspaceDir("");
     setWorkspaceResult(null);
     setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
     if (!runningPipeline) {
       setActivePipelineWs("");
     }
@@ -485,7 +492,15 @@ export function InsarInversionTab({
       hasResults: Boolean(overviewData && activePipelineWs),
       resultMeta: resultMetaText,
       activeError: pipelinePrescription?.summary ?? pipelineError ?? manifestError ?? workspaceError ?? null,
-      activeErrorCode: pipelinePrescription?.code ?? null,
+      activeErrorCode:
+        pipelinePrescription?.code ??
+        (pipelineError
+          ? pipelineErrorCode
+          : manifestError
+            ? manifestErrorCode
+            : workspaceError
+              ? workspaceErrorCode
+              : null),
       stackReady: activeStackReady,
       epochCount: activeStackEpochCount,
       pairCount: activeStackPairCount,
@@ -504,10 +519,13 @@ export function InsarInversionTab({
     activeStackReady,
     hasMintpy,
     manifestError,
+    manifestErrorCode,
     manifestStacks.length,
     onRuntimeStatusChange,
     overviewData,
     pipelineError,
+    pipelineErrorCode,
+    pipelinePrescription?.code,
     pipelinePrescription?.summary,
     pipelineStatus?.current_step,
     pipelineStatus?.stages,
@@ -517,6 +535,7 @@ export function InsarInversionTab({
     runningPipeline,
     t,
     workspaceError,
+    workspaceErrorCode,
   ]);
 
   const importFolderPath = async (rawPath: string) => {
@@ -524,6 +543,7 @@ export function InsarInversionTab({
     if (!trimmed) return;
     setImportingLocal(true);
     setManifestError(null);
+    setManifestErrorCode(null);
     try {
       const summary = await ifgManifestImportLocalDir({
         dir_path: trimmed,
@@ -545,6 +565,7 @@ export function InsarInversionTab({
         }),
       });
     } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
       setManifestError(extractHyp3ErrorMessage(err));
     } finally {
       setImportingLocal(false);
@@ -562,6 +583,7 @@ export function InsarInversionTab({
   const handleVerifyStack = async (stack: IfgStackSummary) => {
     setVerifyingStackId(stack.stack_id);
     setManifestError(null);
+    setManifestErrorCode(null);
     try {
       const updated = await ifgManifestVerifyStack({
         stack_id: stack.stack_id,
@@ -576,6 +598,7 @@ export function InsarInversionTab({
         text: t("panels.hyp3.manifestVerifyDone", { name: updated.name }),
       });
     } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
       setManifestError(extractHyp3ErrorMessage(err));
     } finally {
       setVerifyingStackId(null);
@@ -585,6 +608,7 @@ export function InsarInversionTab({
   const handleRemoveStack = async (stack: IfgStackSummary) => {
     setRemovingStackId(stack.stack_id);
     setManifestError(null);
+    setManifestErrorCode(null);
     try {
       await ifgManifestRemoveStack(stack.stack_id);
       setManifestStacks((prev) => prev.filter((s) => s.stack_id !== stack.stack_id));
@@ -593,6 +617,7 @@ export function InsarInversionTab({
         text: t("panels.hyp3.manifestRemoveDone", { name: stack.name }),
       });
     } catch (err) {
+      setManifestErrorCode(extractInsarErrorCode(err));
       setManifestError(extractHyp3ErrorMessage(err));
     } finally {
       setRemovingStackId(null);
@@ -658,6 +683,7 @@ export function InsarInversionTab({
     if (!activeStack) return;
     setPreparingWorkspace(true);
     setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
     try {
       const res = await prepareActiveStackWorkspace();
       setWorkspaceResult(res);
@@ -668,6 +694,7 @@ export function InsarInversionTab({
         }),
       });
     } catch (err) {
+      setWorkspaceErrorCode(extractInsarErrorCode(err));
       setWorkspaceError(extractHyp3ErrorMessage(err));
     } finally {
       setPreparingWorkspace(false);
@@ -693,6 +720,7 @@ export function InsarInversionTab({
         });
         setPixelData(px as unknown as MintpyPixelData);
       } catch (err) {
+        setPipelineErrorCode(extractInsarErrorCode(err));
         setPipelineError(extractHyp3ErrorMessage(err));
       } finally {
         setQueryingPixel(false);
@@ -717,6 +745,7 @@ export function InsarInversionTab({
         }
         setPixelData(px);
       } catch (err) {
+        setPipelineErrorCode(extractInsarErrorCode(err));
         setPipelineError(extractHyp3ErrorMessage(err));
       } finally {
         setQueryingPixel(false);
@@ -730,6 +759,7 @@ export function InsarInversionTab({
 
     setRunningPipeline(true);
     setPipelineError(null);
+    setPipelineErrorCode(null);
     setPipelinePrescription(null);
     setOverviewData(null);
     setPixelData(null);
@@ -850,6 +880,7 @@ export function InsarInversionTab({
       selectSubStep("05");
     } catch (err) {
       if (!mountedRef.current) return;
+      setPipelineErrorCode(extractInsarErrorCode(err));
       setPipelineError(extractHyp3ErrorMessage(err));
       if (targetWsDir) {
         try {
@@ -884,6 +915,7 @@ export function InsarInversionTab({
     if (!activePipelineWs) return;
     setApplyingCorrections(true);
     setPipelineError(null);
+    setPipelineErrorCode(null);
     try {
       const tempCohNum = Number.parseFloat(tempCohText.trim());
       const corrRes = (await insarMintpyApplyCorrections({
@@ -909,6 +941,7 @@ export function InsarInversionTab({
         await loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col);
       }
     } catch (err) {
+      setPipelineErrorCode(extractInsarErrorCode(err));
       setPipelineError(extractHyp3ErrorMessage(err));
     } finally {
       setApplyingCorrections(false);
@@ -919,6 +952,7 @@ export function InsarInversionTab({
     if (!overviewData?.dates || overviewData.dates.length === 0) return;
     setCheckingWeather(true);
     setPipelineError(null);
+    setPipelineErrorCode(null);
     try {
       let lat = pixelData?.status === "ok" ? pixelData.lat : undefined;
       let lon = pixelData?.status === "ok" ? pixelData.lon : undefined;
@@ -940,6 +974,7 @@ export function InsarInversionTab({
       });
       setWeatherReport(report);
     } catch (err) {
+      setPipelineErrorCode(extractInsarErrorCode(err));
       setPipelineError(extractHyp3ErrorMessage(err));
     } finally {
       setCheckingWeather(false);
@@ -952,6 +987,7 @@ export function InsarInversionTab({
     if (!activePipelineWs) return;
     setExportingFormat(fmt);
     setPipelineError(null);
+    setPipelineErrorCode(null);
     const extMap = {
       geotiff: "velocity.tif",
       gpkg: "velocity.gpkg",
@@ -984,6 +1020,7 @@ export function InsarInversionTab({
         }),
       });
     } catch (err) {
+      setPipelineErrorCode(extractInsarErrorCode(err));
       setPipelineError(extractHyp3ErrorMessage(err));
     } finally {
       setExportingFormat(null);
@@ -994,6 +1031,7 @@ export function InsarInversionTab({
     const dir = workspaceResult?.workspace_dir || activePipelineWs;
     if (!dir) return;
     setWorkspaceError(null);
+    setWorkspaceErrorCode(null);
     try {
       if (usingBridgeFallback && !hasIfgManifestTestAdapterForTests()) {
         await hyp3OpenOutputDir(deployment, null, dir);
@@ -1004,6 +1042,7 @@ export function InsarInversionTab({
         });
       }
     } catch (err) {
+      setWorkspaceErrorCode(extractInsarErrorCode(err));
       setWorkspaceError(extractHyp3ErrorMessage(err));
     }
   };

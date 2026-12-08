@@ -179,11 +179,16 @@ test("FloatingAgentDialog guards CJK IME Enter composition and forwards structur
   };
 
   const snapshot = {
-    schema_version: 3,
+    schema_version: 1,
     captured_at: "2026-03-01T00:00:00Z",
-    workflow: { stage: "pairing" },
-    readiness: { ready: true },
-    staged: { scenes: 8, pairs: 14 },
+    workflow: { active_module: "01", stage: "pairing_submission", stage_label: "Pairing" },
+    readiness: {
+      earthdata_ready: true,
+      earthdata_status: "ready",
+      mintpy_ready: true,
+      mintpy_version: "mintpy-1.5",
+    },
+    staged: { scene_count: 8, pair_count: 14, multi_burst_pair_count: 0, sample_pairs: [] },
   };
 
   const view = render(
