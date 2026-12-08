@@ -412,6 +412,7 @@ export type TaskOverviewOperation = {
   input_path: string | null;
   source_vertical_datum: string | null;
   convert: boolean | null;
+  bbox?: [number, number, number, number, ...number[]] | null;
 };
 
 export type TaskOverviewTask = {

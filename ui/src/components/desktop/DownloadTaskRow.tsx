@@ -39,7 +39,7 @@ import {
   type OrbitRowAction,
 } from "../../shell/api/orbitChildRows.ts";
 import { orbitItemAction } from "../../shell/api/orbitItemAction.ts";
-import { pauseReasonLine, taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
+import { pauseReasonLine, taskBboxCenter, taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
 import {
   lookupSceneItemSubsetEstimate,
   lookupSubsetSizeEstimate,
@@ -72,7 +72,7 @@ import {
 } from "./downloadFilterLogic.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
-import { RasterPixelProbePanel } from "./RasterPixelProbePanel.tsx";
+import { CompletedTaskRasterProbe } from "./CompletedTaskRasterProbe.tsx";
 import { exportDownloadFolderCatalogFiles } from "../../lib/downloadFolderCatalog.ts";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
 
@@ -1073,26 +1073,12 @@ export function DownloadTaskRow({
             task.status === "completed" &&
             outputDir !== null &&
             !String(task.category).includes("orbit") && (() => {
-              const taskBbox = (task as { bbox?: [number, number, number, number] }).bbox;
-              const defaultLon =
-                Array.isArray(taskBbox) &&
-                taskBbox.length === 4 &&
-                Number.isFinite(taskBbox[0]) &&
-                Number.isFinite(taskBbox[2])
-                  ? (taskBbox[0] + taskBbox[2]) * 0.5
-                  : null;
-              const defaultLat =
-                Array.isArray(taskBbox) &&
-                taskBbox.length === 4 &&
-                Number.isFinite(taskBbox[1]) &&
-                Number.isFinite(taskBbox[3])
-                  ? (taskBbox[1] + taskBbox[3]) * 0.5
-                  : null;
+              const center = taskBboxCenter(task.bbox);
               return (
-                <RasterPixelProbePanel
+                <CompletedTaskRasterProbe
                   sourcePath={outputDir}
-                  defaultLon={defaultLon}
-                  defaultLat={defaultLat}
+                  defaultLon={center?.lon ?? null}
+                  defaultLat={center?.lat ?? null}
                 />
               );
             })()}

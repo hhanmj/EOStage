@@ -11282,6 +11282,26 @@ export async function inspectGisRasterSource(source: string): Promise<Json | nul
   return null;
 }
 
+export interface RasterPixelProbeSourceAvailability {
+  ok: boolean;
+  available: boolean;
+  source_path: string | null;
+  reason_code: string | null;
+  reason: string | null;
+}
+
+export async function inspectGisRasterProbeSource(
+  source: string,
+): Promise<RasterPixelProbeSourceAvailability | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof bridge.application.gisRasterProbeSource === "function") {
+      return (await bridge.application.gisRasterProbeSource({ source })) as RasterPixelProbeSourceAvailability;
+    }
+  }
+  return null;
+}
+
 export interface RasterPixelProbeBandValue {
   band: number;
   name: string;

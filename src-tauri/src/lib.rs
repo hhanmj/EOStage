@@ -2366,6 +2366,7 @@ fn run_desktop_with_application_service(
             commands::get_cache_summary,
             commands::clear_disposable_caches,
             commands::application_gis_raster_inspect,
+            commands::application_gis_raster_probe_source,
             commands::application_gis_raster_pixel_probe,
             commands::application_gis_raster_process,
             commands::application_gis_vector_process,

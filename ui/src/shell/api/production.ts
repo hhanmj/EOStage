@@ -371,6 +371,9 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     ...(summary.operation?.source_provider
       ? { data_channel: summary.operation.source_provider }
       : {}),
+    ...(summary.operation?.bbox?.length === 4
+      ? { bbox: summary.operation.bbox as [number, number, number, number] }
+      : {}),
     speed_formatted: summary.bytes_per_second ? `${formatBytes(summary.bytes_per_second)}/s` : undefined,
     items_count: summary.selected_count,
     ...(isExpandedAssetBatch ? { items_unit: "files" as const } : {}),

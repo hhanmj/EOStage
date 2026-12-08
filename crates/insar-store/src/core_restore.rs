@@ -285,7 +285,7 @@ struct StoreNisarSubsetScienceCheckpointAnchorRecordV2 {
     record_sha256: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StoreTaskOperationSummary {
     pub operation_id: String,
     pub kind: String,
@@ -300,6 +300,9 @@ pub struct StoreTaskOperationSummary {
     pub source_vertical_datum: Option<String>,
     #[serde(default)]
     pub convert: Option<bool>,
+    /// Frozen WGS84 task bounds [west, south, east, north], when retained.
+    #[serde(default)]
+    pub bbox: Option<Vec<f64>>,
 }
 
 /// Exact product-owned identity required to resolve a formal DEM preparation
@@ -1091,7 +1094,11 @@ impl TaskStore {
                         THEN 'AUX_POEORB'
                         ELSE NULL
                     END AS auxiliary_kind,
-                    json_extract(s.snapshot_json, '$.operation.payload.source_task_id') AS source_task_id
+                    json_extract(s.snapshot_json, '$.operation.payload.source_task_id') AS source_task_id,
+                    json_extract(s.snapshot_json, '$.operation.payload.provider') AS source_provider,
+                    json_extract(s.snapshot_json, '$.operation.payload.bbox') AS operation_bbox,
+                    json_extract(s.snapshot_json, '$.operation.payload.aoi_bbox_wgs84') AS aoi_bbox_wgs84,
+                    json_extract(s.snapshot_json, '$.operation.payload.processing_windows') AS processing_windows
              FROM task_history_summary h
              LEFT JOIN task_snapshots s ON s.task_id = h.task_id
              LEFT JOIN task_runtime r ON r.task_id = h.task_id
@@ -2843,6 +2850,9 @@ fn history_summary_from_sql(
             && value.chars().count() <= 128
             && !value.chars().any(char::is_control)
     });
+    let source_provider: Option<String> = row.get(31)?;
+    let source_provider = source_provider.and_then(|value| bounded_task_dataset_id(&value));
+    let bbox = history_operation_bbox(row.get(32)?, row.get(33)?, row.get(34)?);
     let transfer_active_millis =
         u64::try_from(row.get::<_, i64>(25)?).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let operation = match (
@@ -2865,10 +2875,11 @@ fn history_summary_from_sql(
             phase,
             region_id,
             approved_worker_operation,
-            source_provider: None,
+            source_provider,
             input_path: None,
             source_vertical_datum: None,
             convert: None,
+            bbox,
         }),
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
@@ -3006,6 +3017,98 @@ fn task_operation_bool(
     operation
         .and_then(|operation| operation.payload.get(key))
         .and_then(Value::as_bool)
+}
+
+fn task_operation_bbox(
+    operation: Option<&insar_core::TaskOperationDescriptor>,
+) -> Option<Vec<f64>> {
+    let payload = operation.map(|operation| &operation.payload)?;
+    if let Some(value) = payload
+        .get("bbox")
+        .or_else(|| payload.get("aoi_bbox_wgs84"))
+    {
+        return task_operation_bbox_value(value);
+    }
+    task_operation_bbox_windows(payload.get("processing_windows"))
+}
+
+fn task_operation_bbox_value(value: &Value) -> Option<Vec<f64>> {
+    if let Some(array) = value.as_array() {
+        if array.len() != 4 {
+            return None;
+        }
+        let values = array
+            .iter()
+            .map(Value::as_f64)
+            .collect::<Option<Vec<_>>>()?;
+        return validate_task_operation_bbox(values);
+    }
+    let object = value.as_object()?;
+    let values = vec![
+        object.get("west")?.as_f64()?,
+        object.get("south")?.as_f64()?,
+        object.get("east")?.as_f64()?,
+        object.get("north")?.as_f64()?,
+    ];
+    validate_task_operation_bbox(values)
+}
+
+fn task_operation_bbox_windows(value: Option<&Value>) -> Option<Vec<f64>> {
+    let windows = value?.as_array()?;
+    if !(1..=2).contains(&windows.len()) {
+        return None;
+    }
+    let mut south = f64::INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    for window in windows {
+        let object = window.as_object()?;
+        south = south.min(object.get("south")?.as_f64()?);
+        north = north.max(object.get("north")?.as_f64()?);
+    }
+    let first = windows.first()?.as_object()?;
+    let last = windows.last()?.as_object()?;
+    validate_task_operation_bbox(vec![
+        first.get("west")?.as_f64()?,
+        south,
+        last.get("east")?.as_f64()?,
+        north,
+    ])
+}
+
+fn history_operation_bbox(
+    bbox_json: Option<String>,
+    aoi_bbox_json: Option<String>,
+    processing_windows_json: Option<String>,
+) -> Option<Vec<f64>> {
+    for raw in [bbox_json, aoi_bbox_json].into_iter().flatten() {
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            if let Some(bbox) = task_operation_bbox_value(&value) {
+                return Some(bbox);
+            }
+        }
+    }
+    let raw = processing_windows_json?;
+    let value = serde_json::from_str::<Value>(&raw).ok()?;
+    task_operation_bbox_windows(Some(&value))
+}
+
+fn validate_task_operation_bbox(values: Vec<f64>) -> Option<Vec<f64>> {
+    let [west, south, east, north] = values.as_slice() else {
+        return None;
+    };
+    if ![west, south, east, north]
+        .iter()
+        .all(|value| value.is_finite())
+        || !(-180.0..=180.0).contains(west)
+        || !(-180.0..=180.0).contains(east)
+        || !(-90.0..=90.0).contains(south)
+        || !(-90.0..=90.0).contains(north)
+        || south >= north
+        || west == east
+    {
+        return None;
+    }
+    Some(values)
 }
 
 fn task_dataset_id_with_operation(
@@ -3425,6 +3528,7 @@ fn compatible_summary(
     let source_vertical_datum =
         task_operation_text(operation.as_ref(), "source_vertical_datum", 128);
     let convert = task_operation_bool(operation.as_ref(), "convert");
+    let bbox = task_operation_bbox(operation.as_ref());
     // Orbit scheduled-fetch S4 (plan B): the companion-orbit operation
     // payload already persists `source_task_id`; it is only projected here.
     // The auxiliary kind is derived from the frozen worker identity, never
@@ -3483,6 +3587,7 @@ fn compatible_summary(
             input_path,
             source_vertical_datum,
             convert,
+            bbox,
         }),
         source_task_id,
         auxiliary_kind,

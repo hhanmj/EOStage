@@ -59,6 +59,18 @@ function expectNullableNumber(v: unknown, field: string): number | null {
   return v;
 }
 
+function parseTaskOverviewBbox(raw: unknown): [number, number, number, number] | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw) || raw.length !== 4 || !raw.every((value) => typeof value === "number" && Number.isFinite(value))) {
+    throw new Error("TASK_OVERVIEW_INVALID: operation.bbox must contain four finite numbers");
+  }
+  const [west, south, east, north] = raw as [number, number, number, number];
+  if (west < -180 || west > 180 || east < -180 || east > 180 || south < -90 || south > 90 || north < -90 || north > 90 || south >= north || west === east) {
+    throw new Error("TASK_OVERVIEW_INVALID: operation.bbox is out of range");
+  }
+  return [west, south, east, north];
+}
+
 function parseTaskOverviewOperation(raw: unknown): StoreTaskSummary["operation"] {
   if (raw === undefined || raw === null) return null;
   if (!isObject(raw)) {
@@ -87,6 +99,7 @@ function parseTaskOverviewOperation(raw: unknown): StoreTaskSummary["operation"]
           : (() => {
               throw new Error("TASK_OVERVIEW_INVALID: operation.convert must be boolean or null");
             })(),
+    bbox: parseTaskOverviewBbox(raw.bbox),
   };
 }
 

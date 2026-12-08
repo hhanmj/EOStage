@@ -287,6 +287,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "get_cache_summary",
         "clear_disposable_caches",
         "application_gis_raster_inspect",
+        "application_gis_raster_probe_source",
         "application_gis_raster_pixel_probe",
         "application_gis_raster_process",
         "application_gis_vector_process",

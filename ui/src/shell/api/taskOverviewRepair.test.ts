@@ -20,6 +20,7 @@ function summary(overrides: Record<string, unknown> = {}) {
       region_id: "region-1", approved_worker_operation: "dem_download",
       source_provider: "COPERNICUS_AWS", input_path: null,
       source_vertical_datum: "EGM2008", convert: false,
+      bbox: [116.5, 31.25, 117.75, 32.25],
     },
     ...overrides,
   };
@@ -46,6 +47,7 @@ test("strict overview parsing preserves the frozen operation source provider", (
   const parsed = parseStoreTaskSummary(summary());
   assert.equal(parsed.operation?.source_provider, "COPERNICUS_AWS");
   assert.equal(mapStoreTaskSummaryToApplicationTask(parsed).data_channel, "COPERNICUS_AWS");
+  assert.deepEqual(mapStoreTaskSummaryToApplicationTask(parsed).bbox, [116.5, 31.25, 117.75, 32.25]);
 });
 
 test("standalone DEM operation keeps DEM category when dataset id is absent", () => {
@@ -57,6 +59,14 @@ test("strict operation parsing rejects non-string provider metadata", () => {
   const raw = summary();
   (raw.operation as Record<string, unknown>).source_provider = 123;
   assert.throws(() => parseStoreTaskSummary(raw), /operation.source_provider/);
+});
+
+test("old operation payloads remain readable without bbox", () => {
+  const raw = summary();
+  delete (raw.operation as Record<string, unknown>).bbox;
+  const parsed = parseStoreTaskSummary(raw);
+  assert.equal(parsed.operation?.bbox, null);
+  assert.equal(mapStoreTaskSummaryToApplicationTask(parsed).bbox, undefined);
 });
 
 test("absent operation remains unknown rather than borrowing compat.dem", () => {

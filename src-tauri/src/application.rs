@@ -338,7 +338,13 @@ impl insar_application_service::DemOperationPort for NativeGisOperationPort {
     ) -> Result<serde_json::Value, String> {
         let engine = self.snapshot_engine();
         if operation == "dem_download" {
-            native_dem_download_with_progress(&engine, &payload, interrupted, progress)
+            native_dem_download_with_progress(
+                &engine,
+                self.store_path.as_deref(),
+                &payload,
+                interrupted,
+                progress,
+            )
         } else if operation == "optical_derived_execute" {
             native_optical_derived_execute(
                 &engine,
@@ -366,7 +372,7 @@ impl insar_application_service::DemOperationPort for NativeGisOperationPort {
                     .map_err(|error| format!("{}: {}", error.code().as_str(), error))
             }
             "dem_prepare_sarscape" => native_dem_plan(&payload),
-            "dem_download" => native_dem_download(&engine, &payload),
+            "dem_download" => native_dem_download(&engine, self.store_path.as_deref(), &payload),
             "dem_finalize_windows" => native_dem_finalize_windows(&engine, &payload),
             "dem_convert" => native_dem_convert(&engine, &payload),
             "optical_derived_execute" => native_optical_derived_execute(
@@ -596,15 +602,32 @@ fn cleanup_native_dem_window_staging(staging_root: &Path, inputs: &[PathBuf]) ->
     })
 }
 
+fn current_dem_proxy_policy(
+    store_path: Option<&Path>,
+    payload: &serde_json::Value,
+) -> Option<insar_core::ProxyPolicy> {
+    if payload
+        .get("proxy_policy")
+        .and_then(serde_json::Value::as_str)
+        != Some("product_owned")
+    {
+        return None;
+    }
+    store_path
+        .map(|path| insar_application_service::read_network_policy_for_store_path(path).route())
+}
+
 fn native_dem_download(
     engine: &LazyNativeGisEngine,
+    store_path: Option<&Path>,
     payload: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    native_dem_download_with_progress(engine, payload, &|| false, &mut |_| {})
+    native_dem_download_with_progress(engine, store_path, payload, &|| false, &mut |_| {})
 }
 
 fn native_dem_download_with_progress(
     engine: &LazyNativeGisEngine,
+    store_path: Option<&Path>,
     payload: &serde_json::Value,
     interrupted: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
@@ -673,6 +696,7 @@ fn native_dem_download_with_progress(
             native_dem_download_sources(&dataset, &provider, bbox)?
         }
     };
+    let current_proxy_policy = current_dem_proxy_policy(store_path, payload);
     let proxy_enabled = payload
         .get("proxy_enabled")
         .and_then(serde_json::Value::as_bool)
@@ -685,7 +709,12 @@ fn native_dem_download_with_progress(
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent(format!("EOStage/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(120));
-    if !proxy_enabled {
+    if let Some(policy) = current_proxy_policy {
+        // Product-owned tasks read the saved route once at execution start.
+        // The resulting client and every socket it opens remain pinned.
+        builder = insar_provider::network_proxy::blocking_builder_with_proxy(builder, policy);
+    } else if !proxy_enabled {
+        // Legacy frozen snapshots retain their recorded route.
         // Explicit Direct mode bypasses any ambient system proxy.
         builder = builder.no_proxy();
     } else if !proxy_url.is_empty() {
@@ -5206,6 +5235,7 @@ mod tests {
         let engine = LazyNativeGisEngine::unavailable();
         let error = super::native_dem_download_with_progress(
             &engine,
+            None,
             &serde_json::json!({
                 "output_root": root,
                 "input_path": raw_path,
@@ -5254,6 +5284,7 @@ mod tests {
         let hefei_raw = root.join("hefei_gem15_dtm_raw.tif");
         let hefei_err = super::native_dem_download_with_progress(
             &engine,
+            None,
             &serde_json::json!({
                 "output_root": root,
                 "input_path": hefei_raw,
@@ -5281,6 +5312,7 @@ mod tests {
             let mut tile_bytes = 0_u64;
             let sf_res = super::native_dem_download_with_progress(
                 &engine,
+                None,
                 &serde_json::json!({
                     "output_root": root,
                     "input_path": sf_raw,
@@ -5442,6 +5474,7 @@ mod tests {
         ));
         let error = native_dem_download(
             &LazyNativeGisEngine::unavailable(),
+            None,
             &json!({
                 "input_path": root.join("west.tif"),
                 "output_root": root,

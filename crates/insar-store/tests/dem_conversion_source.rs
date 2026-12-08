@@ -216,6 +216,10 @@ fn create_task_with_authority_and_region_alias(
         ("dataset".to_owned(), Value::String(dataset.to_owned())),
         ("provider".to_owned(), Value::String(provider.to_owned())),
         (
+            "processing_windows".to_owned(),
+            serde_json::json!([{ "west": 100.0, "south": 30.0, "east": 101.0, "north": 31.0 }]),
+        ),
+        (
             "resource_id".to_owned(),
             Value::String(resource_id.to_owned()),
         ),
@@ -365,6 +369,23 @@ fn archived_completed_dem_source_survives_active_only_restore_and_reopen() {
         assert_eq!(source.provider, PROVIDER);
         assert_eq!(source.resource_id, RESOURCE_ID);
         assert_eq!(source.capability_id, CAPABILITY_ID);
+        let history = store
+            .load_task_history_page(&insar_store::StoreTaskHistoryPageRequest {
+                page_size: 10,
+                after_archived_at_epoch_ms: None,
+                after_task_id: None,
+            })
+            .expect("archived history page");
+        let operation = history.items[0]
+            .task
+            .operation
+            .as_ref()
+            .expect("archived operation metadata");
+        assert_eq!(operation.source_provider.as_deref(), Some(PROVIDER));
+        assert_eq!(
+            operation.bbox.as_deref(),
+            Some([100.0, 30.0, 101.0, 31.0].as_slice())
+        );
     }
 
     // A synthesized v9 fixture must not retain tables first introduced by
@@ -431,6 +452,12 @@ fn core_restore_projects_dem_dataset_and_scientific_source_from_operation_payloa
             .as_ref()
             .and_then(|operation| operation.source_provider.as_deref()),
         Some(PROVIDER)
+    );
+    assert_eq!(
+        task.operation
+            .as_ref()
+            .and_then(|operation| operation.bbox.as_deref()),
+        Some([100.0, 30.0, 101.0, 31.0].as_slice())
     );
 }
 

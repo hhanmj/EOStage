@@ -5681,6 +5681,23 @@ pub async fn application_gis_raster_inspect(
 }
 
 #[tauri::command]
+pub async fn application_gis_raster_probe_source(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
+    request: crate::geodata_tools::GisRasterProbeSourceRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app_data = crate::application::resolve_app_data_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::execute_gis_raster_probe_source(&app_data, &request).map_err(|err| {
+            ShellError::application_service_with_context("V3_GIS_RASTER_PROBE_SOURCE_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_gis_raster_pixel_probe(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, ApplicationServiceState>,
@@ -9929,6 +9946,22 @@ pub fn dispatch_macos_cdp_command(
             let arg_request: crate::geodata_tools::GisRasterInspectRequest =
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_gis_raster_inspect(
+                window.clone(),
+                app.state::<ApplicationServiceState>(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_gis_raster_probe_source" => {
+            let arg_request: crate::geodata_tools::GisRasterProbeSourceRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_gis_raster_probe_source(
                 window.clone(),
                 app.state::<ApplicationServiceState>(),
                 arg_request,

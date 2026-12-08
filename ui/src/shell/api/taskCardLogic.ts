@@ -97,6 +97,18 @@ export function taskCardSizeLine(
   return t("shared.taskCard.unknownSize");
 }
 
+export function taskBboxCenter(
+  bbox: readonly [number, number, number, number] | null | undefined,
+): { lon: number; lat: number } | null {
+  if (!bbox || bbox.length !== 4 || !bbox.every((value) => Number.isFinite(value))) return null;
+  const [west, south, east, north] = bbox;
+  if (south >= north || west === east) return null;
+  let lon = west <= east ? (west + east) * 0.5 : (west + east + 360) * 0.5;
+  if (lon > 180) lon -= 360;
+  if (lon < -180) lon += 360;
+  return { lon, lat: (south + north) * 0.5 };
+}
+
 export interface FailureReasonLineResult {
   primary: string;
   secondary: string | null;

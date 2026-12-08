@@ -374,6 +374,8 @@ export interface ApplicationTask {
   network_bytes_received?: number | null;
   /** Frozen source-provider code used for the truthful data-channel badge. */
   data_channel?: string;
+  /** Frozen task AOI bounds in WGS84 [west, south, east, north]. */
+  bbox?: [number, number, number, number] | null;
   /**
    * false：字节字段不是后端上报值。归档历史摘要的字节字段由后端写死为 0 / null
    * （core_restore.rs history_summary_from_sql），只在 history_page 条目上设置；队列条目不设。
