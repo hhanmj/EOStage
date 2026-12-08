@@ -2716,3 +2716,177 @@ test("InsarProcessingPage v2 enforces one-module-one-canvas isolation across ste
     cleanup();
   }
 });
+
+test("Hyp3JobsPanel propagates synced jobs and account to the parent callbacks", async () => {
+  const syncedJobs: Hyp3TrackedJob[] = [
+    {
+      deployment: "basic",
+      last_synced_at: "2026-12-03T01:00:00Z",
+      local_project_name: "batch-sync",
+      job: {
+        job_id: "job-sync",
+        job_type: "INSAR_GAMMA",
+        name: "batch-sync",
+        status_code: "RUNNING",
+        credit_cost: 1,
+        job_parameters: {},
+        files: [],
+      },
+      local_downloads: {},
+    },
+  ];
+  const account: Hyp3AccountAndCosts = {
+    user: { user_id: "u", credits_per_month: 100, remaining_credits: 7 },
+    costs: {
+      rtc_gamma_by_resolution: { "30": 5 },
+      insar_gamma_by_looks: { "20x4": 10 },
+      insar_isce_burst_cost: 2,
+      insar_isce_multi_burst_by_looks: {},
+    },
+    costs_from_server: true,
+  };
+
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+      jobs: [],
+      active_downloads: [],
+    }),
+    syncJobs: async () => ({ jobs: syncedJobs, truncated: false, synced_at: "2026-12-03T01:00:00Z" }),
+    refreshAccountAndCosts: async () => account,
+  });
+
+  const jobUpdates: Hyp3TrackedJob[][] = [];
+  const accountUpdates: Array<Hyp3AccountAndCosts | null> = [];
+  try {
+    const view = render(
+      React.createElement(Hyp3JobsPanel, {
+        active: true,
+        onJobsChange: (jobs) => jobUpdates.push(jobs),
+        onAccountChange: (next) => accountUpdates.push(next),
+      }),
+    );
+    await waitFor(() => assert.ok(view.getByTestId("hyp3-sync-jobs-btn")));
+    fireEvent.click(view.getByTestId("hyp3-sync-jobs-btn"));
+    await waitFor(() =>
+      assert.ok(jobUpdates.some((jobs) => jobs.some((item) => item.job.job_id === "job-sync"))),
+    );
+    await waitFor(() =>
+      assert.ok(accountUpdates.some((next) => next?.user.remaining_credits === 7)),
+    );
+  } finally {
+    setHyp3TestAdapter(null);
+    cleanup();
+  }
+});
+
+test("InsarInversionTab reports real stack readiness and pair/epoch counts, never faking from a name", async () => {
+  const { InsarInversionTab } = await import("./InsarInversionTab.tsx");
+  type Summary = {
+    activeStackName: string | null;
+    stackReady: boolean;
+    epochCount: number;
+    pairCount: number;
+  };
+  const makeStack = (overrides: Partial<IfgStackSummary>): IfgStackSummary => ({
+    stack_id: "stack",
+    name: "stack",
+    source_kind: "hyp3",
+    source_deployment: "basic",
+    root_dir: "/data/stack",
+    workspace_dir: null,
+    product_count: 0,
+    ready_product_count: 0,
+    missing_path_count: 0,
+    incomplete_layer_count: 0,
+    corrupt_count: 0,
+    total_bytes: 1,
+    has_conncomp_all: true,
+    has_lv_phi_any: false,
+    epoch_dates: [],
+    duplicate_pair_warnings: [],
+    job_types: ["INSAR_GAMMA"],
+    geometry_status: "ready",
+    geometry_detail: null,
+    crs_epsg: 32611,
+    common_bounds: null,
+    needs_clip_align: null,
+    mintpy_ready: false,
+    warnings: [],
+    products: [],
+    created_at: "2024-01-01T00:00:00Z",
+    updated_at: "2024-01-01T00:00:00Z",
+    ...overrides,
+  });
+
+  const stacks = [
+    makeStack({
+      stack_id: "stack-incomplete",
+      name: "named-but-incomplete",
+      product_count: 3,
+      ready_product_count: 0,
+      incomplete_layer_count: 2,
+      mintpy_ready: false,
+      epoch_dates: ["20240101", "20240113", "20240125"],
+    }),
+    makeStack({
+      stack_id: "stack-ready",
+      name: "valid-import",
+      product_count: 3,
+      ready_product_count: 3,
+      incomplete_layer_count: 0,
+      mintpy_ready: true,
+      epoch_dates: ["20240101", "20240113", "20240125"],
+    }),
+  ];
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      manifest_path: "/tmp/ifg_product_manifest.v1.json",
+      reconciled_hyp3_count: 0,
+      stacks,
+    }),
+  });
+
+  const summaries: Summary[] = [];
+  const renderTab = (selected: string) =>
+    React.createElement(InsarInversionTab, {
+      active: true,
+      controlledByParent: true,
+      activeSubStep: "03" as const,
+      deployment: "basic" as const,
+      jobs: [],
+      selectedBatchName: selected,
+      onSelectBatchName: () => {},
+      onRuntimeStatusChange: (summary) => summaries.push(summary as unknown as Summary),
+      inspectExternalGisOverride: async () => ({
+        installed: true,
+        conda_environments: [
+          { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+        ],
+      }),
+    });
+
+  try {
+    const view = render(renderTab("stack-incomplete"));
+    await waitFor(() => {
+      const last = summaries[summaries.length - 1];
+      assert.ok(last);
+      assert.equal(last.activeStackName, "named-but-incomplete");
+      assert.equal(last.stackReady, false);
+    });
+
+    view.rerender(renderTab("stack-ready"));
+    await waitFor(() => {
+      const last = summaries[summaries.length - 1];
+      assert.equal(last.activeStackName, "valid-import");
+      assert.equal(last.stackReady, true);
+      assert.equal(last.epochCount, 3);
+      assert.equal(last.pairCount, 3);
+    });
+  } finally {
+    setIfgManifestTestAdapterForTests(null);
+    cleanup();
+  }
+});

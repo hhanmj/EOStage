@@ -35,6 +35,7 @@ import {
   hyp3SyncJobs,
   isHyp3UnauthorizedError,
   type Hyp3Deployment,
+  type Hyp3AccountAndCosts,
   type Hyp3DownloadProgress,
   type Hyp3EarthdataReadiness,
   type Hyp3LocalProductDetails,
@@ -50,6 +51,10 @@ export interface Hyp3JobsPanelProps {
   onOpenAccountSettings?: () => void;
   onDownloadCompleted?: () => void;
   onSendToInversion?: (batchName: string, jobs: Hyp3TrackedJob[]) => void;
+  /** WS2: keep the parent-owned job list in sync after every local load / remote sync. */
+  onJobsChange?: (jobs: Hyp3TrackedJob[]) => void;
+  /** WS2: keep the parent-owned account/credits in sync after a remote sync. */
+  onAccountChange?: (account: Hyp3AccountAndCosts | null) => void;
 }
 
 type JobFilter = "all" | "active" | "succeeded" | "failed";
@@ -60,6 +65,8 @@ export function Hyp3JobsPanel({
   onOpenAccountSettings,
   onDownloadCompleted,
   onSendToInversion,
+  onJobsChange,
+  onAccountChange,
 }: Hyp3JobsPanelProps) {
   const { t } = useI18n();
   const [readiness, setReadiness] = useState<Hyp3EarthdataReadiness>("missing");
@@ -99,6 +106,7 @@ export function Hyp3JobsPanel({
       setPrefs(snap.prefs);
       setJobs(snap.jobs);
       setActiveDownloads(snap.active_downloads);
+      onJobsChange?.(snap.jobs);
 
       let sawNewComplete = false;
       for (const dl of snap.active_downloads) {
@@ -114,7 +122,7 @@ export function Hyp3JobsPanel({
         onDownloadCompleted?.();
       }
     },
-    [onDownloadCompleted]
+    [onDownloadCompleted, onJobsChange]
   );
 
   const loadLocalState = useCallback(async () => {
@@ -143,8 +151,10 @@ export function Hyp3JobsPanel({
         ]);
         setJobs(syncRes.jobs);
         setSyncTruncated(Boolean(syncRes.truncated));
+        onJobsChange?.(syncRes.jobs);
         if (accountRes) {
           setUserProfile(accountRes.user);
+          onAccountChange?.(accountRes);
         }
         setUnauthorizedStopped(false);
       } catch (err) {
@@ -156,7 +166,7 @@ export function Hyp3JobsPanel({
         setSyncing(false);
       }
     },
-    []
+    [onAccountChange, onJobsChange]
   );
 
   const hasNonTerminalJobs = useMemo(

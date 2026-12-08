@@ -92,6 +92,13 @@ export interface InsarInversionRuntimeSummary {
   hasResults: boolean;
   resultMeta: string | null;
   activeError: string | null;
+  // WS2: real stack readiness + network identity + pipeline stage records so
+  // the passive snapshot never guesses from a stack name or staged scenes.
+  stackReady: boolean;
+  epochCount: number;
+  pairCount: number;
+  currentStep: string | null;
+  stageRecords: Array<{ step: string; status: string }>;
 }
 
 const CANONICAL_MINTPY_STEPS = [
@@ -361,6 +368,23 @@ export function InsarInversionTab({
     [manifestStacks, selectedBatchName],
   );
 
+  // WS2: derive true readiness from layer completeness, not from a stack name.
+  // A named stack with missing/incomplete/corrupt layers is not ready; a valid
+  // imported stack reports its real pair/epoch counts (never a hard-coded 0).
+  const activeStackEpochCount = activeStack?.epoch_dates.length ?? 0;
+  const activeStackPairCount = activeStack
+    ? Math.max(activeStack.products.length, activeStack.product_count)
+    : 0;
+  const activeStackReady = Boolean(
+    activeStack &&
+      activeStack.mintpy_ready &&
+      activeStack.incomplete_layer_count === 0 &&
+      activeStack.corrupt_count === 0 &&
+      activeStack.missing_path_count === 0 &&
+      activeStackEpochCount >= 2 &&
+      activeStackPairCount > 0,
+  );
+
   const runProbe = useCallback(async () => {
     setProbingEnv(true);
     try {
@@ -457,11 +481,22 @@ export function InsarInversionTab({
       hasResults: Boolean(overviewData && activePipelineWs),
       resultMeta: resultMetaText,
       activeError: pipelinePrescription?.summary ?? pipelineError ?? manifestError ?? workspaceError ?? null,
+      stackReady: activeStackReady,
+      epochCount: activeStackEpochCount,
+      pairCount: activeStackPairCount,
+      currentStep: pipelineStatus?.current_step ?? null,
+      stageRecords: (pipelineStatus?.stages ?? []).map((stage) => ({
+        step: stage.step,
+        status: stage.status,
+      })),
     });
   }, [
     activeCondaEnvInfo?.name,
     activePipelineWs,
     activeStack?.name,
+    activeStackEpochCount,
+    activeStackPairCount,
+    activeStackReady,
     hasMintpy,
     manifestError,
     manifestStacks.length,
@@ -469,6 +504,8 @@ export function InsarInversionTab({
     overviewData,
     pipelineError,
     pipelinePrescription?.summary,
+    pipelineStatus?.current_step,
+    pipelineStatus?.stages,
     pipelineStatus?.state,
     probingEnv,
     resultMetaText,

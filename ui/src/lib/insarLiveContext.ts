@@ -7,27 +7,18 @@
  * only supply the named fields below, and every string value is scrubbed of
  * credentials, cookies, bearer tokens, API keys, e-mail addresses, secret URL
  * query values, local absolute paths and long tracebacks before it can reach
- * the snapshot.
+ * the snapshot. The builder then enforces a per-field and total byte budget and
+ * finally validates its own output; oversized or unsafe content is re-trimmed
+ * or dropped before it is returned.
  *
  * The desktop already redacts and cuts the snapshot to its own budget; the
  * backend re-sanitizes the same payload (`context_sanitize.rs`) and never
- * trusts the client. This module is the desktop half of that contract:
+ * trusts the client. This module is the desktop half of that contract.
  *
- *  - `workflow`, `readiness`, `credits`, `staged`, `cloud_jobs`, `inversion`
- *    and `recent_errors` are covered; every module 01–05 and the empty state
- *    build a valid snapshot.
- *  - Serialized output is capped at {@link INSAR_LIVE_CONTEXT_MAX_BYTES}; when
- *    it overflows, optional bulk is trimmed by priority and `truncated` is set.
- *    `workflow`, `readiness`, `credits` and `inversion.pipeline_status` are
- *    never dropped.
- *  - No arbitrary string is passed through: only the fields listed here are
- *    ever copied, and every copied value goes through {@link sanitizeText}.
- *
- * The returned object is assignable to the generated contract type. Note that
- * the wire contract types `recent_errors` as `string[]` (the Rust side stores
- * `Vec<String>` and uses `deny_unknown_fields`), so each recent error keeps its
- * `{module, error_code, message, occurred_at}` identity encoded inside one
- * bounded string rather than as a nested object.
+ * Wire note: the generated contract types `recent_errors` as `string[]` (the
+ * Rust side stores `Vec<String>` and uses `deny_unknown_fields`), so each
+ * recent error keeps its `{module, error_code, message, occurred_at}` identity
+ * encoded inside one bounded string rather than as a nested object.
  */
 import type { AgentInsarLiveContextSnapshot } from "./generated/v3-contracts";
 
@@ -55,6 +46,29 @@ const LOCAL_PATH_PLACEHOLDER = "[local-path]";
 const TRACEBACK_PLACEHOLDER = "[traceback truncated]";
 const GENERIC_TRUNCATION_PLACEHOLDER = "[truncated]";
 
+/**
+ * Per-field caps for the mandatory core. Keeping these small guarantees the
+ * mandatory bytes always fit the budget even after optional fields are gone.
+ */
+const MANDATORY_FIELD_MAX = {
+  active_module: 8,
+  stage: 48,
+  stage_label: 96,
+  earthdata_status: 32,
+  mintpy_version: 64,
+  currency_unit: 16,
+  pipeline_status: 48,
+} as const;
+/** Cap for the (optional, trimmable) inversion network summary. */
+const NETWORK_SUMMARY_MAX = INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS;
+/** Budget reserved for the mandatory core before optional fields are added. */
+const MANDATORY_MAX_BYTES = Math.floor(INSAR_LIVE_CONTEXT_MAX_BYTES * 0.7);
+
+const SAMPLE_PAIR_ID_MAX = 128;
+const JOB_FIELD_MAX = 128;
+const COMPLETED_STEP_MAX = 64;
+const STATUS_KEY_MAX = 32;
+
 /** One sample pair from the staged SBAS network. Identity only, no geometry. */
 export interface InsarSamplePairInput {
   reference: string;
@@ -69,11 +83,12 @@ export interface InsarCloudJobInput {
   deployment?: string | null;
 }
 
-/** One captured diagnostic. The four fields are encoded into a bounded string. */
+/** One captured diagnostic; the four fields are encoded into a bounded string. */
 export interface InsarRecentErrorInput {
   module?: string | null;
   errorCode?: string | null;
   message: string;
+  /** Real occurrence time; when unknown it must stay unknown (never `captured_at`). */
   occurredAt?: string | null;
 }
 
@@ -189,12 +204,16 @@ interface InternalSnapshot {
   truncated?: boolean;
 }
 
+interface TrimFlags {
+  truncated: boolean;
+}
+
 const STAGE_BY_MODULE: Record<string, string> = {
   "01": "pairing_submission",
   "02": "cloud_jobs_sync",
-  "03": "inversion_run",
-  "04": "results",
-  "05": "export",
+  "03": "stack_check",
+  "04": "inversion_pipeline",
+  "05": "results_publish",
 };
 
 /** Allowed keys for `inversion.result_metrics`; everything else is dropped. */
@@ -206,22 +225,27 @@ const RESULT_METRIC_KEYS = [
   "units",
   "stack",
   "pairs",
+  "steps_completed",
+  "steps_total",
+  "steps_failed",
 ] as const;
 
 /**
  * Builds the passive InSAR process snapshot from page state.
  *
- * Deterministic: given the same input (including a fixed `capturedAt`) it
- * produces byte-identical serialization.
+ * Deterministic for the same input (including a pinned `capturedAt`). Any
+ * field/list truncation — including per-field char caps — flips `truncated`.
  */
 export function buildInsarLiveContextSnapshot(
   input: InsarLiveContextInput,
 ): AgentInsarLiveContextSnapshot {
+  const flags: TrimFlags = { truncated: false };
   const capturedAt = normalizeTimestamp(input.capturedAt);
-  const activeModule = text(input.activeModule, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS);
+  const activeModule = text(input.activeModule, MANDATORY_FIELD_MAX.active_module, flags);
   const stage = text(
     input.stage ?? STAGE_BY_MODULE[input.activeModule] ?? "unknown",
-    INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS,
+    MANDATORY_FIELD_MAX.stage,
+    flags,
   );
 
   const snapshot: InternalSnapshot = {
@@ -230,13 +254,21 @@ export function buildInsarLiveContextSnapshot(
     workflow: {
       active_module: activeModule,
       stage,
-      stage_label: text(input.stageLabel, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
+      stage_label: text(input.stageLabel, MANDATORY_FIELD_MAX.stage_label, flags),
     },
     readiness: {
       earthdata_ready: Boolean(input.earthdataReady),
-      earthdata_status: text(input.earthdataStatus, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
+      earthdata_status: text(
+        input.earthdataStatus,
+        MANDATORY_FIELD_MAX.earthdata_status,
+        flags,
+      ),
       mintpy_ready: Boolean(input.mintpyReady),
-      mintpy_version: optionalText(input.mintpyVersion, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
+      mintpy_version: optionalText(
+        input.mintpyVersion,
+        MANDATORY_FIELD_MAX.mintpy_version,
+        flags,
+      ),
     },
     credits: {
       remaining_credits: numberOrNull(input.remainingCredits),
@@ -244,37 +276,38 @@ export function buildInsarLiveContextSnapshot(
       estimated_pending_cost: numberOrNull(input.estimatedPendingCost) ?? 0,
       currency_unit: text(
         input.currencyUnit ?? "credits",
-        INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS,
+        MANDATORY_FIELD_MAX.currency_unit,
+        flags,
       ),
     },
     staged: {
       scene_count: nonNegativeInt(input.sceneCount),
       pair_count: nonNegativeInt(input.pairCount),
       multi_burst_pair_count: nonNegativeInt(input.multiBurstPairCount),
-      sample_pairs: buildSamplePairs(input.samplePairs),
+      sample_pairs: buildSamplePairs(input.samplePairs, flags),
     },
     cloud_jobs: {
-      counts_by_status: buildStatusCounts(input.countsByStatus),
-      recent_jobs: buildRecentJobs(input.recentJobs),
+      counts_by_status: buildStatusCounts(input.countsByStatus, flags),
+      recent_jobs: buildRecentJobs(input.recentJobs, flags),
     },
     inversion: {
       stack_ready: Boolean(input.stackReady),
-      network_summary: optionalText(
-        input.networkSummary,
-        INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS,
-      ),
+      network_summary: optionalText(input.networkSummary, NETWORK_SUMMARY_MAX, flags),
       pipeline_status: text(
         input.pipelineStatus ?? "idle",
-        INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS,
+        MANDATORY_FIELD_MAX.pipeline_status,
+        flags,
       ),
-      completed_steps: buildCompletedSteps(input.completedSteps),
-      result_metrics: buildResultMetrics(input.resultMetrics),
+      completed_steps: buildCompletedSteps(input.completedSteps, flags),
+      result_metrics: buildResultMetrics(input.resultMetrics, flags),
     },
-    recent_errors: buildRecentErrors(input.recentErrors, activeModule, capturedAt),
-    truncated: false,
+    recent_errors: buildRecentErrors(input.recentErrors, flags),
+    truncated: flags.truncated,
   };
 
-  return enforceBudget(snapshot);
+  enforceMandatoryBudget(snapshot, flags);
+  snapshot.truncated = flags.truncated;
+  return finalize(snapshot);
 }
 
 /** Serializes a snapshot to its canonical JSON form. */
@@ -294,19 +327,20 @@ export function insarLiveContextByteLength(
 const FORBIDDEN_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   [
     "local absolute path",
-    /(?:^|["'\s])(?:\/Users\/|\/home\/|\/Volumes\/|\/private\/|\/var\/|\/tmp\/|\/opt\/|\/mnt\/|\/root\/|\/etc\/)/,
+    /(?:^|["'\s])(?:\/Users\/|\/home\/|\/Volumes\/|\/private\/|\/var\/|\/tmp\/|\/opt\/|\/mnt\/|\/root\/|\/etc\/|\/data\/)/,
   ],
-  ["windows absolute path", /[A-Za-z]:\\\\/],
+  ["windows absolute path", /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"']*/],
   ["bearer token", /Bearer\s+(?!\[redacted\])/i],
   ["email address", /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/],
   ["prefixed secret", /\b(?:sk-|ghp_|gho_|ghu_|ghs_|ghr_|xoxb-|xoxp-|AKIA|AIza|glpat-)/],
   ["traceback", /Traceback \(most recent call last\)/],
-  ["geometry payload", /"(?:geometry|geojson|footprint|coordinates)"/i],
+  ["geometry payload", /"(?:geometry|geojson|footprint|coordinates)"\s*:/i],
 ];
 
 /**
  * Defensive validation of a finished snapshot. Checks the required fields,
  * the closed shape, the byte budget and that no forbidden material leaked.
+ * `recent_errors` is trimmable per contract, so it is not treated as mandatory.
  */
 export function validateInsarLiveContextSnapshot(
   snapshot: AgentInsarLiveContextSnapshot,
@@ -335,20 +369,22 @@ export function validateInsarLiveContextSnapshot(
     }
   }
 
-  if (!Array.isArray(snapshot.recent_errors)) {
-    errors.push("recent_errors must be an array");
-  } else {
-    if (snapshot.recent_errors.length > INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS) {
-      errors.push("recent_errors exceeds the 3 item cap");
-    }
-    for (const entry of snapshot.recent_errors) {
-      if (typeof entry !== "string") {
-        errors.push("recent_errors entries must be strings");
-        break;
+  if (snapshot.recent_errors !== undefined) {
+    if (!Array.isArray(snapshot.recent_errors)) {
+      errors.push("recent_errors must be an array when present");
+    } else {
+      if (snapshot.recent_errors.length > INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS) {
+        errors.push("recent_errors exceeds the 3 item cap");
       }
-      if (charLength(entry) > INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS) {
-        errors.push("a recent_errors entry exceeds 240 characters");
-        break;
+      for (const entry of snapshot.recent_errors) {
+        if (typeof entry !== "string") {
+          errors.push("recent_errors entries must be strings");
+          break;
+        }
+        if (charLength(entry) > INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS) {
+          errors.push("a recent_errors entry exceeds 240 characters");
+          break;
+        }
       }
     }
   }
@@ -372,22 +408,25 @@ export function validateInsarLiveContextSnapshot(
 
 function buildSamplePairs(
   pairs: readonly InsarSamplePairInput[] | undefined,
+  flags: TrimFlags,
 ): InternalSamplePair[] {
   if (!pairs || pairs.length === 0) return [];
+  if (pairs.length > INSAR_LIVE_CONTEXT_MAX_SAMPLE_PAIRS) flags.truncated = true;
   return pairs.slice(0, INSAR_LIVE_CONTEXT_MAX_SAMPLE_PAIRS).map((pair) => ({
-    reference: text(pair.reference, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
-    secondary: text(pair.secondary, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
+    reference: text(pair.reference, SAMPLE_PAIR_ID_MAX, flags),
+    secondary: text(pair.secondary, SAMPLE_PAIR_ID_MAX, flags),
   }));
 }
 
 function buildStatusCounts(
   counts: Readonly<Record<string, number>> | undefined,
+  flags: TrimFlags,
 ): Record<string, number> {
   const out: Record<string, number> = {};
   if (!counts) return out;
   // Sort keys so serialization is deterministic regardless of insertion order.
   for (const key of Object.keys(counts).sort()) {
-    const normalized = text(key, 32);
+    const normalized = text(key, STATUS_KEY_MAX, flags);
     if (!normalized) continue;
     out[normalized] = nonNegativeInt(counts[key]);
   }
@@ -396,27 +435,32 @@ function buildStatusCounts(
 
 function buildRecentJobs(
   jobs: readonly InsarCloudJobInput[] | undefined,
+  flags: TrimFlags,
 ): InternalRecentJob[] {
   if (!jobs || jobs.length === 0) return [];
+  if (jobs.length > INSAR_LIVE_CONTEXT_MAX_RECENT_JOBS) flags.truncated = true;
   return jobs.slice(0, INSAR_LIVE_CONTEXT_MAX_RECENT_JOBS).map((job) => ({
-    job_id: text(job.jobId, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
-    job_type: text(job.jobType, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
-    status: text(job.status, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
-    deployment: optionalText(job.deployment, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS),
+    job_id: text(job.jobId, JOB_FIELD_MAX, flags),
+    job_type: text(job.jobType, JOB_FIELD_MAX, flags),
+    status: text(job.status, JOB_FIELD_MAX, flags),
+    deployment: optionalText(job.deployment, JOB_FIELD_MAX, flags),
   }));
 }
 
 function buildCompletedSteps(
   steps: readonly string[] | undefined,
+  flags: TrimFlags,
 ): string[] {
   if (!steps || steps.length === 0) return [];
+  if (steps.length > INSAR_LIVE_CONTEXT_MAX_COMPLETED_STEPS) flags.truncated = true;
   return steps
     .slice(0, INSAR_LIVE_CONTEXT_MAX_COMPLETED_STEPS)
-    .map((step) => text(step, INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS));
+    .map((step) => text(step, COMPLETED_STEP_MAX, flags));
 }
 
 function buildResultMetrics(
   metrics: Readonly<Record<string, unknown>> | null | undefined,
+  flags: TrimFlags,
 ): Record<string, unknown> | null {
   if (!metrics) return null;
   const out: Record<string, unknown> = {};
@@ -426,7 +470,7 @@ function buildResultMetrics(
     if (typeof value === "number" && Number.isFinite(value)) {
       out[key] = value;
     } else if (typeof value === "string") {
-      out[key] = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS);
+      out[key] = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
     }
   }
   return Object.keys(out).length > 0 ? out : null;
@@ -435,56 +479,125 @@ function buildResultMetrics(
 /**
  * Encodes each structured diagnostic into one bounded string for the wire
  * `recent_errors: string[]` field. Identity (`module`, `error_code`,
- * `occurred_at`) is preserved; the whole entry stays within 240 characters.
+ * `occurred_at`) is preserved; an unknown time stays `unknown` and never
+ * borrows the snapshot's `captured_at`.
  */
 function buildRecentErrors(
   errors: readonly InsarRecentErrorInput[] | undefined,
-  fallbackModule: string,
-  capturedAt: string,
+  flags: TrimFlags,
 ): string[] {
   if (!errors || errors.length === 0) return [];
+  if (errors.length > INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS) flags.truncated = true;
   const out: string[] = [];
   for (const error of errors) {
     if (out.length >= INSAR_LIVE_CONTEXT_MAX_RECENT_ERRORS) break;
-    const message = text(error.message, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS);
+    const message = text(error.message, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
     if (!message) continue;
-    const module = text(error.module ?? fallbackModule, 32) || "unknown";
-    const code = text(error.errorCode ?? "unknown", 48) || "unknown";
-    const occurredAt = text(error.occurredAt ?? capturedAt, 48);
+    const module = error.module ? text(error.module, STATUS_KEY_MAX, flags) : "unknown";
+    const code = error.errorCode ? text(error.errorCode, COMPLETED_STEP_MAX, flags) : "unknown";
+    const occurredAt = error.occurredAt
+      ? text(error.occurredAt, COMPLETED_STEP_MAX, flags)
+      : "unknown";
     const prefix = `[${module}/${code}] `;
-    const suffix = occurredAt ? ` @${occurredAt}` : "";
-    const room = Math.max(0, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS - charLength(prefix) - charLength(suffix));
+    const suffix = ` @${occurredAt}`;
+    const room = Math.max(
+      0,
+      INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS - charLength(prefix) - charLength(suffix),
+    );
     const summarized = takeChars(message, room) + suffix;
-    out.push(takeChars(prefix + summarized, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS));
+    const entry = prefix + summarized;
+    if (charLength(entry) > INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS) flags.truncated = true;
+    out.push(takeChars(entry, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS));
   }
   return out;
 }
 
 // ---------------------------------------------------------------------------
-// Budget enforcement
+// Budget enforcement and final validation
 // ---------------------------------------------------------------------------
 
-function enforceBudget(snapshot: InternalSnapshot): AgentInsarLiveContextSnapshot {
-  snapshot.truncated = false;
-  if (fits(snapshot)) {
-    return asContract(snapshot);
+function mandatorySubset(snapshot: InternalSnapshot): Record<string, unknown> {
+  return {
+    schema_version: snapshot.schema_version,
+    captured_at: snapshot.captured_at,
+    workflow: snapshot.workflow,
+    readiness: snapshot.readiness,
+    credits: snapshot.credits,
+    pipeline_status: snapshot.inversion?.pipeline_status,
+  };
+}
+
+/** Allocates a byte budget to the mandatory core, shrinking it when needed. */
+function enforceMandatoryBudget(snapshot: InternalSnapshot, flags: TrimFlags): void {
+  const bytes = () => utf8ByteLength(JSON.stringify(mandatorySubset(snapshot)));
+  if (bytes() <= MANDATORY_MAX_BYTES) return;
+  for (const limit of [32, 16]) {
+    if (snapshot.workflow) {
+      snapshot.workflow.stage = takeChars(snapshot.workflow.stage, limit);
+      snapshot.workflow.stage_label = takeChars(snapshot.workflow.stage_label, limit);
+    }
+    if (snapshot.readiness) {
+      snapshot.readiness.earthdata_status = takeChars(
+        snapshot.readiness.earthdata_status,
+        Math.min(limit, MANDATORY_FIELD_MAX.earthdata_status),
+      );
+      snapshot.readiness.mintpy_version = snapshot.readiness.mintpy_version
+        ? takeChars(snapshot.readiness.mintpy_version, limit)
+        : null;
+    }
+    if (snapshot.inversion) {
+      snapshot.inversion.pipeline_status = takeChars(
+        snapshot.inversion.pipeline_status,
+        Math.min(limit, MANDATORY_FIELD_MAX.pipeline_status),
+      );
+    }
+    flags.truncated = true;
+    if (bytes() <= MANDATORY_MAX_BYTES) return;
   }
+}
+
+function finalize(snapshot: InternalSnapshot): AgentInsarLiveContextSnapshot {
+  enforceBudget(snapshot);
+  let contract = asContract(snapshot);
+  let validation = validateInsarLiveContextSnapshot(contract);
+  if (!validation.ok) {
+    emergencyTrim(snapshot);
+    snapshot.truncated = true;
+    contract = asContract(snapshot);
+    validation = validateInsarLiveContextSnapshot(contract);
+  }
+  if (!validation.ok) {
+    // Reject unsafe or oversized content: keep only a guaranteed-safe core.
+    return {
+      schema_version: INSAR_LIVE_CONTEXT_SCHEMA_VERSION,
+      captured_at: /^[0-9A-Za-z:.+\-]+$/.test(snapshot.captured_at)
+        ? snapshot.captured_at
+        : "unknown",
+      recent_errors: [],
+      truncated: true,
+    };
+  }
+  return contract;
+}
+
+function enforceBudget(snapshot: InternalSnapshot): void {
+  if (fits(snapshot)) return;
 
   // 1. Shrink optional bulk (lowest value first).
   for (const field of ["cloud_jobs", "staged", "recent_errors"] as const) {
     shrinkOptionalField(snapshot, field);
     snapshot.truncated = true;
-    if (fits(snapshot)) return asContract(snapshot);
+    if (fits(snapshot)) return;
   }
 
   // 2. Drop optional bulk entirely.
   for (const field of ["cloud_jobs", "staged", "recent_errors"] as const) {
-    deleteOptionalField(snapshot, field);
+    delete snapshot[field];
     snapshot.truncated = true;
-    if (fits(snapshot)) return asContract(snapshot);
+    if (fits(snapshot)) return;
   }
 
-  // 3. Reduce inversion to its mandatory pipeline_status only.
+  // 3. Reduce inversion to its mandatory pipeline_status plus tiny stack flag.
   if (snapshot.inversion) {
     snapshot.inversion = {
       stack_ready: snapshot.inversion.stack_ready,
@@ -494,34 +607,30 @@ function enforceBudget(snapshot: InternalSnapshot): AgentInsarLiveContextSnapsho
       result_metrics: null,
     };
     snapshot.truncated = true;
-    if (fits(snapshot)) return asContract(snapshot);
+    if (fits(snapshot)) return;
   }
 
-  // 4. Last resort: shed remaining optional inversion detail but keep the
-  //    mandatory core (workflow, readiness, credits, inversion.pipeline_status).
-  if (snapshot.inversion) {
-    snapshot.inversion = {
-      stack_ready: snapshot.inversion.stack_ready,
-      network_summary: null,
-      pipeline_status: snapshot.inversion.pipeline_status,
-      completed_steps: [],
-      result_metrics: null,
-    };
-  }
+  // 4. Last resort: further shrink mandatory strings.
+  emergencyTrim(snapshot);
   snapshot.truncated = true;
-  return asContract(snapshot);
 }
 
 function fits(snapshot: InternalSnapshot): boolean {
   return utf8ByteLength(JSON.stringify(snapshot)) <= INSAR_LIVE_CONTEXT_MAX_BYTES;
 }
 
-function shrinkOptionalField(snapshot: InternalSnapshot, field: "cloud_jobs" | "staged" | "recent_errors"): void {
+function shrinkOptionalField(
+  snapshot: InternalSnapshot,
+  field: "cloud_jobs" | "staged" | "recent_errors",
+): void {
   switch (field) {
     case "cloud_jobs": {
       if (snapshot.cloud_jobs) {
         const jobs = snapshot.cloud_jobs.recent_jobs;
-        snapshot.cloud_jobs.recent_jobs = jobs.slice(0, Math.max(0, Math.floor(jobs.length / 2)));
+        snapshot.cloud_jobs.recent_jobs = jobs.slice(
+          0,
+          Math.max(0, Math.floor(jobs.length / 2)),
+        );
       }
       break;
     }
@@ -547,11 +656,36 @@ function shrinkOptionalField(snapshot: InternalSnapshot, field: "cloud_jobs" | "
   }
 }
 
-function deleteOptionalField(
-  snapshot: InternalSnapshot,
-  field: "cloud_jobs" | "staged" | "recent_errors",
-): void {
-  delete snapshot[field];
+function emergencyTrim(snapshot: InternalSnapshot): void {
+  if (snapshot.workflow) {
+    snapshot.workflow.active_module = takeChars(snapshot.workflow.active_module, 8);
+    snapshot.workflow.stage = takeChars(snapshot.workflow.stage, 32);
+    snapshot.workflow.stage_label = takeChars(snapshot.workflow.stage_label, 48);
+  }
+  if (snapshot.readiness) {
+    snapshot.readiness.earthdata_status = takeChars(snapshot.readiness.earthdata_status, 24);
+    snapshot.readiness.mintpy_version = snapshot.readiness.mintpy_version
+      ? takeChars(snapshot.readiness.mintpy_version, 32)
+      : null;
+  }
+  if (snapshot.credits) {
+    snapshot.credits.currency_unit = takeChars(snapshot.credits.currency_unit, 12);
+  }
+  if (snapshot.inversion) {
+    snapshot.inversion = {
+      stack_ready: snapshot.inversion.stack_ready,
+      network_summary: null,
+      pipeline_status: takeChars(snapshot.inversion.pipeline_status, 32),
+      completed_steps: [],
+      result_metrics: null,
+    };
+  }
+  delete snapshot.cloud_jobs;
+  delete snapshot.staged;
+  snapshot.recent_errors = (snapshot.recent_errors ?? [])
+    .slice(0, 1)
+    .map((entry) => takeChars(entry, 80));
+  snapshot.truncated = true;
 }
 
 function asContract(snapshot: InternalSnapshot): AgentInsarLiveContextSnapshot {
@@ -567,34 +701,44 @@ export function sanitizeInsarLiveContextText(
   value: string,
   maxChars: number = INSAR_LIVE_CONTEXT_MAX_TEXT_CHARS,
 ): string {
-  return sanitizeText(value, maxChars);
+  return sanitizeText(value, maxChars, { truncated: false });
 }
 
-function text(value: string | null | undefined, maxChars: number): string {
+function text(
+  value: string | null | undefined,
+  maxChars: number,
+  flags: TrimFlags,
+): string {
   if (value === null || value === undefined) return "";
-  return sanitizeText(String(value), maxChars);
+  return sanitizeText(String(value), maxChars, flags);
 }
 
-function optionalText(value: string | null | undefined, maxChars: number): string | null {
+function optionalText(
+  value: string | null | undefined,
+  maxChars: number,
+  flags: TrimFlags,
+): string | null {
   if (value === null || value === undefined) return null;
-  const cleaned = sanitizeText(String(value), maxChars);
+  const cleaned = sanitizeText(String(value), maxChars, flags);
   return cleaned.length > 0 ? cleaned : null;
 }
 
 function normalizeTimestamp(value: string | undefined): string {
-  const cleaned = value === undefined ? "" : sanitizeText(String(value), 64);
+  const cleaned = value === undefined ? "" : sanitizeText(String(value), 64, { truncated: false });
   return cleaned.length > 0 ? cleaned : new Date().toISOString();
 }
 
-function sanitizeText(raw: string, maxChars: number): string {
+function sanitizeText(raw: string, maxChars: number, flags: TrimFlags): string {
   let out = raw;
   out = maskBearerTokens(out);
+  out = maskCookieHeaders(out);
+  out = maskAuthorizationHeaders(out);
   out = maskInlineSecrets(out);
   out = maskPrefixedSecrets(out);
   out = maskUrlQueries(out);
   out = maskEmails(out);
   out = maskLocalPaths(out);
-  return capText(out, maxChars);
+  return capText(out, maxChars, flags);
 }
 
 function charLength(value: string): number {
@@ -625,31 +769,51 @@ function tokenDelimiters(ch: string): boolean {
   return /\s/.test(ch) || "\"'`<>,;)]}".includes(ch);
 }
 
-function maskBearerTokens(input: string): string {
-  let out = "";
-  let rest = input;
-  for (;;) {
-    const lower = rest.toLowerCase();
-    const position = lower.indexOf("bearer ");
-    if (position < 0) {
-      out += rest;
-      break;
-    }
-    const after = position + "bearer ".length;
-    out += rest.slice(0, position);
-    out += "Bearer ";
-    out += REDACTED;
-    const tail = rest.slice(after);
-    let end = tail.length;
-    for (let i = 0; i < tail.length; i += 1) {
-      if (tokenDelimiters(tail[i])) {
-        end = i;
-        break;
-      }
-    }
-    rest = tail.slice(end);
+function decodeKey(key: string): string {
+  try {
+    return decodeURIComponent(key);
+  } catch {
+    return key;
   }
-  return out;
+}
+
+function maskBearerTokens(input: string): string {
+  // Handles any amount of whitespace after the scheme word.
+  return input.replace(
+    /\bbearer\s+("[^"]*"|'[^']*'|[^\s"',;)]+)/gi,
+    `Bearer ${REDACTED}`,
+  );
+}
+
+function maskCookieHeaders(input: string): string {
+  // Cookies carry several `a=b; c=d` segments; redact the whole header value.
+  return input.replace(/\b(set-)?cookie\s*[:=][^\r\n]*/gi, `Cookie=${REDACTED}`);
+}
+
+function maskAuthorizationHeaders(input: string): string {
+  return input.replace(/\bauthorization\s*[:=][^\r\n]*/gi, `Authorization=${REDACTED}`);
+}
+
+const INLINE_SECRET_KEY_PATTERN =
+  "token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|cookie|bearer|signature|session[_-]?key";
+// Matches bare, single-quoted and JSON-quoted `key: value` / `key=value` pairs.
+const INLINE_SECRET_RE = new RegExp(
+  `(["']?)(${INLINE_SECRET_KEY_PATTERN})(\\1)\\s*[:=]\\s*("[^"]*"|'[^']*'|[^\\s"',;)]+)`,
+  "gi",
+);
+
+function maskInlineSecrets(input: string): string {
+  const withPlain = input.replace(
+    /(["']?)([A-Za-z0-9_%.-]{2,64})\1\s*[:=]\s*("[^"]*"|'[^']*'|[^\s"',;)]+)/g,
+    (match, quote: string, key: string) => {
+      const normalized = decodeKey(key);
+      if (!isSensitiveKey(normalized)) return match;
+      return `${quote}${key}${quote}=${REDACTED}`;
+    },
+  );
+  return withPlain.replace(INLINE_SECRET_RE, (_match, quote: string, key: string) => {
+    return `${quote}${key}${quote}=${REDACTED}`;
+  });
 }
 
 const SECRET_PREFIXES = [
@@ -775,14 +939,17 @@ function scrubUrlQuery(url: string): string {
   let dropped = false;
   for (const pair of query.split("&")) {
     if (pair === "") continue;
-    const key = pair.split("=")[0];
     const eq = pair.indexOf("=");
+    const rawKey = pair.split("=")[0];
+    const decodedKey = decodeKey(rawKey);
     let looksSecret = false;
     if (eq >= 0) {
-      const value = pair.slice(eq + 1);
+      const rawValue = pair.slice(eq + 1);
+      const decodedValue = decodeKey(rawValue);
       looksSecret =
-        isSensitiveKey(key) ||
-        (value.length >= 32 && /^[A-Za-z0-9_]+$/.test(value));
+        isSensitiveKey(decodedKey) ||
+        isSensitiveKey(rawKey) ||
+        (decodedValue.length >= 32 && /^[A-Za-z0-9_]+$/.test(decodedValue));
     }
     if (looksSecret) {
       dropped = true;
@@ -822,7 +989,9 @@ function maskEmails(input: string): string {
         break;
       }
     }
-    const domain = input.slice(at + 1, domainEnd);
+    const domainRaw = input.slice(at + 1, domainEnd);
+    // A trailing dot (`owner@example.test.`) is still a real address.
+    const domain = domainRaw.replace(/\.+$/, "");
     const labels = domain.split(".");
     const plausible =
       /[A-Za-z0-9_.+]/.test(local) &&
@@ -841,81 +1010,32 @@ function maskEmails(input: string): string {
   return out;
 }
 
-const PATH_PREFIXES = [
-  "/Users/",
-  "/home/",
-  "/Volumes/",
-  "/private/",
-  "/var/",
-  "/tmp/",
-  "/opt/",
-  "/mnt/",
-  "/root/",
-  "/etc/",
-  "~/",
-];
-
 function maskLocalPaths(input: string): string {
-  let out = "";
-  let cursor = 0;
-  while (cursor < input.length) {
-    const prev = cursor === 0 ? "" : input[cursor - 1];
-    const boundary =
-      cursor === 0 || /\s/.test(prev) || "\"'`(<=:,;[{".includes(prev);
-    if (boundary) {
-      const rest = input.slice(cursor);
-      let matched = false;
-      for (const prefix of PATH_PREFIXES) {
-        if (rest.startsWith(prefix)) {
-          let end = input.length;
-          for (let i = cursor; i < input.length; i += 1) {
-            if (tokenDelimiters(input[i])) {
-              end = i;
-              break;
-            }
-          }
-          out += LOCAL_PATH_PLACEHOLDER;
-          cursor = Math.max(end, cursor + prefix.length);
-          matched = true;
-          break;
-        }
-      }
-      if (matched) continue;
-
-      const isDrive =
-        /[A-Za-z]/.test(input[cursor] ?? "") &&
-        input[cursor + 1] === ":" &&
-        (input[cursor + 2] === "\\" || input[cursor + 2] === "/");
-      const isUnc = rest.startsWith("\\\\");
-      if (isDrive || isUnc) {
-        let end = input.length;
-        for (let i = cursor; i < input.length; i += 1) {
-          if (tokenDelimiters(input[i])) {
-            end = i;
-            break;
-          }
-        }
-        out += LOCAL_PATH_PLACEHOLDER;
-        cursor = Math.max(end, cursor + 3);
-        continue;
-      }
-    }
-    const ch = input[cursor];
-    out += ch;
-    cursor += ch.length;
-  }
+  let out = input;
+  // 1. Quoted absolute paths, including ones that contain spaces.
+  out = out.replace(
+    /(["'])((?:[A-Za-z]:[\\/]|\\\\|\/)[^"'\n]*)\1/g,
+    (_match, quote: string) => `${quote}${LOCAL_PATH_PLACEHOLDER}${quote}`,
+  );
+  // 2. Windows drive and UNC paths (unquoted). The drive letter must not be
+  // preceded by another letter, so `https:` is never mistaken for a drive.
+  out = out.replace(
+    /(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/][^\s"'`<>|]*|\\\\[^\s"'`<>|]+)/g,
+    LOCAL_PATH_PLACEHOLDER,
+  );
+  // 3. POSIX absolute paths with at least two segments (not inside a URL).
+  out = out.replace(
+    /(?<![\w:/])(?:\/[A-Za-z0-9._-]+){2,}\/?/g,
+    LOCAL_PATH_PLACEHOLDER,
+  );
+  // 4. POSIX single-segment path that clearly is a file.
+  out = out.replace(
+    /(?<![\w:/])\/[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}\b/g,
+    LOCAL_PATH_PLACEHOLDER,
+  );
+  // 5. Home-relative paths.
+  out = out.replace(/(?<![\w:/])~\/[^\s"'`<>]*/g, LOCAL_PATH_PLACEHOLDER);
   return out;
-}
-
-const INLINE_SECRET_KEY_PATTERN =
-  "token|secret|password|passwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|cookie|bearer|signature|session[_-]?key";
-const INLINE_SECRET_RE = new RegExp(
-  `\\b(${INLINE_SECRET_KEY_PATTERN})\\s*[:=]\\s*"?([^\\s"',;)]+)"?`,
-  "gi",
-);
-
-function maskInlineSecrets(input: string): string {
-  return input.replace(INLINE_SECRET_RE, (_match, key: string) => `${key}=${REDACTED}`);
 }
 
 function looksLikeTraceback(value: string): boolean {
@@ -926,14 +1046,16 @@ function looksLikeTraceback(value: string): boolean {
   );
 }
 
-function capText(value: string, maxChars: number): string {
+function capText(value: string, maxChars: number, flags: TrimFlags): string {
   let out = value;
   if (looksLikeTraceback(out)) {
     // A traceback is residue the model cannot act on. Keep only a short,
     // path-free marker so no frame lines or `File "..."` headers survive.
+    flags.truncated = true;
     out = TRACEBACK_PLACEHOLDER;
   }
   if (charLength(out) > maxChars) {
+    flags.truncated = true;
     const room = Math.max(0, maxChars - GENERIC_TRUNCATION_PLACEHOLDER.length);
     out = takeChars(out, room) + GENERIC_TRUNCATION_PLACEHOLDER;
   }

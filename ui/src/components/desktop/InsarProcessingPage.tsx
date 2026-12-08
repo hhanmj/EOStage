@@ -1465,10 +1465,50 @@ export function InsarProcessingPage({
     .filter(Boolean)
     .join("\n");
 
-  // WS2: structured, whitelist-only process snapshot passed to the floating
-  // agent through the generated AgentInsarLiveContextSnapshot contract. It is
+  // WS2: keep the last few real diagnostics with the module/time they occurred
+  // in. Capturing at occurrence time means switching steps later cannot rewrite
+  // an old error's source module, and a missing time stays `unknown`.
+  const [insarErrorLog, setInsarErrorLog] = useState<InsarRecentErrorInput[]>([]);
+  const activeModuleRef = useRef(activeModule);
+  activeModuleRef.current = activeModule;
+  const seenInsarErrorKeys = useRef<Set<string>>(new Set());
+  const recordInsarError = useCallback(
+    (errorCode: string, message: string | null | undefined) => {
+      if (!message) return;
+      const key = `${errorCode}:${message}`;
+      if (seenInsarErrorKeys.current.has(key)) return;
+      seenInsarErrorKeys.current.add(key);
+      setInsarErrorLog((prev) =>
+        [
+          ...prev,
+          {
+            module: activeModuleRef.current,
+            errorCode,
+            message,
+            occurredAt: new Date().toISOString(),
+          },
+        ].slice(-8),
+      );
+    },
+    [],
+  );
+  useEffect(() => {
+    recordInsarError("inversion_diagnostic", inversionRuntime?.activeError);
+  }, [inversionRuntime?.activeError, recordInsarError]);
+  useEffect(() => {
+    recordInsarError("submit", submitError);
+  }, [submitError, recordInsarError]);
+  useEffect(() => {
+    recordInsarError("baseline", baselinesError);
+  }, [baselinesError, recordInsarError]);
+  useEffect(() => {
+    recordInsarError("account", accountError);
+  }, [accountError, recordInsarError]);
+
+  // WS2: rebuild the structured, whitelist-only snapshot from the latest state
+  // on every render (no long-lived memo with a stale captured_at). It is
   // passive background context, never an instruction or an authorization.
-  const floatingInsarContext = useMemo(() => {
+  const computeFloatingInsarContext = () => {
     const countsByStatus: Record<string, number> = {};
     for (const tracked of localJobs) {
       const status = tracked.job.status_code || "UNKNOWN";
@@ -1493,34 +1533,22 @@ export function InsarProcessingPage({
       deployment: tracked.deployment,
     }));
 
-    const recentErrors: InsarRecentErrorInput[] = [];
-    if (inversionRuntime?.activeError) {
-      recentErrors.push({
-        module: activeModule,
-        errorCode: "inversion_diagnostic",
-        message: inversionRuntime.activeError,
-      });
-    }
-    if (submitError) {
-      recentErrors.push({ module: activeModule, errorCode: "submit", message: submitError });
-    }
-    if (baselinesError) {
-      recentErrors.push({ module: activeModule, errorCode: "baseline", message: baselinesError });
-    }
-    if (accountError) {
-      recentErrors.push({ module: activeModule, errorCode: "account", message: accountError });
-    }
+    const stageRecords = inversionRuntime?.stageRecords ?? [];
+    const completedSteps = stageRecords
+      .filter((record) => record.status === "completed" || record.status === "cached")
+      .map((record) => record.step);
+    const stageFailed = stageRecords.filter((record) => record.status === "failed").length;
 
-    const completedSteps =
-      inversionRuntime?.pipelineState === "completed"
-        ? [
-            "load_data",
-            "modify_network",
-            "reference_point",
-            "correct_unwrap_error",
-            "invert_network",
-          ]
-        : [];
+    const resultMetrics = inversionRuntime
+      ? {
+          epochs: inversionRuntime.epochCount,
+          pairs: inversionRuntime.pairCount,
+          steps_completed: completedSteps.length,
+          steps_total: stageRecords.length,
+          steps_failed: stageFailed,
+          ...(inversionRuntime.resultMeta ? { summary: inversionRuntime.resultMeta } : {}),
+        }
+      : null;
 
     return buildInsarLiveContextSnapshot({
       activeModule,
@@ -1539,35 +1567,19 @@ export function InsarProcessingPage({
       samplePairs,
       countsByStatus,
       recentJobs,
-      stackReady: Boolean(inversionRuntime?.activeStackName),
-      networkSummary: `${scenes.length} scenes · ${activePairCount} pairs`,
+      // Real stack readiness / network identity from InsarInversionTab, never
+      // a stack name or the staged scene list.
+      stackReady: inversionRuntime?.stackReady ?? false,
+      networkSummary: inversionRuntime?.activeStackName
+        ? `${inversionRuntime.epochCount} epochs / ${inversionRuntime.pairCount} pairs`
+        : null,
       pipelineStatus: inversionRuntime?.pipelineState ?? "idle",
       completedSteps,
-      resultMetrics: inversionRuntime?.resultMeta
-        ? { summary: inversionRuntime.resultMeta }
-        : null,
-      recentErrors,
+      resultMetrics,
+      recentErrors: insarErrorLog,
     });
-  }, [
-    accountCosts?.user.credits_per_month,
-    accountError,
-    activeModule,
-    activeMultiBurstPairs,
-    activePairCount,
-    activePairs,
-    baselinesError,
-    effectiveMintpyLabel,
-    effectiveMintpyReady,
-    estimatedCredits,
-    inversionRuntime,
-    jobType,
-    localJobs,
-    readiness,
-    remainingCredits,
-    scenes.length,
-    stepHeaderTitle,
-    submitError,
-  ]);
+  };
+  const floatingInsarContext = computeFloatingInsarContext();
 
   return (
     <div
@@ -1746,6 +1758,8 @@ export function InsarProcessingPage({
               active={activeTab === "compose" && composeView === "jobs"}
               hideHeader={true}
               onOpenAccountSettings={onOpenAccountSettings}
+              onJobsChange={setLocalJobs}
+              onAccountChange={setAccountCosts}
               onDownloadCompleted={() => {
                 void refreshLocalState();
                 onDownloadCompleted?.();

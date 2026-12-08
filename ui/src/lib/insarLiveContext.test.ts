@@ -156,7 +156,7 @@ test("never lets local paths, geometry or secrets into the snapshot", () => {
           module: "03",
           errorCode: "AUTH",
           message:
-            "Authorization: Bearer super-secret-token owner@example.com api_key=abcd1234 fetch https://example.com/job?id=7&api_key=url-secret-value&page=2 sk-live-abcdef123456",
+            "Authorization: Bearer fixture-bearer-token owner@example.com api_key=example-api-key fetch https://example.com/job?id=7&api_key=example-url-secret&page=2 sk-test-fixture-abcdef",
           occurredAt: CAPTURED_AT,
         },
         {
@@ -175,11 +175,11 @@ test("never lets local paths, geometry or secrets into the snapshot", () => {
     "/Users/demo",
     "/home/demo",
     "C:\\\\Users\\\\demo",
-    "super-secret-token",
+    "fixture-bearer-token",
     "owner@example.com",
-    "sk-live-abcdef123456",
-    "abcd1234",
-    "url-secret-value",
+    "sk-test-fixture-abcdef",
+    "example-api-key",
+    "example-url-secret",
     "raise RuntimeError",
     "Traceback (most recent call last)",
   ]) {
@@ -284,4 +284,123 @@ test("output is deterministic for the same input", () => {
   const first = serializeInsarLiveContext(buildInsarLiveContextSnapshot(input));
   const second = serializeInsarLiveContext(buildInsarLiveContextSnapshot(input));
   assert.equal(first, second);
+});
+
+test("redacts quoted keys, cookie segments, multi-space bearer, percent-encoded keys, arbitrary absolute paths and trailing-dot emails", () => {
+  const cases: Array<{
+    message: string;
+    forbidden: string[];
+    placeholder: string;
+  }> = [
+    {
+      message: 'config {"api_key":"fixture-json-secret-value"}',
+      forbidden: ["fixture-json-secret-value"],
+      placeholder: "[redacted]",
+    },
+    {
+      message: "token: 'fixture-single-secret-value'",
+      forbidden: ["fixture-single-secret-value"],
+      placeholder: "[redacted]",
+    },
+    {
+      message: "Cookie: sessionid=cookie-seg-1; csrftoken=cookie-seg-2; theme=dark",
+      forbidden: ["cookie-seg-1", "cookie-seg-2"],
+      placeholder: "[redacted]",
+    },
+    {
+      message: "Authorization header Bearer      multi-space-bearer-secret",
+      forbidden: ["multi-space-bearer-secret"],
+      placeholder: "Bearer [redacted]",
+    },
+    {
+      message: "fetch https://example.test/job?%74oken=percent-token-secret&page=2",
+      forbidden: ["percent-token-secret"],
+      placeholder: "https://example.test/job",
+    },
+    {
+      message: "input at /data/project/input.h5 done",
+      forbidden: ["/data/project/input.h5"],
+      placeholder: "[local-path]",
+    },
+    {
+      message: 'saved "/data/my project/input file.h5", ok',
+      forbidden: ["/data/my project/input file.h5"],
+      placeholder: "[local-path]",
+    },
+    {
+      message: "contact owner@example.test. now",
+      forbidden: ["owner@example.test"],
+      placeholder: "[redacted-email]",
+    },
+  ];
+
+  for (const { message, forbidden, placeholder } of cases) {
+    const snapshot = buildInsarLiveContextSnapshot(
+      baseInput({
+        activeModule: "03",
+        stageLabel: "Step 03",
+        recentErrors: [
+          { module: "03", errorCode: "E", message, occurredAt: CAPTURED_AT },
+        ],
+      }),
+    );
+    const text = serializeInsarLiveContext(snapshot);
+    for (const needle of forbidden) {
+      assert.ok(!text.includes(needle), `${needle} leaked: ${text}`);
+    }
+    assert.ok(text.includes(placeholder), `missing ${placeholder}: ${text}`);
+    assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+  }
+});
+
+test("marks truncated for any list or per-field string trimming", () => {
+  const manyPairs = Array.from({ length: 10 }, (_, i) => ({
+    reference: `r-${i}`,
+    secondary: `s-${i}`,
+  }));
+  assert.equal(
+    buildInsarLiveContextSnapshot(baseInput({ samplePairs: manyPairs })).truncated,
+    true,
+  );
+
+  const manyErrors = Array.from({ length: 5 }, (_, i) => ({
+    module: "03",
+    errorCode: `E${i}`,
+    message: `error ${i}`,
+  }));
+  assert.equal(
+    buildInsarLiveContextSnapshot(baseInput({ recentErrors: manyErrors })).truncated,
+    true,
+  );
+
+  assert.equal(
+    buildInsarLiveContextSnapshot(baseInput({ stageLabel: "s".repeat(200) })).truncated,
+    true,
+  );
+  assert.equal(
+    buildInsarLiveContextSnapshot(baseInput({ networkSummary: "n".repeat(400) })).truncated,
+    true,
+  );
+});
+
+test("unknown error occurrence time stays unknown and never borrows captured_at", () => {
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "04",
+      recentErrors: [{ module: "04", errorCode: "E", message: "boom" }],
+    }),
+  );
+  assert.ok(snapshot.recent_errors);
+  assert.equal(snapshot.recent_errors.length, 1);
+  assert.ok(snapshot.recent_errors[0].includes("@unknown"), snapshot.recent_errors[0]);
+  assert.ok(!snapshot.recent_errors[0].includes(CAPTURED_AT));
+});
+
+test("recent_errors is optional for validation", () => {
+  const snapshot = buildInsarLiveContextSnapshot(baseInput());
+  const { recent_errors: _omit, ...withoutErrors } = snapshot;
+  const validation = validateInsarLiveContextSnapshot(
+    withoutErrors as unknown as Parameters<typeof validateInsarLiveContextSnapshot>[0],
+  );
+  assert.equal(validation.ok, true, validation.errors.join("; "));
 });
