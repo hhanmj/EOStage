@@ -21,6 +21,10 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { bboxArrayToBbox, readFileAsBase64 } from "@/shell/api/vectorAoiImport";
 
+export const VECTOR_FILE_DIALOG_FILTERS = [
+  "矢量文件 (*.geojson;*.json;*.kml;*.kmz;*.shp;*.zip)",
+] as const;
+
 const SHAPEFILE_SIDECAR_EXTENSIONS = new Set([
   ".dbf",
   ".shx",

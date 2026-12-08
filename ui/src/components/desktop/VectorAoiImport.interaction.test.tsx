@@ -151,15 +151,63 @@ test("confirming two disjoint polygons sends both identities and persists the re
   assert.equal(view.queryByTestId("vector-feature-picker-modal"), null);
 });
 
-test("failed picker confirmation and cancel reset the import button for an immediate second import", async () => {
+test("Manual import button uses the native Tauri multiple-file dialog and path importer", async () => {
+  const one = preview(1);
+  const geometry = (one.geojson as { features: Array<{ geometry: unknown }> }).features[0].geometry;
+  const dialogCalls: unknown[][] = [];
+  const importCalls: any[] = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    dialog: {
+      ...base.dialog,
+      pickOpenFiles: async (...args: unknown[]) => {
+        dialogCalls.push(args);
+        return { ok: true, path: "/tmp/aoi.geojson", paths: ["/tmp/aoi.geojson"] };
+      },
+    },
+    application: {
+      ...base.application,
+      aoiImport: async (request: any) => { importCalls.push(request); return one; },
+      aoiNormalize: async () => ({ ok: true, geometry, bbox: [110,30,111,31] }),
+      setWorkingAoi: async (request: any) => ({ state: "working", source_kind: request.source_kind, geometry: request.geometry, bbox: request.bbox, crs: request.crs, display_name: request.display_name }),
+    },
+  });
+  const successes: unknown[][] = [];
+  const view = render(<ManualConditionsPanel {...panelProps({ onImportVectorSuccess: (...args) => successes.push(args) })} />);
+  const originalClick = HTMLInputElement.prototype.click;
+  let hiddenInputClicks = 0;
+  HTMLInputElement.prototype.click = function () { hiddenInputClicks += 1; };
+  try {
+    fireEvent.click(view.getByRole("button", { name: "导入矢量" }));
+    await waitFor(() => assert.equal(successes.length, 1));
+    assert.equal(hiddenInputClicks, 0, "desktop click never depends on a hidden HTML input");
+    assert.equal(dialogCalls.length, 1);
+    assert.deepEqual(dialogCalls[0][1], ["矢量文件 (*.geojson;*.json;*.kml;*.kmz;*.shp;*.zip)"]);
+    assert.equal(importCalls[0].source, "path");
+    assert.equal(importCalls[0].path, "/tmp/aoi.geojson");
+  } finally {
+    HTMLInputElement.prototype.click = originalClick;
+  }
+});
+
+test("failed picker confirmation and cancel allow an immediate second native dialog and import", async () => {
   let fail = true;
   const base = createWorkbenchTestDesktopShellBridge();
+  let dialogCalls = 0;
   const merged = { type: "MultiPolygon", coordinates: [
     [[[110,30],[111,30],[111,31],[110,31],[110,30]]],
     [[[112,30],[113,30],[113,31],[112,31],[112,30]]],
   ] };
   registerTestDesktopShellBridge({
     ...base,
+    dialog: {
+      ...base.dialog,
+      pickOpenFiles: async () => {
+        dialogCalls += 1;
+        return { ok: true, path: "/tmp/aoi.geojson", paths: ["/tmp/aoi.geojson"] };
+      },
+    },
     application: {
       ...base.application,
       aoiImport: async () => preview(2),
@@ -178,20 +226,12 @@ test("failed picker confirmation and cancel reset the import button for an immed
   fireEvent.click(within(view.getByTestId("vector-feature-picker-modal")).getByRole("button", { name: "取消" }));
   await waitFor(() => assert.equal(view.queryByTestId("vector-feature-picker-modal"), null));
 
-  const originalClick = HTMLInputElement.prototype.click;
-  let dialogClicks = 0;
-  HTMLInputElement.prototype.click = function () { dialogClicks += 1; };
-  try {
-    fireEvent.click(view.getByRole("button", { name: "导入矢量" }));
-    assert.equal(dialogClicks, 1, "second click immediately opens the native chooser");
-    fail = false;
-    fireEvent.change(view.container.querySelector('input[type="file"]') as HTMLInputElement, { target: { files: [new File(["{}"], "second.geojson")] } });
-    await waitFor(() => assert.ok(view.getByTestId("vector-feature-picker-modal")));
-    fireEvent.click(view.getByTestId("vector-picker-confirm"));
-    await waitFor(() => assert.equal(successes.length, 1));
-  } finally {
-    HTMLInputElement.prototype.click = originalClick;
-  }
+  fail = false;
+  fireEvent.click(view.getByRole("button", { name: "导入矢量" }));
+  await waitFor(() => assert.equal(dialogCalls, 1, "click after failure/cancel immediately opens the native chooser again"));
+  await waitFor(() => assert.ok(view.getByTestId("vector-feature-picker-modal")));
+  fireEvent.click(view.getByTestId("vector-picker-confirm"));
+  await waitFor(() => assert.equal(successes.length, 1));
 });
 
 test("selected multi-feature import normalizes only the chosen feature without persistence", async () => {

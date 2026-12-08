@@ -103,13 +103,15 @@ import {
   setWorkingAoiGeojsonFeatures,
   pickDirectory,
   pickOpenFile,
+  pickOpenFiles,
+  isTauriDesktopHost,
   planDemDownloadBbox,
   planLocalDemConversion,
   queryOpenGeodata,
 } from "@/lib/bridge";
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
-import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage } from "@/lib/vectorDropImport";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
 import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
 import {
   sarFilterProfile,
@@ -1702,6 +1704,27 @@ export function ManualConditionsPanel({
     onPathsDropped: (paths) => { void importDroppedPaths(paths); },
   });
 
+  const handleVectorImportClick = async () => {
+    if (!isTauriDesktopHost()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const picked = await pickOpenFiles(t("mapWorkbench.conditions.importVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
+      if (!picked.ok) {
+        setVectorError(vectorImportErrorMessage(picked, t("mapWorkbench.conditions.vectorImportFailed")));
+        return;
+      }
+      if (picked.paths && picked.paths.length > 0) await importDroppedPaths(picked.paths);
+    } catch (err) {
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+    } finally {
+      setVectorBusy(false);
+    }
+  };
+
   const handleAoiDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1915,12 +1938,7 @@ export function ManualConditionsPanel({
             type="button"
             disabled={vectorBusy}
             aria-busy={vectorBusy}
-            onClick={() => {
-              const input = fileInputRef.current;
-              if (!input) return;
-              input.value = "";
-              input.click();
-            }}
+            onClick={() => { void handleVectorImportClick(); }}
             aria-label={t("mapWorkbench.conditions.importVector")}
             title={t("mapWorkbench.conditions.importVector")}
             className="h-9 w-[30px] shrink-0 rounded-[8px] border border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:opacity-50 inline-flex items-center justify-center transition-colors cursor-pointer"

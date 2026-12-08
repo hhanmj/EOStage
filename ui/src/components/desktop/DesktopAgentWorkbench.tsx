@@ -60,10 +60,11 @@ import type { Bbox, AoiPreviewOk } from "@/lib/bridge";
 import {
   resolveAdminBoundary,
   pickDirectory,
+  pickOpenFiles,
   getCredentialStatus,
 } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
-import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage } from "@/lib/vectorDropImport";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
 import { ChatTokenizedText } from "./agent/ChatTokenizedText";
 import {
   getBusySendPrefs,
@@ -2420,43 +2421,64 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [isCurrentVectorImport, onUpdateWorkbenchAoi]
   );
 
+  const handleVectorPaths = useCallback(async (paths: readonly string[]) => {
+    const sessionId = activeSessionIdRef.current || null;
+    const generation = ++vectorImportGenerationRef.current;
+    const isCurrent = () => isCurrentVectorImport(sessionId, generation);
+    setPendingVectorPreview(null);
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const parsed = await previewVectorFromNativePaths(paths);
+      if (!isCurrent()) return;
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
+        return;
+      }
+      if ((parsed.preview.features?.length ?? 0) > 1) {
+        setPendingVectorPreview({ fileName: parsed.primaryFile, preview: parsed.preview, sessionId, generation });
+        return;
+      }
+      // Agent path imports update only this conversation's AOI; they must not
+      // replace the Manual Workbench's persisted working AOI.
+      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: false });
+      if (!isCurrent()) return;
+      if (!imported.ok) {
+        setVectorError(imported.error);
+        return;
+      }
+      onUpdateWorkbenchAoi?.(imported.bbox, imported.label, imported.geometry, sessionId);
+    } catch (err) {
+      if (isCurrent()) setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
+    } finally {
+      if (isCurrent()) setVectorBusy(false);
+    }
+  }, [isCurrentVectorImport, onUpdateWorkbenchAoi]);
+
   useNativeVectorDropTarget({
     enabled: true,
     priority: 5,
     onHoverChange: () => {},
-    onPathsDropped: (paths) => {
-      const sessionId = activeSessionIdRef.current || null;
-      const generation = ++vectorImportGenerationRef.current;
-      const isCurrent = () => isCurrentVectorImport(sessionId, generation);
-      setPendingVectorPreview(null);
-      setVectorBusy(true);
-      setVectorError(null);
-      void previewVectorFromNativePaths(paths).then(async (parsed) => {
-        if (!isCurrent()) return;
-        if (!parsed.ok) {
-          setVectorError(parsed.error);
-          return;
-        }
-        if ((parsed.preview.features?.length ?? 0) > 1) {
-          setPendingVectorPreview({ fileName: parsed.primaryFile, preview: parsed.preview, sessionId, generation });
-          return;
-        }
-        // Agent drops update only this conversation's AOI; they must not
-        // replace the Manual Workbench's persisted working AOI.
-        const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: false });
-        if (!isCurrent()) return;
-        if (!imported.ok) {
-          setVectorError(imported.error);
-          return;
-        }
-        onUpdateWorkbenchAoi?.(imported.bbox, imported.label, imported.geometry, sessionId);
-      }).catch((err) => {
-        if (isCurrent()) setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
-      }).finally(() => {
-        if (isCurrent()) setVectorBusy(false);
-      });
-    },
+    onPathsDropped: (paths) => { void handleVectorPaths(paths); },
   });
+
+  const handlePickVectorFiles = useCallback(async () => {
+    if (!isTauriDesktopHost()) return;
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const picked = await pickOpenFiles(t("agent.composer.uploadVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
+      if (!picked.ok) {
+        setVectorError(vectorImportErrorMessage(picked, t("agent.workbench.vectorUnknownError")));
+        return;
+      }
+      if (picked.paths && picked.paths.length > 0) await handleVectorPaths(picked.paths);
+    } catch (err) {
+      setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
+    } finally {
+      setVectorBusy(false);
+    }
+  }, [handleVectorPaths]);
 
   const handleConfirmVectorPicker = useCallback(
     async (params: {
@@ -5339,6 +5361,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onOpenAdminRegion={onLocateAdminBoundary}
                     onVectorFile={(file) => { void handleVectorFile([file]); }}
                     onVectorFiles={(files) => { void handleVectorFile(files); }}
+                    onPickVectorFiles={handlePickVectorFiles}
                     vectorBusy={vectorBusy}
                     vectorError={vectorError}
                     placeholder={t("agent.composer.defaultPlaceholder")}
@@ -6551,6 +6574,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onOpenAdminRegion={onLocateAdminBoundary}
                     onVectorFile={(file) => { void handleVectorFile([file]); }}
                     onVectorFiles={(files) => { void handleVectorFile(files); }}
+                    onPickVectorFiles={handlePickVectorFiles}
                     vectorBusy={vectorBusy}
                     vectorError={vectorError}
                     placeholder={

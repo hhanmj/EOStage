@@ -508,7 +508,7 @@ export type TreeOk = {
   current_region_id: string | null;
 };
 export type Tree = TreeOk | ApiError;
-export type PickResult = { ok: boolean; path: string };
+export type PickResult = { ok: boolean; path: string; paths?: string[]; error?: string; code?: string | null };
 export type ActivityEntry = { ts: string; text: string; kind: string };
 export type ActivityFeed = { ok: true; activities: ActivityEntry[] };
 export type DownloadArchiveItem = {
@@ -3784,6 +3784,13 @@ export async function pickOpenFile(
   filters: string[] = [],
 ): Promise<PickResult> {
   return getDesktopShellBridge().dialog.pickOpenFile(title, filters);
+}
+
+export async function pickOpenFiles(
+  title = "",
+  filters: string[] = [],
+): Promise<PickResult> {
+  return getDesktopShellBridge().dialog.pickOpenFiles(title, filters);
 }
 
 export async function pickDirectory(title = ""): Promise<PickResult> {

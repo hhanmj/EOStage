@@ -20,6 +20,7 @@ import {
   FileText,
 } from "lucide-react";
 import { getAgentSkills, getEnabledAgentSkills, type AgentSkill } from "@/lib/agentSkills";
+import { isTauriDesktopHost } from "@/lib/desktopShellBridge";
 import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
 import {
   extractSelectedSkillsFromPrompt,
@@ -126,6 +127,7 @@ export interface AgentComposerProps {
   onOpenAdminRegion?: () => void;
   onVectorFile?: (file: File) => void;
   onVectorFiles?: (files: File[]) => void;
+  onPickVectorFiles?: () => Promise<void> | void;
   onSelectWorkflow?: () => void;
   onSelectSkillsTools?: () => void;
   attachments?: readonly ComposerAttachment[];
@@ -198,6 +200,7 @@ export function AgentComposer({
   onOpenAdminRegion,
   onVectorFile,
   onVectorFiles,
+  onPickVectorFiles,
   attachments: controlledAttachments,
   sessionHasImages = false,
   onAddAttachments,
@@ -656,10 +659,11 @@ export function AgentComposer({
     } else if (id === "admin-region") {
       onOpenAdminRegion?.();
     } else if (id === "vector-upload") {
-      const input = fileInputRef.current;
-      if (!input) return;
-      input.value = "";
-      input.click();
+      if (isTauriDesktopHost()) {
+        void onPickVectorFiles?.();
+        return;
+      }
+      fileInputRef.current?.click();
     } else if (id === "workflow") {
       if (onSelectWorkflow) {
         onSelectWorkflow();

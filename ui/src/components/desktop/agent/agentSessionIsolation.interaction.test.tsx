@@ -164,7 +164,7 @@ const RESPONSES_CHANNEL: AgentChannelView = {
   is_default: false,
 };
 
-function installSessionIsolationBridge(aoiImport?: (request: any) => Promise<any>) {
+function installSessionIsolationBridge(aoiImport?: (request: any) => Promise<any>, pickOpenFiles?: () => Promise<any>) {
   const base = createWorkbenchTestDesktopShellBridge();
   const sessions = new Map<string, { session_id: string; title: string; created_at: string; updated_at: string; run_ids: string[] }>();
   const eventsBySession = new Map<string, any[]>();
@@ -287,6 +287,7 @@ function installSessionIsolationBridge(aoiImport?: (request: any) => Promise<any
     ...base,
     agent,
     application: aoiImport ? { ...base.application, aoiImport } : base.application,
+    dialog: pickOpenFiles ? { ...base.dialog, pickOpenFiles } : base.dialog,
   });
   return { sendCalls };
 }
@@ -972,6 +973,22 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
       await waitFor(() => assert.equal(agentPickerUpdates.length, 1));
       assert.deepEqual(agentPickerUpdates[0][2], merged, "Agent picker confirms the real MultiPolygon");
       assert.equal(agentPickerView.queryByTestId("vector-feature-picker-modal"), null);
+      cleanup();
+
+      const dialogCalls: unknown[] = [];
+      installSessionIsolationBridge(async () => preview, async () => {
+        dialogCalls.push(true);
+        return { ok: true, path: "/tmp/aoi.geojson", paths: ["/tmp/aoi.geojson"] };
+      });
+      const nativeAgentBridge = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+      nativeAgentBridge.application.aoiNormalize = async () => ({ ok: true, geometry, bbox: [110,30,112,32] });
+      const nativeAgentUpdates: unknown[][] = [];
+      const nativeAgentView = render(<DesktopAgentWorkbench openSessionId="sess-a" onUpdateWorkbenchAoi={(...args) => nativeAgentUpdates.push(args)} />);
+      fireEvent.click(await nativeAgentView.findByRole("button", { name: "附加范围或文件" }));
+      fireEvent.click(nativeAgentView.getByTestId("attach-menu-item-vector-upload"));
+      await waitFor(() => assert.equal(nativeAgentUpdates.length, 1));
+      assert.equal(dialogCalls.length, 1, "Agent uses the native Tauri Open dialog");
+      assert.deepEqual(nativeAgentUpdates[0][2], geometry);
     } finally {
       if (previousReader) Object.defineProperty(globalThis, "FileReader", previousReader);
       else Reflect.deleteProperty(globalThis, "FileReader");
