@@ -13,7 +13,12 @@ createRoot(document.getElementById("root")!).render(
       <FloatingAgentDialog
         moduleTitle={params.get("title") ?? "InSAR Companion"}
         contextBadge="04 · MintPy"
-        contextPayload="Active Step: 04"
+        insarContext={{
+          schema_version: 3,
+          captured_at: "2026-03-01T00:00:00Z",
+          workflow: { stage: "pairing" },
+          readiness: { ready: true },
+        }}
         quickPrompts={["Check"]}
         open
         hideTrigger

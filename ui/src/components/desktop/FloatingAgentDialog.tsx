@@ -3,8 +3,8 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
-  ArrowUpRight,
   Bot,
+  Clock,
   Maximize2,
   Minimize2,
   Paperclip,
@@ -20,15 +20,28 @@ import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import type {
   AgentChannelView,
   AgentLiveDeltaPayload,
+  AgentSessionSummary,
   AgentStreamEvent,
   DesktopAgentBridge,
   AgentDisabledItems,
 } from "@/shell/api/agentBridgeTypes";
+import type {
+  AgentInsarLiveContextSnapshot,
+  AgentModelSelection,
+} from "@/lib/generated/v3-contracts";
 import {
+  buildSendContext,
   channelReadinessFromViews,
   classifyStreamEvents,
 } from "@/shell/api/agentStreamLogic";
-import { filterEnabledChannelGroups, resolveActiveModelMeta } from "@/shell/api/channelModels";
+import {
+  channelHasUsableModel,
+  filterEnabledChannelGroups,
+  groupChannelModels,
+  isOfficialChannelId,
+  parseStoredModelSelection,
+  resolveEffectiveModelSelection,
+} from "@/shell/api/channelModels";
 import { subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
 import {
   CHANNEL_PREFERENCES_CHANGED_EVENT,
@@ -36,6 +49,7 @@ import {
   loadDisabledProviders,
 } from "@/lib/channelPreferences";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
+import { AgentModelPicker } from "./AgentModelPicker";
 import {
   createImeEnterGuardState,
   onImeCompositionEnd,
@@ -47,12 +61,23 @@ import {
 export type FloatingAgentBridgeSlice = Pick<
   DesktopAgentBridge,
   "channelsGet" | "disabledItemsGet" | "sessionsCreate" | "send" | "streamPoll" | "runCancel"
->;
+> & {
+  /** Optional so geometry/test harnesses can use a minimal override; the real bridge always provides them. */
+  sessionsPromote?: DesktopAgentBridge["sessionsPromote"];
+  sessionsList?: DesktopAgentBridge["sessionsList"];
+};
 
 export interface FloatingAgentDialogProps {
   moduleTitle: string;
   contextBadge: string;
-  contextPayload: string;
+  /**
+   * @deprecated WS1 replaced the string payload with the structured `insarContext`
+   * snapshot. This prop is never read, concatenated, sent, or displayed; it only
+   * remains until the WS2 page integration drops it.
+   */
+  contextPayload?: string;
+  /** Read-only process snapshot forwarded as `insar_context` on every send. */
+  insarContext?: AgentInsarLiveContextSnapshot | null;
   quickPrompts: readonly string[];
   onOpenModelSettings?: () => void;
   onOpenFullAgent?: (sessionId?: string | null) => void;
@@ -72,14 +97,12 @@ interface CompanionMessage {
   retryText?: string;
 }
 
+type FloatingSessionPhase = "idle_draft" | "active_ephemeral" | "persisted";
+
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
 const MAX_COMPOSER_HEIGHT_PX = 112;
-
-function stripAttachedContext(text: string, badge: string, payload: string): string {
-  const cleanPayload = payload.trim();
-  const prefix = cleanPayload ? `[${badge}]\n${cleanPayload}\n\n` : "";
-  return prefix && text.startsWith(prefix) ? text.slice(prefix.length).trim() : text;
-}
+const MODEL_SELECTION_STORAGE_KEY = "eostage.agent.modelSelection";
+const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
 
 function getReadableError(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
@@ -87,10 +110,47 @@ function getReadableError(err: unknown): string {
   return "Unknown error";
 }
 
+function readStoredModelSelection(): AgentModelSelection | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return parseStoredModelSelection(window.localStorage.getItem(MODEL_SELECTION_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the model actually sent. Stale/disabled persisted choices coerce to the
+ * first usable model (mirroring the picker and the Rust guest allowlist); custom
+ * ready channels fall back to their configured channel model so `model` is explicit.
+ */
+function resolveFloatingSendModel(
+  channels: readonly AgentChannelView[],
+  selection: AgentModelSelection | null,
+): AgentModelSelection | null {
+  const resolved = resolveEffectiveModelSelection(channels, selection);
+  if (resolved) return resolved;
+  const groups = groupChannelModels(channels);
+  const group =
+    groups.find((item) => item.channel.is_default && channelHasUsableModel(item.channel)) ??
+    groups.find((item) => channelHasUsableModel(item.channel));
+  if (!group) return null;
+  // Official guest channels deliberately send no model so the backend uses its free default.
+  if (isOfficialChannelId(group.channel.id) && !group.channel.key_ready) return null;
+  const channelModel = group.channel.model?.trim();
+  const modelId =
+    channelModel && group.models.some((model) => model.id === channelModel)
+      ? channelModel
+      : group.models[0]?.id;
+  return modelId ? { channel_id: group.channel.id, model_id: modelId } : null;
+}
+
 export function FloatingAgentDialog({
   moduleTitle,
   contextBadge,
-  contextPayload,
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- kept only for WS2 source compatibility
+  contextPayload: _deprecatedContextPayload,
+  insarContext = null,
   quickPrompts,
   onOpenModelSettings,
   onOpenFullAgent,
@@ -116,22 +176,29 @@ export function FloatingAgentDialog({
   );
 
   const [expanded, setExpanded] = useState(false);
-  const [attachContext, setAttachContext] = useState(true);
   const [draft, setDraft] = useState("");
 
   const [checkingChannels, setCheckingChannels] = useState(false);
   const [channelReady, setChannelReady] = useState<boolean | null>(null);
   const [channelReason, setChannelReason] = useState<string>("");
-  const [activeChannelLabel, setActiveChannelLabel] = useState<string | null>(null);
-  const [activeModelIsFree, setActiveModelIsFree] = useState(false);
+  const [channelViews, setChannelViews] = useState<AgentChannelView[]>([]);
+  const [modelSelection, setModelSelection] = useState<AgentModelSelection | null>(() =>
+    readStoredModelSelection(),
+  );
 
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [phase, setPhase] = useState<FloatingSessionPhase>("idle_draft");
   const [messages, setMessages] = useState<CompanionMessage[]>([]);
   const [sending, setSending] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [streamingAssistantText, setStreamingAssistantText] = useState<string>("");
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const [handoffBusy, setHandoffBusy] = useState(false);
+  const [savingSession, setSavingSession] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [savedSessions, setSavedSessions] = useState<AgentSessionSummary[]>([]);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const openRef = useRef(open);
@@ -140,8 +207,13 @@ export function FloatingAgentDialog({
   const handoffGenRef = useRef(0);
   const sessionIdRef = useRef<string | null>(null);
   sessionIdRef.current = sessionId;
+  const phaseRef = useRef<FloatingSessionPhase>("idle_draft");
   const channelProbeGenRef = useRef(0);
+  const historyLoadGenRef = useRef(0);
   const channelReadyRef = useRef<boolean | null>(null);
+  const channelViewsRef = useRef<AgentChannelView[]>([]);
+  const modelSelectionRef = useRef<AgentModelSelection | null>(modelSelection);
+  modelSelectionRef.current = modelSelection;
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cursorRef = useRef<number>(0);
   const rawEventsRef = useRef<AgentStreamEvent[]>([]);
@@ -161,6 +233,11 @@ export function FloatingAgentDialog({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuardRef = useRef(createImeEnterGuardState());
 
+  const setSessionPhase = useCallback((next: FloatingSessionPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
@@ -171,6 +248,7 @@ export function FloatingAgentDialog({
   const closeAndRestoreFocus = useCallback(() => {
     handoffGenRef.current += 1;
     setHandoffBusy(false);
+    setHistoryOpen(false);
     shouldRestoreTriggerFocusRef.current = true;
     setOpen(false);
     const externalTrigger = triggerRef?.current;
@@ -187,6 +265,7 @@ export function FloatingAgentDialog({
       sessionGenRef.current += 1;
       handoffGenRef.current += 1;
       channelProbeGenRef.current += 1;
+      historyLoadGenRef.current += 1;
       if (inFlightSendTokenRef.current !== null) {
         abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
       }
@@ -206,6 +285,7 @@ export function FloatingAgentDialog({
     }
     handoffGenRef.current += 1;
     setHandoffBusy(false);
+    setHistoryOpen(false);
     if (shouldRestoreTriggerFocusRef.current) {
       shouldRestoreTriggerFocusRef.current = false;
       const target = triggerRef?.current ?? internalTriggerRef.current;
@@ -276,16 +356,14 @@ export function FloatingAgentDialog({
     channelReadyRef.current = null;
     setChannelReady(null);
     setCheckingChannels(true);
-    setActiveChannelLabel(null);
-    setActiveModelIsFree(false);
     const bridge = resolveBridge();
     if (!bridge) {
       if (mountedRef.current && probeGen === channelProbeGenRef.current) {
         channelReadyRef.current = false;
         setChannelReady(false);
         setChannelReason(t("panels.hyp3.floatingAgentNoModelTitle"));
-        setActiveChannelLabel(null);
-        setActiveModelIsFree(false);
+        channelViewsRef.current = [];
+        setChannelViews([]);
         setCheckingChannels(false);
       }
       return;
@@ -326,16 +404,19 @@ export function FloatingAgentDialog({
       channelReadyRef.current = readiness.ready;
       setChannelReady(readiness.ready);
       setChannelReason(readiness.reason_zh || "");
-      const meta = resolveActiveModelMeta(enabledViews, null);
-      setActiveChannelLabel(meta.modelLabel ?? null);
-      setActiveModelIsFree(Boolean(meta.isFree));
+      channelViewsRef.current = enabledViews;
+      setChannelViews(enabledViews);
+      // Auto-fallback: coerce a now-disabled stored selection to the first usable model.
+      const fallback = resolveFloatingSendModel(enabledViews, modelSelectionRef.current);
+      modelSelectionRef.current = fallback;
+      setModelSelection(fallback);
     } catch (err) {
       if (!mountedRef.current || probeGen !== channelProbeGenRef.current) return;
       channelReadyRef.current = false;
       setChannelReady(false);
       setChannelReason(getReadableError(err));
-      setActiveChannelLabel(null);
-      setActiveModelIsFree(false);
+      channelViewsRef.current = [];
+      setChannelViews([]);
     } finally {
       if (mountedRef.current && probeGen === channelProbeGenRef.current) {
         setCheckingChannels(false);
@@ -358,6 +439,21 @@ export function FloatingAgentDialog({
       window.removeEventListener("eostage-host:agent:channels-updated", refresh);
     };
   }, [open, probeChannels]);
+
+  // External model switches (e.g. settings fallback) must update the send payload.
+  useEffect(() => {
+    const onExternalSync = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ sessionKey?: string; selection?: AgentModelSelection | null }>
+      ).detail;
+      if (!detail) return;
+      const next = detail.selection ?? null;
+      modelSelectionRef.current = next;
+      setModelSelection(next);
+    };
+    window.addEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+    return () => window.removeEventListener(MODEL_SELECTION_SYNC_EVENT, onExternalSync);
+  }, []);
 
   const scrollToBottom = useCallback((smooth = false) => {
     isNearBottomRef.current = true;
@@ -439,14 +535,12 @@ export function FloatingAgentDialog({
             const matchedOpt = optimisticUsersRef.current.find(
               (o) => (trackedRunId && o.runId === trackedRunId) || item.text.endsWith(o.text),
             );
+            // WS3: the user bubble only ever shows the user's own words; context
+            // travels as `insar_context`, never as a text prefix.
             nextMsgs.push({
               id: `msg-${item.seq}`,
               role: "user",
-              text: stripAttachedContext(
-                matchedOpt ? matchedOpt.text : item.text,
-                contextBadge,
-                contextPayload,
-              ),
+              text: matchedOpt ? matchedOpt.text : item.text,
               runId: item.run_id,
             });
           } else if (item.text.trim()) {
@@ -511,7 +605,7 @@ export function FloatingAgentDialog({
       }
       return foundTerminalForRun;
     },
-    [contextBadge, contextPayload],
+    [],
   );
 
   const schedulePoll = useCallback(
@@ -560,14 +654,21 @@ export function FloatingAgentDialog({
     }
     sessionGenRef.current += 1;
     handoffGenRef.current += 1;
+    historyLoadGenRef.current += 1;
     sessionIdRef.current = null;
+    phaseRef.current = "idle_draft";
     pendingSessionBootPromiseRef.current = null;
     stopPolling();
     setSessionId(null);
+    setSessionPhase("idle_draft");
     setMessages([]);
     setSending(false);
     setActiveRunId(null);
     setHandoffBusy(false);
+    setSavingSession(false);
+    setHistoryOpen(false);
+    setHistoryLoading(false);
+    setActionError(null);
     setStreamingAssistantText("");
     setShowJumpToBottom(false);
     isNearBottomRef.current = true;
@@ -578,7 +679,7 @@ export function FloatingAgentDialog({
     if (bridge && runId) {
       void bridge.runCancel(runId).catch(() => {});
     }
-  }, [activeRunId, resolveBridge, stopPolling]);
+  }, [activeRunId, resolveBridge, setSessionPhase, stopPolling]);
 
   const handleStopRun = useCallback(async () => {
     const bridge = resolveBridge();
@@ -601,34 +702,147 @@ export function FloatingAgentDialog({
     }
   }, [activeRunId, resolveBridge, stopPolling]);
 
-  const handleOpenFullAgent = useCallback(async () => {
+  const refreshSavedSessions = useCallback(async () => {
+    const bridge = resolveBridge();
+    if (!bridge?.sessionsList) return;
+    const gen = historyLoadGenRef.current;
+    setHistoryLoading(true);
+    try {
+      const list = await bridge.sessionsList({ includeEphemeral: false });
+      if (!mountedRef.current || gen !== historyLoadGenRef.current) return;
+      setSavedSessions(list.filter((item) => item.ephemeral !== true));
+    } catch (err) {
+      if (!mountedRef.current || gen !== historyLoadGenRef.current) return;
+      setActionError(getReadableError(err));
+    } finally {
+      if (mountedRef.current && gen === historyLoadGenRef.current) {
+        setHistoryLoading(false);
+      }
+    }
+  }, [resolveBridge]);
+
+  const handleToggleHistory = useCallback(() => {
+    setHistoryOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        historyLoadGenRef.current += 1;
+        void refreshSavedSessions();
+      }
+      return next;
+    });
+  }, [refreshSavedSessions]);
+
+  const handleOpenSavedSession = useCallback(
+    async (targetSessionId: string) => {
+      const bridge = resolveBridge();
+      if (!bridge || !targetSessionId) return;
+      sessionGenRef.current += 1;
+      handoffGenRef.current += 1;
+      const gen = sessionGenRef.current;
+      stopPolling();
+      setHistoryOpen(false);
+      setSending(false);
+      setActiveRunId(null);
+      setHandoffBusy(false);
+      setStreamingAssistantText("");
+      setActionError(null);
+      cursorRef.current = 0;
+      rawEventsRef.current = [];
+      optimisticUsersRef.current = [];
+      lastSubmittedTextRef.current = "";
+      try {
+        const page = await bridge.streamPoll(targetSessionId, 0);
+        if (!mountedRef.current || gen !== sessionGenRef.current) return;
+        sessionIdRef.current = targetSessionId;
+        setSessionId(targetSessionId);
+        setSessionPhase("persisted");
+        const done = syncFromEvents(page.events ?? [], null, gen);
+        if (!mountedRef.current || gen !== sessionGenRef.current) return;
+        if (typeof page.cursor === "number") {
+          cursorRef.current = page.cursor;
+        }
+        if (done) {
+          setStreamingAssistantText("");
+        }
+        isNearBottomRef.current = true;
+        setShowJumpToBottom(false);
+      } catch (err) {
+        if (!mountedRef.current || gen !== sessionGenRef.current) return;
+        setActionError(getReadableError(err));
+      }
+    },
+    [resolveBridge, setSessionPhase, stopPolling, syncFromEvents],
+  );
+
+  const handleSaveSession = useCallback(async () => {
+    if (savingSession) return;
+    const bridge = resolveBridge();
+    const sid = sessionIdRef.current;
+    if (!bridge?.sessionsPromote || !sid || phaseRef.current !== "active_ephemeral") return;
+    const gen = sessionGenRef.current;
+    setSavingSession(true);
+    setActionError(null);
+    try {
+      await bridge.sessionsPromote(sid);
+      if (!mountedRef.current || gen !== sessionGenRef.current) return;
+      setSessionPhase("persisted");
+      await refreshSavedSessions();
+    } catch (err) {
+      if (!mountedRef.current || gen !== sessionGenRef.current) return;
+      setActionError(getReadableError(err));
+    } finally {
+      if (mountedRef.current && gen === sessionGenRef.current) {
+        setSavingSession(false);
+      }
+    }
+  }, [refreshSavedSessions, resolveBridge, savingSession, setSessionPhase]);
+
+  const handleContinue = useCallback(async () => {
     if (!onOpenFullAgent || handoffBusy) return;
     const pendingBoot = pendingSessionBootPromiseRef.current;
-    if (!pendingBoot) {
-      onOpenFullAgent(sessionIdRef.current);
-      return;
-    }
     const capturedSessionGen = sessionGenRef.current;
     const capturedHandoffGen = handoffGenRef.current;
     setHandoffBusy(true);
     try {
-      const bootedSessionId = await pendingBoot;
-      if (
-        !mountedRef.current ||
-        !openRef.current ||
-        sessionGenRef.current !== capturedSessionGen ||
-        handoffGenRef.current !== capturedHandoffGen ||
-        !bootedSessionId
-      ) {
-        return;
+      let targetSid = sessionIdRef.current;
+      if (pendingBoot) {
+        const bootedSessionId = await pendingBoot;
+        if (
+          !mountedRef.current ||
+          !openRef.current ||
+          sessionGenRef.current !== capturedSessionGen ||
+          handoffGenRef.current !== capturedHandoffGen ||
+          !bootedSessionId
+        ) {
+          return;
+        }
+        targetSid = bootedSessionId;
       }
-      onOpenFullAgent(bootedSessionId);
+      if (targetSid && phaseRef.current !== "persisted") {
+        const bridge = resolveBridge();
+        if (bridge?.sessionsPromote) {
+          await bridge.sessionsPromote(targetSid);
+          if (
+            !mountedRef.current ||
+            !openRef.current ||
+            sessionGenRef.current !== capturedSessionGen ||
+            handoffGenRef.current !== capturedHandoffGen
+          ) {
+            return;
+          }
+          setSessionPhase("persisted");
+        }
+      }
+      onOpenFullAgent(targetSid);
+    } catch (err) {
+      if (!mountedRef.current || handoffGenRef.current !== capturedHandoffGen) return;
+      setActionError(getReadableError(err));
     } finally {
       if (mountedRef.current && handoffGenRef.current === capturedHandoffGen) {
         setHandoffBusy(false);
       }
     }
-  }, [handoffBusy, onOpenFullAgent]);
+  }, [handoffBusy, onOpenFullAgent, resolveBridge, setSessionPhase]);
 
   const handleSendText = useCallback(
     async (rawInput: string) => {
@@ -663,6 +877,7 @@ export function FloatingAgentDialog({
       setDraft("");
       setSending(true);
       setStreamingAssistantText("");
+      setActionError(null);
 
       const optEntry: { runId?: string; text: string } = { text: trimmed };
       optimisticUsersRef.current = [...optimisticUsersRef.current, optEntry];
@@ -674,7 +889,13 @@ export function FloatingAgentDialog({
       let targetSid = sessionIdRef.current;
       try {
         if (!targetSid) {
-          const created = await bridge.sessionsCreate(`InSAR: ${contextBadge}`.slice(0, 60));
+          // WS3: opening the window never creates a session; the first send creates
+          // an ephemeral one so scratch work stays out of the left history.
+          const created = await bridge.sessionsCreate(
+            t("panels.hyp3.floatingAgentSessionTitle", { badge: contextBadge }).slice(0, 60),
+            null,
+            true,
+          );
           const abortedAfterCreate =
             abortedSendTokensRef.current.has(attemptToken) ||
             !mountedRef.current ||
@@ -686,17 +907,20 @@ export function FloatingAgentDialog({
           targetSid = created.session_id;
           sessionIdRef.current = created.session_id;
           setSessionId(created.session_id);
+          setSessionPhase(created.ephemeral === false ? "persisted" : "active_ephemeral");
           cursorRef.current = 0;
           rawEventsRef.current = [];
         }
 
-        const runId = await bridge.send(targetSid, trimmed, {
-          aoi: null,
-          time_range: null,
-          source: attachContext && contextPayload.trim()
-            ? `insar:${contextBadge}:${JSON.stringify(contextPayload.trim())}`
-            : null,
-        });
+        const modelForSend = resolveFloatingSendModel(
+          channelViewsRef.current,
+          modelSelectionRef.current,
+        );
+        const runId = await bridge.send(
+          targetSid,
+          trimmed,
+          buildSendContext(null, null, "insar_floating", modelForSend, insarContext ?? null),
+        );
         const abortedAfterSend =
           abortedSendTokensRef.current.has(attemptToken) ||
           !mountedRef.current ||
@@ -763,24 +987,75 @@ export function FloatingAgentDialog({
       }
     },
     [
-      attachContext,
       channelReady,
       contextBadge,
-      contextPayload,
+      insarContext,
       resolveBridge,
       schedulePoll,
       sending,
+      setSessionPhase,
       stopPolling,
       syncFromEvents,
+      t,
     ],
   );
 
+  const bridge = resolveBridge();
   const canSend = Boolean(draft.trim()) && !sending && channelReady === true;
+  const canSave =
+    Boolean(sessionId) &&
+    phase === "active_ephemeral" &&
+    Boolean(bridge?.sessionsPromote) &&
+    !savingSession;
+  const canContinue = Boolean(onOpenFullAgent) && !handoffBusy;
+  const showEphemeralBadge = phase !== "persisted";
 
-  const displayedPrompts = useMemo(
-    () => quickPrompts.filter((p) => p.trim().length > 0).slice(0, 4),
-    [quickPrompts],
-  );
+  const statusCapsule = useMemo(() => {
+    const firstError = insarContext?.recent_errors?.find(
+      (item) => typeof item === "string" && item.trim().length > 0,
+    );
+    if (firstError) {
+      const detail = firstError.length > 36 ? `${firstError.slice(0, 36)}…` : firstError;
+      return {
+        tone: "warning" as const,
+        label: t("panels.hyp3.floatingAgentStatusIssue", { detail }),
+      };
+    }
+    const rawReady =
+      insarContext?.readiness && typeof insarContext.readiness.ready === "boolean"
+        ? insarContext.readiness.ready
+        : null;
+    const stage =
+      insarContext?.workflow && typeof insarContext.workflow.stage === "string"
+        ? insarContext.workflow.stage
+        : null;
+    if (!insarContext || rawReady === null || stage === "idle") {
+      return { tone: "idle" as const, label: t("panels.hyp3.floatingAgentStatusIdle") };
+    }
+    if (rawReady === false) {
+      return { tone: "warning" as const, label: t("panels.hyp3.floatingAgentStatusPending") };
+    }
+    return { tone: "ready" as const, label: t("panels.hyp3.floatingAgentStatusReady") };
+  }, [insarContext, t]);
+
+  const displayedPrompts = useMemo(() => {
+    const base = quickPrompts.filter((p) => p.trim().length > 0);
+    const hasErrors = Boolean(
+      insarContext?.recent_errors?.some(
+        (item) => typeof item === "string" && item.trim().length > 0,
+      ),
+    );
+    const rawReady =
+      insarContext?.readiness && typeof insarContext.readiness.ready === "boolean"
+        ? insarContext.readiness.ready
+        : null;
+    const dynamic = hasErrors
+      ? [t("panels.hyp3.floatingAgentPromptErrorDiag"), ...base]
+      : rawReady === false
+        ? [t("panels.hyp3.floatingAgentPromptReadinessDiag"), ...base]
+        : base;
+    return Array.from(new Set(dynamic)).slice(0, 4);
+  }, [insarContext, quickPrompts, t]);
 
   if (!open) {
     if (hideTrigger) {
@@ -823,40 +1098,51 @@ export function FloatingAgentDialog({
           expanded ? "min-h-11 items-start py-1.5" : "h-11 items-center",
         )}
       >
-        <div className={cn("flex min-w-0 flex-1", expanded ? "flex-wrap gap-x-2 gap-y-1" : "items-center gap-2")}>
+        <div
+          className={cn(
+            "flex min-w-0 flex-1",
+            expanded ? "flex-wrap gap-x-2 gap-y-1" : "items-center gap-2",
+          )}
+        >
           <Bot className="h-4 w-4 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
           <span
             data-testid="floating-agent-title"
             className={cn(
               "text-[13px] font-semibold text-sp-text",
-              expanded ? "min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]" : "shrink-0 whitespace-nowrap",
+              expanded
+                ? "min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]"
+                : "shrink-0 whitespace-nowrap",
             )}
           >
             {moduleTitle || t("panels.hyp3.floatingAgentTitle")}
           </span>
-          {activeChannelLabel && (
-            <span
+          {channelReady === true && (
+            <div
               data-testid="floating-agent-model-pill"
               className={cn(
-                "inline-flex min-w-0 items-center gap-1 overflow-hidden rounded-full bg-sp-surface-muted px-2 py-0.5 font-mono text-xs text-sp-text-secondary",
-                expanded ? "ml-6 basis-[calc(100%-1.5rem)] max-w-none" : "max-w-[160px]",
+                "min-w-0",
+                expanded ? "ml-6 w-[calc(100%-1.5rem)] max-w-none" : "shrink-0 min-w-[72px] max-w-[160px]",
               )}
-              title={activeChannelLabel}
             >
-              <span className="min-w-0 truncate">{activeChannelLabel}</span>
-              {activeModelIsFree && (
-                <span
-                  data-testid="floating-agent-free-badge"
-                  className="shrink-0 font-sans text-xs font-medium text-sp-success-text"
-                >
-                  {t("panels.hyp3.floatingAgentFreeTag")}
-                </span>
-              )}
-            </span>
+              <AgentModelPicker
+                channels={channelViews}
+                sessionId={sessionId}
+                ready={channelReady === true}
+                compact
+                onGoSettings={onOpenModelSettings}
+                onChange={(selection) => {
+                  modelSelectionRef.current = selection;
+                  setModelSelection(selection);
+                }}
+              />
+            </div>
           )}
         </div>
 
-        <div data-testid="floating-agent-header-actions" className="flex items-center gap-0.5 shrink-0">
+        <div
+          data-testid="floating-agent-header-actions"
+          className="flex items-center gap-0.5 shrink-0"
+        >
           <button
             type="button"
             data-testid="floating-agent-new-btn"
@@ -869,7 +1155,20 @@ export function FloatingAgentDialog({
           </button>
           <button
             type="button"
+            data-testid="floating-agent-history-btn"
+            aria-haspopup="menu"
+            aria-expanded={historyOpen}
+            onClick={handleToggleHistory}
+            title={t("panels.hyp3.floatingAgentHistoryBtn")}
+            aria-label={t("panels.hyp3.floatingAgentHistoryBtn")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+          >
+            <Clock className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
+          <button
+            type="button"
             data-testid="floating-agent-expand-btn"
+            data-priority="secondary"
             onClick={() => setExpanded((v) => !v)}
             title={
               expanded
@@ -881,27 +1180,14 @@ export function FloatingAgentDialog({
                 ? t("panels.hyp3.floatingAgentRestoreBtn")
                 : t("panels.hyp3.floatingAgentExpandBtn")
             }
-            className="inline-flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+            className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-muted/70 transition-colors hover:bg-sp-hover hover:text-sp-text-secondary cursor-pointer"
           >
             {expanded ? (
-              <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Minimize2 className="h-3 w-3" strokeWidth={1.75} />
             ) : (
-              <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Maximize2 className="h-3 w-3" strokeWidth={1.75} />
             )}
           </button>
-          {onOpenFullAgent && (
-            <button
-              type="button"
-              data-testid="floating-agent-open-full-btn"
-              disabled={handoffBusy}
-              onClick={() => void handleOpenFullAgent()}
-              title={t("panels.hyp3.floatingAgentOpenFullBtn")}
-              aria-label={t("panels.hyp3.floatingAgentOpenFullBtn")}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50 disabled:cursor-wait"
-            >
-              <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-            </button>
-          )}
           <button
             type="button"
             data-testid="floating-agent-close-btn"
@@ -914,6 +1200,61 @@ export function FloatingAgentDialog({
           </button>
         </div>
       </div>
+
+      {/* Saved-session history dropdown (persisted sessions only). */}
+      {historyOpen && (
+        <div
+          role="menu"
+          data-testid="floating-agent-history-menu"
+          className="absolute right-3 top-[52px] z-40 flex w-[280px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-xl border border-sp-line bg-sp-surface shadow-overlay"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-sp-line/70 px-2.5 py-1.5">
+            <span className="min-w-0 truncate text-xs font-semibold text-sp-text">
+              {t("panels.hyp3.floatingAgentHistoryTitle")}
+            </span>
+            <button
+              type="button"
+              data-testid="floating-agent-history-new-btn"
+              onClick={handleResetChat}
+              className="shrink-0 rounded-sp-sm px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+            >
+              {t("panels.hyp3.floatingAgentHistoryNewEphemeral")}
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto p-1">
+            {historyLoading ? (
+              <div
+                data-testid="floating-agent-history-loading"
+                className="px-2 py-3 text-xs text-sp-text-muted"
+              >
+                {t("panels.hyp3.floatingAgentHistoryLoading")}
+              </div>
+            ) : savedSessions.length === 0 ? (
+              <div
+                data-testid="floating-agent-history-empty"
+                className="px-2 py-3 text-xs text-sp-text-muted"
+              >
+                {t("panels.hyp3.floatingAgentHistoryEmpty")}
+              </div>
+            ) : (
+              savedSessions.map((item, idx) => (
+                <button
+                  key={item.session_id}
+                  type="button"
+                  data-testid={`floating-agent-history-item-${idx}`}
+                  onClick={() => void handleOpenSavedSession(item.session_id)}
+                  className="flex w-full min-w-0 items-center gap-2 rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text-secondary transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                >
+                  <span className="min-w-0 flex-1 truncate">{item.title}</span>
+                  <span className="shrink-0 text-xs text-sp-text-muted tabular-nums">
+                    {(item.updated_at || "").slice(0, 10)}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Conversational Message Canvas */}
       <div className="relative flex-1 min-h-0 flex flex-col">
@@ -953,7 +1294,7 @@ export function FloatingAgentDialog({
               className="flex min-h-full flex-col items-center justify-center py-6 text-center"
             >
               <h2 className="text-[15px] font-semibold text-sp-text">
-                {t("panels.hyp3.floatingAgentWelcomeTitle")}
+                {t("panels.hyp3.floatingAgentTitle")}
               </h2>
               <p className="mt-1 text-xs text-sp-text-muted max-w-[300px]">
                 {t("panels.hyp3.floatingAgentWelcomeSubtitle", { step: contextBadge })}
@@ -1023,7 +1364,10 @@ export function FloatingAgentDialog({
                     data-testid="floating-agent-msg-assistant"
                     className="w-full min-w-0 max-w-full text-[13px] leading-relaxed text-sp-text [overflow-wrap:anywhere]"
                   >
-                    <AgentMarkdownRenderer content={msg.text} className="text-[13px] leading-relaxed space-y-2" />
+                    <AgentMarkdownRenderer
+                      content={msg.text}
+                      className="text-[13px] leading-relaxed space-y-2"
+                    />
                   </div>
                 );
               })}
@@ -1074,6 +1418,75 @@ export function FloatingAgentDialog({
         )}
       </div>
 
+      {/* Status capsule + session actions */}
+      <div className="shrink-0 px-3 pt-1">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            data-testid="floating-agent-status-capsule"
+            data-tone={statusCapsule.tone}
+            title={statusCapsule.label}
+            className={cn(
+              "min-w-0 truncate rounded-full border px-2 py-0.5 text-xs font-medium",
+              statusCapsule.tone === "warning"
+                ? "border-sp-line bg-sp-warning-bg text-sp-warning-text"
+                : statusCapsule.tone === "ready"
+                  ? "border-sp-line bg-sp-surface-muted text-sp-text-secondary"
+                  : "border-dashed border-sp-line bg-transparent text-sp-text-muted",
+            )}
+          >
+            {statusCapsule.label}
+          </span>
+          {showEphemeralBadge && (
+            <span
+              data-testid="floating-agent-ephemeral-badge"
+              className="shrink-0 rounded-full border border-sp-line bg-sp-surface-muted px-2 py-0.5 text-xs font-medium text-sp-text-muted"
+            >
+              {t("panels.hyp3.floatingAgentEphemeralBadge")}
+            </span>
+          )}
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {onOpenFullAgent && (
+              <button
+                type="button"
+                data-testid="floating-agent-continue-btn"
+                data-priority="primary"
+                disabled={!canContinue}
+                onClick={() => void handleContinue()}
+                title={t("panels.hyp3.floatingAgentContinueBtn")}
+                aria-label={t("panels.hyp3.floatingAgentContinueBtn")}
+                className="inline-flex h-7 items-center justify-center whitespace-nowrap rounded-sp-sm border border-sp-accent/40 bg-sp-selected px-2.5 text-xs font-semibold text-sp-text transition-colors hover:bg-sp-hover cursor-pointer disabled:opacity-50 disabled:cursor-wait"
+              >
+                {handoffBusy
+                  ? t("panels.hyp3.floatingAgentContinueBusy")
+                  : t("panels.hyp3.floatingAgentContinueBtn")}
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="floating-agent-save-btn"
+              disabled={!canSave}
+              onClick={() => void handleSaveSession()}
+              title={t("panels.hyp3.floatingAgentSaveBtn")}
+              aria-label={t("panels.hyp3.floatingAgentSaveBtn")}
+              className="inline-flex h-7 items-center justify-center whitespace-nowrap rounded-sp-sm border border-sp-line bg-transparent px-2.5 text-xs font-medium text-sp-text-secondary transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {savingSession
+                ? t("panels.hyp3.floatingAgentSavingBtn")
+                : t("panels.hyp3.floatingAgentSaveBtn")}
+            </button>
+          </div>
+        </div>
+        {actionError && (
+          <div
+            role="alert"
+            data-testid="floating-agent-action-error"
+            className="mt-1.5 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2 py-1 text-xs leading-snug text-sp-danger-text whitespace-pre-wrap break-words"
+          >
+            {actionError}
+          </div>
+        )}
+      </div>
+
       {/* Unified Rounded Composer Card */}
       <div className="shrink-0 px-3 pb-3 pt-1">
         <div className="rounded-2xl border border-sp-line bg-sp-canvas/50 focus-within:border-sp-accent/50 focus-within:bg-sp-surface transition-colors px-3.5 pt-2.5 pb-2">
@@ -1106,26 +1519,14 @@ export function FloatingAgentDialog({
           />
 
           <div className="mt-2 flex items-center justify-between gap-2">
-            <button
-              type="button"
+            <span
               data-testid="floating-agent-context-pill"
-              aria-pressed={attachContext}
-              onClick={() => setAttachContext((prev) => !prev)}
-              title={
-                attachContext
-                  ? t("panels.hyp3.floatingAgentDetachContext")
-                  : t("panels.hyp3.floatingAgentAttachContext")
-              }
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer min-w-0 max-w-[calc(100%-3rem)]",
-                attachContext
-                  ? "border border-sp-line bg-sp-selected text-sp-text"
-                  : "border border-dashed border-sp-line bg-transparent text-sp-text-muted hover:text-sp-text-secondary",
-              )}
+              title={t("panels.hyp3.floatingAgentContextPillTitle")}
+              className="inline-flex min-w-0 max-w-[calc(100%-3rem)] items-center gap-1.5 rounded-full border border-sp-line bg-sp-selected px-2.5 py-1 text-xs font-medium text-sp-text"
             >
               <Paperclip className="h-3 w-3 shrink-0" strokeWidth={1.75} />
               <span className="truncate">{contextBadge}</span>
-            </button>
+            </span>
 
             {sending || activeRunId ? (
               <button

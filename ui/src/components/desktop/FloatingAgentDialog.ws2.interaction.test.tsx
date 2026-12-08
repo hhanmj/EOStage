@@ -127,10 +127,10 @@ test("compact header only truncates the model pill and expanded header wraps it 
     const title = view.getByText("InSAR Processing Companion");
     assert.ok(title.className.includes("shrink-0"));
     assert.ok(!title.className.includes("truncate"));
-    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("min-w-0"));
+    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("min-w-[72px]"));
     fireEvent.click(view.getByTestId("floating-agent-expand-btn"));
     assert.ok(view.getByTestId("floating-agent-dialog").className.includes("w-[520px]"));
-    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("basis-[calc(100%-1.5rem)]"));
+    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("w-[calc(100%-1.5rem)]"));
     assert.ok(view.getByTestId("floating-agent-title").className.includes("whitespace-normal"));
   } finally {
     view.unmount();

@@ -98,7 +98,7 @@ test("FloatingAgentDialog recognizes guest free official models as ready and blo
     assert.ok(
       view.getByTestId("floating-agent-model-pill").textContent?.includes("eostage-free-mini"),
     );
-    assert.ok(view.queryByTestId("floating-agent-free-badge") !== null);
+    assert.ok(view.getByTestId("floating-agent-model-pill").querySelector('[data-testid="agent-model-picker-free-badge"]') !== null);
     assert.ok(view.queryByTestId("floating-agent-no-model-banner") === null);
 
     // Clicking quick prompt sends through guest free model cleanly
@@ -141,28 +141,34 @@ test("FloatingAgentDialog recognizes guest free official models as ready and blo
   }
 });
 
-test("FloatingAgentDialog guards CJK IME Enter composition and toggles context payload injection", async () => {
-  const sentCalls: Array<{ sid: string; text: string; source: string | null }> = [];
+test("FloatingAgentDialog guards CJK IME Enter composition and forwards structured insar_context", async () => {
+  const sentCalls: Array<{
+    sid: string;
+    text: string;
+    source: string | null;
+    modelId: string | null;
+    insar: unknown;
+  }> = [];
   const bridge: FloatingAgentBridgeSlice = {
     channelsGet: async () => [makeReadyCustomChannel()],
-    sessionsCreate: async () => ({ session_id: "sess-ime-1" }),
+    sessionsCreate: async () => ({ session_id: "sess-ime-1", ephemeral: true }),
     send: async (sid, text, ctx) => {
-      sentCalls.push({ sid, text, source: ctx?.source ?? null });
+      sentCalls.push({
+        sid,
+        text,
+        source: ctx?.source ?? null,
+        modelId: ctx?.model?.model_id ?? null,
+        insar: ctx?.insar_context,
+      });
       return `run-${sentCalls.length}`;
     },
     streamPoll: async () => ({
-      cursor: 10,
+      cursor: sentCalls.length * 10,
       events: [
         {
           seq: sentCalls.length * 2 - 1,
           kind: "message",
-          payload: {
-            run_id: `run-${sentCalls.length}`,
-            role: "user",
-            text: sentCalls.length === 1
-              ? "[01 · Pairing]\nStaged Scenes: 8, Active Pairs: 14\n\n检查基线连通性"
-              : "Plain follow-up question",
-          },
+          payload: { run_id: `run-${sentCalls.length}`, role: "user", text: sentCalls[sentCalls.length - 1]?.text ?? "" },
         } as AgentStreamEvent,
         {
           seq: sentCalls.length * 2,
@@ -174,11 +180,19 @@ test("FloatingAgentDialog guards CJK IME Enter composition and toggles context p
     runCancel: async () => ({ cancelled: true }),
   };
 
+  const snapshot = {
+    schema_version: 3,
+    captured_at: "2026-03-01T00:00:00Z",
+    workflow: { stage: "pairing" },
+    readiness: { ready: true },
+    staged: { scenes: 8, pairs: 14 },
+  };
+
   const view = render(
     React.createElement(FloatingAgentDialog, {
-      moduleTitle: "InSAR Companion",
+      moduleTitle: "InSAR Insight",
       contextBadge: "01 · Pairing",
-      contextPayload: "Staged Scenes: 8, Active Pairs: 14",
+      insarContext: snapshot,
       quickPrompts: ["Check baseline"],
       open: true,
       hideTrigger: true,
@@ -208,33 +222,37 @@ test("FloatingAgentDialog guards CJK IME Enter composition and toggles context p
     fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
     assert.equal(sentCalls.length, 0);
 
-    // Subsequent plain Enter submits with context attached
+    // Subsequent plain Enter submits with the structured snapshot, not a text prefix
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => {
       assert.equal(sentCalls.length, 1);
     });
     assert.equal(sentCalls[0].text, "检查基线连通性");
-    assert.ok(sentCalls[0].source?.startsWith("insar:01 · Pairing:"));
-    assert.ok(sentCalls[0].source?.includes(JSON.stringify("Staged Scenes: 8, Active Pairs: 14")));
-    assert.ok(!view.getByTestId("floating-agent-msg-user").textContent?.includes("Staged Scenes"));
+    assert.equal(sentCalls[0].source, "insar_floating");
+    assert.deepEqual(sentCalls[0].insar, snapshot);
+    assert.equal(sentCalls[0].modelId, "demo-chat-model");
+    assert.equal(view.getByTestId("floating-agent-msg-user").textContent, "检查基线连通性");
+    assert.ok(!view.container.textContent?.includes("Staged Scenes"));
 
-    // Wait for first run to settle before detaching context and sending second turn
+    // Context badge stays a static chip while the snapshot keeps traveling on later turns
+    const contextPill = view.getByTestId("floating-agent-context-pill");
+    assert.equal(contextPill.getAttribute("aria-pressed"), null);
+
     await waitFor(() => {
       assert.ok(view.queryByTestId("floating-agent-send-btn") !== null);
     });
-
-    const contextPill = view.getByTestId("floating-agent-context-pill");
-    assert.equal(contextPill.getAttribute("aria-pressed"), "true");
-    fireEvent.click(contextPill);
-    assert.equal(contextPill.getAttribute("aria-pressed"), "false");
-
     fireEvent.change(textarea, { target: { value: "Plain follow-up question" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => {
       assert.equal(sentCalls.length, 2);
     });
     assert.equal(sentCalls[1].text, "Plain follow-up question");
-    assert.equal(sentCalls[1].source, null);
+    assert.equal(sentCalls[1].source, "insar_floating");
+    assert.deepEqual(sentCalls[1].insar, snapshot);
+    assert.deepEqual(
+      view.getAllByTestId("floating-agent-msg-user").map((el) => el.textContent),
+      ["检查基线连通性", "Plain follow-up question"],
+    );
   } finally {
     view.unmount();
     cleanup();
@@ -292,7 +310,7 @@ test("FloatingAgentDialog supports stop button runCancel, New Chat generation is
     });
 
     // Handoff to full Agent workbench passes exact session_id
-    fireEvent.click(view.getByTestId("floating-agent-open-full-btn"));
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
     assert.equal(openedFullSid, "sess-handoff-42");
 
     // Clicking Stop cancels active run via runCancel
@@ -439,7 +457,7 @@ test("FloatingAgentDialog awaits in-flight first-turn sessionsCreate + send befo
     });
 
     // Immediately click "Open in Full Agent Workbench" while boot is in-flight
-    const handoffBtn = view.getByTestId("floating-agent-open-full-btn") as HTMLButtonElement;
+    const handoffBtn = view.getByTestId("floating-agent-continue-btn") as HTMLButtonElement;
     fireEvent.click(handoffBtn);
     assert.equal(openedSessionIds.length, 0);
     assert.equal(handoffBtn.disabled, true);
@@ -593,7 +611,7 @@ test("FloatingAgentDialog invalidates pending full-Agent handoff when New Chat o
     await waitFor(() => {
       assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null);
     });
-    fireEvent.click(view.getByTestId("floating-agent-open-full-btn"));
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
 
     // Click New Chat before sessionsCreate resolves
     fireEvent.click(view.getByTestId("floating-agent-new-btn"));
@@ -653,7 +671,7 @@ test("FloatingAgentDialog cancels pending full-Agent handoff and keeps visible e
     await waitFor(() => {
       assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null);
     });
-    fireEvent.click(view.getByTestId("floating-agent-open-full-btn"));
+    fireEvent.click(view.getByTestId("floating-agent-continue-btn"));
 
     // Reject sessionsCreate
     await act(async () => {
