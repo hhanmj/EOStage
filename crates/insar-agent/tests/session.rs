@@ -212,6 +212,7 @@ impl UnifiedApplication for Fake {
         revision: u64,
         page: u32,
         page_size: u32,
+        _fields: Option<&[String]>,
     ) -> Result<Value, ErrorClass> {
         let page = self
             .store

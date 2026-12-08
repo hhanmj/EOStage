@@ -398,3 +398,239 @@ fn application_batch_page_projects_sentinel1_orbital_metadata_without_exposing_p
     );
     service.shutdown().unwrap();
 }
+
+// --- batch_page projection / tool-result budget (compact listing guard) ---
+
+fn large_item(index: usize) -> SnapshotItem {
+    let mut metadata = Map::new();
+    metadata.insert(
+        "flight_direction".to_owned(),
+        json!(if (index & 1) == 0 {
+            "ascending"
+        } else {
+            "descending"
+        }),
+    );
+    metadata.insert("path".to_owned(), json!(100 + (index % 20)));
+    metadata.insert("frame".to_owned(), json!(1000 + index));
+    metadata.insert("polarization".to_owned(), json!("VV+VH"));
+    metadata.insert("beam_mode".to_owned(), json!("IW"));
+    metadata.insert("processing_level".to_owned(), json!("SLC"));
+    metadata.insert("platform".to_owned(), json!("Sentinel-1A"));
+    metadata.insert("sensor".to_owned(), json!("C-SAR"));
+    let mut payload = Map::new();
+    payload.insert(
+        "download_url".to_owned(),
+        json!(format!(
+            "https://datapool.example.com/SLC/SA/S1A_{index:03}.zip?token=sig"
+        )),
+    );
+    // A heavy raw blob that a real frozen batch's payload/metadata can carry.
+    payload.insert("raw_blob".to_owned(), json!("x".repeat(2000)));
+    let footprint = json!({
+        "type": "Polygon",
+        "coordinates": [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 31.0], [110.0, 30.0]]]
+    });
+    SnapshotItem {
+        item_id: format!("scene-{index:03}"),
+        provider_id: "asf.catalog".to_owned(),
+        display_name: format!("S1A_IW_SLC__1SDV_20260101T110626_20260101T110653_{index:03}.zip"),
+        acquisition_datetime: Some(format!("2026-01-{:02}T11:06:26Z", (index % 28) + 1)),
+        footprint_geojson: Some(footprint.as_object().unwrap().clone()),
+        metadata,
+        payload,
+        asset_access: None,
+        execution_policy: None,
+    }
+}
+
+fn seeded_large_service(db: &TempStore, batch_id: &str, count: usize) -> Arc<ApplicationService> {
+    let mut store = TaskStore::open(&db.0).unwrap();
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            batch: FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: batch_id.to_owned(),
+                provider_id: "asf.catalog".to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                aoi_name: "fixture".to_owned(),
+                aoi_geojson: Some(aoi()),
+                query: json!({"logical_dataset": "sar.sentinel1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                search_stats: None,
+                candidates: (0..count).map(large_item).collect(),
+            },
+            workbench: SearchWorkbenchState {
+                batch_id: batch_id.to_owned(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 250,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+    drop(store);
+    Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog(fixture())),
+        Arc::new(HeldWorker),
+    ))
+}
+
+/// (a) A 250-scene batch queried with `fields: [filename, acquisition_date]`
+/// and `page_size: 100` returns all 100 items completely, valid JSON, exact
+/// filenames, and zero truncation.
+#[test]
+fn batch_page_fields_filename_and_date_lists_100_scenes_without_truncation() {
+    let db = TempStore::new();
+    let service = seeded_large_service(&db, "big-batch", 250);
+    let mut port = HostPort::new(AgentApplication(Arc::clone(&service)));
+    let batch = read(
+        &mut port,
+        "application_batch_page",
+        json!({
+            "batch_id": "big-batch", "revision": 0, "page": 0, "page_size": 100,
+            "fields": ["filename", "acquisition_date"]
+        }),
+    );
+    assert_eq!(batch["total_count"], 250);
+    assert_eq!(batch["returned_count"], 100);
+    assert_eq!(batch["truncated"], false);
+    assert_eq!(batch["omitted_count"], 0);
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(
+            item["filename"],
+            json!(format!(
+                "S1A_IW_SLC__1SDV_20260101T110626_20260101T110653_{index:03}.zip"
+            )),
+            "exact filename at {index}"
+        );
+        assert!(item.get("acquisition_date").is_some(), "date at {index}");
+        assert!(item.get("payload").is_none(), "no payload at {index}");
+        assert!(item.get("metadata").is_none(), "no metadata at {index}");
+        assert_eq!(item.as_object().unwrap().len(), 2, "only requested fields");
+    }
+    // The result is valid JSON and stays within the tool-result budget.
+    let text = serde_json::to_string(&batch).unwrap();
+    let reparsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reparsed["returned_count"], 100);
+    assert!(
+        text.len() <= 48 * 1024,
+        "compact listing fits budget: {}",
+        text.len()
+    );
+    service.shutdown().unwrap();
+}
+
+/// (b) Default projection strips bulky metadata/URLs and fits a full page of
+/// scenes without silently truncating to 2~3 rows.
+#[test]
+fn batch_page_default_projection_strips_heavy_fields_and_lists_a_full_page() {
+    let db = TempStore::new();
+    let service = seeded_large_service(&db, "big-batch-default", 250);
+    let mut port = HostPort::new(AgentApplication(Arc::clone(&service)));
+    let batch = read(
+        &mut port,
+        "application_batch_page",
+        json!({"batch_id": "big-batch-default", "revision": 0, "page": 0, "page_size": 100}),
+    );
+    assert_eq!(batch["truncated"], false);
+    assert_eq!(batch["returned_count"], 100);
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 100);
+    for item in items {
+        assert!(item.get("payload").is_none(), "{item}");
+        assert!(item.get("metadata").is_none(), "{item}");
+        assert!(item.get("footprint_geojson").is_none(), "{item}");
+        assert!(item.get("download_url").is_none(), "{item}");
+        assert!(item.get("item_id").is_some(), "{item}");
+        assert!(item.get("display_name").is_some(), "{item}");
+    }
+    let bytes = serde_json::to_vec(&batch).unwrap().len();
+    assert!(
+        bytes <= 48 * 1024,
+        "default page must fit the tool-result budget: {bytes} bytes"
+    );
+    service.shutdown().unwrap();
+}
+
+/// (c) A page that still exceeds the budget (verbose fields) is capped at a
+/// valid-JSON boundary with explicit, accurate recovery metadata.
+#[test]
+fn batch_page_overflow_is_capped_with_structured_metadata_not_mid_json() {
+    let db = TempStore::new();
+    let service = seeded_large_service(&db, "big-batch-overflow", 250);
+    let mut port = HostPort::new(AgentApplication(Arc::clone(&service)));
+    let batch = read(
+        &mut port,
+        "application_batch_page",
+        json!({
+            "batch_id": "big-batch-overflow", "revision": 0, "page": 0, "page_size": 100,
+            "fields": ["filename", "metadata", "payload", "footprint"]
+        }),
+    );
+    assert_eq!(batch["truncated"], true);
+    let returned = batch["returned_count"].as_u64().unwrap();
+    let omitted = batch["omitted_count"].as_u64().unwrap();
+    let page_items = batch["page_item_count"].as_u64().unwrap();
+    assert_eq!(page_items, 100);
+    assert!(
+        returned > 0 && returned < page_items,
+        "must cap below the page: {returned}/{page_items}"
+    );
+    assert_eq!(returned + omitted, page_items, "counts reconcile");
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len() as u64, returned);
+    let hint = batch["hint"].as_str().expect("actionable hint");
+    assert!(hint.contains("filename"), "{hint}");
+    assert!(hint.contains("page_size"), "{hint}");
+    let bytes = serde_json::to_vec(&batch).unwrap();
+    assert!(
+        bytes.len() <= 48 * 1024,
+        "capped result stays within budget: {} bytes",
+        bytes.len()
+    );
+    // No broken mid-JSON cut: it round-trips.
+    let reparsed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reparsed["truncated"], true);
+    assert_eq!(reparsed["returned_count"], json!(returned));
+    assert_eq!(reparsed["omitted_count"], json!(omitted));
+    service.shutdown().unwrap();
+}
+
+/// (d) Unknown field names are ignored with a clear warning (recognized fields
+/// still apply); an all-unknown request is refused cleanly, never panicking.
+#[test]
+fn batch_page_unknown_fields_are_ignored_with_a_warning_and_never_panic() {
+    let db = TempStore::new();
+    let service = seeded_large_service(&db, "big-batch-unknown", 250);
+    let mut port = HostPort::new(AgentApplication(Arc::clone(&service)));
+    let batch = read(
+        &mut port,
+        "application_batch_page",
+        json!({
+            "batch_id": "big-batch-unknown", "revision": 0, "page": 0, "page_size": 5,
+            "fields": ["filename", "not_a_real_field"]
+        }),
+    );
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert!(items[0].get("filename").is_some(), "{:?}", items[0]);
+    assert_eq!(batch["fields_ignored"], json!(["not_a_real_field"]));
+    // An all-unknown list is a clear invalid-parameter refusal, not a panic.
+    let error = port.read(
+        "application_batch_page",
+        &json!({
+            "batch_id": "big-batch-unknown", "revision": 0, "page": 0, "page_size": 5,
+            "fields": ["totally_bogus"]
+        }),
+    );
+    assert!(error.is_err(), "all-unknown fields must be refused");
+    service.shutdown().unwrap();
+}

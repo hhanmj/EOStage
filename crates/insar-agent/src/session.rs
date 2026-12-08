@@ -1424,9 +1424,15 @@ fn input_schema(tool_id: &str) -> Value {
         "batch_page" => (
             json!(["batch_id", "revision", "page", "page_size"]),
             json!({"batch_id": id,
-                "revision": {"type": "integer", "minimum": 0,
-                    "description": "该批次自己的 revision（workbench_page 或 batch_page 结果里的 revision，冻结批次为 0），不是任务的 revision"},
-                "page": index, "page_size": page_size}),
+            "revision": {"type": "integer", "minimum": 0,
+                "description": "该批次自己的 revision（workbench_page 或 batch_page 结果里的 revision，冻结批次为 0），不是任务的 revision"},
+            "page": index, "page_size": page_size,
+            "fields": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                "description": "可选精简字段列表，用于一次性列出大量文件名；例如 [\"filename\",\"acquisition_date\"]。常用字段及别名：item_id/scene_id、filename/name、acquisition_date/date、orbit/path/frame、platform/sensor、polarization、size_bytes、provider、selected；未知字段会被忽略并在 fields_ignored 中提示"
+            }}),
         ),
         "search_progress" => (json!(["request_id"]), json!({"request_id": id})),
         "local_raster_inspect" => (json!([]), json!({})),
@@ -7198,7 +7204,7 @@ where
                     match self
                         .host
                         .service
-                        .application_batch_page(&batch_id, rev, page_u32, size_u32)
+                        .application_batch_page(&batch_id, rev, page_u32, size_u32, None)
                     {
                         Ok(mut val) => {
                             if let Some(obj) = val.as_object_mut() {
