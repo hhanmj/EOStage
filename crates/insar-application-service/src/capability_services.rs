@@ -601,15 +601,23 @@ fn read_vector_sidecar(path: &Path) -> Result<Option<Vec<u8>>, ApplicationServic
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("sidecar");
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(invalid(format!(
-                "AOI 伴随文件 {display_name} 无法读取: {err}"
+                "AOI 伴随文件 {display_name} 无法读取属性: {err}"
             )))
         }
     };
+    if !metadata.is_file() || metadata.len() > MAX_AOI_BYTES as u64 {
+        return Err(invalid(format!(
+            "AOI 伴随文件 {display_name} 不是普通文件或超过 {} 字节上限",
+            MAX_AOI_BYTES
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取: {err}")))?;
     let metadata = file
         .metadata()
         .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取属性: {err}")))?;
