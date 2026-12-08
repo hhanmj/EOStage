@@ -6,11 +6,13 @@ import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render } from "../src/test-utils/render-harness";
+import { act } from "@testing-library/react";
 import { LOCALE_STORAGE_KEY } from "../src/i18n";
 import {
   getMapLayerStoreSnapshot,
   registerExternalMapLayer,
   resetMapLayerStoreForTest,
+  setGroupVisibility,
 } from "../src/lib/mapLayerStore";
 
 import { transformSync } from "esbuild";
@@ -140,11 +142,11 @@ test("Agent workspace never imports Manual GEE layers into its unified store", a
     datasetId: "manual",
     operation: "ndvi",
     bbox: [110, 30, 111, 31],
+    previewDataUrl: "data:image/png;base64,AA==",
     visible: true,
     opacity: 0.88,
     pinned: false,
     tileUrlTemplate: null,
-    previewDataUrl: null,
     vectorGeoJson: null,
     visMin: 0,
     visMax: 1,
@@ -233,5 +235,132 @@ test("external overlays mount in the live 2D Leaflet renderer honoring store ord
   // Both external overlays mount as live Leaflet panes (2D renderer props)
   assert.ok(view.container.querySelector('[class*="gis-external-raster"]'), "external raster pane must mount");
   assert.ok(view.container.querySelector('[class*="gis-external-vector"]'), "external vector pane must mount");
+  cleanup();
+});
+
+test("hiding the GEE overlay group removes GEE layers from the live Leaflet renderer", async () => {
+  const { pushGeeMapLayer, resetGeeLayerStoreForTest } = await import("../src/lib/geeCloudSuiteClient");
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  pushGeeMapLayer({
+    id: "manual-gee-ndvi",
+    title: "Manual GEE NDVI",
+    datasetId: "manual",
+    operation: "ndvi",
+    bbox: [110, 30, 111, 31],
+    previewDataUrl: "data:image/png;base64,AA==",
+    visible: true,
+    opacity: 0.88,
+    pinned: false,
+    tileUrlTemplate: null,
+    vectorGeoJson: null,
+    visMin: 0,
+    visMax: 1,
+    palette: ["#8c510a"],
+    unit: "NDVI",
+  });
+  const { getGeeLayerStoreSnapshot } = await import("../src/lib/geeCloudSuiteClient");
+  const view: any = render(
+    <div style={{ width: 900, height: 640 }}>
+      <WorkbenchMap
+        declutter
+        chrome="panel"
+        bbox={AOI}
+        aoiBbox={AOI}
+        aoiName="测试 AOI"
+        scenes={[]}
+        layerKey="osm"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+      />
+    </div>,
+  );
+  assert.ok(view.container.querySelector('[class*="gee-stack-pane"]'), "GEE stack must render");
+  await act(async () => {
+    setGroupVisibility("manual", "overlay", false);
+  });
+  assert.equal(
+    view.container.querySelector('[class*="gee-stack-pane"]'),
+    null,
+    "hiding the GEE overlay group must remove GEE layers from the renderer",
+  );
+  cleanup();
+});
+
+test("rerendering Manual -> Agent drops stale Manual GEE layers from the unified store", async () => {
+  const { pushGeeMapLayer, resetGeeLayerStoreForTest } = await import("../src/lib/geeCloudSuiteClient");
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  pushGeeMapLayer({
+    id: "manual-gee-ndvi",
+    title: "Manual GEE NDVI",
+    datasetId: "manual",
+    operation: "ndvi",
+    bbox: [110, 30, 111, 31],
+    previewDataUrl: "data:image/png;base64,AA==",
+    visible: true,
+    opacity: 0.88,
+    pinned: false,
+    tileUrlTemplate: null,
+    previewDataUrl: null,
+    vectorGeoJson: null,
+    visMin: 0,
+    visMax: 1,
+    palette: ["#8c510a"],
+    unit: "NDVI",
+  });
+  const mapProps = {
+    declutter: true,
+    chrome: "panel" as const,
+    bbox: AOI,
+    aoiBbox: AOI,
+    aoiName: "测试 AOI",
+    scenes: [],
+    layerKey: "osm" as const,
+    tiandituToken: "",
+    drawMode: "rect" as const,
+    drawActive: false,
+    onLayerChange: () => {},
+    onDrawModeChange: () => {},
+    onDrawActiveChange: () => {},
+    onClearLayers: () => {},
+    onRectDraw: () => {},
+    onPolygonDraw: () => {},
+    onPointDraw: () => {},
+  };
+  const view: any = render(
+    <div style={{ width: 900, height: 640 }}>
+      <WorkbenchMap {...mapProps} mapWorkspaceId="manual" />
+    </div>,
+  );
+  assert.ok(
+    getMapLayerStoreSnapshot().workspaces.manual.orderedLayerIds.some((id) => id === "gee:manual-gee-ndvi"),
+    "Manual workspace must contain the GEE layer",
+  );
+  // Rerender the same mounted map into an isolated Agent workspace
+  view.rerender(
+    <div style={{ width: 900, height: 640 }}>
+      <WorkbenchMap {...mapProps} mapWorkspaceId="agent:session-1" />
+    </div>,
+  );
+  const agentStore = getMapLayerStoreSnapshot().workspaces["agent:session-1"];
+  assert.equal(
+    agentStore.orderedLayerIds.some((id) => id === "gee:manual-gee-ndvi"),
+    false,
+    "Agent rerender must not leak stale Manual GEE layers",
+  );
+  assert.equal(
+    getMapLayerStoreSnapshot().workspaces.manual.orderedLayerIds.some((id) => id === "gee:manual-gee-ndvi"),
+    true,
+    "Manual workspace must keep its own GEE layers",
+  );
   cleanup();
 });

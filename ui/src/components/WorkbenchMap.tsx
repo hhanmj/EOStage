@@ -170,6 +170,7 @@ import {
   type MapLayerGroup,
   type MapLayerRecord,
   type MapWorkspaceId,
+  nextFocusSequence,
 } from "@/lib/mapLayerStore";
 
 export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
@@ -3514,14 +3515,17 @@ function WorkbenchMapComponent({
   );
   // Store-driven overrides handed to the GEE Leaflet renderer (visibility,
   // opacity, z-order and group hide), plus strict workspace isolation.
+  // Built from ALL workspace GEE layers (including hidden groups/layers) so
+  // hidden GEE groups explicitly pass visible=false / groupHidden=true.
   const geeStoreBridge = useMemo(() => {
     const layers: Record<string, { visible: boolean; opacity: number; zIndex: number | null; group?: MapLayerGroup }> = {};
-    for (const layer of gisRenderable) {
-      if (!layer.id.startsWith("gee:")) continue;
+    for (const id of gisWorkspace.orderedLayerIds) {
+      const layer = gisWorkspace.layersById[id];
+      if (!layer || !layer.id.startsWith("gee:")) continue;
       layers[layer.source.geeLayerId ?? layer.id] = {
         visible: isLayerEffectivelyVisible(gisWorkspace, layer),
         opacity: layer.opacity,
-        zIndex: layer.renderZIndex,
+        zIndex: gisRenderZIndexById[layer.id] ?? null,
         group: layer.group,
       };
     }
@@ -3533,22 +3537,34 @@ function WorkbenchMapComponent({
         vector: !gisWorkspace.groupVisible.vector,
       },
     };
-  }, [gisRenderable, gisWorkspace, mapWorkspaceId]);
+  }, [gisWorkspace, gisRenderZIndexById, mapWorkspaceId]);
 
   const [gisFocusRequest, setGisFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const handleGisFocusBounds = useCallback((bbox: Bbox) => {
     setGisFocusRequest((current) => ({
       bbox,
-      nonce: Math.max(current?.nonce ?? 0, focusBoundsRequest?.nonce ?? 0) + 1,
+      nonce: nextFocusSequence(),
     }));
+  }, []);
+  // Stamp incoming parent requests with the shared sequence counter on arrival
+  // so a newer panel/store request always wins over an older parent nonce.
+  const [stampedParentFocus, setStampedParentFocus] = useState<{ bbox: Bbox; nonce: number } | null>(null);
+  const lastParentFocusRef = useRef<{ bbox: Bbox; nonce: number } | null>(null);
+  useEffect(() => {
+    if (!focusBoundsRequest) {
+      lastParentFocusRef.current = null;
+      setStampedParentFocus(null);
+      return;
+    }
+    if (focusBoundsRequest === lastParentFocusRef.current) return;
+    lastParentFocusRef.current = focusBoundsRequest;
+    setStampedParentFocus({ bbox: focusBoundsRequest.bbox, nonce: nextFocusSequence() });
   }, [focusBoundsRequest]);
   // Newer Zoom-to-Layer request always wins: merge parent, panel and store
-  // requests by nonce (ties prefer the later source, i.e. the store command).
-  // Newer Zoom-to-Layer request always wins: merge parent, panel and store
-  // requests by nonce (ties prefer the later source, i.e. the store command).
+  // requests by the shared sequence counter (ties prefer the later source).
   const gisViewportCommand = gisWorkspace.viewportCommand;
   const effectiveFocusBoundsRequest = resolveEffectiveFocusRequest([
-    focusBoundsRequest,
+    stampedParentFocus,
     gisFocusRequest,
     gisViewportCommand,
   ].filter((request): request is { bbox: Bbox; nonce: number } => request !== null));
@@ -3877,6 +3893,7 @@ function WorkbenchMapComponent({
     });
     return inputs;
   }, [
+    mapWorkspaceId,
     aoiBbox, aoiName, aoiKind, scenes, sceneBbox, orbitLabels, pinnedPreviews,
     geeLayerSnap.layers, extraFootprintLayers, hasGeodataOverlayAvailable,
     effectiveGeodataOverlay, geodataOverlayVisible, activeLocalPmTiles, localPmTilesVisible,
@@ -4824,6 +4841,7 @@ function WorkbenchMapComponent({
           opacity: layer.opacity,
         });
       } else if (layer.kind === "preview" && layer.source.bbox) {
+        storeOverlayIds.add(layer.id);
         images.push({
           id: layer.id,
           bbox: layer.source.bbox,
@@ -4832,6 +4850,7 @@ function WorkbenchMapComponent({
           opacity: layer.opacity,
         });
       } else if (layer.kind === "dem_geodata" && layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
+        storeOverlayIds.add("geodata:active");
         images.push({
           id: effectiveGeodataOverlay.id,
           bbox: effectiveGeodataOverlay.bbox,

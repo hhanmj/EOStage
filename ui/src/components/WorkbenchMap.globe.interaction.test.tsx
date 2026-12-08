@@ -14,6 +14,8 @@ import {
   reorderLayer,
   moveLayerByDelta,
   requestZoomToLayer,
+  setLayerOpacity,
+  setLayerVisibility,
   syncDerivedMapLayers,
 } from "../lib/mapLayerStore";
 import type { Bbox } from "../lib/bridge";
@@ -66,7 +68,7 @@ function fakeRuntime(styleLoaded = true) {
       return true;
     },
   };
-  const state = { removed: 0, resizes: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, moves: [] as any[], terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any, container: null as HTMLElement | null, unprojectOverride: null as ((point: [number, number]) => { lng: number; lat: number } | null) | null };
+  const state = { removed: 0, resizes: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, paints: new Map<string, any>(), layerOrder: [] as string[], moves: [] as any[], terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any, container: null as HTMLElement | null, unprojectOverride: null as ((point: [number, number]) => { lng: number; lat: number } | null) | null };
   class FakeMap {
     _camera: any = null;
     constructor(options: any) {
@@ -103,10 +105,21 @@ function fakeRuntime(styleLoaded = true) {
       sources.set(id, entry.type === "geojson" ? { ...entry, setData(this: any, data: unknown) { this.data = data; } } : { ...entry, updateImage(this: any, update: any) { this.image = update.image; }, remove() { sources.delete(id); } });
     }
     getLayer(id: string) { return layers.get(id); }
-    addLayer(layer: unknown) { layers.set((layer as any).id, layer); }
-    moveLayer(id: string, beforeId?: string) { state.moves.push([id, beforeId]); }
-    setPaintProperty() {}
-    removeLayer(id: string) { layers.delete(id); }
+    addLayer(layer: unknown) { const id = (layer as any).id; layers.set(id, layer); state.layerOrder.push(id); }
+    moveLayer(id: string, beforeId?: string) {
+      state.moves.push([id, beforeId]);
+      const idx = state.layerOrder.indexOf(id);
+      if (idx >= 0) state.layerOrder.splice(idx, 1);
+      if (beforeId) {
+        const beforeIdx = state.layerOrder.indexOf(beforeId);
+        if (beforeIdx >= 0) state.layerOrder.splice(beforeIdx, 0, id);
+        else state.layerOrder.push(id);
+      } else {
+        state.layerOrder.push(id);
+      }
+    }
+    setPaintProperty(id: string, property: string, value: any) { state.paints.set(`${id}:${property}`, value); }
+    removeLayer(id: string) { layers.delete(id); const idx = state.layerOrder.indexOf(id); if (idx >= 0) state.layerOrder.splice(idx, 1); }
     removeSource(id: string) { sources.delete(id); }
     isStyleLoaded() { return styleLoaded; }
     fitBounds(bounds: unknown, options: unknown) {
@@ -153,7 +166,7 @@ function fakeRuntime(styleLoaded = true) {
     getCanvasContainer() { return state.canvasContainer; }
     zoomIn() { state.zoom += 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
     zoomOut() { state.zoom -= 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
-    getStyle() { return { layers: [...layers.values()] }; }
+    getStyle() { return { layers: state.layerOrder.map((id) => layers.get(id)).filter(Boolean) }; }
     queryRenderedFeatures() { return [{ properties: { sceneId: sceneKey } }]; }
     getCanvas() { return state.canvas; }
     getContainer() { return state.container; }
@@ -997,20 +1010,25 @@ test("3D overlay array follows the live store reorder (preview above geodata aft
   />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok(globe.sources.has("globe-aoi")));
-  const orderBefore = Array.from(globe.sources.keys());
-  const geodataId = orderBefore.find((id) => id.startsWith("globe-image-geodata"))!;
-  const previewId = orderBefore.find((id) => id.startsWith("globe-image-preview"))!;
-  // Initially geodata stacks below preview in the renderer (store order: preview higher)
-  assert.ok(orderBefore.indexOf(geodataId) < orderBefore.indexOf(previewId), "initially preview stacks above geodata");
-  // Move preview below geodata in the store -> 3D must re-stack without a rebuild
+  const orderBefore = [...globe.state.layerOrder];
+  const geodataLayer = orderBefore.find((id) => id.startsWith("globe-image-geodata"))!;
+  const previewLayer = orderBefore.find((id) => id.startsWith("globe-image-preview"))!;
+  // Initially geodata (lower in the top-down store array) must render below preview, both beneath AOI
+  assert.ok(orderBefore.indexOf(geodataLayer) < orderBefore.indexOf(previewLayer), "initially preview stacks above geodata");
+  // Move geodata above preview in the store -> 3D must re-stack without a rebuild
   await act(async () => {
-    moveLayerByDelta("manual", "preview:preview-1", 1);
+    moveLayerByDelta("manual", "geodata:active", -1);
   });
   await waitFor(() => {
-    const restack = globe.state.moves.some((move) =>
-      String(move[0]).startsWith("globe-image-geodata") &&
-      String(move[1] ?? "").startsWith("globe-image-preview"));
-    assert.ok(restack, "geodata must be re-stacked above preview after store reorder");
+    const geodataLayer = globe.state.layerOrder.find((id) => id.startsWith("globe-image-geodata"))!;
+    const previewLayer = globe.state.layerOrder.find((id) => id.startsWith("globe-image-preview"))!;
+    const aoiIdx = globe.state.layerOrder.indexOf("globe-aoi-fill");
+    // geodata (now the higher store layer) must render ABOVE preview, both beneath AOI:
+    // earlier list entries render below, so preview comes BEFORE geodata and both precede aoi-fill.
+    assert.ok(geodataLayer && previewLayer, "both image overlays must exist");
+    assert.ok(globe.state.layerOrder.indexOf(previewLayer) < globe.state.layerOrder.indexOf(geodataLayer),
+      "higher store layer must render above the lower one after reorder");
+    assert.ok(globe.state.layerOrder.indexOf(geodataLayer) < aoiIdx, "imagery must stay beneath AOI");
   });
 });
 
@@ -1051,7 +1069,7 @@ test("newer panel Zoom-to-Layer request wins over an older parent request in 3D"
           footprintGeojson: null,
           message: "",
         }]}
-        focusBoundsRequest={{ bbox: parentBbox, nonce: 1 }}
+        focusBoundsRequest={{ bbox: parentBbox, nonce: 100 }}
       />
     </div>,
   );
@@ -1073,4 +1091,115 @@ test("resolveEffectiveFocusRequest lets the newer Zoom-to-Layer request always w
   assert.equal(resolveEffectiveFocusRequest([older, newer]), newer);
   assert.equal(resolveEffectiveFocusRequest([newer, older]), newer);
   assert.equal(resolveEffectiveFocusRequest([]), null);
+});
+
+test("3D external vectors hide/remove cleanly and update opacity/GeoJSON", async () => {
+  resetMapLayerStoreForTest();
+  registerExternalMapLayer("manual", {
+    id: "insar:coherence",
+    providerId: "insar-coherence-plugin",
+    kind: "external_vector",
+    title: "InSAR Coherence",
+    persistence: "persistent",
+    opacity: 0.9,
+    legend: { items: [{ label: "Coherence", color: "#1d4ed8" }] },
+    source: { bbox, geojson: { type: "FeatureCollection", features: [{ type: "Feature", geometry: { type: "Polygon", coordinates: [[[110.1, 30.1], [110.9, 30.1], [110.9, 30.9], [110.1, 30.9], [110.1, 30.1]]] } }] } },
+  });
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.layers.has("globe-external-vector:insar:coherence")));
+  const sourceId = "globe-external-vector:insar:coherence";
+  assert.ok(globe.sources.has(sourceId));
+  // Opacity change on the live layer updates paint properties without churn
+  await act(async () => {
+    setLayerOpacity("manual", "insar:coherence", 0.25);
+  });
+  await waitFor(() => {
+    assert.equal(globe.state.paints.get(`${sourceId}:fill-opacity`), 0.25 * 0.35, "fill opacity must update");
+    assert.equal(globe.state.paints.get(`${sourceId}-outline:line-opacity`), 0.25, "line opacity must update");
+  });
+  // Hiding the store layer removes both the fill, outline and source
+  await act(async () => {
+    setLayerVisibility("manual", "insar:coherence", false);
+  });
+  await waitFor(() => {
+    assert.equal(globe.layers.has(sourceId), false, "hidden vector fill layer must be removed");
+    assert.equal(globe.layers.has(`${sourceId}-outline`), false, "hidden vector outline must be removed");
+    assert.equal(globe.sources.has(sourceId), false, "hidden vector source must be removed");
+  });
+});
+
+test("3D preview overlays render exactly once in store order", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  const view = render(<Harness
+    globe={globe}
+    pinnedPreviews={[{
+      sceneId: "s1",
+      identity: "preview-1",
+      productKey: "s1",
+      url: "data:image/png;base64,AA==",
+      tileLayer: null,
+      bbox,
+      footprintGeojson: null,
+      message: "",
+    }]}
+  />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  const previewImageLayers = Array.from(globe.layers.keys()).filter((id) => id.startsWith("globe-image-preview"));
+  assert.equal(previewImageLayers.length, 1, "store preview must render exactly once (no duplicate fallback copy)");
+});
+
+test("3D footprint opacity slider updates scene fill & line paint in 3D", async () => {
+  resetMapLayerStoreForTest();
+  syncDerivedMapLayers("manual", [
+    {
+      id: "workbench:scene-footprints",
+      kind: "scene_footprint",
+      group: "vector",
+      origin: "workbench",
+      title: "Footprints",
+      persistence: "system",
+      visible: true,
+      opacity: 0.5,
+      pinned: true,
+      removable: false,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: { bbox },
+    },
+  ]);
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} sceneList={[{
+    scene_id: "S1A-FOOT-01",
+    product_key: "S1A-FOOT-01",
+    platform: "Sentinel-1A",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV+VH",
+    acquisition_datetime: "2026-10-01T10:00:00Z",
+    orbit_direction: "ascending",
+    footprint_bbox: { west: 110.1, south: 30.1, east: 110.9, north: 30.9, crs: "EPSG:4326" },
+  }]} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill")));
+  assert.equal(globe.state.paints.get("globe-scene-fill:fill-opacity"), undefined, "baseline 0.5 scale applied at creation");
+  await act(async () => {
+    setLayerOpacity("manual", "workbench:scene-footprints", 0.2);
+  });
+  await waitFor(() => {
+    const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity");
+    assert.ok(Array.isArray(fillOpacity), "scene fill opacity must update in 3D");
+    assert.deepEqual((fillOpacity as any[])[2], 0, "selected branch stays 0");
+    const generalBranch = (fillOpacity as any[])[4] as any[];
+    assert.deepEqual(generalBranch[2], 0.14 * 0.2, "general hovered branch must scale");
+    const lineOpacity = globe.state.paints.get("globe-scene-fill-outline:line-opacity");
+    assert.ok(Array.isArray(lineOpacity), "scene line opacity must update in 3D");
+    assert.deepEqual((lineOpacity as any[])[5], 0.82 * 0.2, "line default branch must scale");
+  });
 });

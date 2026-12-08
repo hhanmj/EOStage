@@ -758,6 +758,18 @@ export function clearSwipe(workspaceId: MapWorkspaceId): void {
   });
 }
 
+let focusSequence = 0;
+
+/**
+ * Shared monotonic sequence counter across parent, panel and store zoom-to-layer
+ * requests, so the newest request ALWAYS wins regardless of which source
+ * produced it (a store request must not lose to an older parent nonce).
+ */
+export function nextFocusSequence(): number {
+  focusSequence += 1;
+  return focusSequence;
+}
+
 export function requestZoomToBbox(
   workspaceId: MapWorkspaceId,
   bbox: Bbox,
@@ -766,7 +778,7 @@ export function requestZoomToBbox(
   updateWorkspace(workspaceId, (current) => ({
     ...current,
     viewportCommand: {
-      nonce: (current.viewportCommand?.nonce ?? 0) + 1,
+      nonce: nextFocusSequence(),
       bbox,
       layerId,
     },
