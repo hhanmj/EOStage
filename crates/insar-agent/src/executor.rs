@@ -93,6 +93,14 @@ pub struct ToolResult {
     pub summary: Value,
     pub observed_at: String,
     pub source: String,
+    /// Host-only facts for desktop event cards. Never traced or returned to
+    /// the model; currently used only for authorized local export paths.
+    pub local_summary: Option<Value>,
+}
+
+pub struct ReadOutcome {
+    pub summary: Value,
+    pub local_summary: Option<Value>,
 }
 
 /// Host-only read context. It is never serialized into tool input or traces.
@@ -160,6 +168,17 @@ impl<P: ToolPort> Executor<P> {
         trace: &mut RunWriter,
         context: &ReadContext,
     ) -> Result<Value, ExecutionError> {
+        self.call_read_outcome_with_context(tool_id, input, trace, context)
+            .map(|outcome| outcome.summary)
+    }
+
+    pub fn call_read_outcome_with_context(
+        &mut self,
+        tool_id: &str,
+        input: &Value,
+        trace: &mut RunWriter,
+        context: &ReadContext,
+    ) -> Result<ReadOutcome, ExecutionError> {
         let tool = catalog::resolve(tool_id).map_err(|_| ExecutionError::ToolDenied)?;
         // Disclosing an external request requires a separate session approval;
         // this API is restricted to tier 0 until that approval is available.
@@ -188,13 +207,17 @@ impl<P: ToolPort> Executor<P> {
                 &json!({"tool_id":tool_id,"version":tool.version,"tier":"none"}),
             )?;
         }
-        self.record(
+        let summary = self.record(
             tool_id,
             &summary,
             trace,
             &response.observed_at,
             &response.source,
-        )
+        )?;
+        Ok(ReadOutcome {
+            summary,
+            local_summary: response.local_summary,
+        })
     }
     #[allow(
         clippy::too_many_arguments,
@@ -248,6 +271,7 @@ impl<P: ToolPort> Executor<P> {
                             summary: value,
                             observed_at: now.into(),
                             source: "store_task_readback".into(),
+                            local_summary: None,
                         }
                     }
                     _ => return Err(ExecutionError::ResultUnknown),

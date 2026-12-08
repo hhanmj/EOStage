@@ -475,8 +475,8 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
                     "pass features to export hand-built geometries, or batch_id to export a frozen session batch",
                 )?;
                 require(
-                    (r.features.is_object() || r.features.is_array())
-                        || r.batch_id.as_deref().is_some_and(|id| id.trim().is_empty()),
+                    !(r.features.is_object() || r.features.is_array())
+                        || r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()),
                     "batch_id and features cannot be given together; use batch_id alone or features alone",
                 )?;
                 Ok(())
@@ -681,7 +681,7 @@ fn local_file_export<S: UnifiedApplication>(
     service: &mut S,
     tool_id: &str,
     input: &Value,
-) -> Result<Value, ErrorClass> {
+) -> Result<ToolResult, ErrorClass> {
     let default_root = service
         .application_default_output_root()
         .ok()
@@ -710,7 +710,15 @@ fn local_file_export<S: UnifiedApplication>(
             json!({"ok": true, "export": exported})
         }
     };
-    crate::run::safe_value(&sanitize(&result)).map_err(|_| ErrorClass::Permission)
+    Ok(ToolResult {
+        summary: crate::run::safe_value(&sanitize(&result)).map_err(|_| ErrorClass::Permission)?,
+        // The desktop event card needs the real authorized path. This value
+        // stays host-local: executor::record and all model-facing boundaries
+        // continue to use only the marker-preserved `summary` above.
+        local_summary: Some(result),
+        observed_at: observed_now()?,
+        source: "local_file_export".into(),
+    })
 }
 
 /// Only tools registered by the catalog are executable. Approval is enforced by
@@ -770,6 +778,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                     .map_err(|_| ErrorClass::Permission)?,
                 observed_at: observed_now()?,
                 source: "native_gis".into(),
+                local_summary: None,
             });
         }
         self.read(target_command, input)
@@ -813,7 +822,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
             ))
             .map_err(|_| ErrorClass::Permission)?,
             "export_local_table" | "write_local_document" | "export_spatial_vector" => {
-                local_file_export(&mut self.service, &tool.tool_id, input)?
+                return local_file_export(&mut self.service, &tool.tool_id, input);
             }
             "credential_readiness" => self.service.application_credential_categories()?,
             "workbench_page" => {
@@ -871,6 +880,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
             summary: safe,
             observed_at: observed_now()?,
             source: "application_service".into(),
+            local_summary: None,
         })
     }
     fn submit(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass> {
@@ -958,6 +968,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                 .map_err(|_| ErrorClass::Permission)?,
             observed_at: observed_now()?,
             source: "application_service".into(),
+            local_summary: None,
         })
     }
     fn task_state(&mut self, task_id: &str, event_id: &str) -> Result<Option<Value>, ErrorClass> {

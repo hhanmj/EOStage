@@ -391,7 +391,8 @@ impl UnifiedApplication for Fake {
         }
         assert_eq!(checked_item_ids, &["S1A"]);
         Ok(Some(vec![
-            json!({"item_id": "S1A", "scene_id": "S1A", "selected": true}),
+            json!({"item_id": "S1A", "scene_id": "S1A", "selected": true,
+                "footprint": {"type": "Polygon", "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 31.0], [100.0, 30.0]]]}}),
             json!({"item_id": "S1B", "scene_id": "S1B"}),
         ]))
     }
@@ -12380,6 +12381,190 @@ fn batch_only_export_wires_persisted_selection_through_the_session_tool_path() {
     let csv = fs::read_to_string(f.root.join("out/selected.csv")).unwrap();
     assert!(csv.contains("S1A"));
     assert!(!csv.contains("S1B"));
+}
+
+#[test]
+fn batch_vector_export_keeps_the_real_card_path_and_redacts_the_model_boundary() {
+    let f = fixture("batch-vector-export", vec![]);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-export".into());
+    let output_dir = f.root.join("out");
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("seed-search"),
+        tool_turn(
+            "seed-progress",
+            "search_progress",
+            json!({"request_id": "req-latest"}),
+        ),
+        tool_turn(
+            "export-vector",
+            "export_spatial_vector",
+            json!({"filename": "selected", "format": "kml", "batch_id": "batch-export",
+                "selected_only": true, "output_dir": output_dir.to_string_lossy()}),
+        ),
+        raw_turn("已导出勾选场景足迹。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "导出勾选场景足迹", with_aoi())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    let path = output_dir.join("selected.kml");
+    assert!(path.is_file());
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let card = events
+        .iter()
+        .find(|event| {
+            event.kind == "tool_round"
+                && event.payload.get("call_id").and_then(Value::as_str) == Some("export-vector")
+                && event.payload.get("status").and_then(Value::as_str) == Some("done")
+        })
+        .and_then(|event| event.payload.get("export_card"))
+        .expect("successful vector export must project a file card");
+    assert_eq!(
+        card["path"],
+        fs::canonicalize(&path).unwrap().to_string_lossy().as_ref()
+    );
+    assert_eq!(card["feature_count"], 1);
+
+    let outbound = outbound_bodies(&f, &run)
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !outbound.contains(output_dir.to_string_lossy().as_ref()),
+        "{outbound}"
+    );
+    assert!(
+        outbound.contains("[local-reference]") || outbound.contains("[local]"),
+        "{outbound}"
+    );
+}
+
+#[test]
+fn batch_vector_export_denies_batch_and_features_together_with_the_true_detail() {
+    let f = fixture("batch-vector-exclusive", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "export-vector-both",
+            "export_spatial_vector",
+            json!({"filename": "scenes", "format": "kml", "batch_id": "batch-export",
+                "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]}),
+        ),
+        raw_turn("参数互斥。"),
+    ]);
+    let _run = f
+        .host
+        .send(&f.session, "导出", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let result = last_tool_result(&f);
+    assert_eq!(result["code"], "AGENT_INVALID_REQUEST");
+    assert_eq!(
+        result["detail"],
+        "batch_id and features cannot be given together; use batch_id alone or features alone"
+    );
+}
+
+#[test]
+fn hand_built_exports_keep_real_card_paths_but_redact_outbound_requests() {
+    let f = fixture("hand-built-export-cards", vec![]);
+    let output_dir = f.root.join("out");
+    *f.fake.default_output.lock().unwrap() = Some(output_dir.to_string_lossy().into_owned());
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "export-table",
+            "export_local_table",
+            json!({"filename": "rows", "format": "csv", "columns": ["scene"], "rows": [["S1A"]]}),
+        ),
+        tool_turn(
+            "export-vector",
+            "export_spatial_vector",
+            json!({"filename": "features", "format": "kml",
+                "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]}),
+        ),
+        raw_turn("已导出。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "导出表格和矢量", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    for (call_id, filename) in [
+        ("export-table", "rows.csv"),
+        ("export-vector", "features.kml"),
+    ] {
+        let card = events
+            .iter()
+            .find(|event| {
+                event.kind == "tool_round"
+                    && event.payload.get("call_id").and_then(Value::as_str) == Some(call_id)
+                    && event.payload.get("status").and_then(Value::as_str) == Some("done")
+            })
+            .and_then(|event| event.payload.get("export_card"))
+            .unwrap_or_else(|| panic!("missing card for {call_id}: {events:?}"));
+        assert_eq!(
+            card["path"],
+            fs::canonicalize(output_dir.join(filename))
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+    }
+
+    let outbound = outbound_bodies(&f, &run)
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !outbound.contains(output_dir.to_string_lossy().as_ref()),
+        "{outbound}"
+    );
+    assert!(
+        outbound.contains("[local-reference]") || outbound.contains("[local]"),
+        "{outbound}"
+    );
+}
+
+#[test]
+fn batch_export_trace_keeps_marker_preserved_file_facts() {
+    let f = fixture("batch-export-trace", vec![]);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-export".into());
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("seed-search"),
+        tool_turn(
+            "seed-progress",
+            "search_progress",
+            json!({"request_id": "req-latest"}),
+        ),
+        tool_turn(
+            "export-table",
+            "export_local_table",
+            json!({"filename": "trace", "format": "csv", "batch_id": "batch-export",
+                "selected_only": true, "output_dir": f.root.join("out").to_string_lossy()}),
+        ),
+        raw_turn("已导出。"),
+    ]);
+    let run = f.host.send(&f.session, "导出", with_aoi()).unwrap();
+    f.wait_for("conclusion");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    let summary = trace
+        .iter()
+        .find(|event| {
+            event.kind == "tool_result"
+                && event.payload.get("tool_id").and_then(Value::as_str)
+                    == Some("export_local_table")
+        })
+        .map(|event| &event.payload["summary"])
+        .expect("missing export tool_result");
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["export"]["filename"], "trace.csv");
+    assert_eq!(summary["export"]["row_count"], 1);
+    assert_eq!(summary["export"]["path"], "[local]");
 }
 
 #[test]

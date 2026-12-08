@@ -2602,24 +2602,32 @@ pub fn batch_table_rows(
     Ok((columns, rows))
 }
 
+fn batch_document_items<'a>(
+    items: &'a [Value],
+    selected_only: bool,
+) -> Result<Vec<&'a Value>, LocalFileError> {
+    let selected: Vec<&Value> = items
+        .iter()
+        .filter(|item| {
+            !selected_only || item.get("selected").and_then(Value::as_bool) == Some(true)
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err(LocalFileError::Empty(
+            "batch_id",
+            "the batch carries no scenes to export; check the batch_id or export without selected_only".into(),
+        ));
+    }
+    Ok(selected)
+}
+
 /// Materialize frozen batch items into a Markdown scene list (the default
 /// report for write_local_document with batch_id).
 pub fn batch_document_content(
     items: &[Value],
     selected_only: bool,
 ) -> Result<String, LocalFileError> {
-    let items: Vec<&Value> = items
-        .iter()
-        .filter(|item| {
-            !selected_only || item.get("selected").and_then(Value::as_bool) == Some(true)
-        })
-        .collect();
-    if items.is_empty() {
-        return Err(LocalFileError::Empty(
-            "batch_id",
-            "the batch carries no scenes to export; check the batch_id or export without selected_only".into(),
-        ));
-    }
+    let items = batch_document_items(items, selected_only)?;
     let mut out = String::from("# 景清单\n\n");
     for item in items {
         let scene = item
@@ -2739,6 +2747,8 @@ pub fn write_local_document_from_batch(
             "unsupported document format; supported formats are md and txt".into(),
         ));
     }
+    let document_items = batch_document_items(items, selected_only)?;
+    let row_count = document_items.len();
     let content = batch_document_content(items, selected_only)?;
     write_new_file(
         output_dir,
@@ -2747,7 +2757,7 @@ pub fn write_local_document_from_batch(
         DOCUMENT_FORMATS,
         || Ok(content.as_bytes().to_vec()),
         default_root,
-        0,
+        row_count,
         0,
     )
 }
@@ -3732,7 +3742,7 @@ mod tests {
         assert_eq!(columns, fields);
 
         // selected_only document + vector
-        let (_p, _e) = write_local_document_from_batch(
+        let (_p, document) = write_local_document_from_batch(
             "sel-scenes",
             "md",
             Some(&dir.to_string_lossy()),
@@ -3750,6 +3760,10 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(
+            document.row_count, 6,
+            "document metadata counts the filtered scenes"
+        );
         assert_eq!(exported.feature_count, 6);
 
         // Unknown fields are refused, not silently empty.

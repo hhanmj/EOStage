@@ -7468,7 +7468,8 @@ where
         {
             match self.export_frozen_batch(call) {
                 Ok(summary) => {
-                    let safe = crate::run::safe_value(&summary).unwrap_or_else(|_| json!({}));
+                    let safe = crate::run::safe_value(&host::sanitize(&summary))
+                        .unwrap_or_else(|_| json!({"ok": summary.get("ok").cloned().unwrap_or(Value::Null), "note": "result_redacted"}));
                     let fp = format!(
                         "{:x}",
                         Sha256::digest(serde_json::to_vec(&safe).unwrap_or_default())
@@ -7689,13 +7690,13 @@ where
                 let read_context = crate::executor::ReadContext {
                     message_file: self.local.message_file.clone(),
                 };
-                match lock(&self.executor).call_read_with_context(
+                match lock(&self.executor).call_read_outcome_with_context(
                     &call.name,
                     &call.arguments,
                     &mut writer,
                     &read_context,
                 ) {
-                    Ok(summary) => Ok(summary),
+                    Ok(outcome) => Ok(outcome),
                     Err(ExecutionError::Stalled) => {
                         let stall_summary = json!({
                             "ok": false,
@@ -7715,21 +7716,22 @@ where
             }
         };
         match outcome {
-            Ok(mut summary) => {
+            Ok(mut outcome) => {
                 if self.truncated.load(Ordering::Acquire) {
                     return Err(ModelError::new(ErrorKind::Cancelled, None));
                 }
                 self.reset_failures();
+                let summary = &mut outcome.summary;
                 if let Some(key) = read_cache_key {
                     lock(&self.read_call_cache).insert(key, summary.clone());
                 }
-                self.record_verified_admin_codes(&call.name, &summary);
+                self.record_verified_admin_codes(&call.name, summary);
                 if call.name == "search_progress" {
                     self.host.record_search_batch(
                         &self.session_id,
                         &self.run_id,
                         (self.run_epoch, &self.truncated, self.workspace_generation),
-                        &summary,
+                        summary,
                         &mut writer,
                     );
                     let observed_req_id = summary
@@ -7738,11 +7740,12 @@ where
                         .or_else(|| call.arguments.get("request_id").and_then(Value::as_str))
                         .map(str::to_owned);
                     if let Some(req_id) = observed_req_id {
-                        lock(&self.circuit_breaker).observe_search_progress(&req_id, &mut summary);
+                        lock(&self.circuit_breaker).observe_search_progress(&req_id, summary);
                     }
                 }
-                round("done", true, Some(&summary));
-                Ok(summary)
+                let card_summary = outcome.local_summary.as_ref().unwrap_or(summary);
+                round("done", true, Some(card_summary));
+                Ok(outcome.summary)
             }
             Err(denial) => {
                 self.note_failure();

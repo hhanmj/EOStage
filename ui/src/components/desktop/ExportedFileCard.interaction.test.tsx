@@ -57,6 +57,25 @@ test("ExportedFileCard renders filename, format badge, size and localized action
   assert.equal(revealed, CARD.path);
 });
 
+test("batch Markdown card shows the filtered scene count and opens the real path", () => {
+  let opened = "";
+  const path = "/Users/me/Downloads/hefei_s1_summary.md";
+  const { container, getByText } = render(
+    <I18nProvider locale="zh-CN">
+      <ExportedFileCard
+        card={{ ...CARD, path, filename: "hefei_s1_summary.md", format: "md", row_count: 12 } as never}
+        onOpenFile={(value) => {
+          opened = value;
+        }}
+      />
+    </I18nProvider>,
+  );
+  assert.equal(getByText("12 行").textContent, "12 行");
+  assert.equal(container.querySelector('[data-testid="exported-file-path"]')?.textContent, path);
+  fireEvent.click(container.querySelector('[data-testid="btn-export-card-open"]')!);
+  assert.equal(opened, path);
+});
+
 test("ExportedFileCard localizes English actions", () => {
   setCurrentLocale("en");
   try {

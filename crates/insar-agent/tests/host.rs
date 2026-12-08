@@ -243,6 +243,36 @@ fn host_read_does_not_export_unbounded_provider_payload_as_agent_summary() {
 }
 
 #[test]
+fn spatial_vector_input_accepts_exactly_one_of_batch_or_features() {
+    let batch = json!({"batch_id": "batch-1", "filename": "scenes", "format": "kml"});
+    assert_eq!(
+        insar_agent::host::input_problem("export_spatial_vector", &batch),
+        None
+    );
+
+    let features = json!({
+        "filename": "scenes", "format": "kml",
+        "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]
+    });
+    assert_eq!(
+        insar_agent::host::input_problem("export_spatial_vector", &features),
+        None
+    );
+
+    let mut both = features.clone();
+    both["batch_id"] = json!("batch-1");
+    assert_eq!(
+        insar_agent::host::input_problem("export_spatial_vector", &both).as_deref(),
+        Some(
+            "batch_id and features cannot be given together; use batch_id alone or features alone"
+        )
+    );
+
+    let neither = json!({"filename": "scenes", "format": "kml"});
+    assert!(insar_agent::host::input_problem("export_spatial_vector", &neither).is_some());
+}
+
+#[test]
 fn host_refuses_read_arguments_that_executor_would_have_rejected() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut port = HostPort::new(FakeService(Arc::clone(&calls)));

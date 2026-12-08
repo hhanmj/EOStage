@@ -115,6 +115,7 @@ impl ToolPort for OfflinePort {
             },
             observed_at: "2026-10-23T09:00:00Z".into(),
             source: "local".into(),
+            local_summary: None,
         })
     }
     fn submit(&mut self, command: &str, input: &Value) -> Result<ToolResult, ErrorClass> {
@@ -132,6 +133,7 @@ impl ToolPort for OfflinePort {
             summary: json!({"task_id":request.task_id,"status":updated.runtime.status,"revision":updated.runtime.revision}),
             observed_at: "2026-10-23T09:01:30Z".into(),
             source: "store".into(),
+            local_summary: None,
         })
     }
     fn task_state(&mut self, task_id: &str, event_id: &str) -> Result<Option<Value>, ErrorClass> {
@@ -194,6 +196,7 @@ impl ToolPort for ContextPort {
             summary: json!({"ok": true, "format": "GTiff"}),
             observed_at: "2026-12-04T00:00:00Z".into(),
             source: "native_gis".into(),
+            local_summary: None,
         })
     }
     fn submit(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {
@@ -521,6 +524,7 @@ fn non_terminal_search_progress_polls_do_not_stall_executor_while_terminal_repea
                 summary,
                 observed_at: "2026-11-11T09:50:00Z".into(),
                 source: "local".into(),
+                local_summary: None,
             })
         }
         fn submit(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {

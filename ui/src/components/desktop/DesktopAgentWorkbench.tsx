@@ -94,6 +94,7 @@ import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
   classifyStreamEvents,
+  appendUniqueStreamEvents,
   confirmSnapshotOf,
   buildSendContext,
   errorCancelledWording,
@@ -2764,11 +2765,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => {
-            const existingSeqs = new Set(prev.map((e) => e.seq));
-            const newOnes = page.events.filter((e) => !existingSeqs.has(e.seq));
-            return [...prev, ...newOnes];
-          });
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
 
           // 若本批事件已固化 message 或 conclusion，清空对应的临时增量缓冲
           if (
@@ -3811,11 +3808,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (!isSendStillCurrent()) return;
       if (page.events.length > 0) {
         cursorRef.current = page.cursor;
-        setEvents((prev) => {
-          const existingSeqs = new Set(prev.map((e) => e.seq));
-          const newOnes = page.events.filter((e) => !existingSeqs.has(e.seq));
-          return [...prev, ...newOnes];
-        });
+        setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
       }
 
       const updatedRuns = await agent.runsList(targetSessionId);
@@ -4348,7 +4341,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => [...prev, ...page.events]);
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
         }
       }
     } catch (err: any) {
@@ -4371,7 +4364,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => [...prev, ...page.events]);
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
         }
       }
     } catch (err: any) {
