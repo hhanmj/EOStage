@@ -224,6 +224,78 @@ test("InsarProcessingPage uses live costs, filters temporal baseline, shows grou
   }
 });
 
+test("InsarProcessingPage keeps the latest deployment account request when responses arrive out of order", async () => {
+  const pendingAccounts = new Map<
+    string,
+    { resolve: (account: Hyp3AccountAndCosts) => void }
+  >();
+  const requestedDeployments: string[] = [];
+  const makeAccount = (remainingCredits: number): Hyp3AccountAndCosts => ({
+    user: { user_id: "sar-user", credits_per_month: 8000, remaining_credits: remainingCredits },
+    costs: {
+      rtc_gamma_by_resolution: { "30": 5, "20": 15, "10": 60 },
+      insar_gamma_by_looks: { "20x4": 10, "10x2": 15 },
+      insar_isce_burst_cost: 2,
+      insar_isce_multi_burst_by_looks: {},
+    },
+    costs_from_server: true,
+  });
+
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+      jobs: [],
+      active_downloads: [],
+    }),
+    savePrefs: async (prefs) => prefs,
+    refreshAccountAndCosts: (deployment) => {
+      requestedDeployments.push(deployment);
+      return new Promise<Hyp3AccountAndCosts>((resolve) => {
+        pendingAccounts.set(deployment, { resolve });
+      });
+    },
+  });
+
+  try {
+    const view = render(
+      React.createElement(InsarProcessingPage, {
+        scenes: [],
+        onOpenAccountSettings: () => {},
+      }),
+    );
+    await waitFor(() => assert.deepEqual(requestedDeployments, ["basic"]));
+
+    fireEvent.click(view.getByTestId("hyp3-deployment-select"));
+    fireEvent.click(view.getAllByRole("option")[1]);
+    await waitFor(() => assert.deepEqual(requestedDeployments, ["basic", "plus"]));
+
+    // Re-selecting the current deployment must coalesce with its in-flight load.
+    fireEvent.click(view.getByTestId("hyp3-deployment-select"));
+    fireEvent.click(view.getAllByRole("option")[1]);
+    assert.deepEqual(requestedDeployments, ["basic", "plus"]);
+
+    await act(async () => {
+      pendingAccounts.get("basic")?.resolve(makeAccount(101));
+    });
+    assert.equal(view.getByTestId("hyp3-credits-badge").textContent?.includes("101"), false);
+    assert.equal(view.getByTestId("hyp3-credits-badge").textContent?.includes("202"), false);
+    assert.equal((view.getByTestId("hyp3-refresh-credits-btn") as HTMLButtonElement).disabled, true);
+
+    await act(async () => {
+      pendingAccounts.get("plus")?.resolve(makeAccount(202));
+    });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("hyp3-credits-badge").textContent?.includes("202"));
+      assert.equal((view.getByTestId("hyp3-refresh-credits-btn") as HTMLButtonElement).disabled, false);
+    });
+    assert.deepEqual(requestedDeployments, ["basic", "plus"]);
+  } finally {
+    setHyp3TestAdapter(null);
+    cleanup();
+  }
+});
+
 test("InsarProcessingPage runs validate_only and submit flows switching to jobs tab and calling onSubmitted", async () => {
   let validateCalled = 0;
   let submittedPayloads: Hyp3NewJobRequest[] = [];

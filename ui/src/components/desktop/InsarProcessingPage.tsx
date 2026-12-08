@@ -376,23 +376,37 @@ export function InsarProcessingPage({
     baseline: null,
     account: null,
   });
-  const accountLoadInFlightRef = useRef(false);
+  const accountLoadGenerationRef = useRef(0);
+  const accountLoadInFlightRef = useRef<{
+    deployment: Hyp3Deployment;
+    generation: number;
+  } | null>(null);
+  const accountCostsDeploymentRef = useRef<Hyp3Deployment | null>(null);
 
   const loadAccount = useCallback(async (dep: Hyp3Deployment) => {
-    if (accountLoadInFlightRef.current) return;
-    accountLoadInFlightRef.current = true;
+    // Only the same deployment can share an in-flight request; switching
+    // deployments supersedes it so the new account is always fetched.
+    if (accountLoadInFlightRef.current?.deployment === dep) return;
+    const generation = ++accountLoadGenerationRef.current;
+    accountLoadInFlightRef.current = { deployment: dep, generation };
+    if (accountCostsDeploymentRef.current !== dep) setAccountCosts(null);
     setLoadingAccount(true);
     setAccountError(null);
     insarErrorCodeRef.current.account = null;
     try {
       const res = await hyp3RefreshAccountAndCosts(dep);
+      if (accountLoadGenerationRef.current !== generation) return;
+      accountCostsDeploymentRef.current = dep;
       setAccountCosts(res);
     } catch (err) {
+      if (accountLoadGenerationRef.current !== generation) return;
       insarErrorCodeRef.current.account = extractInsarErrorCode(err);
       setAccountError(extractHyp3ErrorMessage(err));
     } finally {
-      accountLoadInFlightRef.current = false;
-      setLoadingAccount(false);
+      if (accountLoadGenerationRef.current === generation) {
+        accountLoadInFlightRef.current = null;
+        setLoadingAccount(false);
+      }
     }
   }, []);
 
@@ -432,13 +446,13 @@ export function InsarProcessingPage({
     };
   }, [loadAccount]);
 
-  // One effect owns automatic account refresh; loadAccount coalesces any
-  // overlapping explicit request without letting completion retry a failure.
+  // One effect owns automatic account refresh; loadAccount coalesces only
+  // same-deployment overlap and latest-request-wins prevents stale responses.
   useEffect(() => {
     if (
       activeTab === "compose" &&
       readiness === "ready" &&
-      !accountCosts
+      (!accountCosts || accountCostsDeploymentRef.current !== deployment)
     ) {
       void loadAccount(deployment);
     }
