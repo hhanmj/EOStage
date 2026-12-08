@@ -7532,15 +7532,24 @@ fn compact_scene_page_tool_message(payload: &mut Value, budget: usize) -> bool {
         let mut obj = result_obj.clone();
         // Task row states are advisory and bulky; drop them when compacting.
         obj.remove("rows");
+        let returned = kept.len();
+        let omitted = page_item_count - returned;
         obj.insert("items".to_owned(), Value::Array(kept.to_vec()));
-        obj.insert("returned_count".to_owned(), Value::from(kept.len()));
+        obj.insert("returned_count".to_owned(), Value::from(returned));
         obj.insert("page_item_count".to_owned(), Value::from(page_item_count));
-        obj.insert(
-            "omitted_count".to_owned(),
-            Value::from(page_item_count - kept.len()),
-        );
+        obj.insert("omitted_count".to_owned(), Value::from(omitted));
         obj.insert("truncated".to_owned(), Value::Bool(true));
         obj.insert("history_compacted".to_owned(), Value::Bool(true));
+        // Regenerate `hint` from the final post-compaction counts so an
+        // already-truncated adapter result never keeps a stale "returned 20 /
+        // omitted 80" hint while reporting different counts.
+        obj.insert(
+            "hint".to_owned(),
+            Value::String(format!(
+                "历史轮次超出上下文预算，已按有效 JSON 边界压缩该批次结果：本次返回 {returned} 条，省略 {omitted} 条（page_item_count={page_item_count}）。\
+                 如需完整清单，请按 page_size 分页重新读取该 batch_page，或直接用 batch_id 触发导出。"
+            )),
+        );
         obj.insert(
             "history_compaction_note".to_owned(),
             Value::String(
@@ -15084,6 +15093,87 @@ mod tests {
         assert!(result.get("truncated_for_budget").is_none());
         let reparsed: Value = serde_json::from_str(&payload.to_string()).unwrap();
         assert_eq!(reparsed["result"]["returned_count"], json!(returned));
+    }
+
+    /// P2 regression: an adapter result that was already truncated to 20 of 100
+    /// scenes and left a stale "20/80" hint must, after further history
+    /// compaction, report the new counts AND a hint regenerated from them.
+    #[test]
+    fn history_compaction_regenerates_hint_for_already_truncated_adapter_result() {
+        let items: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "filename": format!("S1A_IW_SLC__1SDV_20260101T110626_{i:03}.zip"),
+                    "acquisition_date": format!("2026-01-{:02}T11:06:26Z", (i % 28) + 1),
+                })
+            })
+            .collect();
+        let mut payload = json!({
+            "id": "bp1",
+            "result": {
+                "search_batch_id": "batch-250", "batch_id": "batch-250",
+                "revision": 0, "page": 0, "page_size": 100,
+                "total_count": 250, "returned_count": 20, "requested_page_size": 100,
+                "page_item_count": 100, "truncated": true, "omitted_count": 80,
+                "hint": "结果超过工具结果预算，已按有效 JSON 边界截断：本次返回 20 条，省略 80 条（请求 page_size=100）。",
+                "items": items,
+            }
+        });
+        assert!(compact_scene_page_tool_message(&mut payload, 1_500));
+        let result = &payload["result"];
+        let returned = result["returned_count"].as_u64().unwrap();
+        let omitted = result["omitted_count"].as_u64().unwrap();
+        assert!(
+            returned < 20,
+            "history compaction must drop more scenes than the adapter had: {returned}"
+        );
+        assert_eq!(returned + omitted, 100, "counts reconcile: {result}");
+        assert_eq!(result["page_item_count"].as_u64().unwrap(), 100);
+        let hint = result["hint"].as_str().expect("hint must be reset");
+        assert!(
+            hint.contains(&format!("本次返回 {returned} 条")),
+            "hint={hint}"
+        );
+        assert!(hint.contains(&format!("省略 {omitted} 条")), "hint={hint}");
+        assert!(hint.contains("page_item_count=100"), "hint={hint}");
+        assert!(
+            !hint.contains("省略 80 条"),
+            "stale omitted count leaked: {hint}"
+        );
+        assert!(
+            !hint.contains("本次返回 20 条"),
+            "stale returned count leaked: {hint}"
+        );
+    }
+
+    /// P2 regression: an initially untruncated result that history compaction
+    /// newly truncates must carry a non-empty `hint` matching the final counts.
+    #[test]
+    fn history_compaction_sets_hint_when_newly_truncating_untruncated_result() {
+        let mut payload: Value =
+            serde_json::from_str(&batch_page_tool_message(100).content).unwrap();
+        assert!(
+            payload["result"].get("hint").is_none(),
+            "precondition: no hint before compaction"
+        );
+        assert!(compact_scene_page_tool_message(&mut payload, 1_500));
+        let result = &payload["result"];
+        let returned = result["returned_count"].as_u64().unwrap();
+        let omitted = result["omitted_count"].as_u64().unwrap();
+        assert!(returned < 100, "must truncate: {returned}");
+        assert_eq!(returned + omitted, 100, "counts reconcile: {result}");
+        assert_eq!(result["page_item_count"].as_u64().unwrap(), 100);
+        let hint = result["hint"]
+            .as_str()
+            .expect("newly truncated result must carry a hint");
+        assert!(!hint.is_empty(), "hint must not be empty");
+        assert!(
+            hint.contains(&format!("本次返回 {returned} 条")),
+            "hint={hint}"
+        );
+        assert!(hint.contains(&format!("省略 {omitted} 条")), "hint={hint}");
+        assert!(hint.contains("page_item_count=100"), "hint={hint}");
+        assert_eq!(result["history_compacted"], true, "{result}");
     }
 
     /// P1 regression end-to-end through the turn budget pass: a 100-scene
