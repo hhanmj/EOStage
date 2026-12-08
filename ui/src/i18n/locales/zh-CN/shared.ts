@@ -452,7 +452,7 @@ export const shared = {
       service_unavailable: "服务不可达",
       not_required: "无需认证",
     },
-    agentNotConnectedReason: "智能助手服务尚未接入生产环境",
+    agentNotConnectedReason: "InSAR 知微服务尚未接入生产环境",
   },
   searchCardSource: {
     timeRange: "{start} 至 {end}",

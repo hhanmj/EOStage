@@ -356,7 +356,7 @@ export const panels: Messages["panels"] = {
     inProgressBadge: "準備中",
     requiredError: "この項目を入力してください",
     askAgentRun: "AI に実行を依頼",
-    delegatedToAgent: "AI アシスタントに送信しました",
+    delegatedToAgent: "InSAR 知微に送信しました",
     openPluginStore: "プラグイン・スキル管理",
   },
   mapTools: {
@@ -558,7 +558,7 @@ export const panels: Messages["panels"] = {
     manifestVerified: "アーカイブ検証済み",
     failedJobHint: "このクラウドジョブは失敗しました。設定やサーバーログを確認して再送信してください。",
     pageTitle: "InSAR 処理",
-    pageSubtitle: "マップワークベンチ・Agent と連携した ASF HyP3 クラウド InSAR・RTC 処理",
+    pageSubtitle: "マップワークベンチ・InSAR 知微と連携した ASF HyP3 クラウド InSAR・RTC 処理",
     tabCompose: "干渉生成",
     tabInversion: "時系列解析",
     tabJobs: "ジョブ・成果",

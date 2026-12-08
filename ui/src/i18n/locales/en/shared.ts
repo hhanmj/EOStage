@@ -465,7 +465,7 @@ export const shared: Messages["shared"] = {
       service_unavailable: "Service unreachable",
       not_required: "No auth required",
     },
-    agentNotConnectedReason: "AI assistant service is not yet connected to the production environment",
+    agentNotConnectedReason: "InSAR Insight service is not yet connected to the production environment",
   },
   searchCardSource: {
     timeRange: "{start} to {end}",

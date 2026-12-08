@@ -354,7 +354,7 @@ export const panels = {
     inProgressBadge: "规划中",
     requiredError: "请填写此必填项",
     askAgentRun: "交给 AI 运行",
-    delegatedToAgent: "已发给 AI 助手",
+    delegatedToAgent: "已发给 InSAR 知微",
     openPluginStore: "插件与技能中心",
   },
   mapTools: {
@@ -556,7 +556,7 @@ export const panels = {
     manifestVerified: "归档已校验",
     failedJobHint: "该云端计算作业执行失败，请在云端日志或参数中排查后重新提交。",
     pageTitle: "InSAR 处理",
-    pageSubtitle: "ASF HyP3 云端按需干涉处理与辐射地形校正，和地图工作台、智能助手联动",
+    pageSubtitle: "ASF HyP3 云端按需干涉处理与辐射地形校正，和地图工作台、InSAR 知微联动",
     tabCompose: "干涉生成",
     tabInversion: "时序反演",
     tabJobs: "任务与产物",

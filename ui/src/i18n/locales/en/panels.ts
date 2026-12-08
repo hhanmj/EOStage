@@ -359,7 +359,7 @@ export const panels: Messages["panels"] = {
     inProgressBadge: "Planned",
     requiredError: "This field is required",
     askAgentRun: "Run with AI",
-    delegatedToAgent: "Sent to AI assistant",
+    delegatedToAgent: "Sent to InSAR Insight",
     openPluginStore: "Plugins & Skills",
   },
   mapTools: {
@@ -561,7 +561,7 @@ export const panels: Messages["panels"] = {
     manifestVerified: "Archive verified",
     failedJobHint: "This HyP3 cloud job failed during processing. Review job parameters or server logs before resubmitting.",
     pageTitle: "InSAR Processing",
-    pageSubtitle: "ASF HyP3 cloud on-demand InSAR and RTC processing, linked with Map Workbench and Agent",
+    pageSubtitle: "ASF HyP3 cloud on-demand InSAR and RTC processing, linked with Map Workbench and InSAR Insight",
     tabCompose: "Interferograms",
     tabInversion: "Time-Series",
     tabJobs: "Jobs & Products",
