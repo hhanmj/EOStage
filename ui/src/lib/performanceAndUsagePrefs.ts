@@ -323,6 +323,27 @@ export function shouldHideIntermediateReply(
   return input.hasLaterAssistantReplyInTurn;
 }
 
+export interface FoldIntermediateReplyToTraceInput {
+  role: string;
+  /** 该条是否是本回合的最终回答（结论或末条 assistant 正文） */
+  isFinalReply: boolean;
+  /** 本回合是否存在真实工作步骤（工具调用 / 思考 / 计划卡）可折叠收纳 */
+  hasProcessItem: boolean;
+}
+
+/**
+ * 判断一条工具调用前的中间过渡助手正文是否应折入轮次工作过程时间线。
+ * Item 29：多步工具调用回合中，模型在每次工具调用前输出的过渡句不应再拆成独立气泡
+ * （否则每个气泡都带一份重复的 [复制][重试] 操作栏，视觉上割裂）——
+ * 只要本回合存在工作步骤，这些过渡正文一律收纳进时间线，折叠态外层仅保留唯一最终回答。
+ * 单步纯文本回答（hasProcessItem=false，或该条即最终回答）不受影响。
+ */
+export function shouldFoldIntermediateReplyToTrace(
+  input: FoldIntermediateReplyToTraceInput
+): boolean {
+  return input.role === "assistant" && !input.isFinalReply && input.hasProcessItem;
+}
+
 export interface ContextTelemetryRunSummary {
   run_id?: string;
   status?: string;

@@ -71,6 +71,7 @@ import {
   getWorkStepsPrefs,
   pickLatestUsageRun,
   shouldExpandToolGroupByDefault,
+  shouldFoldIntermediateReplyToTrace,
   shouldHideIntermediateReply,
   subscribeBusySendPrefs,
   subscribeWorkStepsPrefs,
@@ -3322,6 +3323,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
 
       const collapsibleIndices: number[] = [];
+      // 工具调用前模型输出的过渡性正文（同轮、非最终回答）：先单独收集，
+      // 待确认本轮存在工作步骤（工具/思考/计划）后，再按时间顺序统一折入工作过程时间线，
+      // 避免每个过渡正文都渲染成带重复 [复制][重试] 操作栏的独立气泡。
+      const intermediateAssistantReplyIndices: number[] = [];
       let hasProcessItem = false;
       let hasStandaloneThinking = false;
       let toolStepCount = 0;
@@ -3374,15 +3379,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
         } else if (
           it.kind === "message" &&
           it.role === "assistant" &&
-          i !== finalReplyIdx &&
-          foldedReplies === "final"
+          i !== finalReplyIdx
         ) {
-          collapsibleIndices.push(i);
+          // 中间过渡正文一律先收集，是否折入时间线在其后按 hasProcessItem 判定。
+          // 无论 foldedReplies 为 "all" 还是 "final" 都统一收纳：
+          // 折叠态外层只保留唯一最终回答及其唯一操作栏，展开态仍可逐条查看过渡正文与推理。
+          intermediateAssistantReplyIndices.push(i);
         } else if (it.kind === "conclusion") {
           if (typeof it.thinking_ms === "number" && it.thinking_ms > 0 && !hasStandaloneThinking) {
             sumThinkingMs += it.thinking_ms;
           }
         }
+      }
+
+      // 本轮若存在真实工作步骤（工具调用 / 思考 / 计划卡），把工具调用前的过渡正文
+      // 也纳入同一条工作过程时间线；无工作步骤的纯文本轮次保持原样，不做伪折叠。
+      if (hasProcessItem && intermediateAssistantReplyIndices.length > 0) {
+        for (const replyIdx of intermediateAssistantReplyIndices) {
+          const replyItem = classifiedItems[replyIdx];
+          if (
+            replyItem.kind === "message" &&
+            shouldFoldIntermediateReplyToTrace({
+              role: replyItem.role,
+              isFinalReply: replyIdx === finalReplyIdx,
+              hasProcessItem,
+            }) &&
+            !collapsibleIndices.includes(replyIdx)
+          ) {
+            collapsibleIndices.push(replyIdx);
+          }
+        }
+        collapsibleIndices.sort((a, b) => a - b);
       }
 
       if (isTurnActive && !hasProcessItem) continue;
@@ -5804,8 +5831,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             <div
                               key={idx}
                               id={`eo-stream-item-${idx}`}
-                              className="w-full px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text"
+                              data-testid="agent-intermediate-reply"
+                              className="w-full px-1.5 py-0.5 text-xs leading-[1.65] text-sp-text-secondary break-words select-text flex flex-col gap-1"
                             >
+                              {item.thinking_text &&
+                                !runsWithStandaloneThinkingCard.has(item.run_id) && (
+                                  <AgentThinkingCard
+                                    status="done"
+                                    thinkingText={item.thinking_text}
+                                    durationMs={item.thinking_ms ?? null}
+                                    stepDetailMode={stepDetailMode}
+                                    embeddedInTurn
+                                  />
+                                )}
                               <AgentMarkdownRenderer content={item.text} />
                             </div>
                           ) : (

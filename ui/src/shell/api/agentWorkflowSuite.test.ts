@@ -8,6 +8,7 @@ import {
   subscribeWorkStepsPrefs,
   shouldExpandToolGroupByDefault,
   shouldHideIntermediateReply,
+  shouldFoldIntermediateReplyToTrace,
   computeContextTelemetry,
   compareRunRecency,
   pickLatestUsageRun,
@@ -211,6 +212,48 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
       false
     );
   });
+
+  await suite.test(
+    "1.2c Item 29 中间过渡回复折入时间线策略 (shouldFoldIntermediateReplyToTrace)",
+    () => {
+      // 多步工具回合：非最终助手正文 + 存在工作步骤 → 折入时间线（不再孤立成气泡）
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: false,
+          hasProcessItem: true,
+        }),
+        true
+      );
+      // 单步纯文本：无工作步骤，不折入
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: false,
+          hasProcessItem: false,
+        }),
+        false
+      );
+      // 最终回答永不折入（必须保留为唯一外层回复）
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "assistant",
+          isFinalReply: true,
+          hasProcessItem: true,
+        }),
+        false
+      );
+      // 用户消息永不折入
+      assert.equal(
+        shouldFoldIntermediateReplyToTrace({
+          role: "user",
+          isFinalReply: false,
+          hasProcessItem: true,
+        }),
+        false
+      );
+    }
+  );
 
   await suite.test("1.3 computeContextTelemetry 严格基于真实 runs / usage_total / events 计算，零伪造模拟数值", () => {
     // 空会话：所有计数、速率、Token 与上下文必须如实为 0（绝不伪造 68.4 tok/s 或 4200 基础 token）
