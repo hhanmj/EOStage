@@ -1923,11 +1923,8 @@ impl Hyp3RuntimeState {
 
         let bperp_text = build_gamma_bperp_from_hyp3_metadata(&parsed_pairs);
         let valid_bperp_count = bperp_text.lines().filter(|l| !l.trim().is_empty()).count();
-        if valid_bperp_count == 0 {
-            warnings.push(
-                "部分产物缺少 HyP3 元数据 txt 中的 Baseline 字段，bperp_file.txt 暂为空。"
-                    .to_owned(),
-            );
+        if let Some(warning) = mintpy_missing_baseline_warning(&parsed_pairs) {
+            warnings.push(warning);
         }
 
         let coh_thresh = req
@@ -4037,7 +4034,9 @@ pub(crate) fn build_gamma_bperp_from_hyp3_metadata(pairs: &[ParsedHyp3TxtMetadat
         if d1 == d2 {
             continue;
         }
-        let bp = meta.bperp_m.unwrap_or(0.0);
+        let Some(bp) = meta.bperp_m.filter(|value| value.is_finite()) else {
+            continue;
+        };
         let key = if d1 <= d2 {
             (d1.clone(), d2.clone())
         } else {
@@ -4127,6 +4126,20 @@ pub(crate) fn sanitize_reference_lalo(raw: &str) -> Option<String> {
         return None;
     }
     Some(format!("{lat:.6}, {lon:.6}"))
+}
+
+fn mintpy_missing_baseline_warning(pairs: &[ParsedHyp3TxtMetadata]) -> Option<String> {
+    let missing_count = pairs
+        .iter()
+        .filter(|meta| !meta.bperp_m.is_some_and(|value| value.is_finite()))
+        .count();
+    if missing_count == 0 {
+        None
+    } else {
+        Some(format!(
+            "{missing_count} 个产物缺少有效可解析的 HyP3 元数据 Baseline 值，已跳过对应基线边，未将其记为 0。"
+        ))
+    }
 }
 
 fn mintpy_water_mask_warning(all_pairs_have_water_mask: bool) -> Option<&'static str> {
@@ -4258,6 +4271,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 from importlib import metadata
 import json
 import math
@@ -4469,16 +4483,27 @@ def compute_common_bounds(tifs: list[Path], target_srs: str | None = None):
     first_bounds = None
     first_size = None
     for source_srs, gt, width, height in records:
-        x0, y1 = gt[0], gt[3]
-        x1 = x0 + width * gt[1]
-        y0 = y1 + height * gt[5]
+        if width <= 0 or height <= 0 or not all(math.isfinite(value) for value in gt):
+            raise RuntimeError("GeoTIFF rasters must have a finite geotransform and positive dimensions.")
+        corners = [
+            (gt[0] + col * gt[1] + row * gt[2], gt[3] + col * gt[4] + row * gt[5])
+            for col, row in ((0, 0), (width, 0), (0, height), (width, height))
+        ]
+        source_bounds = (
+            min(point[0] for point in corners),
+            min(point[1] for point in corners),
+            max(point[0] for point in corners),
+            max(point[1] for point in corners),
+        )
+        if not all(math.isfinite(value) for value in source_bounds):
+            raise RuntimeError("GeoTIFF raster footprint is non-finite.")
         if destination_srs is not None:
             transform = osr.CoordinateTransformation(source_srs, destination_srs)
-            xmin, ymin, xmax, ymax = transform.TransformBounds(
-                min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), 21
-            )
+            xmin, ymin, xmax, ymax = transform.TransformBounds(*source_bounds, 21)
+            if not all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax)):
+                raise RuntimeError("Transformed GeoTIFF raster footprint is non-finite.")
         else:
-            xmin, ymin, xmax, ymax = min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+            xmin, ymin, xmax, ymax = source_bounds
         lefts.append(xmin)
         rights.append(xmax)
         bottoms.append(ymin)
@@ -4502,6 +4527,14 @@ def compute_common_bounds(tifs: list[Path], target_srs: str | None = None):
     if x_res <= 0.0 or y_res <= 0.0:
         raise RuntimeError("GeoTIFF rasters must have positive pixel dimensions.")
     return bounds, srs_wkt, x_res, y_res
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def aligned_tif_matches(
@@ -4586,6 +4619,12 @@ def main() -> None:
     if not corrs:
         raise SystemExit("No *_corr.tif found under ./interferograms.")
 
+    source_fingerprints = {
+        tif.relative_to(args.input_dir).as_posix(): file_sha256(tif)
+        for d in pair_dirs
+        for tif in sorted(d.rglob("*.tif"))
+        if any(tif.name.endswith(suffix) for suffix in LAYER_SUFFIXES)
+    }
     common_bounds, srs_wkt, xres, yres = compute_common_bounds(corrs, args.target_srs)
     xmin, ymin, xmax, ymax = common_bounds
     print(f"Common grid bounds: {xmin:.2f}, {ymin:.2f}, {xmax:.2f}, {ymax:.2f} (res={xres})")
@@ -4595,6 +4634,7 @@ def main() -> None:
         "common_bounds": list(common_bounds),
         "x_res": xres,
         "y_res": yres,
+        "source_sha256": source_fingerprints,
     }
     signature_matches = load_alignment_signature(signature_path) == alignment_signature
 
@@ -6525,6 +6565,10 @@ mod tests {
         assert!(prep.contains("set_traditional_gis_axis_order(source_srs)"));
         assert!(prep.contains("set_traditional_gis_axis_order(destination_srs)"));
         assert!(prep.contains(".alignment_signature.json"));
+        assert!(prep.contains("\"source_sha256\": source_fingerprints"));
+        assert!(prep.contains(
+            "signature_matches = load_alignment_signature(signature_path) == alignment_signature"
+        ));
         assert!(prep.contains("can_reuse = signature_matches and aligned_tif_matches"));
         assert!(prep.contains("output_srs.IsSame(expected_srs)"));
     }
@@ -6648,10 +6692,24 @@ with tempfile.TemporaryDirectory() as home:
     reject("url: https://example.invalid/api\n")
 
 with tempfile.TemporaryDirectory() as temp_dir:
+    source_path = Path(temp_dir) / "source.tif"
+    source_path.write_bytes(b"first raster")
+    first_hash = module.file_sha256(source_path)
+    source_path.write_bytes(b"second raster")
+    second_hash = module.file_sha256(source_path)
+    assert first_hash != second_hash
     signature_path = Path(temp_dir) / ".alignment_signature.json"
-    signature = {"target_srs": "EPSG:4326", "common_bounds": [0, 0, 10, 10]}
+    signature = {
+        "target_srs": "EPSG:4326",
+        "common_bounds": [0, 0, 10, 10],
+        "source_sha256": {"pair/source.tif": first_hash},
+    }
     module.write_alignment_signature(signature_path, signature)
     assert module.load_alignment_signature(signature_path) == signature
+    assert module.load_alignment_signature(signature_path) != {
+        **signature,
+        "source_sha256": {"pair/source.tif": second_hash},
+    }
 "#,
         )
         .unwrap();
@@ -6663,6 +6721,151 @@ with tempfile.TemporaryDirectory() as temp_dir:
         assert!(
             output.status.success(),
             "generated Python runtime guards failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn mintpy_generated_prep_script_transforms_all_footprints_before_intersection() {
+        let dir = TempDirGuard::new("mintpy-prep-common-bounds");
+        let script_path = dir.0.join("prepare_hyp3_for_mintpy.py");
+        let runner_path = dir.0.join("common_bounds.py");
+        fs::write(&script_path, build_mintpy_prep_script_text()).unwrap();
+        fs::write(
+            &runner_path,
+            r#"import importlib.util
+import sys
+import types
+from pathlib import Path
+
+sys.modules["numpy"] = types.ModuleType("numpy")
+osgeo = types.ModuleType("osgeo")
+gdal = types.ModuleType("osgeo.gdal")
+gdal.GA_ReadOnly = 0
+gdal.UseExceptions = lambda: None
+osr = types.ModuleType("osgeo.osr")
+osr.OAMS_TRADITIONAL_GIS_ORDER = 2
+osgeo.gdal = gdal
+osgeo.osr = osr
+sys.modules["osgeo"] = osgeo
+sys.modules["osgeo.gdal"] = gdal
+sys.modules["osgeo.osr"] = osr
+spec = importlib.util.spec_from_file_location("mintpy_prep", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+class FakeSrs:
+    def __init__(self, code=""):
+        self.code = code
+        self.axis_strategy = None
+
+    def ImportFromWkt(self, wkt):
+        self.code = wkt
+        return 0
+
+    def SetFromUserInput(self, value):
+        self.code = value
+        return 0
+
+    def ImportFromEPSG(self, code):
+        self.code = f"EPSG:{code}"
+        return 0
+
+    def ExportToWkt(self):
+        return self.code
+
+    def IsSame(self, other):
+        return self.code == other.code
+
+    def SetAxisMappingStrategy(self, strategy):
+        self.axis_strategy = strategy
+
+class FakeDataset:
+    def __init__(self, srs, gt):
+        self.srs = srs
+        self.gt = gt
+        self.RasterXSize = 10
+        self.RasterYSize = 10
+
+    def GetProjection(self):
+        return self.srs
+
+    def GetGeoTransform(self):
+        return self.gt
+
+datasets = {
+    "utm31.tif": FakeDataset("EPSG:32631", (0.0, 1.0, 0.0, 10.0, 0.0, -1.0)),
+    "utm32.tif": FakeDataset("EPSG:32632", (0.5, 1.0, 0.0, 10.0, 0.0, -1.0)),
+    "rotated.tif": FakeDataset("EPSG:32631", (0.0, 1.0, 0.5, 10.0, 0.5, -1.0)),
+}
+gdal.Open = lambda path, mode: datasets[Path(path).name]
+module.osr.SpatialReference = FakeSrs
+transform_calls = []
+
+class FakeTransform:
+    def __init__(self, source, destination):
+        assert source.axis_strategy == module.osr.OAMS_TRADITIONAL_GIS_ORDER
+        assert destination.axis_strategy == module.osr.OAMS_TRADITIONAL_GIS_ORDER
+        self.source = source.code
+        self.destination = destination.code
+
+    def TransformBounds(self, xmin, ymin, xmax, ymax, densify):
+        transform_calls.append((self.source, self.destination, (xmin, ymin, xmax, ymax), densify))
+        return (xmin, ymin, xmax, ymax)
+
+module.osr.CoordinateTransformation = FakeTransform
+bounds, wkt, xres, yres = module.compute_common_bounds(
+    [Path("utm31.tif"), Path("utm32.tif")]
+)
+assert bounds == (0.5, 0.0, 10.0, 10.0), bounds
+assert wkt == "EPSG:4326"
+assert xres == 1.0 and yres == 1.0
+assert transform_calls == [
+    ("EPSG:32631", "EPSG:4326", (0.0, 0.0, 10.0, 10.0), 21),
+    ("EPSG:32632", "EPSG:4326", (0.5, 0.0, 10.5, 10.0), 21),
+], transform_calls
+
+transform_calls.clear()
+module.compute_common_bounds([Path("rotated.tif")], "EPSG:3857")
+assert transform_calls == [
+    ("EPSG:32631", "EPSG:3857", (0.0, 0.0, 15.0, 15.0), 21)
+], transform_calls
+
+class DisjointTransform(FakeTransform):
+    def TransformBounds(self, xmin, ymin, xmax, ymax, densify):
+        offset = 0.0 if self.source == "EPSG:32631" else 20.0
+        return (xmin + offset, ymin, xmax + offset, ymax)
+
+module.osr.CoordinateTransformation = DisjointTransform
+try:
+    module.compute_common_bounds([Path("utm31.tif"), Path("utm32.tif")])
+except RuntimeError as error:
+    assert "Empty spatial intersection" in str(error)
+else:
+    raise AssertionError("disjoint transformed footprints were accepted")
+
+class NonFiniteTransform(FakeTransform):
+    def TransformBounds(self, xmin, ymin, xmax, ymax, densify):
+        return (float("nan"), ymin, xmax, ymax)
+
+module.osr.CoordinateTransformation = NonFiniteTransform
+try:
+    module.compute_common_bounds([Path("utm31.tif")], "EPSG:3857")
+except RuntimeError as error:
+    assert "non-finite" in str(error)
+else:
+    raise AssertionError("non-finite transformed footprint was accepted")
+"#,
+        )
+        .unwrap();
+        let output = Command::new("python3")
+            .arg(&runner_path)
+            .arg(&script_path)
+            .output()
+            .expect("python3 must be available to validate common-grid transforms");
+        assert!(
+            output.status.success(),
+            "generated Python common-grid guards failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -6971,6 +7174,176 @@ Radar n samples: 1263\n";
             .inspect_local_product(&dir.0, Hyp3Deployment::Basic, "nope", "product.zip")
             .unwrap_err();
         assert_eq!(missing.code, "HYP3_JOB_NOT_FOUND");
+    }
+
+    #[test]
+    fn gamma_bperp_skips_missing_or_invalid_baselines_without_shifting_measured_edges() {
+        let missing = parse_hyp3_metadata_txt(
+            "Reference Granule: S1_303048_IW2_20261031T101121_VV_F4C1-BURST\n\
+             Secondary Granule: S1_303048_IW2_20261112T101121_VV_CEF1-BURST\n",
+        );
+        let unparseable = parse_hyp3_metadata_txt(
+            "Reference Granule: S1_303048_IW2_20261112T101121_VV_F4C1-BURST\n\
+             Secondary Granule: S1_303048_IW2_20261124T101121_VV_CEF1-BURST\n\
+             Baseline: not-a-number\n",
+        );
+        let measured = parse_hyp3_metadata_txt(
+            "Reference Granule: S1_303048_IW2_20261124T101121_VV_F4C1-BURST\n\
+             Secondary Granule: S1_303048_IW2_20261206T101121_VV_CEF1-BURST\n\
+             Baseline: -61.24\n",
+        );
+        let nan = ParsedHyp3TxtMetadata {
+            bperp_m: Some(f64::NAN),
+            ..missing.clone()
+        };
+        let infinite = ParsedHyp3TxtMetadata {
+            bperp_m: Some(f64::INFINITY),
+            ..missing.clone()
+        };
+
+        let text =
+            build_gamma_bperp_from_hyp3_metadata(&[missing, unparseable, nan, infinite, measured]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "only the measured edge may be emitted");
+        assert!(lines[0].contains("20261124 20261206"));
+        assert!(lines[0].contains("-61.24000"));
+        let columns: Vec<&str> = lines[0].split_whitespace().collect();
+        assert_eq!(columns[columns.len() - 2].parse::<f64>().unwrap(), 0.0);
+        assert_eq!(columns[columns.len() - 1].parse::<f64>().unwrap(), -61.24);
+        assert!(!text.contains("20261031"));
+        assert!(!text.contains("20261112"));
+    }
+
+    #[test]
+    fn gamma_bperp_preserves_an_explicit_measured_zero_baseline() {
+        let zero = parse_hyp3_metadata_txt(
+            "Reference Granule: S1_303048_IW2_20261031T101121_VV_F4C1-BURST\n\
+             Secondary Granule: S1_303048_IW2_20261112T101121_VV_CEF1-BURST\n\
+             Baseline: 0.0\n",
+        );
+        assert_eq!(zero.bperp_m, Some(0.0));
+        let text = build_gamma_bperp_from_hyp3_metadata(&[zero]);
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("0.00000"));
+        let columns: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(columns[columns.len() - 2].parse::<f64>().unwrap(), 0.0);
+        assert_eq!(columns[columns.len() - 1].parse::<f64>().unwrap(), 0.0);
+    }
+
+    fn seed_downloaded_hyp3_pair(
+        state: &Hyp3RuntimeState,
+        data_dir: &Path,
+        out_dir: &Path,
+        job_id: &str,
+        filename: &str,
+        dates: (&str, &str),
+        baseline: Option<&str>,
+    ) {
+        let baseline_line = baseline
+            .map(|value| format!("Baseline: {value}\n"))
+            .unwrap_or_default();
+        let (reference_granule, secondary_granule) = dates;
+        let txt = format!(
+            "Reference Granule: {reference_granule}\nSecondary Granule: {secondary_granule}\n{baseline_line}"
+        );
+        let zip_bytes = build_synthetic_hyp3_zip(&[
+            ("pair/pair.txt", txt.as_bytes()),
+            ("pair/pair_unw_phase.tif", b"UNW"),
+            ("pair/pair_corr.tif", b"COR"),
+        ]);
+        let local_file = out_dir.join(filename);
+        fs::write(&local_file, &zip_bytes).unwrap();
+        state
+            .record_completed_download(
+                data_dir,
+                Hyp3Deployment::Basic,
+                job_id,
+                filename,
+                &local_file.to_string_lossy(),
+                zip_bytes.len() as u64,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn prepare_mintpy_workspace_reports_missing_baselines_for_subsets_and_all_pairs() {
+        for all_missing in [false, true] {
+            let dir = TempDirGuard::new(if all_missing {
+                "mintpy-all-baselines-missing"
+            } else {
+                "mintpy-some-baselines-missing"
+            });
+            let out_dir = dir.0.join("downloads");
+            fs::create_dir_all(&out_dir).unwrap();
+            let state = Hyp3RuntimeState::new();
+            seed_job(
+                &state,
+                &dir.0,
+                "job-missing-baseline",
+                "https://example.invalid/product.zip",
+                Some(100),
+                None,
+            );
+            seed_downloaded_hyp3_pair(
+                &state,
+                &dir.0,
+                &out_dir,
+                "job-missing-baseline",
+                "missing.zip",
+                (
+                    "S1_303048_IW2_20261031T101121_VV_F4C1-BURST",
+                    "S1_303048_IW2_20261112T101121_VV_CEF1-BURST",
+                ),
+                None,
+            );
+            seed_downloaded_hyp3_pair(
+                &state,
+                &dir.0,
+                &out_dir,
+                "job-missing-baseline",
+                "second.zip",
+                (
+                    "S1_303048_IW2_20261124T101121_VV_F4C1-BURST",
+                    "S1_303048_IW2_20261206T101121_VV_CEF1-BURST",
+                ),
+                if all_missing { None } else { Some("-61.24") },
+            );
+            let ws_dir = dir.0.join("ws_output");
+            let result = state
+                .prepare_mintpy_workspace(
+                    &dir.0,
+                    &Hyp3PrepareMintpyWorkspaceRequest {
+                        deployment: Hyp3Deployment::Basic,
+                        batch_name: "test-job".to_owned(),
+                        workspace_dir: Some(ws_dir.to_string_lossy().into_owned()),
+                        use_gacos: false,
+                        tropo_method: None,
+                        unwrap_error_method: None,
+                        coherence_threshold: None,
+                        reference_lalo: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.unpacked_pair_count, 2);
+            assert_eq!(result.valid_bperp_count, usize::from(!all_missing));
+            assert!(result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Baseline")));
+            let bperp = fs::read_to_string(&result.bperp_file_path).unwrap();
+            assert!(!bperp.contains("20261031 20261112"));
+            if all_missing {
+                assert!(bperp.is_empty());
+            } else {
+                assert_eq!(bperp.lines().count(), 1);
+                assert!(bperp.contains("20261124 20261206"));
+                let columns: Vec<&str> = bperp.split_whitespace().collect();
+                assert_eq!(columns[columns.len() - 2].parse::<f64>().unwrap(), 0.0);
+                assert_eq!(columns[columns.len() - 1].parse::<f64>().unwrap(), -61.24);
+            }
+        }
     }
 
     #[test]
