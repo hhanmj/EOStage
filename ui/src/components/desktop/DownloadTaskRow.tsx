@@ -66,6 +66,7 @@ import {
 import {
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
+  taskDataChannelLabel,
   shouldHideRedundantDatasetToken,
   taskProductBadgeMeta,
 } from "./downloadFilterLogic.ts";
@@ -470,6 +471,8 @@ export function DownloadTaskRow({
   const isHistoryRow = isTaskHistoryRow(task);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const dataChannelLabel = taskDataChannelLabel(task.data_channel);
+  const dataChannelKnown = dataChannelLabel !== "未知渠道";
   const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
   const dataType =
@@ -538,7 +541,7 @@ export function DownloadTaskRow({
 
   // 拼接第二行摘要信息
   const line2Parts: string[] = [];
-  if (providerLabel) line2Parts.push(providerLabel);
+  if (providerLabel && !isDem) line2Parts.push(providerLabel);
   if (task.dataset && !shouldHideRedundantDatasetToken(task.dataset)) {
     line2Parts.push(task.dataset);
   }
@@ -658,6 +661,18 @@ export function DownloadTaskRow({
                     <Scissors className="-rotate-45 h-3 w-3" />
                   </span>
                 )}
+              </span>
+              <span
+                data-testid="task-data-channel-badge"
+                title="数据渠道（不是网络代理）"
+                className={cn(
+                  "inline-flex shrink-0 rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold leading-tight",
+                  dataChannelKnown
+                    ? "bg-sp-success-bg text-sp-success-text"
+                    : "bg-sp-surface-muted text-sp-text-muted",
+                )}
+              >
+                {dataChannelLabel}
               </span>
               {priority === "high" && (
                 <span

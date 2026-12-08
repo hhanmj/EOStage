@@ -59,6 +59,37 @@ function expectNullableNumber(v: unknown, field: string): number | null {
   return v;
 }
 
+function parseTaskOverviewOperation(raw: unknown): StoreTaskSummary["operation"] {
+  if (raw === undefined || raw === null) return null;
+  if (!isObject(raw)) {
+    throw new Error("TASK_OVERVIEW_INVALID: operation must be object or null");
+  }
+  return {
+    operation_id: expectString(raw.operation_id, "operation.operation_id"),
+    kind: expectString(raw.kind, "operation.kind"),
+    phase: expectString(raw.phase, "operation.phase"),
+    region_id: expectString(raw.region_id, "operation.region_id"),
+    approved_worker_operation: expectString(
+      raw.approved_worker_operation,
+      "operation.approved_worker_operation",
+    ),
+    source_provider: expectNullableString(raw.source_provider, "operation.source_provider"),
+    input_path: expectNullableString(raw.input_path, "operation.input_path"),
+    source_vertical_datum: expectNullableString(
+      raw.source_vertical_datum,
+      "operation.source_vertical_datum",
+    ),
+    convert:
+      raw.convert === undefined || raw.convert === null
+        ? null
+        : typeof raw.convert === "boolean"
+          ? raw.convert
+          : (() => {
+              throw new Error("TASK_OVERVIEW_INVALID: operation.convert must be boolean or null");
+            })(),
+  };
+}
+
 export function parseTaskFailureSummary(raw: unknown): TaskFailureSummary | null {
   if (raw === undefined || raw === null || !isObject(raw)) {
     return null;
@@ -155,6 +186,7 @@ export function parseStoreTaskSummary(raw: unknown): StoreTaskSummary {
       raw.network_bytes_received,
       "network_bytes_received",
     ),
+    operation: parseTaskOverviewOperation(raw.operation),
     bytes_per_second: expectNullableNumber(raw.bytes_per_second, "bytes_per_second") ?? undefined,
     transfer_active_millis: expectNullableNumber(raw.transfer_active_millis, "transfer_active_millis") ?? undefined,
     failure: parseTaskFailureSummary(raw.failure),

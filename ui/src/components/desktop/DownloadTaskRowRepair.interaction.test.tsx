@@ -28,20 +28,32 @@ function demTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
   };
 }
 
-test("running DEM rows show network bytes, a stable speed placeholder", () => {
+test("running DEM rows show network bytes, a stable speed placeholder and the frozen channel", () => {
   const view = render(
-    <DesktopDownloadDrawer open variant="page" tasks={[demTask()]} />,
+    <DesktopDownloadDrawer open variant="page" tasks={[demTask({ data_channel: "COPERNICUS_AWS" })]} />,
   );
   assert.ok(view.getByText(/网络已接收 12\.0 KB/));
   assert.ok(view.getByText(/速度 --/));
+  assert.ok(view.getByText("Copernicus AWS 公开 COG"));
+  assert.ok(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-success-bg"));
   assert.equal(view.queryByText(/大小未知/), null);
 });
 
 test("running DEM speed slot stays present when a fresh sample is absent", () => {
-  const initial = demTask({ speed_formatted: "1.0 KB/s" });
+  const initial = demTask({ data_channel: "COPERNICUS_AWS", speed_formatted: "1.0 KB/s" });
   const view = render(<DesktopDownloadDrawer open variant="page" tasks={[initial]} />);
   assert.ok(view.getByText(/速度 1\.0 KB\/s/));
   view.rerender(<DesktopDownloadDrawer open variant="page" tasks={[{ ...initial, speed_formatted: undefined }]} />);
   assert.ok(view.getByText(/速度 --/));
   assert.ok(view.getByText(/网络已接收 12\.0 KB/));
+});
+
+test("unknown frozen channels never fall back to the merged DEM route", () => {
+  const view = render(
+    <DesktopDownloadDrawer open variant="page" tasks={[demTask({ data_channel: "FUTURE_PROVIDER" })]} />,
+  );
+  assert.ok(view.getByText("未知渠道"));
+  assert.ok(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-surface-muted"));
+  assert.equal(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-success-bg"), false);
+  assert.equal(view.queryByText("Copernicus / OpenTopography"), null);
 });
