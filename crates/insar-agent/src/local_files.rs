@@ -2208,9 +2208,15 @@ fn dbf_payload(
     features: &[Value],
     fields: &[DbfField],
     key_to_col: &HashMap<String, String>,
-) -> (Vec<u8>, Vec<Vec<u8>>) {
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), LocalFileError> {
     let record_size = 1 + fields.iter().map(|f| f.width).sum::<usize>();
     let header_len = 32 + fields.len() * 32 + 1;
+    if fields.len() > 255 || header_len > i16::MAX as usize || record_size > i16::MAX as usize {
+        return Err(LocalFileError::Invalid(
+            "features",
+            "too many properties for a shapefile attribute table; reduce the number of exported fields".into(),
+        ));
+    }
     let mut header = Vec::with_capacity(header_len);
     header.push(0x03); // dBase III+ version, no transaction envelope
     header.extend_from_slice(&[0u8; 3]); // last update YYMMDD: not tracked
@@ -2263,7 +2269,7 @@ fn dbf_payload(
         }
         records.push(record);
     }
-    (header, records)
+    Ok((header, records))
 }
 
 fn dbf_value_string(value: &Value) -> String {
@@ -2418,7 +2424,7 @@ fn write_shapefile_bundle(
     for record in &shx_records {
         shx.extend_from_slice(record);
     }
-    let (dbf_header, dbf_records) = dbf_payload(features, &fields, &key_to_col);
+    let (dbf_header, dbf_records) = dbf_payload(features, &fields, &key_to_col)?;
     let mut dbf = dbf_header;
     for record in dbf_records {
         dbf.extend_from_slice(&record);
@@ -4410,6 +4416,33 @@ mod tests {
             assert_eq!(bounds, [120.0, 30.0, 120.0, 30.0], "{extension}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shapefile_rejects_dbf_layouts_beyond_header_limits() {
+        let dir = unique_dir("shp-dbf-limit").join("out");
+        let mut properties = serde_json::Map::new();
+        for index in 0..259 {
+            properties.insert(format!("field_{index}"), json!(index));
+        }
+        let error = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "too-many-fields".into(),
+                format: "shp".into(),
+                features: json!([{
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [120.0, 30.0]},
+                    "properties": properties
+                }]),
+                output_dir: Some(dir.to_string_lossy().into()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("too many properties"), "{error}");
+        assert!(!dir.exists());
     }
 
     #[test]
