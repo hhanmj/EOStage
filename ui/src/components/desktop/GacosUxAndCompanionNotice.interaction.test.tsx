@@ -360,3 +360,75 @@ test("5. Negative & one-shot scoping: normal non-companion login and normal Sett
   );
   assert.strictEqual(companionSettings.queryByTestId("companion-credential-setup-notice"), null);
 });
+
+test("6. Wired InplaceLoginCard -> onOpenSettings -> AccountsSettingsTab handoff preserves one-shot notice for companion and suppresses it for normal login", () => {
+  const fixture = createAccountSettingsFixture();
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  function HandoffHarness({ companion }: { companion: boolean }) {
+    const [err, setErr] = useState<(TypedError & { companion_setup?: boolean }) | null>(() => {
+      if (companion) {
+        window.sessionStorage.setItem("eostage:companion-credential-notice", "1");
+      } else {
+        window.sessionStorage.removeItem("eostage:companion-credential-notice");
+      }
+      return {
+        code: companion ? "GACOS_EMAIL_NOT_CONFIGURED" : "AUTH_REQUIRED",
+        message_zh: companion ? "尚未配置 GACOS 接收邮箱" : "请先登录 Earthdata",
+        retryable: false,
+        needs_account: companion ? "gacos" : "earthdata",
+        needs_user_confirmation: false,
+        ...(companion ? { companion_setup: true } : {}),
+      };
+    });
+    const [route, setRoute] = useState<"workbench" | "settings">("workbench");
+
+    return (
+      <div>
+        {err && (
+          <InplaceLoginCard
+            error={err}
+            fromCompanionDownload={Boolean(err.companion_setup)}
+            onClose={() => {
+              // Mirrors DesktopWorkbench.onCloseInlineLogin: clears flag on dismiss
+              window.sessionStorage.removeItem("eostage:companion-credential-notice");
+              setErr(null);
+            }}
+            onOpenSettings={(accountId) => {
+              if (err.companion_setup) {
+                window.sessionStorage.setItem("eostage:companion-credential-notice", "1");
+              } else {
+                window.sessionStorage.removeItem("eostage:companion-credential-notice");
+              }
+              if (accountId) {
+                window.sessionStorage.setItem("eostage:pending-focus-account", accountId);
+              }
+              setErr(null);
+              setRoute("settings");
+            }}
+          />
+        )}
+        {route === "settings" && <AccountsSettingsTab />}
+      </div>
+    );
+  }
+
+  // 1) Companion handoff: clicking "前往账号设置" preserves one-shot notice into AccountsSettingsTab
+  const companionView = renderInLocale("zh-CN", <HandoffHarness companion={true} />);
+  assert.ok(companionView.getByTestId("companion-credential-no-auto-download-notice"));
+  fireEvent.click(companionView.getByRole("button", { name: "前往账号设置" }));
+  assert.ok(companionView.getByTestId("companion-credential-setup-notice"));
+  cleanup();
+
+  // 2) Normal login handoff: clicking "前往账号设置" must NOT show notice in AccountsSettingsTab
+  const normalView = renderInLocale("zh-CN", <HandoffHarness companion={false} />);
+  assert.strictEqual(normalView.queryByTestId("companion-credential-no-auto-download-notice"), null);
+  fireEvent.click(normalView.getByRole("button", { name: "前往账号设置" }));
+  assert.strictEqual(normalView.queryByTestId("companion-credential-setup-notice"), null);
+  cleanup();
+
+  // 3) Dismissing companion login card via Cancel/Close clears the flag
+  const cancelView = renderInLocale("zh-CN", <HandoffHarness companion={true} />);
+  fireEvent.click(cancelView.getByRole("button", { name: "稍后处理" }));
+  assert.strictEqual(window.sessionStorage.getItem("eostage:companion-credential-notice"), null);
+});

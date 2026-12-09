@@ -53,8 +53,9 @@ export function InplaceLoginCard({
     // 生产环境未接入直接就地登录时，引导前往账号设置真实配置，绝不假装成功
     if (!isFixture) {
       if (onOpenSettings) {
-        onClose();
         onOpenSettings(accountId as AccountId);
+      } else {
+        onClose();
       }
       return;
     }
@@ -158,7 +159,6 @@ export function InplaceLoginCard({
             <button
               type="button"
               onClick={() => {
-                onClose();
                 onOpenSettings(accountId as AccountId);
               }}
               disabled={loggingIn || loginSuccess}

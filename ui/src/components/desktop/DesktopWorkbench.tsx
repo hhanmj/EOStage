@@ -12474,6 +12474,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
               }}
               onOpenSettings={(accountId) => {
+                const fromCompanion = Boolean(
+                  (inlineLoginError as (TypedError & { companion_setup?: boolean }) | null)
+                    ?.companion_setup
+                );
+                try {
+                  if (fromCompanion) {
+                    window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+                  } else {
+                    window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                  }
+                } catch {
+                  // ignore storage errors
+                }
                 if (accountId) {
                   dispatchPendingAccountCardFocus(accountId);
                 }
