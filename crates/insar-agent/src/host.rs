@@ -246,6 +246,16 @@ pub fn bounded_input(tool_id: &str, input: &Value) -> bool {
 /// own text), `None` when it is accepted. The text may quote the input, so a
 /// caller recording it must pass it through `run::safe_value` first.
 pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
+    let mut host_input = input.clone();
+    if matches!(
+        tool_id,
+        "export_local_table" | "write_local_document" | "export_spatial_vector"
+    ) {
+        if let Some(object) = host_input.as_object_mut() {
+            object.remove("event_id");
+        }
+    }
+    let input = &host_input;
     fn parse<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, String> {
         serde_json::from_value(input.clone()).map_err(|error| error.to_string())
     }
@@ -492,7 +502,11 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
 pub fn host_filled(tool_id: &str) -> &'static [&'static str] {
     match tool_id {
         "search_start" => &["request_id"],
-        "create_task" | "task_action" => &["event_id"],
+        "create_task"
+        | "task_action"
+        | "export_local_table"
+        | "write_local_document"
+        | "export_spatial_vector" => &["event_id"],
         "update_download_task" => &["event_id", "occurred_at"],
         _ => &[],
     }
@@ -502,6 +516,12 @@ pub fn host_filled(tool_id: &str) -> &'static [&'static str] {
 /// may name: the fields of each tool's input type above, without
 /// `host_filled` ones. `None` for any other tool.
 pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
+    if matches!(
+        tool_id,
+        "export_local_table" | "write_local_document" | "export_spatial_vector"
+    ) {
+        return Some(crate::session::input_schema(tool_id));
+    }
     let (required, properties) = match tool_id {
         "search_start" => (
             json!(["resource_id", "aoi"]),
@@ -681,7 +701,13 @@ fn local_file_export<S: UnifiedApplication>(
     service: &mut S,
     tool_id: &str,
     input: &Value,
+    batch_items: Option<&[Value]>,
 ) -> Result<ToolResult, ErrorClass> {
+    let mut input = input.clone();
+    if let Some(object) = input.as_object_mut() {
+        object.remove("event_id");
+    }
+    let input = &input;
     let default_root = service
         .application_default_output_root()
         .ok()
@@ -691,22 +717,55 @@ fn local_file_export<S: UnifiedApplication>(
         "export_local_table" => {
             let request: crate::local_files::ExportTableInput =
                 serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
-            let (_path, exported) =
-                crate::local_files::export_local_table(&request, default_root.as_deref())?;
+            let (_path, exported) = match batch_items {
+                Some(items) => crate::local_files::export_local_table_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.sheet_name.as_deref(),
+                    request.output_dir.as_deref(),
+                    items,
+                    request.selected_only.unwrap_or(false),
+                    request.fields.as_deref(),
+                    default_root.as_deref(),
+                )?,
+                None => crate::local_files::export_local_table(&request, default_root.as_deref())?,
+            };
             json!({"ok": true, "export": exported})
         }
         "write_local_document" => {
             let request: crate::local_files::WriteDocumentInput =
                 serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
-            let (_path, exported) =
-                crate::local_files::write_local_document(&request, default_root.as_deref())?;
+            let (_path, exported) = match batch_items {
+                Some(items) => crate::local_files::write_local_document_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.output_dir.as_deref(),
+                    items,
+                    request.selected_only.unwrap_or(false),
+                    default_root.as_deref(),
+                )?,
+                None => {
+                    crate::local_files::write_local_document(&request, default_root.as_deref())?
+                }
+            };
             json!({"ok": true, "export": exported})
         }
         _ => {
             let request: crate::local_files::ExportVectorInput =
                 serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
-            let (_path, exported) =
-                crate::local_files::export_spatial_vector(&request, default_root.as_deref())?;
+            let (_path, exported) = match batch_items {
+                Some(items) => crate::local_files::export_spatial_vector_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.output_dir.as_deref(),
+                    items,
+                    request.selected_only.unwrap_or(false),
+                    default_root.as_deref(),
+                )?,
+                None => {
+                    crate::local_files::export_spatial_vector(&request, default_root.as_deref())?
+                }
+            };
             json!({"ok": true, "export": exported})
         }
     };
@@ -821,9 +880,6 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                 &self.service.application_scan_local_directory(input)?,
             ))
             .map_err(|_| ErrorClass::Permission)?,
-            "export_local_table" | "write_local_document" | "export_spatial_vector" => {
-                return local_file_export(&mut self.service, &tool.tool_id, input);
-            }
             "credential_readiness" => self.service.application_credential_categories()?,
             "workbench_page" => {
                 let page_index = number("page_index");
@@ -884,6 +940,18 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
         })
     }
     fn submit(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass> {
+        self.submit_with_context(
+            target_command,
+            input,
+            &crate::executor::SubmitContext::default(),
+        )
+    }
+    fn submit_with_context(
+        &mut self,
+        target_command: &str,
+        input: &Value,
+        context: &crate::executor::SubmitContext<'_>,
+    ) -> Result<ToolResult, ErrorClass> {
         let tool = catalog::catalog()
             .tools
             .into_iter()
@@ -895,6 +963,24 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                     )
             })
             .ok_or(ErrorClass::Permission)?;
+        let mut local_export_input = input.clone();
+        if matches!(
+            tool.tool_id.as_str(),
+            "export_local_table" | "write_local_document" | "export_spatial_vector"
+        ) {
+            if let Some(object) = local_export_input.as_object_mut() {
+                object.remove("event_id");
+            }
+            if !bounded_input(&tool.tool_id, &local_export_input) {
+                return Err(ErrorClass::InvalidParameters);
+            }
+            return local_file_export(
+                &mut self.service,
+                &tool.tool_id,
+                &local_export_input,
+                context.batch_items,
+            );
+        }
         if !bounded_input(&tool.tool_id, input) {
             return Err(ErrorClass::InvalidParameters);
         }

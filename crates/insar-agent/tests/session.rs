@@ -898,6 +898,14 @@ fn frame(delta: Value) -> String {
         json!({"choices":[{"delta":delta}]})
     )
 }
+fn export_plan_turn(id: &str, tool_id: &str, input: Value) -> String {
+    tool_turn(
+        id,
+        "propose_plan",
+        json!({"steps": [{"tool_id": tool_id, "input": input}]}),
+    )
+}
+
 fn tool_turn(id: &str, name: &str, arguments: Value) -> String {
     frame(
         json!({"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":arguments.to_string()}}]}),
@@ -5367,7 +5375,7 @@ fn the_propose_plan_schema_the_model_receives_carries_each_tools_input_fields() 
         .as_array()
         .unwrap_or_else(|| panic!("steps.items has no anyOf: {propose}"))
         .clone();
-    let expected: [(&str, &[&str]); 5] = [
+    let expected: [(&str, &[&str]); 8] = [
         (
             "search_start",
             &["resource_id", "aoi", "aoi_name", "time_range", "filters"],
@@ -5390,6 +5398,42 @@ fn the_propose_plan_schema_the_model_receives_carries_each_tools_input_fields() 
         (
             "update_download_task",
             &["task_id", "expected_revision", "command"],
+        ),
+        (
+            "export_local_table",
+            &[
+                "filename",
+                "format",
+                "columns",
+                "rows",
+                "sheet_name",
+                "output_dir",
+                "batch_id",
+                "selected_only",
+                "fields",
+            ],
+        ),
+        (
+            "write_local_document",
+            &[
+                "filename",
+                "format",
+                "content",
+                "output_dir",
+                "batch_id",
+                "selected_only",
+            ],
+        ),
+        (
+            "export_spatial_vector",
+            &[
+                "filename",
+                "format",
+                "features",
+                "output_dir",
+                "batch_id",
+                "selected_only",
+            ],
         ),
     ];
     assert_eq!(variants.len(), expected.len(), "{propose}");
@@ -12368,7 +12412,7 @@ fn batch_only_export_wires_persisted_selection_through_the_session_tool_path() {
             "search_progress",
             json!({"request_id": "req-latest"}),
         ),
-        tool_turn(
+        export_plan_turn(
             "export-selected",
             "export_local_table",
             json!({"filename": "selected", "format": "csv", "batch_id": "batch-export",
@@ -12377,6 +12421,14 @@ fn batch_only_export_wires_persisted_selection_through_the_session_tool_path() {
         raw_turn("已导出勾选场景。"),
     ]);
     let _run = f.host.send(&f.session, "导出勾选场景", with_aoi()).unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
     events_of(&f, "conclusion", 1);
     let csv = fs::read_to_string(f.root.join("out/selected.csv")).unwrap();
     assert!(csv.contains("S1A"));
@@ -12395,7 +12447,7 @@ fn batch_vector_export_keeps_the_real_card_path_and_redacts_the_model_boundary()
             "search_progress",
             json!({"request_id": "req-latest"}),
         ),
-        tool_turn(
+        export_plan_turn(
             "export-vector",
             "export_spatial_vector",
             json!({"filename": "selected", "format": "kml", "batch_id": "batch-export",
@@ -12407,6 +12459,14 @@ fn batch_vector_export_keeps_the_real_card_path_and_redacts_the_model_boundary()
         .host
         .send(&f.session, "导出勾选场景足迹", with_aoi())
         .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
     events_of(&f, "conclusion", 1);
 
     let path = output_dir.join("selected.kml");
@@ -12416,7 +12476,8 @@ fn batch_vector_export_keeps_the_real_card_path_and_redacts_the_model_boundary()
         .iter()
         .find(|event| {
             event.kind == "tool_round"
-                && event.payload.get("call_id").and_then(Value::as_str) == Some("export-vector")
+                && event.payload.get("tool_id").and_then(Value::as_str)
+                    == Some("export_spatial_vector")
                 && event.payload.get("status").and_then(Value::as_str) == Some("done")
         })
         .and_then(|event| event.payload.get("export_card"))
@@ -12446,7 +12507,7 @@ fn batch_vector_export_keeps_the_real_card_path_and_redacts_the_model_boundary()
 fn batch_vector_export_denies_batch_and_features_together_with_the_true_detail() {
     let f = fixture("batch-vector-exclusive", vec![]);
     f.replay.turns.lock().unwrap().extend([
-        tool_turn(
+        export_plan_turn(
             "export-vector-both",
             "export_spatial_vector",
             json!({"filename": "scenes", "format": "kml", "batch_id": "batch-export",
@@ -12474,15 +12535,13 @@ fn hand_built_exports_keep_real_card_paths_but_redact_outbound_requests() {
     *f.fake.default_output.lock().unwrap() = Some(output_dir.to_string_lossy().into_owned());
     f.replay.turns.lock().unwrap().extend([
         tool_turn(
-            "export-table",
-            "export_local_table",
-            json!({"filename": "rows", "format": "csv", "columns": ["scene"], "rows": [["S1A"]]}),
-        ),
-        tool_turn(
-            "export-vector",
-            "export_spatial_vector",
-            json!({"filename": "features", "format": "kml",
-                "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]}),
+            "export-plan",
+            "propose_plan",
+            json!({"steps": [
+                {"tool_id": "export_local_table", "input": {"filename": "rows", "format": "csv", "columns": ["scene"], "rows": [["S1A"]]}},
+                {"tool_id": "export_spatial_vector", "input": {"filename": "features", "format": "kml",
+                    "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]}}
+            ]}),
         ),
         raw_turn("已导出。"),
     ]);
@@ -12490,22 +12549,30 @@ fn hand_built_exports_keep_real_card_paths_but_redact_outbound_requests() {
         .host
         .send(&f.session, "导出表格和矢量", SendContext::default())
         .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
     f.wait_for("conclusion");
 
     let events = f.host.stream_poll(&f.session, 0).unwrap().events;
-    for (call_id, filename) in [
-        ("export-table", "rows.csv"),
-        ("export-vector", "features.kml"),
+    for (tool_id, filename) in [
+        ("export_local_table", "rows.csv"),
+        ("export_spatial_vector", "features.kml"),
     ] {
         let card = events
             .iter()
             .find(|event| {
                 event.kind == "tool_round"
-                    && event.payload.get("call_id").and_then(Value::as_str) == Some(call_id)
+                    && event.payload.get("tool_id").and_then(Value::as_str) == Some(tool_id)
                     && event.payload.get("status").and_then(Value::as_str) == Some("done")
             })
             .and_then(|event| event.payload.get("export_card"))
-            .unwrap_or_else(|| panic!("missing card for {call_id}: {events:?}"));
+            .unwrap_or_else(|| panic!("missing card for {tool_id}: {events:?}"));
         assert_eq!(
             card["path"],
             fs::canonicalize(output_dir.join(filename))
@@ -12541,7 +12608,7 @@ fn batch_export_trace_keeps_marker_preserved_file_facts() {
             "search_progress",
             json!({"request_id": "req-latest"}),
         ),
-        tool_turn(
+        export_plan_turn(
             "export-table",
             "export_local_table",
             json!({"filename": "trace", "format": "csv", "batch_id": "batch-export",
@@ -12550,6 +12617,14 @@ fn batch_export_trace_keeps_marker_preserved_file_facts() {
         raw_turn("已导出。"),
     ]);
     let run = f.host.send(&f.session, "导出", with_aoi()).unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
     f.wait_for("conclusion");
     let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
     let summary = trace
@@ -12565,6 +12640,102 @@ fn batch_export_trace_keeps_marker_preserved_file_facts() {
     assert_eq!(summary["export"]["filename"], "trace.csv");
     assert_eq!(summary["export"]["row_count"], 1);
     assert_eq!(summary["export"]["path"], "[local]");
+    let rendered_trace = serde_json::to_string(&trace).unwrap();
+    assert!(
+        !rendered_trace.contains(f.root.join("out").to_string_lossy().as_ref()),
+        "the real output directory leaked into the run trace: {rendered_trace}"
+    );
+}
+
+#[test]
+fn direct_filesystem_export_is_denied_before_any_file_is_created() {
+    let f = fixture("direct-export-denied", vec![]);
+    let output_dir = f.root.join("out");
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "direct-export",
+            "export_local_table",
+            json!({"filename": "bypass", "format": "csv", "columns": ["scene"], "rows": [["S1A"]],
+                "output_dir": output_dir.to_string_lossy()}),
+        ),
+        raw_turn("未执行。"),
+    ]);
+    let _run = f
+        .host
+        .send(&f.session, "导出", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    assert!(!output_dir.join("bypass.csv").exists());
+    let result = last_tool_result(&f);
+    assert_eq!(result["code"], "AGENT_INVALID_REQUEST");
+    assert_eq!(result["reason"], "tool_needs_plan");
+}
+
+#[test]
+fn approved_export_trace_faults_report_unknown_outcome_not_success() {
+    for kind in ["tool_call", "tool_result"] {
+        let f = fixture(&format!("export-trace-fault-{kind}"), vec![]);
+        let output_dir = f.root.join("out");
+        f.replay.turns.lock().unwrap().extend([
+            export_plan_turn(
+                "export-plan",
+                "export_local_table",
+                json!({"filename": "fault", "format": "csv", "columns": ["scene"], "rows": [["S1A"]],
+                    "output_dir": output_dir.to_string_lossy()}),
+            ),
+            raw_turn("导出结果未知。"),
+        ]);
+        let run = f
+            .host
+            .send(&f.session, "导出", SendContext::default())
+            .unwrap();
+        let card = f.wait_for("confirm_card").payload;
+        f.host.inject_trace_fault(kind);
+        f.host
+            .plan_approve(
+                card["plan_id"].as_str().unwrap(),
+                card["snapshot"].clone(),
+                None,
+            )
+            .unwrap();
+        f.wait_for("conclusion");
+        let trace =
+            insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+        let denial = trace
+            .iter()
+            .find(|event| {
+                event.kind == "tool_denied"
+                    && event.payload.get("tool_id").and_then(Value::as_str)
+                        == Some("export_local_table")
+            })
+            .map(|event| &event.payload)
+            .unwrap_or_else(|| panic!("missing denial: {trace:?}"));
+        assert_eq!(denial["code"], "AGENT_RECORD_FAILED", "{kind}: {denial}");
+        assert_eq!(denial["reason"], "result_unknown", "{kind}: {denial}");
+        let outbound = outbound_bodies(&f, &run)
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(outbound.contains("可能已经生效"), "{kind}: {outbound}");
+        let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+        assert!(
+            !events.iter().any(|event| event.kind == "tool_round"
+                && event.payload.get("tool_id").and_then(Value::as_str)
+                    == Some("export_local_table")
+                && event.payload.get("status").and_then(Value::as_str) == Some("done")),
+            "{kind}"
+        );
+        if kind == "tool_result" {
+            assert!(
+                output_dir.join("fault.csv").is_file(),
+                "the write landed before its result trace failed"
+            );
+        }
+        assert!(!serde_json::to_string(&trace)
+            .unwrap()
+            .contains(output_dir.to_string_lossy().as_ref()));
+    }
 }
 
 #[test]

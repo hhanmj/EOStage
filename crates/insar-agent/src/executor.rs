@@ -109,6 +109,13 @@ pub struct ReadContext {
     pub message_file: Option<PathBuf>,
 }
 
+/// Host-only inputs for an already-authorized write. Batch rows are loaded by
+/// the session after its ownership check; they never come from model input.
+#[derive(Default)]
+pub struct SubmitContext<'a> {
+    pub batch_items: Option<&'a [Value]>,
+}
+
 /// Desktop host composes this adapter from its one ApplicationService instance;
 /// no independent Store opener, CLI runner or generic command passthrough.
 pub trait ToolPort {
@@ -123,6 +130,15 @@ pub trait ToolPort {
         self.read(target_command, input)
     }
     fn submit(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass>;
+    fn submit_with_context(
+        &mut self,
+        target_command: &str,
+        input: &Value,
+        context: &SubmitContext<'_>,
+    ) -> Result<ToolResult, ErrorClass> {
+        let _ = context;
+        self.submit(target_command, input)
+    }
     fn task_state(&mut self, task_id: &str, event_id: &str) -> Result<Option<Value>, ErrorClass>;
 }
 
@@ -133,6 +149,7 @@ pub struct Executor<P> {
     /// Tasks whose `execution` event said `created=true`, in order, until
     /// the host takes them (`take_created_tasks`).
     created_tasks: Vec<String>,
+    last_local_summary: Option<Value>,
 }
 impl<P: ToolPort> Executor<P> {
     pub fn new(port: P) -> Self {
@@ -141,7 +158,13 @@ impl<P: ToolPort> Executor<P> {
             last_result: None,
             repeat: 0,
             created_tasks: Vec::new(),
+            last_local_summary: None,
         }
+    }
+    /// Host-only export facts for the desktop event card, if the last
+    /// authorized call produced a file. Never returned to the model.
+    pub fn take_local_summary(&mut self) -> Option<Value> {
+        self.last_local_summary.take()
     }
     /// Tasks this executor recorded as created since the last call, taken
     /// at the moment their `execution` event was written (so also when a
@@ -251,16 +274,53 @@ impl<P: ToolPort> Executor<P> {
         trace: &mut RunWriter,
         now: &str,
     ) -> Result<Value, ExecutionError> {
+        self.dispatch_authorized_with_context(tool, input, trace, now, &SubmitContext::default())
+    }
+
+    pub fn dispatch_authorized_with_context(
+        &mut self,
+        tool: &catalog::Tool,
+        input: &Value,
+        trace: &mut RunWriter,
+        now: &str,
+        context: &SubmitContext<'_>,
+    ) -> Result<Value, ExecutionError> {
+        self.dispatch_authorized_with_context_and_tracer(
+            tool,
+            input,
+            now,
+            context,
+            |kind, payload| trace.append(kind, payload).map(|_| ()),
+        )
+    }
+
+    /// Same authorized dispatch, with the host's trace fence in the loop so
+    /// persistence faults cannot be mistaken for a successful side effect.
+    pub fn dispatch_authorized_with_context_and_tracer<F>(
+        &mut self,
+        tool: &catalog::Tool,
+        input: &Value,
+        now: &str,
+        context: &SubmitContext<'_>,
+        mut host_trace: F,
+    ) -> Result<Value, ExecutionError>
+    where
+        F: FnMut(&'static str, &Value) -> Result<(), RunError>,
+    {
+        self.last_local_summary = None;
         let task_id = input.get("task_id").and_then(Value::as_str);
         let event_id = input.get("event_id").and_then(Value::as_str);
-        trace.append(
+        host_trace(
             "tool_call",
             &json!({"tool_id":tool.tool_id,"tier":tool.confirmation,"task_id":task_id,"event_id":event_id}),
         )?;
-        let response = match self.port.submit(&tool.target_command, input) {
+        let response = match self
+            .port
+            .submit_with_context(&tool.target_command, input, context)
+        {
             Ok(value) => value,
             Err(ErrorClass::ResultUnknown) => {
-                trace.append(
+                host_trace(
                     "execution",
                     &json!({"task_id":task_id,"event_id":event_id,"result":"unknown; readback"}),
                 )?;
@@ -283,6 +343,7 @@ impl<P: ToolPort> Executor<P> {
             }
             Err(class) => return Err(ExecutionError::Service(class)),
         };
+        self.last_local_summary = response.local_summary;
         if tool.confirmation == "plan_confirm" {
             let landed = response
                 .summary
@@ -292,7 +353,7 @@ impl<P: ToolPort> Executor<P> {
             // `created` tells a task this run created from one the service
             // reused (`agent_stop_all` cancels only the former).
             let created = response.summary.get("created").cloned();
-            trace.append(
+            host_trace(
                 "execution",
                 &json!({"tool_id":tool.tool_id,"task_id":landed,"event_id":event_id,"created":created}),
             )?;
@@ -302,12 +363,12 @@ impl<P: ToolPort> Executor<P> {
                 }
             }
         }
-        self.record(
+        self.record_with_tracer(
             &tool.tool_id,
             &response.summary,
-            trace,
             &response.observed_at,
             &response.source,
+            &mut host_trace,
         )
     }
     fn record(
@@ -318,6 +379,21 @@ impl<P: ToolPort> Executor<P> {
         at: &str,
         source: &str,
     ) -> Result<Value, ExecutionError> {
+        self.record_with_tracer(id, value, at, source, &mut |kind, payload| {
+            trace.append(kind, payload).map(|_| ())
+        })
+    }
+    fn record_with_tracer<F>(
+        &mut self,
+        id: &str,
+        value: &Value,
+        at: &str,
+        source: &str,
+        host_trace: &mut F,
+    ) -> Result<Value, ExecutionError>
+    where
+        F: FnMut(&'static str, &Value) -> Result<(), RunError>,
+    {
         let safe = crate::run::safe_value(value)?;
         let semantic = crate::guardrails::strip_volatile_fields(&safe);
         let fingerprint = format!(
@@ -331,14 +407,17 @@ impl<P: ToolPort> Executor<P> {
         {
             self.repeat = self.repeat.saturating_add(1);
             if self.repeat >= 2 {
-                trace.append("gap", &json!({"tool_id":id,"reason":"repeated_result"}))?;
+                host_trace("gap", &json!({"tool_id":id,"reason":"repeated_result"}))?;
                 return Err(ExecutionError::Stalled);
             }
         } else if !non_terminal_search_poll {
             self.repeat = 0;
             self.last_result = Some((id.into(), fingerprint.clone()));
         }
-        trace.append("tool_result",&json!({"tool_id":id,"summary":safe,"sha256":fingerprint,"observed_at":at,"source":source}))?;
+        host_trace(
+            "tool_result",
+            &json!({"tool_id":id,"summary":safe,"sha256":fingerprint,"observed_at":at,"source":source}),
+        )?;
         Ok(safe)
     }
 
@@ -503,7 +582,16 @@ pub fn authorize_step(
     }) {
         return Err(ExecutionError::ToolDenied);
     }
-    if tool.confirmation == "none" || !crate::host::bounded_input(tool_id, input) {
+    let mut bounded = input.clone();
+    if matches!(
+        tool_id,
+        "export_local_table" | "write_local_document" | "export_spatial_vector"
+    ) {
+        if let Some(object) = bounded.as_object_mut() {
+            object.remove("event_id");
+        }
+    }
+    if tool.confirmation == "none" || !crate::host::bounded_input(tool_id, &bounded) {
         return Err(ExecutionError::ToolDenied);
     }
     // The task revision belongs to the Store, not to the model/adapter's

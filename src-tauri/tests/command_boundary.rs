@@ -89,9 +89,6 @@ fn task_historical_context_commands_are_typed_and_registered() {
         "application_append_burst_asset_task",
         "application_create_historical_burst_asset_task",
         "application_scan_local_directory",
-        "application_export_local_table",
-        "application_write_local_document",
-        "application_export_spatial_vector",
         "application_read_local_file_preview",
         "application_open_local_file",
         "application_reveal_local_file",
@@ -129,14 +126,11 @@ fn sar_download_policy_commands_are_typed_and_registered() {
 }
 
 #[test]
-fn agent_local_file_tools_are_typed_and_registered() {
+fn agent_local_file_tools_are_typed_and_exports_have_no_direct_registration() {
     let commands = include_str!("../src/commands.rs");
     let shell = include_str!("../src/lib.rs");
     for command in [
         "application_scan_local_directory",
-        "application_export_local_table",
-        "application_write_local_document",
-        "application_export_spatial_vector",
         "application_read_local_file_preview",
         "application_open_local_file",
         "application_reveal_local_file",
@@ -148,6 +142,20 @@ fn agent_local_file_tools_are_typed_and_registered() {
         assert!(
             shell.contains(&format!("commands::{command}")),
             "{command} must be registered in the one Tauri host"
+        );
+    }
+    for command in [
+        "application_export_local_table",
+        "application_write_local_document",
+        "application_export_spatial_vector",
+    ] {
+        assert!(
+            commands.contains(&format!("pub async fn {command}")),
+            "{command} must retain its typed implementation"
+        );
+        assert!(
+            !shell.contains(&format!("commands::{command}")),
+            "{command} must only execute through the Agent approved-plan/session boundary"
         );
     }
     // The sandboxed writers never touch a shell or an interpreter.

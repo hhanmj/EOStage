@@ -13352,34 +13352,33 @@ data: [DONE]
         host.permission_mode_set_session(&session, Some(PermissionMode::AutoApprove))
             .unwrap();
         queue.lock().unwrap().push_back(Completion {
-            tool_calls: vec![
-                ToolCall {
-                    id: "real-export-xlsx".into(),
-                    name: "export_local_table".into(),
-                    arguments: json!({
+            tool_calls: vec![ToolCall {
+                id: "real-export-plan".into(),
+                name: "propose_plan".into(),
+                arguments: json!({"steps": [
+                    {"tool_id": "export_local_table", "input": {
                         "filename": "scenes_summary", "format": "xlsx",
                         "columns": ["filename", "acquisition_date", "orbit", "path", "frame"],
                         "rows": [["S1A.SAFE", "2024-01-15", "ASCENDING", 116, 1]],
                         "output_dir": output_dir.to_string_lossy(),
-                    }),
-                },
-                ToolCall {
-                    id: "real-export-md".into(),
-                    name: "write_local_document".into(),
-                    arguments: json!({
+                    }},
+                    {"tool_id": "write_local_document", "input": {
                         "filename": "scenes_summary", "format": "md",
                         "content": "# Sentinel-1 SLC 场景摘要\n\n- S1A.SAFE\n",
-                    }),
-                },
-                ToolCall {
-                    id: "real-scan".into(),
-                    name: "scan_local_directory".into(),
-                    arguments: json!({
-                        "directory": "[local-reference:message_dir]",
-                        "recursive": false, "max_entries": 20,
-                    }),
-                },
-            ],
+                    }}
+                ]}),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "real-scan".into(),
+                name: "scan_local_directory".into(),
+                arguments: json!({
+                    "directory": "[local-reference:message_dir]",
+                    "recursive": false, "max_entries": 20,
+                }),
+            }],
             ..Completion::default()
         });
         queue.lock().unwrap().push_back(Completion {
@@ -13390,12 +13389,32 @@ data: [DONE]
             .send(
                 &session,
                 &format!(
-                    "请调用 export_local_table 和 write_local_document 导出到 {}，然后调用 scan_local_directory 扫描该目录。",
+                    "请提交 export_local_table 和 write_local_document 导出计划到 {}，确认后调用 scan_local_directory 扫描该目录。",
                     output_dir.display()
                 ),
                 SendContext::default(),
             )
             .unwrap();
+        let confirm = (0..3000)
+            .find_map(|_| {
+                let events = host.stream_poll(&session, 0).unwrap().events;
+                events
+                    .iter()
+                    .find(|event| event.kind == "confirm_card")
+                    .map(|event| event.payload.clone())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "real desktop export must park on its confirm card: {:?}",
+                    host.stream_poll(&session, 0).unwrap().events
+                )
+            });
+        host.plan_approve(
+            confirm["plan_id"].as_str().unwrap(),
+            confirm["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
         let mut detail = None;
         for _ in 0..500 {
             if let Ok(current) = host.run_open(&run) {
@@ -13436,16 +13455,16 @@ data: [DONE]
             assert!(archive.by_name(name).is_ok(), "missing XLSX part {name}");
         }
         assert!(std::fs::read_to_string(&md).unwrap().contains("S1A.SAFE"));
-        for call_id in ["real-export-xlsx", "real-export-md"] {
+        for tool_id in ["export_local_table", "write_local_document"] {
             let card = events
                 .iter()
                 .find(|event| {
                     event.kind == "tool_round"
-                        && event.payload["call_id"] == call_id
+                        && event.payload["tool_id"] == tool_id
                         && event.payload["status"] == "done"
                 })
                 .and_then(|event| event.payload.get("export_card"))
-                .unwrap_or_else(|| panic!("missing export_card for {call_id}: {events:?}"));
+                .unwrap_or_else(|| panic!("missing export_card for {tool_id}: {events:?}"));
             assert!(card["path"]
                 .as_str()
                 .is_some_and(|path| path.ends_with("scenes_summary.xlsx")

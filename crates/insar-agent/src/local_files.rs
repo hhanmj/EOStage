@@ -742,7 +742,18 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
                 truncated = true;
                 break;
             }
-            let is_dir = path.is_dir();
+            // Inspect the directory entry itself before following it. A
+            // directory symlink must never be pushed onto the recursion
+            // stack: `is_dir`/`read_dir` follow links and would otherwise
+            // disclose entries outside the authorized scan root.
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let is_dir = metadata.is_dir();
             let name = match path.file_name() {
                 Some(name) => name.to_string_lossy().to_string(),
                 None => continue,
@@ -761,15 +772,6 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
                 }
             }
             total_files += 1;
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            // Symlinks are never followed: the scan cannot escape
-            // through a link, so a linked entry is skipped entirely.
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
             let size = bundle_size(&path);
             total_size_bytes += size;
             if size == 0 {
@@ -3084,6 +3086,40 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.relative_path == "sub/inner.tif"));
+    }
+
+    #[test]
+    fn recursive_scan_never_enters_an_in_root_directory_symlink() {
+        let dir = unique_dir("scan-link-fence");
+        let outside = unique_dir("scan-link-outside");
+        write_fixture(&dir, "inside.csv", b"inside");
+        write_fixture(&outside, "outside-secret.csv", b"outside");
+        fs::create_dir_all(outside.join("child")).unwrap();
+        write_fixture(&outside.join("child"), "nested-secret.csv", b"nested");
+        let link = dir.join("linked-directory");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+        let summary = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: true,
+            max_entries: Some(50),
+            extensions: None,
+        })
+        .unwrap();
+        let rendered = serde_json::to_string(&summary).unwrap();
+        assert_eq!(summary.total_files, 1);
+        assert_eq!(summary.entries[0].filename, "inside.csv");
+        assert!(!rendered.contains("outside-secret"));
+        assert!(!rendered.contains("nested-secret"));
+        assert!(!rendered.contains("linked-directory"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

@@ -10340,6 +10340,10 @@ pub async fn application_scan_local_directory(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+/// Legacy command implementation retained for catalog target introspection.
+/// It is deliberately NOT registered in `lib.rs`: filesystem exports may only
+/// execute through the Agent's approved-plan/session boundary.
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn application_export_local_table(
     window: tauri::WebviewWindow,
@@ -10367,6 +10371,8 @@ pub async fn application_export_local_table(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+/// Not registered directly; see `application_export_local_table`.
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn application_write_local_document(
     window: tauri::WebviewWindow,
@@ -10393,6 +10399,8 @@ pub async fn application_write_local_document(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+/// Not registered directly; see `application_export_local_table`.
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn application_export_spatial_vector(
     window: tauri::WebviewWindow,

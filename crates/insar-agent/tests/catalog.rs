@@ -24,9 +24,6 @@ fn catalog_read_tools_are_safe_registered_and_tier_zero() {
         "application_gis_raster_inspect",
         "application_coordinate_convert",
         "application_scan_local_directory",
-        "application_export_local_table",
-        "application_write_local_document",
-        "application_export_spatial_vector",
     ]
     .into_iter()
     .collect();
@@ -54,6 +51,9 @@ fn catalog_read_tools_are_safe_registered_and_tier_zero() {
             ("create_task", "plan_confirm"),
             ("task_action", "plan_confirm"),
             ("working_aoi_set", "disclose"),
+            ("export_local_table", "plan_confirm"),
+            ("write_local_document", "plan_confirm"),
+            ("export_spatial_vector", "plan_confirm"),
         ]
     );
     for tool in catalog.tools.iter().filter(|tool| tool.effect == "read") {
@@ -115,8 +115,20 @@ fn catalog_targets_match_desktop_command_registration() {
     let registrations = include_str!("../../../src-tauri/src/lib.rs");
     let functions = include_str!("../../../src-tauri/src/commands.rs");
     for tool in catalog().tools {
-        assert!(registrations.contains(&format!("commands::{},", tool.target_command)));
         assert!(functions.contains(&format!("fn {}(", tool.target_command)));
+        if matches!(
+            tool.tool_id.as_str(),
+            "export_local_table" | "write_local_document" | "export_spatial_vector"
+        ) {
+            assert_eq!(tool.effect, "commit");
+            assert_eq!(tool.confirmation, "plan_confirm");
+            assert!(
+                !registrations.contains(&format!("commands::{},", tool.target_command)),
+                "filesystem exports must not have a direct Tauri bypass"
+            );
+        } else {
+            assert!(registrations.contains(&format!("commands::{},", tool.target_command)));
+        }
     }
 }
 

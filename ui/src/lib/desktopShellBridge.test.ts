@@ -2945,3 +2945,31 @@ test("Tauri local file preview uses the authorized native command and validates 
   const malformed = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
   assert.equal(malformed.ok, false);
 });
+
+test("Tauri Open and Reveal accept the host-validated canonical identity", async () => {
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command) => ({
+      ok: true,
+      path: command === "application_open_local_file"
+        ? "/private/tmp/authorized/scenes.csv"
+        : "/private/tmp/authorized/features.kml",
+    }),
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+  assert.deepEqual(await bridge.application.openLocalFile!("/tmp/authorized/scenes.csv"), {
+    ok: true,
+    path: "/private/tmp/authorized/scenes.csv",
+  });
+  assert.deepEqual(await bridge.application.revealLocalFile!("/tmp/authorized/features.kml"), {
+    ok: true,
+    path: "/private/tmp/authorized/features.kml",
+  });
+});

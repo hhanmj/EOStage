@@ -3301,8 +3301,11 @@ export function createTauriDesktopShellBridge(
   const openLocalFile = async (path: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_open_local_file", { path }));
-      return record?.path === path && record.ok === true
-        ? { ok: true as const, path }
+      // The native validator canonicalizes authorized aliases before
+      // returning success. Treat that host-validated canonical identity as
+      // the successful result instead of requiring the original spelling.
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
         : applicationFailed();
     } catch (error) {
       return applicationFailed(error);
@@ -3312,8 +3315,8 @@ export function createTauriDesktopShellBridge(
   const revealLocalFile = async (path: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_reveal_local_file", { path }));
-      return record?.path === path && record.ok === true
-        ? { ok: true as const, path }
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
         : applicationFailed();
     } catch (error) {
       return applicationFailed(error);

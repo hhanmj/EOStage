@@ -176,16 +176,16 @@ pub fn read_local_file_preview(path: &Path) -> Result<LocalFilePreview, String> 
     if !TEXT_PREVIEW_EXTENSIONS.contains(&extension.as_str()) {
         return Err("V3_LOCAL_FILE_PREVIEW_UNSUPPORTED".to_string());
     }
-    let metadata = std::fs::metadata(path).map_err(|_| "V3_LOCAL_FILE_NOT_FOUND".to_string())?;
+    let metadata = std::fs::metadata(path).map_err(preview_read_error)?;
     if !metadata.is_file() {
         return Err("V3_LOCAL_FILE_NOT_FOUND".to_string());
     }
-    let file = std::fs::File::open(path).map_err(|_| "V3_LOCAL_FILE_NOT_FOUND")?;
+    let file = std::fs::File::open(path).map_err(preview_read_error)?;
     let mut bytes =
         Vec::with_capacity(metadata.len().min(MAX_LOCAL_FILE_PREVIEW_BYTES as u64) as usize);
     file.take(MAX_LOCAL_FILE_PREVIEW_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "V3_LOCAL_FILE_PREVIEW_READ_FAILED".to_string())?;
+        .map_err(preview_read_error)?;
     let truncated = bytes.len() > MAX_LOCAL_FILE_PREVIEW_BYTES;
     let mut end = bytes.len().min(MAX_LOCAL_FILE_PREVIEW_BYTES);
     // If the byte cap splits a UTF-8 sequence, backtrack to its leading byte.
@@ -204,6 +204,14 @@ pub fn read_local_file_preview(path: &Path) -> Result<LocalFilePreview, String> 
         truncated,
         size_bytes: metadata.len(),
     })
+}
+
+fn preview_read_error(error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "V3_LOCAL_FILE_PREVIEW_DENIED".to_string(),
+        std::io::ErrorKind::NotFound => "V3_LOCAL_FILE_NOT_FOUND".to_string(),
+        _ => "V3_LOCAL_FILE_PREVIEW_READ_FAILED".to_string(),
+    }
 }
 
 /// Hand an existing local file to the operating system's default app without
@@ -316,6 +324,68 @@ mod tests {
             "V3_LOCAL_FILE_PREVIEW_UNSUPPORTED"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_permission_denied_is_distinct_from_missing() {
+        assert_eq!(
+            preview_read_error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            "V3_LOCAL_FILE_PREVIEW_DENIED"
+        );
+        assert_eq!(
+            preview_read_error(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+            "V3_LOCAL_FILE_NOT_FOUND"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = std::env::temp_dir().join(format!("eostage-denied-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("denied.txt");
+            std::fs::write(&file, b"secret").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root can read mode-000 files; the mapper regression above still
+            // covers the platform error without making the test root-dependent.
+            if !std::fs::read(&file).is_ok() {
+                assert_eq!(
+                    read_local_file_preview(&file).unwrap_err(),
+                    "V3_LOCAL_FILE_PREVIEW_DENIED"
+                );
+            }
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn authorized_non_canonical_alias_returns_the_canonical_identity() {
+        let dir = std::env::temp_dir().join(format!("eostage-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("scene.csv");
+        std::fs::write(&file, b"id\n1\n").unwrap();
+        let alias = dir.join("alias.csv");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&file, &alias).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let resolved = validate_local_file_action_target(
+            alias.to_str().unwrap(),
+            true,
+            Some(dir.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(resolved, canonical(&file).unwrap());
+        assert_ne!(alias, resolved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

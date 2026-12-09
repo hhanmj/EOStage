@@ -11,6 +11,7 @@ import type { LocalFilePreviewResult } from "../../lib/bridge";
 import { AgentExportedFileResults } from "./ExportedFileCard";
 import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
+import { ModalOverlay } from "../ui/ModalOverlay";
 import type { StreamToolGroupItem } from "../../shell/api/agentStreamLogic";
 
 const CARD: AgentExportCard = {
@@ -52,6 +53,75 @@ test.afterEach(() => {
   cleanup();
   window.localStorage.removeItem("eostage.shell.locale");
   setCurrentLocale("zh-CN");
+});
+
+test("inspection drawer Escape works after focus leaves the panel", async () => {
+  const view = renderZh(
+    <>
+      <button type="button">outside</button>
+      <AgentExportedFileResults
+        files={[CARD]}
+        onPreviewFile={async () => textPreview("id\n1\n")}
+      />
+    </>,
+  );
+  fireEvent.click(view.getByTestId("exported-file-link"));
+  await view.findByRole("dialog", { name: "scenes_1.csv" });
+  const outside = view.getByRole("button", { name: "outside" });
+  outside.focus();
+  assert.equal(document.activeElement, outside);
+  fireEvent.keyDown(outside, { key: "Escape" });
+  await waitFor(() => assert.equal(view.queryByRole("dialog", { name: "scenes_1.csv" }), null));
+});
+
+test("inspection drawer ignores composing and already-prevented Escape", async () => {
+  const view = renderZh(
+    <>
+      <button type="button">outside</button>
+      <AgentExportedFileResults
+        files={[CARD]}
+        onPreviewFile={async () => textPreview("id\n1\n")}
+      />
+    </>,
+  );
+  fireEvent.click(view.getByTestId("exported-file-link"));
+  await view.findByRole("dialog", { name: "scenes_1.csv" });
+  const outside = view.getByRole("button", { name: "outside" });
+  fireEvent.keyDown(outside, { key: "Escape", isComposing: true });
+  assert.ok(view.getByRole("dialog", { name: "scenes_1.csv" }));
+  const prevented = new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  prevented.preventDefault();
+  outside.dispatchEvent(prevented);
+  assert.ok(view.getByRole("dialog", { name: "scenes_1.csv" }));
+});
+
+test("inspection drawer Escape respects the top-most overlay", async () => {
+  function Harness() {
+    const [upper, setUpper] = React.useState(false);
+    return (
+      <>
+        <button type="button" onClick={() => setUpper(true)}>raise upper</button>
+        <AgentExportedFileResults
+          files={[CARD]}
+          onPreviewFile={async () => textPreview("id\n1\n")}
+        />
+        {upper && (
+          <ModalOverlay role="dialog" aria-label="upper" closeOnEscape onClose={() => setUpper(false)}>
+            <button type="button">upper</button>
+          </ModalOverlay>
+        )}
+      </>
+    );
+  }
+  const view = renderZh(<Harness />);
+  fireEvent.click(view.getByTestId("exported-file-link"));
+  await view.findByRole("dialog", { name: "scenes_1.csv" });
+  fireEvent.click(view.getByRole("button", { name: "raise upper" }));
+  fireEvent.keyDown(view.getByRole("button", { name: "upper" }), { key: "Escape" });
+  await waitFor(() => assert.equal(view.queryByRole("dialog", { name: "upper" }), null));
+  assert.ok(view.getByRole("dialog", { name: "scenes_1.csv" }));
+  fireEvent.keyDown(view.getByRole("button", { name: "raise upper" }), { key: "Escape" });
+  await waitFor(() => assert.equal(view.queryByRole("dialog", { name: "scenes_1.csv" }), null));
 });
 
 test("final reply renders compact accessible file links without cards, paths, or dominant actions", () => {

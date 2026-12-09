@@ -1324,7 +1324,7 @@ propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input �
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
 面对长周期或跨阶段复合目标（2–6 个阶段目标）时，应使用 goal_manifest（先 define 初始化，再到 bind 严格区分状态：找到候选数据标 candidates_ready 并绑 batch_id、已建任务未验证落盘标 task_created 并绑 task_id、确认任务完成/文件落盘标 delivered 并绑 task_id，最后 check 核对）；零散单次只读查询或简单单步问答不要创建 goal_manifest；仅 task_created 不代表已交付，未完成项必须如实逐项说明。\
-当用户要求查看本地目录内容（审计、去重、盘点下载景）或把整理好的表格、报告、矢量成果落成文件时，直接调用 scan_local_directory（只读目录审计）、export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
+当用户要求查看本地目录内容（审计、去重、盘点下载景）时，直接调用 scan_local_directory（只读目录审计）；当用户要求把整理好的表格、报告、矢量成果落成文件时，使用 propose_plan 提交 export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）步骤，经写权限确认后再执行；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -1402,7 +1402,7 @@ fn is_pure_casual_greeting(text: &str) -> bool {
 /// A read tool's input as the model is shown it: the fields, bounds and
 /// required set of the type `host::input_problem` checks (L4 r7: a schema
 /// without `required` let the model send `{}` to workbench_page).
-fn input_schema(tool_id: &str) -> Value {
+pub(crate) fn input_schema(tool_id: &str) -> Value {
     if tool_id == "goal_manifest" {
         return goal_manifest::schema();
     }
@@ -2342,6 +2342,11 @@ impl ToolDenial {
             ExecutionError::Stalled => {
                 Self::new(HostError::Invalid.code(), "repeated_result", tool_id)
             }
+            ExecutionError::Run(_) | ExecutionError::Io(_) if is_local_file_tool(tool_id) => {
+                // The write may already have landed before its audit record
+                // failed. Never report a confirmed success or invite replay.
+                Self::new(RECORD_FAILED, "result_unknown", tool_id)
+            }
             ExecutionError::Run(_) | ExecutionError::Io(_) => {
                 Self::new(RECORD_FAILED, "record_failed", tool_id)
             }
@@ -2817,6 +2822,29 @@ fn card_snapshot(
                 "selected_items_preview": [],
             });
             Ok((snapshot, task.snapshot.provider_id, task.snapshot.query))
+        }
+        Some("export_local_table" | "write_local_document" | "export_spatial_vector") => {
+            let snapshot = json!({
+                "source": "local_files",
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": format!("{} ({})", field("filename"), field("format")),
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": input.get("output_dir"),
+                "result_count": input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
+                    input.get("rows").and_then(Value::as_array).map(|rows| json!(rows.len()))
+                        .or_else(|| input.get("features").map(|features| {
+                            features.as_array().map(|items| json!(items.len())).unwrap_or(Value::Null)
+                        })).unwrap_or(Value::Null)
+                }),
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, "local_files".to_owned(), serde_json::Map::new()))
         }
         Some(
             tool @ ("gis_local_process"
@@ -7478,6 +7506,16 @@ where
             .and_then(Value::as_str)
             .is_some_and(|id| !id.trim().is_empty())
         {
+            // Filesystem exports are reviewed writes, never direct reads.
+            // Approved exports execute in the plan path below.
+            if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                self.note_failure();
+                let result = denial.result(&call.arguments);
+                self.host
+                    .record_denial(&mut writer, &denial.event(&result, None));
+                round("failed", true, Some(&result));
+                return Ok(result);
+            }
             match self.export_frozen_batch(call) {
                 Ok(summary) => {
                     let safe = crate::run::safe_value(&host::sanitize(&summary))
@@ -7486,43 +7524,47 @@ where
                         "{:x}",
                         Sha256::digest(serde_json::to_vec(&safe).unwrap_or_default())
                     );
-                    let _ = self.host.trace(
+                    self.host.trace(
                         &mut writer,
                         "tool_call",
-                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": call.arguments}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({
-                            "tool_id": call.name,
-                            "summary": safe,
-                            "sha256": fp,
-                            "observed_at": now(),
-                            "source": "local_store_batch",
-                        }),
-                    );
+                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.host
+                        .trace(
+                            &mut writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": safe,
+                                "sha256": fp,
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
                     self.reset_failures();
                     round("done", true, Some(&summary));
                     return Ok(summary);
                 }
                 Err(denied) => {
                     self.note_failure();
-                    let _ = self.host.trace(
+                    self.host.trace(
                         &mut writer,
                         "tool_call",
-                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": call.arguments}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({
-                            "tool_id": call.name,
-                            "summary": denied,
-                            "observed_at": now(),
-                            "source": "local_store_batch",
-                        }),
-                    );
+                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.host
+                        .trace(
+                            &mut writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": host::sanitize(&denied),
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
                     round("failed", true, Some(&denied));
                     return Ok(denied);
                 }
@@ -9337,6 +9379,36 @@ where
             .flatten()
             .filter(|state| state.initialized)
             .map(|state| state.working_aoi)
+    }
+
+    /// Load frozen rows only after the current session/run ownership fence.
+    /// The returned values are host-only and are passed to an already-approved
+    /// exporter; they are never accepted from model arguments.
+    fn load_frozen_batch_items(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        arguments: &Value,
+    ) -> Result<Vec<Value>, ExecutionError> {
+        let batch_id = arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !self
+            .session_owned_batches(session_id, Some(run_id))
+            .contains(batch_id)
+        {
+            return Err(ExecutionError::Service(executor::ErrorClass::Permission));
+        }
+        let checked_item_ids = self
+            .service
+            .application_agent_checked_item_ids(batch_id)
+            .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?;
+        self.service
+            .application_load_agent_batch(batch_id, &checked_item_ids)
+            .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?
+            .ok_or_else(|| ExecutionError::Service(executor::ErrorClass::Business))
     }
 
     fn session_owned_batches(
@@ -12092,7 +12164,13 @@ where
                     .map_err(|_| refuse("input_invalid").detail("extension input digest error"))?;
                 step_input_sha256 = Some(sha);
             } else if tool_id != "search_start" && tool_id != "working_aoi_set" {
-                if let Some(problem) = host::input_problem(tool_id, &input) {
+                let mut validation_input = input.clone();
+                if is_local_file_tool(tool_id) {
+                    if let Some(object) = validation_input.as_object_mut() {
+                        object.remove("event_id");
+                    }
+                }
+                if let Some(problem) = host::input_problem(tool_id, &validation_input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
             }
@@ -13445,12 +13523,39 @@ where
                     executor::authorize_step(store, &plan_id, current, &at, tool_id, &input)
                 });
                 match authorized {
-                    Ok(Ok(tool)) => parked.state.executor.dispatch_authorized(
-                        &tool,
-                        &input,
-                        &mut parked.state.writer,
-                        &at,
-                    ),
+                    Ok(Ok(tool)) => {
+                        let batch_items = if is_local_file_tool(tool_id)
+                            && input
+                                .get("batch_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| !id.trim().is_empty())
+                        {
+                            self.load_frozen_batch_items(&session_id, &run_id, &input)
+                                .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        match batch_items {
+                            Ok(batch_items) => {
+                                let Parked { state, .. } = &mut parked;
+                                let RunState {
+                                    executor: executor_state,
+                                    writer,
+                                    ..
+                                } = state;
+                                executor_state.dispatch_authorized_with_context_and_tracer(
+                                    &tool,
+                                    &input,
+                                    &at,
+                                    &executor::SubmitContext {
+                                        batch_items: batch_items.as_deref(),
+                                    },
+                                    |kind, payload| self.trace(writer, kind, payload),
+                                )
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     Ok(Err(error)) => Err(error),
                     Err(_) => Err(ExecutionError::ToolDenied),
                 }
@@ -13500,6 +13605,8 @@ where
             };
             match outcome {
                 Ok(mut summary) => {
+                    let local_summary = parked.state.executor.take_local_summary();
+                    let progress_summary = local_summary.as_ref().unwrap_or(&summary);
                     let created = if tool_id == "create_task"
                         && summary.get("created") == Some(&json!(true))
                     {
@@ -13512,6 +13619,22 @@ where
                         vec![]
                     };
                     progress(index, tool_id, "done", created);
+                    if is_local_file_tool(tool_id) {
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "tool_round",
+                            json!({
+                                "run_id": run_id,
+                                "call_id": format!("{plan_id}-{index}"),
+                                "tool_id": tool_id,
+                                "status": "done",
+                                "summary_zh": summary_zh(tool_id, &summary),
+                                "export_card": export_card_payload(Some(progress_summary)),
+                            }),
+                        );
+                    }
                     if tool_id == "working_aoi_set"
                         && !self.is_run_stale(&session_id, session_epoch, &truncated)
                     {

@@ -55,6 +55,7 @@ export function InspectionDrawer({
       data-testid={testId}
       transparentBackdrop
       closeOnBackdropClick
+      closeOnEscape
       onClose={() => onCloseRef.current()}
       className="justify-end p-0"
     >
@@ -64,16 +65,6 @@ export function InspectionDrawer({
           "flex h-full w-sp-inspector max-w-[92vw] flex-col border-l border-sp-line bg-sp-surface text-sp-text shadow-modal",
           className,
         )}
-        onKeyDown={(event) => {
-          if (
-            event.key !== "Escape" ||
-            event.defaultPrevented ||
-            (event.nativeEvent as KeyboardEvent).isComposing
-          ) return;
-          event.preventDefault();
-          event.stopPropagation();
-          onCloseRef.current();
-        }}
       >
         <header className="flex min-h-12 shrink-0 items-center gap-3 border-b border-sp-line px-4 py-2">
           <h2 className="min-w-0 flex-1 truncate text-sm font-semibold" title={title}>

@@ -742,8 +742,8 @@
    "target_command": "application_export_local_table",
    "input_ref": "AgentExportTableInput",
    "output_ref": "AgentExportedFileOutput",
-   "effect": "read",
-   "confirmation": "none",
+   "effect": "commit",
+   "confirmation": "plan_confirm",
    "job": "organize",
    "deterministic": true,
    "evidence": [
@@ -775,8 +775,8 @@
    "target_command": "application_write_local_document",
    "input_ref": "AgentWriteDocumentInput",
    "output_ref": "AgentExportedFileOutput",
-   "effect": "read",
-   "confirmation": "none",
+   "effect": "commit",
+   "confirmation": "plan_confirm",
    "job": "organize",
    "deterministic": true,
    "evidence": [
@@ -808,8 +808,8 @@
    "target_command": "application_export_spatial_vector",
    "input_ref": "AgentExportVectorInput",
    "output_ref": "AgentVectorExportOutput",
-   "effect": "read",
-   "confirmation": "none",
+   "effect": "commit",
+   "confirmation": "plan_confirm",
    "job": "obtain",
    "deterministic": true,
    "evidence": [
