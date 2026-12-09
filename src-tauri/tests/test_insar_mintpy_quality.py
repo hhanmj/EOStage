@@ -45,6 +45,22 @@ def passing_metrics() -> dict:
     }
 
 
+def external_link_h5(
+    source: Path,
+    target: Path,
+    keep_tropo_attr: bool,
+    tropo_attr: str | None = None,
+) -> None:
+    with h5py.File(source, "r") as src, h5py.File(target, "w") as dst:
+        for key in src.keys():
+            dst[key] = h5py.ExternalLink(str(source), f"/{key}")
+        for key, value in src.attrs.items():
+            if key != "EOSTAGE_TROPO" or keep_tropo_attr:
+                dst.attrs[key] = value
+        if tropo_attr is not None:
+            dst.attrs["EOSTAGE_TROPO"] = tropo_attr
+
+
 class ModeQualityThresholdTests(unittest.TestCase):
     def test_identical_no_metrics_pass_and_retention_boundaries_are_explainable(self) -> None:
         metrics = passing_metrics()
@@ -81,6 +97,33 @@ class ModeQualityThresholdTests(unittest.TestCase):
             self.assertEqual(base_mode, "no")
             self.assertEqual(corrected_mode, "unknown")
             self.assertEqual(error, "CORRECTED_MODE_PROVENANCE_MISSING")
+
+            base_mode, corrected_mode, error = WORKER.resolve_query_quality_modes(
+                root,
+                root / "timeseries_corrected.h5",
+                root / "velocity_corrected.h5",
+                {"EOSTAGE_TROPO": "height_correlation"},
+                {},
+            )
+            self.assertEqual((base_mode, corrected_mode, error), ("no", "unknown", "CORRECTED_MODE_PROVENANCE_MISSING"))
+
+            base_mode, corrected_mode, error = WORKER.resolve_query_quality_modes(
+                root,
+                root / "timeseries_corrected.h5",
+                root / "velocity_corrected.h5",
+                {"EOSTAGE_TROPO": "height_correlation"},
+                {"EOSTAGE_TROPO": "no"},
+            )
+            self.assertEqual(error, "CORRECTED_MODE_PROVENANCE_MISMATCH")
+
+            base_mode, corrected_mode, error = WORKER.resolve_query_quality_modes(
+                root,
+                root / "timeseries_corrected.h5",
+                root / "velocity_corrected.h5",
+                {"EOSTAGE_TROPO": "height_correlation"},
+                {"EOSTAGE_TROPO": "height_correlation"},
+            )
+            self.assertEqual((base_mode, corrected_mode, error), ("no", "height_correlation", None))
 
     def test_dem_sign_flip_is_risk_but_magnitude_reduction_is_not(self) -> None:
         metrics = passing_metrics()
@@ -280,6 +323,47 @@ class ModeQualityHdf5Tests(unittest.TestCase):
         with self.assertRaises(WORKER.WorkerError):
             WORKER.validate_mode_quality_verdict(mismatched)
 
+        dem_tampered = json.loads(json.dumps(verdict))
+        dem_tampered["metrics"]["dem_correlation"].update(
+            {"no": 0.1, "corrected": -0.6, "signed_delta": -0.7, "magnitude_delta": 0.0, "absolute_change": 0.0}
+        )
+        dem_tampered = WORKER._seal_mode_quality_verdict(dem_tampered)
+        with self.assertRaises(WORKER.WorkerError):
+            WORKER.validate_mode_quality_verdict(dem_tampered)
+
+        null_quantile = json.loads(json.dumps(verdict))
+        null_quantile["metrics"]["temporal_coherence"]["p50"] = None
+        null_quantile = WORKER._seal_mode_quality_verdict(null_quantile)
+        with self.assertRaises(WORKER.WorkerError):
+            WORKER.validate_mode_quality_verdict(null_quantile)
+
+        unordered_quantile = json.loads(json.dumps(verdict))
+        unordered_quantile["metrics"]["temporal_coherence"].update({"p05": 3.0, "p50": 2.0, "p95": 1.0})
+        unordered_quantile = WORKER._seal_mode_quality_verdict(unordered_quantile)
+        with self.assertRaises(WORKER.WorkerError):
+            WORKER.validate_mode_quality_verdict(unordered_quantile)
+
+        invalid_counts = json.loads(json.dumps(verdict))
+        invalid_counts["metrics"]["valid_pixels"].update(
+            {"no": 1, "corrected": 999, "paired": 1, "retention_ratio": 1.0}
+        )
+        invalid_counts = WORKER._seal_mode_quality_verdict(invalid_counts)
+        with self.assertRaises(WORKER.WorkerError):
+            WORKER.validate_mode_quality_verdict(invalid_counts)
+
+    def test_apply_corrections_requires_base_mode_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "timeseries_base.h5").write_bytes(b"placeholder")
+            with self.assertRaises(WORKER.WorkerError) as raised:
+                WORKER.mode_apply_corrections({
+                    "mintpy_dir": str(root),
+                    "troposphere": "no",
+                    "deramp": "no",
+                    "topographic_residual": False,
+                })
+            self.assertEqual(raised.exception.code, "MINTPY_BASE_MODE_PROVENANCE_MISSING")
+
     def test_degraded_stable_rms_and_dem_correlation_are_risk(self) -> None:
         verdict = WORKER.mode_quality(self._cfg())
         self.assertEqual(verdict["status"], "RISK")
@@ -354,6 +438,20 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         mask[2937:3018, 1242:1323] = 1
         with h5py.File(self.signal_mask, "w") as f:
             f.create_dataset("mask", data=mask)
+        self.height_timeseries = Path(self.temp.name) / "height_timeseries.h5"
+        self.height_velocity = Path(self.temp.name) / "height_velocity.h5"
+        external_link_h5(
+            self.HEIGHT / "derived" / "timeseries_corrected.h5",
+            self.height_timeseries,
+            keep_tropo_attr=True,
+            tropo_attr="height_correlation",
+        )
+        external_link_h5(
+            self.HEIGHT / "derived" / "velocity_corrected.h5",
+            self.height_velocity,
+            keep_tropo_attr=False,
+            tropo_attr="height_correlation",
+        )
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -366,8 +464,8 @@ class NotoRealProductRegressionTests(unittest.TestCase):
             "corrected_mode": corrected_mode,
             "no_timeseries": no_ts,
             "no_velocity": no_vel,
-            "corrected_timeseries": no_ts if corrected_mode == "no" else str(self.HEIGHT / "derived" / "timeseries_corrected.h5"),
-            "corrected_velocity": no_vel if corrected_mode == "no" else str(self.HEIGHT / "derived" / "velocity_corrected.h5"),
+            "corrected_timeseries": no_ts if corrected_mode == "no" else str(self.height_timeseries),
+            "corrected_velocity": no_vel if corrected_mode == "no" else str(self.height_velocity),
             "geometry": str(self.NO / "inputs" / "geometryGeo.h5"),
             "temporal_coherence": str(self.NO / "temporalCoherence.h5"),
             "mask": str(self.NO / "maskTempCoh.h5"),
@@ -440,6 +538,46 @@ class NotoRealProductRegressionTests(unittest.TestCase):
             {reason["code"] for reason in result["mode_quality"]["reasons"]},
         )
 
+    def test_production_query_rejects_derived_with_only_one_mode_attr(self) -> None:
+        mintpy_dir = Path(self.temp.name) / "mintpy_one_attr"
+        (mintpy_dir / "inputs").mkdir(parents=True)
+        (mintpy_dir / "derived").mkdir()
+        (mintpy_dir / ".eostage_pipeline_tropo").write_text("no", encoding="utf-8")
+        links = {
+            "timeseries_SET_ramp_demErr.h5": self.NO / "timeseries_SET_ramp_demErr.h5",
+            "velocity.h5": self.NO / "velocity.h5",
+            "temporalCoherence.h5": self.NO / "temporalCoherence.h5",
+            "maskTempCoh.h5": self.NO / "maskTempCoh.h5",
+            "inputs/geometryGeo.h5": self.NO / "inputs" / "geometryGeo.h5",
+            "fault_box_mask.h5": self.signal_mask,
+        }
+        for relative, source in links.items():
+            (mintpy_dir / relative).symlink_to(source)
+        external_link_h5(
+            self.HEIGHT / "derived" / "timeseries_corrected.h5",
+            mintpy_dir / "derived" / "timeseries_corrected.h5",
+            keep_tropo_attr=True,
+        )
+        external_link_h5(
+            self.HEIGHT / "derived" / "velocity_corrected.h5",
+            mintpy_dir / "derived" / "velocity_corrected.h5",
+            keep_tropo_attr=False,
+        )
+        (mintpy_dir / "derived" / "mask_temp_coh.h5").symlink_to(
+            self.HEIGHT / "derived" / "mask_temp_coh.h5"
+        )
+        result = WORKER.mode_query_result({
+            "mintpy_dir": str(mintpy_dir),
+            "preview_path": str(Path(self.temp.name) / "one_attr_preview.png"),
+            "signal_mask": str(mintpy_dir / "fault_box_mask.h5"),
+        })
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["mode_quality"]["status"], "FAIL")
+        self.assertIn(
+            "CORRECTED_MODE_PROVENANCE_MISSING",
+            {reason["code"] for reason in result["mode_quality"]["reasons"]},
+        )
+
     def test_production_query_result_exposes_and_persists_same_risk_verdict(self) -> None:
         mintpy_dir = Path(self.temp.name) / "mintpy"
         (mintpy_dir / "inputs").mkdir(parents=True)
@@ -451,8 +589,8 @@ class NotoRealProductRegressionTests(unittest.TestCase):
             "temporalCoherence.h5": self.NO / "temporalCoherence.h5",
             "maskTempCoh.h5": self.NO / "maskTempCoh.h5",
             "inputs/geometryGeo.h5": self.NO / "inputs" / "geometryGeo.h5",
-            "derived/timeseries_corrected.h5": self.HEIGHT / "derived" / "timeseries_corrected.h5",
-            "derived/velocity_corrected.h5": self.HEIGHT / "derived" / "velocity_corrected.h5",
+            "derived/timeseries_corrected.h5": self.height_timeseries,
+            "derived/velocity_corrected.h5": self.height_velocity,
             "derived/mask_temp_coh.h5": self.HEIGHT / "derived" / "mask_temp_coh.h5",
             "fault_box_mask.h5": self.signal_mask,
         }
@@ -464,7 +602,7 @@ class NotoRealProductRegressionTests(unittest.TestCase):
             "signal_mask": str(mintpy_dir / "fault_box_mask.h5"),
         })
         self.assertTrue(result["ok"])
-        self.assertEqual(result["mode_quality"]["status"], "RISK")
+        self.assertEqual(result["mode_quality"]["status"], "RISK", result["mode_quality"]["reasons"])
         persisted = json.loads((mintpy_dir / ".eostage" / "mode_quality.json").read_text(encoding="utf-8"))
         self.assertEqual(persisted, result["mode_quality"])
 

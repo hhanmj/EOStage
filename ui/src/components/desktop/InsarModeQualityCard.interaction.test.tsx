@@ -22,6 +22,10 @@ const RISK_VERDICT: InsarModeQualityVerdict = {
     corrected_observed_modes: ["height_correlation"],
     corrected_inputs_distinct: true,
     signal_mask: "/tmp/fault.h5",
+    base_timeseries_mode: "no",
+    base_velocity_mode: "no",
+    corrected_timeseries_mode: "height_correlation",
+    corrected_velocity_mode: "height_correlation",
   },
   reasons: [
     {

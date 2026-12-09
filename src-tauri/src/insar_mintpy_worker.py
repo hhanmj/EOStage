@@ -823,15 +823,21 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 signal_mask provenance 不一致。")
         if provenance.get("base_observed_modes") not in ([], ["no"]):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的基线产物来源不是 no。")
+        if provenance.get("base_timeseries_mode") not in ("", "no") or provenance.get("base_velocity_mode") not in ("", "no"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的基线文件来源不是 no。")
         if verdict.get("corrected_mode") != "no":
             if provenance.get("corrected_observed_modes") != [verdict.get("corrected_mode")]:
                 raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正产物来源与模式不一致。")
+            if provenance.get("corrected_timeseries_mode") != verdict.get("corrected_mode") or provenance.get("corrected_velocity_mode") != verdict.get("corrected_mode"):
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正时间序列与速度文件来源不完整。")
             if provenance.get("corrected_inputs_distinct") is not True:
                 raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正输入与基线相同。")
             if inputs["no_timeseries"] == inputs["corrected_timeseries"] or inputs["no_velocity"] == inputs["corrected_velocity"]:
                 raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正模式输入不能与基线相同。")
         elif provenance.get("corrected_observed_modes") not in ([], ["no"]):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 no 校正产物带有其他来源。")
+        elif provenance.get("corrected_timeseries_mode") not in ("", "no") or provenance.get("corrected_velocity_mode") not in ("", "no"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 no 校正文件带有其他来源。")
 
         metrics = verdict.get("metrics") or {}
         thresholds = verdict.get("thresholds") or {}
@@ -853,6 +859,19 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
                 raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 包含缺失或非有限指标。")
             return float(value)
 
+        def count(value: Any) -> int:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 包含非法样本计数。")
+            return value
+
+        def ordered_quantile(values: dict[str, Any]) -> tuple[float, float, float]:
+            p05 = number(values.get("p05"))
+            p50 = number(values.get("p50"))
+            p95 = number(values.get("p95"))
+            if not (p05 <= p50 <= p95):
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的分位数缺失或无序。")
+            return p05, p50, p95
+
         stable = metrics.get("stable_rms") or {}
         if int(stable.get("pixel_count") or 0) < int(thresholds["minimum_stable_pixels"]):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的稳定区样本不足。")
@@ -863,15 +882,28 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
         dem_no = number(dem.get("no"))
         dem_corr = number(dem.get("corrected"))
         dem_delta = number(dem.get("magnitude_delta"))
+        expected_dem_delta = abs(dem_corr) - abs(dem_no)
+        if abs(dem_delta - expected_dem_delta) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM magnitude_delta 与绝对相关变化不一致。")
+        if dem.get("signed_delta") is not None and abs(number(dem.get("signed_delta")) - (dem_corr - dem_no)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM signed_delta 与相关变化不一致。")
+        if dem.get("absolute_change") is not None and abs(number(dem.get("absolute_change")) - abs(dem_delta)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM absolute_change 与 magnitude_delta 不一致。")
         if abs(dem_no) > 1.0 or abs(dem_corr) > 1.0:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM 相关指标非法。")
         if dem_delta >= float(thresholds["dem_correlation_min_magnitude_increase"]) and abs(dem_corr) >= float(thresholds["dem_correlation_min_abs"]):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM 绝对相关风险超限。")
 
         valid = metrics.get("valid_pixels") or {}
-        paired_count = int(valid.get("paired") or 0)
+        no_count = count(valid.get("no"))
+        corrected_count = count(valid.get("corrected"))
+        paired_count = count(valid.get("paired"))
         valid_ratio = number(valid.get("retention_ratio"))
-        if paired_count <= 0 or valid_ratio < float(thresholds["retention_min"]) or valid_ratio > float(thresholds["retention_max"]):
+        if no_count <= 0 or corrected_count <= 0 or paired_count <= 0 or paired_count > min(no_count, corrected_count):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的有效像元计数不合理。")
+        if abs(valid_ratio - (corrected_count / no_count)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 retention_ratio 与实际有效像元计数不一致。")
+        if valid_ratio < float(thresholds["retention_min"]) or valid_ratio > float(thresholds["retention_max"]):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的有效像元保留指标超限。")
 
         signal = metrics.get("high_signal_retention") or {}
@@ -879,9 +911,17 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 未完成 fault/high-signal 掩膜验证。")
         if signal.get("mask_path") != inputs.get("signal_mask"):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号掩膜路径不一致。")
-        if int(signal.get("paired_pixel_count") or 0) < int(thresholds["high_signal_min_pixels"]) or int(signal.get("pixel_count") or 0) < int(thresholds["high_signal_min_pixels"]):
+        signal_paired_count = count(signal.get("paired_pixel_count"))
+        signal_count = count(signal.get("pixel_count"))
+        if signal_paired_count != paired_count or signal_count > paired_count:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号计数与 paired mask 不一致。")
+        if signal_paired_count < int(thresholds["high_signal_min_pixels"]) or signal_count < int(thresholds["high_signal_min_pixels"]):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号实际样本不足。")
         signal_ratio = number(signal.get("retention_ratio"))
+        signal_no_median = number(signal.get("no_median_abs_mm_yr"))
+        signal_corrected_median = number(signal.get("corrected_median_abs_mm_yr"))
+        if signal_no_median <= 0 or abs(signal_ratio - (signal_corrected_median / signal_no_median)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号保留率与实际掩膜统计不一致。")
         field_corr = number(signal.get("field_correlation"))
         if signal_ratio < float(thresholds["retention_min"]) or signal_ratio > float(thresholds["retention_max"]) or field_corr < float(thresholds["high_signal_field_correlation_min"]):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号指标超限。")
@@ -890,12 +930,15 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
         velocity = metrics.get("velocity") or {}
         if temporal.get("mask") != "shared_finite_paired_velocity_mask" or velocity.get("mask") != "shared_finite_paired_velocity_mask":
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 quantile mask 契约不正确。")
-        if int(temporal.get("count") or 0) != paired_count or int(temporal.get("pixel_count") or 0) != paired_count or int(velocity.get("pixel_count") or 0) != paired_count:
+        ordered_quantile(temporal)
+        if count(temporal.get("count")) != paired_count or count(temporal.get("pixel_count")) != paired_count or count(velocity.get("pixel_count")) != paired_count:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 temporalCoherence/velocity paired count 不一致。")
         for side in ("no", "corrected"):
             side_velocity = velocity.get(side) or {}
             for quantile in ("signed_mm_yr", "abs_mm_yr"):
-                if int((side_velocity.get(quantile) or {}).get("count") or 0) != paired_count:
+                quantile_values = side_velocity.get(quantile) or {}
+                ordered_quantile(quantile_values)
+                if count(quantile_values.get("count")) != paired_count:
                     raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 velocity quantile count 不一致。")
 
 
@@ -906,6 +949,10 @@ def _quality_provenance(
     corrected_observed_modes: list[str] | None = None,
     corrected_inputs_distinct: bool = False,
     signal_mask: str | None = None,
+    base_timeseries_mode: str = "",
+    base_velocity_mode: str = "",
+    corrected_timeseries_mode: str = "",
+    corrected_velocity_mode: str = "",
 ) -> dict[str, Any]:
     return {
         "base_mode": base_mode,
@@ -914,6 +961,10 @@ def _quality_provenance(
         "corrected_observed_modes": corrected_observed_modes or [],
         "corrected_inputs_distinct": bool(corrected_inputs_distinct),
         "signal_mask": signal_mask,
+        "base_timeseries_mode": base_timeseries_mode,
+        "base_velocity_mode": base_velocity_mode,
+        "corrected_timeseries_mode": corrected_timeseries_mode,
+        "corrected_velocity_mode": corrected_velocity_mode,
     }
 
 
@@ -1179,13 +1230,15 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
                 "改正模式为 no，但改正产物带有其他对流层改正来源标记。",
                 observed_modes=sorted(corr_attr_modes),
             )
-    elif corr_attr_modes != {corrected_mode}:
+    elif corr_attr_modes != {corrected_mode} or corr_attrs.get("timeseries") != corrected_mode or corr_vel_attrs.get("velocity") != corrected_mode:
         return _failed_mode_quality_verdict(
             base_mode,
             corrected_mode,
             "CORRECTED_MODE_PROVENANCE_MISMATCH",
-            f"校正模式 {corrected_mode} 与产物来源标记不一致。",
+            f"校正模式 {corrected_mode} 必须在改正时间序列与速度文件中同时存在且一致。",
             observed_modes=sorted(corr_attr_modes),
+            timeseries_mode=corr_attrs.get("timeseries"),
+            velocity_mode=corr_vel_attrs.get("velocity"),
         )
 
     with h5py.File(no_ts_path, "r") as f:
@@ -1395,6 +1448,10 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
                 sorted(corr_attr_modes),
                 not same_inputs,
                 signal_mask_raw or None,
+                no_attrs.get("timeseries", ""),
+                no_vel_attrs.get("velocity", ""),
+                corr_attrs.get("timeseries", ""),
+                corr_vel_attrs.get("velocity", ""),
             ),
             "metrics": metrics,
             "thresholds": thresholds,
@@ -1451,9 +1508,19 @@ def resolve_query_quality_modes(
     marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
     marker_mode = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else ""
     base_mode = marker_mode or "unknown"
-    active_mode = str(timeseries_attrs.get("EOSTAGE_TROPO") or velocity_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
+    ts_mode = str(timeseries_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
+    vel_mode = str(velocity_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
     is_derived_result = timeseries_path.name == "timeseries_corrected.h5" or velocity_path.name == "velocity_corrected.h5"
-    corrected_mode = active_mode or (marker_mode if marker_mode and not is_derived_result else "unknown")
+    if is_derived_result:
+        if not ts_mode or not vel_mode:
+            return base_mode, "unknown", "CORRECTED_MODE_PROVENANCE_MISSING"
+        if ts_mode != vel_mode:
+            return base_mode, ts_mode, "CORRECTED_MODE_PROVENANCE_MISMATCH"
+        corrected_mode = ts_mode
+    else:
+        if ts_mode and vel_mode and ts_mode != vel_mode:
+            return base_mode, ts_mode, "CORRECTED_MODE_PROVENANCE_MISMATCH"
+        corrected_mode = ts_mode or vel_mode or marker_mode or "unknown"
     if base_mode == "unknown":
         return base_mode, corrected_mode, "BASE_MODE_PROVENANCE_MISSING"
     if corrected_mode == "unknown":
@@ -1553,6 +1620,14 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
     import numpy as np
 
     mintpy_dir = Path(cfg["mintpy_dir"])
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    if not marker_path.is_file():
+        raise WorkerError(
+            "MINTPY_BASE_MODE_PROVENANCE_MISSING",
+            "应用校正前缺少 .eostage_pipeline_tropo 来源标记，禁止回退为 no。",
+        )
+    pipeline_tropo = _normalize_quality_mode(marker_path.read_text(encoding="utf-8").strip(), "base_mode")
+    tropo_mode = _normalize_quality_mode(cfg.get("troposphere") or "no", "corrected_mode")
     base_path = mintpy_dir / "timeseries_base.h5"
     if not base_path.is_file():
         fallback = mintpy_dir / "timeseries.h5"
@@ -1574,9 +1649,6 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
     tmp_mask_out = derived_dir / ".mask_temp_coh.h5.tmp"
 
     deramp_mode = str(cfg.get("deramp") or "linear").lower()
-    tropo_mode = str(cfg.get("troposphere") or "no").lower()
-    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
-    pipeline_tropo = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else "no"
     if pipeline_tropo != tropo_mode and tropo_mode != "height_correlation":
         raise WorkerError(
             "INSAR_TROPO_MODE_MISMATCH",
@@ -1788,6 +1860,9 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
             f_vel.attrs[k] = v
         f_vel.attrs["FILE_TYPE"] = "velocity"
         f_vel.attrs["UNIT"] = "m/yr"
+        f_vel.attrs["EOSTAGE_TROPO"] = tropo_mode
+        f_vel.attrs["EOSTAGE_DERAMP"] = deramp_mode
+        f_vel.attrs["EOSTAGE_TOPO_RES"] = str(topo_res_enabled).lower()
         f_vel.attrs["REF_Y"] = int(ref_y)
         f_vel.attrs["REF_X"] = int(ref_x)
         f_vel.attrs["REF_LAT"] = float(ref_lat)

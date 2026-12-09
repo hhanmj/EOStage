@@ -1837,6 +1837,22 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
                 "PASS verdict 的基线产物来源不是 no。",
             ));
         }
+        if !matches!(
+            provenance
+                .get("base_timeseries_mode")
+                .and_then(|v| v.as_str()),
+            None | Some("" | "no")
+        ) || !matches!(
+            provenance
+                .get("base_velocity_mode")
+                .and_then(|v| v.as_str()),
+            None | Some("" | "no")
+        ) {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的基线文件来源不是 no。",
+            ));
+        }
         if verdict.corrected_mode != "no" {
             let corrected_observed = provenance
                 .get("corrected_observed_modes")
@@ -1846,6 +1862,20 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
                 return Err(insar_err(
                     "INSAR_QUALITY_CONTRACT_INVALID",
                     "PASS verdict 的校正产物来源与模式不一致。",
+                ));
+            }
+            if provenance
+                .get("corrected_timeseries_mode")
+                .and_then(|v| v.as_str())
+                != Some(verdict.corrected_mode.as_str())
+                || provenance
+                    .get("corrected_velocity_mode")
+                    .and_then(|v| v.as_str())
+                    != Some(verdict.corrected_mode.as_str())
+            {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的校正时间序列与速度文件来源不完整。",
                 ));
             }
             if provenance
@@ -1902,6 +1932,22 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
                     "PASS verdict 的 no 校正产物带有其他来源。",
                 ));
             }
+            if !matches!(
+                provenance
+                    .get("corrected_timeseries_mode")
+                    .and_then(|v| v.as_str()),
+                None | Some("" | "no")
+            ) || !matches!(
+                provenance
+                    .get("corrected_velocity_mode")
+                    .and_then(|v| v.as_str()),
+                None | Some("" | "no")
+            ) {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的 no 校正文件带有其他来源。",
+                ));
+            }
         }
 
         let required_thresholds = [
@@ -1942,6 +1988,26 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
                 )
             })
         };
+        let metric_count = |value: &serde_json::Value| -> Result<i64, ShellError> {
+            value.as_i64().filter(|count| *count >= 0).ok_or_else(|| {
+                insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 包含非法样本计数。",
+                )
+            })
+        };
+        let ordered_quantile = |values: &serde_json::Value| -> Result<(f64, f64, f64), ShellError> {
+            let p05 = metric_number(&values["p05"])?;
+            let p50 = metric_number(&values["p50"])?;
+            let p95 = metric_number(&values["p95"])?;
+            if p05 > p50 || p50 > p95 {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的分位数缺失或无序。",
+                ));
+            }
+            Ok((p05, p50, p95))
+        };
 
         let stable = &verdict.metrics["stable_rms"];
         if quality_count(&stable["pixel_count"]) < threshold("minimum_stable_pixels") as i64
@@ -1957,6 +2023,29 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
         let dem_no = metric_number(&dem["no"])?;
         let dem_corr = metric_number(&dem["corrected"])?;
         let dem_delta = metric_number(&dem["magnitude_delta"])?;
+        let expected_dem_delta = dem_corr.abs() - dem_no.abs();
+        if (dem_delta - expected_dem_delta).abs() > 1e-5 {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的 DEM magnitude_delta 与绝对相关变化不一致。",
+            ));
+        }
+        if let Some(signed_delta) = dem.get("signed_delta") {
+            if (metric_number(signed_delta)? - (dem_corr - dem_no)).abs() > 1e-5 {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的 DEM signed_delta 与相关变化不一致。",
+                ));
+            }
+        }
+        if let Some(absolute_change) = dem.get("absolute_change") {
+            if (metric_number(absolute_change)? - dem_delta.abs()).abs() > 1e-5 {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的 DEM absolute_change 与 magnitude_delta 不一致。",
+                ));
+            }
+        }
         if dem_no.abs() > 1.0
             || dem_corr.abs() > 1.0
             || (dem_delta >= threshold("dem_correlation_min_magnitude_increase")
@@ -1968,8 +2057,26 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
             ));
         }
         let valid = &verdict.metrics["valid_pixels"];
-        let paired_count = quality_count(&valid["paired"]);
+        let no_count = metric_count(&valid["no"])?;
+        let corrected_count = metric_count(&valid["corrected"])?;
+        let paired_count = metric_count(&valid["paired"])?;
         let valid_ratio = metric_number(&valid["retention_ratio"])?;
+        if no_count <= 0
+            || corrected_count <= 0
+            || paired_count <= 0
+            || paired_count > no_count.min(corrected_count)
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的有效像元计数不合理。",
+            ));
+        }
+        if (valid_ratio - (corrected_count as f64 / no_count as f64)).abs() > 1e-5 {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的 retention_ratio 与实际有效像元计数不一致。",
+            ));
+        }
         if paired_count <= 0
             || valid_ratio < threshold("retention_min")
             || valid_ratio > threshold("retention_max")
@@ -1983,16 +2090,39 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
         if signal["verification_status"].as_str() != Some("VERIFIED")
             || signal["method"].as_str() != Some("provided_fault_or_high_signal_mask")
             || signal["mask_path"].as_str() != signal_mask
-            || quality_count(&signal["paired_pixel_count"])
-                < threshold("high_signal_min_pixels") as i64
-            || quality_count(&signal["pixel_count"]) < threshold("high_signal_min_pixels") as i64
         {
             return Err(insar_err(
                 "INSAR_QUALITY_CONTRACT_INVALID",
                 "PASS verdict 未完成有效 fault/high-signal 掩膜验证。",
             ));
         }
+        let signal_paired_count = metric_count(&signal["paired_pixel_count"])?;
+        let signal_count = metric_count(&signal["pixel_count"])?;
+        if signal_paired_count != paired_count || signal_count > paired_count {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的高速信号计数与 paired mask 不一致。",
+            ));
+        }
+        if signal_paired_count < threshold("high_signal_min_pixels") as i64
+            || signal_count < threshold("high_signal_min_pixels") as i64
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的高速信号实际样本不足。",
+            ));
+        }
         let signal_ratio = metric_number(&signal["retention_ratio"])?;
+        let signal_no_median = metric_number(&signal["no_median_abs_mm_yr"])?;
+        let signal_corrected_median = metric_number(&signal["corrected_median_abs_mm_yr"])?;
+        if signal_no_median <= 0.0
+            || (signal_ratio - signal_corrected_median / signal_no_median).abs() > 1e-5
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的高速信号保留率与实际掩膜统计不一致。",
+            ));
+        }
         let field_corr = metric_number(&signal["field_correlation"])?;
         if signal_ratio < threshold("retention_min")
             || signal_ratio > threshold("retention_max")
@@ -2005,11 +2135,12 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
         }
         let temporal = &verdict.metrics["temporal_coherence"];
         let velocity = &verdict.metrics["velocity"];
+        ordered_quantile(temporal)?;
         if temporal["mask"].as_str() != Some("shared_finite_paired_velocity_mask")
             || velocity["mask"].as_str() != Some("shared_finite_paired_velocity_mask")
-            || quality_count(&temporal["count"]) != paired_count
-            || quality_count(&temporal["pixel_count"]) != paired_count
-            || quality_count(&velocity["pixel_count"]) != paired_count
+            || metric_count(&temporal["count"])? != paired_count
+            || metric_count(&temporal["pixel_count"])? != paired_count
+            || metric_count(&velocity["pixel_count"])? != paired_count
         {
             return Err(insar_err(
                 "INSAR_QUALITY_CONTRACT_INVALID",
@@ -2018,7 +2149,8 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
         }
         for side in ["no", "corrected"] {
             for quantile in ["signed_mm_yr", "abs_mm_yr"] {
-                if quality_count(&velocity[side][quantile]["count"]) != paired_count {
+                ordered_quantile(&velocity[side][quantile])?;
+                if metric_count(&velocity[side][quantile]["count"])? != paired_count {
                     return Err(insar_err(
                         "INSAR_QUALITY_CONTRACT_INVALID",
                         "PASS verdict 的 velocity quantile count 不一致。",

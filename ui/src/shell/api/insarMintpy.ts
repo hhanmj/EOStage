@@ -364,6 +364,10 @@ export interface InsarModeQualityVerdict {
     corrected_observed_modes: string[];
     corrected_inputs_distinct: boolean;
     signal_mask?: string | null;
+    base_timeseries_mode: string;
+    base_velocity_mode: string;
+    corrected_timeseries_mode: string;
+    corrected_velocity_mode: string;
   };
   reasons: InsarModeQualityReason[];
   metrics: {
