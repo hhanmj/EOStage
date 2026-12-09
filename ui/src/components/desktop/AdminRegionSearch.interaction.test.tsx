@@ -33,13 +33,14 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function Harness({ services, onApplied }: {
+function Harness({ services, onApplied, replaceError }: {
   services: {
     search: (query: string, limit: number) => Promise<AdminBoundaryResult>;
     resolve: (value: AdminBoundary) => Promise<AdminBoundary>;
     normalize?: (geojson: Json, fallbackGeometry?: Record<string, unknown> | null) => Promise<NormalizedAoiGeometryResult>;
   };
   onApplied?: (geometry: Record<string, unknown> | null, label: string) => void;
+  replaceError?: Error;
 }) {
   const [aoi, setAoi] = useState({ geometry: oldGeometry, bbox: oldBbox, label: "武汉市" });
   const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
@@ -52,6 +53,7 @@ function Harness({ services, onApplied }: {
       services={services}
       onPreviewGeometry={setPreview}
       onReplaceAoi={async (geometry, label, tuple) => {
+        if (replaceError) throw replaceError;
         onApplied?.(geometry, label);
         setAoi(tuple ? {
           geometry: geometry!,
@@ -61,6 +63,7 @@ function Harness({ services, onApplied }: {
       }}
     />
     <output data-testid="preview">{preview ? "虚线预览" : "无预览"}</output>
+    <output data-testid="preview-json">{preview ? JSON.stringify(preview) : ""}</output>
     <output data-testid="aoi">{aoi.label}</output>
   </>;
 }
@@ -344,5 +347,100 @@ test("merge-apply surfaces normalize errors and keeps basket intact", async () =
   const alert = await view.findByRole("alert");
   assert.ok(alert.textContent?.includes("AOI 拓扑归一化失败"));
   assert.ok(view.getByTestId("aoi-merge-basket"), "basket should remain open for retry");
+  clearAoiSearchHistory();
+});
+
+test("clicking history button while search dropdown is open switches cleanly to history popover", async () => {
+  clearAoiSearchHistory();
+  saveAoiSearchHistory({
+    label: "六安市",
+    bbox: { west: 116.0, south: 31.0, east: 117.0, north: 32.0 },
+    geometry: oldGeometry,
+    authoritySource: "nominatim",
+  });
+  const view = render(<Harness services={{
+    search: async () => ok([candidate]),
+    resolve: async (value) => ({ ...value, geometry: newGeometry }),
+  }} />);
+  const input = view.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "朝阳区" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await view.findByTestId("aoi-candidates-header");
+
+  const historyTrigger = view.getByTestId("aoi-history-trigger");
+  fireEvent.mouseDown(historyTrigger);
+  fireEvent.click(historyTrigger);
+  await view.findByTestId("aoi-history-popover");
+  assert.equal(view.queryByTestId("aoi-candidates-header"), null);
+  clearAoiSearchHistory();
+});
+
+test("clicking + emits live map preview for pending merge basket and clearing/applying removes it", async () => {
+  clearAoiSearchHistory();
+  const luanGeom = {
+    type: "Polygon",
+    coordinates: [[[116.0, 31.0], [117.0, 31.0], [117.0, 32.0], [116.0, 32.0], [116.0, 31.0]]],
+  };
+  saveAoiSearchHistory({
+    label: "六安市",
+    bbox: { west: 116.0, south: 31.0, east: 117.0, north: 32.0 },
+    geometry: luanGeom,
+    authoritySource: "nominatim",
+  });
+  const view = render(<Harness services={{
+    search: async () => ok([candidate]),
+    resolve: async (value) => ({ ...value, geometry: newGeometry }),
+  }} />);
+  assert.equal(view.getByTestId("preview").textContent, "无预览");
+
+  fireEvent.click(view.getByTestId("aoi-history-trigger"));
+  const mergeBtn = await view.findByRole("button", { name: "合并历史范围 六安市" });
+  fireEvent.click(mergeBtn);
+
+  await waitFor(() => assert.equal(view.getByTestId("preview").textContent, "虚线预览"));
+  const previewObj = JSON.parse(view.getByTestId("preview-json").textContent || "{}");
+  assert.equal(previewObj.type, "Polygon");
+
+  const clearBasketBtn = view.getByRole("button", { name: "清空合并列表" });
+  fireEvent.click(clearBasketBtn);
+  await waitFor(() => assert.equal(view.getByTestId("preview").textContent, "无预览"));
+  clearAoiSearchHistory();
+});
+
+test("merge-apply shows loading state and surfaces setWorkingAoi rejection under merge bar while keeping basket", async () => {
+  clearAoiSearchHistory();
+  saveAoiSearchHistory({
+    label: "六安市",
+    bbox: { west: 116.0, south: 31.0, east: 117.0, north: 32.0 },
+    geometry: oldGeometry,
+    authoritySource: "nominatim",
+  });
+  const pendingNormalize = deferred<NormalizedAoiGeometryResult>();
+  const view = render(<Harness
+    services={{
+      search: async () => ok([candidate]),
+      resolve: async (value) => value,
+      normalize: () => pendingNormalize.promise,
+    }}
+    replaceError={new Error("工作范围保存失败（后端拒绝）")}
+  />);
+  fireEvent.click(view.getByTestId("aoi-history-trigger"));
+  fireEvent.click(await view.findByRole("button", { name: "合并历史范围 六安市" }));
+
+  const applyBtn = view.getByTestId("aoi-merge-apply-btn") as HTMLButtonElement;
+  fireEvent.click(applyBtn);
+  await waitFor(() => assert.equal(applyBtn.textContent, "合并中…"));
+  assert.equal(applyBtn.disabled, true);
+
+  await act(async () => {
+    pendingNormalize.resolve({ ok: true, geometry: oldGeometry, bbox: [116.0, 31.0, 117.0, 32.0] });
+  });
+
+  const basket = view.getByTestId("aoi-merge-basket");
+  const alert = await view.findByRole("alert");
+  assert.ok(basket.contains(alert), "error must be visible inside/under merge basket");
+  assert.ok(alert.textContent?.includes("工作范围保存失败"));
+  assert.equal(applyBtn.disabled, false);
   clearAoiSearchHistory();
 });

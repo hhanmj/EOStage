@@ -353,6 +353,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     bookmarkedCurrent: "Bookmarked current AOI",
     mergeBasketTitle: "Merge Regions ({count})",
     mergeApplyBtn: "Merge & Apply",
+    mergingBtn: "Merging…",
     clearMergeListAria: "Clear merge list",
     removeMergeItemAria: "Remove merged region {label}",
     openBoundaryModalAria: "Open administrative boundary search dialog",

@@ -351,6 +351,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     bookmarkedCurrent: "現在の範囲をブックマークしました",
     mergeBasketTitle: "複数エリア結合 ({count})",
     mergeApplyBtn: "結合して適用",
+    mergingBtn: "結合中…",
     clearMergeListAria: "結合リストをクリア",
     removeMergeItemAria: "結合エリア {label} を削除",
     openBoundaryModalAria: "行政境界検索ダイアログを開く",

@@ -349,6 +349,7 @@ export const mapWorkbench = {
     bookmarkedCurrent: "已收藏当前范围",
     mergeBasketTitle: "多区域合并 ({count})",
     mergeApplyBtn: "一键合并应用",
+    mergingBtn: "合并中…",
     clearMergeListAria: "清空合并列表",
     removeMergeItemAria: "移除合并区域 {label}",
     openBoundaryModalAria: "打开行政区划边界检索弹窗",

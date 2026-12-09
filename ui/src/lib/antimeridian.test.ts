@@ -287,3 +287,28 @@ test("legacy fallback bounds a large component collection without spread/recursi
     assert.ok(envelope === null || envelope.displayEast > envelope.displayWest);
   });
 });
+
+test("skips degenerate zero-area interior hole rings while preserving valid exterior polygon", () => {
+  const geometry: Json = {
+    type: "Polygon",
+    coordinates: [
+      [[116, 31], [118, 31], [118, 32], [116, 32], [116, 31]],
+      // Collinear zero-area interior ring
+      [[117, 31.5], [117.5, 31.5], [117.2, 31.5], [117, 31.5]],
+    ],
+  };
+  const envelope = deriveWrappedAoiEnvelope(geometry);
+  assert.ok(envelope);
+  assert.equal(envelope.displayWest, 116);
+  assert.equal(envelope.displayEast, 118);
+  assert.equal(envelope.south, 31);
+  assert.equal(envelope.north, 32);
+
+  const projected = shiftPolygonalGeojsonToDisplayDomain(geometry, envelope) as {
+    type: string;
+    coordinates: number[][][];
+  } | null;
+  assert.ok(projected);
+  assert.equal(projected.type, "Polygon");
+  assert.equal(projected.coordinates.length, 1);
+});

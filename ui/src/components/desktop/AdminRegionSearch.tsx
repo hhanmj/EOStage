@@ -141,6 +141,17 @@ export function AdminRegionSearch({
   const currentSnapshot = useRef<WorkingAoiSnapshot>({ bbox: workingAoi, geometry: workingGeometry, label: aoiLabel });
   currentSnapshot.current = { bbox: workingAoi, geometry: workingGeometry, label: aoiLabel };
 
+  const mergeBasketPreviewGeometry = useMemo(
+    () => (mergeBasket.length > 0 ? mergeAoiRegions(mergeBasket)?.geometry ?? null : null),
+    [mergeBasket],
+  );
+  const mergeBasketPreviewRef = useRef<Record<string, unknown> | null>(mergeBasketPreviewGeometry);
+  mergeBasketPreviewRef.current = mergeBasketPreviewGeometry;
+
+  useEffect(() => {
+    onPreviewGeometryRef.current?.(mergeBasketPreviewGeometry);
+  }, [mergeBasketPreviewGeometry]);
+
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -162,7 +173,7 @@ export function AdminRegionSearch({
         setHistoryOpen(false);
         setBookmarksOpen(false);
         setDraft(null);
-        onPreviewGeometryRef.current?.(null);
+        onPreviewGeometryRef.current?.(mergeBasketPreviewRef.current);
       }
     };
     document.addEventListener("mousedown", handleOutsideMouseDown);
@@ -252,7 +263,7 @@ export function AdminRegionSearch({
   }, [onPreviewGeometry, previewGate, resolveGeometry, t]);
 
   const clearPreview = useCallback(() => {
-    void previewGate.run(async () => null, (geometry) => {
+    void previewGate.run(async () => mergeBasketPreviewRef.current, (geometry) => {
       if (mounted.current) onPreviewGeometry(geometry);
     });
   }, [onPreviewGeometry, previewGate]);
@@ -512,7 +523,7 @@ export function AdminRegionSearch({
                 onClick={() => void handleApplyMergedRegions()}
                 className="rounded-[6px] bg-sp-accent-fill px-2 py-0.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 cursor-pointer disabled:opacity-50"
               >
-                {t("mapWorkbench.admin.mergeApplyBtn")}
+                {applyingKey === "merge" ? t("mapWorkbench.admin.mergingBtn") : t("mapWorkbench.admin.mergeApplyBtn")}
               </button>
               <button
                 type="button"
@@ -544,6 +555,7 @@ export function AdminRegionSearch({
               </span>
             ))}
           </div>
+          {error && <div role="alert" className="pt-0.5 text-xs text-sp-danger-text">{error}</div>}
         </div>
       )}
 
@@ -662,10 +674,19 @@ export function AdminRegionSearch({
           data-testid="aoi-history-trigger"
           aria-label={t("mapWorkbench.admin.historyTriggerAria")}
           title={t("mapWorkbench.admin.historyTriggerAria")}
+          onMouseDown={(event) => {
+            event.preventDefault();
+          }}
           onClick={() => {
             setHistoryList(getAoiSearchHistory());
             setBookmarksOpen(false);
-            setHistoryOpen((prev) => !prev);
+            if (candidates.length > 0) {
+              setCandidates([]);
+              setHistoryOpen(true);
+              clearPreview();
+            } else {
+              setHistoryOpen((prev) => !prev);
+            }
           }}
           className={cn(
             "h-9 w-[30px] shrink-0 rounded-[8px] border border-sp-line inline-flex items-center justify-center transition-colors cursor-pointer",
@@ -683,10 +704,19 @@ export function AdminRegionSearch({
           data-testid="aoi-bookmarks-trigger"
           aria-label={t("mapWorkbench.admin.bookmarksTriggerAria")}
           title={t("mapWorkbench.admin.bookmarksTriggerTitle")}
+          onMouseDown={(event) => {
+            event.preventDefault();
+          }}
           onClick={() => {
             setBookmarks(getAoiBookmarks());
             setHistoryOpen(false);
-            setBookmarksOpen((prev) => !prev);
+            if (candidates.length > 0) {
+              setCandidates([]);
+              setBookmarksOpen(true);
+              clearPreview();
+            } else {
+              setBookmarksOpen((prev) => !prev);
+            }
           }}
           className={cn(
             "h-9 w-[30px] shrink-0 rounded-[8px] border border-sp-line inline-flex items-center justify-center transition-colors cursor-pointer",
@@ -699,7 +729,7 @@ export function AdminRegionSearch({
         </button>
       </div>
 
-      {error && <div role="alert" className="mt-1 text-xs text-sp-danger-text">{error}</div>}
+      {error && mergeBasket.length === 0 && <div role="alert" className="mt-1 text-xs text-sp-danger-text">{error}</div>}
       {candidates.length > 0 && (
         <div role="listbox" aria-label={t("mapWorkbench.admin.candidates")} className="absolute left-0 right-[-34px] top-full z-[1100] mt-1 max-h-80 overflow-y-auto rounded-[10px] bg-sp-surface p-1.5 shadow-overlay border border-sp-line">
           {topCandidateAuthority && (
@@ -836,8 +866,8 @@ export function AdminRegionSearch({
         </div>
       )}
 
-      {/* 行政区检索历史弹出面板（未展开候选列表时独立展示） */}
-      {historyOpen && candidates.length === 0 && (
+      {/* 行政区检索历史弹出面板 */}
+      {historyOpen && (
         <div
           data-testid="aoi-history-popover"
           className="sp-popover-blur-in origin-top-right absolute inset-x-0 top-full z-[1100] mt-1 rounded-[10px] border border-sp-line bg-sp-surface p-2.5 shadow-overlay text-xs space-y-2"
