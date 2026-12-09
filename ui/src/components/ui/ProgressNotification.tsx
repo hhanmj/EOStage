@@ -94,6 +94,17 @@ export function ProgressNotificationHost({
   // completed tasks at boot do not flood the top-right corner, while newly finished tasks
   // smoothly re-appear for 2s as a clickable completed/failed result notification.
   const seenTaskStartedRef = useRef<Map<string, number>>(new Map());
+  const taskEtaSessionRef = useRef<
+    Map<
+      string,
+      {
+        status: string;
+        runningSinceMs: number;
+        baselineDoneBytes: number;
+        baselineCompletedItems: number;
+      }
+    >
+  >(new Map());
   const seenActiveTaskIdsRef = useRef<Set<string>>(new Set());
   const completedTaskAtRef = useRef<Map<string, number>>(new Map());
   const prepStartedAtRef = useRef<Map<string, number>>(new Map());
@@ -190,13 +201,44 @@ export function ProgressNotificationHost({
             Number.isFinite(createdMs) ? Math.min(createdMs, syncNow) : syncNow
           );
         }
+        const curDoneBytes = Number.isFinite(task.done_bytes) ? Math.max(0, task.done_bytes) : 0;
+        const curDoneItems =
+          typeof task.completed_items_count === "number" && Number.isFinite(task.completed_items_count)
+            ? Math.max(0, task.completed_items_count)
+            : 0;
+        if (task.status === "running") {
+          const prevSession = taskEtaSessionRef.current.get(task.task_id);
+          if (
+            !prevSession ||
+            prevSession.status !== "running" ||
+            curDoneBytes < prevSession.baselineDoneBytes ||
+            curDoneItems < prevSession.baselineCompletedItems
+          ) {
+            taskEtaSessionRef.current.set(task.task_id, {
+              status: "running",
+              runningSinceMs: syncNow,
+              baselineDoneBytes: curDoneBytes,
+              baselineCompletedItems: curDoneItems,
+            });
+          }
+        } else {
+          taskEtaSessionRef.current.set(task.task_id, {
+            status: task.status,
+            runningSinceMs: syncNow,
+            baselineDoneBytes: curDoneBytes,
+            baselineCompletedItems: curDoneItems,
+          });
+        }
         completedTaskAtRef.current.delete(task.task_id);
-      } else if (
-        (task.status === "completed" || task.status === "failed") &&
-        seenActiveTaskIdsRef.current.has(task.task_id) &&
-        !completedTaskAtRef.current.has(task.task_id)
-      ) {
-        completedTaskAtRef.current.set(task.task_id, syncNow);
+      } else {
+        taskEtaSessionRef.current.delete(task.task_id);
+        if (
+          (task.status === "completed" || task.status === "failed") &&
+          seenActiveTaskIdsRef.current.has(task.task_id) &&
+          !completedTaskAtRef.current.has(task.task_id)
+        ) {
+          completedTaskAtRef.current.set(task.task_id, syncNow);
+        }
       }
     }
   }
@@ -341,30 +383,44 @@ export function ProgressNotificationHost({
             ? Math.min(100, Math.round((itemsDone / task.items_count!) * 100))
             : null;
 
+      const etaSession = taskEtaSessionRef.current.get(task.task_id);
+      const hasLiveRate =
+        typeof task.bytes_per_second === "number" &&
+        Number.isFinite(task.bytes_per_second) &&
+        task.bytes_per_second > 0;
+      const etaStartedAt = hasLiveRate
+        ? startedAt
+        : (etaSession?.runningSinceMs ?? nowMs);
+      const baselineDoneBytes = etaSession?.baselineDoneBytes ?? task.done_bytes;
+      const baselineDoneItems = etaSession?.baselineCompletedItems ?? itemsDone;
+
       const eta =
         task.status === "running"
           ? hasBytesTotal
             ? estimateRemainingEta({
-                startedAtMs: startedAt,
+                startedAtMs: etaStartedAt,
                 nowMs,
                 completed: task.done_bytes,
                 total: task.total_bytes!,
                 ratePerSecond: task.bytes_per_second ?? null,
+                baselineCompleted: baselineDoneBytes,
               })
             : hasEstimatedBytes
               ? estimateRemainingEta({
-                  startedAtMs: startedAt,
+                  startedAtMs: etaStartedAt,
                   nowMs,
                   completed: task.done_bytes,
                   total: estimatedBytes!,
                   ratePerSecond: task.bytes_per_second ?? null,
+                  baselineCompleted: baselineDoneBytes,
                 })
               : hasItemTotal
                 ? estimateRemainingEta({
-                    startedAtMs: startedAt,
+                    startedAtMs: etaStartedAt,
                     nowMs,
                     completed: itemsDone,
                     total: task.items_count!,
+                    baselineCompleted: baselineDoneItems,
                   })
                 : { kind: "hidden" as const, secondsLeft: null, textZh: "" }
           : { kind: "hidden" as const, secondsLeft: null, textZh: "" };

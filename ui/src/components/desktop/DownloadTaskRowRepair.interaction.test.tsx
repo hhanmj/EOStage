@@ -2,6 +2,7 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
+import { waitFor } from "@testing-library/react";
 import { cleanup, render } from "../../test-utils/render-harness";
 import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
 import type { ApplicationTask } from "../../shell/api/types";
@@ -76,4 +77,40 @@ test("unknown frozen channels never fall back to the merged DEM route", () => {
   assert.ok(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-surface-muted"));
   assert.equal(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-success-bg"), false);
   assert.equal(view.queryByText("Copernicus / OpenTopography"), null);
+});
+
+test("resumed high-byte DownloadTaskRow shows realistic multi-day ETA at 195.6 KB/s and '估算中…' at 0 B/s", async () => {
+  const resumed: ApplicationTask = {
+    task_id: "resumed-row-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 批量下载",
+    provider: "ASF",
+    dataset: "SENTINEL-1",
+    status: "running",
+    done_bytes: Math.round(342.1 * 1024 * 1024 * 1024),
+    total_bytes: Math.round(550.4 * 1024 * 1024 * 1024),
+    bytes_per_second: 200294,
+    speed_formatted: "195.6 KB/s",
+    items_count: 110,
+    completed_items_count: 63,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[resumed]} />);
+  assert.ok(view.getByText(/速度 195\.6 KB\/s/));
+  await waitFor(() => {
+    assert.ok(view.getByText(/约 12 天/));
+  }, { timeout: 2500 });
+
+  view.rerender(
+    <DesktopDownloadDrawer
+      open
+      variant="page"
+      tasks={[{ ...resumed, bytes_per_second: 0, speed_formatted: undefined }]}
+    />,
+  );
+  assert.ok(view.getByText(/速度 --/));
+  assert.ok(view.getByText(/估算中…/));
+  assert.equal(view.queryByText(/秒剩余/), null);
 });

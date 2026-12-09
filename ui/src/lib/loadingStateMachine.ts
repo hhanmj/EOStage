@@ -49,6 +49,7 @@ export interface EtaEstimateInput {
   completed?: number | null;
   total?: number | null;
   ratePerSecond?: number | null;
+  baselineCompleted?: number | null;
 }
 
 export interface EtaEstimateResult {
@@ -73,6 +74,11 @@ export function formatEtaSecondsZh(seconds: number): string {
       : `约 ${totalMinutes} 分钟剩余`;
   }
   const hours = Math.floor(totalMinutes / 60);
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return remHours > 0 ? `约 ${days} 天 ${remHours} 小时剩余` : `约 ${days} 天剩余`;
+  }
   const remMinutes = totalMinutes % 60;
   return remMinutes > 0 ? `约 ${hours} 小时 ${remMinutes} 分剩余` : `约 ${hours} 小时剩余`;
 }
@@ -81,9 +87,13 @@ export function formatEtaSecondsZh(seconds: number): string {
  * Estimates time left for counted progress (bytes or items).
  * Shows "估算中…" during the first 1 second (or before measurable rate), then
  * returns remaining seconds & formatted text.
+ *
+ * When `ratePerSecond` is absent or 0, fallback rate is derived ONLY from
+ * strictly positive progress completed since `baselineCompleted` in the current
+ * session (never dividing cumulative pre-existing `completed` by `elapsedMs`).
  */
 export function estimateRemainingEta(input: EtaEstimateInput): EtaEstimateResult {
-  const { startedAtMs, nowMs, completed, total, ratePerSecond } = input;
+  const { startedAtMs, nowMs, completed, total, ratePerSecond, baselineCompleted } = input;
   if (total == null || !Number.isFinite(total) || total <= 0) {
     return { kind: "hidden", secondsLeft: null, textZh: "" };
   }
@@ -97,11 +107,17 @@ export function estimateRemainingEta(input: EtaEstimateInput): EtaEstimateResult
     return { kind: "estimating", secondsLeft: null, textZh: "估算中…" };
   }
 
+  const baseline =
+    baselineCompleted != null && Number.isFinite(baselineCompleted)
+      ? Math.max(0, Math.min(done, baselineCompleted))
+      : 0;
+  const sessionDelta = Math.max(0, done - baseline);
+
   const measuredRate =
     ratePerSecond != null && Number.isFinite(ratePerSecond) && ratePerSecond > 0
       ? ratePerSecond
-      : done > 0
-      ? done / (elapsedMs / 1000)
+      : sessionDelta > 0
+      ? sessionDelta / (elapsedMs / 1000)
       : 0;
 
   if (!Number.isFinite(measuredRate) || measuredRate <= 0) {
@@ -128,6 +144,11 @@ export interface TaskEtaLike {
   completed_items_count?: number;
 }
 
+export interface TaskEtaBaseline {
+  doneBytes?: number | null;
+  completedItems?: number | null;
+}
+
 /**
  * Estimates remaining ETA for a running download/transfer task from bytes first
  * (when reliable total_bytes exists) and falls back to item count (>1 items).
@@ -135,7 +156,8 @@ export interface TaskEtaLike {
 export function estimateDownloadTaskEta(
   task: TaskEtaLike,
   runningStartedAtMs: number | null,
-  nowMs: number
+  nowMs: number,
+  baseline?: TaskEtaBaseline
 ): EtaEstimateResult {
   if (task.status !== "running" || runningStartedAtMs == null) {
     return { kind: "hidden", secondsLeft: null, textZh: "" };
@@ -154,6 +176,7 @@ export function estimateDownloadTaskEta(
         typeof task.bytes_per_second === "number" && task.bytes_per_second > 0
           ? task.bytes_per_second
           : null,
+      baselineCompleted: baseline?.doneBytes ?? 0,
     });
   }
   if (typeof task.items_count === "number" && task.items_count > 1) {
@@ -162,6 +185,7 @@ export function estimateDownloadTaskEta(
       nowMs,
       completed: task.completed_items_count ?? 0,
       total: task.items_count,
+      baselineCompleted: baseline?.completedItems ?? 0,
     });
   }
   return { kind: "hidden", secondsLeft: null, textZh: "" };

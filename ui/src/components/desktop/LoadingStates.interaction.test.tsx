@@ -437,3 +437,42 @@ test("useCancellableAction tracks pending, elapsedSeconds/elapsedLabel, and abor
   assert.equal(view.getByTestId("cancel-result").textContent, "idle");
   assert.deepEqual(canceledLog, ["cancelled"]);
 });
+
+test("ProgressNotificationHost shows '估算中…' instead of bogus short ETA for resumed high-byte tasks", async () => {
+  const resumedTask: ApplicationTask = {
+    task_id: "resumed-notif-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 续传任务",
+    status: "running",
+    done_bytes: Math.round(342.1 * 1024 * 1024 * 1024),
+    total_bytes: Math.round(550.4 * 1024 * 1024 * 1024),
+    bytes_per_second: 0,
+    items_count: 110,
+    completed_items_count: 63,
+    created_at: new Date(Date.now() - 86_400_000).toISOString(),
+  };
+
+  const view = render(
+    <ProgressNotificationHost
+      tasks={[resumedTask]}
+      pendingPreparations={[]}
+    />
+  );
+
+  const card = await waitFor(() => view.getByTestId("progress-notification-card"));
+  assert.ok(card.textContent?.includes("估算中…"));
+  assert.equal(card.textContent?.includes("秒剩余"), false);
+
+  view.rerender(
+    <ProgressNotificationHost
+      tasks={[{ ...resumedTask, bytes_per_second: 200294, speed_formatted: "195.6 KB/s" }]}
+      pendingPreparations={[]}
+    />
+  );
+  await waitFor(() => {
+    const text = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.ok(text.includes("195.6 KB/s"));
+    assert.ok(/约 12 天/.test(text));
+  });
+});

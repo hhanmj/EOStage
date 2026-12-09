@@ -112,3 +112,112 @@ test("estimateDownloadTaskEta prefers reported bytes and falls back to multi-ite
   assert.equal(itemEta.kind, "eta");
   assert.equal(itemEta.secondsLeft, 8);
 });
+
+test("formatEtaSecondsZh formats >=24h durations in days and hours without altering <24h", () => {
+  assert.equal(formatEtaSecondsZh(23 * 3600 + 1800), "约 23 小时 30 分剩余");
+  assert.equal(formatEtaSecondsZh(86400), "约 1 天剩余");
+  assert.equal(formatEtaSecondsZh(90000), "约 1 天 1 小时剩余");
+});
+
+test("resumed tasks never divide historical pre-existing bytes or items by session elapsed time", () => {
+  const doneBytes = 342.1 * 1024 * 1024 * 1024;
+  const totalBytes = 550.4 * 1024 * 1024 * 1024;
+
+  // Resumed 21s ago with 0 live speed and 0 new bytes since resume -> "估算中…" (never "约 13 秒剩余")
+  const stalledAfterResume = estimateDownloadTaskEta(
+    {
+      task_id: "resumed-1",
+      status: "running",
+      done_bytes: doneBytes,
+      total_bytes: totalBytes,
+      bytes_per_second: 0,
+      items_count: 110,
+      completed_items_count: 63,
+    },
+    1000,
+    22000,
+    { doneBytes, completedItems: 63 }
+  );
+  assert.equal(stalledAfterResume.kind, "estimating");
+  assert.equal(stalledAfterResume.textZh, "估算中…");
+
+  // Undefined bytes_per_second with 0 new bytes also stays "估算中…"
+  const missingSpeedAfterResume = estimateDownloadTaskEta(
+    {
+      task_id: "resumed-1",
+      status: "running",
+      done_bytes: doneBytes,
+      total_bytes: totalBytes,
+      items_count: 110,
+      completed_items_count: 63,
+    },
+    1000,
+    22000,
+    { doneBytes, completedItems: 63 }
+  );
+  assert.equal(missingSpeedAfterResume.kind, "estimating");
+  assert.equal(missingSpeedAfterResume.textZh, "估算中…");
+
+  // Live speed 200294 B/s (~195.6 KB/s) produces realistic ~12-day ETA
+  const liveSpeedEta = estimateDownloadTaskEta(
+    {
+      task_id: "resumed-1",
+      status: "running",
+      done_bytes: doneBytes,
+      total_bytes: totalBytes,
+      bytes_per_second: 200294,
+      items_count: 110,
+      completed_items_count: 63,
+    },
+    1000,
+    22000,
+    { doneBytes, completedItems: 63 }
+  );
+  assert.equal(liveSpeedEta.kind, "eta");
+  assert.match(liveSpeedEta.textZh, /^约 12 天/);
+
+  // Incremental fallback only counts bytes completed since session baseline
+  const deltaBytes = 20 * 1024 * 1024; // +20 MB in 10s => 2 MB/s
+  const incrementalBytesEta = estimateRemainingEta({
+    startedAtMs: 1000,
+    nowMs: 11000,
+    completed: doneBytes + deltaBytes,
+    total: totalBytes,
+    ratePerSecond: 0,
+    baselineCompleted: doneBytes,
+  });
+  assert.equal(incrementalBytesEta.kind, "eta");
+  assert.ok((incrementalBytesEta.secondsLeft ?? 0) > 100_000);
+
+  // Item-count fallback with baseline=63: 0 new items -> "估算中…"; +2 items in 10s -> 0.2 items/s -> 225s
+  const stalledItems = estimateDownloadTaskEta(
+    {
+      task_id: "resumed-items",
+      status: "running",
+      done_bytes: 0,
+      total_bytes: null,
+      items_count: 110,
+      completed_items_count: 63,
+    },
+    1000,
+    22000,
+    { doneBytes: 0, completedItems: 63 }
+  );
+  assert.equal(stalledItems.kind, "estimating");
+
+  const activeItems = estimateDownloadTaskEta(
+    {
+      task_id: "resumed-items",
+      status: "running",
+      done_bytes: 0,
+      total_bytes: null,
+      items_count: 110,
+      completed_items_count: 65,
+    },
+    1000,
+    11000,
+    { doneBytes: 0, completedItems: 63 }
+  );
+  assert.equal(activeItems.kind, "eta");
+  assert.equal(activeItems.secondsLeft, 225);
+});
