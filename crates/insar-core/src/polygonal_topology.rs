@@ -94,6 +94,51 @@ pub fn canonicalized_authoritative_polygonal_geojson(
     canonical_authoritative_polygonal_geojson(value, true)
 }
 
+/// Unions individually valid polygonal features without treating their shared
+/// interiors as holes under an even-odd fill rule. The result is authoritative
+/// AOI geometry and therefore preserves the union area rather than requiring
+/// the source components to be disjoint.
+pub fn unioned_authoritative_polygonal_geojson(
+    value: &Map<String, Value>,
+) -> Option<ValidatedAuthoritativePolygonalGeometry> {
+    let serialized = serde_json::to_vec(&Value::Object(value.clone())).ok()?;
+    if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
+        return None;
+    }
+    let mut polygons = parse_polygonal(value)?.0.into_iter();
+    let first = polygons.next()?;
+    if !valid_polygon(&first) {
+        return None;
+    }
+    let mut geometry = MultiPolygon(vec![first]);
+    for polygon in polygons {
+        if !valid_polygon(&polygon) {
+            return None;
+        }
+        let next = MultiPolygon(vec![polygon]);
+        geometry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| geometry.union(&next)))
+            .ok()?;
+        if !structurally_valid_authoritative_geometry(&geometry) {
+            return None;
+        }
+    }
+    let area = geometry.unsigned_area();
+    if !area.is_finite() || area <= 0.0 {
+        return None;
+    }
+    let bbox = geometry_bbox(&geometry)?;
+    let geojson = polygonal_geojson_map(&geometry, false)?;
+    let canonical_bytes = serde_json::to_vec(&Value::Object(geojson.clone())).ok()?;
+    if canonical_bytes.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
+        return None;
+    }
+    Some(ValidatedAuthoritativePolygonalGeometry {
+        geometry,
+        geojson,
+        bbox,
+    })
+}
+
 /// Parses only raw GeoJSON Polygon/MultiPolygon and proves bounded simple-feature topology.
 ///
 /// Feature wrappers and geometry collections deliberately have no implicit union authority.
@@ -693,6 +738,22 @@ fn segments_have_disallowed_intersection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_union_combines_overlapping_polygon_interiors() {
+        let value = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[0.0,0.0],[1.01,0.0],[1.01,1.0],[0.0,1.0],[0.0,0.0]]],
+                [[[1.0,0.0],[2.0,0.0],[2.0,1.0],[1.0,1.0],[1.0,0.0]]]
+            ]
+        });
+        let union = unioned_authoritative_polygonal_geojson(value.as_object().unwrap()).unwrap();
+        assert_eq!(union.geometry.0.len(), 1);
+        assert!((union.geometry.unsigned_area() - 2.0).abs() < 1e-9);
+        assert_eq!(union.bbox, [0.0, 0.0, 2.0, 1.0]);
+        assert_eq!(union.geojson["type"], "Polygon");
+    }
 
     #[test]
     fn projected_topology_sweep_chooses_sparse_axis_for_vertical_component_stacks() {
