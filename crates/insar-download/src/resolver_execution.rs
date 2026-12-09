@@ -356,8 +356,14 @@ impl ResolverExecutionRuntime {
         if let Some(session) = self.usgs_session.as_ref() {
             let _ = session.refresh_network_policy(policy);
         }
+        let bhoonidhi_policy = if policy.route() == insar_core::ProxyPolicy::Direct {
+            insar_core::ProviderNetworkPolicy::system()
+        } else {
+            policy
+        };
         if let Some(session) = self.bhoonidhi_session.as_ref() {
-            let _ = session.refresh_network_policy(policy);
+            let _ = session.refresh_network_policy(bhoonidhi_policy);
+            self.bhoonidhi_network_policy = Some(bhoonidhi_policy);
         }
         self.resolver_registry = registry;
         self.network_policy = policy;

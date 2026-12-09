@@ -203,11 +203,11 @@ impl TaskStore {
             r#"
             UPDATE task_events SET payload_json = json_set(payload_json,
               '$.network_resume_exhausted', json('true'),
-              '$.network_pause_diagnostic', json('automatic network recovery limit reached; resume manually'))
+              '$.network_pause_diagnostic', ?2)
             WHERE task_id = ?1 AND event_type = 'pause_task'
               AND sequence = (SELECT MAX(sequence) FROM task_events WHERE task_id = ?1 AND event_type = 'pause_task')
             "#,
-            [task_id],
+            params![task_id, "网络自动恢复已达上限（3 次），请检查网络或代理设置后手动继续"],
         )?;
         Ok(())
     }
@@ -238,6 +238,7 @@ impl TaskStore {
             JOIN task_runtime r ON r.task_id = e.task_id
             WHERE json_extract(r.state_json, '$.task_paused') = 1
               AND json_extract(e.payload_json, '$.network_pause') = 1
+              AND COALESCE(json_extract(e.payload_json, '$.network_resume_exhausted'), 0) = 0
             "#,
         )?;
         let rows = statement.query_map([], |row| {

@@ -282,6 +282,22 @@ fn concurrent_sibling_network_failures_append_to_the_same_recoverable_hold() {
     scheduler.shutdown();
 }
 
+struct PolicyCountingWorker(AtomicUsize);
+impl DownloadWorker for PolicyCountingWorker {
+    fn set_network_policy(&self, _policy: insar_core::ProxyPolicy) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn execute(
+        &self,
+        _work: DownloadWork,
+        _control: WorkerControl,
+        _progress: &mut dyn FnMut(insar_core::DownloadItemProgress),
+    ) -> DownloadItemResult {
+        panic!("exhausted network task must not execute")
+    }
+}
+
 struct OneItemWorker(AtomicUsize);
 impl DownloadWorker for OneItemWorker {
     fn execute(
@@ -427,6 +443,218 @@ fn automatic_recovery_never_resumes_a_user_paused_item() {
         assert!(Instant::now() < deadline, "active item did not recover");
         thread::sleep(Duration::from_millis(25));
     }
+    scheduler.shutdown();
+}
+
+#[test]
+fn three_resume_cap_marks_exhausted_once_without_rebuilding_clients_every_tick() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    seed(&mut TaskStore::open(&database).unwrap(), &dir.0.join("out"));
+    let mut store = TaskStore::open(&database).unwrap();
+    let mut pause = StoreUpdateTaskRequest {
+        task_id: "network-task".to_owned(),
+        expected_revision: store
+            .load_task("network-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision,
+        command: StoreTaskCommand {
+            kind: TaskStateCommandKind::PauseTask,
+            item_ids: vec![],
+        },
+        event_id: "network-pause-seed".to_owned(),
+        occurred_at: "2026-12-09T00:00:00Z".to_owned(),
+    };
+    store
+        .pause_task_for_network(
+            &pause,
+            "connect",
+            "network-task",
+            &["network-task".to_owned()],
+            123,
+        )
+        .unwrap();
+    for count in 1..=3 {
+        let revision = store
+            .load_task("network-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        let resume = StoreUpdateTaskRequest {
+            task_id: "network-task".to_owned(),
+            expected_revision: revision,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ResumeTask,
+                item_ids: vec![],
+            },
+            event_id: format!("resume-{count}"),
+            occurred_at: "2026-12-09T00:00:00Z".to_owned(),
+        };
+        store
+            .resume_network_paused_task(&resume, count, &[])
+            .unwrap();
+        pause.expected_revision = store
+            .load_task("network-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        pause.event_id = format!("network-pause-{count}");
+        store
+            .pause_task_for_network(
+                &pause,
+                "connect",
+                "network-task",
+                &["network-task".to_owned()],
+                123,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .load_network_paused_tasks()
+            .unwrap()
+            .get("network-task")
+            .unwrap()
+            .resume_count,
+        3
+    );
+    drop(store);
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    let worker = Arc::new(PolicyCountingWorker(AtomicUsize::new(0)));
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    scheduler.set_network_policy(insar_core::ProxyPolicy::Manual(
+        insar_core::ManualProxy::new("127.0.0.1", 9).unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !store
+        .lock()
+        .unwrap()
+        .load_network_paused_tasks()
+        .unwrap()
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "exhausted task was not removed from active recovery polling"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let calls_after_exhaustion = worker.0.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        worker.0.load(Ordering::SeqCst),
+        calls_after_exhaustion,
+        "coordinator must not rebuild clients on every poll"
+    );
+    let event = store
+        .lock()
+        .unwrap()
+        .list_task_events("network-task")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(event.payload["network_resume_exhausted"], true);
+    scheduler.shutdown();
+}
+
+#[test]
+fn cooldown_does_not_rebuild_clients_on_every_poll() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    seed(&mut TaskStore::open(&database).unwrap(), &dir.0.join("out"));
+    let mut store = TaskStore::open(&database).unwrap();
+    let mut pause = StoreUpdateTaskRequest {
+        task_id: "network-task".to_owned(),
+        expected_revision: store
+            .load_task("network-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision,
+        command: StoreTaskCommand {
+            kind: TaskStateCommandKind::PauseTask,
+            item_ids: vec![],
+        },
+        event_id: "network-pause-seed".to_owned(),
+        occurred_at: "2026-12-09T00:00:00Z".to_owned(),
+    };
+    store
+        .pause_task_for_network(
+            &pause,
+            "connect",
+            "network-task",
+            &["network-task".to_owned()],
+            123,
+        )
+        .unwrap();
+    let resume = StoreUpdateTaskRequest {
+        task_id: "network-task".to_owned(),
+        expected_revision: store
+            .load_task("network-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision,
+        command: StoreTaskCommand {
+            kind: TaskStateCommandKind::ResumeTask,
+            item_ids: vec![],
+        },
+        event_id: "resume-1".to_owned(),
+        occurred_at: "9999-12-31T23:59:59Z".to_owned(),
+    };
+    store.resume_network_paused_task(&resume, 1, &[]).unwrap();
+    pause.expected_revision = store
+        .load_task("network-task")
+        .unwrap()
+        .unwrap()
+        .runtime
+        .revision;
+    pause.event_id = "network-pause-after-resume".to_owned();
+    pause.occurred_at = "9999-12-31T23:59:59Z".to_owned();
+    store
+        .pause_task_for_network(
+            &pause,
+            "connect",
+            "network-task",
+            &["network-task".to_owned()],
+            123,
+        )
+        .unwrap();
+    drop(store);
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    let worker = Arc::new(PolicyCountingWorker(AtomicUsize::new(0)));
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    scheduler.set_network_policy(insar_core::ProxyPolicy::Manual(
+        insar_core::ManualProxy::new("127.0.0.1", 9).unwrap(),
+    ));
+    thread::sleep(Duration::from_secs(5));
+    let calls_after_startup = worker.0.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(worker.0.load(Ordering::SeqCst), calls_after_startup);
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .load_task("network-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .task_paused
+    );
     scheduler.shutdown();
 }
 

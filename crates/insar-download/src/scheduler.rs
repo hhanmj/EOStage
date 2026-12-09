@@ -2497,13 +2497,23 @@ fn coordinate(
                 if let Some(current) = current {
                     let fingerprint =
                         insar_provider::network_proxy::ProxyFingerprint::for_policy(current.policy);
-                    let paused_route_changed = paused
-                        .values()
-                        .any(|pause| pause.fingerprint != fingerprint.token());
-                    if fingerprint != current.fingerprint
-                        || current.generation != observed_network_generation
-                        || paused_route_changed
-                    {
+                    let route_changed = fingerprint != current.fingerprint
+                        || current.generation != observed_network_generation;
+                    let mut eligible_pauses = HashMap::new();
+                    for (task_id, pause) in paused {
+                        if pause.resume_count >= 3 {
+                            let _ = store.mark_network_resume_exhausted(&task_id);
+                            continue;
+                        }
+                        if network_resume_in_cooldown(&pause, &timestamp_now())
+                            || pause.fingerprint == fingerprint.token()
+                        {
+                            continue;
+                        }
+                        eligible_pauses.insert(task_id, pause);
+                    }
+                    let paused_route_changed = !eligible_pauses.is_empty();
+                    if route_changed {
                         worker.set_network_policy(current.policy);
                         if let Some(slot) = control
                             .network_policy
@@ -2514,7 +2524,9 @@ fn coordinate(
                             slot.fingerprint = fingerprint;
                         }
                         observed_network_generation = current.generation;
-                        for (task_id, network_pause) in paused {
+                    }
+                    if route_changed || paused_route_changed {
+                        for (task_id, network_pause) in eligible_pauses {
                             resume_network_paused_task(
                                 &mut store,
                                 &task_id,
@@ -3421,6 +3433,14 @@ fn transient_network_pause_cause(result: &DownloadItemResult) -> Option<&'static
     }
 }
 
+fn network_resume_in_cooldown(pause: &insar_store::StoreNetworkPause, now: &str) -> bool {
+    pause.last_resume_at.as_ref().is_some_and(|last| {
+        parse_utc_seconds(last)
+            .zip(parse_utc_seconds(now))
+            .is_some_and(|(last, now)| now.saturating_sub(last) < 30)
+    })
+}
+
 fn resume_network_paused_task(
     store: &mut TaskStore,
     task_id: &str,
@@ -3431,15 +3451,10 @@ fn resume_network_paused_task(
         return false;
     }
     if pause.exhausted || pause.resume_count >= 3 {
-        let _ = store.mark_network_resume_exhausted(task_id);
         return false;
     }
     let now = timestamp_now();
-    if pause.last_resume_at.as_ref().is_some_and(|last| {
-        parse_utc_seconds(last)
-            .zip(parse_utc_seconds(&now))
-            .is_some_and(|(last, now)| now.saturating_sub(last) < 30)
-    }) {
+    if network_resume_in_cooldown(pause, &now) {
         return false;
     }
     let Ok(Some(runtime)) = store.load_scheduler_control_runtime(task_id) else {

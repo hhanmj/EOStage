@@ -1917,10 +1917,13 @@ impl DownloadWorker for ProductionDownloadWorker {
         }
         // Preserve the existing Bhoonidhi contract: Direct mode keeps its
         // system route, while Manual/Auto follow the effective ordinary route.
-        if policy != insar_core::ProxyPolicy::Direct {
-            if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
-                transfer.set_proxy_policy(policy);
-            }
+        let bhoonidhi_policy = if policy == insar_core::ProxyPolicy::Direct {
+            insar_core::ProxyPolicy::System
+        } else {
+            policy
+        };
+        if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
+            transfer.set_proxy_policy(bhoonidhi_policy);
         }
         let network_policy = insar_core::ProviderNetworkPolicy::from(policy);
         if let Ok(mut runtime) = self.resolver_runtime.try_write() {
@@ -7705,6 +7708,48 @@ mod tests {
                 .nisar_subset_transfer(insar_provider::catalog::BHOONIDHI_PROVIDER_ID)
                 .proxy_policy(),
             ProxyPolicy::System
+        );
+    }
+
+    #[test]
+    fn bhoonidhi_manual_to_direct_keeps_the_system_route_live() {
+        let system = ProviderNetworkPolicy::system();
+        let cdse = Arc::new(CdseNetworkFoundation::new(system).oauth_session().unwrap());
+        let endpoint = Arc::new(crate::ReqwestBhoonidhiTokenEndpoint::new(system).unwrap());
+        let bhoonidhi = Arc::new(
+            crate::BhoonidhiSession::new(system, endpoint, Arc::new(SystemClock)).unwrap(),
+        );
+        let worker = ProductionDownloadWorker::new_with_cdse_and_bhoonidhi_sessions(
+            TransferOptions::default(),
+            cdse,
+            system,
+            Arc::clone(&bhoonidhi),
+            Duration::from_secs(45),
+            TransferAdmissionController::compatibility(),
+        )
+        .unwrap();
+        let manual = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap(),
+        );
+        worker.set_network_policy(manual);
+        assert_eq!(
+            worker.bhoonidhi_transfer.as_ref().unwrap().proxy_policy(),
+            manual
+        );
+        assert_eq!(bhoonidhi.network_policy().route(), manual);
+        worker.set_network_policy(insar_core::ProxyPolicy::Direct);
+        assert_eq!(
+            worker.bhoonidhi_transfer.as_ref().unwrap().proxy_policy(),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(bhoonidhi.network_policy(), ProviderNetworkPolicy::system());
+        assert_eq!(
+            worker
+                .resolver_runtime
+                .read()
+                .unwrap()
+                .bhoonidhi_network_policy(),
+            Some(ProviderNetworkPolicy::system())
         );
     }
 

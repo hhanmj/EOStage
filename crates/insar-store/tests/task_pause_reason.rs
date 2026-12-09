@@ -234,6 +234,66 @@ fn network_pause_survives_restart_but_a_later_manual_pause_clears_eligibility() 
 }
 
 #[test]
+fn network_resume_exhaustion_persists_and_surfaces_a_clear_event_warning() {
+    let database = TempDatabase::new("network-exhausted");
+    let mut store = TaskStore::open(&database.0).unwrap();
+    seed_task(&mut store, "network-task");
+    let request = command(
+        &store,
+        "network-task",
+        TaskStateCommandKind::PauseTask,
+        "network-pause",
+    );
+    let paused = store
+        .pause_task_for_network(
+            &request,
+            "connect",
+            "network-task-item-0",
+            &["network-task-item-0".to_owned()],
+            123,
+        )
+        .unwrap();
+    let page = store
+        .load_task_event_page(&StoreTaskEventPageRequest {
+            task_id: "network-task".to_owned(),
+            expected_revision: paused.runtime.revision,
+            before_sequence: None,
+            page_size: 10,
+        })
+        .unwrap();
+    assert_eq!(page.items[0].level, "warning");
+    assert_eq!(
+        page.items[0].message_zh,
+        "网络连接中断，任务已自动暂停；网络或代理切换后将自动尝试恢复"
+    );
+    store.mark_network_resume_exhausted("network-task").unwrap();
+    assert!(store.load_network_paused_tasks().unwrap().is_empty());
+    let event = store
+        .list_task_events("network-task")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(event.payload["network_resume_exhausted"], true);
+    assert_eq!(
+        event.payload["network_pause_diagnostic"],
+        "网络自动恢复已达上限（3 次），请检查网络或代理设置后手动继续"
+    );
+    let page = store
+        .load_task_event_page(&StoreTaskEventPageRequest {
+            task_id: "network-task".to_owned(),
+            expected_revision: paused.runtime.revision,
+            before_sequence: None,
+            page_size: 10,
+        })
+        .unwrap();
+    assert_eq!(page.items[0].level, "warning");
+    assert_eq!(
+        page.items[0].message_zh,
+        "网络自动恢复已达上限（3 次），请检查网络或代理设置后手动继续"
+    );
+}
+
+#[test]
 fn resume_or_a_later_user_pause_clears_the_reason() {
     let database = TempDatabase::new("clears");
     let mut store = TaskStore::open(&database.0).expect("open store");
