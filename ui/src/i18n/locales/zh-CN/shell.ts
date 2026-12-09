@@ -321,7 +321,7 @@ export const shell = {
     drawerExampleDesc: "简要概括该技能的适用场景与处理目标",
     drawerExamplePrompt: "输入注入给大模型的完整 SKILL.md 正文或工作流指引要求…",
     myConnectorsTitle: "我的连接器",
-    myConnectorsDesc: "接入外部 MCP 服务（HTTP 或本地进程），让助手可以直接调用您的数据库、GIS 服务或自定义工具。",
+    myConnectorsDesc: "接入外部 MCP 服务（HTTP 或本地进程），让 InSAR 知微可以直接调用您的数据库、GIS 服务或自定义工具。",
     customConnectorBtn: "自定义连接器",
     addConnectorTitle: "添加自定义 MCP 连接器 (HTTP / 本地 Stdio)",
     connectorNamePlaceholder: "连接器名称（如 PostGIS Spatial MCP）",
@@ -514,6 +514,7 @@ export const shell = {
     routes: {
       agent: "智能检索",
       workbench: "地图工作台",
+      insar: "InSAR 云处理",
       downloads: "下载与任务",
       history: "全部对话",
       plugins: "插件与技能",
@@ -532,6 +533,7 @@ export const shell = {
   nav: {
     main: "主导航",
     mapWorkbench: "地图工作台",
+    insar: "InSAR 云处理",
     downloads: "下载中心",
     plugins: "插件与技能",
     settings: "设置",
@@ -814,7 +816,7 @@ export const shell = {
     termsBody2: "EOStage 官方托管模型服务通过 Credits 计量结算：注册赠送的体验 Credits 设有明确有效期，到期后自动失效；充值或兑换获得的 Credits 按实际模型调用用量扣减，一经消耗不予折现，因系统故障导致的异常扣减可联系客服核查退补。",
     termsHeading3: "3. 第三方数据源、底图瓦片与 AI 服务合规声明",
     termsBody3: "遥感数据源（如 CDSE、NASA Earthdata、USGS、ASF、Google Earth Engine 等）及各类在线地图底图与瓦片服务（如天地图、OSM、ArcGIS Online、Google、高德等）均受各自提供方的许可协议与服务条款约束。使用检索、预览或瓦片下载功能时，请务必遵守对应机构与底图服务商的使用条款和配额限制（批量下载天地图瓦片需填写您自己的天地图 Key）。",
-    termsBody4: "EOStage 为独立开源软件，与 OpenAI、Anthropic、GitHub、Google、Moonshot 等 AI 服务商无官方关联或背书；通过第三方 OAuth 或订阅方式接入模型可能受对应厂商服务条款限制，请由用户自行评估并承担相应责任。AI 助手输出仅供参考，关键工程与科研决策请以原始影像和权威数据为准。",
+    termsBody4: "EOStage 为独立开源软件，与 OpenAI、Anthropic、GitHub、Google、Moonshot 等 AI 服务商无官方关联或背书；通过第三方 OAuth 或订阅方式接入模型可能受对应厂商服务条款限制，请由用户自行评估并承担相应责任。InSAR 知微输出仅供参考，关键工程与科研决策请以原始影像和权威数据为准。",
     privacyHeading1: "1. 本机优先与零静默追踪",
     privacyBody1: "您的任务记录、检索批次、工作区配置及研究区边界均保存在本机；第三方平台账号与自填 API 密钥均通过操作系统钥匙串或本地加密凭证机制保管，不会在未经授权时上传至 EOStage 服务器。",
     privacyHeading2: "2. 登录邮箱与会话凭据",

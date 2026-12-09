@@ -1,0 +1,3069 @@
+#!/usr/bin/env python3
+"""
+EOStage InSAR / MintPy local scientific worker.
+Invoked directly by Rust (`insar_mintpy.rs`) inside OS process-tree guard
+with structured JSON configuration files (no shell string interpolation).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import traceback
+from pathlib import Path
+from typing import Any
+
+
+FIXED_DBF_VECTOR_COLS = 7
+MAX_DBF_COLUMNS = 255
+MAX_DBF_EPOCH_COLS = MAX_DBF_COLUMNS - FIXED_DBF_VECTOR_COLS  # 248
+
+
+class WorkerError(Exception):
+    def __init__(self, code: str, message: str, detail: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = detail or {}
+
+
+def emit_json(payload: dict[str, Any]) -> None:
+    print("EOSTAGE_JSON:" + json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def parse_pair_dates_from_name(name: str) -> tuple[str, str] | None:
+    dates = re.findall(r"(?<!\d)(20\d{6}|19\d{6})(?!\d)", name)
+    if len(dates) >= 2:
+        return dates[0], dates[1]
+    return None
+
+
+def find_layer_file(pair_dir: Path, suffixes: tuple[str, ...]) -> Path | None:
+    for suffix in suffixes:
+        matches = sorted(pair_dir.glob(f"*{suffix}"))
+        for m in matches:
+            if m.is_file():
+                return m
+    return None
+
+
+def discover_hyp3_pairs(input_dir: Path, exclude_dir: Path | None = None) -> list[dict[str, Any]]:
+    excl = exclude_dir.resolve() if exclude_dir is not None else None
+
+    def _scan_dirs(parent: Path) -> list[dict[str, Any]]:
+        if not parent.is_dir():
+            return []
+        if excl is not None and parent.resolve() == excl:
+            return []
+        found: list[dict[str, Any]] = []
+        seen_dirs: set[Path] = set()
+        for child in sorted(parent.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            if child.name in ("inputs", "pic", "derived", "exports", "mintpy", "__pycache__"):
+                continue
+            resolved = child.resolve()
+            if resolved in seen_dirs or (excl is not None and resolved == excl):
+                continue
+            unw = find_layer_file(child, ("_unw_phase_clip.tif", "_unw_phase_clipped.tif", "_unw_phase.tif"))
+            corr = find_layer_file(child, ("_corr_clip.tif", "_corr_clipped.tif", "_corr.tif"))
+            if unw is None or corr is None:
+                continue
+            seen_dirs.add(resolved)
+            dates = parse_pair_dates_from_name(child.name) or parse_pair_dates_from_name(unw.name)
+            conncomp = find_layer_file(child, ("_conncomp_clip.tif", "_conncomp_clipped.tif", "_conncomp.tif"))
+            dem = find_layer_file(child, ("_dem_clip.tif", "_dem_clipped.tif", "_dem.tif"))
+            lv_theta = find_layer_file(child, ("_lv_theta_clip.tif", "_lv_theta_clipped.tif", "_lv_theta.tif"))
+            lv_phi = find_layer_file(child, ("_lv_phi_clip.tif", "_lv_phi_clipped.tif", "_lv_phi.tif"))
+            water_mask = find_layer_file(child, ("_water_mask_clip.tif", "_water_mask_clipped.tif", "_water_mask.tif"))
+            wrapped = find_layer_file(child, ("_wrapped_phase_clip.tif", "_wrapped_phase_clipped.tif", "_wrapped_phase.tif"))
+            found.append(
+                {
+                    "name": child.name,
+                    "dir": str(child),
+                    "date1": dates[0] if dates else None,
+                    "date2": dates[1] if dates else None,
+                    "is_clipped": unw.name.endswith(("_clip.tif", "_clipped.tif"))
+                    and corr.name.endswith(("_clip.tif", "_clipped.tif")),
+                    "unw_phase": str(unw),
+                    "corr": str(corr),
+                    "conncomp": str(conncomp) if conncomp else None,
+                    "dem": str(dem) if dem else None,
+                    "lv_theta": str(lv_theta) if lv_theta else None,
+                    "lv_phi": str(lv_phi) if lv_phi else None,
+                    "water_mask": str(water_mask) if water_mask else None,
+                    "wrapped_phase": str(wrapped) if wrapped else None,
+                }
+            )
+        return found
+
+    for sub_name in ("aligned", "interferograms", "hyp3"):
+        sub_pairs = _scan_dirs(input_dir / sub_name)
+        if sub_pairs:
+            return sub_pairs
+    return _scan_dirs(input_dir)
+
+
+def inspect_raster_meta(path: str) -> dict[str, Any]:
+    from osgeo import gdal, osr
+
+    gdal.UseExceptions()
+    ds = gdal.Open(path, gdal.GA_ReadOnly)
+    if ds is None:
+        raise WorkerError("GDAL_OPEN_FAILED", f"无法读取栅格文件: {path}")
+    try:
+        gt = ds.GetGeoTransform()
+        w = int(ds.RasterXSize)
+        h = int(ds.RasterYSize)
+        wkt = ds.GetProjection() or ""
+        srs = osr.SpatialReference()
+        epsg = None
+        if wkt:
+            srs.ImportFromWkt(wkt)
+            try:
+                srs.AutoIdentifyEPSG()
+                auth_code = srs.GetAuthorityCode(None)
+                if auth_code:
+                    epsg = int(auth_code)
+            except Exception:
+                epsg = None
+        dx = float(gt[1])
+        dy = float(gt[5])
+        x0 = float(gt[0])
+        y0 = float(gt[3])
+        x1 = x0 + w * dx
+        y1 = y0 + h * dy
+        return {
+            "width": w,
+            "height": h,
+            "dx": abs(dx),
+            "dy": abs(dy),
+            "gt": [float(v) for v in gt],
+            "wkt": wkt,
+            "epsg": epsg,
+            "bounds": [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)],
+        }
+    finally:
+        ds = None
+
+
+def analyze_pair_stack_geometry(pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    if not pairs:
+        return {
+            "pair_count": 0,
+            "epoch_count": 0,
+            "epochs": [],
+            "has_common_overlap": False,
+            "needs_clip_align": False,
+            "common_bounds": None,
+            "crs_epsg": None,
+            "crs_consistent": True,
+            "pixel_size": None,
+            "common_dims": None,
+            "estimated_stack_mb": 0.0,
+            "conncomp_count": 0,
+            "water_mask_count": 0,
+        }
+
+    metas = []
+    for p in pairs:
+        m = inspect_raster_meta(p["unw_phase"])
+        p["meta"] = m
+        metas.append(m)
+
+    ref = metas[0]
+    ref_epsg = ref["epsg"]
+    crs_consistent = all(
+        (m["epsg"] == ref_epsg if (m["epsg"] and ref_epsg) else m["wkt"] == ref["wkt"])
+        for m in metas
+    )
+
+    min_x = max(m["bounds"][0] for m in metas)
+    min_y = max(m["bounds"][1] for m in metas)
+    max_x = min(m["bounds"][2] for m in metas)
+    max_y = min(m["bounds"][3] for m in metas)
+    has_overlap = crs_consistent and (max_x > min_x) and (max_y > min_y)
+
+    all_clipped = all(p["is_clipped"] for p in pairs)
+    same_dims = all(m["width"] == ref["width"] and m["height"] == ref["height"] for m in metas)
+    same_bounds = all(
+        abs(m["bounds"][i] - ref["bounds"][i]) <= max(ref["dx"], ref["dy"]) * 0.25
+        for m in metas
+        for i in range(4)
+    )
+    needs_clip_align = not (all_clipped and same_dims and same_bounds and crs_consistent)
+
+    epochs = sorted(
+        {
+            d
+            for p in pairs
+            for d in (p["date1"], p["date2"])
+            if d is not None
+        }
+    )
+    dx = ref["dx"]
+    dy = ref["dy"]
+    common_w = int(round((max_x - min_x) / dx)) if has_overlap and dx > 0 else ref["width"]
+    common_h = int(round((max_y - min_y) / dy)) if has_overlap and dy > 0 else ref["height"]
+    # Estimate unw+corr+timeseries+intermediate Float32 peak memory in MB
+    estimated_mb = (
+        max(len(pairs), len(epochs)) * max(common_w, 1) * max(common_h, 1) * 4 * 4
+    ) / (1024.0 * 1024.0)
+
+    return {
+        "pair_count": len(pairs),
+        "epoch_count": len(epochs),
+        "epochs": epochs,
+        "has_common_overlap": has_overlap,
+        "needs_clip_align": needs_clip_align,
+        "common_bounds": [min_x, min_y, max_x, max_y] if has_overlap else None,
+        "crs_epsg": ref_epsg,
+        "crs_wkt": ref["wkt"],
+        "crs_consistent": crs_consistent,
+        "pixel_size": [dx, dy],
+        "common_dims": [common_w, common_h],
+        "estimated_stack_mb": round(estimated_mb, 2),
+        "conncomp_count": sum(1 for p in pairs if p["conncomp"] is not None),
+        "water_mask_count": sum(1 for p in pairs if p["water_mask"] is not None),
+        "all_clipped": all_clipped,
+    }
+
+
+def mode_probe(cfg: dict[str, Any]) -> dict[str, Any]:
+    input_dir = Path(cfg["input_dir"])
+    packages: dict[str, str | None] = {}
+    for mod_name, label in [
+        ("mintpy", "mintpy"),
+        ("h5py", "h5py"),
+        ("osgeo.gdal", "gdal"),
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("pyproj", "pyproj"),
+        ("pyogrio", "pyogrio"),
+        ("matplotlib", "matplotlib"),
+    ]:
+        try:
+            m = __import__(mod_name, fromlist=["__version__"])
+            ver = getattr(m, "__version__", None)
+            if mod_name == "osgeo.gdal":
+                ver = m.VersionInfo("RELEASE_NAME")
+            packages[label] = str(ver) if ver else "available"
+        except Exception:
+            packages[label] = None
+
+    pairs = discover_hyp3_pairs(input_dir)
+    geom = analyze_pair_stack_geometry(pairs)
+    geom["packages"] = packages
+    geom["python_version"] = sys.version.split()[0]
+    geom["mintpy_ready"] = bool(packages.get("mintpy") and packages.get("h5py") and packages.get("gdal"))
+    geom["shp_dbf_exceeds_255"] = (FIXED_DBF_VECTOR_COLS + geom["epoch_count"]) > MAX_DBF_COLUMNS
+    return {"ok": True, "probe": geom}
+
+
+def mode_clip_align(cfg: dict[str, Any]) -> dict[str, Any]:
+    from osgeo import gdal
+    import numpy as np
+
+    gdal.UseExceptions()
+    input_dir = Path(cfg["input_dir"])
+    aligned_dir = Path(cfg["aligned_dir"])
+    aligned_dir.mkdir(parents=True, exist_ok=True)
+
+    pairs = discover_hyp3_pairs(input_dir, exclude_dir=aligned_dir)
+    if not pairs:
+        raise WorkerError("INSAR_NO_INPUT_PAIRS", f"未在目录中找到可裁剪的 HyP3 干涉对: {input_dir}")
+
+    geom = analyze_pair_stack_geometry(pairs)
+    if not geom["crs_consistent"]:
+        raise WorkerError(
+            "INSAR_CRS_MISMATCH",
+            "检测到输入干涉对投影坐标系（UTM 带号/CRS）不一致，请先确认所有影像属于同一投影带或按轨道拆批。",
+        )
+    if not geom["has_common_overlap"] or not geom["common_bounds"]:
+        raise WorkerError(
+            "INSAR_NO_COMMON_OVERLAP",
+            "所选干涉对之间没有公共空间重叠区域，无法执行统一网格裁剪对齐。",
+        )
+
+    min_x, min_y, max_x, max_y = geom["common_bounds"]
+    dx, dy = geom["pixel_size"]
+    ref_wkt = geom["crs_wkt"]
+
+    layer_specs = [
+        ("unw_phase", "_unw_phase_clip.tif", gdal.GRA_Bilinear),
+        ("corr", "_corr_clip.tif", gdal.GRA_Bilinear),
+        ("conncomp", "_conncomp_clip.tif", gdal.GRA_NearestNeighbour),
+        ("dem", "_dem_clip.tif", gdal.GRA_Bilinear),
+        ("lv_theta", "_lv_theta_clip.tif", gdal.GRA_Bilinear),
+        ("lv_phi", "_lv_phi_clip.tif", gdal.GRA_Bilinear),
+        ("water_mask", "_water_mask_clip.tif", gdal.GRA_NearestNeighbour),
+        ("wrapped_phase", "_wrapped_phase_clip.tif", gdal.GRA_Bilinear),
+    ]
+
+    coherence_rows: list[tuple[str, str, float]] = []
+    aligned_pairs: list[dict[str, Any]] = []
+    out_dims: list[int] | None = None
+    out_bounds: list[float] | None = None
+
+    for pair in pairs:
+        p_out_dir = aligned_dir / pair["name"]
+        p_out_dir.mkdir(parents=True, exist_ok=True)
+        # Preserve original HyP3 stem required by mintpy/prep_hyp3.py regex
+        unw_name = Path(pair["unw_phase"]).name
+        prod_stem = unw_name
+        for trim_suf in ("_unw_phase_clip.tif", "_unw_phase_clipped.tif", "_unw_phase.tif"):
+            if prod_stem.endswith(trim_suf):
+                prod_stem = prod_stem[: -len(trim_suf)]
+                break
+        # Copy *.txt metadata sidecars (e.g. <product_name>.txt) for prep_hyp3.py
+        import shutil
+        src_pair_dir = Path(pair["dir"])
+        for meta_txt in sorted(src_pair_dir.glob("*.txt")):
+            if meta_txt.is_file():
+                shutil.copy2(meta_txt, p_out_dir / meta_txt.name)
+
+        out_record: dict[str, Any] = {
+            "name": pair["name"],
+            "product_stem": prod_stem,
+            "date1": pair["date1"],
+            "date2": pair["date2"],
+            "layers": {},
+        }
+        for key, out_suffix, resample in layer_specs:
+            src_path = pair.get(key)
+            if not src_path:
+                continue
+            dst_path = p_out_dir / f"{prod_stem}{out_suffix}"
+            tmp_dst = p_out_dir / f".{prod_stem}{out_suffix}.tmp"
+            opts = gdal.WarpOptions(
+                format="GTiff",
+                dstSRS=ref_wkt if ref_wkt else None,
+                outputBounds=(min_x, min_y, max_x, max_y),
+                xRes=dx,
+                yRes=dy,
+                targetAlignedPixels=True,
+                resampleAlg=resample,
+                creationOptions=["COMPRESS=DEFLATE"],
+            )
+            ds = gdal.Warp(str(tmp_dst), src_path, options=opts)
+            if ds is None:
+                raise WorkerError("GDAL_WARP_FAILED", f"裁剪图层失败: {src_path}")
+            ds_w = int(ds.RasterXSize)
+            ds_h = int(ds.RasterYSize)
+            ds_gt = ds.GetGeoTransform()
+            if out_dims is None:
+                out_dims = [ds_w, ds_h]
+                out_bounds = [
+                    float(ds_gt[0]),
+                    float(ds_gt[3] + ds_h * ds_gt[5]),
+                    float(ds_gt[0] + ds_w * ds_gt[1]),
+                    float(ds_gt[3]),
+                ]
+            if key == "corr":
+                arr = ds.GetRasterBand(1).ReadAsArray()
+                valid = np.isfinite(arr) & (arr > 0.0) & (arr <= 1.0)
+                if np.any(valid) and pair["date1"] and pair["date2"]:
+                    mean_coh = float(np.mean(arr[valid]))
+                    coherence_rows.append((pair["date1"], pair["date2"], mean_coh))
+            ds = None
+            os.replace(tmp_dst, dst_path)
+            out_record["layers"][key] = str(dst_path.name)
+
+        aligned_pairs.append(out_record)
+
+    coh_path = Path(cfg["coherence_table_path"])
+    coh_lines = [
+        "# EOStage aligned spatial average coherence (YYYYMMDD YYYYMMDD mean_coherence)"
+    ]
+    for d1, d2, val in sorted(coherence_rows):
+        coh_lines.append(f"{d1} {d2} {val:.4f}")
+    coh_path.write_text("\n".join(coh_lines) + "\n", encoding="utf-8")
+
+    manifest = {
+        "pair_count": len(aligned_pairs),
+        "dims": out_dims or geom["common_dims"],
+        "bounds": out_bounds or geom["common_bounds"],
+        "crs_epsg": geom["crs_epsg"],
+        "pixel_size": geom["pixel_size"],
+        "coherence_rows": len(coherence_rows),
+        "pairs": aligned_pairs,
+    }
+    manifest_path = aligned_dir / "clip_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {
+        "ok": True,
+        "aligned_dir": str(aligned_dir),
+        "coherence_table_path": str(coh_path),
+        "manifest_path": str(manifest_path),
+        **manifest,
+    }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+UNWRAP_DATASET_MAP: dict[str, str] = {
+    "bridging": "unwrapPhase_bridging",
+    "phase_closure": "unwrapPhase_phaseClosure",
+    "bridging+phase_closure": "unwrapPhase_bridging_phaseClosure",
+    "bridging_phase_closure": "unwrapPhase_bridging_phaseClosure",
+}
+
+TROPO_TIMESERIES_FILES = {
+    "pyaps": "timeseries_ERA5.h5",
+    "opera": "timeseries_OPERA.h5",
+    "gacos": "timeseries_GACOS.h5",
+    "height_correlation": "timeseries_tropHgt.h5",
+}
+PIPELINE_TROPO_MARKER = ".eostage_pipeline_tropo"
+MODE_QUALITY_CONTEXT_FILENAME = "mode_quality_context.json"
+NO_BASELINE_SOURCE = ".eostage/no_timeseries_source.h5"
+NO_BASELINE_TIMESERIES = ".eostage/no_baseline_timeseries.h5"
+NO_BASELINE_VELOCITY = ".eostage/no_baseline_velocity.h5"
+
+
+def expected_unwrap_dataset_name(method: str | None) -> str | None:
+    if not method:
+        return None
+    norm = str(method).strip().lower().replace("-", "_")
+    return UNWRAP_DATASET_MAP.get(norm)
+
+
+def read_unwrap_method_from_cfg(cfg_path: Path) -> str | None:
+    if not cfg_path.is_file():
+        return "no"
+    try:
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() == "mintpy.unwrapError.method":
+                return val.strip()
+    except Exception:
+        return "no"
+    return "no"
+
+
+def read_tropo_method_from_cfg(cfg_path: Path) -> str:
+    if not cfg_path.is_file():
+        return "no"
+    try:
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() == "mintpy.troposphericDelay.method":
+                return val.strip().lower()
+    except Exception:
+        return "no"
+    return "no"
+
+
+def verify_unwrap_correction_output(ifgram_stack_path: Path, method: str | None) -> str | None:
+    expected_ds = expected_unwrap_dataset_name(method)
+    if expected_ds is None or not ifgram_stack_path.is_file():
+        return None
+    import h5py
+
+    with h5py.File(ifgram_stack_path, "r") as f_stack:
+        if expected_ds not in f_stack:
+            raise WorkerError(
+                "INSAR_UNWRAP_NO_COMMON_REGION",
+                (
+                    f"MintPy correct_unwrap_error ({method}) 执行后未生成 `{expected_ds}` 数据集，"
+                    "通常是公共连通域面积小于 connCompMinArea (默认 2500 像元) 被静默跳过所致；"
+                    "建议调小 connCompMinArea、改用 bridging，或关闭解缠误差改正后重试。"
+                ),
+                {"expected_dataset": expected_ds, "unwrap_error_method": method},
+            )
+    return expected_ds
+
+
+def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
+    mintpy_dir = Path(cfg["mintpy_dir"])
+    cfg_path = Path(cfg["cfg_path"])
+    step = str(cfg["step"])
+    mintpy_dir.mkdir(parents=True, exist_ok=True)
+    os.chdir(mintpy_dir)
+
+    from mintpy.cli import smallbaselineApp
+
+    # Run requested MintPy step inside host-managed directory
+    smallbaselineApp.main([str(cfg_path), "--dostep", step])
+
+    if step == "correct_unwrap_error":
+        effective_method = cfg.get("unwrap_error_method") or read_unwrap_method_from_cfg(cfg_path)
+        verify_unwrap_correction_output(mintpy_dir / "inputs" / "ifgramStack.h5", effective_method)
+
+    base_sha256: str | None = None
+    if step == "invert_network":
+        ts_path = mintpy_dir / "timeseries.h5"
+        if not ts_path.is_file():
+            raise WorkerError(
+                "MINTPY_OUTPUT_MISSING",
+                "invert_network 执行完毕但未生成 timeseries.h5",
+            )
+        tropo_method = read_tropo_method_from_cfg(cfg_path)
+        # Preserve the immutable pre-troposphere stack before MintPy creates
+        # its corrected products.  Both the public raw stack and the private
+        # source copy carry explicit provenance so they can never be confused
+        # with timeseries_base.h5 when that file contains a correction.
+        import shutil
+
+        _stamp_h5_tropo(ts_path, "no")
+        no_source = mintpy_dir / NO_BASELINE_SOURCE
+        no_source.parent.mkdir(parents=True, exist_ok=True)
+        tmp_no_source = no_source.with_name(f".{no_source.name}.{os.getpid()}.tmp")
+        shutil.copy2(ts_path, tmp_no_source)
+        os.replace(tmp_no_source, no_source)
+        _stamp_h5_tropo(no_source, "no")
+
+        corrected_path = None
+        if tropo_method != "no":
+            smallbaselineApp.main([str(cfg_path), "--dostep", "correct_troposphere"])
+            corrected_name = TROPO_TIMESERIES_FILES.get(tropo_method)
+            corrected_path = mintpy_dir / corrected_name if corrected_name else None
+            if corrected_path is None or not corrected_path.is_file():
+                raise WorkerError(
+                    "MINTPY_TROPO_OUTPUT_MISSING",
+                    f"MintPy correct_troposphere ({tropo_method}) 执行完毕但未生成预期的改正时间序列文件。",
+                    {"troposphere": tropo_method, "expected_file": corrected_name},
+                )
+        if corrected_path is not None:
+            _stamp_h5_tropo(corrected_path, tropo_method)
+        base_path = mintpy_dir / "timeseries_base.h5"
+        tmp_base = mintpy_dir / ".timeseries_base.h5.tmp"
+        shutil.copy2(corrected_path or ts_path, tmp_base)
+        os.replace(tmp_base, base_path)
+        _stamp_h5_tropo(base_path, tropo_method)
+        (mintpy_dir / PIPELINE_TROPO_MARKER).write_text(tropo_method, encoding="utf-8")
+        base_sha256 = sha256_file(base_path)
+
+    return {
+        "ok": True,
+        "step": step,
+        "timeseries_base_sha256": base_sha256,
+    }
+
+
+def _stamp_h5_tropo(path: Path, mode: str) -> None:
+    """Write explicit correction provenance without rewriting dataset links."""
+    import h5py
+
+    with h5py.File(path, "r+") as f:
+        f.attrs["EOSTAGE_TROPO"] = mode
+
+
+def locate_geometry_file(mintpy_dir: Path) -> Path | None:
+    for candidate in (
+        mintpy_dir / "inputs" / "geometryGeo.h5",
+        mintpy_dir / "inputs" / "geometryRadar.h5",
+        mintpy_dir / "geometryGeo.h5",
+        mintpy_dir / "geometryRadar.h5",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_transformer_to_file_crs(attrs: dict[str, Any], to_file: bool = True):
+    import pyproj
+
+    epsg = attrs.get("EPSG")
+    crs_dst = None
+    if epsg is not None:
+        try:
+            crs_dst = pyproj.CRS.from_epsg(int(str(epsg).strip()))
+        except Exception:
+            crs_dst = None
+    if crs_dst is None and attrs.get("UTM_ZONE"):
+        zone = str(attrs["UTM_ZONE"]).strip().upper()
+        south = zone.endswith("S")
+        digits = re.sub(r"[^0-9]", "", zone)
+        if digits:
+            zone_num = int(digits)
+            crs_dst = pyproj.CRS.from_epsg((32700 if south else 32600) + zone_num)
+    if crs_dst is None:
+        crs_dst = pyproj.CRS.from_epsg(4326)
+    crs_wgs84 = pyproj.CRS.from_epsg(4326)
+    if to_file:
+        return pyproj.Transformer.from_crs(crs_wgs84, crs_dst, always_xy=True), crs_dst
+    return pyproj.Transformer.from_crs(crs_dst, crs_wgs84, always_xy=True), crs_dst
+
+
+def attr_to_str(val: Any) -> str:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def read_h5_attrs(h5_obj: Any) -> dict[str, Any]:
+    return {str(k): (v.decode("utf-8", errors="replace") if isinstance(v, bytes) else v) for k, v in h5_obj.attrs.items()}
+
+
+def lalo_to_row_col(lat: float, lon: float, attrs: dict[str, Any]) -> tuple[int, int, float, float]:
+    x_first = float(attrs["X_FIRST"])
+    y_first = float(attrs["Y_FIRST"])
+    x_step = float(attrs["X_STEP"])
+    y_step = float(attrs["Y_STEP"])
+    transformer, _ = build_transformer_to_file_crs(attrs, to_file=True)
+    x_map, y_map = transformer.transform(lon, lat)
+    # MintPy uses AREA_OR_POINT=Area upper-left corner origin: pixel (r, c) spans [c, c+1) x [r, r+1).
+    col = int(math.floor((x_map - x_first) / x_step))
+    row = int(math.floor((y_map - y_first) / y_step))
+    return row, col, x_map, y_map
+
+
+def row_col_to_lalo(row: int, col: int, attrs: dict[str, Any]) -> tuple[float, float]:
+    x_first = float(attrs["X_FIRST"])
+    y_first = float(attrs["Y_FIRST"])
+    x_step = float(attrs["X_STEP"])
+    y_step = float(attrs["Y_STEP"])
+    x_map = x_first + (col + 0.5) * x_step
+    y_map = y_first + (row + 0.5) * y_step
+    transformer, _ = build_transformer_to_file_crs(attrs, to_file=False)
+    lon, lat = transformer.transform(x_map, y_map)
+    return float(lat), float(lon)
+
+
+def normalize_zero(val: float) -> float:
+    return 0.0 if val == 0.0 else val
+
+
+def dates_to_decimal_years(date_strs: list[str]) -> list[float]:
+    from datetime import datetime
+
+    years: list[float] = []
+    for ds in date_strs:
+        dt = datetime.strptime(ds[:8], "%Y%m%d")
+        start = datetime(dt.year, 1, 1)
+        next_y = datetime(dt.year + 1, 1, 1)
+        years.append(dt.year + (dt - start).total_seconds() / (next_y - start).total_seconds())
+    return years
+
+
+def compute_spatial_rms_mm(ts_slice_m: Any, valid_mask: Any) -> float:
+    import numpy as np
+
+    vals = ts_slice_m[valid_mask]
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(vals))) * 1000.0)
+
+
+MODE_QUALITY_CONTRACT_VERSION = 2
+MODE_QUALITY_MODES = {"no", "pyaps", "opera", "gacos", "height_correlation"}
+MODE_QUALITY_CONTRACT_MODES = MODE_QUALITY_MODES | {"unknown"}
+MODE_QUALITY_THRESHOLDS: dict[str, float] = {
+    "stable_coherence_min": 0.8,
+    "stable_velocity_max_mm_yr": 1.0,
+    "minimum_stable_pixels": 16.0,
+    "stable_rms_warn_ratio": 1.10,
+    "stable_rms_zero_floor_mm": 0.10,
+    "stable_rms_fail_median_ratio": 1.50,
+    "stable_rms_fail_p95_ratio": 2.00,
+    "dem_correlation_min_magnitude_increase": 0.20,
+    "dem_correlation_min_abs": 0.50,
+    "dem_correlation_fail_magnitude_increase": 0.50,
+    "dem_correlation_fail_abs": 0.85,
+    "retention_min": 0.80,
+    "retention_max": 1.20,
+    "retention_fail_min": 0.50,
+    "retention_fail_max": 1.50,
+    "high_signal_min_pixels": 16.0,
+    "high_signal_field_correlation_min": 0.50,
+}
+
+
+def _quality_quantiles(values: Any, percentiles: tuple[float, ...] = (5.0, 50.0, 95.0)) -> dict[str, Any]:
+    import numpy as np
+
+    vals = np.asarray(values, dtype=np.float64).reshape(-1)
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return {"count": 0, "p05": None, "p50": None, "p95": None}
+    q05, q50, q95 = np.percentile(vals, percentiles)
+    return {
+        "count": int(vals.size),
+        "p05": round(float(q05), 6),
+        "p50": round(float(q50), 6),
+        "p95": round(float(q95), 6),
+    }
+
+
+def _pearson_xy(x: Any, y: Any) -> float | None:
+    import numpy as np
+
+    xv = np.asarray(x, dtype=np.float64).reshape(-1)
+    yv = np.asarray(y, dtype=np.float64).reshape(-1)
+    valid = np.isfinite(xv) & np.isfinite(yv)
+    if int(np.sum(valid)) < 3:
+        return None
+    xv = xv[valid]
+    yv = yv[valid]
+    if float(np.std(xv)) <= 1e-12 or float(np.std(yv)) <= 1e-12:
+        return None
+    return float(np.clip(np.corrcoef(xv, yv)[0, 1], -1.0, 1.0))
+
+
+def _read_quality_dataset(path: Path, candidates: tuple[str, ...]) -> Any:
+    import h5py
+    import numpy as np
+
+    with h5py.File(path, "r") as f:
+        for key in candidates:
+            if key in f:
+                return np.array(f[key][:]), key
+    raise WorkerError(
+        "MINTPY_QUALITY_DATASET_MISSING",
+        f"质量比较文件缺少数据集 {candidates[0]}: {path}",
+        {"path": str(path), "expected_datasets": list(candidates)},
+    )
+
+
+def _stable_residual_rms_mm(timeseries_path: Path, stable_mask: Any, dates: list[str]) -> Any:
+    import numpy as np
+
+    ts, _ = _read_quality_dataset(timeseries_path, ("timeseries",))
+    if ts.ndim != 3 or ts.shape[1:] != stable_mask.shape:
+        raise WorkerError(
+            "MINTPY_QUALITY_SHAPE_MISMATCH",
+            f"时间序列与质量比较掩膜尺寸不一致: {timeseries_path}",
+            {"path": str(timeseries_path), "timeseries_shape": list(ts.shape), "mask_shape": list(stable_mask.shape)},
+        )
+    if len(dates) != ts.shape[0]:
+        raise WorkerError(
+            "MINTPY_QUALITY_DATE_MISMATCH",
+            f"时间序列历元数不一致: {timeseries_path}",
+            {"path": str(timeseries_path), "expected_epochs": len(dates), "actual_epochs": int(ts.shape[0])},
+        )
+    values = np.asarray(ts[:, stable_mask], dtype=np.float64)
+    if values.shape[1] == 0:
+        return np.empty(0, dtype=np.float64)
+    if values.shape[0] < 2:
+        return np.where(np.all(np.isfinite(values), axis=0), 0.0, np.nan)
+    t = np.asarray(dates_to_decimal_years(dates), dtype=np.float64)
+    centered = t - float(np.mean(t))
+    denom = float(np.sum(centered ** 2))
+    if denom <= 1e-12:
+        return np.where(np.all(np.isfinite(values), axis=0), 0.0, np.nan)
+    finite_pixels = np.all(np.isfinite(values), axis=0)
+    safe_values = np.where(np.isfinite(values), values, 0.0)
+    mean = np.mean(safe_values, axis=0, keepdims=True)
+    slope = np.sum(centered[:, None] * (safe_values - mean), axis=0) / denom
+    residual = safe_values - mean - centered[:, None] * slope[None, :]
+    rms = np.sqrt(np.mean(np.square(residual), axis=0)) * 1000.0
+    rms[~finite_pixels] = np.nan
+    return rms
+
+
+def _quality_reason(code: str, severity: str, message: str, **details: Any) -> dict[str, Any]:
+    return {"code": code, "severity": severity, "message": message, **details}
+
+
+def _normalize_quality_mode(value: Any, field: str) -> str:
+    mode = str(value or "").strip().lower()
+    if mode not in MODE_QUALITY_MODES:
+        raise WorkerError(
+            "MINTPY_QUALITY_MODE_INVALID",
+            f"{field} 必须是 no/pyaps/opera/gacos/height_correlation，当前为: {value!r}",
+            {"field": field, "value": value},
+        )
+    return mode
+
+
+def _read_quality_mode_attrs(path: Path) -> dict[str, str]:
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        return {
+            "timeseries": str(f.attrs.get("EOSTAGE_TROPO", "")).strip().lower(),
+            "velocity": str(f.attrs.get("EOSTAGE_TROPO", "")).strip().lower(),
+        }
+
+
+def _seal_mode_quality_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
+    sealed = dict(verdict)
+    sealed.pop("verdict_id", None)
+    canonical = json.dumps(sealed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    sealed["verdict_id"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return sealed
+
+
+def _is_finite_quality_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
+    if verdict.get("contract_version") != MODE_QUALITY_CONTRACT_VERSION or verdict.get("schema_version") != MODE_QUALITY_CONTRACT_VERSION:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_UNSUPPORTED", "不支持的质量门禁契约版本。")
+    if verdict.get("base_mode") not in MODE_QUALITY_CONTRACT_MODES or verdict.get("corrected_mode") not in MODE_QUALITY_CONTRACT_MODES:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 base_mode/corrected_mode 非法。")
+    if verdict.get("status") not in {"PASS", "RISK", "FAIL"}:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 status 非法。")
+    verdict_id = str(verdict.get("verdict_id") or "")
+    if len(verdict_id) != 64 or any(ch not in "0123456789abcdef" for ch in verdict_id):
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁缺少有效 verdict_id。")
+    unsealed = dict(verdict)
+    unsealed.pop("verdict_id", None)
+    canonical = json.dumps(unsealed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if hashlib.sha256(canonical.encode("utf-8")).hexdigest() != verdict_id:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 verdict_id 内容校验失败。")
+    if verdict.get("mode") != verdict.get("corrected_mode") or verdict.get("comparison_scope") != "no_vs_corrected_mintpy_products":
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 mode/comparison_scope 契约不完整。")
+    provenance = verdict.get("provenance")
+    if not isinstance(provenance, dict) or provenance.get("base_mode") != verdict.get("base_mode") or provenance.get("corrected_mode") != verdict.get("corrected_mode"):
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁缺少一致的 mode provenance。")
+    if verdict.get("status") == "PASS":
+        if verdict.get("base_mode") != "no" or verdict.get("reasons"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 必须使用 no 基线且无风险原因。")
+        inputs = verdict.get("inputs") or {}
+        required_inputs = (
+            "no_timeseries",
+            "no_velocity",
+            "corrected_timeseries",
+            "corrected_velocity",
+            "geometry",
+            "temporal_coherence",
+            "mask",
+            "signal_mask",
+        )
+        if any(not str(inputs.get(key) or "").strip() for key in required_inputs):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 缺少完整输入或 signal_mask。")
+        if provenance.get("signal_mask") != inputs.get("signal_mask"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 signal_mask provenance 不一致。")
+        if provenance.get("base_observed_modes") != ["no"]:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的基线产物来源不是 no。")
+        if provenance.get("base_timeseries_mode") != "no" or provenance.get("base_velocity_mode") != "no":
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的基线文件来源不是 no。")
+        if verdict.get("corrected_mode") != "no":
+            if provenance.get("corrected_observed_modes") != [verdict.get("corrected_mode")]:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正产物来源与模式不一致。")
+            if provenance.get("corrected_timeseries_mode") != verdict.get("corrected_mode") or provenance.get("corrected_velocity_mode") != verdict.get("corrected_mode"):
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正时间序列与速度文件来源不完整。")
+            if provenance.get("corrected_inputs_distinct") is not True:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正输入与基线相同。")
+            if inputs["no_timeseries"] == inputs["corrected_timeseries"] or inputs["no_velocity"] == inputs["corrected_velocity"]:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正模式输入不能与基线相同。")
+        elif provenance.get("corrected_observed_modes") != ["no"]:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 no 校正产物带有其他来源。")
+        elif provenance.get("corrected_timeseries_mode") != "no" or provenance.get("corrected_velocity_mode") != "no":
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 no 校正文件带有其他来源。")
+
+        metrics = verdict.get("metrics") or {}
+        thresholds = verdict.get("thresholds") or {}
+        required_thresholds = (
+            "minimum_stable_pixels",
+            "stable_rms_warn_ratio",
+            "dem_correlation_min_magnitude_increase",
+            "dem_correlation_min_abs",
+            "retention_min",
+            "retention_max",
+            "high_signal_min_pixels",
+            "high_signal_field_correlation_min",
+        )
+        if any(not _is_finite_quality_number(thresholds.get(key)) for key in required_thresholds):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 缺少完整阈值契约。")
+
+        def number(value: Any) -> float:
+            if not _is_finite_quality_number(value):
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 包含缺失或非有限指标。")
+            return float(value)
+
+        def count(value: Any) -> int:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 包含非法样本计数。")
+            return value
+
+        def ordered_quantile(values: dict[str, Any]) -> tuple[float, float, float]:
+            p05 = number(values.get("p05"))
+            p50 = number(values.get("p50"))
+            p95 = number(values.get("p95"))
+            if not (p05 <= p50 <= p95):
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的分位数缺失或无序。")
+            return p05, p50, p95
+
+        stable = metrics.get("stable_rms") or {}
+        if int(stable.get("pixel_count") or 0) < int(thresholds["minimum_stable_pixels"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的稳定区样本不足。")
+        if number(stable.get("median_ratio")) > float(thresholds["stable_rms_warn_ratio"]) or number(stable.get("p95_ratio")) > float(thresholds["stable_rms_warn_ratio"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的稳定区 RMS 指标超限。")
+
+        dem = metrics.get("dem_correlation") or {}
+        dem_no = number(dem.get("no"))
+        dem_corr = number(dem.get("corrected"))
+        dem_delta = number(dem.get("magnitude_delta"))
+        expected_dem_delta = abs(dem_corr) - abs(dem_no)
+        if abs(dem_delta - expected_dem_delta) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM magnitude_delta 与绝对相关变化不一致。")
+        dem_signed_delta = number(dem.get("signed_delta"))
+        dem_absolute_change = number(dem.get("absolute_change"))
+        if abs(dem_signed_delta - (dem_corr - dem_no)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM signed_delta 与相关变化不一致。")
+        if abs(dem_absolute_change - abs(dem_delta)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM absolute_change 与 magnitude_delta 不一致。")
+        if abs(dem_no) > 1.0 or abs(dem_corr) > 1.0:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM 相关指标非法。")
+        if dem_delta >= float(thresholds["dem_correlation_min_magnitude_increase"]) and abs(dem_corr) >= float(thresholds["dem_correlation_min_abs"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM 绝对相关风险超限。")
+
+        valid = metrics.get("valid_pixels") or {}
+        no_count = count(valid.get("no"))
+        corrected_count = count(valid.get("corrected"))
+        paired_count = count(valid.get("paired"))
+        valid_ratio = number(valid.get("retention_ratio"))
+        if no_count <= 0 or corrected_count <= 0 or paired_count <= 0 or paired_count > min(no_count, corrected_count):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的有效像元计数不合理。")
+        if abs(valid_ratio - (corrected_count / no_count)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 retention_ratio 与实际有效像元计数不一致。")
+        if valid_ratio < float(thresholds["retention_min"]) or valid_ratio > float(thresholds["retention_max"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的有效像元保留指标超限。")
+
+        signal = metrics.get("high_signal_retention") or {}
+        if signal.get("verification_status") != "VERIFIED" or signal.get("method") != "provided_fault_or_high_signal_mask":
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 未完成 fault/high-signal 掩膜验证。")
+        if signal.get("mask_path") != inputs.get("signal_mask"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号掩膜路径不一致。")
+        signal_paired_count = count(signal.get("paired_pixel_count"))
+        signal_count = count(signal.get("pixel_count"))
+        if signal_paired_count != paired_count or signal_count > paired_count:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号计数与 paired mask 不一致。")
+        if signal_paired_count < int(thresholds["high_signal_min_pixels"]) or signal_count < int(thresholds["high_signal_min_pixels"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号实际样本不足。")
+        signal_ratio = number(signal.get("retention_ratio"))
+        signal_no_median = number(signal.get("no_median_abs_mm_yr"))
+        signal_corrected_median = number(signal.get("corrected_median_abs_mm_yr"))
+        if signal_no_median <= 0 or abs(signal_ratio - (signal_corrected_median / signal_no_median)) > 1e-5:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号保留率与实际掩膜统计不一致。")
+        field_corr = number(signal.get("field_correlation"))
+        if signal_ratio < float(thresholds["retention_min"]) or signal_ratio > float(thresholds["retention_max"]) or field_corr < float(thresholds["high_signal_field_correlation_min"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号指标超限。")
+
+        temporal = metrics.get("temporal_coherence") or {}
+        velocity = metrics.get("velocity") or {}
+        if temporal.get("mask") != "shared_finite_paired_velocity_mask" or velocity.get("mask") != "shared_finite_paired_velocity_mask":
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 quantile mask 契约不正确。")
+        ordered_quantile(temporal)
+        if count(temporal.get("count")) != paired_count or count(temporal.get("pixel_count")) != paired_count or count(velocity.get("pixel_count")) != paired_count:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 temporalCoherence/velocity paired count 不一致。")
+        for side in ("no", "corrected"):
+            side_velocity = velocity.get(side) or {}
+            for quantile in ("signed_mm_yr", "abs_mm_yr"):
+                quantile_values = side_velocity.get(quantile) or {}
+                ordered_quantile(quantile_values)
+                if count(quantile_values.get("count")) != paired_count:
+                    raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 velocity quantile count 不一致。")
+
+
+def _quality_provenance(
+    base_mode: str,
+    corrected_mode: str,
+    base_observed_modes: list[str] | None = None,
+    corrected_observed_modes: list[str] | None = None,
+    corrected_inputs_distinct: bool = False,
+    signal_mask: str | None = None,
+    base_timeseries_mode: str = "",
+    base_velocity_mode: str = "",
+    corrected_timeseries_mode: str = "",
+    corrected_velocity_mode: str = "",
+) -> dict[str, Any]:
+    return {
+        "base_mode": base_mode,
+        "corrected_mode": corrected_mode,
+        "base_observed_modes": base_observed_modes or [],
+        "corrected_observed_modes": corrected_observed_modes or [],
+        "corrected_inputs_distinct": bool(corrected_inputs_distinct),
+        "signal_mask": signal_mask,
+        "base_timeseries_mode": base_timeseries_mode,
+        "base_velocity_mode": base_velocity_mode,
+        "corrected_timeseries_mode": corrected_timeseries_mode,
+        "corrected_velocity_mode": corrected_velocity_mode,
+    }
+
+
+def _failed_mode_quality_verdict(
+    base_mode: str,
+    corrected_mode: str,
+    code: str,
+    message: str,
+    **details: Any,
+) -> dict[str, Any]:
+    return _seal_mode_quality_verdict(
+        {
+            "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+            "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+            "base_mode": base_mode,
+            "corrected_mode": corrected_mode,
+            "mode": corrected_mode,
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": "FAIL",
+            "verdict_id": "",
+            "provenance": _quality_provenance(base_mode, corrected_mode),
+            "reasons": [_quality_reason(code, "FAIL", message, **details)],
+            "metrics": {},
+            "thresholds": MODE_QUALITY_THRESHOLDS,
+            "inputs": {},
+        }
+    )
+
+
+def _validate_mode_contract(cfg: dict[str, Any]) -> tuple[str, str]:
+    for field in ("base_mode", "corrected_mode"):
+        if not str(cfg.get(field) or "").strip():
+            raise WorkerError("MINTPY_QUALITY_MODE_MISSING", f"质量比较缺少必需模式: {field}", {"field": field})
+    base_mode = _normalize_quality_mode(cfg.get("base_mode"), "base_mode")
+    corrected_mode = _normalize_quality_mode(cfg.get("corrected_mode"), "corrected_mode")
+    return base_mode, corrected_mode
+
+
+def classify_mode_quality(
+    metrics: dict[str, Any],
+    base_mode: str,
+    corrected_mode: str,
+    thresholds: dict[str, float] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Classify already-computed metrics using explicit, inspectable rules."""
+    base_mode = _normalize_quality_mode(base_mode, "base_mode")
+    corrected_mode = _normalize_quality_mode(corrected_mode, "corrected_mode")
+    th = {**MODE_QUALITY_THRESHOLDS, **(thresholds or {})}
+    reasons: list[dict[str, Any]] = []
+    has_fail = False
+
+    def add(severity: str, code: str, message: str, **details: Any) -> None:
+        nonlocal has_fail
+        has_fail = has_fail or severity == "FAIL"
+        reasons.append(_quality_reason(code, severity, message, **details))
+
+    if base_mode != "no":
+        add(
+            "FAIL",
+            "INVALID_BASE_MODE",
+            f"质量比较基线必须为 no，当前为 {base_mode}；已校正基线不能冒充未改正基线。",
+            base_mode=base_mode,
+        )
+    if corrected_mode != "no" and corrected_mode == base_mode:
+        add(
+            "FAIL",
+            "CORRECTED_MODE_NOT_DISTINCT",
+            f"校正模式 {corrected_mode} 与基线模式相同，禁止把基线冒充校正模式。",
+            base_mode=base_mode,
+            corrected_mode=corrected_mode,
+        )
+
+    stable = metrics.get("stable_rms") or {}
+    stable_count = int(stable.get("pixel_count") or 0)
+    if stable_count < int(th["minimum_stable_pixels"]):
+        add(
+            "RISK",
+            "STABLE_REGION_INSUFFICIENT",
+            f"稳定区域有效像元不足（{stable_count}），无法可靠评估残差 RMS。",
+            pixel_count=stable_count,
+            minimum_required=int(th["minimum_stable_pixels"]),
+        )
+    else:
+        median_ratio = stable.get("median_ratio")
+        p95_ratio = stable.get("p95_ratio")
+        if median_ratio is not None and float(median_ratio) >= float(th["stable_rms_fail_median_ratio"]):
+            add(
+                "FAIL",
+                "STABLE_RMS_SEVERE_DEGRADATION",
+                f"稳定区域 RMS 中位数严重恶化至未改正的 {float(median_ratio):.2f} 倍。",
+                ratio=float(median_ratio),
+            )
+        elif median_ratio is not None and float(median_ratio) > float(th["stable_rms_warn_ratio"]):
+            add(
+                "RISK",
+                "STABLE_RMS_MEDIAN_WORSE",
+                f"稳定区域 RMS 中位数恶化超过 10%（{float(median_ratio):.3f} 倍）。",
+                ratio=float(median_ratio),
+            )
+        if p95_ratio is not None and float(p95_ratio) >= float(th["stable_rms_fail_p95_ratio"]):
+            add(
+                "FAIL",
+                "STABLE_RMS_P95_SEVERE_DEGRADATION",
+                f"稳定区域 RMS P95 严重恶化至未改正的 {float(p95_ratio):.2f} 倍。",
+                ratio=float(p95_ratio),
+            )
+        elif p95_ratio is not None and float(p95_ratio) > float(th["stable_rms_warn_ratio"]):
+            add(
+                "RISK",
+                "STABLE_RMS_P95_WORSE",
+                f"稳定区域 RMS P95 恶化超过 10%（{float(p95_ratio):.3f} 倍）。",
+                ratio=float(p95_ratio),
+            )
+
+    dem = metrics.get("dem_correlation") or {}
+    dem_no = dem.get("no")
+    dem_corr = dem.get("corrected")
+    if dem_no is None or dem_corr is None:
+        add("RISK", "DEM_CORRELATION_UNAVAILABLE", "缺少有效 DEM/速度样本，无法确认高程相关误差变化。")
+    else:
+        magnitude_delta = dem.get("magnitude_delta")
+        abs_corr = abs(float(dem_corr))
+        if magnitude_delta is None:
+            add("RISK", "DEM_CORRELATION_CHANGE_UNAVAILABLE", "无法计算 DEM 绝对相关变化。")
+        elif float(magnitude_delta) >= float(th["dem_correlation_fail_magnitude_increase"]) and abs_corr >= float(th["dem_correlation_fail_abs"]):
+            add(
+                "FAIL",
+                "DEM_CORRELATION_SEVERE_INCREASE",
+                f"DEM 绝对相关显著升高（Δ|r|={float(magnitude_delta):.3f}，改正后 |r|={abs_corr:.3f}）。",
+                magnitude_delta=float(magnitude_delta),
+                corrected_abs=abs_corr,
+            )
+        elif float(magnitude_delta) >= float(th["dem_correlation_min_magnitude_increase"]) and abs_corr >= float(th["dem_correlation_min_abs"]):
+            add(
+                "RISK",
+                "DEM_CORRELATION_INCREASE",
+                f"DEM 绝对相关显著升高（Δ|r|={float(magnitude_delta):.3f}，改正后 |r|={abs_corr:.3f}）。",
+                magnitude_delta=float(magnitude_delta),
+                corrected_abs=abs_corr,
+            )
+
+    valid = metrics.get("valid_pixels") or {}
+    valid_ratio = valid.get("retention_ratio")
+    if valid_ratio is None:
+        add("RISK", "VALID_PIXEL_RETENTION_UNAVAILABLE", "无法计算有效像元保留率。")
+    else:
+        ratio = float(valid_ratio)
+        if ratio < float(th["retention_fail_min"]) or ratio > float(th["retention_fail_max"]):
+            add("FAIL", "VALID_PIXEL_SIGNAL_SEVERE_CHANGE", f"有效像元保留率严重异常（{ratio:.1%}）。", ratio=ratio)
+        elif ratio < float(th["retention_min"]) or ratio > float(th["retention_max"]):
+            add("RISK", "VALID_PIXEL_RETENTION_OUT_OF_RANGE", f"有效像元保留率超出 80–120%（{ratio:.1%}）。", ratio=ratio)
+
+    signal = metrics.get("high_signal_retention") or {}
+    signal_count = int(signal.get("pixel_count") or 0)
+    paired_count = int(signal.get("paired_pixel_count") or 0)
+    if signal.get("verification_status") == "UNVERIFIED" or str(signal.get("method") or "") == "mask_required":
+        add("RISK", "SIGNAL_RETENTION_UNVERIFIED", "未提供 fault/high-signal 掩膜，信号保留未验证，不能判定为 PASS。")
+    elif paired_count < int(th["high_signal_min_pixels"]):
+        add(
+            "RISK",
+            "HIGH_SIGNAL_PAIRED_SAMPLE_INSUFFICIENT",
+            f"高速信号 paired 样本不足（{paired_count}），无法可靠评估保留率。",
+            pixel_count=paired_count,
+            minimum_required=int(th["high_signal_min_pixels"]),
+        )
+    elif signal_count < int(th["high_signal_min_pixels"]):
+        add(
+            "RISK",
+            "HIGH_SIGNAL_SAMPLE_INSUFFICIENT",
+            f"高速信号掩膜内有效像元不足（{signal_count}），无法可靠评估保留率。",
+            pixel_count=signal_count,
+            minimum_required=int(th["high_signal_min_pixels"]),
+        )
+    else:
+        signal_ratio = signal.get("retention_ratio")
+        if signal_ratio is None:
+            add("RISK", "HIGH_SIGNAL_RETENTION_UNAVAILABLE", "高速信号保留率无法计算。")
+        else:
+            ratio = float(signal_ratio)
+            if ratio < float(th["retention_fail_min"]) or ratio > float(th["retention_fail_max"]):
+                add("FAIL", "HIGH_SIGNAL_SEVERE_CHANGE", f"高速信号保留率严重异常（{ratio:.1%}）。", ratio=ratio)
+            elif ratio < float(th["retention_min"]) or ratio > float(th["retention_max"]):
+                add("RISK", "HIGH_SIGNAL_RETENTION_OUT_OF_RANGE", f"高速信号保留率超出 80–120%（{ratio:.1%}）。", ratio=ratio)
+        field_corr = signal.get("field_correlation")
+        if field_corr is None:
+            add("RISK", "HIGH_SIGNAL_FIELD_CORRELATION_UNAVAILABLE", "高速信号空间场相关无法计算，信号保留未验证。")
+        elif float(field_corr) < float(th["high_signal_field_correlation_min"]):
+            add(
+                "RISK",
+                "HIGH_SIGNAL_FIELD_DECORRELATED",
+                f"高速信号空间场相关过低（r={float(field_corr):.3f}）。",
+                correlation=float(field_corr),
+            )
+
+    return ("FAIL" if has_fail else ("RISK" if reasons else "PASS"), reasons)
+
+
+def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Compare no/corrected MintPy time series and velocity on shared masks."""
+    import h5py
+    import numpy as np
+
+    required = (
+        "base_mode",
+        "corrected_mode",
+        "no_timeseries",
+        "no_velocity",
+        "corrected_timeseries",
+        "corrected_velocity",
+        "geometry",
+        "temporal_coherence",
+    )
+    for key in required:
+        if not str(cfg.get(key) or "").strip():
+            raise WorkerError("MINTPY_QUALITY_INPUT_MISSING", f"质量比较缺少输入: {key}", {"field": key})
+    no_ts_path = Path(cfg["no_timeseries"])
+    no_vel_path = Path(cfg["no_velocity"])
+    corr_ts_path = Path(cfg["corrected_timeseries"])
+    corr_vel_path = Path(cfg["corrected_velocity"])
+    geom_path = Path(cfg["geometry"])
+    tcoh_path = Path(cfg["temporal_coherence"])
+    for path in (no_ts_path, no_vel_path, corr_ts_path, corr_vel_path, geom_path, tcoh_path):
+        if not path.is_file():
+            raise WorkerError("MINTPY_QUALITY_INPUT_MISSING", f"质量比较输入文件不存在: {path}", {"path": str(path)})
+
+    thresholds = {**MODE_QUALITY_THRESHOLDS, **{k: float(v) for k, v in (cfg.get("thresholds") or {}).items()}}
+    base_mode, corrected_mode = _validate_mode_contract(cfg)
+    if base_mode != "no":
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "INVALID_BASE_MODE",
+            f"质量比较基线必须为 no，当前为 {base_mode}；已校正基线不能冒充未改正基线。",
+        )
+    same_inputs = no_ts_path.resolve() == corr_ts_path.resolve() and no_vel_path.resolve() == corr_vel_path.resolve()
+    if corrected_mode != "no" and same_inputs:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "CORRECTED_MODE_INPUT_MISMATCH",
+            f"校正模式 {corrected_mode} 使用了与未改正基线相同的输入，禁止把基线冒充校正模式。",
+        )
+    no_attrs = _read_quality_mode_attrs(no_ts_path)
+    no_vel_attrs = _read_quality_mode_attrs(no_vel_path)
+    corr_attrs = _read_quality_mode_attrs(corr_ts_path)
+    corr_vel_attrs = _read_quality_mode_attrs(corr_vel_path)
+    no_attr_modes = {v for v in (*no_attrs.values(), *no_vel_attrs.values()) if v}
+    corr_attr_modes = {v for v in (*corr_attrs.values(), *corr_vel_attrs.values()) if v}
+    if no_attrs.get("timeseries") != "no" or no_vel_attrs.get("velocity") != "no":
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "BASE_MODE_PROVENANCE_MISSING",
+            "未改正基线时间序列与速度文件必须同时标注 EOSTAGE_TROPO=no。",
+            observed_modes=sorted(no_attr_modes),
+            timeseries_mode=no_attrs.get("timeseries"),
+            velocity_mode=no_vel_attrs.get("velocity"),
+        )
+    if no_attr_modes != {"no"}:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "BASE_MODE_PROVENANCE_MISMATCH",
+            "未改正基线文件带有非 no 的改正来源标记。",
+            observed_modes=sorted(no_attr_modes),
+        )
+    if corrected_mode == "no":
+        if corr_attrs.get("timeseries") != "no" or corr_vel_attrs.get("velocity") != "no":
+            return _failed_mode_quality_verdict(
+                base_mode,
+                corrected_mode,
+                "CORRECTED_MODE_PROVENANCE_MISSING" if not corr_attr_modes else "CORRECTED_MODE_PROVENANCE_MISMATCH",
+                "no 改正产物必须同时标注 EOSTAGE_TROPO=no。",
+                observed_modes=sorted(corr_attr_modes),
+                timeseries_mode=corr_attrs.get("timeseries"),
+                velocity_mode=corr_vel_attrs.get("velocity"),
+            )
+        if corr_attr_modes and corr_attr_modes != {"no"}:
+            return _failed_mode_quality_verdict(
+                base_mode,
+                corrected_mode,
+                "CORRECTED_MODE_PROVENANCE_MISMATCH",
+                "改正模式为 no，但改正产物带有其他对流层改正来源标记。",
+                observed_modes=sorted(corr_attr_modes),
+            )
+    elif corr_attr_modes != {corrected_mode} or corr_attrs.get("timeseries") != corrected_mode or corr_vel_attrs.get("velocity") != corrected_mode:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "CORRECTED_MODE_PROVENANCE_MISMATCH",
+            f"校正模式 {corrected_mode} 必须在改正时间序列与速度文件中同时存在且一致。",
+            observed_modes=sorted(corr_attr_modes),
+            timeseries_mode=corr_attrs.get("timeseries"),
+            velocity_mode=corr_vel_attrs.get("velocity"),
+        )
+
+    with h5py.File(no_ts_path, "r") as f:
+        dates = [attr_to_str(d) for d in f["date"][:]]
+    with h5py.File(corr_ts_path, "r") as f:
+        corr_dates = [attr_to_str(d) for d in f["date"][:]]
+    if dates != corr_dates:
+        raise WorkerError("MINTPY_QUALITY_DATE_MISMATCH", "未改正与改正后时间序列历元不一致。", {"no": dates, "corrected": corr_dates})
+
+    no_vel, _ = _read_quality_dataset(no_vel_path, ("velocity",))
+    corr_vel, _ = _read_quality_dataset(corr_vel_path, ("velocity",))
+    tcoh, _ = _read_quality_dataset(tcoh_path, ("temporalCoherence",))
+    dem, _ = _read_quality_dataset(geom_path, ("height",))
+    if no_vel.ndim != 2 or corr_vel.shape != no_vel.shape or tcoh.shape != no_vel.shape or dem.shape != no_vel.shape:
+        raise WorkerError(
+            "MINTPY_QUALITY_SHAPE_MISMATCH",
+            "质量比较要求速度、DEM 与时序相干性严格同网格。",
+            {
+                "no_velocity_shape": list(no_vel.shape),
+                "corrected_velocity_shape": list(corr_vel.shape),
+                "temporal_coherence_shape": list(tcoh.shape),
+                "geometry_shape": list(dem.shape),
+            },
+        )
+    no_vel_mm = np.asarray(no_vel, dtype=np.float64) * 1000.0
+    corr_vel_mm = np.asarray(corr_vel, dtype=np.float64) * 1000.0
+
+    mask_path_raw = str(cfg.get("mask") or "").strip()
+    if mask_path_raw:
+        mask_arr, _ = _read_quality_dataset(Path(mask_path_raw), ("mask", "temporalCoherence"))
+        common_mask = np.asarray(mask_arr, dtype=bool)
+    else:
+        common_mask = np.isfinite(tcoh) & (tcoh >= float(cfg.get("temporal_coherence_threshold", 0.7)))
+    if common_mask.shape != no_vel.shape:
+        raise WorkerError("MINTPY_QUALITY_SHAPE_MISMATCH", "质量比较掩膜与速度场尺寸不一致。")
+
+    stable_mask = (
+        common_mask
+        & np.isfinite(no_vel_mm)
+        & np.isfinite(corr_vel_mm)
+        & np.isfinite(tcoh)
+        & (tcoh >= float(thresholds["stable_coherence_min"]))
+        & (np.abs(no_vel_mm) <= float(thresholds["stable_velocity_max_mm_yr"]))
+    )
+    no_stable_rms = _stable_residual_rms_mm(no_ts_path, stable_mask, dates)
+    corr_stable_rms = _stable_residual_rms_mm(corr_ts_path, stable_mask, dates)
+    paired_stable = np.isfinite(no_stable_rms) & np.isfinite(corr_stable_rms)
+    no_stable_rms = no_stable_rms[paired_stable]
+    corr_stable_rms = corr_stable_rms[paired_stable]
+    common_count = int(no_stable_rms.size)
+    if common_count:
+        no_median = float(np.median(no_stable_rms))
+        corr_median = float(np.median(corr_stable_rms))
+        no_p95 = float(np.percentile(no_stable_rms, 95.0))
+        corr_p95 = float(np.percentile(corr_stable_rms, 95.0))
+    else:
+        no_median = corr_median = no_p95 = corr_p95 = None
+
+    valid_no = common_mask & np.isfinite(no_vel_mm)
+    valid_corr = common_mask & np.isfinite(corr_vel_mm)
+    paired = valid_no & valid_corr & np.isfinite(tcoh)
+    no_count = int(np.sum(valid_no))
+    corr_count = int(np.sum(valid_corr))
+
+    dem_no_corr = _pearson_xy(no_vel_mm[paired], dem[paired])
+    dem_corr_corr = _pearson_xy(corr_vel_mm[paired], dem[paired])
+    dem_signed_delta = None if dem_no_corr is None or dem_corr_corr is None else float(dem_corr_corr - dem_no_corr)
+    dem_magnitude_delta = (
+        None
+        if dem_no_corr is None or dem_corr_corr is None
+        else float(abs(dem_corr_corr) - abs(dem_no_corr))
+    )
+
+    signal_mask_raw = str(cfg.get("signal_mask") or cfg.get("fault_mask") or "").strip()
+    signal_mask = None
+    if signal_mask_raw:
+        signal_mask, _ = _read_quality_dataset(Path(signal_mask_raw), ("mask", "fault_mask", "high_signal"))
+        signal_mask = np.asarray(signal_mask, dtype=bool)
+        if signal_mask.shape != no_vel.shape:
+            raise WorkerError("MINTPY_QUALITY_SHAPE_MISMATCH", "fault/high-signal 掩膜与速度场尺寸不一致。")
+
+    high_signal: dict[str, Any] = {
+        "method": "mask_required",
+        "verification_status": "UNVERIFIED",
+        "mask_path": signal_mask_raw or None,
+        "paired_pixel_count": int(np.sum(paired)),
+        "pixel_count": 0,
+        "no_median_abs_mm_yr": None,
+        "corrected_median_abs_mm_yr": None,
+        "retention_ratio": None,
+        "field_correlation": None,
+    }
+    if signal_mask is None:
+        pass
+    elif int(np.sum(paired)) < int(thresholds["high_signal_min_pixels"]):
+        high_signal["verification_status"] = "INSUFFICIENT_PAIRED_SAMPLE"
+    else:
+        high_mask = signal_mask & paired
+        high_count = int(np.sum(high_mask))
+        high_signal["method"] = "provided_fault_or_high_signal_mask"
+        high_signal["pixel_count"] = high_count
+        if high_count < int(thresholds["high_signal_min_pixels"]):
+            high_signal["verification_status"] = "INSUFFICIENT_MASK_SAMPLE"
+        else:
+            high_no = np.abs(no_vel_mm[high_mask])
+            high_corr = np.abs(corr_vel_mm[high_mask])
+            no_high_median = float(np.median(high_no)) if high_no.size else None
+            corr_high_median = float(np.median(high_corr)) if high_corr.size else None
+            retention = None
+            if no_high_median is not None and no_high_median > 1e-9 and corr_high_median is not None:
+                retention = float(corr_high_median / no_high_median)
+            field_correlation = _pearson_xy(no_vel_mm[high_mask], corr_vel_mm[high_mask])
+            high_signal.update(
+                {
+                    "verification_status": "VERIFIED" if retention is not None and field_correlation is not None else "INCOMPLETE",
+                    "no_median_abs_mm_yr": round(no_high_median, 6) if no_high_median is not None else None,
+                    "corrected_median_abs_mm_yr": round(corr_high_median, 6) if corr_high_median is not None else None,
+                    "retention_ratio": round(retention, 6) if retention is not None else None,
+                    "field_correlation": round(field_correlation, 6) if field_correlation is not None else None,
+                }
+            )
+
+    def velocity_summary(values: Any, mask: Any) -> dict[str, Any]:
+        signed = _quality_quantiles(values[mask])
+        absolute = _quality_quantiles(np.abs(values[mask]))
+        return {
+            "signed_mm_yr": signed,
+            "abs_mm_yr": absolute,
+            "p05_mm_yr": signed["p05"],
+            "p50_mm_yr": signed["p50"],
+            "p95_mm_yr": signed["p95"],
+            "abs_p50_mm_yr": absolute["p50"],
+            "abs_p95_mm_yr": absolute["p95"],
+        }
+
+    stable_floor = max(float(thresholds["stable_rms_zero_floor_mm"]), 1e-9)
+    metrics: dict[str, Any] = {
+        "stable_rms": {
+            "pixel_count": common_count,
+            "definition": "temporal coherence >= 0.8 and abs(no velocity) <= 1 mm/yr; per-pixel linear detrended RMS",
+            "no_median_mm": round(no_median, 6) if no_median is not None else None,
+            "corrected_median_mm": round(corr_median, 6) if corr_median is not None else None,
+            "no_p95_mm": round(no_p95, 6) if no_p95 is not None else None,
+            "corrected_p95_mm": round(corr_p95, 6) if corr_p95 is not None else None,
+            "median_ratio": round(corr_median / max(no_median, stable_floor), 6) if no_median is not None and corr_median is not None else None,
+            "p95_ratio": round(corr_p95 / max(no_p95, stable_floor), 6) if no_p95 is not None and corr_p95 is not None else None,
+        },
+        "dem_correlation": {
+            "method": "pearson_velocity_vs_height_on_shared_paired_mask",
+            "pixel_count": int(np.sum(paired)),
+            "no": round(dem_no_corr, 6) if dem_no_corr is not None else None,
+            "corrected": round(dem_corr_corr, 6) if dem_corr_corr is not None else None,
+            "signed_delta": round(dem_signed_delta, 6) if dem_signed_delta is not None else None,
+            "magnitude_delta": round(dem_magnitude_delta, 6) if dem_magnitude_delta is not None else None,
+            "absolute_change": round(abs(dem_magnitude_delta), 6) if dem_magnitude_delta is not None else None,
+        },
+        "valid_pixels": {
+            "no": no_count,
+            "corrected": corr_count,
+            "paired": int(np.sum(paired)),
+            "retention_ratio": round(corr_count / no_count, 6) if no_count > 0 else None,
+        },
+        "high_signal_retention": high_signal,
+        "temporal_coherence": {
+            **_quality_quantiles(tcoh[paired]),
+            "mask": "shared_finite_paired_velocity_mask",
+            "pixel_count": int(np.sum(paired)),
+        },
+        "velocity": {
+            "mask": "shared_finite_paired_velocity_mask",
+            "pixel_count": int(np.sum(paired)),
+            "no": velocity_summary(no_vel_mm, paired),
+            "corrected": velocity_summary(corr_vel_mm, paired),
+        },
+    }
+    paired_count = int(np.sum(paired))
+    temporal_count = int(metrics["temporal_coherence"].get("count") or 0)
+    velocity_count = int(metrics["velocity"].get("pixel_count") or 0)
+    if temporal_count != paired_count or velocity_count != paired_count:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "QUALITY_MASK_COUNT_MISMATCH",
+            "temporalCoherence/velocity 的实际有限样本数与 paired mask 不一致。",
+            paired_pixel_count=paired_count,
+            temporal_coherence_count=temporal_count,
+            velocity_count=velocity_count,
+        )
+    status, reasons = classify_mode_quality(metrics, base_mode, corrected_mode, thresholds)
+    if status == "PASS" and not mask_path_raw:
+        status = "RISK"
+        reasons.append(_quality_reason("VALID_MASK_UNAVAILABLE", "RISK", "未提供显式有效像元掩膜，不能判定为 PASS。"))
+    return _seal_mode_quality_verdict(
+        {
+            "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+            "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+            "base_mode": base_mode,
+            "corrected_mode": corrected_mode,
+            "mode": corrected_mode,
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": status,
+            "reasons": reasons,
+            "provenance": _quality_provenance(
+                base_mode,
+                corrected_mode,
+                sorted(no_attr_modes),
+                sorted(corr_attr_modes),
+                not same_inputs,
+                signal_mask_raw or None,
+                no_attrs.get("timeseries", ""),
+                no_vel_attrs.get("velocity", ""),
+                corr_attrs.get("timeseries", ""),
+                corr_vel_attrs.get("velocity", ""),
+            ),
+            "metrics": metrics,
+            "thresholds": thresholds,
+            "inputs": {
+                "no_timeseries": str(no_ts_path),
+                "no_velocity": str(no_vel_path),
+                "corrected_timeseries": str(corr_ts_path),
+                "corrected_velocity": str(corr_vel_path),
+                "geometry": str(geom_path),
+                "temporal_coherence": str(tcoh_path),
+                "mask": mask_path_raw or None,
+                "signal_mask": signal_mask_raw or None,
+            },
+        }
+    )
+
+
+def persist_mode_quality_verdict(mintpy_dir: Path, verdict: dict[str, Any]) -> None:
+    validate_mode_quality_verdict(verdict)
+    target = mintpy_dir / ".eostage" / "mode_quality.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(verdict, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _h5_has_tropo_mode(path: Path, expected: str) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        return _read_quality_mode_attrs(path).get("timeseries") == expected
+    except Exception:
+        return False
+
+
+def resolve_no_quality_files(mintpy_dir: Path) -> tuple[Path | None, Path | None]:
+    # New runs always materialize a baseline with the same reference, deramp
+    # and topographic-residual settings as the corrected result.  Older
+    # products remain readable, but timeseries_base.h5 is accepted only when
+    # its own provenance explicitly says it is the uncorrected stack.
+    no_ts = next(
+        (
+            p
+            for p in (
+                mintpy_dir / NO_BASELINE_TIMESERIES,
+                mintpy_dir / NO_BASELINE_SOURCE,
+            )
+            if _h5_has_tropo_mode(p, "no")
+        ),
+        None,
+    )
+    if no_ts is None:
+        no_ts = next(
+            (
+                p
+                for p in (
+                    mintpy_dir / "timeseries_SET_ramp_demErr.h5",
+                    mintpy_dir / "timeseries_SET_ramp.h5",
+                    mintpy_dir / "timeseries_demErr.h5",
+                    mintpy_dir / "timeseries_ramp.h5",
+                    mintpy_dir / "timeseries.h5",
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+    if no_ts is None and _h5_has_tropo_mode(mintpy_dir / "timeseries_base.h5", "no"):
+        no_ts = mintpy_dir / "timeseries_base.h5"
+
+    generated_vel = mintpy_dir / NO_BASELINE_VELOCITY
+    if _h5_has_tropo_mode(generated_vel, "no"):
+        no_vel: Path | None = generated_vel
+    else:
+        legacy_vel = mintpy_dir / "velocity.h5"
+        no_vel = legacy_vel if legacy_vel.is_file() else None
+    return no_ts, no_vel
+
+
+def resolve_query_quality_modes(
+    mintpy_dir: Path,
+    timeseries_path: Path,
+    velocity_path: Path,
+    timeseries_attrs: dict[str, Any],
+    velocity_attrs: dict[str, Any],
+) -> tuple[str, str, str | None]:
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    marker_mode = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else ""
+    # The comparison baseline is always the preserved pre-troposphere stack,
+    # never the pipeline's corrected timeseries_base.h5.
+    base_mode = "no" if marker_mode in MODE_QUALITY_MODES else "unknown"
+    ts_mode = str(timeseries_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
+    vel_mode = str(velocity_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
+    is_derived_result = timeseries_path.name == "timeseries_corrected.h5" or velocity_path.name == "velocity_corrected.h5"
+    if is_derived_result:
+        if not ts_mode or not vel_mode:
+            return base_mode, "unknown", "CORRECTED_MODE_PROVENANCE_MISSING"
+        if ts_mode != vel_mode:
+            return base_mode, ts_mode, "CORRECTED_MODE_PROVENANCE_MISMATCH"
+        corrected_mode = ts_mode
+    else:
+        if ts_mode and vel_mode and ts_mode != vel_mode:
+            return base_mode, ts_mode, "CORRECTED_MODE_PROVENANCE_MISMATCH"
+        corrected_mode = ts_mode or vel_mode or marker_mode or "unknown"
+    if base_mode == "unknown":
+        return base_mode, corrected_mode, "BASE_MODE_PROVENANCE_MISSING"
+    if corrected_mode == "unknown":
+        return base_mode, corrected_mode, "CORRECTED_MODE_PROVENANCE_MISSING"
+    return base_mode, corrected_mode, None
+
+
+def _mode_quality_context_path(mintpy_dir: Path) -> Path:
+    return mintpy_dir / ".eostage" / MODE_QUALITY_CONTEXT_FILENAME
+
+
+def _quality_file_signature(path: Path) -> list[int] | None:
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    return [int(stat.st_size), int(stat.st_mtime_ns)]
+
+
+def persist_mode_quality_context(
+    mintpy_dir: Path,
+    verdict: dict[str, Any],
+    temporal_coherence_threshold: float,
+    signal_mask: Path | None,
+) -> None:
+    inputs = verdict.get("inputs") or {}
+    signatures = {
+        key: _quality_file_signature(Path(value))
+        for key, value in inputs.items()
+        if isinstance(value, str) and value.strip()
+    }
+    context = {
+        "schema_version": 1,
+        "base_mode": verdict.get("base_mode"),
+        "corrected_mode": verdict.get("corrected_mode"),
+        "temporal_coherence_threshold": float(temporal_coherence_threshold),
+        "signal_mask": str(signal_mask) if signal_mask else None,
+        "thresholds": verdict.get("thresholds") or {},
+        "inputs": inputs,
+        "file_signatures": signatures,
+    }
+    target = _mode_quality_context_path(mintpy_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def load_mode_quality_context(mintpy_dir: Path) -> dict[str, Any] | None:
+    path = _mode_quality_context_path(mintpy_dir)
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return value if isinstance(value, dict) and value.get("schema_version") == 1 else None
+
+
+def reusable_mode_quality_verdict(
+    mintpy_dir: Path,
+    corrected_timeseries: Path,
+    corrected_velocity: Path,
+) -> dict[str, Any] | None:
+    """Return the canonical verdict only while its exact products are active."""
+    canonical_path = mintpy_dir / ".eostage" / "mode_quality.json"
+    if not canonical_path.is_file():
+        return None
+    try:
+        verdict = json.loads(canonical_path.read_text(encoding="utf-8"))
+        validate_mode_quality_verdict(verdict)
+    except Exception:
+        return None
+    inputs = verdict.get("inputs") or {}
+    if not inputs.get("corrected_timeseries") or not inputs.get("corrected_velocity"):
+        return None
+    try:
+        same_products = (
+            Path(inputs["corrected_timeseries"]).resolve() == corrected_timeseries.resolve()
+            and Path(inputs["corrected_velocity"]).resolve() == corrected_velocity.resolve()
+        )
+    except Exception:
+        same_products = False
+    if not same_products:
+        return None
+    context = load_mode_quality_context(mintpy_dir)
+    if context is None:
+        # Legacy canonical verdicts predate the context sidecar.  Reuse them
+        # rather than silently reevaluating with a different default threshold.
+        return verdict
+    expected_signatures = context.get("file_signatures") or {}
+    for key, expected in expected_signatures.items():
+        value = inputs.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        if _quality_file_signature(Path(value)) != expected:
+            return None
+    return verdict
+
+
+def production_mode_quality(
+    mintpy_dir: Path,
+    corrected_timeseries: Path,
+    corrected_velocity: Path,
+    base_mode: str,
+    corrected_mode: str,
+    temporal_coherence_threshold: float = 0.7,
+    signal_mask: Path | None = None,
+) -> dict[str, Any]:
+    base_mode = _normalize_quality_mode(base_mode, "base_mode")
+    corrected_mode = _normalize_quality_mode(corrected_mode, "corrected_mode")
+    no_ts, no_vel = resolve_no_quality_files(mintpy_dir)
+    geom = locate_geometry_file(mintpy_dir)
+    tcoh = mintpy_dir / "temporalCoherence.h5"
+    mask = mintpy_dir / "derived" / "mask_temp_coh.h5"
+    if not mask.is_file():
+        mask = mintpy_dir / "maskTempCoh.h5"
+    missing = [name for name, path in (
+        ("no_timeseries", no_ts),
+        ("no_velocity", no_vel),
+        ("geometry", geom),
+        ("temporal_coherence", tcoh if tcoh.is_file() else None),
+    ) if path is None]
+    if missing:
+        verdict = _seal_mode_quality_verdict(
+            {
+                "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                "base_mode": base_mode,
+                "corrected_mode": corrected_mode,
+                "mode": corrected_mode,
+                "comparison_scope": "no_vs_corrected_mintpy_products",
+                "status": "RISK",
+                "reasons": [_quality_reason("QUALITY_COMPARISON_INPUT_MISSING", "RISK", "缺少未改正或辅助产物，无法完成质量比较。", missing=missing)],
+                "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
+                "metrics": {},
+                "thresholds": MODE_QUALITY_THRESHOLDS,
+                "inputs": {},
+            }
+        )
+        persist_mode_quality_verdict(mintpy_dir, verdict)
+        persist_mode_quality_context(mintpy_dir, verdict, temporal_coherence_threshold, signal_mask)
+        return verdict
+    try:
+        verdict = mode_quality(
+            {
+                "base_mode": base_mode,
+                "corrected_mode": corrected_mode,
+                "mode": corrected_mode,
+                "no_timeseries": str(no_ts),
+                "no_velocity": str(no_vel),
+                "corrected_timeseries": str(corrected_timeseries),
+                "corrected_velocity": str(corrected_velocity),
+                "geometry": str(geom),
+                "temporal_coherence": str(tcoh),
+                "mask": str(mask) if mask.is_file() else None,
+                "signal_mask": str(signal_mask) if signal_mask and signal_mask.is_file() else None,
+                "temporal_coherence_threshold": temporal_coherence_threshold,
+            }
+        )
+    except Exception as exc:
+        verdict = _seal_mode_quality_verdict(
+            {
+                "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                "base_mode": base_mode,
+                "corrected_mode": corrected_mode,
+                "mode": corrected_mode,
+                "comparison_scope": "no_vs_corrected_mintpy_products",
+                "status": "RISK",
+                "reasons": [
+                    _quality_reason(
+                        exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
+                        "RISK",
+                        exc.message if isinstance(exc, WorkerError) else str(exc),
+                        **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
+                    )
+                ],
+                "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
+                "metrics": {},
+                "thresholds": MODE_QUALITY_THRESHOLDS,
+                "inputs": {},
+            }
+        )
+    persist_mode_quality_verdict(mintpy_dir, verdict)
+    persist_mode_quality_context(mintpy_dir, verdict, temporal_coherence_threshold, signal_mask)
+    return verdict
+
+
+def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Apply reversible processing and materialize a matching true-no baseline."""
+    import copy
+
+    mintpy_dir = Path(cfg["mintpy_dir"])
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    if not marker_path.is_file():
+        raise WorkerError(
+            "MINTPY_BASE_MODE_PROVENANCE_MISSING",
+            "应用校正前缺少 .eostage_pipeline_tropo 来源标记，禁止回退为 no。",
+        )
+    pipeline_tropo = _normalize_quality_mode(marker_path.read_text(encoding="utf-8").strip(), "base_mode")
+    requested_mode = _normalize_quality_mode(cfg.get("troposphere") or "no", "corrected_mode")
+
+    corrected_cfg = copy.deepcopy(cfg)
+    corrected_cfg["_skip_quality"] = True
+    report = _mode_apply_corrections_core(corrected_cfg)
+
+    baseline_cfg = copy.deepcopy(cfg)
+    baseline_cfg.update(
+        {
+            "_quality_baseline": True,
+            "_skip_quality": True,
+            "troposphere": "no",
+            "reference_lalo": f"{report['reference_lat']},{report['reference_lon']}",
+            "reference_date": report["reference_date"],
+        }
+    )
+    _mode_apply_corrections_core(baseline_cfg)
+
+    signal_mask = Path(cfg["signal_mask"]) if str(cfg.get("signal_mask") or "").strip() else None
+    mode_quality_verdict = production_mode_quality(
+        mintpy_dir,
+        Path(report["timeseries_h5_path"]),
+        Path(report["velocity_h5_path"]),
+        "no",
+        requested_mode,
+        float(cfg.get("temporal_coherence_threshold", 0.7)),
+        signal_mask,
+    )
+    report["mode_quality"] = mode_quality_verdict
+    report["pipeline_tropo"] = pipeline_tropo
+    return report
+
+
+def _mode_apply_corrections_core(cfg: dict[str, Any]) -> dict[str, Any]:
+    import h5py
+    import numpy as np
+
+    mintpy_dir = Path(cfg["mintpy_dir"])
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    if not marker_path.is_file():
+        raise WorkerError(
+            "MINTPY_BASE_MODE_PROVENANCE_MISSING",
+            "应用校正前缺少 .eostage_pipeline_tropo 来源标记，禁止回退为 no。",
+        )
+    pipeline_tropo = _normalize_quality_mode(marker_path.read_text(encoding="utf-8").strip(), "base_mode")
+    quality_baseline = bool(cfg.get("_quality_baseline"))
+    tropo_mode = "no" if quality_baseline else _normalize_quality_mode(cfg.get("troposphere") or "no", "corrected_mode")
+    if quality_baseline:
+        base_path = mintpy_dir / NO_BASELINE_SOURCE
+        if not base_path.is_file():
+            base_path = mintpy_dir / "timeseries.h5"
+        output_dir = mintpy_dir / ".eostage"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ts_out_path = output_dir / "no_baseline_timeseries.h5"
+        vel_out_path = output_dir / "no_baseline_velocity.h5"
+        mask_out_path = output_dir / "no_baseline_mask.h5"
+    else:
+        base_path = mintpy_dir / "timeseries_base.h5"
+        if not base_path.is_file():
+            fallback = mintpy_dir / "timeseries.h5"
+            if fallback.is_file():
+                import shutil
+
+                tmp_base = mintpy_dir / ".timeseries_base.h5.tmp"
+                shutil.copy2(fallback, tmp_base)
+                os.replace(tmp_base, base_path)
+                _stamp_h5_tropo(base_path, pipeline_tropo)
+            else:
+                raise WorkerError("MINTPY_BASE_MISSING", "未找到 timeseries_base.h5，请先运行反演阶段 invert_network。")
+        output_dir = mintpy_dir / "derived"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ts_out_path = output_dir / "timeseries_corrected.h5"
+        vel_out_path = output_dir / "velocity_corrected.h5"
+        mask_out_path = output_dir / "mask_temp_coh.h5"
+    tmp_ts_out = output_dir / f".{ts_out_path.name}.{os.getpid()}.tmp"
+    tmp_vel_out = output_dir / f".{vel_out_path.name}.{os.getpid()}.tmp"
+    tmp_mask_out = output_dir / f".{mask_out_path.name}.{os.getpid()}.tmp"
+
+    deramp_mode = str(cfg.get("deramp") or "linear").lower()
+    if not quality_baseline and pipeline_tropo != tropo_mode and tropo_mode != "height_correlation":
+        raise WorkerError(
+            "INSAR_TROPO_MODE_MISMATCH",
+            f"当前反演基底已应用 {pipeline_tropo} 对流层改正，不能直接切换为 {tropo_mode}；请重新运行 MintPy 反演。",
+            {"pipeline_troposphere": pipeline_tropo, "requested_troposphere": tropo_mode},
+        )
+    tropo_already_applied = False if quality_baseline else pipeline_tropo == tropo_mode
+    topo_res_enabled = bool(cfg.get("topographic_residual", True))
+    temp_coh_thresh = float(cfg.get("temporal_coherence_threshold", 0.7))
+    memory_budget_mb = float(cfg.get("memory_budget_mb", 3072.0))
+    req_ref_lalo = cfg.get("reference_lalo")
+    req_ref_date = cfg.get("reference_date")
+
+    warnings: list[str] = []
+    if tropo_mode == "height_correlation":
+        warnings.append(
+            "高程相关大气改正（height_correlation）无法区分对流层分层延迟与真实地形相关形变；在高山峡谷滑坡或火山区域可能误削弱真实形变信号，建议与未改正视图对照。"
+        )
+
+    geom_path = locate_geometry_file(mintpy_dir)
+    tcoh_path = mintpy_dir / "temporalCoherence.h5"
+    signal_mask = Path(cfg["signal_mask"]) if str(cfg.get("signal_mask") or "").strip() else None
+
+    with h5py.File(base_path, "r") as f_base:
+        attrs = read_h5_attrs(f_base)
+        dates = [attr_to_str(d) for d in f_base["date"][:]]
+        bperp = np.array(f_base["bperp"][:], dtype=np.float64) if "bperp" in f_base else np.zeros(len(dates), dtype=np.float64)
+        ds_base = f_base["timeseries"]
+        n_dates, n_rows, n_cols = ds_base.shape
+
+        if tcoh_path.is_file():
+            with h5py.File(tcoh_path, "r") as f_coh:
+                temp_coh = np.array(f_coh["temporalCoherence"][:], dtype=np.float32)
+        else:
+            temp_coh = np.ones((n_rows, n_cols), dtype=np.float32)
+
+        dem_arr = None
+        if geom_path is not None and geom_path.is_file():
+            with h5py.File(geom_path, "r") as f_geom:
+                if "height" in f_geom:
+                    dem_arr = np.array(f_geom["height"][:], dtype=np.float32)
+        if tropo_mode == "height_correlation" and not tropo_already_applied and dem_arr is None:
+            raise WorkerError("MISSING_DEM_GEOMETRY", "开启高程相关大气改正需要 geometryGeo.h5 中的 height 图层")
+
+        valid_mask = np.isfinite(temp_coh) & (temp_coh >= temp_coh_thresh)
+
+        # Resolve reference pixel STRICTLY against base stack
+        if req_ref_lalo and str(req_ref_lalo).strip().lower() != "auto":
+            try:
+                parts = [float(p.strip()) for p in str(req_ref_lalo).split(",")]
+            except ValueError:
+                raise WorkerError("INVALID_REF_LALO", f"参考点坐标格式应为 'lat,lon'，当前为: {req_ref_lalo}")
+            if len(parts) != 2 or not all(math.isfinite(x) for x in parts):
+                raise WorkerError("INVALID_REF_LALO", f"参考点坐标格式应为 'lat,lon'，当前为: {req_ref_lalo}")
+            ref_y, ref_x, _, _ = lalo_to_row_col(parts[0], parts[1], attrs)
+            if not (0 <= ref_y < n_rows and 0 <= ref_x < n_cols):
+                raise WorkerError("REF_POINT_OUT_OF_BOUNDS", f"指定参考点 ({parts[0]}, {parts[1]}) 超出栅格边界")
+        else:
+            ref_y = int(attrs.get("REF_Y", n_rows // 2))
+            ref_x = int(attrs.get("REF_X", n_cols // 2))
+
+        ref_series_m = np.array(ds_base[:, ref_y, ref_x], dtype=np.float64)
+        if not np.all(np.isfinite(ref_series_m)):
+            raise WorkerError("REF_POINT_NODATA", f"参考点像元 ({ref_y}, {ref_x}) 包含 NaN/无效值，请另选高相干稳定像元")
+        ref_lat, ref_lon = row_col_to_lalo(ref_y, ref_x, attrs)
+
+        # Resolve reference date index
+        if req_ref_date and str(req_ref_date).strip().lower() != "auto":
+            ref_d_str = str(req_ref_date).strip()
+            if ref_d_str not in dates:
+                raise WorkerError("INVALID_REF_DATE", f"参考日期 {ref_d_str} 不在时间序列日期列表内")
+            ref_date_idx = dates.index(ref_d_str)
+        else:
+            existing_rd = str(attrs.get("REF_DATE", "")).strip()
+            ref_date_idx = dates.index(existing_rd) if existing_rd in dates else 0
+        ref_date_str = dates[ref_date_idx]
+
+        # Decide streaming mode based on memory budget
+        est_full_mb = (n_dates * n_rows * n_cols * 4.0 * 3.0) / (1024.0 * 1024.0)
+        use_streaming = est_full_mb > memory_budget_mb
+        row_block = max(16, int(max(16, (memory_budget_mb * 1024.0 * 1024.0) // max(1, n_dates * n_cols * 16)))) if use_streaming else n_rows
+
+        t_years = np.array(dates_to_decimal_years(dates), dtype=np.float64)
+        t_centered = t_years - np.mean(t_years)
+        t_denom = float(np.sum(t_centered ** 2)) if n_dates >= 2 else 1.0
+
+        rms_before_list: list[float] = []
+        rms_after_list: list[float] = []
+
+        # Create corrected HDF5 atomically using chunked / row-block friendly pipeline
+        with h5py.File(tmp_ts_out, "w") as f_out:
+            for k, v in attrs.items():
+                f_out.attrs[k] = v
+            f_out.attrs["REF_Y"] = int(ref_y)
+            f_out.attrs["REF_X"] = int(ref_x)
+            f_out.attrs["REF_LAT"] = float(ref_lat)
+            f_out.attrs["REF_LON"] = float(ref_lon)
+            f_out.attrs["REF_DATE"] = ref_date_str
+            f_out.attrs["EOSTAGE_DERAMP"] = deramp_mode
+            f_out.attrs["EOSTAGE_TROPO"] = tropo_mode
+            f_out.attrs["EOSTAGE_TOPO_RES"] = str(topo_res_enabled).lower()
+
+            f_out.create_dataset("date", data=np.array(dates, dtype="S8"))
+            f_out.create_dataset("bperp", data=bperp.astype(np.float32))
+            ds_corr = f_out.create_dataset(
+                "timeseries",
+                shape=(n_dates, n_rows, n_cols),
+                dtype=np.float32,
+                chunks=(1, min(256, n_rows), min(256, n_cols)),
+            )
+
+            # Reference date grid computed from immutable base - ref_series_m
+            ref_epoch_grid = np.array(ds_base[ref_date_idx, :, :], dtype=np.float64) - ref_series_m[ref_date_idx]
+
+            # Build normalized grid coords once for spatial regressions (deramp / tropo)
+            yy_grid, xx_grid = np.mgrid[0:n_rows, 0:n_cols]
+            yn = (yy_grid.astype(np.float64) / max(n_rows - 1, 1)) - 0.5
+            xn = (xx_grid.astype(np.float64) / max(n_cols - 1, 1)) - 0.5
+
+            # Process epoch by epoch (keeps peak memory <= ~1-2 full 2D grids when streaming!)
+            for ti in range(n_dates):
+                epoch = np.array(ds_base[ti, :, :], dtype=np.float64) - ref_series_m[ti] - ref_epoch_grid
+                epoch_valid = valid_mask & np.isfinite(epoch)
+                rms_before_list.append(compute_spatial_rms_mm(epoch, epoch_valid))
+
+                if ti != ref_date_idx:
+                    if tropo_mode == "height_correlation" and not tropo_already_applied and dem_arr is not None:
+                        tropo_mask = epoch_valid & np.isfinite(dem_arr)
+                        if np.sum(tropo_mask) >= 16:
+                            hv = dem_arr[tropo_mask].astype(np.float64)
+                            dv = epoch[tropo_mask]
+                            A_t = np.column_stack([hv, np.ones_like(hv)])
+                            coef_t, *_ = np.linalg.lstsq(A_t, dv, rcond=None)
+                            finite_dem = np.isfinite(dem_arr)
+                            corr_surface = np.zeros_like(epoch)
+                            corr_surface[finite_dem] = coef_t[0] * dem_arr[finite_dem] + coef_t[1]
+                            epoch[finite_dem] -= corr_surface[finite_dem]
+                            epoch -= (epoch[ref_y, ref_x] if np.isfinite(epoch[ref_y, ref_x]) else 0.0)
+
+                    if deramp_mode in ("linear", "quadratic") and np.sum(epoch_valid) >= 16:
+                        yv = yn[epoch_valid]
+                        xv = xn[epoch_valid]
+                        dv = epoch[epoch_valid]
+                        if deramp_mode == "linear":
+                            A_r = np.column_stack([np.ones_like(xv), xv, yv])
+                        else:
+                            A_r = np.column_stack([np.ones_like(xv), xv, yv, xv**2, xv * yv, yv**2])
+                        coef_r, *_ = np.linalg.lstsq(A_r, dv, rcond=None)
+                        if deramp_mode == "linear":
+                            ramp = coef_r[0] + coef_r[1] * xn + coef_r[2] * yn
+                        else:
+                            ramp = (
+                                coef_r[0]
+                                + coef_r[1] * xn
+                                + coef_r[2] * yn
+                                + coef_r[3] * (xn**2)
+                                + coef_r[4] * (xn * yn)
+                                + coef_r[5] * (yn**2)
+                            )
+                        epoch -= ramp
+                        if np.isfinite(epoch[ref_y, ref_x]):
+                            epoch -= epoch[ref_y, ref_x]
+
+                ds_corr[ti, :, :] = epoch.astype(np.float32)
+
+            # Row-block topographic residual correction + linear velocity calculation
+            vel_arr = np.full((n_rows, n_cols), np.nan, dtype=np.float32)
+            vstd_arr = np.full((n_rows, n_cols), np.nan, dtype=np.float32)
+            has_bperp = topo_res_enabled and len(bperp) == n_dates and float(np.std(bperp)) > 1e-3
+            if has_bperp:
+                bp_centered = bperp - np.mean(bperp)
+                bp_denom = float(np.sum(bp_centered ** 2))
+            else:
+                bp_centered = None
+                bp_denom = 1.0
+
+            for r0 in range(0, n_rows, row_block):
+                r1 = min(n_rows, r0 + row_block)
+                blk = np.array(ds_corr[:, r0:r1, :], dtype=np.float64)
+                if has_bperp and bp_centered is not None and bp_denom > 1e-6:
+                    blk_mean = np.mean(blk, axis=0, keepdims=True)
+                    slope_bp = np.tensordot(bp_centered, blk - blk_mean, axes=(0, 0)) / bp_denom
+                    # Keep slope finite before subtracting
+                    slope_bp = np.where(np.isfinite(slope_bp), slope_bp, 0.0)
+                    blk = blk - bp_centered[:, None, None] * slope_bp[None, :, :]
+                    # Re-zero reference date slice after topo residual
+                    blk = blk - blk[ref_date_idx : ref_date_idx + 1, :, :]
+                    ds_corr[:, r0:r1, :] = blk.astype(np.float32)
+
+                if n_dates >= 2 and t_denom > 0:
+                    blk_mean = np.mean(blk, axis=0)
+                    slope_t = np.tensordot(t_centered, blk - blk_mean[None, :, :], axes=(0, 0)) / t_denom
+                    pred = blk_mean[None, :, :] + t_centered[:, None, None] * slope_t[None, :, :]
+                    resid = blk - pred
+                    dof = max(1, n_dates - 2)
+                    rss = np.sum(np.square(resid), axis=0)
+                    vstd = np.sqrt(rss / (dof * t_denom))
+                    blk_mask = valid_mask[r0:r1, :]
+                    vel_arr[r0:r1, :] = np.where(blk_mask, slope_t, np.nan).astype(np.float32)
+                    vstd_arr[r0:r1, :] = np.where(blk_mask, vstd, np.nan).astype(np.float32)
+
+            for ti in range(n_dates):
+                ep = np.array(ds_corr[ti, :, :], dtype=np.float64)
+                ep_mask = valid_mask & np.isfinite(ep)
+                rms_after_list.append(compute_spatial_rms_mm(ep, ep_mask))
+
+    with h5py.File(tmp_vel_out, "w") as f_vel:
+        for k, v in attrs.items():
+            f_vel.attrs[k] = v
+        f_vel.attrs["FILE_TYPE"] = "velocity"
+        f_vel.attrs["UNIT"] = "m/yr"
+        f_vel.attrs["EOSTAGE_TROPO"] = tropo_mode
+        f_vel.attrs["EOSTAGE_DERAMP"] = deramp_mode
+        f_vel.attrs["EOSTAGE_TOPO_RES"] = str(topo_res_enabled).lower()
+        f_vel.attrs["REF_Y"] = int(ref_y)
+        f_vel.attrs["REF_X"] = int(ref_x)
+        f_vel.attrs["REF_LAT"] = float(ref_lat)
+        f_vel.attrs["REF_LON"] = float(ref_lon)
+        f_vel.attrs["REF_DATE"] = ref_date_str
+        f_vel.create_dataset("velocity", data=vel_arr)
+        f_vel.create_dataset("velocityStd", data=vstd_arr)
+
+    with h5py.File(tmp_mask_out, "w") as f_msk:
+        for k, v in attrs.items():
+            f_msk.attrs[k] = v
+        f_msk.attrs["FILE_TYPE"] = "mask"
+        f_msk.create_dataset("mask", data=valid_mask.astype(np.uint8))
+
+    os.replace(tmp_ts_out, ts_out_path)
+    os.replace(tmp_vel_out, vel_out_path)
+    os.replace(tmp_mask_out, mask_out_path)
+
+    valid_vel_mm = vel_arr[valid_mask & np.isfinite(vel_arr)] * 1000.0
+    report = {
+        "ok": True,
+        "streaming_mode": "row_block_streaming" if use_streaming else "in_memory",
+        "row_block_size": int(row_block),
+        "estimated_stack_mb": round(est_full_mb, 2),
+        "reference_y": int(ref_y),
+        "reference_x": int(ref_x),
+        "reference_lat": round(ref_lat, 6),
+        "reference_lon": round(ref_lon, 6),
+        "reference_date": ref_date_str,
+        "deramp": deramp_mode,
+        "troposphere": tropo_mode,
+        "topographic_residual": bool(topo_res_enabled),
+        "temporal_coherence_threshold": temp_coh_thresh,
+        "rms_before_mean_mm": round(float(np.mean(rms_before_list)), 3) if rms_before_list else 0.0,
+        "rms_after_mean_mm": round(float(np.mean(rms_after_list)), 3) if rms_after_list else 0.0,
+        "rms_before_per_epoch_mm": [round(v, 3) for v in rms_before_list],
+        "rms_after_per_epoch_mm": [round(v, 3) for v in rms_after_list],
+        "valid_pixel_count": int(valid_vel_mm.size),
+        "velocity_min_mm_yr": round(float(np.min(valid_vel_mm)), 3) if valid_vel_mm.size else None,
+        "velocity_max_mm_yr": round(float(np.max(valid_vel_mm)), 3) if valid_vel_mm.size else None,
+        "velocity_mean_mm_yr": round(float(np.mean(valid_vel_mm)), 3) if valid_vel_mm.size else None,
+        "velocity_h5_path": str(vel_out_path),
+        "timeseries_h5_path": str(ts_out_path),
+        "mask_h5_path": str(mask_out_path),
+        "warnings": warnings,
+    }
+    if not bool(cfg.get("_skip_quality")):
+        report["mode_quality"] = production_mode_quality(
+            mintpy_dir,
+            ts_out_path,
+            vel_out_path,
+            "no",
+            tropo_mode,
+            temp_coh_thresh,
+            signal_mask,
+        )
+    return report
+
+
+def resolve_active_result_files(mintpy_dir: Path) -> tuple[Path, Path, Path | None]:
+    vel_derived = mintpy_dir / "derived" / "velocity_corrected.h5"
+    vel_std = mintpy_dir / "velocity.h5"
+    vel_path = vel_derived if vel_derived.is_file() else vel_std
+    if not vel_path.is_file():
+        raise WorkerError("RESULT_NOT_READY", "尚未生成速度场产物，请先运行 MintPy 时序反演。")
+
+    ts_derived = mintpy_dir / "derived" / "timeseries_corrected.h5"
+    ts_base = mintpy_dir / "timeseries_base.h5"
+    ts_std = mintpy_dir / "timeseries.h5"
+    ts_path = ts_derived if ts_derived.is_file() else (ts_base if ts_base.is_file() else ts_std)
+    if not ts_path.is_file():
+        raise WorkerError("RESULT_NOT_READY", "尚未生成形变时间序列 HDF5，请先运行 MintPy 时序反演。")
+
+    msk_derived = mintpy_dir / "derived" / "mask_temp_coh.h5"
+    msk_std = mintpy_dir / "maskTempCoh.h5"
+    msk_path = msk_derived if msk_derived.is_file() else (msk_std if msk_std.is_file() else None)
+    return vel_path, ts_path, msk_path
+
+
+def render_velocity_rgba(vel_mm: Any, valid_mask: Any, vabs: float) -> Any:
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    cmap = plt.get_cmap("RdBu_r")
+    normed = np.clip((vel_mm + vabs) / (2.0 * vabs), 0.0, 1.0)
+    rgba = cmap(np.where(valid_mask, normed, 0.5))
+    rgba[~valid_mask, 3] = 0.0
+    rgba[valid_mask, 3] = 1.0
+    return rgba
+
+
+def build_web_mercator_overlay(
+    vel_m_grid: Any,
+    valid_grid: Any,
+    src_stride: int,
+    n_orig_rows: int,
+    n_orig_cols: int,
+    attrs: dict[str, Any],
+    vabs: float,
+    out_png_path: Path,
+) -> dict[str, Any] | None:
+    if not all(k in attrs for k in ("X_FIRST", "Y_FIRST", "X_STEP", "Y_STEP")):
+        return None
+
+    import matplotlib
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import pyproj
+    from osgeo import gdal, osr
+
+    matplotlib.use("Agg")
+    gdal.UseExceptions()
+
+    src_h, src_w = vel_m_grid.shape
+    if src_h <= 0 or src_w <= 0:
+        return None
+
+    x_first = float(attrs["X_FIRST"])
+    y_first = float(attrs["Y_FIRST"])
+    x_step = float(attrs["X_STEP"]) * src_stride
+    y_step = float(attrs["Y_STEP"]) * src_stride
+
+    _, crs_src = build_transformer_to_file_crs(attrs, to_file=True)
+    srs_src = osr.SpatialReference()
+    srs_src.ImportFromWkt(crs_src.to_wkt())
+    srs_3857 = osr.SpatialReference()
+    srs_3857.ImportFromEPSG(3857)
+
+    vel_mm_src = np.where(valid_grid, vel_m_grid * 1000.0, np.nan).astype(np.float32)
+    mem_drv = gdal.GetDriverByName("MEM")
+    src_ds = mem_drv.Create("", src_w, src_h, 1, gdal.GDT_Float32)
+    src_ds.SetGeoTransform([x_first, x_step, 0.0, y_first, 0.0, y_step])
+    src_ds.SetProjection(srs_src.ExportToWkt())
+    src_band = src_ds.GetRasterBand(1)
+    src_band.SetNoDataValue(float("nan"))
+    src_band.WriteArray(vel_mm_src)
+
+    vrt = gdal.AutoCreateWarpedVRT(src_ds, srs_src.ExportToWkt(), srs_3857.ExportToWkt(), gdal.GRA_NearestNeighbour)
+    if vrt is None:
+        return None
+    try:
+        vrt_w = max(1, int(vrt.RasterXSize))
+        vrt_h = max(1, int(vrt.RasterYSize))
+        vgt = vrt.GetGeoTransform()
+        vx0 = float(vgt[0])
+        vy0 = float(vgt[3])
+        vx1 = vx0 + vrt_w * float(vgt[1])
+        vy1 = vy0 + vrt_h * float(vgt[5])
+        out_bounds = [min(vx0, vx1), min(vy0, vy1), max(vx0, vx1), max(vy0, vy1)]
+    finally:
+        vrt = None
+
+    max_edge = 1024
+    if max(vrt_w, vrt_h) > max_edge:
+        scale = max_edge / float(max(vrt_w, vrt_h))
+        out_w = max(1, int(round(vrt_w * scale)))
+        out_h = max(1, int(round(vrt_h * scale)))
+    else:
+        out_w = vrt_w
+        out_h = vrt_h
+
+    warp_opts = gdal.WarpOptions(
+        format="MEM",
+        dstSRS="EPSG:3857",
+        width=out_w,
+        height=out_h,
+        outputBounds=out_bounds,
+        srcNodata=float("nan"),
+        dstNodata=float("nan"),
+        resampleAlg=gdal.GRA_NearestNeighbour,
+    )
+    dst_ds = gdal.Warp("", src_ds, options=warp_opts)
+    src_ds = None
+    if dst_ds is None:
+        return None
+
+    try:
+        warped_mm = np.array(dst_ds.GetRasterBand(1).ReadAsArray(), dtype=np.float64)
+        gt_w = [float(v) for v in dst_ds.GetGeoTransform()]
+        w_w = int(dst_ds.RasterXSize)
+        h_w = int(dst_ds.RasterYSize)
+    finally:
+        dst_ds = None
+
+    warped_valid = np.isfinite(warped_mm)
+    rgba = render_velocity_rgba(warped_mm, warped_valid, vabs)
+    tmp_png = out_png_path.with_suffix(".tmp.png")
+    plt.imsave(str(tmp_png), rgba)
+    os.replace(tmp_png, out_png_path)
+
+    to_wgs84 = pyproj.Transformer.from_crs(pyproj.CRS.from_epsg(3857), pyproj.CRS.from_epsg(4326), always_xy=True)
+    x_min_w = min(gt_w[0], gt_w[0] + w_w * gt_w[1])
+    x_max_w = max(gt_w[0], gt_w[0] + w_w * gt_w[1])
+    y_min_w = min(gt_w[3], gt_w[3] + h_w * gt_w[5])
+    y_max_w = max(gt_w[3], gt_w[3] + h_w * gt_w[5])
+    corner_lons, corner_lats = to_wgs84.transform(
+        [x_min_w, x_max_w, x_min_w, x_max_w],
+        [y_min_w, y_min_w, y_max_w, y_max_w],
+    )
+    bounds_latlon = [
+        float(min(corner_lats)),
+        float(min(corner_lons)),
+        float(max(corner_lats)),
+        float(max(corner_lons)),
+    ]
+
+    # Quantify reprojection alignment across interior valid control pixels
+    to_3857 = pyproj.Transformer.from_crs(crs_src, pyproj.CRS.from_epsg(3857), always_xy=True)
+    valid_pts = np.argwhere(valid_grid)
+    errs_m: list[float] = []
+    exact_roundtrip = 0
+    tested_pts = 0
+    if valid_pts.shape[0] > 0:
+        sample_step = max(1, valid_pts.shape[0] // 25)
+        samples = valid_pts[::sample_step][:25]
+        for sr, sc in samples:
+            orig_r = min(n_orig_rows - 1, int(sr) * src_stride)
+            orig_c = min(n_orig_cols - 1, int(sc) * src_stride)
+            x_nat = float(attrs["X_FIRST"]) + (orig_c + 0.5) * float(attrs["X_STEP"])
+            y_nat = float(attrs["Y_FIRST"]) + (orig_r + 0.5) * float(attrs["Y_STEP"])
+            mx, my = to_3857.transform(x_nat, y_nat)
+            cw = min(w_w - 1, max(0, int(math.floor((mx - gt_w[0]) / gt_w[1]))))
+            rw = min(h_w - 1, max(0, int(math.floor((my - gt_w[3]) / gt_w[5]))))
+            cx_w = gt_w[0] + (cw + 0.5) * gt_w[1]
+            cy_w = gt_w[3] + (rw + 0.5) * gt_w[5]
+            errs_m.append(math.hypot(mx - cx_w, my - cy_w))
+            rt_lat, rt_lon = row_col_to_lalo(orig_r, orig_c, attrs)
+            rt_r, rt_c, _, _ = lalo_to_row_col(rt_lat, rt_lon, attrs)
+            if rt_r == orig_r and rt_c == orig_c:
+                exact_roundtrip += 1
+            tested_pts += 1
+
+    pixel_size_m = max(abs(gt_w[1]), abs(gt_w[5]))
+    rms_m = math.sqrt(sum(e * e for e in errs_m) / len(errs_m)) if errs_m else 0.0
+    max_m = max(errs_m) if errs_m else 0.0
+
+    return {
+        "map_overlay_png_path": str(out_png_path),
+        "map_overlay_bounds_latlon": bounds_latlon,
+        "map_overlay_crs": "EPSG:3857",
+        "map_overlay_shape": [h_w, w_w],
+        "map_overlay_alignment_mode": "gdal_warp_epsg3857",
+        "map_overlay_alignment_error_m": {
+            "rms_m": round(float(rms_m), 3),
+            "max_m": round(float(max_m), 3),
+            "pixel_size_m": round(float(pixel_size_m), 3),
+            "control_point_count": tested_pts,
+            "roundtrip_exact_count": exact_roundtrip,
+        },
+    }
+
+
+def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
+    import h5py
+    import matplotlib
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    matplotlib.use("Agg")
+    mintpy_dir = Path(cfg["mintpy_dir"])
+    preview_path = Path(cfg["preview_path"])
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
+    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
+
+    with h5py.File(vel_path, "r") as fv:
+        attrs = read_h5_attrs(fv)
+        ds_vel = fv["velocity"]
+        n_rows, n_cols = ds_vel.shape
+        stride = max(1, int(math.ceil(max(n_rows, n_cols) / 1024.0)))
+        vel_sub_m = np.array(ds_vel[::stride, ::stride], dtype=np.float64)
+        warp_stride = max(1, int(math.ceil(max(n_rows, n_cols) / 2048.0)))
+        vel_warp_m = (
+            vel_sub_m
+            if warp_stride == stride
+            else np.array(ds_vel[::warp_stride, ::warp_stride], dtype=np.float64)
+        )
+
+    if msk_path is not None and msk_path.is_file():
+        with h5py.File(msk_path, "r") as fm:
+            msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+            msk_sub = np.array(fm[msk_key][::stride, ::stride], dtype=bool)
+            msk_warp = (
+                msk_sub
+                if warp_stride == stride
+                else np.array(fm[msk_key][::warp_stride, ::warp_stride], dtype=bool)
+            )
+    else:
+        msk_sub = np.isfinite(vel_sub_m)
+        msk_warp = np.isfinite(vel_warp_m)
+
+    with h5py.File(ts_path, "r") as ft:
+        ts_attrs = read_h5_attrs(ft)
+        dates = [attr_to_str(d) for d in ft["date"][:]]
+        bperp = [float(x) for x in ft["bperp"][:]] if "bperp" in ft else []
+
+    # Treat 0.0 strictly as valid finite velocity; mask ONLY ~msk_sub or ~np.isfinite
+    vel_sub_mm = vel_sub_m * 1000.0
+    valid = msk_sub & np.isfinite(vel_sub_mm)
+    vals = vel_sub_mm[valid]
+
+    if vals.size > 0:
+        vmin = float(np.percentile(vals, 2.0))
+        vmax = float(np.percentile(vals, 98.0))
+        vabs = max(abs(vmin), abs(vmax), 5.0)
+        stats = {
+            "min_mm_yr": normalize_zero(round(float(np.min(vals)), 3)),
+            "max_mm_yr": normalize_zero(round(float(np.max(vals)), 3)),
+            "mean_mm_yr": normalize_zero(round(float(np.mean(vals)), 3)),
+            "p98_abs_mm_yr": round(vabs, 3),
+            "valid_sampled_pixels": int(vals.size),
+        }
+    else:
+        vabs = 10.0
+        stats = {
+            "min_mm_yr": None,
+            "max_mm_yr": None,
+            "mean_mm_yr": None,
+            "p98_abs_mm_yr": vabs,
+            "valid_sampled_pixels": 0,
+        }
+
+    # Build scientific RGBA image with alpha=0 for masked/NaN ONLY (0.0 stays opaque)
+    rgba = render_velocity_rgba(vel_sub_mm, valid, vabs)
+    tmp_png = preview_path.with_suffix(".tmp.png")
+    plt.imsave(str(tmp_png), rgba)
+    os.replace(tmp_png, preview_path)
+
+    # Native 4 outer corners transformed to WGS84
+    x_first = float(attrs["X_FIRST"])
+    y_first = float(attrs["Y_FIRST"])
+    x_step = float(attrs["X_STEP"])
+    y_step = float(attrs["Y_STEP"])
+    to_wgs84, _ = build_transformer_to_file_crs(attrs, to_file=False)
+    native_lons, native_lats = to_wgs84.transform(
+        [x_first, x_first + n_cols * x_step, x_first, x_first + n_cols * x_step],
+        [y_first, y_first, y_first + n_rows * y_step, y_first + n_rows * y_step],
+    )
+    native_bounds_latlon = [
+        float(min(native_lats)),
+        float(min(native_lons)),
+        float(max(native_lats)),
+        float(max(native_lons)),
+    ]
+
+    map_overlay_path = mintpy_dir / "derived" / "velocity_map_3857.png"
+    map_overlay_path.parent.mkdir(parents=True, exist_ok=True)
+    warp_valid = msk_warp & np.isfinite(vel_warp_m)
+    map_overlay_info = build_web_mercator_overlay(
+        vel_warp_m,
+        warp_valid,
+        warp_stride,
+        n_rows,
+        n_cols,
+        attrs,
+        vabs,
+        map_overlay_path,
+    )
+
+    ref_y = int(attrs["REF_Y"]) if "REF_Y" in attrs else None
+    ref_x = int(attrs["REF_X"]) if "REF_X" in attrs else None
+    ref_lat = float(attrs["REF_LAT"]) if "REF_LAT" in attrs else None
+    ref_lon = float(attrs["REF_LON"]) if "REF_LON" in attrs else None
+    if ref_y is not None and ref_x is not None and (ref_lat is None or ref_lon is None or abs(ref_lat) > 90.0 or abs(ref_lon) > 180.0):
+        ref_lat, ref_lon = row_col_to_lalo(ref_y, ref_x, attrs)
+
+    mintpy_ver = None
+    gdal_ver = None
+    try:
+        import mintpy
+
+        mintpy_ver = str(getattr(mintpy, "__version__", "") or "") or None
+    except Exception:
+        pass
+    try:
+        from osgeo import gdal as _gdal
+
+        gdal_ver = str(_gdal.VersionInfo("RELEASE_NAME") or "") or None
+    except Exception:
+        pass
+    base_sha = None
+    run_status_path = mintpy_dir / "eostage_meta" / "run_status.json"
+    if run_status_path.is_file():
+        try:
+            rs = json.loads(run_status_path.read_text(encoding="utf-8"))
+            base_sha = rs.get("timeseries_base_sha256")
+        except Exception:
+            base_sha = None
+
+    provenance = {
+        "engine": "MintPy",
+        "engine_version": mintpy_ver,
+        "gdal_version": gdal_ver,
+        "algorithm": "SBAS",
+        "deramp": ts_attrs.get("EOSTAGE_DERAMP") or attrs.get("EOSTAGE_DERAMP"),
+        "troposphere": ts_attrs.get("EOSTAGE_TROPO") or attrs.get("EOSTAGE_TROPO"),
+        "topographic_residual": ts_attrs.get("EOSTAGE_TOPO_RES") or attrs.get("EOSTAGE_TOPO_RES"),
+        "active_velocity_file": vel_path.name,
+        "timeseries_base_sha256": base_sha,
+    }
+    base_mode, corrected_mode, mode_error = resolve_query_quality_modes(
+        mintpy_dir,
+        ts_path,
+        vel_path,
+        ts_attrs,
+        attrs,
+    )
+    active_context = load_mode_quality_context(mintpy_dir)
+    if str(cfg.get("signal_mask") or "").strip():
+        signal_mask = Path(cfg["signal_mask"])
+    elif active_context and active_context.get("signal_mask"):
+        signal_mask = Path(active_context["signal_mask"])
+    else:
+        signal_mask = None
+    reusable_verdict = reusable_mode_quality_verdict(mintpy_dir, ts_path, vel_path)
+    requested_signal_mask = str(cfg.get("signal_mask") or "").strip()
+    canonical_signal_mask = str(
+        ((reusable_verdict or {}).get("inputs") or {}).get("signal_mask")
+        or (active_context or {}).get("signal_mask")
+        or ""
+    )
+    signal_mask_unchanged = not requested_signal_mask or requested_signal_mask == canonical_signal_mask
+    if reusable_verdict is not None and mode_error is None and signal_mask_unchanged:
+        mode_quality_verdict = reusable_verdict
+    elif mode_error is not None:
+        mode_quality_verdict = _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            mode_error,
+            "当前运行缺少 base mode 或 active corrected 产物来源标记，禁止回退为 no。",
+        )
+        persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
+    else:
+        try:
+            active_threshold = float(active_context.get("temporal_coherence_threshold", 0.7)) if active_context else 0.7
+            mode_quality_verdict = production_mode_quality(
+                mintpy_dir,
+                ts_path,
+                vel_path,
+                base_mode,
+                corrected_mode,
+                active_threshold,
+                signal_mask,
+            )
+        except Exception as exc:
+            severity = "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK"
+            mode_quality_verdict = _seal_mode_quality_verdict(
+                {
+                    "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                    "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                    "base_mode": base_mode,
+                    "corrected_mode": corrected_mode,
+                    "mode": corrected_mode,
+                    "comparison_scope": "no_vs_corrected_mintpy_products",
+                    "status": severity,
+                    "reasons": [_quality_reason(
+                        exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
+                        severity,
+                        exc.message if isinstance(exc, WorkerError) else str(exc),
+                        **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
+                    )],
+                    "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
+                    "metrics": {},
+                    "thresholds": MODE_QUALITY_THRESHOLDS,
+                    "inputs": {},
+                }
+            )
+            persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "velocity_h5_path": str(vel_path),
+        "timeseries_h5_path": str(ts_path),
+        "preview_png_path": str(preview_path),
+        "shape": [n_rows, n_cols],
+        "unit": "mm/yr",
+        "los_sign": "positive_toward_satellite",
+        "crs_epsg": int(attrs["EPSG"]) if "EPSG" in attrs else None,
+        "utm_zone": attrs.get("UTM_ZONE"),
+        "bounds_latlon": native_bounds_latlon,
+        "reference_y": ref_y,
+        "reference_x": ref_x,
+        "reference_lat": ref_lat,
+        "reference_lon": ref_lon,
+        "reference_date": attrs.get("REF_DATE") or (dates[0] if dates else None),
+        "dates": dates,
+        "bperp_m": [round(x, 3) for x in bperp],
+        "stats": stats,
+        "provenance": provenance,
+        "mode_quality": mode_quality_verdict,
+    }
+    if map_overlay_info is not None:
+        payload.update(map_overlay_info)
+    return payload
+
+
+def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
+    import h5py
+    import numpy as np
+
+    mintpy_dir = Path(cfg["mintpy_dir"])
+    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
+    base_path = mintpy_dir / "timeseries_base.h5"
+    geom_path = locate_geometry_file(mintpy_dir)
+    tcoh_path = mintpy_dir / "temporalCoherence.h5"
+    fit_model = str(cfg.get("fit_model") or "linear").lower()
+    compare_ref_lalo = cfg.get("compare_reference_lalo")
+    has_compare_ref = bool(compare_ref_lalo and str(compare_ref_lalo).strip())
+
+    with h5py.File(ts_path, "r") as ft:
+        attrs = read_h5_attrs(ft)
+        dates = [attr_to_str(d) for d in ft["date"][:]]
+        ds_ts = ft["timeseries"]
+        n_dates, n_rows, n_cols = ds_ts.shape
+
+        if "row" in cfg and cfg["row"] is not None and "col" in cfg and cfg["col"] is not None:
+            row = int(cfg["row"])
+            col = int(cfg["col"])
+        elif "lat" in cfg and cfg["lat"] is not None and "lon" in cfg and cfg["lon"] is not None:
+            lat = float(cfg["lat"])
+            lon = float(cfg["lon"])
+            if not (math.isfinite(lat) and math.isfinite(lon)):
+                raise WorkerError("INVALID_COORDS", "经纬度坐标必须为有限数值")
+            row, col, _, _ = lalo_to_row_col(lat, lon, attrs)
+        else:
+            raise WorkerError("INVALID_COORDS", "请提供有效像元坐标 (row, col) 或经纬度 (lat, lon)")
+
+        # NEVER clamp out-of-bounds queries to edge pixels!
+        if not (0 <= row < n_rows and 0 <= col < n_cols):
+            return {
+                "ok": True,
+                "status": "out_of_bounds",
+                "row": row,
+                "col": col,
+                "shape": [n_rows, n_cols],
+            }
+
+        is_masked = False
+        if msk_path is not None and msk_path.is_file():
+            with h5py.File(msk_path, "r") as fm:
+                msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                is_masked = not bool(fm[msk_key][row, col])
+
+        corr_series_m = np.array(ds_ts[:, row, col], dtype=np.float64)
+        # Note: exact 0.0 is valid finite displacement; reject only non-finite or masked!
+        if is_masked or not np.all(np.isfinite(corr_series_m)):
+            p_lat, p_lon = row_col_to_lalo(row, col, attrs)
+            return {
+                "ok": True,
+                "status": "masked_nodata",
+                "row": row,
+                "col": col,
+                "lat": round(p_lat, 6),
+                "lon": round(p_lon, 6),
+            }
+
+    if has_compare_ref and not base_path.is_file():
+        raise WorkerError("MINTPY_BASE_MISSING", "切换参考点需要未更改的 timeseries_base.h5，当前工作区缺少该基础栈。")
+
+    compare_ref_y: int | None = None
+    compare_ref_x: int | None = None
+    if base_path.is_file():
+        with h5py.File(base_path, "r") as fb:
+            raw_series_m = np.array(fb["timeseries"][:, row, col], dtype=np.float64)
+            if has_compare_ref:
+                try:
+                    p2 = [float(x.strip()) for x in str(compare_ref_lalo).split(",")]
+                except ValueError:
+                    raise WorkerError("INVALID_REF_LALO", "参考点坐标格式应为 'lat,lon'")
+                if len(p2) != 2 or not all(math.isfinite(x) for x in p2):
+                    raise WorkerError("INVALID_REF_LALO", "参考点坐标格式应为 'lat,lon'")
+                ry2, rx2, _, _ = lalo_to_row_col(p2[0], p2[1], attrs)
+                if not (0 <= ry2 < n_rows and 0 <= rx2 < n_cols):
+                    raise WorkerError("REF_POINT_OUT_OF_BOUNDS", "对比参考点超出栅格范围")
+                ref2_masked = False
+                if msk_path is not None and msk_path.is_file():
+                    with h5py.File(msk_path, "r") as fm:
+                        msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                        ref2_masked = not bool(fm[msk_key][ry2, rx2])
+                ref2_m = np.array(fb["timeseries"][:, ry2, rx2], dtype=np.float64)
+                if ref2_masked or not np.all(np.isfinite(ref2_m)):
+                    raise WorkerError("REF_POINT_NODATA", "对比参考点落在掩膜/无效区")
+                existing_rd = str(attrs.get("REF_DATE") or "").strip()
+                ref_date_idx = dates.index(existing_rd) if existing_rd in dates else 0
+                diff_m = raw_series_m - ref2_m
+                corr_series_m = diff_m - diff_m[ref_date_idx]
+                compare_ref_y = ry2
+                compare_ref_x = rx2
+    else:
+        raw_series_m = corr_series_m.copy()
+
+    raw_mm = raw_series_m * 1000.0
+    corr_mm = corr_series_m * 1000.0
+    t_yr = np.array(dates_to_decimal_years(dates), dtype=np.float64)
+    dt_yr = t_yr - t_yr[0]
+
+    vel_mm_yr: float | None = None
+    vstd_mm_yr: float | None = None
+    if has_compare_ref:
+        if n_dates >= 2:
+            t_centered = t_yr - np.mean(t_yr)
+            t_denom = float(np.sum(t_centered ** 2))
+            if t_denom > 0.0:
+                corr_m = corr_series_m
+                m_mean = float(np.mean(corr_m))
+                slope_m = float(np.sum(t_centered * (corr_m - m_mean)) / t_denom)
+                pred_m = m_mean + t_centered * slope_m
+                dof = max(1, n_dates - 2)
+                rss_m = float(np.sum(np.square(corr_m - pred_m)))
+                vstd_m = math.sqrt(rss_m / (dof * t_denom))
+                vel_mm_yr = normalize_zero(round(slope_m * 1000.0, 4))
+                vstd_mm_yr = normalize_zero(round(vstd_m * 1000.0, 4))
+    else:
+        with h5py.File(vel_path, "r") as fv:
+            v = float(fv["velocity"][row, col])
+            if math.isfinite(v):
+                vel_mm_yr = normalize_zero(round(v * 1000.0, 4))
+            if "velocityStd" in fv:
+                vs = float(fv["velocityStd"][row, col])
+                if math.isfinite(vs):
+                    vstd_mm_yr = normalize_zero(round(vs * 1000.0, 4))
+
+    tcoh_val: float | None = None
+    if tcoh_path.is_file():
+        with h5py.File(tcoh_path, "r") as fc:
+            tc = float(fc["temporalCoherence"][row, col])
+            if math.isfinite(tc):
+                tcoh_val = round(tc, 4)
+
+    dem_height_m: float | None = None
+    if geom_path is not None and geom_path.is_file():
+        with h5py.File(geom_path, "r") as fg:
+            if "height" in fg:
+                hv = float(fg["height"][row, col])
+                if math.isfinite(hv):
+                    dem_height_m = round(hv, 2)
+
+    if fit_model == "linear_seasonal" and len(dates) >= 5:
+        A = np.column_stack(
+            [
+                np.ones_like(dt_yr),
+                dt_yr,
+                np.sin(2.0 * math.pi * dt_yr),
+                np.cos(2.0 * math.pi * dt_yr),
+            ]
+        )
+    else:
+        A = np.column_stack([np.ones_like(dt_yr), dt_yr])
+    coef, *_ = np.linalg.lstsq(A, corr_mm, rcond=None)
+    fitted_mm = A @ coef
+    resid_mm = corr_mm - fitted_mm
+    fit_rms_mm = float(np.sqrt(np.mean(np.square(resid_mm)))) if resid_mm.size else 0.0
+
+    p_lat, p_lon = row_col_to_lalo(row, col, attrs)
+    if compare_ref_y is not None and compare_ref_x is not None:
+        px_ref_y: int | None = compare_ref_y
+        px_ref_x: int | None = compare_ref_x
+        px_ref_lat: float | None
+        px_ref_lon: float | None
+        px_ref_lat, px_ref_lon = row_col_to_lalo(compare_ref_y, compare_ref_x, attrs)
+    else:
+        px_ref_y = int(attrs["REF_Y"]) if "REF_Y" in attrs else None
+        px_ref_x = int(attrs["REF_X"]) if "REF_X" in attrs else None
+        px_ref_lat = float(attrs["REF_LAT"]) if "REF_LAT" in attrs else None
+        px_ref_lon = float(attrs["REF_LON"]) if "REF_LON" in attrs else None
+        if px_ref_y is not None and px_ref_x is not None and (px_ref_lat is None or px_ref_lon is None or abs(px_ref_lat) > 90.0 or abs(px_ref_lon) > 180.0):
+            px_ref_lat, px_ref_lon = row_col_to_lalo(px_ref_y, px_ref_x, attrs)
+    return {
+        "ok": True,
+        "status": "ok",
+        "row": row,
+        "col": col,
+        "lat": round(p_lat, 6),
+        "lon": round(p_lon, 6),
+        "unit": "mm",
+        "los_sign": "positive_toward_satellite",
+        "reference_date": attrs.get("REF_DATE") or dates[0],
+        "reference_y": px_ref_y,
+        "reference_x": px_ref_x,
+        "reference_lat": px_ref_lat,
+        "reference_lon": px_ref_lon,
+        "compare_reference_applied": has_compare_ref,
+        "velocity_mm_yr": vel_mm_yr,
+        "velocity_std_mm_yr": vstd_mm_yr,
+        "fitted_velocity_mm_yr": normalize_zero(round(float(coef[1]), 4)) if len(coef) > 1 else vel_mm_yr,
+        "temporal_coherence": tcoh_val,
+        "dem_height_m": dem_height_m,
+        "fit_model": fit_model,
+        "fit_rms_mm": normalize_zero(round(fit_rms_mm, 3)),
+        "dates": dates,
+        "raw_mm": [normalize_zero(round(float(x), 3)) for x in raw_mm],
+        "corrected_mm": [normalize_zero(round(float(x), 3)) for x in corr_mm],
+        "fitted_mm": [normalize_zero(round(float(x), 3)) for x in fitted_mm],
+        "residual_mm": [normalize_zero(round(float(x), 3)) for x in resid_mm],
+    }
+
+
+def mode_export(cfg: dict[str, Any]) -> dict[str, Any]:
+    import h5py
+    import numpy as np
+
+    fmt = str(cfg["format"]).lower()
+    out_path = Path(cfg["output_path"])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mintpy_dir = Path(cfg["mintpy_dir"])
+    vel_path, ts_path, msk_path = resolve_active_result_files(mintpy_dir)
+
+    if fmt == "geotiff":
+        from osgeo import gdal, osr
+
+        gdal.UseExceptions()
+        with h5py.File(vel_path, "r") as fv:
+            attrs = read_h5_attrs(fv)
+            vel_m = np.array(fv["velocity"][:], dtype=np.float32)
+        if msk_path is not None and msk_path.is_file():
+            with h5py.File(msk_path, "r") as fm:
+                msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                msk = np.array(fm[msk_key][:], dtype=bool)
+        else:
+            msk = np.isfinite(vel_m)
+        valid = msk & np.isfinite(vel_m)
+        vel_mm = np.where(valid, vel_m * 1000.0, np.nan).astype(np.float32)
+
+        n_rows, n_cols = vel_mm.shape
+        x_first = float(attrs["X_FIRST"])
+        y_first = float(attrs["Y_FIRST"])
+        x_step = float(attrs["X_STEP"])
+        y_step = float(attrs["Y_STEP"])
+
+        _, crs_dst = build_transformer_to_file_crs(attrs, to_file=True)
+        tmp_tif = out_path.with_suffix(".tmp.tif")
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(str(tmp_tif), n_cols, n_rows, 1, gdal.GDT_Float32, ["COMPRESS=DEFLATE"])
+        try:
+            ds.SetGeoTransform([x_first, x_step, 0.0, y_first, 0.0, y_step])
+            srs = osr.SpatialReference()
+            srs.ImportFromWkt(crs_dst.to_wkt())
+            ds.SetProjection(srs.ExportToWkt())
+            band = ds.GetRasterBand(1)
+            band.SetNoDataValue(float("nan"))
+            band.SetUnitType("mm/yr")
+            band.WriteArray(vel_mm)
+            band.FlushCache()
+        finally:
+            ds = None
+        os.replace(tmp_tif, out_path)
+        return {
+            "ok": True,
+            "format": "geotiff",
+            "output_path": str(out_path),
+            "size_bytes": out_path.stat().st_size,
+            "valid_pixels": int(np.sum(valid)),
+        }
+
+    if fmt in ("gpkg", "shp"):
+        from osgeo import gdal, ogr, osr
+
+        gdal.UseExceptions()
+        ogr.UseExceptions()
+
+        start_date = cfg.get("start_date")
+        end_date = cfg.get("end_date")
+        date_step = max(1, int(cfg.get("date_step") or 1))
+        max_points = max(10, int(cfg.get("max_points") or 4000))
+
+        with h5py.File(ts_path, "r") as ft:
+            attrs = read_h5_attrs(ft)
+            all_dates = [attr_to_str(d) for d in ft["date"][:]]
+            selected_idx = [
+                i
+                for i, d in enumerate(all_dates)
+                if (not start_date or d >= start_date) and (not end_date or d <= end_date)
+            ][::date_step]
+            export_dates = [all_dates[i] for i in selected_idx]
+
+            # Explicit pre-check BEFORE touching disk for ESRI Shapefile DBF 255-col ceiling!
+            total_cols = FIXED_DBF_VECTOR_COLS + len(export_dates)
+            if fmt == "shp" and total_cols > MAX_DBF_COLUMNS:
+                raise WorkerError(
+                    "SHP_DBF_255_COLUMN_LIMIT",
+                    f"ESRI Shapefile .dbf 属性表最多支持 255 列（当前 7 个固定字段 + {len(export_dates)} 个历元 = {total_cols} 列超出上限），请改存 GeoPackage (.gpkg)、缩小时间窗或抽稀期次。",
+                    {
+                        "fixed_columns": FIXED_DBF_VECTOR_COLS,
+                        "epoch_count": len(export_dates),
+                        "total_columns": total_cols,
+                        "max_dbf_columns": MAX_DBF_COLUMNS,
+                    },
+                )
+
+            with h5py.File(vel_path, "r") as fv:
+                vel_m = np.array(fv["velocity"][:], dtype=np.float32)
+                vstd_m = (
+                    np.array(fv["velocityStd"][:], dtype=np.float32)
+                    if "velocityStd" in fv
+                    else np.zeros_like(vel_m)
+                )
+
+            if msk_path is not None and msk_path.is_file():
+                with h5py.File(msk_path, "r") as fm:
+                    msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                    msk = np.array(fm[msk_key][:], dtype=bool)
+            else:
+                msk = np.isfinite(vel_m)
+
+            tcoh_path = mintpy_dir / "temporalCoherence.h5"
+            if tcoh_path.is_file():
+                with h5py.File(tcoh_path, "r") as fc:
+                    tcoh = np.array(fc["temporalCoherence"][:], dtype=np.float32)
+            else:
+                tcoh = np.ones_like(vel_m)
+            geom_path = locate_geometry_file(mintpy_dir)
+            if geom_path and geom_path.is_file():
+                with h5py.File(geom_path, "r") as fg:
+                    dem = (
+                        np.array(fg["height"][:], dtype=np.float32)
+                        if "height" in fg
+                        else np.zeros_like(vel_m)
+                    )
+            else:
+                dem = np.zeros_like(vel_m)
+
+            valid_rc = np.argwhere(msk & np.isfinite(vel_m))
+            if valid_rc.shape[0] == 0:
+                raise WorkerError("EXPORT_EMPTY_DATA", "无有效相干像元可导出矢量点层。")
+            stride = max(1, int(math.ceil(valid_rc.shape[0] / max_points)))
+            sampled = valid_rc[::stride]
+            rows_idx = sampled[:, 0]
+            cols_idx = sampled[:, 1]
+
+            x_first = float(attrs["X_FIRST"])
+            y_first = float(attrs["Y_FIRST"])
+            x_step = float(attrs["X_STEP"])
+            y_step = float(attrs["Y_STEP"])
+            to_ll, _ = build_transformer_to_file_crs(attrs, to_file=False)
+            xs = x_first + (cols_idx.astype(np.float64) + 0.5) * x_step
+            ys = y_first + (rows_idx.astype(np.float64) + 0.5) * y_step
+            lons, lats = to_ll.transform(xs, ys)
+
+            eff_area = float(abs(x_step * y_step))
+            heights = np.where(np.isfinite(dem[rows_idx, cols_idx]), dem[rows_idx, cols_idx], 0.0).astype(float)
+            vels = (vel_m[rows_idx, cols_idx] * 1000.0).astype(float)
+            vstds = np.where(np.isfinite(vstd_m[rows_idx, cols_idx]), vstd_m[rows_idx, cols_idx] * 1000.0, 0.0).astype(float)
+            tcohs = np.where(np.isfinite(tcoh[rows_idx, cols_idx]), tcoh[rows_idx, cols_idx], 1.0).astype(float)
+
+            epoch_cols: list[tuple[str, Any]] = []
+            ds_ts = ft["timeseries"]
+            for idx, dstr in zip(selected_idx, export_dates):
+                ep = np.array(ds_ts[idx, :, :], dtype=np.float32)
+                epoch_cols.append((f"D{dstr[:8]}", (ep[rows_idx, cols_idx] * 1000.0).astype(float)))
+
+        driver_name = "GPKG" if fmt == "gpkg" else "ESRI Shapefile"
+        drv = ogr.GetDriverByName(driver_name)
+        if drv is None:
+            raise WorkerError("OGR_DRIVER_MISSING", f"GDAL/OGR 不支持矢量驱动: {driver_name}")
+
+        if out_path.exists():
+            drv.DeleteDataSource(str(out_path))
+        if fmt == "shp":
+            for sidecar_ext in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+                sc = out_path.with_suffix(sidecar_ext)
+                if sc.exists():
+                    sc.unlink()
+
+        ds_vec = drv.CreateDataSource(str(out_path))
+        if ds_vec is None:
+            raise WorkerError("VECTOR_CREATE_FAILED", f"无法创建矢量导出文件: {out_path}")
+        try:
+            srs = osr.SpatialReference()
+            srs.ImportFromEPSG(4326)
+            layer_opts = ["ENCODING=UTF-8"] if fmt == "shp" else []
+            layer = ds_vec.CreateLayer("velocity_points", srs=srs, geom_type=ogr.wkbPoint, options=layer_opts)
+            layer.CreateField(ogr.FieldDefn("CODE", ogr.OFTString))
+            for fname in ("HEIGHT", "H_STDEV", "VEL", "V_STDEV", "COHERENCE", "EFF_AREA"):
+                layer.CreateField(ogr.FieldDefn(fname, ogr.OFTReal))
+            for dcol, _ in epoch_cols:
+                layer.CreateField(ogr.FieldDefn(dcol, ogr.OFTReal))
+
+            layer_defn = layer.GetLayerDefn()
+            layer.StartTransaction()
+            for i in range(len(sampled)):
+                feat = ogr.Feature(layer_defn)
+                feat.SetField("CODE", f"P{i:06d}")
+                feat.SetField("HEIGHT", float(heights[i]))
+                feat.SetField("H_STDEV", 0.0)
+                feat.SetField("VEL", float(vels[i]))
+                feat.SetField("V_STDEV", float(vstds[i]))
+                feat.SetField("COHERENCE", float(tcohs[i]))
+                feat.SetField("EFF_AREA", eff_area)
+                for dcol, arr_vals in epoch_cols:
+                    feat.SetField(dcol, float(arr_vals[i]))
+                pt = ogr.Geometry(ogr.wkbPoint)
+                pt.AddPoint(float(lons[i]), float(lats[i]))
+                feat.SetGeometry(pt)
+                layer.CreateFeature(feat)
+                feat = None
+            layer.CommitTransaction()
+        finally:
+            ds_vec = None
+
+        return {
+            "ok": True,
+            "format": fmt,
+            "output_path": str(out_path),
+            "feature_count": int(len(sampled)),
+            "epoch_count": len(export_dates),
+            "size_bytes": out_path.stat().st_size,
+        }
+
+    if fmt == "csv":
+        px = mode_query_pixel(cfg)
+        if px.get("status") != "ok":
+            raise WorkerError("EXPORT_PIXEL_UNAVAILABLE", f"目标像元不可导出 CSV: {px.get('status')}")
+        lines = ["date,raw_mm,corrected_mm,fitted_mm,residual_mm"]
+        for d, r_mm, c_mm, f_mm, res_mm in zip(
+            px["dates"], px["raw_mm"], px["corrected_mm"], px["fitted_mm"], px["residual_mm"]
+        ):
+            lines.append(f"{d},{r_mm:.3f},{c_mm:.3f},{f_mm:.3f},{res_mm:.3f}")
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return {
+            "ok": True,
+            "format": "csv",
+            "output_path": str(out_path),
+            "row_count": len(px["dates"]),
+            "size_bytes": out_path.stat().st_size,
+        }
+
+    raise WorkerError("UNSUPPORTED_EXPORT_FORMAT", f"不支持的导出格式: {fmt}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="EOStage InSAR MintPy Worker")
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=["probe", "clip_align", "run_stage", "apply_corrections", "mode_quality", "query_result", "query_pixel", "export"],
+    )
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args()
+
+    try:
+        cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        handlers = {
+            "probe": mode_probe,
+            "clip_align": mode_clip_align,
+            "run_stage": mode_run_stage,
+            "apply_corrections": mode_apply_corrections,
+            "mode_quality": mode_quality,
+            "query_result": mode_query_result,
+            "query_pixel": mode_query_pixel,
+            "export": mode_export,
+        }
+        result = handlers[args.mode](cfg)
+        emit_json(result)
+        return 0
+    except WorkerError as we:
+        emit_json({"ok": False, "error_code": we.code, "message": we.message, "detail": we.detail})
+        return 2
+    except Exception as exc:
+        emit_json(
+            {
+                "ok": False,
+                "error_code": "INSAR_WORKER_EXCEPTION",
+                "message": str(exc),
+                "traceback": traceback.format_exc(limit=8),
+            }
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

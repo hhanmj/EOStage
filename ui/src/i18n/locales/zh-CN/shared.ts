@@ -300,6 +300,7 @@ export const shared = {
     replyLine: "第 {index} 次回复：{parts}",
   },
   agentWork: {
+    hyp3Toolset: "HyP3 按需雷达处理",
     durationSeconds: "{total} 秒",
     durationMinutesSeconds: "{minutes} 分 {seconds} 秒",
     durationHoursMinutes: "{hours} 时 {minutes} 分",
@@ -451,7 +452,7 @@ export const shared = {
       service_unavailable: "服务不可达",
       not_required: "无需认证",
     },
-    agentNotConnectedReason: "智能助手服务尚未接入生产环境",
+    agentNotConnectedReason: "InSAR 知微服务尚未接入生产环境",
   },
   searchCardSource: {
     timeRange: "{start} 至 {end}",

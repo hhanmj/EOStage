@@ -489,6 +489,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "check_existing_downloaded_scenes",
         "agent_sessions_list",
         "agent_sessions_create",
+        "agent_sessions_promote",
         "agent_sessions_delete",
         "agent_sessions_rename",
         "agent_sessions_set_pinned",
@@ -553,6 +554,39 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "eostage_usage_list",
         "desktop_onboarding_state_get",
         "desktop_onboarding_state_set",
+        "hyp3_get_state",
+        "hyp3_save_prefs",
+        "hyp3_refresh_account_and_costs",
+        "hyp3_validate_jobs",
+        "hyp3_submit_jobs",
+        "hyp3_sync_jobs",
+        "hyp3_download_file",
+        "hyp3_cancel_download",
+        "hyp3_open_output_dir",
+        "hyp3_resolve_baselines",
+        "hyp3_inspect_local_product",
+        "hyp3_prepare_mintpy_workspace",
+        "insar_mintpy_list_operators",
+        "insar_mintpy_probe",
+        "insar_mintpy_clip_align",
+        "insar_mintpy_run_pipeline",
+        "insar_mintpy_get_run_status",
+        "insar_mintpy_cancel_run",
+        "insar_mintpy_apply_corrections",
+        "insar_mintpy_query_result",
+        "insar_mintpy_query_pixel",
+        "insar_mintpy_export",
+        "insar_burst_safe_probe",
+        "insar_burst_safe_export",
+        "insar_burst_safe_validate",
+        "insar_burst_safe_cancel",
+        "insar_check_transit_weather",
+        "ifg_manifest_list",
+        "ifg_manifest_import_local_dir",
+        "ifg_manifest_verify_stack",
+        "ifg_manifest_remove_stack",
+        "ifg_manifest_prepare_workspace",
+        "ifg_manifest_open_dir",
         "desktop_active_resource_get",
         "desktop_active_resource_set",
         "shell_diagnostics_get_state",
@@ -900,6 +934,7 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
     for command in [
         "agent_sessions_list",
         "agent_sessions_create",
+        "agent_sessions_promote",
         "agent_sessions_delete",
         "agent_sessions_rename",
         "agent_sessions_set_pinned",
@@ -980,6 +1015,39 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "eostage_usage_list",
         "desktop_onboarding_state_get",
         "desktop_onboarding_state_set",
+        "hyp3_get_state",
+        "hyp3_save_prefs",
+        "hyp3_refresh_account_and_costs",
+        "hyp3_validate_jobs",
+        "hyp3_submit_jobs",
+        "hyp3_sync_jobs",
+        "hyp3_download_file",
+        "hyp3_cancel_download",
+        "hyp3_open_output_dir",
+        "hyp3_resolve_baselines",
+        "hyp3_inspect_local_product",
+        "hyp3_prepare_mintpy_workspace",
+        "insar_mintpy_list_operators",
+        "insar_mintpy_probe",
+        "insar_mintpy_clip_align",
+        "insar_mintpy_run_pipeline",
+        "insar_mintpy_get_run_status",
+        "insar_mintpy_cancel_run",
+        "insar_mintpy_apply_corrections",
+        "insar_mintpy_query_result",
+        "insar_mintpy_query_pixel",
+        "insar_mintpy_export",
+        "insar_burst_safe_probe",
+        "insar_burst_safe_export",
+        "insar_burst_safe_validate",
+        "insar_burst_safe_cancel",
+        "insar_check_transit_weather",
+        "ifg_manifest_list",
+        "ifg_manifest_import_local_dir",
+        "ifg_manifest_verify_stack",
+        "ifg_manifest_remove_stack",
+        "ifg_manifest_prepare_workspace",
+        "ifg_manifest_open_dir",
         "desktop_active_resource_get",
         "desktop_active_resource_set",
         "shell_download_and_apply_app_update",
@@ -1016,4 +1084,31 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         !agent.contains("reveal"),
         "a model key is never read back to the UI"
     );
+}
+
+#[test]
+fn desktop_constructs_one_shared_hyp3_runtime_for_commands_and_agent() {
+    let lib = include_str!("../src/lib.rs");
+    let agent = include_str!("../src/agent.rs");
+    let runtime = lib
+        .find("fn run_desktop_with_application_service(")
+        .unwrap();
+    let block = &lib[runtime..];
+    let manifest = block.find("IfgManifestRuntimeState::new()").unwrap();
+    let hyp3 = block.find("Hyp3RuntimeState::new_with_manifest").unwrap();
+    let host = block.find("AgentHostState::new").unwrap();
+    assert!(
+        manifest < hyp3 && hyp3 < host,
+        "runtime ownership must be initialized before the Agent host"
+    );
+    assert_eq!(
+        block.matches("Hyp3RuntimeState::new_with_manifest").count(),
+        1
+    );
+    assert!(
+        block[host..].find("hyp3_state.clone()").unwrap()
+            < block[host..].find(".manage(hyp3_state)").unwrap()
+    );
+    assert!(agent.contains("hyp3_runtime: crate::hyp3::Hyp3RuntimeState,"));
+    assert!(agent.contains("hyp3_runtime: Some(self.hyp3_runtime.clone())"));
 }

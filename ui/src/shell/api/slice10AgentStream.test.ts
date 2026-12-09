@@ -395,7 +395,8 @@ test("W4 Slice 10 Subtask 2: Agent Stream Logic Suite", async (t) => {
   });
 
   // -------------------------------------------------------------
-  // D-extra-2: buildSendContext 键集恰为 aoi/time_range/source
+  // D-extra-2: buildSendContext 键集在未提供临时快照时恰为 aoi/time_range/source；
+  // 提供时额外带上只读的 insar_context（WS1 结构化进程上下文）。
   // -------------------------------------------------------------
   await t.test("D-extra-2: buildSendContext has exact keys and wraps aoi with name and geometry", () => {
     const ctx = buildSendContext(
@@ -421,6 +422,24 @@ test("W4 Slice 10 Subtask 2: Agent Stream Logic Suite", async (t) => {
     assert.equal(nullCtx.aoi, null);
     assert.equal(nullCtx.time_range, null);
     assert.equal(nullCtx.source, null);
+
+    const contextual = buildSendContext(null, null, null, undefined, {
+      schema_version: 1,
+      captured_at: "2026-10-01T00:00:00Z",
+      workflow: { stage: "idle" },
+      readiness: { status: "ready" },
+      credits: { remaining: 2 },
+      staged: { count: 0 },
+      cloud_jobs: { jobs: [] },
+      inversion: { pipeline_status: "idle" },
+      recent_errors: [],
+      truncated: false,
+    });
+    assert.deepEqual(
+      Object.keys(contextual).sort(),
+      ["aoi", "insar_context", "source", "time_range"].sort()
+    );
+    assert.equal(contextual.insar_context?.workflow?.stage, "idle");
   });
 
   // -------------------------------------------------------------

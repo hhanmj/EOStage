@@ -6,7 +6,7 @@ import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
 import type { AgentChannelView, AgentModelSelection } from "@/lib/generated/v3-contracts";
 import { __setEOStageAccountTestAdapter } from "@/shell/api/eostageAccount";
-import { AgentModelPicker } from "./AgentModelPicker";
+import { AgentModelPicker, syncAgentModelSelection } from "./AgentModelPicker";
 
 const officialLoggedOut: AgentChannelView = {
   id: "eostage-official",
@@ -30,10 +30,10 @@ test.afterEach(() => {
 
 test("logged-out persisted paid selection is coerced to the displayed free model", async () => {
   const selections: Array<AgentModelSelection | null> = [];
-  window.localStorage.setItem(
-    "eostage.agent.modelSelection",
-    JSON.stringify({ channel_id: "eostage-official", model_id: "paid-model" }),
-  );
+  syncAgentModelSelection("guest-free-session", {
+    channel_id: "eostage-official",
+    model_id: "paid-model",
+  });
 
   render(
     <AgentModelPicker

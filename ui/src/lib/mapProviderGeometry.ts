@@ -47,6 +47,41 @@ export function wgs84ToGcj02(longitude: number, latitude: number): [number, numb
   return [longitude + longitudeDelta, latitude + latitudeDelta];
 }
 
+export function gcj02ToWgs84(longitude: number, latitude: number): [number, number] {
+  if (outsideChina(longitude, latitude)) return [longitude, latitude];
+  let wgsLon = longitude;
+  let wgsLat = latitude;
+  for (let i = 0; i < 6; i += 1) {
+    const [estLon, estLat] = wgs84ToGcj02(wgsLon, wgsLat);
+    const dLon = estLon - longitude;
+    const dLat = estLat - latitude;
+    wgsLon -= dLon;
+    wgsLat -= dLat;
+    if (Math.abs(dLon) < 1e-10 && Math.abs(dLat) < 1e-10) break;
+  }
+  return [wgsLon, wgsLat];
+}
+
+export function projectLatLonForMapProvider(
+  latitude: number,
+  longitude: number,
+  providerCrs: MapProviderCrs,
+): { lat: number; lon: number } {
+  if (providerCrs !== "GCJ-02") return { lat: latitude, lon: longitude };
+  const [gcjLon, gcjLat] = wgs84ToGcj02(longitude, latitude);
+  return { lat: gcjLat, lon: gcjLon };
+}
+
+export function unprojectLatLonFromMapProvider(
+  latitude: number,
+  longitude: number,
+  providerCrs: MapProviderCrs,
+): { lat: number; lon: number } {
+  if (providerCrs !== "GCJ-02") return { lat: latitude, lon: longitude };
+  const [wgsLon, wgsLat] = gcj02ToWgs84(longitude, latitude);
+  return { lat: wgsLat, lon: wgsLon };
+}
+
 function cloneJson<T>(value: T): T {
   if (Array.isArray(value)) return value.map((item) => cloneJson(item)) as T;
   if (value && typeof value === "object") {

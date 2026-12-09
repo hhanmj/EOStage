@@ -302,6 +302,7 @@ export const shared: Messages["shared"] = {
     replyLine: "第 {index} 回応答：{parts}",
   },
   agentWork: {
+    hyp3Toolset: "HyP3 オンデマンドレーダー処理",
     durationSeconds: "{total} 秒",
     durationMinutesSeconds: "{minutes} 分 {seconds} 秒",
     durationHoursMinutes: "{hours} 時間 {minutes} 分",
@@ -453,7 +454,7 @@ export const shared: Messages["shared"] = {
       service_unavailable: "サービス到達不能",
       not_required: "認証不要",
     },
-    agentNotConnectedReason: "AI アシスタントサービスはまだ本番環境に接続されていません",
+    agentNotConnectedReason: "InSAR 知微サービスはまだ本番環境に接続されていません",
   },
   searchCardSource: {
     timeRange: "{start} 〜 {end}",

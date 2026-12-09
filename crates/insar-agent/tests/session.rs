@@ -14253,6 +14253,106 @@ fn session_truncate_restores_large_image_and_text_attachments_and_session_delete
 }
 
 #[test]
+fn hyp3_write_tools_require_persisted_approval_in_all_modes_and_only_plan_before_approval() {
+    let f = fixture("hyp3-write-tools-all-modes", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = ["hyp3_submit_jobs", "hyp3_download_job"]
+        .into_iter()
+        .map(|name| insar_agent_model::ToolDescription {
+            name: name.into(),
+            description: "hyp3 fixture".into(),
+            parameters: json!({"type":"object"}),
+        })
+        .collect();
+    for (idx, mode) in [
+        PermissionMode::ConfirmChanges,
+        PermissionMode::AutoApprove,
+        PermissionMode::FullAccess,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.host
+            .permission_mode_set_session(&f.session, Some(mode))
+            .unwrap();
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                &format!("hyp3-submit-{idx}"),
+                "hyp3_submit_jobs",
+                json!({"jobs":[],"confirm_credit_spend":true}),
+            ),
+            tool_turn(
+                &format!("hyp3-download-{idx}"),
+                "hyp3_download_job",
+                json!({"job_id":"job","filename":"product.zip"}),
+            ),
+            text_turn(json!({"text":"未批准，未执行。","claims":[]})),
+        ]);
+        f.host
+            .send(&f.session, "提交并下载", SendContext::default())
+            .unwrap();
+        events_of(&f, "conclusion", idx + 1);
+        assert!(
+            f.fake.extension_calls.lock().unwrap().is_empty(),
+            "{mode:?} bypassed approval: {:?}",
+            f.fake.extension_calls.lock().unwrap()
+        );
+        let rounds = tool_rounds(&f);
+        for cid in [format!("hyp3-submit-{idx}"), format!("hyp3-download-{idx}")] {
+            assert!(rounds
+                .iter()
+                .any(|r| r["call_id"] == cid && r["status"] == "failed"));
+        }
+    }
+    let f = fixture("hyp3-plan-approval", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = ["hyp3_submit_jobs", "hyp3_download_job"]
+        .into_iter()
+        .map(|name| insar_agent_model::ToolDescription {
+            name: name.into(),
+            description: "hyp3 fixture".into(),
+            parameters: json!({"type":"object"}),
+        })
+        .collect();
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("hyp3-propose", "propose_plan", json!({"steps":[
+            {"tool_id":"hyp3_submit_jobs","label_zh":"提交","input":{"jobs":[],"confirm_credit_spend":true}},
+            {"tool_id":"hyp3_download_job","label_zh":"下载","input":{"job_id":"job","filename":"product.zip"}}
+        ]})),
+        text_turn(json!({"text":"计划待批准。","claims":[]})),
+    ]);
+    f.host
+        .send(
+            &f.session,
+            "帮我先提交处理再下载产物",
+            SendContext::default(),
+        )
+        .unwrap();
+    let confirm = events_of(&f, "confirm_card", 1).pop().unwrap();
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "plan mode executed paid tools"
+    );
+    f.host
+        .plan_approve(
+            confirm["plan_id"].as_str().unwrap(),
+            confirm["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let calls = f.fake.extension_calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+        ["hyp3_submit_jobs", "hyp3_download_job"]
+    );
+    assert!(calls
+        .iter()
+        .all(|c| c.1.get("_eostage_approval_plan_id").is_some()));
+}
+
+#[test]
 fn gis_local_process_and_external_execute_require_approval_in_all_modes() {
     let f = fixture("gis-tools-all-modes-gate", vec![]);
     *f.fake.extension_tools.lock().unwrap() = vec![
@@ -15970,4 +16070,612 @@ fn intermediate_progress_commentary_with_tool_calls_persists_as_assistant_messag
             .is_some_and(|t| t.contains("**Checking sources**"))),
         "thinking summary header must also persist: {thinking_done:?}"
     );
+}
+
+#[test]
+fn ephemeral_sessions_stay_out_of_the_list_and_gc_never_deletes_a_persistent_one() {
+    let f = fixture("ephemeral-gc", vec![]);
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    assert!(scratch.ephemeral);
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .all(|summary| summary.session_id != scratch.session_id));
+    let all = f.host.sessions_list_with_ephemeral(false, true).unwrap();
+    assert!(all
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id && summary.ephemeral));
+
+    let removed = f.host.purge_stale_ephemeral_sessions().unwrap();
+    assert_eq!(removed, 1);
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == f.session));
+    assert!(!f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id));
+    assert!(matches!(
+        f.host.stream_poll(&scratch.session_id, 0),
+        Err(HostError::NotFound)
+    ));
+}
+
+#[test]
+fn promoting_an_ephemeral_session_keeps_its_id_events_and_run_ids() {
+    let f = fixture(
+        "promote",
+        vec![text_turn(json!({"text": "好的", "claims": []}))],
+    );
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    let run_id = f
+        .host
+        .send(&scratch.session_id, "整理一下", SendContext::default())
+        .unwrap();
+    events_in(&f, &scratch.session_id, "conclusion", 1);
+    let before = f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.session_id == scratch.session_id)
+        .unwrap();
+    assert_eq!(before.run_ids, vec![run_id.clone()]);
+    // A foreign or legacy summary can lose its title; promotion refills it
+    // from this session's first user message.
+    let path = f.root.join(format!(
+        "agent/sessions/{}/session.json",
+        scratch.session_id
+    ));
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["title"] = json!("");
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+    let promoted = f.host.session_promote(&scratch.session_id).unwrap();
+    assert_eq!(promoted.session_id, scratch.session_id);
+    assert!(!promoted.ephemeral);
+    assert!(promoted.promoted_at.is_some());
+    assert_eq!(promoted.title, "整理一下");
+    assert_eq!(promoted.created_at, before.created_at);
+    assert_eq!(promoted.run_ids, vec![run_id]);
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == promoted.session_id));
+    assert!(f
+        .host
+        .stream_poll(&promoted.session_id, 0)
+        .unwrap()
+        .events
+        .iter()
+        .any(|event| event.kind == "message"));
+    assert!(f.host.run_open(&promoted.run_ids[0]).is_ok());
+}
+
+#[test]
+fn a_routed_knowledge_reference_is_a_separate_read_only_system_block() {
+    let f = fixture(
+        "knowledge-context",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {
+            "active_module": "02",
+            "stage": "cloud_jobs_sync",
+            "stage_label": "云量作业同步"
+        },
+        "recent_errors": ["[02/HYP3_UNAUTHORIZED] 凭证无效 @2026-10-01T00:00:00Z"],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "这些作业为什么一直失败",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+
+    let body = first_outbound(&f, &run_id);
+    let messages = body["messages"].as_array().unwrap();
+    let knowledge: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.contains("[insar-knowledge-reference]"))
+        .collect();
+    assert_eq!(knowledge.len(), 1, "exactly one knowledge block");
+    let block = knowledge[0];
+    assert!(block.contains("read_only=true"), "{block}");
+    assert!(block.contains("authorization=none"), "{block}");
+    assert!(block.contains("web_search=disabled"), "{block}");
+    assert!(
+        block.contains("[skill] id=hyp3-jobs-and-credits"),
+        "HYP3_UNAUTHORIZED must inject the HyP3 skill: {block}"
+    );
+    assert!(block.contains("[docs] id="), "{block}");
+
+    // The reference never joins a user bubble, and the user body keeps no
+    // diagnostic or skill text at all.
+    let user_bodies: Vec<String> = messages
+        .iter()
+        .filter(|message| message["role"] == "user" || message["role"] == "user_multimodal")
+        .map(|message| message["content"].to_string())
+        .collect();
+    assert!(!user_bodies.is_empty());
+    for user in user_bodies {
+        assert!(!user.contains("[insar-knowledge-reference]"), "{user}");
+        assert!(!user.contains("HYP3_UNAUTHORIZED"), "{user}");
+    }
+}
+
+#[test]
+fn no_insar_context_never_injects_a_knowledge_reference() {
+    let f = fixture(
+        "knowledge-absent",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let run_id = f
+        .host
+        .send(&f.session, "你好", SendContext::default())
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+    let body = first_outbound(&f, &run_id);
+    assert!(
+        !body.to_string().contains("[insar-knowledge-reference]"),
+        "no snapshot must mean no knowledge block"
+    );
+}
+
+#[test]
+fn knowledge_routing_never_injects_more_than_two_skills() {
+    let f = fixture(
+        "knowledge-cap",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {
+            "active_module": "04",
+            "stage": "inversion_pipeline",
+            "stage_label": "反演管线"
+        },
+        "recent_errors": [
+            "[01/EARTHDATA_TOKEN_MISSING] 令牌缺失 @unknown",
+            "[02/HYP3_UNAUTHORIZED] 凭证无效 @unknown",
+            "[04/MINTPY_REFERENCE_POINT_MISSING] 参考点缺失 @unknown"
+        ],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "诊断一下",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+    let body = first_outbound(&f, &run_id).to_string();
+    assert!(body.contains("[insar-knowledge-reference]"), "{body}");
+    assert!(
+        body.matches("[skill] id=").count() <= 2,
+        "at most two skills are ever routed"
+    );
+}
+
+#[test]
+fn a_passive_process_snapshot_never_joins_the_user_body() {
+    let f = fixture(
+        "passive-context",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {"stage": "idle", "stage_label": "passive-canary-value"},
+        "readiness": {"earthdata_status": "ready"},
+        "credits": {"remaining_credits": 3},
+        "staged": {"scene_count": 0},
+        "cloud_jobs": {"recent_jobs": []},
+        "inversion": {"pipeline_status": "idle"},
+        "recent_errors": [],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "看一下当前状态",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+
+    let body = first_outbound(&f, &run_id);
+    assert!(
+        body.to_string().contains("[insar-live-context]"),
+        "the passive block reaches the model as a system/developer aid"
+    );
+    let user_bodies: Vec<String> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user" || message["role"] == "user_multimodal")
+        .map(|message| message["content"].to_string())
+        .collect();
+    assert!(!user_bodies.is_empty());
+    for user in user_bodies {
+        assert!(!user.contains("[insar-live-context]"), "{user}");
+        assert!(!user.contains("passive-canary-value"), "{user}");
+    }
+    let system_texts: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert!(
+        system_texts.iter().any(|text| text.contains(
+            "不得据此写盘、创建或控制下载任务、触发 HyP3 扣费、删除数据"
+        )),
+        "the block states that it authorizes nothing: {system_texts:?}"
+    );
+    assert!(system_texts
+        .iter()
+        .any(|text| text.contains("authorization=none")));
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let user_event = events
+        .iter()
+        .find(|event| event.kind == "message" && event.payload["role"] == "user")
+        .unwrap();
+    assert!(!user_event.payload["text"]
+        .to_string()
+        .contains("passive-canary-value"));
+    // The persisted user turn keeps no snapshot: the field stays null and the
+    // bubble keeps no trace of the passive payload.
+    assert!(user_event.payload["context"]["insar_context"].is_null());
+    assert!(!user_event.payload["context"]
+        .to_string()
+        .contains("passive-canary-value"));
+}
+
+#[test]
+fn gc_final_check_spares_a_session_promoted_after_the_list_snapshot() {
+    let f = fixture("gc-promote-race", vec![]);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    // A sweep may have listed this session while it was still ephemeral;
+    // promotion lands before the delete decision, so the stale snapshot must
+    // not be trusted.
+    let promoted = f.host.session_promote(&scratch.session_id).unwrap();
+    assert!(!promoted.ephemeral);
+    assert!(!f
+        .host
+        .delete_ephemeral_session_if_residue(&scratch.session_id, now_ms)
+        .unwrap());
+    assert!(f
+        .host
+        .sessions_list()
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id));
+    assert!(f.host.stream_poll(&scratch.session_id, 0).is_ok());
+
+    // A genuinely leftover ephemeral session is still removed by the same
+    // final check.
+    let residue = f
+        .host
+        .session_create_with(Some("残留".into()), None, true)
+        .unwrap();
+    assert!(f
+        .host
+        .delete_ephemeral_session_if_residue(&residue.session_id, now_ms)
+        .unwrap());
+    assert!(matches!(
+        f.host.stream_poll(&residue.session_id, 0),
+        Err(HostError::NotFound)
+    ));
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[test]
+fn gc_store_error_keeps_an_ephemeral_session() {
+    let f = fixture("gc-store-error", vec![]);
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    // Force the authoritative run-index read itself to fail, rather than
+    // simulating an unavailable Store connection. GC must propagate the
+    // error and leave the ephemeral session untouched.
+    f.sql("DROP TABLE agent_runs");
+    assert!(matches!(
+        f.host
+            .delete_ephemeral_session_if_residue(&scratch.session_id, unix_now_ms()),
+        Err(HostError::Store(_))
+    ));
+    assert_eq!(f.host.purge_stale_ephemeral_sessions().unwrap(), 0);
+    assert!(f.host.stream_poll(&scratch.session_id, 0).is_ok());
+    assert!(f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id && summary.ephemeral));
+}
+
+#[test]
+fn gc_final_check_spares_a_run_that_just_started() {
+    let f = fixture(
+        "gc-run-race",
+        vec![text_turn(json!({"text": "好的", "claims": []}))],
+    );
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    // The session is older than the 24-hour ceiling before the run starts:
+    // a GC snapshot from this moment would call it expired. The fresh run's
+    // own registration time must win.
+    let path = f.root.join(format!(
+        "agent/sessions/{}/session.json",
+        scratch.session_id
+    ));
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["created_at"] = json!("2020-01-01T00:00:00Z");
+    stored["updated_at"] = json!("2020-01-01T00:00:00Z");
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    f.replay.open_delay_ms.store(300, Ordering::SeqCst);
+    let host = Arc::clone(&f.host);
+    let session = scratch.session_id.clone();
+    let sender = std::thread::spawn(move || host.send(&session, "开始", SendContext::default()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.host.activity_status().unwrap().live_runs == 0 {
+        assert!(Instant::now() < deadline, "run never registered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // The list said "inactive" a moment ago; the live run says otherwise.
+    assert!(!f
+        .host
+        .delete_ephemeral_session_if_residue(&scratch.session_id, now_ms)
+        .unwrap());
+    assert!(f.host.stream_poll(&scratch.session_id, 0).is_ok());
+    let run_id = sender.join().unwrap().unwrap();
+    events_in(&f, &scratch.session_id, "conclusion", 1);
+    f.replay.open_delay_ms.store(0, Ordering::SeqCst);
+    // Once the run has settled, its persisted record still makes the hidden
+    // session non-empty: usage and task ownership must survive GC.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.host.activity_status().unwrap().live_runs > 0 {
+        assert!(Instant::now() < deadline, "run never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!f
+        .host
+        .delete_ephemeral_session_if_residue(&scratch.session_id, unix_now_ms())
+        .unwrap());
+    assert!(f.host.run_open(&run_id).is_ok());
+}
+
+#[test]
+fn send_refuses_an_invalid_snapshot_before_any_side_effect() {
+    let f = fixture("invalid-context", vec![]);
+    for snapshot in [
+        json!({"schema_version": 0, "captured_at": "2026-10-01T00:00:00Z"}),
+        json!({"schema_version": 1, "captured_at": ""}),
+    ] {
+        let snapshot: insar_core::AgentInsarLiveContextSnapshot =
+            serde_json::from_value(snapshot).unwrap();
+        assert!(matches!(
+            f.host.send(
+                &f.session,
+                "hi",
+                SendContext {
+                    insar_context: Some(snapshot),
+                    ..SendContext::default()
+                }
+            ),
+            Err(HostError::Invalid)
+        ));
+    }
+    // Unknown nested keys are refused at the typed contract boundary, before
+    // a run or any other side effect can start.
+    assert!(serde_json::from_value::<SendContext>(json!({
+        "insar_context": {
+            "schema_version": 1,
+            "captured_at": "2026-10-01T00:00:00Z",
+            "workflow": {"stage": "idle", "note": "nested-canary"}
+        }
+    }))
+    .is_err());
+    assert!(f.host.stream_poll(&f.session, 0).unwrap().events.is_empty());
+    assert_eq!(f.host.activity_status().unwrap().live_runs, 0);
+    let runs = f.root.join("agent").join("runs");
+    assert_eq!(
+        fs::read_dir(&runs)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "no run directory before validation passes"
+    );
+}
+
+#[test]
+fn a_final_model_request_keeps_no_path_tail_or_email() {
+    let f = fixture(
+        "final-request-redaction",
+        vec![text_turn(json!({"text": "收到", "claims": []}))],
+    );
+    let snapshot: insar_core::AgentInsarLiveContextSnapshot = serde_json::from_value(json!({
+        "schema_version": 1,
+        "captured_at": "2026-10-01T00:00:00Z",
+        "workflow": {
+            "stage_label": concat!(
+                "/Users/审查/Application Support/LEAK-TAIL/out.tif ",
+                "C:\\Users\\审查\\My Data\\LEAK-TAIL\\out.tif ",
+                "/Volumes/测试盘/External Disk/LEAK-TAIL/out.tif ",
+                "请发到 user@example.com. ",
+                "联系 owner.name+tag@example.co.uk，谢谢 ",
+                "联系owner@example.com，谢谢 ",
+                "🙂emoji@example.com。"
+            )
+        },
+        "readiness": {"earthdata_status": "ready"},
+        "credits": {"remaining_credits": 1},
+        "staged": {},
+        "cloud_jobs": {},
+        "inversion": {"pipeline_status": "idle"},
+        "recent_errors": [],
+        "truncated": false
+    }))
+    .unwrap();
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "看一下",
+            SendContext {
+                insar_context: Some(snapshot),
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    events_in(&f, &f.session, "conclusion", 1);
+    let body = first_outbound(&f, &run_id).to_string();
+    for leaked in [
+        "Application Support",
+        "My Data",
+        "External Disk",
+        "测试盘",
+        "LEAK-TAIL",
+        "user@example.com",
+        "owner.name+tag@example.co.uk",
+        "owner@example.com",
+        "emoji@example.com",
+    ] {
+        assert!(!body.contains(leaked), "{leaked} leaked: {body}");
+    }
+    assert!(body.contains("[insar-live-context]"), "{body}");
+}
+
+#[test]
+fn gc_keeps_ephemeral_run_usage_and_task_ownership() {
+    let f = fixture("gc-keeps-ephemeral-run", vec![]);
+    f.fake.create_ok.store(true, Ordering::SeqCst);
+    seed_batch(&f, "batch-b", json!({}), sar_products(), &[]);
+    let scratch = f
+        .host
+        .session_create_with(Some("临时".into()), None, true)
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        turn_with_usage(
+            json!({"tool_calls": [{"index": 0, "id": "p1", "function": {"name": "propose_plan", "arguments": json!({"steps": [{"tool_id": "create_task", "input": {
+                "batch_id": "batch-b", "revision": 0, "item_ids": ["B1", "B2"], "options": {}}}]}).to_string()}}]}),
+            70,
+            5,
+        ),
+        text_turn(json!({"text": "已提出下载", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&scratch.session_id, "下载这些", SendContext::default())
+        .unwrap();
+    let card = events_in(&f, &scratch.session_id, "confirm_card", 1)[0].clone();
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_in(&f, &scratch.session_id, "conclusion", 1);
+    let created: Vec<String> = f
+        .fake
+        .store
+        .lock()
+        .unwrap()
+        .core_restore(false)
+        .unwrap()
+        .tasks
+        .iter()
+        .map(|task| task.task_id.clone())
+        .filter(|id| id.starts_with("agent-task-"))
+        .collect();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(
+        serde_json::to_value(f.host.run_open(&run_id).unwrap().run).unwrap()["usage_total"],
+        json!({"prompt": 70, "completion": 5, "total": 75})
+    );
+    assert_eq!(f.host.purge_stale_ephemeral_sessions().unwrap(), 0);
+    assert!(f
+        .host
+        .sessions_list_with_ephemeral(true, true)
+        .unwrap()
+        .iter()
+        .any(|summary| summary.session_id == scratch.session_id && summary.ephemeral));
+    assert_eq!(
+        serde_json::to_value(f.host.runs_list(&scratch.session_id).unwrap().remove(0)).unwrap()
+            ["usage_total"],
+        json!({"prompt": 70, "completion": 5, "total": 75})
+    );
+    assert!(
+        !f.host
+            .sessions_list()
+            .unwrap()
+            .iter()
+            .any(|summary| summary.session_id == scratch.session_id),
+        "the temporary chat still stays out of the history list"
+    );
+    let result = f.host.stop_all().unwrap();
+    assert_eq!(result.cancelled_tasks, created);
 }

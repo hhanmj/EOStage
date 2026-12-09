@@ -93,9 +93,15 @@ export interface AgentSessionAttachmentData {
 }
 
 export type DesktopAgentBridge = {
-  /** Not archived sessions, pinned first; `includeArchived` adds archived ones. */
-  sessionsList(options?: { includeArchived?: boolean }): Promise<AgentSessionSummary[]>;
-  sessionsCreate(title?: string | null, workspaceId?: string | null): Promise<AgentSessionSummary>;
+  /** Not archived sessions, pinned first; `includeArchived` adds archived ones. `includeEphemeral` is for internal diagnostics only. */
+  sessionsList(options?: { includeArchived?: boolean; includeEphemeral?: boolean }): Promise<AgentSessionSummary[]>;
+  sessionsCreate(
+    title?: string | null,
+    workspaceId?: string | null,
+    ephemeral?: boolean,
+  ): Promise<AgentSessionSummary>;
+  /** Promotes an ephemeral session in place; its id, messages and run ids stay. */
+  sessionsPromote(sessionId: string): Promise<AgentSessionSummary>;
   sessionsDelete(sessionId: string): Promise<void>;
   sessionsRename(sessionId: string, title: string): Promise<AgentSessionSummary>;
   sessionsSetPinned(sessionId: string, pinned: boolean): Promise<AgentSessionSummary>;

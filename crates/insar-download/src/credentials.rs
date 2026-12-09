@@ -2660,6 +2660,150 @@ pub(crate) fn material_to_transfer_auth_for_test(
     material_to_transfer_auth(material)
 }
 
+#[derive(Clone)]
+pub struct ResolvedEarthdataBearerToken {
+    token: zeroize::Zeroizing<String>,
+    pub credential_fingerprint: String,
+    pub from_static_token: bool,
+}
+
+impl fmt::Debug for ResolvedEarthdataBearerToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResolvedEarthdataBearerToken")
+            .field("token", &"[REDACTED]")
+            .field("credential_fingerprint", &self.credential_fingerprint)
+            .field("from_static_token", &self.from_static_token)
+            .finish()
+    }
+}
+
+impl ResolvedEarthdataBearerToken {
+    pub fn expose_token(&self) -> &str {
+        self.token.as_str()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EarthdataBearerTokenError {
+    #[error("未配置可用的 Earthdata 凭据，请先在设置中保存账号或 Token")]
+    Missing,
+    #[error("Earthdata 凭据无效或被拒绝，请检查账号密码或更新 Token")]
+    InvalidOrUnauthorized,
+    #[error("Earthdata 账号尚未授权 ASF 应用，请先在浏览器登录一次 ASF Vertex")]
+    AsfAuthorizationRequired,
+    #[error("连接 Earthdata 认证服务失败: {0}")]
+    TransportOrProxy(String),
+}
+
+/// Return a secret-free fingerprint of the currently active Earthdata credential
+/// without performing any network request.
+pub fn current_earthdata_credential_fingerprint() -> Result<String, EarthdataBearerTokenError> {
+    let auth = resolve_earthdata_credential(EarthdataCredentialSource::Auto, None).map_err(
+        |err| match err {
+            EarthdataCredentialError::Missing | EarthdataCredentialError::NetrcRead => {
+                EarthdataBearerTokenError::Missing
+            }
+            EarthdataCredentialError::Invalid
+            | EarthdataCredentialError::NetrcParse
+            | EarthdataCredentialError::BurstCookieRequired => {
+                EarthdataBearerTokenError::InvalidOrUnauthorized
+            }
+        },
+    )?;
+    Ok(auth.credential_fingerprint_sha256())
+}
+
+/// Resolve an Earthdata Bearer Token using the active `ProxyPolicy`.
+/// Stored Bearer tokens return immediately with zero network requests; stored
+/// Basic/netrc logins exchange via EDL's `find_or_create_token` endpoint.
+pub fn resolve_earthdata_bearer_token_with_proxy(
+    proxy_policy: insar_core::ProxyPolicy,
+) -> Result<ResolvedEarthdataBearerToken, EarthdataBearerTokenError> {
+    let auth = resolve_earthdata_credential(EarthdataCredentialSource::Auto, None).map_err(
+        |err| match err {
+            EarthdataCredentialError::Missing | EarthdataCredentialError::NetrcRead => {
+                EarthdataBearerTokenError::Missing
+            }
+            EarthdataCredentialError::Invalid
+            | EarthdataCredentialError::NetrcParse
+            | EarthdataCredentialError::BurstCookieRequired => {
+                EarthdataBearerTokenError::InvalidOrUnauthorized
+            }
+        },
+    )?;
+    resolve_bearer_token_from_auth(&auth, proxy_policy, None)
+}
+
+pub(crate) fn resolve_bearer_token_from_auth(
+    auth: &TransferAuth,
+    proxy_policy: insar_core::ProxyPolicy,
+    test_endpoints: Option<(&str, &str, &str)>,
+) -> Result<ResolvedEarthdataBearerToken, EarthdataBearerTokenError> {
+    let fingerprint = auth.credential_fingerprint_sha256();
+    match auth {
+        TransferAuth::Bearer(secret) => {
+            let token = crate::http_transfer::expose_transfer_auth_bearer(secret);
+            if token.is_empty() || token.chars().any(char::is_control) {
+                return Err(EarthdataBearerTokenError::InvalidOrUnauthorized);
+            }
+            Ok(ResolvedEarthdataBearerToken {
+                token: zeroize::Zeroizing::new(token),
+                credential_fingerprint: fingerprint,
+                from_static_token: true,
+            })
+        }
+        TransferAuth::Basic { .. } => {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut transfer = crate::http_transfer::HttpTransfer::new_with_proxy_policy(
+                crate::TransferOptions::default(),
+                proxy_policy,
+            )
+            .map_err(|err| EarthdataBearerTokenError::TransportOrProxy(err.to_string()))?;
+
+            #[cfg(test)]
+            if let Some((token_url, auth_url, scope_url)) = test_endpoints {
+                transfer
+                    .set_resolved_earthdata_session_endpoints_for_test(
+                        token_url, auth_url, scope_url,
+                    )
+                    .map_err(|err| EarthdataBearerTokenError::TransportOrProxy(err.to_string()))?;
+            }
+            #[cfg(not(test))]
+            let _ = test_endpoints;
+
+            if let Err(failure) = transfer.ensure_earthdata_session_with_credential(auth) {
+                return Err(map_edl_exchange_failure(&failure));
+            }
+            let token = transfer
+                .earthdata_session_token()
+                .map(|token| token.trim().to_owned())
+                .filter(|token| !token.is_empty())
+                .ok_or(EarthdataBearerTokenError::InvalidOrUnauthorized)?;
+            Ok(ResolvedEarthdataBearerToken {
+                token: zeroize::Zeroizing::new(token),
+                credential_fingerprint: fingerprint,
+                from_static_token: false,
+            })
+        }
+        TransferAuth::None => Err(EarthdataBearerTokenError::Missing),
+    }
+}
+
+fn map_edl_exchange_failure(failure: &insar_core::DownloadFailure) -> EarthdataBearerTokenError {
+    if failure.code == "DL004" {
+        if failure.reason_zh.to_ascii_lowercase().contains("eula")
+            || failure.reason_zh.contains("授权")
+        {
+            EarthdataBearerTokenError::AsfAuthorizationRequired
+        } else {
+            EarthdataBearerTokenError::InvalidOrUnauthorized
+        }
+    } else {
+        EarthdataBearerTokenError::TransportOrProxy(failure.reason_zh.clone())
+    }
+}
+
 /// Resolve a bearer token usable for authenticated metadata search of the
 /// restricted legacy SAR collections (ERS-1/2, RADARSAT-1, JERS-1). A stored
 /// Earthdata token is returned directly; otherwise the saved login is

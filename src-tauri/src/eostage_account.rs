@@ -1928,6 +1928,24 @@ mod tests {
     }
 
     #[test]
+    fn guest_token_normalizes_and_deduplicates_free_models() {
+        let token = GuestToken::with_free_models(
+            "eos_guest_test",
+            123,
+            vec![
+                " free-model ".into(),
+                "free-model".into(),
+                " ".into(),
+                "x".repeat(257),
+                "vision-model".into(),
+            ],
+        );
+        assert_eq!(token.free_models(), &["free-model", "vision-model"]);
+        assert!(token.allows_model("free-model"));
+        assert!(!token.allows_model(" free-model "));
+    }
+
+    #[test]
     fn merge_official_models_clears_stale_free_flag_on_delisted_models() {
         let initial_remote = vec![
             serde_json::json!({

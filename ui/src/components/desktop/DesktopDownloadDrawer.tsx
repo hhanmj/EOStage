@@ -84,6 +84,7 @@ import {
   isOrbitCompanion,
 } from "@/shell/api/orbitChildRows";
 import { TaskArtifactsVerificationPanel } from "./TaskArtifactsVerificationPanel.tsx";
+import { BurstLocal2SafeActionBar } from "./BurstLocal2SafeActionBar.tsx";
 import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
 import { DownloadFilterBar, taskDataTypeKey } from "./DownloadFilterBar.tsx";
@@ -2091,6 +2092,8 @@ export function TaskDetailView({
             </div>
           </div>
         )}
+
+        <BurstLocal2SafeActionBar task={task} />
 
         {task.status === "failed" && (() => {
           const reason = failureReasonLine(task);

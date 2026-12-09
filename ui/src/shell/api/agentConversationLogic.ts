@@ -179,6 +179,53 @@ export interface OrbitBadgeItem {
   tone: "asc" | "desc" | "other";
 }
 
+export interface ProjectedHyp3Approval {
+  operation: "hyp3_submit_jobs" | "hyp3_download_job";
+  deployment: string;
+  jobCount: number;
+  jobTypes: Array<{ jobType: string; count: number }>;
+  estimatedCredits: number | null;
+  previews: string[];
+  jobId: string | null;
+  filename: string | null;
+}
+
+const HYP3_PRODUCT_PREFIX = "hyp3:v1:";
+
+export function parseHyp3ApprovalProduct(product: string): ProjectedHyp3Approval | null {
+  if (!product.startsWith(HYP3_PRODUCT_PREFIX) || product.length > 64 * 1024) return null;
+  try {
+    const raw = JSON.parse(product.slice(HYP3_PRODUCT_PREFIX.length)) as Record<string, unknown>;
+    if (raw.version !== 1) return null;
+    const operation = raw.operation === "hyp3_submit_jobs" ? "hyp3_submit_jobs" : raw.operation === "hyp3_download_job" ? "hyp3_download_job" : null;
+    if (!operation || typeof raw.deployment !== "string" || typeof raw.job_count !== "number") return null;
+    const jobTypes = raw.job_types && typeof raw.job_types === "object"
+      ? Object.entries(raw.job_types as Record<string, unknown>)
+          .filter((entry): entry is [string, number] => typeof entry[1] === "number")
+          .map(([jobType, count]) => ({ jobType, count }))
+      : [];
+    const previews = Array.isArray(raw.previews)
+      ? raw.previews.map((entry) => {
+          if (!entry || typeof entry !== "object") return "";
+          const value = entry as Record<string, unknown>;
+          return `${String(value.job_type ?? "")}: ${String(value.scenes ?? "")}`.trim();
+        }).filter(Boolean)
+      : [];
+    return {
+      operation,
+      deployment: raw.deployment,
+      jobCount: raw.job_count,
+      jobTypes,
+      estimatedCredits: typeof raw.estimated_credits === "number" ? raw.estimated_credits : null,
+      previews,
+      jobId: typeof raw.job_id === "string" ? raw.job_id : null,
+      filename: typeof raw.filename === "string" ? raw.filename : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export interface ProjectedConfirmCard {
   source: string;
   conditionBadges: string[];
@@ -188,6 +235,7 @@ export interface ProjectedConfirmCard {
   state: "pending" | "approved" | "rejected" | "expired" | "superseded";
   resultLine: string | null;
   orbitBadges: OrbitBadgeItem[];
+  hyp3: ProjectedHyp3Approval | null;
 }
 
 /**
@@ -198,9 +246,14 @@ export function projectConfirmCard(
   subsequent: StreamProgressCardItem | null
 ): ProjectedConfirmCard {
   const extracted = confirmSnapshotOf(item.snapshot);
+  const hyp3 = parseHyp3ApprovalProduct(extracted.range.product);
 
   const conditionBadges: string[] = [];
-  if (extracted.range.product && extracted.range.product !== "未知") { // i18n-exempt: backend snapshot sentinel
+  if (hyp3) {
+    for (const entry of hyp3.jobTypes) {
+      conditionBadges.push(`${entry.jobType} ×${entry.count}`);
+    }
+  } else if (extracted.range.product && extracted.range.product !== "未知") { // i18n-exempt: backend snapshot sentinel
     conditionBadges.push(extracted.range.product);
   }
   if (extracted.range.time_range) {
@@ -298,7 +351,7 @@ export function projectConfirmCard(
   }
 
   return {
-    source: extracted.source || t("agent.conversation.unknownSource"),
+    source: hyp3 ? t("agent.confirm.hyp3Source") : extracted.source || t("agent.conversation.unknownSource"),
     conditionBadges: conditionBadges.map(formatOrbitTerms),
     aoiLine,
     estimatedSizeZh: extracted.estimated_bytes_zh || t("agent.conversation.unknownSize"),
@@ -306,6 +359,7 @@ export function projectConfirmCard(
     state,
     resultLine,
     orbitBadges,
+    hyp3,
   };
 }
 

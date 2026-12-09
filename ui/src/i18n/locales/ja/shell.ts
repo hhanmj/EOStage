@@ -323,7 +323,7 @@ export const shell: Messages["shell"] = {
     drawerExampleDesc: "このスキルの適用対象と処理目的を簡潔に入力",
     drawerExamplePrompt: "モデルに適用する完全な SKILL.md 指示や手順を入力…",
     myConnectorsTitle: "マイコネクタ",
-    myConnectorsDesc: "外部 MCP サーバー (HTTP またはローカル Stdio) を接続し、Agent からデータベースや GIS ツールを呼び出せます。",
+    myConnectorsDesc: "外部 MCP サーバー (HTTP またはローカル Stdio) を接続し、InSAR 知微がデータベースや GIS ツールを呼び出せます。",
     customConnectorBtn: "カスタムコネクタ",
     addConnectorTitle: "カスタム MCP コネクタを追加 (HTTP / Stdio)",
     connectorNamePlaceholder: "コネクタ名（例：PostGIS Spatial MCP）",
@@ -516,6 +516,7 @@ export const shell: Messages["shell"] = {
     routes: {
       agent: "スマート検索",
       workbench: "マップワークベンチ",
+      insar: "InSAR クラウド処理",
       downloads: "ダウンロードとタスク",
       history: "すべてのチャット",
       plugins: "プラグインとスキル",
@@ -534,6 +535,7 @@ export const shell: Messages["shell"] = {
   nav: {
     main: "メインナビゲーション",
     mapWorkbench: "マップワークベンチ",
+    insar: "InSAR クラウド処理",
     downloads: "ダウンロードセンター",
     plugins: "プラグインとスキル",
     settings: "設定",
@@ -816,7 +818,7 @@ export const shell: Messages["shell"] = {
     termsBody2: "EOStage 公式ホストモデルは Credits 単位で計測されます。新規登録特典の体験 Credits には有効期限があり期限後に自動失効します。チャージ・引換で取得した Credits は実際のモデル利用量に応じて消費され換金不可ですが、システム障害による異常消費時はサポートへお問い合わせください。",
     termsHeading3: "3. データソース・地図タイル・AI プロバイダ利用規約",
     termsBody3: "衛星データ提供元（CDSE、NASA Earthdata、USGS、ASF、Google Earth Engine 等）および各種オンライン地図タイル（天地図、OpenStreetMap、ArcGIS Online、Google、高徳等）は各提供元の規約・クォータに従ってください（天地図タイルの一括ダウンロードにはご自身の天地図キーが必要です）。",
-    termsBody4: "EOStage は独立したオープンソースプロジェクトであり、OpenAI、Anthropic、GitHub、Google、Moonshot AI 等とは提携関係にありません。サードパーティの OAuth 連携は各社の利用規約の対象となり、利用者の自己責任でご使用ください。AI 出力は参考情報であり、重要な研究・工学判断は原画像と公式データに基づいて確認してください。",
+    termsBody4: "EOStage は独立したオープンソースプロジェクトであり、OpenAI、Anthropic、GitHub、Google、Moonshot AI 等とは提携関係にありません。サードパーティの OAuth 連携は各社の利用規約の対象となり、利用者の自己責任でご使用ください。InSAR 知微の出力は参考情報であり、重要な研究・工学判断は原画像と公式データに基づいて確認してください。",
     privacyHeading1: "1. ローカル優先と無断追跡なし",
     privacyBody1: "タスク記録・検索バッチ・ワークスペース設定・AOI 境界はすべてお使いの端末に保存されます。外部データアカウントや API キーは OS キーチェーンまたはローカル暗号化で保護され、許可なく EOStage サーバーへ送信されることはありません。",
     privacyHeading2: "2. メールサインインとセッション資格情報",

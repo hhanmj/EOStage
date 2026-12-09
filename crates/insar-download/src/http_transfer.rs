@@ -248,6 +248,26 @@ impl TransferAuth {
             Self::Basic { .. } => crate::ShadowAuthKind::EarthdataBasic,
         }
     }
+
+    pub(crate) fn credential_fingerprint_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        match self {
+            Self::None => hasher.update(b"none"),
+            Self::Bearer(token) => {
+                hasher.update(b"bearer\0");
+                hasher.update(token.expose().as_bytes());
+            }
+            Self::Basic { username, password } => {
+                hasher.update(b"basic\0");
+                hasher.update(username.expose().as_bytes());
+                hasher.update(b"\0");
+                hasher.update(password.expose().as_bytes());
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    }
 }
 
 impl fmt::Debug for TransferRequest {

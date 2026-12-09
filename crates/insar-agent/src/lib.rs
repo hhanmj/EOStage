@@ -3,12 +3,14 @@
 pub mod aoi;
 pub mod catalog;
 pub mod citation;
+pub mod context_sanitize;
 pub mod executor;
 pub mod fact_verifier;
 pub mod goal_manifest;
 pub mod guardrails;
 pub mod history;
 pub mod host;
+pub mod insar_knowledge;
 pub mod message_dir;
 pub mod outbound;
 pub mod permission;

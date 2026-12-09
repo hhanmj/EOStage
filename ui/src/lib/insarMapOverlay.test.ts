@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildInsarMapOverlayFromResult,
+  createInsarMapGenerationTracker,
+  formatInsarMetricNumber,
+  parseBoundsLatLonToBbox,
+} from "./insarMapOverlay.ts";
+
+test("formatInsarMetricNumber keeps exact 0.0 finite and rejects null/NaN", () => {
+  assert.equal(formatInsarMetricNumber(0.0, 2), "0.00");
+  assert.equal(formatInsarMetricNumber(-0.0, 2), "0.00");
+  assert.equal(formatInsarMetricNumber(-0.0001, 2), "0.00");
+  assert.equal(formatInsarMetricNumber(null, 2), "—");
+  assert.equal(formatInsarMetricNumber(undefined, 2), "—");
+  assert.equal(formatInsarMetricNumber(Number.NaN, 2), "—");
+});
+
+test("buildInsarMapOverlayFromResult prefers EPSG:3857 warped overlay and attaches provenance", () => {
+  const layer = buildInsarMapOverlayFromResult({
+    overview: {
+      preview_png_data_url: "data:image/png;base64,NATIVE",
+      bounds_latlon: [31.5, 117.0, 32.0, 117.6],
+      map_overlay_png_data_url: "data:image/png;base64,WARPED3857",
+      map_overlay_bounds_latlon: [31.49, 116.99, 32.01, 117.61],
+      map_overlay_crs: "EPSG:3857",
+      map_overlay_alignment_mode: "gdal_warp_epsg3857",
+      map_overlay_alignment_error_m: {
+        rms_m: 12.4,
+        max_m: 28.1,
+        pixel_size_m: 80.0,
+        control_point_count: 25,
+        roundtrip_exact_count: 25,
+      },
+      crs_epsg: 32650,
+      unit: "mm/yr",
+      reference_lat: 31.82,
+      reference_lon: 117.22,
+      reference_date: "20260913",
+      dates: ["20260913", "20260925"],
+      stats: {
+        min_mm_yr: -24.5,
+        max_mm_yr: 18.2,
+        mean_mm_yr: 0.0,
+        p98_abs_mm_yr: 25.0,
+        valid_sampled_pixels: 1200,
+      },
+      provenance: {
+        engine: "MintPy",
+        engine_version: "1.6.1",
+        gdal_version: "3.9.2",
+        algorithm: "SBAS",
+        deramp: "linear",
+        troposphere: "no",
+        topographic_residual: "true",
+        active_velocity_file: "velocity_corrected.h5",
+        timeseries_base_sha256: "3d4a1f74aabbccdd",
+      },
+    },
+    workspaceDir: "/tmp/ws",
+    stackId: "hyp3:basic:eostage-sbas-hefei",
+    stackName: "eostage-sbas-hefei",
+    sourceKind: "hyp3",
+  });
+
+  assert.ok(layer !== null);
+  assert.equal(layer.pngDataUrl, "data:image/png;base64,WARPED3857");
+  assert.deepEqual(layer.boundsWgs84, {
+    south: 31.49,
+    west: 116.99,
+    north: 32.01,
+    east: 117.61,
+  });
+  assert.equal(layer.overlayCrs, "EPSG:3857");
+  assert.equal(layer.meanMmYr, 0);
+  assert.equal(layer.provenance.engine, "MintPy");
+  assert.equal(layer.provenance.engineVersion, "1.6.1");
+  assert.equal(layer.provenance.timeseriesBaseSha8, "3d4a1f74");
+  assert.equal(parseBoundsLatLonToBbox([32, 117, 31, 118]), null);
+
+  assert.ok(!JSON.stringify(layer.provenance).includes("/tmp/ws"));
+});
+
+test("parseBoundsLatLonToBbox rejects out-of-range WGS84 coordinates and degenerate boxes", () => {
+  assert.equal(parseBoundsLatLonToBbox([-91, 10, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, 10, 90.1, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, -181, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, 10, 20, 180.5]), null);
+  assert.equal(parseBoundsLatLonToBbox([20, 10, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, 30, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([Number.NaN, 10, 20, 30]), null);
+  assert.deepEqual(parseBoundsLatLonToBbox([-90, -180, 90, 180]), {
+    south: -90,
+    west: -180,
+    north: 90,
+    east: 180,
+  });
+});
+
+test("createInsarMapGenerationTracker isolates pixel queries from full-reference apply while resetOverlay invalidates both", () => {
+  const tracker = createInsarMapGenerationTracker();
+  const refToken = tracker.beginRefApply();
+  const px1 = tracker.beginPixelQuery();
+
+  // Ordinary pixel click or follow-up pixel refresh must NOT invalidate active ref apply
+  assert.equal(tracker.isRefApplyCurrent(refToken), true);
+  assert.equal(tracker.isPixelQueryCurrent(px1), true);
+
+  const px2 = tracker.beginPixelQuery();
+  assert.equal(tracker.isPixelQueryCurrent(px1), false);
+  assert.equal(tracker.isPixelQueryCurrent(px2), true);
+  assert.equal(tracker.isRefApplyCurrent(refToken), true);
+
+  // Closing inspector cancels pixel query without invalidating ref apply
+  tracker.cancelPixelQuery();
+  assert.equal(tracker.isPixelQueryCurrent(px2), false);
+  assert.equal(tracker.isRefApplyCurrent(refToken), true);
+
+  // Clearing or replacing overlay invalidates both
+  tracker.resetOverlay();
+  assert.equal(tracker.isRefApplyCurrent(refToken), false);
+  assert.equal(tracker.isPixelQueryCurrent(px2), false);
+});

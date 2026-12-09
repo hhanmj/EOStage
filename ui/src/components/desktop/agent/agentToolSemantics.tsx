@@ -142,6 +142,32 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     defaultBriefZh: "投影去重生成候选 GIS 矢量与红线 QA 图",
   },
 
+  hyp3_account_status: {
+    category: "sensing",
+    icon: Gauge,
+    defaultBriefZh: "读取 HyP3 账号状态与处理额度",
+  },
+  hyp3_plan_jobs: {
+    category: "sensing",
+    icon: ListChecks,
+    defaultBriefZh: "校验雷达处理参数并预估额度",
+  },
+  hyp3_submit_jobs: {
+    category: "sensing",
+    icon: Cloud,
+    defaultBriefZh: "提交已审批的 HyP3 付费处理作业",
+  },
+  hyp3_list_jobs: {
+    category: "sensing",
+    icon: ListTodo,
+    defaultBriefZh: "只读查询云端处理作业状态",
+  },
+  hyp3_download_job: {
+    category: "delivery",
+    icon: Download,
+    defaultBriefZh: "将已完成的 HyP3 产物保存到偏好目录",
+  },
+
   // 2. 卫星目录检索、批次翻阅与 GEE/NISAR 云端遥感
   search_start: {
     category: "sensing",

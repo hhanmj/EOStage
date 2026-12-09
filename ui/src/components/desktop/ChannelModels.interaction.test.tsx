@@ -16,6 +16,7 @@ import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenc
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
 import type { AgentChannelSave, AgentChannelView, AgentSendContext } from "@/lib/generated/v3-contracts";
 import { __setEOStageAccountTestAdapter } from "@/shell/api/eostageAccount";
+import { emitLocalDesktopHostEvent } from "@/lib/desktopHostEvents";
 
 // tsx does not provide Vite's import.meta.env. Patch only the modules loaded by this test.
 const scopedSource = (url: string) => `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
@@ -444,6 +445,39 @@ test("composer sends picked model and level without pseudo default-model row", a
   fireEvent.click(view.getByRole("button", { name: "发送" }));
   await waitFor(() => assert.equal(contexts.length, 3));
   assert.deepEqual(contexts[2]?.model, { channel_id: "main", model_id: "gpt-default" });
+});
+
+test("host channel update refreshes the workbench model picker exactly once", async () => {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  let storedChannels: AgentChannelView[] = [
+    {
+      ...channel,
+      model: "free-a",
+      models: [{ id: "free-a", input_types: ["text"], reasoning_levels: [] }],
+    },
+  ];
+  let channelsGetCalls = 0;
+  installBridge({
+    channelsGet: async () => {
+      channelsGetCalls += 1;
+      return storedChannels;
+    },
+  });
+  const view = render(<DesktopAgentWorkbench openSessionId="session-1" />);
+  await waitFor(() => assert.equal(view.getByRole("button", { name: "模型" }).textContent, "free-a"));
+  channelsGetCalls = 0;
+
+  storedChannels = [
+    {
+      ...channel,
+      model: "free-b",
+      models: [{ id: "free-b", input_types: ["text"], reasoning_levels: [] }],
+    },
+  ];
+  emitLocalDesktopHostEvent("agent:channels-updated", {});
+
+  await waitFor(() => assert.equal(view.getByRole("button", { name: "模型" }).textContent, "free-b"));
+  assert.equal(channelsGetCalls, 1, "one host event must trigger one channel refresh");
 });
 
 test("logged-out persisted paid model sends a live vision free model with an image", async () => {

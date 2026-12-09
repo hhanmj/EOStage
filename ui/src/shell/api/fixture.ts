@@ -2075,7 +2075,7 @@ export function getFixtureNewSessionInitialMessageSync(): AgentMessage {
   return {
     id: `m-${Date.now()}`,
     sender: "agent",
-    text: "你好！我是 EOStage 智能助手。我可以帮助你解析空间范围、检索 Sentinel-1 批次并规划下载任务。请输入你的需求。",
+    text: "你好！我是 InSAR 知微。我可以帮助你解析空间范围、检索 Sentinel-1 批次并规划下载任务。请输入你的需求。",
     timestamp: "刚刚",
   };
 }
@@ -2095,7 +2095,7 @@ export function getFixtureAssistantGreetingSync(): {
     defaultAoi: "全球视图",
     defaultResource: "Sentinel-1 (ASF)",
     greetingText:
-      "你好！我是 EOStage 智能助手。你可以在此快速输入检索或数据准备需求，或点击右上角「放大」进入全功能 Agent 工作台。",
+      "你好！我是 InSAR 知微。你可以在此快速输入检索或数据准备需求，或点击右上角「放大」进入全功能 Agent 工作台。",
   };
 }
 

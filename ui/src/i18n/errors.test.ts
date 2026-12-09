@@ -55,6 +55,10 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(guest_free_disabled, "管理员暂时关闭了免费模型访问");
   assert.equal(guest_free_unconfigured, "免费模型访问尚未完成服务端配置");
   assert.equal(guest_vision_unavailable, "当前没有支持看图的免费模型，请登录 EOStage 账号或移除图片后再试");
+  assert.equal(
+    explainActionError({ code: "guest_vision_unavailable" }, "FALLBACK"),
+    guest_vision_unavailable,
+  );
   const { ASF_QUERY_INVALID, ...bridge } = zh.bridge;
   assert.deepEqual(bridge, fixture.bridge);
   assert.equal(ASF_QUERY_INVALID, "当前 SAR 检索条件无效，请检查当前数据集的筛选条件。");

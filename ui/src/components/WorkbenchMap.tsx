@@ -147,6 +147,11 @@ import {
   GeeMapLeafletOverlays,
   type MapSwipeLayerSpec,
 } from "./desktop/GeeLayerStackAndSwipe";
+import {
+  InsarMapHudAndInspector,
+  InsarMapLeafletOverlays,
+  type InsarMapOverlayBinding,
+} from "./desktop/InsarMapOverlay";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
@@ -178,7 +183,7 @@ import {
 
 export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
 
-export type { MapSwipeLayerSpec };
+export type { MapSwipeLayerSpec, InsarMapOverlayBinding };
 
 export type WorkbenchDrawMode = "rect" | "polygon" | "point";
 export type MapLayerKey = MapProviderKey;
@@ -2918,6 +2923,8 @@ export interface WorkbenchMapProps {
   resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
+  /** Declarative InSAR velocity raster overlay & interactive pixel/reference binding. */
+  insarMapBinding?: InsarMapOverlayBinding | null;
   /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Invoked when the layer manager toggles a synced Agent layer's visibility. */
@@ -2938,6 +2945,7 @@ export function resolveEffectiveFocusRequest(
   if (requests.length === 0) return null;
   return requests.reduce((best, candidate) =>
     candidate.nonce >= best.nonce ? candidate : best);
+
 }
 
 function WorkbenchMapComponent({
@@ -3022,6 +3030,7 @@ function WorkbenchMapComponent({
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
+  insarMapBinding = null,
   mapWorkspaceId = "manual",
   onToggleAgentLayer,
   onRemoveAgentLayer,
@@ -5873,6 +5882,16 @@ function WorkbenchMapComponent({
           swipePosition={swipePosition}
           storeBridge={geeStoreBridge}
         />
+        {insarMapBinding && (
+          <InsarMapLeafletOverlays
+            layer={insarMapBinding.layer}
+            pixelData={insarMapBinding.pixelData}
+            inspectMode={insarMapBinding.inspectMode}
+            drawActive={drawActive}
+            providerCrs={providerCrs}
+            onMapInspectClick={insarMapBinding.onMapInspectClick}
+          />
+        )}
         <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
         <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} onContextMenuChange={setMapContextMenu} />
         <LeafletMetricScaleBar onResolutionChange={setLeafletScaleResolution} />
@@ -5911,6 +5930,30 @@ function WorkbenchMapComponent({
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
       />
+      )}
+
+      {insarMapBinding && (
+        <InsarMapHudAndInspector
+          layer={insarMapBinding.layer}
+          providerCrs={providerCrs}
+          inspectMode={insarMapBinding.inspectMode}
+          pixelData={insarMapBinding.pixelData}
+          queryingPixel={insarMapBinding.queryingPixel}
+          inspectError={insarMapBinding.inspectError}
+          compareReferenceLalo={insarMapBinding.compareReferenceLalo}
+          fitModel={insarMapBinding.fitModel}
+          applyingFullRef={insarMapBinding.applyingFullRef}
+          onLocateLayer={insarMapBinding.onLocateLayer}
+          onToggleVisibility={insarMapBinding.onToggleVisibility}
+          onChangeOpacity={insarMapBinding.onChangeOpacity}
+          onChangeInspectMode={insarMapBinding.onChangeInspectMode}
+          onRemoveLayer={insarMapBinding.onRemoveLayer}
+          onChangeFitModel={insarMapBinding.onChangeFitModel}
+          onSetCompareReference={insarMapBinding.onSetCompareReference}
+          onApplyReferenceToFullMap={insarMapBinding.onApplyReferenceToFullMap}
+          onResetReference={insarMapBinding.onResetReference}
+          onCloseInspector={insarMapBinding.onCloseInspector}
+        />
       )}
 
       <BoundedSceneTooltip

@@ -1,0 +1,809 @@
+import { useState } from "react";
+import type { LeafletMouseEvent } from "leaflet";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Crosshair,
+  Eye,
+  EyeOff,
+  LocateFixed,
+  RefreshCw,
+  RotateCcw,
+  Star,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  CircleMarker,
+  ImageOverlay,
+  Pane,
+  Tooltip,
+  useMapEvents,
+} from "@/components/map/leafletBindings";
+import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
+import { canonicalLeafletLongitude } from "@/lib/antimeridian";
+import {
+  projectBboxForMapProvider,
+  projectLatLonForMapProvider,
+  unprojectLatLonFromMapProvider,
+  type MapProviderCrs,
+} from "@/lib/mapProviderGeometry";
+import {
+  formatInsarMetricNumber,
+  type InsarMapInspectMode,
+  type InsarMapOverlayLayer,
+} from "@/lib/insarMapOverlay";
+import {
+  buildMintpyTimeSeriesGeometry,
+  MINTPY_PLOT_COLORS,
+  RDBU_R_LEGEND_GRADIENT,
+} from "@/lib/insarMintpyPlot";
+import type { MintpyPixelData } from "./InsarMintpyResultPanel";
+
+/**
+ * Clean declarative overlay binding passed into `WorkbenchMap` so InSAR state
+ * stays self-contained and ready for future global layer store / 3D globe seams.
+ */
+export interface InsarMapOverlayBinding {
+  layer: InsarMapOverlayLayer;
+  inspectMode: InsarMapInspectMode;
+  pixelData: MintpyPixelData | null;
+  queryingPixel: boolean;
+  inspectError: string | null;
+  compareReferenceLalo: string | null;
+  fitModel: "linear" | "linear_seasonal";
+  applyingFullRef: boolean;
+  onMapInspectClick?: (wgsLat: number, wgsLon: number) => void;
+  onLocateLayer?: () => void;
+  onToggleVisibility?: () => void;
+  onChangeOpacity?: (opacity: number) => void;
+  onChangeInspectMode?: (mode: InsarMapInspectMode) => void;
+  onRemoveLayer?: () => void;
+  onChangeFitModel?: (model: "linear" | "linear_seasonal") => void;
+  onSetCompareReference?: (lat: number, lon: number) => void;
+  onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
+  onResetReference?: () => void;
+  onCloseInspector?: () => void;
+}
+
+export interface InsarMapLeafletOverlaysProps {
+  layer: InsarMapOverlayLayer | null;
+  pixelData: MintpyPixelData | null;
+  inspectMode: InsarMapInspectMode;
+  drawActive: boolean;
+  providerCrs: MapProviderCrs;
+  onMapInspectClick?: (wgsLat: number, wgsLon: number) => void;
+}
+
+function InsarMapClickListener({
+  providerCrs,
+  onMapInspectClick,
+}: {
+  providerCrs: MapProviderCrs;
+  onMapInspectClick: (wgsLat: number, wgsLon: number) => void;
+}) {
+  useMapEvents({
+    click(event: LeafletMouseEvent) {
+      const canonLon = canonicalLeafletLongitude(event.latlng.lng);
+      if (canonLon === null || !Number.isFinite(event.latlng.lat)) return;
+      const wgs = unprojectLatLonFromMapProvider(event.latlng.lat, canonLon, providerCrs);
+      if (!Number.isFinite(wgs.lat) || !Number.isFinite(wgs.lon)) return;
+      onMapInspectClick(wgs.lat, wgs.lon);
+    },
+  });
+  return null;
+}
+
+/**
+ * Leaflet-side InSAR velocity image overlay, reference star/queried pixel markers,
+ * and click handler. Rendered strictly inside `<MapContainer>` in `WorkbenchMap`.
+ */
+export function InsarMapLeafletOverlays({
+  layer,
+  pixelData,
+  inspectMode,
+  drawActive,
+  providerCrs,
+  onMapInspectClick,
+}: InsarMapLeafletOverlaysProps) {
+  if (!layer || !layer.visible || !layer.pngDataUrl) {
+    return null;
+  }
+
+  const renderBbox = projectBboxForMapProvider(layer.boundsWgs84, providerCrs);
+  const bounds: [[number, number], [number, number]] = [
+    [renderBbox.south, renderBbox.west],
+    [renderBbox.north, renderBbox.east],
+  ];
+
+  const activeRefWgsLat =
+    pixelData?.status === "ok" && pixelData.compare_reference_applied && pixelData.reference_lat != null
+      ? pixelData.reference_lat
+      : layer.referenceLat;
+  const activeRefWgsLon =
+    pixelData?.status === "ok" && pixelData.compare_reference_applied && pixelData.reference_lon != null
+      ? pixelData.reference_lon
+      : layer.referenceLon;
+  const projectedRef =
+    activeRefWgsLat != null &&
+    activeRefWgsLon != null &&
+    Number.isFinite(activeRefWgsLat) &&
+    Number.isFinite(activeRefWgsLon)
+      ? projectLatLonForMapProvider(activeRefWgsLat, activeRefWgsLon, providerCrs)
+      : null;
+
+  const projectedPixel =
+    pixelData &&
+    pixelData.status !== "out_of_bounds" &&
+    pixelData.lat != null &&
+    pixelData.lon != null &&
+    Number.isFinite(pixelData.lat) &&
+    Number.isFinite(pixelData.lon)
+      ? projectLatLonForMapProvider(pixelData.lat, pixelData.lon, providerCrs)
+      : null;
+
+  return (
+    <>
+      {!drawActive && inspectMode !== "off" && onMapInspectClick && (
+        <InsarMapClickListener
+          providerCrs={providerCrs}
+          onMapInspectClick={onMapInspectClick}
+        />
+      )}
+      <Pane name="insar-velocity-overlay-pane" style={{ zIndex: 622, pointerEvents: "none" }}>
+        <ImageOverlay
+          key={`insar-vel-img:${layer.id}`}
+          pane="insar-velocity-overlay-pane"
+          url={layer.pngDataUrl}
+          bounds={bounds}
+          opacity={layer.opacity}
+          zIndex={622}
+          interactive={false}
+          className="insar-velocity-image-overlay"
+        />
+      </Pane>
+      <Pane name="insar-markers-pane" style={{ zIndex: 635 }}>
+        {projectedRef && (
+          <CircleMarker
+            key={`insar-ref:${projectedRef.lat.toFixed(5)}:${projectedRef.lon.toFixed(5)}`}
+            pane="insar-markers-pane"
+            center={[projectedRef.lat, projectedRef.lon]}
+            radius={6}
+            interactive={false}
+            pathOptions={{
+              color: MINTPY_PLOT_COLORS.referenceStarStroke,
+              weight: 2,
+              fillColor: MINTPY_PLOT_COLORS.referenceStar,
+              fillOpacity: 1,
+            }}
+          >
+            <Tooltip permanent direction="top">
+              Ref ★
+            </Tooltip>
+          </CircleMarker>
+        )}
+        {projectedPixel && (
+          <CircleMarker
+            key={`insar-px:${projectedPixel.lat.toFixed(5)}:${projectedPixel.lon.toFixed(5)}`}
+            pane="insar-markers-pane"
+            center={[projectedPixel.lat, projectedPixel.lon]}
+            radius={5}
+            interactive={false}
+            pathOptions={{
+              color: MINTPY_PLOT_COLORS.crosshairRing,
+              weight: 2,
+              fillColor: MINTPY_PLOT_COLORS.crosshair,
+              fillOpacity: 0.95,
+            }}
+          />
+        )}
+      </Pane>
+    </>
+  );
+}
+
+export interface InsarMapHudAndInspectorProps {
+  layer: InsarMapOverlayLayer | null;
+  providerCrs: MapProviderCrs;
+  inspectMode: InsarMapInspectMode;
+  pixelData: MintpyPixelData | null;
+  queryingPixel: boolean;
+  inspectError: string | null;
+  compareReferenceLalo: string | null;
+  fitModel: "linear" | "linear_seasonal";
+  applyingFullRef: boolean;
+  onLocateLayer?: () => void;
+  onToggleVisibility?: () => void;
+  onChangeOpacity?: (opacity: number) => void;
+  onChangeInspectMode?: (mode: InsarMapInspectMode) => void;
+  onRemoveLayer?: () => void;
+  onChangeFitModel?: (model: "linear" | "linear_seasonal") => void;
+  onSetCompareReference?: (lat: number, lon: number) => void;
+  onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
+  onResetReference?: () => void;
+  onCloseInspector?: () => void;
+}
+
+function sourceDisplayLabel(kind: string, t: (key: any) => string): string {
+  switch (kind) {
+    case "hyp3":
+      return t("panels.hyp3.manifestSourceHyp3");
+    case "local_dir":
+      return t("panels.hyp3.manifestSourceLocal");
+    case "licsar":
+      return t("panels.hyp3.manifestSourceLicsar");
+    case "aria_gunw":
+      return t("panels.hyp3.manifestSourceAriaGunw");
+    case "opera":
+      return t("panels.hyp3.manifestSourceOpera");
+    case "egms":
+      return t("panels.hyp3.manifestSourceEgms");
+    case "local_isce":
+      return t("panels.hyp3.manifestSourceIsce");
+    default:
+      return kind;
+  }
+}
+
+/**
+ * Compact, collapsible top-center floating pill/dock HUD.
+ * Intentionally positioned at top-center (`top-2.5 left-1/2 -translate-x-1/2`)
+ * so all four reserved map chrome corners (top-left toolbar, empty top-right,
+ * bottom-left coordinate/legend, bottom-right 3D/scale/attribution) stay clear.
+ */
+export function InsarMapHudAndInspector({
+  layer,
+  providerCrs,
+  inspectMode,
+  pixelData,
+  queryingPixel,
+  inspectError,
+  compareReferenceLalo,
+  fitModel,
+  applyingFullRef,
+  onLocateLayer,
+  onToggleVisibility,
+  onChangeOpacity,
+  onChangeInspectMode,
+  onRemoveLayer,
+  onChangeFitModel,
+  onSetCompareReference,
+  onApplyReferenceToFullMap,
+  onResetReference,
+  onCloseInspector,
+}: InsarMapHudAndInspectorProps) {
+  const { t } = useI18n();
+  const [cardCollapsed, setCardCollapsed] = useState(false);
+
+  if (!layer) return null;
+
+  const p98 = layer.p98AbsMmYr;
+  const prov = layer.provenance;
+  const showInspector = Boolean(queryingPixel || inspectError || pixelData);
+  const seriesGeo =
+    pixelData && pixelData.status === "ok" && pixelData.dates && pixelData.corrected_mm
+      ? buildMintpyTimeSeriesGeometry(
+          {
+            dates: pixelData.dates,
+            raw_mm: pixelData.raw_mm ?? pixelData.corrected_mm,
+            corrected_mm: pixelData.corrected_mm,
+            fitted_mm: pixelData.fitted_mm ?? pixelData.corrected_mm,
+            residual_mm: pixelData.residual_mm,
+          },
+          420,
+          176,
+        )
+      : null;
+
+  const srcCrsLabel = layer.nativeCrsEpsg ? `EPSG:${layer.nativeCrsEpsg}` : "Native";
+  const dstCrsLabel = providerCrs === "GCJ-02" ? "EPSG:3857/GCJ-02" : layer.overlayCrs;
+
+  return (
+    <div
+      data-testid="insar-map-hud-dock"
+      className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 z-[625] flex flex-col items-center gap-2 max-w-[min(380px,calc(100%-6rem))] max-h-[calc(100%-4.5rem)] overflow-y-auto"
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
+    >
+      {/* Main InSAR Layer Pill / Collapsible Card */}
+      <div
+        data-testid="insar-map-layer-card"
+        className={cn(
+          "pointer-events-auto border border-sp-line bg-sp-surface/95 shadow-overlay backdrop-blur-md text-xs transition-all motion-reduce:transition-none",
+          cardCollapsed
+            ? "rounded-full px-3 py-1.5 w-auto max-w-full"
+            : "w-[360px] max-w-full rounded-sp-card p-3 space-y-2",
+        )}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold uppercase tracking-wide text-sp-accent shrink-0">
+                {t("panels.hyp3.mapLayerHeading")}
+              </span>
+              <span className="font-semibold text-sp-text truncate" title={layer.title}>
+                {layer.title}
+              </span>
+            </div>
+            {!cardCollapsed && (
+              <div className="flex flex-wrap items-center gap-1 mt-1 text-xs text-sp-text-secondary">
+                <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5">
+                  {sourceDisplayLabel(prov.sourceKind, t)}
+                </span>
+                <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono">
+                  {prov.engine}
+                  {prov.engineVersion ? ` ${prov.engineVersion}` : ""} · {prov.algorithm}
+                </span>
+                {prov.timeseriesBaseSha8 && (
+                  <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono">
+                    base {prov.timeseriesBaseSha8}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-0.5 shrink-0">
+            {onLocateLayer && (
+              <button
+                type="button"
+                data-testid="insar-map-locate-btn"
+                onClick={onLocateLayer}
+                title={t("panels.hyp3.mapLocateBtn")}
+                aria-label={t("panels.hyp3.mapLocateBtn")}
+                className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+              >
+                <LocateFixed className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {onToggleVisibility && (
+              <button
+                type="button"
+                data-testid="insar-map-visibility-btn"
+                onClick={onToggleVisibility}
+                title={
+                  layer.visible
+                    ? t("panels.hyp3.mapHideLayerBtn")
+                    : t("panels.hyp3.mapShowLayerBtn")
+                }
+                aria-label={
+                  layer.visible
+                    ? t("panels.hyp3.mapHideLayerBtn")
+                    : t("panels.hyp3.mapShowLayerBtn")
+                }
+                className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+              >
+                {layer.visible ? (
+                  <Eye className="h-3.5 w-3.5" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
+            {onRemoveLayer && (
+              <button
+                type="button"
+                data-testid="insar-map-remove-btn"
+                onClick={onRemoveLayer}
+                title={t("panels.hyp3.mapRemoveLayerBtn")}
+                aria-label={t("panels.hyp3.mapRemoveLayerBtn")}
+                className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-danger-text hover:bg-sp-hover cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="insar-map-collapse-btn"
+              onClick={() => setCardCollapsed((prev) => !prev)}
+              aria-label={cardCollapsed ? "Expand" : "Collapse"}
+              className="h-7 w-7 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+            >
+              {cardCollapsed ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {!cardCollapsed && (
+          <div className="space-y-2 border-t border-sp-line pt-2">
+            {/* Alignment & GCJ-02 Diagnostic */}
+            {layer.alignmentError && (
+              <div
+                data-testid="insar-map-alignment-badge"
+                className="text-xs font-mono tabular-nums text-sp-text-secondary"
+              >
+                {t("panels.hyp3.mapAlignmentBadge", {
+                  src: srcCrsLabel,
+                  dst: dstCrsLabel,
+                  rms: formatInsarMetricNumber(layer.alignmentError.rms_m, 2),
+                  max: formatInsarMetricNumber(layer.alignmentError.max_m, 2),
+                })}
+              </div>
+            )}
+
+            {providerCrs === "GCJ-02" && (
+              <div
+                data-testid="insar-map-gcj-notice"
+                className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-1 text-xs text-sp-warning-text leading-snug"
+              >
+                {t("panels.hyp3.mapGcjNotice")}
+              </div>
+            )}
+
+            {/* Opacity Slider */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-sp-text-secondary shrink-0">
+                {t("panels.hyp3.mapOpacityLabel")}
+              </span>
+              <input
+                type="range"
+                data-testid="insar-map-opacity-slider"
+                min={0}
+                max={100}
+                value={Math.round(layer.opacity * 100)}
+                onChange={(e) => onChangeOpacity?.(Number(e.target.value) / 100)}
+                aria-label={t("panels.hyp3.mapOpacityLabel")}
+                className="flex-1 h-1.5 accent-sp-accent cursor-pointer"
+              />
+              <span className="w-9 text-right font-mono tabular-nums text-xs text-sp-text">
+                {Math.round(layer.opacity * 100)}%
+              </span>
+            </div>
+
+            {/* Colorbar Legend */}
+            <div className="space-y-1">
+              <div
+                className="h-2 w-full rounded-sp-sm border border-sp-line"
+                style={{ background: RDBU_R_LEGEND_GRADIENT }}
+              />
+              <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
+                <span>-{p98.toFixed(1)}</span>
+                <span>0 {layer.unit}</span>
+                <span>+{p98.toFixed(1)}</span>
+              </div>
+            </div>
+
+            {/* Inspect Mode Selector (No native <select>) */}
+            <div className="flex items-center justify-between gap-2">
+              <div
+                role="tablist"
+                aria-label={t("panels.hyp3.mapInspectQueryBtn")}
+                className="eo-segmented-track w-full"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectMode === "query"}
+                  data-active={inspectMode === "query"}
+                  data-testid="insar-map-inspect-toggle"
+                  onClick={() =>
+                    onChangeInspectMode?.(inspectMode === "query" ? "off" : "query")
+                  }
+                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+                >
+                  {t("panels.hyp3.mapInspectQueryBtn")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectMode === "pick_reference"}
+                  data-active={inspectMode === "pick_reference"}
+                  data-testid="insar-map-pick-ref-btn"
+                  onClick={() =>
+                    onChangeInspectMode?.(
+                      inspectMode === "pick_reference" ? "query" : "pick_reference",
+                    )
+                  }
+                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+                >
+                  {t("panels.hyp3.mapPickRefBtn")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectMode === "off"}
+                  data-active={inspectMode === "off"}
+                  data-testid="insar-map-inspect-off-btn"
+                  onClick={() => onChangeInspectMode?.("off")}
+                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+                >
+                  {t("panels.hyp3.mapInspectIdleBtn")}
+                </button>
+              </div>
+            </div>
+
+            {inspectMode !== "off" && (
+              <div className="text-xs text-sp-text-muted leading-snug">
+                {inspectMode === "pick_reference"
+                  ? t("panels.hyp3.mapInspectHintPickRef")
+                  : t("panels.hyp3.mapInspectHintQuery")}
+                {compareReferenceLalo ? ` · Ref: ${compareReferenceLalo}` : ""}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Pixel Time-Series Inspector Card (expands below top-center pill/card) */}
+      {showInspector && (
+        <div
+          data-testid="insar-map-pixel-inspector"
+          className="pointer-events-auto w-[360px] max-w-full rounded-sp-card border border-sp-line bg-sp-surface/95 p-3 shadow-overlay backdrop-blur-md space-y-2 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-sp-line pb-2">
+            <div className="flex items-center gap-1.5 font-semibold text-sp-text min-w-0">
+              <Crosshair className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+              <span className="truncate">{t("panels.hyp3.mapInspectorTitle")}</span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {pixelData?.status === "ok" && (
+                <div
+                  role="tablist"
+                  aria-label={t("panels.hyp3.mapInspectorTitle")}
+                  className="eo-segmented-track"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={fitModel === "linear"}
+                    data-active={fitModel === "linear"}
+                    data-testid="insar-map-fit-linear-btn"
+                    onClick={() => onChangeFitModel?.("linear")}
+                    className="eo-segmented-pill text-xs px-2 py-0.5 whitespace-nowrap"
+                  >
+                    {t("panels.hyp3.inversionFitLinear")}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={fitModel === "linear_seasonal"}
+                    data-active={fitModel === "linear_seasonal"}
+                    data-testid="insar-map-fit-seasonal-btn"
+                    onClick={() => onChangeFitModel?.("linear_seasonal")}
+                    className="eo-segmented-pill text-xs px-2 py-0.5 whitespace-nowrap"
+                  >
+                    {t("panels.hyp3.inversionFitSeasonal")}
+                  </button>
+                </div>
+              )}
+              {onCloseInspector && (
+                <button
+                  type="button"
+                  data-testid="insar-map-inspector-close-btn"
+                  onClick={onCloseInspector}
+                  aria-label={t("panels.map.close")}
+                  className="h-6 w-6 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {queryingPixel && (
+            <div
+              data-testid="insar-map-query-loading"
+              className="flex items-center gap-2 py-2 text-sp-text-secondary"
+            >
+              <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
+              <span>{t("panels.hyp3.inversionQueryingPixel")}</span>
+            </div>
+          )}
+
+          {inspectError && (
+            <div
+              role="alert"
+              data-testid="insar-map-query-error"
+              className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2.5 py-2 text-sp-danger-text"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span>{inspectError}</span>
+            </div>
+          )}
+
+          {!queryingPixel && pixelData?.status === "out_of_bounds" && (
+            <div
+              data-testid="insar-map-query-oob"
+              className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-sp-warning-text"
+            >
+              {t("panels.hyp3.mapOobNotice")}
+            </div>
+          )}
+
+          {!queryingPixel && pixelData?.status === "masked_nodata" && (
+            <div
+              data-testid="insar-map-query-masked"
+              className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-sp-warning-text"
+            >
+              {t("panels.hyp3.mapMaskedNotice")}
+              {pixelData.row != null && pixelData.col != null
+                ? ` (${pixelData.row}, ${pixelData.col})`
+                : ""}
+            </div>
+          )}
+
+          {pixelData && pixelData.status === "ok" && (
+            <div className="space-y-2">
+              {pixelData.compare_reference_applied && (
+                <div
+                  data-testid="insar-map-compare-ref-badge"
+                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs text-sp-text-secondary"
+                >
+                  <span>{t("panels.hyp3.mapCompareRefBadge")}</span>
+                  {onResetReference && (
+                    <button
+                      type="button"
+                      data-testid="insar-map-reset-ref-btn"
+                      onClick={onResetReference}
+                      className="inline-flex items-center gap-1 text-sp-accent hover:underline cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>{t("panels.hyp3.mapResetRefBtn")}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-1.5 tabular-nums">
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+                  <div className="text-xs text-sp-text-muted">LOS Velocity</div>
+                  <div
+                    data-testid="insar-map-pixel-velocity"
+                    className="font-mono font-semibold text-sp-text"
+                  >
+                    {formatInsarMetricNumber(pixelData.velocity_mm_yr, 2)}
+                    {pixelData.velocity_std_mm_yr != null &&
+                    Number.isFinite(pixelData.velocity_std_mm_yr)
+                      ? ` ± ${formatInsarMetricNumber(pixelData.velocity_std_mm_yr, 1)}`
+                      : ""}{" "}
+                    mm/yr
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+                  <div className="text-xs text-sp-text-muted">Lat / Lon · Pixel</div>
+                  <div className="font-mono font-semibold text-sp-text truncate">
+                    {pixelData.lat != null && pixelData.lon != null
+                      ? `${pixelData.lat.toFixed(4)}, ${pixelData.lon.toFixed(4)}`
+                      : `${pixelData.row}, ${pixelData.col}`}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+                  <div className="text-xs text-sp-text-muted">Temp. Coh · RMS</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {formatInsarMetricNumber(pixelData.temporal_coherence, 3)} ·{" "}
+                    {formatInsarMetricNumber(pixelData.fit_rms_mm, 2)} mm
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+                  <div className="text-xs text-sp-text-muted">
+                    {t("panels.hyp3.mapDemHeightLabel")} · row/col
+                  </div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {pixelData.dem_height_m != null && Number.isFinite(pixelData.dem_height_m)
+                      ? `${formatInsarMetricNumber(pixelData.dem_height_m, 1)}m`
+                      : "--"}{" "}
+                    · {pixelData.row},{pixelData.col}
+                  </div>
+                </div>
+              </div>
+
+              {seriesGeo && (
+                <svg
+                  data-testid="insar-map-pixel-timeseries-svg"
+                  viewBox={`0 0 ${seriesGeo.width} ${seriesGeo.height}`}
+                  className="w-full h-auto rounded-sp-sm border border-sp-line bg-sp-card"
+                >
+                  {seriesGeo.yTicks.map((tick, idx) => (
+                    <g key={idx}>
+                      <line
+                        x1={seriesGeo.plotBox.x0}
+                        y1={tick.y}
+                        x2={seriesGeo.plotBox.x1}
+                        y2={tick.y}
+                        stroke={MINTPY_PLOT_COLORS.grid}
+                        strokeWidth={1}
+                      />
+                      <text
+                        x={seriesGeo.plotBox.x0 - 6}
+                        y={tick.y + 3}
+                        textAnchor="end"
+                        fontSize={9}
+                        fill={MINTPY_PLOT_COLORS.axis}
+                      >
+                        {tick.label}
+                      </text>
+                    </g>
+                  ))}
+                  {seriesGeo.yZeroY !== null && (
+                    <line
+                      x1={seriesGeo.plotBox.x0}
+                      y1={seriesGeo.yZeroY}
+                      x2={seriesGeo.plotBox.x1}
+                      y2={seriesGeo.yZeroY}
+                      stroke={MINTPY_PLOT_COLORS.zeroLine}
+                      strokeDasharray="3 3"
+                      strokeWidth={1}
+                    />
+                  )}
+                  <polyline
+                    fill="none"
+                    stroke={MINTPY_PLOT_COLORS.rawStroke}
+                    strokeWidth={1.25}
+                    strokeDasharray="3 2"
+                    points={seriesGeo.rawPolyline}
+                  />
+                  <polyline
+                    fill="none"
+                    stroke={MINTPY_PLOT_COLORS.fittedStroke}
+                    strokeWidth={1.5}
+                    points={seriesGeo.fittedPolyline}
+                  />
+                  <polyline
+                    fill="none"
+                    stroke={MINTPY_PLOT_COLORS.correctedStroke}
+                    strokeWidth={2}
+                    points={seriesGeo.correctedPolyline}
+                  />
+                  {seriesGeo.points.map((pt) => (
+                    <circle
+                      key={pt.date}
+                      cx={pt.x}
+                      cy={pt.yCorrected}
+                      r={3}
+                      fill={MINTPY_PLOT_COLORS.correctedFill}
+                    />
+                  ))}
+                </svg>
+              )}
+
+              {pixelData.lat != null && pixelData.lon != null && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {onSetCompareReference && (
+                    <button
+                      type="button"
+                      data-testid="insar-map-set-ref-btn"
+                      onClick={() => onSetCompareReference(pixelData.lat!, pixelData.lon!)}
+                      className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
+                    >
+                      <Star className="h-3 w-3" />
+                      <span>{t("panels.hyp3.mapSetCompareRefBtn")}</span>
+                    </button>
+                  )}
+                  {onApplyReferenceToFullMap && (
+                    <button
+                      type="button"
+                      data-testid="insar-map-apply-ref-full-btn"
+                      disabled={applyingFullRef}
+                      onClick={() => onApplyReferenceToFullMap(pixelData.lat!, pixelData.lon!)}
+                      className="eo-settings-btn-primary h-7 px-2.5 text-xs whitespace-nowrap disabled:opacity-45"
+                    >
+                      {applyingFullRef ? (
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Star className="h-3 w-3" />
+                      )}
+                      <span>
+                        {applyingFullRef
+                          ? t("panels.hyp3.mapApplyingFullRefBtn")
+                          : t("panels.hyp3.mapApplyFullRefBtn")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

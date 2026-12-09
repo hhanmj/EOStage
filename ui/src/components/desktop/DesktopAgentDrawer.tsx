@@ -54,7 +54,7 @@ export function DesktopAgentDrawer({
           <div>
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-bold text-sp-text">
-                智能助手
+                InSAR 知微
               </span>
               <span className="rounded-full bg-slate-100 px-1.5 py-0.2 font-mono text-xs font-semibold text-sp-text-muted dark:bg-slate-800">
                 未接入
@@ -71,8 +71,8 @@ export function DesktopAgentDrawer({
       <div className="flex-1 overflow-y-auto p-4 flex flex-col items-center justify-center">
         <StatusStateCard
           variant="not_connected"
-          title="Agent 尚未接入"
-          description="智能助手核心服务接口正在适配中。请使用左侧「科学参数工作台」配置卫星参数并检索权威数据。"
+          title="InSAR 知微尚未接入"
+          description="InSAR 知微核心服务接口正在适配中。请使用左侧「科学参数工作台」配置卫星参数并检索权威数据。"
           className="w-full rounded-card border border-sp-line bg-sp-surface shadow-card"
         />
       </div>
@@ -83,7 +83,7 @@ export function DesktopAgentDrawer({
           <input
             type="text"
             disabled
-            placeholder="Agent 尚未接入，输入已禁用"
+            placeholder="InSAR 知微尚未接入，输入已禁用"
             className="h-sp-row w-full rounded-sm border border-sp-line bg-slate-50 px-3 pr-10 text-xs text-sp-text-disabled outline-none cursor-not-allowed dark:bg-slate-900"
           />
           <button

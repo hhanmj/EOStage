@@ -3,6 +3,7 @@ import { CheckCircle2, FolderOpen, Loader2, Pause, AlertCircle } from "lucide-re
 import { useI18n } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon } from "@/components/ui/EmptyStateVisuals";
+import { BurstLocal2SafeActionBar } from "./BurstLocal2SafeActionBar.tsx";
 import { cn } from "@/lib/utils";
 import type { ApplicationTask } from "@/shell/api/types";
 import { taskOutputDir } from "@/shell/api/taskLogic";
@@ -206,6 +207,8 @@ export function TaskArtifactsVerificationPanel({
                   )}
                 </div>
               </div>
+
+              <BurstLocal2SafeActionBar task={task} compact />
             </div>
           );
         })}
