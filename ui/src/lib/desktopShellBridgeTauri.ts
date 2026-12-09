@@ -2485,6 +2485,7 @@ export function createTauriDesktopShellBridge(
       },
       dialog: {
         pickOpenFile: async () => unavailablePick(),
+        pickOpenFiles: async () => ({ ...unavailablePick(), paths: [] }),
         pickDirectory: async () => unavailablePick(),
       },
     };
@@ -2504,6 +2505,20 @@ export function createTauriDesktopShellBridge(
       const result = selectedPath(await dependencies.open(options));
       if (result === null) return { ok: true, path: "" };
       if (typeof result === "string") return { ok: true, path: result };
+      return pickFailed();
+    } catch {
+      return pickFailed();
+    }
+  };
+
+  const pickMultiple = async (options: Record<string, unknown>): Promise<DesktopPickResult> => {
+    try {
+      const result = await dependencies.open(options);
+      if (result === null) return { ok: true, path: "", paths: [] };
+      if (Array.isArray(result) && result.every((item) => typeof item === "string")) {
+        const paths = result as string[];
+        return { ok: true, path: paths[0] ?? "", paths };
+      }
       return pickFailed();
     } catch {
       return pickFailed();
@@ -5043,6 +5058,16 @@ export function createTauriDesktopShellBridge(
         return pick({
           title,
           multiple: false,
+          directory: false,
+          ...(translatedFilters ? { filters: translatedFilters } : {}),
+        });
+      },
+      pickOpenFiles: (title, filters) => {
+        const translatedFilters = parseDialogFilters(filters);
+        if (translatedFilters === null) return Promise.resolve({ ...pickFailed(), paths: [] });
+        return pickMultiple({
+          title,
+          multiple: true,
           directory: false,
           ...(translatedFilters ? { filters: translatedFilters } : {}),
         });

@@ -3295,7 +3295,11 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
         if let Some(optical_code) = optical_derived_error_code(reason) {
             return ShellError::application_service(optical_code);
         }
-        let context = sanitize_invalid_request_reason(reason);
+        let context = if reason.starts_with("AOI ") || reason.starts_with("AOI_") {
+            sanitize_aoi_invalid_request_reason(reason)
+        } else {
+            sanitize_invalid_request_reason(reason)
+        };
         if context != "invalid request reason redacted" {
             return ShellError::application_service_with_context(code, context);
         }
@@ -3480,6 +3484,36 @@ fn sanitize_diagnostic_values(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    let bounded = trimmed.chars().count() <= 240;
+    let safe = trimmed.chars().all(|character| {
+        character.is_alphanumeric()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                '_' | '-' | '.' | ',' | ':' | ';' | '(' | ')' | '+' | '=' | '>' | '<'
+            )
+    });
+    let lower = trimmed.to_ascii_lowercase();
+    let secret_free = ![
+        "password",
+        "token",
+        "secret",
+        "authorization",
+        "bearer",
+        "http://",
+        "https://",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if bounded && safe && secret_free {
+        trimmed.to_owned()
+    } else {
+        "invalid request reason redacted".to_owned()
+    }
+}
+
 fn sanitize_invalid_request_reason(reason: &str) -> String {
     let trimmed = reason.trim();
     if is_safe_diagnostic_scalar(trimmed, 240) {
@@ -3608,6 +3642,21 @@ mod tests {
     };
     use insar_core::ContractError;
     use serde_json::{json, Map, Value};
+
+    #[test]
+    fn application_error_preserves_localized_aoi_parser_diagnostics() {
+        let error = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 伴随文件 aoi.dbf 超过 67108864 字节上限".to_owned(),
+        });
+        assert_eq!(
+            error.context.as_deref(),
+            Some("AOI 伴随文件 aoi.dbf 超过 67108864 字节上限")
+        );
+        let redacted = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI token=secret-value".to_owned(),
+        });
+        assert_eq!(redacted.context, None);
+    }
 
     #[test]
     fn application_error_projection_discards_write_only_cdse_input() {

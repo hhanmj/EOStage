@@ -624,6 +624,28 @@ test("Tauri adapter preserves Unicode paths and translates reviewed filters", as
   assert.deepEqual(calls, ["invoke:shell_app_info", "resize:East"]);
 });
 
+test("Tauri vector picker opens a filtered multiple-file native dialog and preserves every path", async () => {
+  const opened: Array<Record<string, unknown>> = [];
+  const paths = ["/tmp/aoi.geojson", "/tmp/extra.kml"];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async () => ({}),
+    getCurrentWindow: () => ({} as any),
+    open: async (options) => {
+      opened.push(options);
+      return paths;
+    },
+  }, "tauri://localhost", false);
+  assert.deepEqual(await bridge.dialog.pickOpenFiles("导入矢量", [
+    "矢量文件 (*.geojson;*.json;*.kml;*.kmz;*.shp;*.zip)",
+  ]), { ok: true, path: paths[0], paths });
+  assert.deepEqual(opened, [{
+    title: "导入矢量",
+    multiple: true,
+    directory: false,
+    filters: [{ name: "矢量文件", extensions: ["geojson", "json", "kml", "kmz", "shp", "zip"] }],
+  }]);
+});
+
 test("Tauri application adapter invokes only named typed application commands", async () => {
   const commands: Array<[string, Record<string, unknown> | undefined]> = [];
   const nativeAoiDisplay = {

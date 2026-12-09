@@ -99,7 +99,8 @@
         "fullscreen": false,
         "maximized": true,
         "visible": true,
-        "focus": true
+        "focus": true,
+        "dragDropEnabled": true
       }
     ]
   },

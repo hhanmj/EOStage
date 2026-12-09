@@ -58,13 +58,13 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { Bbox, AoiPreviewOk } from "@/lib/bridge";
 import {
-  previewAoiFileBytes,
   resolveAdminBoundary,
-  setWorkingAoiGeojsonFeatures,
   pickDirectory,
+  pickOpenFiles,
   getCredentialStatus,
 } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
 import { ChatTokenizedText } from "./agent/ChatTokenizedText";
 import {
   getBusySendPrefs,
@@ -222,7 +222,6 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { notifyChannelsChanged, subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
-import { extractBase64FromDataUrl } from "@/shell/api/vectorAoiImport";
 import {
   parseStoredModelSelection,
   resolveEffectiveModelSelection,
@@ -331,7 +330,12 @@ export interface DesktopAgentWorkbenchProps {
   aoiLabel?: string;
   timeRange?: { start: string | null; end: string | null } | null;
   sourceId?: string | null;
-  onUpdateWorkbenchAoi?: (aoi: Bbox, aoiName?: string) => void;
+  onUpdateWorkbenchAoi?: (
+    aoi: Bbox,
+    aoiName?: string,
+    geometry?: Record<string, unknown> | null,
+    originatingSessionId?: string | null,
+  ) => void;
   onOpenDownloadCenter?: (taskId?: string) => void;
   onOpenSettings?: (category?: "network" | "models" | "accounts" | "auth" | "performance_usage" | "work_steps") => void;
   onDrawRectRequest?: () => void;
@@ -2149,7 +2153,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [pendingVectorPreview, setPendingVectorPreview] = useState<{
     fileName: string;
     preview: AoiPreviewOk;
+    sessionId: string | null;
+    generation: number;
   } | null>(null);
+  const vectorImportGenerationRef = useRef(0);
+  const vectorContextKeyRef = useRef(`${activeSessionId ?? ""}:${newChatNonce ?? 0}`);
+  vectorContextKeyRef.current = `${activeSessionId ?? ""}:${newChatNonce ?? 0}`;
+
+  useEffect(() => {
+    vectorImportGenerationRef.current += 1;
+    setPendingVectorPreview(null);
+    setVectorBusy(false);
+    setVectorError(null);
+  }, [activeSessionId, newChatNonce]);
+
+  const isCurrentVectorImport = useCallback((sessionId: string | null, generation: number) => (
+    generation === vectorImportGenerationRef.current
+    && sessionId === (activeSessionIdRef.current || null)
+    && vectorContextKeyRef.current === `${activeSessionIdRef.current ?? ""}:${newChatNonce ?? 0}`
+  ), [newChatNonce]);
 
   // 8. 折叠组与卡片状态（联动独立设置入口「工作步骤显示」：stepDetailMode + collapseTiming + foldedReplies）
   const [workStepsPrefs, setWorkStepsPrefsState] = useState<WorkStepsPrefs>(
@@ -2455,40 +2477,28 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
 
   // 矢量文件导入处理
-  const readFileAsBase64 = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = reader.result;
-        if (typeof result === "string") {
-          const base64 = extractBase64FromDataUrl(result);
-          resolve(base64);
-        } else {
-          reject(new Error(t("agent.workbench.fileReadFailed")));
-        }
-      };
-      reader.onerror = () => reject(reader.error || new Error(t("agent.workbench.fileReadFailed")));
-      reader.readAsDataURL(file);
-    });
-  };
-
   const handleVectorFile = useCallback(
-    async (file: File) => {
+    async (files: readonly File[]) => {
+      const sessionId = activeSessionIdRef.current || null;
+      const generation = ++vectorImportGenerationRef.current;
+      const isCurrent = () => isCurrentVectorImport(sessionId, generation);
+      setPendingVectorPreview(null);
       setVectorBusy(true);
       setVectorError(null);
       try {
-        const base64Data = await readFileAsBase64(file);
-        const preview = await previewAoiFileBytes(file.name, base64Data);
-        if (!preview.ok) {
-          setVectorError(preview.error || t("agent.workbench.vectorPreviewFailed"));
+        const parsed = await previewVectorFromHtml5Files(files);
+        if (!isCurrent()) return;
+        if (!parsed.ok) {
+          setVectorError(parsed.error);
           return;
         }
+        const preview = parsed.preview;
         if (!preview.geojson) {
           setVectorError(t("agent.workbench.noGeometry"));
           return;
         }
         if (preview.features && preview.features.length > 1) {
-          setPendingVectorPreview({ fileName: file.name, preview });
+          setPendingVectorPreview({ fileName: parsed.primaryFile, preview, sessionId, generation });
           return;
         }
         const featureIds = preview.features
@@ -2496,37 +2506,85 @@ function saveStoredSessionDraft(key: string, value: string): void {
               (f) => f.id || (f.properties?.id as string) || String(f.index ?? 0)
             )
           : [];
-        const displayName = vectorAoiDisplayName(file.name) || t("agent.workbench.vectorSelection");
-        const result = await setWorkingAoiGeojsonFeatures(
-          preview.geojson,
+        const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("agent.workbench.vectorSelection");
+        const result = await importVectorPreview(preview, parsed.primaryFile, {
+          persistWorkingAoi: false,
           featureIds,
-          preview.display_field || "",
-          "merge",
-          displayName
-        );
+          displayName,
+        });
+        if (!isCurrent()) return;
         if (!result.ok) {
           setVectorError(result.error || t("agent.workbench.vectorNormalizeFailed"));
           return;
         }
-        if (
-          result.bbox &&
-          Array.isArray(result.bbox) &&
-          result.bbox.length === 4
-        ) {
-          const [west, south, east, north] = result.bbox;
-          const crs = (result.crs as any) || "EPSG:4326";
-          onUpdateWorkbenchAoi?.({ west, south, east, north, crs }, displayName);
-        }
+        onUpdateWorkbenchAoi?.(result.bbox, displayName, result.geometry, sessionId);
       } catch (err) {
-        setVectorError(
-          explainActionError(err, t("agent.workbench.vectorUnknownError"))
-        );
+        if (isCurrent()) setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
       } finally {
-        setVectorBusy(false);
+        if (isCurrent()) setVectorBusy(false);
       }
     },
-    [onUpdateWorkbenchAoi]
+    [isCurrentVectorImport, onUpdateWorkbenchAoi]
   );
+
+  const handleVectorPaths = useCallback(async (paths: readonly string[]) => {
+    const sessionId = activeSessionIdRef.current || null;
+    const generation = ++vectorImportGenerationRef.current;
+    const isCurrent = () => isCurrentVectorImport(sessionId, generation);
+    setPendingVectorPreview(null);
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const parsed = await previewVectorFromNativePaths(paths);
+      if (!isCurrent()) return;
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
+        return;
+      }
+      if ((parsed.preview.features?.length ?? 0) > 1) {
+        setPendingVectorPreview({ fileName: parsed.primaryFile, preview: parsed.preview, sessionId, generation });
+        return;
+      }
+      // Agent path imports update only this conversation's AOI; they must not
+      // replace the Manual Workbench's persisted working AOI.
+      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: false });
+      if (!isCurrent()) return;
+      if (!imported.ok) {
+        setVectorError(imported.error);
+        return;
+      }
+      onUpdateWorkbenchAoi?.(imported.bbox, imported.label, imported.geometry, sessionId);
+    } catch (err) {
+      if (isCurrent()) setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
+    } finally {
+      if (isCurrent()) setVectorBusy(false);
+    }
+  }, [isCurrentVectorImport, onUpdateWorkbenchAoi]);
+
+  useNativeVectorDropTarget({
+    enabled: true,
+    priority: 5,
+    onHoverChange: () => {},
+    onPathsDropped: (paths) => { void handleVectorPaths(paths); },
+  });
+
+  const handlePickVectorFiles = useCallback(async () => {
+    if (!isTauriDesktopHost()) return;
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const picked = await pickOpenFiles(t("agent.composer.uploadVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
+      if (!picked.ok) {
+        setVectorError(vectorImportErrorMessage(picked, t("agent.workbench.vectorUnknownError")));
+        return;
+      }
+      if (picked.paths && picked.paths.length > 0) await handleVectorPaths(picked.paths);
+    } catch (err) {
+      setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
+    } finally {
+      setVectorBusy(false);
+    }
+  }, [handleVectorPaths]);
 
   const handleConfirmVectorPicker = useCallback(
     async (params: {
@@ -2535,39 +2593,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
       displayName: string;
     }) => {
       if (!pendingVectorPreview || !pendingVectorPreview.preview.geojson) return;
+      const { sessionId, generation } = pendingVectorPreview;
+      if (!isCurrentVectorImport(sessionId, generation)) {
+        setPendingVectorPreview(null);
+        return;
+      }
       setVectorBusy(true);
       setVectorError(null);
       try {
-        const result = await setWorkingAoiGeojsonFeatures(
-          pendingVectorPreview.preview.geojson,
-          params.featureIds,
-          params.displayField,
-          "merge",
-          params.displayName
-        );
+        const result = await importVectorPreview(pendingVectorPreview.preview, pendingVectorPreview.fileName, {
+          persistWorkingAoi: false,
+          featureIds: params.featureIds,
+          displayName: params.displayName,
+        });
+        if (!isCurrentVectorImport(sessionId, generation)) return;
         if (!result.ok) {
           setVectorError(result.error || t("agent.workbench.vectorNormalizeFailed"));
           return;
         }
-        if (
-          result.bbox &&
-          Array.isArray(result.bbox) &&
-          result.bbox.length === 4
-        ) {
-          const [west, south, east, north] = result.bbox;
-          const crs = (result.crs as any) || "EPSG:4326";
-          onUpdateWorkbenchAoi?.({ west, south, east, north, crs }, params.displayName);
-        }
+        onUpdateWorkbenchAoi?.(result.bbox, params.displayName, result.geometry, sessionId);
         setPendingVectorPreview(null);
       } catch (err) {
-        setVectorError(
-          explainActionError(err, t("agent.workbench.vectorUnknownError"))
-        );
+        if (isCurrentVectorImport(sessionId, generation)) {
+          setVectorError(vectorImportErrorMessage(err, t("agent.workbench.vectorUnknownError")));
+        }
       } finally {
-        setVectorBusy(false);
+        if (isCurrentVectorImport(sessionId, generation)) setVectorBusy(false);
       }
     },
-    [pendingVectorPreview, onUpdateWorkbenchAoi]
+    [isCurrentVectorImport, pendingVectorPreview, onUpdateWorkbenchAoi]
   );
 
   // 权限模式状态
@@ -5708,7 +5762,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onPermissionClearSession={handlePermissionClearSession}
                     onDrawRect={handleDrawRectAction}
                     onOpenAdminRegion={onLocateAdminBoundary}
-                    onVectorFile={handleVectorFile}
+                    onVectorFile={(file) => { void handleVectorFile([file]); }}
+                    onVectorFiles={(files) => { void handleVectorFile(files); }}
+                    onPickVectorFiles={handlePickVectorFiles}
                     vectorBusy={vectorBusy}
                     vectorError={vectorError}
                     placeholder={t("agent.composer.defaultPlaceholder")}
@@ -6972,7 +7028,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onPermissionClearSession={handlePermissionClearSession}
                     onDrawRect={handleDrawRectAction}
                     onOpenAdminRegion={onLocateAdminBoundary}
-                    onVectorFile={handleVectorFile}
+                    onVectorFile={(file) => { void handleVectorFile([file]); }}
+                    onVectorFiles={(files) => { void handleVectorFile(files); }}
+                    onPickVectorFiles={handlePickVectorFiles}
                     vectorBusy={vectorBusy}
                     vectorError={vectorError}
                     placeholder={
