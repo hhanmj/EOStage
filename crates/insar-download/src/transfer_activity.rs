@@ -324,6 +324,20 @@ impl TaskTransferActivityRegistry {
         task_sample(state, now).map(Some)
     }
 
+    pub fn member_bytes_completed(&self, task_id: &str, item_id: &str, attempt: u32) -> u64 {
+        let Ok(tasks) = self.tasks.lock() else {
+            return 0;
+        };
+        let member = TransferMember {
+            item_id: item_id.to_owned(),
+            attempt,
+        };
+        tasks
+            .get(task_id)
+            .and_then(|state| state.members.get(&member))
+            .map_or(0, |sample| sample.bytes_completed)
+    }
+
     pub fn member_bytes_per_second(
         &self,
         task_id: &str,

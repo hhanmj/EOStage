@@ -511,6 +511,7 @@ pub enum TransferUpdate {
     Progress(TransferProgress),
     BodyStopped { attempt: u32 },
     StallReconnect { attempt: u32 },
+    ThroughputStalled { attempt: u32, bytes_completed: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3706,6 +3707,8 @@ impl HttpTransfer {
         let effective_request = effective_request_owned.as_ref().unwrap_or(request);
 
         let mut last_failure = transient_failure();
+        let mut speed_collapse =
+            crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
         for attempt in 1..=self.options.max_attempts {
             if cancelled() {
                 return interrupted(&effective_request.destination, attempt - 1);
@@ -3718,6 +3721,7 @@ impl HttpTransfer {
                 cancelled,
                 paused,
                 progress,
+                &mut speed_collapse,
             ) {
                 Ok(result) => return result,
                 Err(error) => {
@@ -3763,6 +3767,7 @@ impl HttpTransfer {
         cancelled: &(dyn Fn() -> bool + Sync),
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
+        speed_collapse: &mut crate::stream_health::SpeedCollapseWatchdog,
     ) -> Result<TransferResult, AttemptError> {
         let initial_url = request.url.clone();
         let mut stall_reconnects: u32 = 0;
@@ -3917,6 +3922,7 @@ impl HttpTransfer {
                 cancelled,
                 paused,
                 progress,
+                speed_collapse,
             ) {
                 Ok(result) => return Ok(result),
                 Err(err) if err.stall_resume_offset.is_some() => {
@@ -4219,7 +4225,6 @@ impl HttpTransfer {
         } else {
             Vec::new()
         };
-        let health_started = Instant::now();
         let mut watchdog = StallWatchdog::new(
             self.effective_stall_enabled(),
             self.engine_config.stall_min_bps,
@@ -4238,6 +4243,8 @@ impl HttpTransfer {
         let body_result = catch_unwind(AssertUnwindSafe(
             || -> Result<Option<TransferResult>, AttemptError> {
                 let mut stream_guard = Some(limiter.begin_stream());
+                let mut collapse_elapsed = Duration::ZERO;
+                let mut idle_report_elapsed = Duration::ZERO;
                 if !expected_overlap.is_empty() {
                     let mut on_pause = || -> Result<(), AttemptError> {
                         writer.flush().map_err(AttemptError::file_io)?;
@@ -4398,6 +4405,16 @@ impl HttpTransfer {
                             n
                         }
                         Err(ref err) if watchdog.enabled && is_io_timeout(err) => {
+                            let idle_elapsed = read_started.elapsed();
+                            collapse_elapsed = collapse_elapsed.saturating_add(idle_elapsed);
+                            idle_report_elapsed = idle_report_elapsed.saturating_add(idle_elapsed);
+                            if idle_report_elapsed >= Duration::from_secs(2) {
+                                progress(TransferUpdate::ThroughputStalled {
+                                    attempt,
+                                    bytes_completed: written,
+                                });
+                                idle_report_elapsed = Duration::ZERO;
+                            }
                             limiter.refund(grant);
                             let _ = writer.flush();
                             last_flush_at = Instant::now();
@@ -4484,11 +4501,15 @@ impl HttpTransfer {
                         )
                     })?;
                     watchdog.record(count as u64, Instant::now());
+                    let collapse_read_elapsed =
+                        collapse_elapsed.saturating_add(read_started.elapsed());
+                    collapse_elapsed = Duration::ZERO;
+                    idle_report_elapsed = Duration::ZERO;
                     if speed_collapse.observe(
                         count as u64,
-                        read_started.elapsed(),
+                        collapse_read_elapsed,
                         expected.unwrap_or(written).saturating_sub(written),
-                        health_started.elapsed(),
+                        speed_collapse.elapsed(),
                     ) {
                         self.rebuild_after_transport_error();
                         writer.flush().map_err(AttemptError::file_io)?;
@@ -4504,6 +4525,17 @@ impl HttpTransfer {
                             response_last_modified.clone(),
                             None,
                         );
+                        if let Some((binding, validator)) = checkpoint {
+                            if hashed_from_zero {
+                                let _ = PartCheckpoint::save(
+                                    &request.destination,
+                                    binding,
+                                    validator,
+                                    written,
+                                    promotion_sha256.snapshot_hex(),
+                                );
+                            }
+                        }
                         return Err(AttemptError::stalled(written));
                     }
                     if watchdog.is_stalled(
@@ -4726,6 +4758,7 @@ impl HttpTransfer {
         cancelled: &(dyn Fn() -> bool + Sync),
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
+        speed_collapse: &mut crate::stream_health::SpeedCollapseWatchdog,
     ) -> Result<TransferResult, AttemptError> {
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -4775,8 +4808,6 @@ impl HttpTransfer {
             ));
         }
         let expected = request.expected_size.or(remote_total);
-        let mut speed_collapse =
-            crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
         let result = self.stream_response_to_part(
             request,
             final_destination,
@@ -4795,7 +4826,7 @@ impl HttpTransfer {
             progress,
             None,
             &mut || {},
-            &mut speed_collapse,
+            &mut *speed_collapse,
         )?;
         if result.outcome == DownloadOutcome::Completed {
             self.effective_host_concurrency()
@@ -5565,9 +5596,9 @@ impl HttpTransfer {
             let seg_id = acquired.seg_id;
             let mut partial_eof_retries: u32 = 0;
 
-            let health_started = Instant::now();
             let mut speed_collapse =
                 crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
+            let mut collapse_elapsed = Duration::ZERO;
             'segment: loop {
                 if cancelled() || worker_abort.load(Ordering::Acquire) {
                     pool.release_segment(seg_id, worker_id, false);
@@ -5958,6 +5989,8 @@ impl HttpTransfer {
                             n
                         }
                         Err(ref err) if watchdog.enabled && is_io_timeout(err) => {
+                            let idle_elapsed = read_started.elapsed();
+                            collapse_elapsed = collapse_elapsed.saturating_add(idle_elapsed);
                             limiter.refund(grant);
                             if watchdog.is_stalled(
                                 Instant::now(),
@@ -5978,17 +6011,6 @@ impl HttpTransfer {
                             ));
                         }
                     };
-                    if speed_collapse.observe(
-                        count as u64,
-                        read_started.elapsed(),
-                        plan.total_length()
-                            .saturating_sub(offset.saturating_add(count as u64)),
-                        health_started.elapsed(),
-                    ) {
-                        self.rebuild_after_transport_error();
-                        stalled_this_stream = true;
-                        break;
-                    }
                     let claim = pool.claim_write(seg_id, count as u64);
                     if claim.allowed > 0 {
                         let allowed_usize = claim.allowed as usize;
@@ -6019,6 +6041,19 @@ impl HttpTransfer {
                         }
                     }
 
+                    let collapse_read_elapsed =
+                        collapse_elapsed.saturating_add(read_started.elapsed());
+                    collapse_elapsed = Duration::ZERO;
+                    if speed_collapse.observe(
+                        claim.allowed,
+                        collapse_read_elapsed,
+                        pool.live_remaining(seg_id),
+                        speed_collapse.elapsed(),
+                    ) {
+                        self.rebuild_after_transport_error();
+                        stalled_this_stream = true;
+                        break;
+                    }
                     watchdog.record(claim.allowed, Instant::now());
                     if claim.hit_shrunk_end {
                         break;
@@ -8038,6 +8073,46 @@ fn trusted_redirect_evidence(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolved_session_preserves_speed_collapse_cooldown_across_reconnects() {
+        use super::ResolvedTransferSession;
+        use std::time::Duration;
+        let mut session = ResolvedTransferSession::new(3).unwrap();
+        assert!(!session.speed_collapse.observe(
+            512 * 1024,
+            Duration::from_secs(2),
+            4096,
+            Duration::ZERO,
+        ));
+        for second in 2..=13 {
+            let triggered = session.speed_collapse.observe(
+                1,
+                Duration::from_secs(1),
+                4096,
+                Duration::from_secs(second),
+            );
+            if triggered {
+                assert_eq!(second, 13);
+            }
+        }
+        // A replacement stream uses the same session clock and cannot bypass
+        // the 60-second cooldown.
+        assert!(!session.speed_collapse.observe(
+            512 * 1024,
+            Duration::from_secs(2),
+            4096,
+            Duration::from_secs(15),
+        ));
+        for second in 16..=25 {
+            assert!(!session.speed_collapse.observe(
+                1,
+                Duration::from_secs(1),
+                4096,
+                Duration::from_secs(second),
+            ));
+        }
+    }
+
     #[test]
     fn effective_proxy_change_rebuilds_client_and_routes_through_new_proxy() {
         use std::io::{Read, Write};

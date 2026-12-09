@@ -728,6 +728,45 @@ impl ApplicationService {
                                 break;
                             };
                             let status = record.runtime.status;
+                            if other == UnifiedTaskAction::Pause
+                                && status == TaskLifecycleStatus::Paused
+                            {
+                                let store_handle = self.store_handle().map_err(task_error)?;
+                                let network_paused = store_handle
+                                    .lock()
+                                    .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
+                                    .load_network_paused_tasks()
+                                    .map_err(|error| task_error(error.into()))?
+                                    .remove(&task_id)
+                                    .is_some();
+                                if network_paused {
+                                    let mut store = store_handle
+                                        .lock()
+                                        .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?;
+                                    store
+                                        .update_task(&StoreUpdateTaskRequest {
+                                            task_id: task_id.clone(),
+                                            expected_revision: record.runtime.revision,
+                                            command: StoreTaskCommand {
+                                                kind: TaskStateCommandKind::PauseTask,
+                                                item_ids: vec![],
+                                            },
+                                            event_id: format!("manual-pause-{}", Uuid::new_v4()),
+                                            occurred_at: chrono::Utc::now().to_rfc3339_opts(
+                                                chrono::SecondsFormat::Millis,
+                                                true,
+                                            ),
+                                        })
+                                        .map_err(|error| task_error(error.into()))?;
+                                    return Ok(TaskRef {
+                                        task_id,
+                                        revision: record.runtime.revision + 1,
+                                        status,
+                                        created: false,
+                                        warning: None,
+                                    });
+                                }
+                            }
                             let already_target = matches!(
                                 (&other, &status),
                                 (UnifiedTaskAction::Pause, TaskLifecycleStatus::Paused)

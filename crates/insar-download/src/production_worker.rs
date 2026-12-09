@@ -528,7 +528,7 @@ pub struct ProductionDownloadWorker {
     transfer_options: TransferOptions,
     burst_session_ready: Mutex<bool>,
     shadow: Option<Arc<ResolverShadowRuntime>>,
-    resolver_runtime: ResolverExecutionRuntime,
+    resolver_runtime: std::sync::RwLock<ResolverExecutionRuntime>,
     transfer_backends: TransferBackendSelector,
     admission: Arc<TransferAdmissionController>,
     bhoonidhi_admission: Arc<TransferAdmissionController>,
@@ -758,7 +758,7 @@ impl ProductionDownloadWorker {
             transfer_options: options,
             burst_session_ready: Mutex::new(false),
             shadow: None,
-            resolver_runtime,
+            resolver_runtime: std::sync::RwLock::new(resolver_runtime),
             transfer_backends: TransferBackendSelector::native(native_backend),
             admission: TransferAdmissionController::compatibility(),
             bhoonidhi_admission: TransferAdmissionController::compatibility(),
@@ -833,26 +833,36 @@ impl ProductionDownloadWorker {
             HttpTransfer::new_with_proxy_policy(self.transfer_options, route)
                 .map_err(|_| ProductionWorkerError::TransferClient)?,
         );
-        self.resolver_runtime = self
-            .resolver_runtime
-            .with_usgs_session(session)
+        self.resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .install_usgs_session(session)
             .map_err(|_| ProductionWorkerError::ResolverRuntime)?;
         self.usgs_transfer = Some(usgs_transfer);
         Ok(self)
     }
 
     pub fn resolver_runtime_ready(&self) -> bool {
-        self.resolver_runtime.is_ready()
+        self.resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_ready()
     }
 
     #[doc(hidden)]
     pub fn shares_usgs_session(&self, session: &Arc<UsgsM2mSession>) -> bool {
-        self.resolver_runtime.shares_usgs_session(session)
+        self.resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .shares_usgs_session(session)
     }
 
     #[doc(hidden)]
     pub fn shares_bhoonidhi_session(&self, session: &Arc<BhoonidhiSession>) -> bool {
-        self.resolver_runtime.shares_bhoonidhi_session(session)
+        self.resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .shares_bhoonidhi_session(session)
     }
 
     #[doc(hidden)]
@@ -874,7 +884,10 @@ impl ProductionDownloadWorker {
         runtime: ResolverExecutionRuntime,
         transfer: Arc<dyn TransferBackend>,
     ) -> Self {
-        self.resolver_runtime = runtime;
+        *self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = runtime;
         self.cdse_transfer = None;
         self.transfer_backends =
             TransferBackendSelector::with_preferred_for_test(self.transfer.clone(), transfer);
@@ -888,7 +901,10 @@ impl ProductionDownloadWorker {
         native: Arc<dyn TransferBackend>,
         preferred: Arc<dyn TransferBackend>,
     ) -> Self {
-        self.resolver_runtime = runtime;
+        *self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = runtime;
         self.cdse_transfer = None;
         self.transfer_backends =
             TransferBackendSelector::with_preferred_for_test(native, preferred);
@@ -1303,6 +1319,8 @@ impl ProductionDownloadWorker {
         control.complete_nisar_budget_migration();
         let asset = match self
             .resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .resolve_for_nisar_remote_subset(&work.item, &|| {
                 control.is_cancelled() || control.is_paused()
             }) {
@@ -1644,6 +1662,8 @@ impl ProductionDownloadWorker {
             let mut auth_refresh =
                 |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
                     self.resolver_runtime
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
                         .refresh_bhoonidhi_nisar_remote_subset(&work.item, rejected_asset, &|| {
                             refresh_control.is_cancelled() || refresh_control.is_paused()
                         })
@@ -1902,13 +1922,10 @@ impl DownloadWorker for ProductionDownloadWorker {
                 transfer.set_proxy_policy(policy);
             }
         }
-        let network_policy = match policy {
-            insar_core::ProxyPolicy::Direct => insar_core::ProviderNetworkPolicy::direct(),
-            insar_core::ProxyPolicy::System => insar_core::ProviderNetworkPolicy::system(),
-            insar_core::ProxyPolicy::Manual(proxy) => {
-                insar_core::ProviderNetworkPolicy::manual(proxy)
-            }
-        };
+        let network_policy = insar_core::ProviderNetworkPolicy::from(policy);
+        if let Ok(mut runtime) = self.resolver_runtime.try_write() {
+            let _ = runtime.refresh_network_policy(network_policy);
+        }
         if let Ok(client) = AsfHttpClient::production_with_network_policy(network_policy) {
             *self.asf.write().unwrap_or_else(|e| e.into_inner()) = client;
         }
@@ -2079,7 +2096,11 @@ impl DownloadWorker for ProductionDownloadWorker {
         {
             return Verdict::Release;
         }
-        let execution = self.resolver_runtime.classify(&work.item);
+        let execution = self
+            .resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .classify(&work.item);
         let (file_name, size, checksum, needs_validation) = match &execution {
             crate::FrozenExecution::ResolverAuthoritative(eligible) => {
                 let Some(file_name) = eligible.frozen_access.file_name.clone() else {
@@ -2169,7 +2190,11 @@ impl ProductionDownloadWorker {
             );
         }
         let burst_asset = is_burst_asset(&work);
-        let execution = self.resolver_runtime.classify(&work.item);
+        let execution = self
+            .resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .classify(&work.item);
         if burst_asset && !matches!(&execution, crate::FrozenExecution::ResolverAuthoritative(_)) {
             return failure_result(
                 &work,
@@ -2823,6 +2848,8 @@ impl ProductionDownloadWorker {
             ))?;
         let mut asset = self
             .resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .resolve_for_nisar_remote_subset(&work.item, &cancelled)
             .map_err(|error| {
                 if error.code() == "DL004" {
@@ -3278,6 +3305,31 @@ fn map_nisar_range_error(error: Hdf5RangeTransferError) -> (&'static str, &'stat
 }
 
 impl ProductionDownloadWorker {
+    fn publish_zero_transfer_speed(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        attempt: u32,
+        control: &WorkerControl,
+        bytes_completed: u64,
+        progress: &mut dyn FnMut(DownloadItemProgress),
+    ) {
+        progress(DownloadItemProgress {
+            task_id: task_id.to_owned(),
+            item_id: item_id.to_owned(),
+            status: if control.is_paused() {
+                DownloadItemStatus::Paused
+            } else {
+                DownloadItemStatus::Active
+            },
+            bytes_completed,
+            total_bytes: None,
+            bytes_per_second: 0.0,
+            attempt: u64::from(attempt),
+            updated_at: timestamp_now(),
+        });
+    }
+
     fn publish_transfer_update(
         &self,
         task_id: &str,
@@ -3345,12 +3397,47 @@ impl ProductionDownloadWorker {
                 });
             }
             TransferUpdate::BodyStopped { attempt } => {
+                let bytes_completed = self
+                    .transfer_activity
+                    .member_bytes_completed(task_id, item_id, attempt);
                 let _ = self
                     .transfer_activity
                     .body_stopped(task_id, item_id, attempt, now);
+                self.publish_zero_transfer_speed(
+                    task_id,
+                    item_id,
+                    attempt,
+                    control,
+                    bytes_completed,
+                    progress,
+                );
             }
-            TransferUpdate::StallReconnect { .. } => {
+            TransferUpdate::StallReconnect { attempt } => {
+                let bytes_completed = self
+                    .transfer_activity
+                    .member_bytes_completed(task_id, item_id, attempt);
                 let _ = self.transfer_activity.record_stall_reconnect(task_id, now);
+                self.publish_zero_transfer_speed(
+                    task_id,
+                    item_id,
+                    attempt,
+                    control,
+                    bytes_completed,
+                    progress,
+                );
+            }
+            TransferUpdate::ThroughputStalled {
+                attempt,
+                bytes_completed,
+            } => {
+                self.publish_zero_transfer_speed(
+                    task_id,
+                    item_id,
+                    attempt,
+                    control,
+                    bytes_completed,
+                    progress,
+                );
             }
         }
     }
@@ -3649,18 +3736,22 @@ impl ProductionDownloadWorker {
             Arc::clone(&self.admission)
         };
         let admitted = AdmittedTransferBackend::new(transfer, admission);
-        let result = self.resolver_runtime.execute_resolver_authoritative(
-            &admitted,
-            eligible,
-            &task_id,
-            &item_id,
-            destination.clone(),
-            &|| control.is_cancelled(),
-            &|| control.is_paused(),
-            &mut |update| {
-                self.publish_transfer_update(&task_id, &item_id, &control, update, progress);
-            },
-        );
+        let result = self
+            .resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .execute_resolver_authoritative(
+                &admitted,
+                eligible,
+                &task_id,
+                &item_id,
+                destination.clone(),
+                &|| control.is_cancelled(),
+                &|| control.is_paused(),
+                &mut |update| {
+                    self.publish_transfer_update(&task_id, &item_id, &control, update, progress);
+                },
+            );
         match result {
             Ok(result) => {
                 let outcome =
@@ -7397,9 +7488,16 @@ mod tests {
         )
         .expect("both independently routed sessions should share one worker");
         assert!(worker.shares_bhoonidhi_session(&bhoonidhi));
-        assert_eq!(worker.resolver_runtime.network_policy(), direct);
         assert_eq!(
-            worker.resolver_runtime.bhoonidhi_network_policy(),
+            worker.resolver_runtime.read().unwrap().network_policy(),
+            direct
+        );
+        assert_eq!(
+            worker
+                .resolver_runtime
+                .read()
+                .unwrap()
+                .bhoonidhi_network_policy(),
             Some(system)
         );
         assert_eq!(
@@ -7637,7 +7735,10 @@ mod tests {
                     .proxy_policy(),
                 policy.route()
             );
-            assert_eq!(worker.resolver_runtime.network_policy(), policy);
+            assert_eq!(
+                worker.resolver_runtime.read().unwrap().network_policy(),
+                policy
+            );
         }
     }
 

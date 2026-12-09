@@ -47,7 +47,7 @@ fn system_proxy_matches_explicit_bhoonidhi_route() {
         Ok("1")
     );
     let native = ReqwestBhoonidhiTokenEndpoint::new(ProviderNetworkPolicy::system()).unwrap();
-    let system_ok = status_without_credentials("production_system", &native.client);
+    let system_ok = status_without_credentials("production_system", &native.client.read().unwrap());
     // This observed local proxy is a test comparison only, never a production default.
     let explicit = Client::builder()
         .redirect(Policy::none())

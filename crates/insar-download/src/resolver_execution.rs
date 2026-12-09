@@ -327,9 +327,54 @@ fn durable_recovery_identity(
 }
 
 impl ResolverExecutionRuntime {
+    /// Rebuild provider clients which capture their route at construction.
+    /// Caller-owned sessions retain their credentials; ApplicationService
+    /// replaces the sessions themselves when no worker is running.
+    pub fn refresh_network_policy(
+        &mut self,
+        policy: ProviderNetworkPolicy,
+    ) -> Result<(), ResolveError> {
+        let mut registry = AssetResolverRegistry::with_standard_resolvers_for_network(policy)?;
+        if let Some(session) = self.usgs_session.as_ref() {
+            registry.register(Arc::new(LandsatM2mAssetResolver::legacy(Arc::clone(
+                session,
+            ))))?;
+            registry.register(Arc::new(LandsatM2mAssetResolver::new(Arc::clone(session))))?;
+        }
+        if let Some(session) = self.bhoonidhi_session.as_ref() {
+            let provider = Arc::new(
+                BhoonidhiSessionTokenProvider::new(Arc::clone(session)).with_desktop_login(),
+            );
+            registry.register(Arc::new(BhoonidhiAssetResolver::new(
+                provider,
+                Arc::new(ReqwestBhoonidhiDownloadProbe::new()),
+            )))?;
+        }
+        if let Some(session) = self.cdse_session.as_ref() {
+            let _ = session.refresh_network_policy(policy);
+        }
+        if let Some(session) = self.usgs_session.as_ref() {
+            let _ = session.refresh_network_policy(policy);
+        }
+        if let Some(session) = self.bhoonidhi_session.as_ref() {
+            let _ = session.refresh_network_policy(policy);
+        }
+        self.resolver_registry = registry;
+        self.network_policy = policy;
+        Ok(())
+    }
+
     /// Add official Landsat delivery without replacing the composed CDSE or
     /// Bhoonidhi authorities. Session installation itself performs no requests.
     pub fn with_usgs_session(mut self, session: Arc<UsgsM2mSession>) -> Result<Self, ResolveError> {
+        self.install_usgs_session(session)?;
+        Ok(self)
+    }
+
+    pub fn install_usgs_session(
+        &mut self,
+        session: Arc<UsgsM2mSession>,
+    ) -> Result<(), ResolveError> {
         if self.usgs_session.is_some() {
             return Err(ResolveError::descriptor_invalid());
         }
@@ -340,7 +385,7 @@ impl ResolverExecutionRuntime {
         self.resolver_registry
             .register(Arc::new(LandsatM2mAssetResolver::new(Arc::clone(&session))))?;
         self.usgs_session = Some(session);
-        Ok(self)
+        Ok(())
     }
 
     /// Test seam: replace the native USGS credential loader so a unit test can

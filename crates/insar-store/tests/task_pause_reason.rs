@@ -183,11 +183,36 @@ fn network_pause_survives_restart_but_a_later_manual_pause_clears_eligibility() 
         "network-pause",
     );
     store
-        .pause_task_for_network(&request, "connect", "network-task-item-0")
+        .pause_task_for_network(
+            &request,
+            "connect",
+            "network-task-item-0",
+            &["network-task-item-0".to_owned()],
+            123,
+        )
         .unwrap();
     assert!(store
-        .pause_task_for_network(&request, "auth", "network-task-item-0")
+        .pause_task_for_network(
+            &request,
+            "auth",
+            "network-task-item-0",
+            &["network-task-item-0".to_owned()],
+            123,
+        )
         .is_err());
+    store
+        .append_network_pause_item("network-task", "network-task-item-1")
+        .unwrap();
+    assert_eq!(
+        store
+            .load_network_paused_tasks()
+            .unwrap()
+            .get("network-task")
+            .unwrap()
+            .item_ids
+            .len(),
+        2
+    );
     drop(store);
     let mut store = TaskStore::open(&database.0).unwrap();
     assert_eq!(

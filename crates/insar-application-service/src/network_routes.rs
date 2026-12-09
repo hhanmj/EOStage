@@ -226,9 +226,9 @@ impl crate::ApplicationService {
 /// cancel that worker.
 pub(crate) fn runtimes_may_transfer(runtimes: &[TaskRuntimeSnapshot]) -> bool {
     runtimes.iter().any(|snapshot| {
-        !snapshot.active_item_ids.is_empty()
-            || (!snapshot.task_paused
-                && matches!(
+        !snapshot.task_paused
+            && (!snapshot.active_item_ids.is_empty()
+                || matches!(
                     snapshot.status,
                     TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
                 ))

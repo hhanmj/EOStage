@@ -667,9 +667,9 @@ fn sustained_severe_speed_collapse_reconnects_from_the_exact_live_offset() {
         first.write_all(headers.as_bytes()).unwrap();
         first.write_all(&expected[..fast_prefix]).unwrap();
         first.flush().unwrap();
-        // Eleven seconds of severe collapse: below the 15 s stall window but
-        // above the 10 s sustained-collapse threshold, with ample bytes left.
-        for index in 0..110 {
+        // Eighteen seconds of severe collapse: below the 15 s stall window
+        // per poll, but above the rolling 2 s rate and 10 s collapse windows.
+        for index in 0..180 {
             thread::sleep(Duration::from_millis(100));
             if first.write_all(&[expected[fast_prefix + index]]).is_err() {
                 break;

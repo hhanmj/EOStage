@@ -139,6 +139,7 @@ pub use source_receipts::{
 };
 pub use standalone_aoi::{StoreStandaloneAoi, StoreStandaloneAoiInput};
 pub use task_failure_summary::StoreTaskFailureSummary;
+pub use task_pause_reason::StoreNetworkPause;
 pub use task_telemetry::{
     StoreTaskOutputDirectory, StoreTaskOutputDirectoryRequest, StoreTaskTransferTelemetry,
     StoreTaskTransferTelemetryUpdate,

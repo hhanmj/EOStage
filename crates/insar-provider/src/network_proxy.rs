@@ -2,7 +2,6 @@
 //! settings. Every provider and transfer client builder goes through here so
 //! a saved manual proxy reaches all ordinary data-source requests.
 
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use insar_core::{ManualProxy, ProxyPolicy};
@@ -10,9 +9,31 @@ use insar_core::{ManualProxy, ProxyPolicy};
 /// Identity of the route a newly built client will use. It includes both the
 /// product policy and the effective ambient route, because a System client
 /// captures environment/OS proxy discovery when its connection pool is built.
-/// The digest is only an equality token; it is never logged or persisted.
+/// The digest is only an equality token; it is never logged. Network pause
+/// records persist it solely to reject unchanged-route recovery after restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProxyFingerprint(u64);
+
+/// Stable FNV-1a equality token: persisted pause evidence must compare equal
+/// across process restarts and application upgrades.
+#[derive(Default)]
+struct StableHasher(u64);
+
+impl Hasher for StableHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self.0 == 0 {
+            self.0 = 0xcbf29ce484222325;
+        }
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+}
 
 impl ProxyFingerprint {
     pub fn token(&self) -> u64 {
@@ -20,7 +41,7 @@ impl ProxyFingerprint {
     }
 
     pub fn for_policy(policy: ProxyPolicy) -> Self {
-        let mut hash = DefaultHasher::new();
+        let mut hash = StableHasher::default();
         format!("{policy:?}").hash(&mut hash);
         if policy == ProxyPolicy::System {
             for key in [
@@ -37,47 +58,57 @@ impl ProxyFingerprint {
                 std::env::var_os(key).hash(&mut hash);
             }
             #[cfg(target_os = "macos")]
-            "macos-scutil".hash(&mut hash);
-            #[cfg(target_os = "macos")]
-            if let Ok(output) = std::process::Command::new("/usr/bin/scutil")
-                .arg("--proxy")
-                .output()
             {
-                output.stdout.hash(&mut hash);
-                output.status.code().hash(&mut hash);
+                "macos-system-configuration".hash(&mut hash);
+                macos_proxy_state().hash(&mut hash);
             }
             #[cfg(target_os = "windows")]
-            "windows-wininet".hash(&mut hash);
-            #[cfg(target_os = "windows")]
-            if let Ok(output) = std::process::Command::new("reg.exe")
-                .args([
-                    "query",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                    "/v",
-                    "ProxyEnable",
-                ])
-                .output()
             {
-                output.stdout.hash(&mut hash);
-                output.status.code().hash(&mut hash);
-            }
-            #[cfg(target_os = "windows")]
-            if let Ok(output) = std::process::Command::new("reg.exe")
-                .args([
-                    "query",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                    "/v",
-                    "ProxyServer",
-                ])
-                .output()
-            {
-                output.stdout.hash(&mut hash);
-                output.status.code().hash(&mut hash);
+                "windows-wininet".hash(&mut hash);
+                windows_proxy_state().hash(&mut hash);
             }
             // Linux system clients follow the environment variables above.
         }
         Self(hash.finish())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proxy_state() -> String {
+    use system_configuration::dynamic_store::SCDynamicStoreBuilder;
+    SCDynamicStoreBuilder::new("EOStage proxy fingerprint")
+        .build()
+        .and_then(|store| store.get_proxies())
+        .map(|proxies| format!("{proxies:?}"))
+        .unwrap_or_else(|| "unavailable".to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_proxy_state() -> String {
+    let Ok(key) = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+    else {
+        return "unavailable".to_owned();
+    };
+    [
+        "ProxyEnable",
+        "ProxyServer",
+        "AutoConfigURL",
+        "ProxyOverride",
+    ]
+    .iter()
+    .map(|name| {
+        if key.get_type(name).ok() == Some(windows_registry::Type::U32) {
+            format!("{name}={:?}", key.get_u32(name))
+        } else {
+            match key.get_string(name) {
+                Ok(value) => format!("{name}={value}"),
+                Err(error) => format!("{name}=missing:{error:?}"),
+            }
+        }
+    })
+    .collect::<Vec<_>>()
+    .join(";")
 }
 
 pub fn blocking_builder_with_proxy(
@@ -160,6 +191,14 @@ mod tests {
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const BAD_GATEWAY: &str =
         "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_proxy_state_is_captured_in_process() {
+        let state = super::macos_proxy_state();
+        assert!(!state.is_empty());
+        assert_ne!(state, "unavailable");
+    }
 
     #[test]
     fn manual_policy_sends_ordinary_requests_through_the_configured_proxy() {

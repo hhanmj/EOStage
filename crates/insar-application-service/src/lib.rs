@@ -158,7 +158,7 @@ pub use resource_capabilities::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -2756,14 +2756,17 @@ struct NativeDemDownloadWorker {
     port: Arc<dyn DemOperationPort>,
     store: Option<SharedTaskStore>,
     completed_dem_windows: Mutex<BTreeMap<String, DemWindowCompletion>>,
-    cdse_session: Option<(Arc<insar_download::CdseOAuthSession>, ProviderNetworkPolicy)>,
+    cdse_session: Option<(
+        Arc<insar_download::CdseOAuthSession>,
+        RwLock<ProviderNetworkPolicy>,
+    )>,
 }
 
 struct Sentinel2L1cBandWorker {
     transfer_activity: insar_download::TaskTransferActivityRegistry,
     base: Arc<dyn DownloadWorker>,
     cdse_session: Option<Arc<insar_download::CdseOAuthSession>>,
-    network_policy: ProviderNetworkPolicy,
+    network_policy: RwLock<ProviderNetworkPolicy>,
 }
 
 fn native_dem_download_failure(error: Option<&str>) -> DownloadFailure {
@@ -2941,6 +2944,14 @@ impl NativeDemDownloadWorker {
 }
 
 impl DownloadWorker for NativeDemDownloadWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        if let Some((_, network_policy)) = self.cdse_session.as_ref() {
+            *network_policy.write().unwrap_or_else(|e| e.into_inner()) =
+                insar_core::ProviderNetworkPolicy::from(policy);
+        }
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }
@@ -3370,7 +3381,10 @@ impl Sentinel2L1cBandWorker {
         }
 
         let client = match sentinel2_band_delivery::build_optical_http_client(
-            self.network_policy,
+            *self
+                .network_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
             "EOStage/Sentinel2L1cTransfer",
             std::time::Duration::from_secs(300),
         ) {
@@ -3523,6 +3537,14 @@ impl Sentinel2L1cBandWorker {
 }
 
 impl DownloadWorker for Sentinel2L1cBandWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = insar_core::ProviderNetworkPolicy::from(policy);
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }
@@ -5232,6 +5254,10 @@ impl ApplicationService {
         drop(io_guard);
         self.apply_live_network_policy();
         self.request_network_policy_apply();
+        // The idle apply may have replaced the runtime; notify the new
+        // coordinator as well so persisted network pauses re-evaluate the
+        // explicitly saved route without waiting for an ambient change.
+        self.apply_live_network_policy();
         Ok(settings)
     }
 
@@ -12865,7 +12891,7 @@ impl ApplicationService {
         let cdse_runtime = self.cdse_session_runtime().ok();
         let cdse_session_pair = cdse_runtime
             .as_ref()
-            .map(|rt| (Arc::clone(&rt.session), rt.network_policy));
+            .map(|rt| (Arc::clone(&rt.session), RwLock::new(rt.network_policy)));
         let worker: Arc<dyn DownloadWorker> = match self.dem_operation_port.as_ref() {
             Some(port) => Arc::new(NativeDemDownloadWorker {
                 base: worker,
@@ -12873,17 +12899,19 @@ impl ApplicationService {
                 store: Some(Arc::clone(&store)),
                 completed_dem_windows: Mutex::new(BTreeMap::new()),
                 transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
-                cdse_session: cdse_session_pair.clone(),
+                cdse_session: cdse_session_pair,
             }),
             None => worker,
         };
         let worker: Arc<dyn DownloadWorker> = Arc::new(Sentinel2L1cBandWorker {
             base: worker,
             cdse_session: cdse_runtime.as_ref().map(|rt| Arc::clone(&rt.session)),
-            network_policy: cdse_runtime
-                .as_ref()
-                .map(|rt| rt.network_policy)
-                .unwrap_or_else(|| self.network_policy(network_routes::ServiceRoute::Ordinary)),
+            network_policy: RwLock::new(
+                cdse_runtime
+                    .as_ref()
+                    .map(|rt| rt.network_policy)
+                    .unwrap_or_else(|| self.network_policy(network_routes::ServiceRoute::Ordinary)),
+            ),
             transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
         });
         let worker: Arc<dyn DownloadWorker> =
@@ -14217,6 +14245,13 @@ fn dem_operation_phase(operation: &DemTaskOperation) -> &'static str {
 }
 
 fn runtime_has_active_cdse_work(runtime: &ServiceRuntime) -> Result<bool, ApplicationServiceError> {
+    if runtime
+        .scheduler
+        .as_ref()
+        .is_some_and(|scheduler| scheduler.has_running_workers())
+    {
+        return Ok(true);
+    }
     if runtime
         .dispatcher
         .as_ref()
