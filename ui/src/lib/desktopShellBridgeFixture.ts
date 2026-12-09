@@ -515,6 +515,7 @@ export function createBrowserFixtureDesktopShellBridge(
     },
     dialog: {
       pickOpenFile: async () => ({ ok: true, path: "" }),
+      pickOpenFiles: async () => ({ ok: true, path: "", paths: [] }),
       pickDirectory: async () => ({ ok: true, path: "" }),
     },
   };
