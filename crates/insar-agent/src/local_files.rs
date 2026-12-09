@@ -993,7 +993,7 @@ pub fn row_cells(columns: &[String], row: &Value) -> Result<Vec<String>, LocalFi
             ))
         }
     };
-    if cells.len() > MAX_TABLE_COLUMNS {
+    if cells.len() > columns.len() {
         return Err(LocalFileError::Invalid(
             "rows",
             "a row carries too many cells; trim the row or the columns".into(),
@@ -1215,18 +1215,26 @@ pub fn render_table(
                             })
                             .collect(),
                     ),
-                    Value::Array(values) => Value::Object(
-                        columns
-                            .iter()
-                            .enumerate()
-                            .map(|(index, column)| {
-                                (
-                                    column.clone(),
-                                    values.get(index).cloned().unwrap_or(Value::Null),
-                                )
-                            })
-                            .collect(),
-                    ),
+                    Value::Array(values) => {
+                        if values.len() > columns.len() {
+                            return Err(LocalFileError::Invalid(
+                                "rows",
+                                "a row carries too many cells; trim the row or the columns".into(),
+                            ));
+                        }
+                        Value::Object(
+                            columns
+                                .iter()
+                                .enumerate()
+                                .map(|(index, column)| {
+                                    (
+                                        column.clone(),
+                                        values.get(index).cloned().unwrap_or(Value::Null),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    }
                     other => {
                         let cells = row_cells(columns, other)?;
                         Value::Object(
@@ -3435,6 +3443,23 @@ mod tests {
         assert!(sheet.contains("<row r=\"4\">"));
         let workbook = zip_entry(&mut archive, "xl/workbook.xml");
         assert!(workbook.contains("SAR 景"));
+    }
+
+    #[test]
+    fn positional_rows_reject_cells_beyond_declared_columns() {
+        for format in ["csv", "xlsx", "json", "md"] {
+            let error = render_table(
+                format,
+                &["scene_id".to_owned()],
+                &[json!(["S1A", "extra"])],
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("too many cells"),
+                "{format}: {error}"
+            );
+        }
     }
 
     #[test]
