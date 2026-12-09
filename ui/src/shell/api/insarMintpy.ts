@@ -349,10 +349,14 @@ export interface InsarModeQualityReason {
 }
 
 export interface InsarModeQualityVerdict {
+  contract_version: number;
   schema_version: number;
+  base_mode: string;
+  corrected_mode: string;
   mode: string;
   comparison_scope: string;
   status: InsarModeQualityStatus;
+  verdict_id: string;
   reasons: InsarModeQualityReason[];
   metrics: {
     stable_rms?: {
@@ -367,7 +371,9 @@ export interface InsarModeQualityVerdict {
     dem_correlation?: {
       no?: number | null;
       corrected?: number | null;
-      delta?: number | null;
+      signed_delta?: number | null;
+      magnitude_delta?: number | null;
+      absolute_change?: number | null;
     };
     valid_pixels?: {
       no?: number;
@@ -375,6 +381,11 @@ export interface InsarModeQualityVerdict {
       retention_ratio?: number | null;
     };
     high_signal_retention?: {
+      verification_status?: string;
+      method?: string;
+      mask_path?: string | null;
+      paired_pixel_count?: number;
+      pixel_count?: number;
       retention_ratio?: number | null;
       field_correlation?: number | null;
     };
@@ -396,12 +407,14 @@ export interface InsarApplyCorrectionsRequest {
   topographic_residual?: boolean;
   temporal_coherence_threshold?: number;
   memory_budget_mb?: number;
+  signal_mask?: string | null;
 }
 
 export interface InsarQueryResultRequest {
   workspace_dir: string;
   conda_env_path?: string | null;
   preview_path?: string | null;
+  signal_mask?: string | null;
 }
 
 export interface InsarQueryPixelRequest {

@@ -640,6 +640,9 @@ def compute_spatial_rms_mm(ts_slice_m: Any, valid_mask: Any) -> float:
     return float(np.sqrt(np.mean(np.square(vals))) * 1000.0)
 
 
+MODE_QUALITY_CONTRACT_VERSION = 2
+MODE_QUALITY_MODES = {"no", "pyaps", "opera", "gacos", "height_correlation"}
+MODE_QUALITY_CONTRACT_MODES = MODE_QUALITY_MODES | {"unknown"}
 MODE_QUALITY_THRESHOLDS: dict[str, float] = {
     "stable_coherence_min": 0.8,
     "stable_velocity_max_mm_yr": 1.0,
@@ -648,15 +651,14 @@ MODE_QUALITY_THRESHOLDS: dict[str, float] = {
     "stable_rms_zero_floor_mm": 0.10,
     "stable_rms_fail_median_ratio": 1.50,
     "stable_rms_fail_p95_ratio": 2.00,
-    "dem_correlation_min_delta": 0.20,
+    "dem_correlation_min_magnitude_increase": 0.20,
     "dem_correlation_min_abs": 0.50,
-    "dem_correlation_fail_delta": 0.50,
+    "dem_correlation_fail_magnitude_increase": 0.50,
     "dem_correlation_fail_abs": 0.85,
     "retention_min": 0.80,
     "retention_max": 1.20,
     "retention_fail_min": 0.50,
     "retention_fail_max": 1.50,
-    "high_signal_percentile": 99.0,
     "high_signal_min_pixels": 16.0,
     "high_signal_field_correlation_min": 0.50,
 }
@@ -748,8 +750,106 @@ def _quality_reason(code: str, severity: str, message: str, **details: Any) -> d
     return {"code": code, "severity": severity, "message": message, **details}
 
 
-def classify_mode_quality(metrics: dict[str, Any], thresholds: dict[str, float] | None = None) -> tuple[str, list[dict[str, Any]]]:
+def _normalize_quality_mode(value: Any, field: str) -> str:
+    mode = str(value or "").strip().lower()
+    if mode not in MODE_QUALITY_MODES:
+        raise WorkerError(
+            "MINTPY_QUALITY_MODE_INVALID",
+            f"{field} 必须是 no/pyaps/opera/gacos/height_correlation，当前为: {value!r}",
+            {"field": field, "value": value},
+        )
+    return mode
+
+
+def _read_quality_mode_attrs(path: Path) -> dict[str, str]:
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        return {
+            "timeseries": str(f.attrs.get("EOSTAGE_TROPO", "")).strip().lower(),
+            "velocity": str(f.attrs.get("EOSTAGE_TROPO", "")).strip().lower(),
+        }
+
+
+def _seal_mode_quality_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
+    sealed = dict(verdict)
+    sealed.pop("verdict_id", None)
+    canonical = json.dumps(sealed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    sealed["verdict_id"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return sealed
+
+
+def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
+    if verdict.get("contract_version") != MODE_QUALITY_CONTRACT_VERSION or verdict.get("schema_version") != MODE_QUALITY_CONTRACT_VERSION:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_UNSUPPORTED", "不支持的质量门禁契约版本。")
+    if verdict.get("base_mode") not in MODE_QUALITY_CONTRACT_MODES or verdict.get("corrected_mode") not in MODE_QUALITY_CONTRACT_MODES:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 base_mode/corrected_mode 非法。")
+    if verdict.get("status") not in {"PASS", "RISK", "FAIL"}:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 status 非法。")
+    verdict_id = str(verdict.get("verdict_id") or "")
+    if len(verdict_id) != 64 or any(ch not in "0123456789abcdef" for ch in verdict_id):
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁缺少有效 verdict_id。")
+    unsealed = dict(verdict)
+    unsealed.pop("verdict_id", None)
+    canonical = json.dumps(unsealed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if hashlib.sha256(canonical.encode("utf-8")).hexdigest() != verdict_id:
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 verdict_id 内容校验失败。")
+    if verdict.get("status") == "PASS":
+        if verdict.get("base_mode") != "no" or verdict.get("reasons"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 必须使用 no 基线且无风险原因。")
+        signal = (verdict.get("metrics") or {}).get("high_signal_retention") or {}
+        if signal.get("verification_status") != "VERIFIED":
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 必须完成 fault/high-signal 保留验证。")
+        if verdict.get("corrected_mode") != "no":
+            inputs = verdict.get("inputs") or {}
+            if any(not inputs.get(k) for k in ("no_timeseries", "corrected_timeseries", "no_velocity", "corrected_velocity")):
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 缺少校正模式输入路径。")
+            if inputs["no_timeseries"] == inputs["corrected_timeseries"] or inputs["no_velocity"] == inputs["corrected_velocity"]:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正模式输入不能与基线相同。")
+
+
+def _failed_mode_quality_verdict(
+    base_mode: str,
+    corrected_mode: str,
+    code: str,
+    message: str,
+    **details: Any,
+) -> dict[str, Any]:
+    return _seal_mode_quality_verdict(
+        {
+            "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+            "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+            "base_mode": base_mode,
+            "corrected_mode": corrected_mode,
+            "mode": corrected_mode,
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": "FAIL",
+            "reasons": [_quality_reason(code, "FAIL", message, **details)],
+            "metrics": {},
+            "thresholds": MODE_QUALITY_THRESHOLDS,
+            "inputs": {},
+        }
+    )
+
+
+def _validate_mode_contract(cfg: dict[str, Any]) -> tuple[str, str]:
+    for field in ("base_mode", "corrected_mode"):
+        if not str(cfg.get(field) or "").strip():
+            raise WorkerError("MINTPY_QUALITY_MODE_MISSING", f"质量比较缺少必需模式: {field}", {"field": field})
+    base_mode = _normalize_quality_mode(cfg.get("base_mode"), "base_mode")
+    corrected_mode = _normalize_quality_mode(cfg.get("corrected_mode"), "corrected_mode")
+    return base_mode, corrected_mode
+
+
+def classify_mode_quality(
+    metrics: dict[str, Any],
+    base_mode: str,
+    corrected_mode: str,
+    thresholds: dict[str, float] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
     """Classify already-computed metrics using explicit, inspectable rules."""
+    base_mode = _normalize_quality_mode(base_mode, "base_mode")
+    corrected_mode = _normalize_quality_mode(corrected_mode, "corrected_mode")
     th = {**MODE_QUALITY_THRESHOLDS, **(thresholds or {})}
     reasons: list[dict[str, Any]] = []
     has_fail = False
@@ -758,6 +858,22 @@ def classify_mode_quality(metrics: dict[str, Any], thresholds: dict[str, float] 
         nonlocal has_fail
         has_fail = has_fail or severity == "FAIL"
         reasons.append(_quality_reason(code, severity, message, **details))
+
+    if base_mode != "no":
+        add(
+            "FAIL",
+            "INVALID_BASE_MODE",
+            f"质量比较基线必须为 no，当前为 {base_mode}；已校正基线不能冒充未改正基线。",
+            base_mode=base_mode,
+        )
+    if corrected_mode != "no" and corrected_mode == base_mode:
+        add(
+            "FAIL",
+            "CORRECTED_MODE_NOT_DISTINCT",
+            f"校正模式 {corrected_mode} 与基线模式相同，禁止把基线冒充校正模式。",
+            base_mode=base_mode,
+            corrected_mode=corrected_mode,
+        )
 
     stable = metrics.get("stable_rms") or {}
     stable_count = int(stable.get("pixel_count") or 0)
@@ -807,22 +923,24 @@ def classify_mode_quality(metrics: dict[str, Any], thresholds: dict[str, float] 
     if dem_no is None or dem_corr is None:
         add("RISK", "DEM_CORRELATION_UNAVAILABLE", "缺少有效 DEM/速度样本，无法确认高程相关误差变化。")
     else:
-        delta = float(dem.get("delta") or 0.0)
+        magnitude_delta = dem.get("magnitude_delta")
         abs_corr = abs(float(dem_corr))
-        if delta >= float(th["dem_correlation_fail_delta"]) and abs_corr >= float(th["dem_correlation_fail_abs"]):
+        if magnitude_delta is None:
+            add("RISK", "DEM_CORRELATION_CHANGE_UNAVAILABLE", "无法计算 DEM 绝对相关变化。")
+        elif float(magnitude_delta) >= float(th["dem_correlation_fail_magnitude_increase"]) and abs_corr >= float(th["dem_correlation_fail_abs"]):
             add(
                 "FAIL",
                 "DEM_CORRELATION_SEVERE_INCREASE",
-                f"DEM 相关显著升高（Δ={delta:.3f}，改正后 |r|={abs_corr:.3f}）。",
-                delta=delta,
+                f"DEM 绝对相关显著升高（Δ|r|={float(magnitude_delta):.3f}，改正后 |r|={abs_corr:.3f}）。",
+                magnitude_delta=float(magnitude_delta),
                 corrected_abs=abs_corr,
             )
-        elif delta >= float(th["dem_correlation_min_delta"]) and abs_corr >= float(th["dem_correlation_min_abs"]):
+        elif float(magnitude_delta) >= float(th["dem_correlation_min_magnitude_increase"]) and abs_corr >= float(th["dem_correlation_min_abs"]):
             add(
                 "RISK",
                 "DEM_CORRELATION_INCREASE",
-                f"DEM 相关显著升高（Δ={delta:.3f}，改正后 |r|={abs_corr:.3f}）。",
-                delta=delta,
+                f"DEM 绝对相关显著升高（Δ|r|={float(magnitude_delta):.3f}，改正后 |r|={abs_corr:.3f}）。",
+                magnitude_delta=float(magnitude_delta),
                 corrected_abs=abs_corr,
             )
 
@@ -838,17 +956,40 @@ def classify_mode_quality(metrics: dict[str, Any], thresholds: dict[str, float] 
             add("RISK", "VALID_PIXEL_RETENTION_OUT_OF_RANGE", f"有效像元保留率超出 80–120%（{ratio:.1%}）。", ratio=ratio)
 
     signal = metrics.get("high_signal_retention") or {}
-    signal_ratio = signal.get("retention_ratio")
-    if signal_ratio is None:
-        add("RISK", "HIGH_SIGNAL_RETENTION_UNAVAILABLE", "高速信号样本不足，无法评估真实形变保留。")
+    signal_count = int(signal.get("pixel_count") or 0)
+    paired_count = int(signal.get("paired_pixel_count") or 0)
+    if signal.get("verification_status") == "UNVERIFIED" or str(signal.get("method") or "") == "mask_required":
+        add("RISK", "SIGNAL_RETENTION_UNVERIFIED", "未提供 fault/high-signal 掩膜，信号保留未验证，不能判定为 PASS。")
+    elif paired_count < int(th["high_signal_min_pixels"]):
+        add(
+            "RISK",
+            "HIGH_SIGNAL_PAIRED_SAMPLE_INSUFFICIENT",
+            f"高速信号 paired 样本不足（{paired_count}），无法可靠评估保留率。",
+            pixel_count=paired_count,
+            minimum_required=int(th["high_signal_min_pixels"]),
+        )
+    elif signal_count < int(th["high_signal_min_pixels"]):
+        add(
+            "RISK",
+            "HIGH_SIGNAL_SAMPLE_INSUFFICIENT",
+            f"高速信号掩膜内有效像元不足（{signal_count}），无法可靠评估保留率。",
+            pixel_count=signal_count,
+            minimum_required=int(th["high_signal_min_pixels"]),
+        )
     else:
-        ratio = float(signal_ratio)
-        if ratio < float(th["retention_fail_min"]) or ratio > float(th["retention_fail_max"]):
-            add("FAIL", "HIGH_SIGNAL_SEVERE_CHANGE", f"高速信号保留率严重异常（{ratio:.1%}）。", ratio=ratio)
-        elif ratio < float(th["retention_min"]) or ratio > float(th["retention_max"]):
-            add("RISK", "HIGH_SIGNAL_RETENTION_OUT_OF_RANGE", f"高速信号保留率超出 80–120%（{ratio:.1%}）。", ratio=ratio)
+        signal_ratio = signal.get("retention_ratio")
+        if signal_ratio is None:
+            add("RISK", "HIGH_SIGNAL_RETENTION_UNAVAILABLE", "高速信号保留率无法计算。")
+        else:
+            ratio = float(signal_ratio)
+            if ratio < float(th["retention_fail_min"]) or ratio > float(th["retention_fail_max"]):
+                add("FAIL", "HIGH_SIGNAL_SEVERE_CHANGE", f"高速信号保留率严重异常（{ratio:.1%}）。", ratio=ratio)
+            elif ratio < float(th["retention_min"]) or ratio > float(th["retention_max"]):
+                add("RISK", "HIGH_SIGNAL_RETENTION_OUT_OF_RANGE", f"高速信号保留率超出 80–120%（{ratio:.1%}）。", ratio=ratio)
         field_corr = signal.get("field_correlation")
-        if field_corr is not None and float(field_corr) < float(th["high_signal_field_correlation_min"]):
+        if field_corr is None:
+            add("RISK", "HIGH_SIGNAL_FIELD_CORRELATION_UNAVAILABLE", "高速信号空间场相关无法计算，信号保留未验证。")
+        elif float(field_corr) < float(th["high_signal_field_correlation_min"]):
             add(
                 "RISK",
                 "HIGH_SIGNAL_FIELD_DECORRELATED",
@@ -865,6 +1006,8 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
     import numpy as np
 
     required = (
+        "base_mode",
+        "corrected_mode",
         "no_timeseries",
         "no_velocity",
         "corrected_timeseries",
@@ -886,6 +1029,54 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
             raise WorkerError("MINTPY_QUALITY_INPUT_MISSING", f"质量比较输入文件不存在: {path}", {"path": str(path)})
 
     thresholds = {**MODE_QUALITY_THRESHOLDS, **{k: float(v) for k, v in (cfg.get("thresholds") or {}).items()}}
+    base_mode, corrected_mode = _validate_mode_contract(cfg)
+    if base_mode != "no":
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "INVALID_BASE_MODE",
+            f"质量比较基线必须为 no，当前为 {base_mode}；已校正基线不能冒充未改正基线。",
+        )
+    same_inputs = no_ts_path.resolve() == corr_ts_path.resolve() and no_vel_path.resolve() == corr_vel_path.resolve()
+    if corrected_mode != "no" and same_inputs:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "CORRECTED_MODE_INPUT_MISMATCH",
+            f"校正模式 {corrected_mode} 使用了与未改正基线相同的输入，禁止把基线冒充校正模式。",
+        )
+    no_attrs = _read_quality_mode_attrs(no_ts_path)
+    no_vel_attrs = _read_quality_mode_attrs(no_vel_path)
+    corr_attrs = _read_quality_mode_attrs(corr_ts_path)
+    corr_vel_attrs = _read_quality_mode_attrs(corr_vel_path)
+    no_attr_modes = {v for v in (*no_attrs.values(), *no_vel_attrs.values()) if v}
+    corr_attr_modes = {v for v in (*corr_attrs.values(), *corr_vel_attrs.values()) if v}
+    if no_attr_modes and no_attr_modes != {"no"}:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "BASE_MODE_PROVENANCE_MISMATCH",
+            "未改正基线文件带有非 no 的改正来源标记。",
+            observed_modes=sorted(no_attr_modes),
+        )
+    if corrected_mode == "no":
+        if corr_attr_modes and corr_attr_modes != {"no"}:
+            return _failed_mode_quality_verdict(
+                base_mode,
+                corrected_mode,
+                "CORRECTED_MODE_PROVENANCE_MISMATCH",
+                "改正模式为 no，但改正产物带有其他对流层改正来源标记。",
+                observed_modes=sorted(corr_attr_modes),
+            )
+    elif corr_attr_modes != {corrected_mode}:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "CORRECTED_MODE_PROVENANCE_MISMATCH",
+            f"校正模式 {corrected_mode} 与产物来源标记不一致。",
+            observed_modes=sorted(corr_attr_modes),
+        )
+
     with h5py.File(no_ts_path, "r") as f:
         dates = [attr_to_str(d) for d in f["date"][:]]
     with h5py.File(corr_ts_path, "r") as f:
@@ -950,39 +1141,61 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
 
     dem_no_corr = _pearson_xy(no_vel_mm[paired], dem[paired])
     dem_corr_corr = _pearson_xy(corr_vel_mm[paired], dem[paired])
-    dem_delta = None if dem_no_corr is None or dem_corr_corr is None else float(dem_corr_corr - dem_no_corr)
+    dem_signed_delta = None if dem_no_corr is None or dem_corr_corr is None else float(dem_corr_corr - dem_no_corr)
+    dem_magnitude_delta = (
+        None
+        if dem_no_corr is None or dem_corr_corr is None
+        else float(abs(dem_corr_corr) - abs(dem_no_corr))
+    )
+
+    signal_mask_raw = str(cfg.get("signal_mask") or cfg.get("fault_mask") or "").strip()
+    signal_mask = None
+    if signal_mask_raw:
+        signal_mask, _ = _read_quality_dataset(Path(signal_mask_raw), ("mask", "fault_mask", "high_signal"))
+        signal_mask = np.asarray(signal_mask, dtype=bool)
+        if signal_mask.shape != no_vel.shape:
+            raise WorkerError("MINTPY_QUALITY_SHAPE_MISMATCH", "fault/high-signal 掩膜与速度场尺寸不一致。")
 
     high_signal: dict[str, Any] = {
-        "method": "top_percentile_abs_no_velocity",
-        "percentile": float(thresholds["high_signal_percentile"]),
+        "method": "mask_required",
+        "verification_status": "UNVERIFIED",
+        "mask_path": signal_mask_raw or None,
+        "paired_pixel_count": int(np.sum(paired)),
         "pixel_count": 0,
-        "threshold_abs_mm_yr": None,
         "no_median_abs_mm_yr": None,
         "corrected_median_abs_mm_yr": None,
         "retention_ratio": None,
         "field_correlation": None,
     }
-    if int(np.sum(paired)) >= int(thresholds["high_signal_min_pixels"]):
-        threshold_abs = float(np.percentile(np.abs(no_vel_mm[paired]), float(thresholds["high_signal_percentile"])))
-        high_mask = paired & (np.abs(no_vel_mm) >= threshold_abs)
-        high_no = np.abs(no_vel_mm[high_mask])
-        high_corr = np.abs(corr_vel_mm[high_mask])
-        no_high_median = float(np.median(high_no)) if high_no.size else None
-        corr_high_median = float(np.median(high_corr)) if high_corr.size else None
-        retention = None
-        if no_high_median is not None and no_high_median > 1e-9 and corr_high_median is not None:
-            retention = float(corr_high_median / no_high_median)
-        field_correlation = _pearson_xy(no_vel_mm[high_mask], corr_vel_mm[high_mask])
-        high_signal.update(
-            {
-                "pixel_count": int(high_no.size),
-                "threshold_abs_mm_yr": round(threshold_abs, 6),
-                "no_median_abs_mm_yr": round(no_high_median, 6) if no_high_median is not None else None,
-                "corrected_median_abs_mm_yr": round(corr_high_median, 6) if corr_high_median is not None else None,
-                "retention_ratio": round(retention, 6) if retention is not None else None,
-                "field_correlation": round(field_correlation, 6) if field_correlation is not None else None,
-            }
-        )
+    if signal_mask is None:
+        pass
+    elif int(np.sum(paired)) < int(thresholds["high_signal_min_pixels"]):
+        high_signal["verification_status"] = "INSUFFICIENT_PAIRED_SAMPLE"
+    else:
+        high_mask = signal_mask & paired
+        high_count = int(np.sum(high_mask))
+        high_signal["method"] = "provided_fault_or_high_signal_mask"
+        high_signal["pixel_count"] = high_count
+        if high_count < int(thresholds["high_signal_min_pixels"]):
+            high_signal["verification_status"] = "INSUFFICIENT_MASK_SAMPLE"
+        else:
+            high_no = np.abs(no_vel_mm[high_mask])
+            high_corr = np.abs(corr_vel_mm[high_mask])
+            no_high_median = float(np.median(high_no)) if high_no.size else None
+            corr_high_median = float(np.median(high_corr)) if high_corr.size else None
+            retention = None
+            if no_high_median is not None and no_high_median > 1e-9 and corr_high_median is not None:
+                retention = float(corr_high_median / no_high_median)
+            field_correlation = _pearson_xy(no_vel_mm[high_mask], corr_vel_mm[high_mask])
+            high_signal.update(
+                {
+                    "verification_status": "VERIFIED" if retention is not None and field_correlation is not None else "INCOMPLETE",
+                    "no_median_abs_mm_yr": round(no_high_median, 6) if no_high_median is not None else None,
+                    "corrected_median_abs_mm_yr": round(corr_high_median, 6) if corr_high_median is not None else None,
+                    "retention_ratio": round(retention, 6) if retention is not None else None,
+                    "field_correlation": round(field_correlation, 6) if field_correlation is not None else None,
+                }
+            )
 
     def velocity_summary(values: Any, mask: Any) -> dict[str, Any]:
         signed = _quality_quantiles(values[mask])
@@ -1010,11 +1223,13 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
             "p95_ratio": round(corr_p95 / max(no_p95, stable_floor), 6) if no_p95 is not None and corr_p95 is not None else None,
         },
         "dem_correlation": {
-            "method": "pearson_velocity_vs_height_on_shared_valid_mask",
+            "method": "pearson_velocity_vs_height_on_shared_paired_mask",
             "pixel_count": int(np.sum(paired)),
             "no": round(dem_no_corr, 6) if dem_no_corr is not None else None,
             "corrected": round(dem_corr_corr, 6) if dem_corr_corr is not None else None,
-            "delta": round(dem_delta, 6) if dem_delta is not None else None,
+            "signed_delta": round(dem_signed_delta, 6) if dem_signed_delta is not None else None,
+            "magnitude_delta": round(dem_magnitude_delta, 6) if dem_magnitude_delta is not None else None,
+            "absolute_change": round(abs(dem_magnitude_delta), 6) if dem_magnitude_delta is not None else None,
         },
         "valid_pixels": {
             "no": no_count,
@@ -1023,34 +1238,47 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
             "retention_ratio": round(corr_count / no_count, 6) if no_count > 0 else None,
         },
         "high_signal_retention": high_signal,
-        "temporal_coherence": _quality_quantiles(tcoh[common_mask & np.isfinite(tcoh)]),
+        "temporal_coherence": {
+            **_quality_quantiles(tcoh[paired]),
+            "mask": "shared_paired_velocity_mask",
+            "pixel_count": int(np.sum(paired)),
+        },
         "velocity": {
-            "no": velocity_summary(no_vel_mm, valid_no),
-            "corrected": velocity_summary(corr_vel_mm, valid_corr),
+            "mask": "shared_paired_velocity_mask",
+            "pixel_count": int(np.sum(paired)),
+            "no": velocity_summary(no_vel_mm, paired),
+            "corrected": velocity_summary(corr_vel_mm, paired),
         },
     }
-    status, reasons = classify_mode_quality(metrics, thresholds)
-    return {
-        "schema_version": 1,
-        "mode": str(cfg.get("mode") or "unknown"),
-        "comparison_scope": "no_vs_corrected_mintpy_products",
-        "status": status,
-        "reasons": reasons,
-        "metrics": metrics,
-        "thresholds": thresholds,
-        "inputs": {
-            "no_timeseries": str(no_ts_path),
-            "no_velocity": str(no_vel_path),
-            "corrected_timeseries": str(corr_ts_path),
-            "corrected_velocity": str(corr_vel_path),
-            "geometry": str(geom_path),
-            "temporal_coherence": str(tcoh_path),
-            "mask": mask_path_raw or None,
-        },
-    }
+    status, reasons = classify_mode_quality(metrics, base_mode, corrected_mode, thresholds)
+    return _seal_mode_quality_verdict(
+        {
+            "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+            "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+            "base_mode": base_mode,
+            "corrected_mode": corrected_mode,
+            "mode": corrected_mode,
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": status,
+            "reasons": reasons,
+            "metrics": metrics,
+            "thresholds": thresholds,
+            "inputs": {
+                "no_timeseries": str(no_ts_path),
+                "no_velocity": str(no_vel_path),
+                "corrected_timeseries": str(corr_ts_path),
+                "corrected_velocity": str(corr_vel_path),
+                "geometry": str(geom_path),
+                "temporal_coherence": str(tcoh_path),
+                "mask": mask_path_raw or None,
+                "signal_mask": signal_mask_raw or None,
+            },
+        }
+    )
 
 
 def persist_mode_quality_verdict(mintpy_dir: Path, verdict: dict[str, Any]) -> None:
+    validate_mode_quality_verdict(verdict)
     target = mintpy_dir / ".eostage" / "mode_quality.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
@@ -1082,9 +1310,13 @@ def production_mode_quality(
     mintpy_dir: Path,
     corrected_timeseries: Path,
     corrected_velocity: Path,
-    mode: str,
+    base_mode: str,
+    corrected_mode: str,
     temporal_coherence_threshold: float = 0.7,
+    signal_mask: Path | None = None,
 ) -> dict[str, Any]:
+    base_mode = _normalize_quality_mode(base_mode, "base_mode")
+    corrected_mode = _normalize_quality_mode(corrected_mode, "corrected_mode")
     no_ts, no_vel = resolve_no_quality_files(mintpy_dir)
     geom = locate_geometry_file(mintpy_dir)
     tcoh = mintpy_dir / "temporalCoherence.h5"
@@ -1098,22 +1330,29 @@ def production_mode_quality(
         ("temporal_coherence", tcoh if tcoh.is_file() else None),
     ) if path is None]
     if missing:
-        verdict = {
-            "schema_version": 1,
-            "mode": mode,
-            "comparison_scope": "no_vs_corrected_mintpy_products",
-            "status": "RISK",
-            "reasons": [_quality_reason("QUALITY_COMPARISON_INPUT_MISSING", "RISK", "缺少未改正或辅助产物，无法完成质量比较。", missing=missing)],
-            "metrics": {},
-            "thresholds": MODE_QUALITY_THRESHOLDS,
-            "inputs": {},
-        }
+        verdict = _seal_mode_quality_verdict(
+            {
+                "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                "base_mode": base_mode,
+                "corrected_mode": corrected_mode,
+                "mode": corrected_mode,
+                "comparison_scope": "no_vs_corrected_mintpy_products",
+                "status": "RISK",
+                "reasons": [_quality_reason("QUALITY_COMPARISON_INPUT_MISSING", "RISK", "缺少未改正或辅助产物，无法完成质量比较。", missing=missing)],
+                "metrics": {},
+                "thresholds": MODE_QUALITY_THRESHOLDS,
+                "inputs": {},
+            }
+        )
         persist_mode_quality_verdict(mintpy_dir, verdict)
         return verdict
     try:
         verdict = mode_quality(
             {
-                "mode": mode,
+                "base_mode": base_mode,
+                "corrected_mode": corrected_mode,
+                "mode": corrected_mode,
                 "no_timeseries": str(no_ts),
                 "no_velocity": str(no_vel),
                 "corrected_timeseries": str(corrected_timeseries),
@@ -1121,27 +1360,33 @@ def production_mode_quality(
                 "geometry": str(geom),
                 "temporal_coherence": str(tcoh),
                 "mask": str(mask) if mask.is_file() else None,
+                "signal_mask": str(signal_mask) if signal_mask and signal_mask.is_file() else None,
                 "temporal_coherence_threshold": temporal_coherence_threshold,
             }
         )
     except Exception as exc:
-        verdict = {
-            "schema_version": 1,
-            "mode": mode,
-            "comparison_scope": "no_vs_corrected_mintpy_products",
-            "status": "RISK",
-            "reasons": [
-                _quality_reason(
-                    exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
-                    "RISK",
-                    exc.message if isinstance(exc, WorkerError) else str(exc),
-                    **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
-                )
-            ],
-            "metrics": {},
-            "thresholds": MODE_QUALITY_THRESHOLDS,
-            "inputs": {},
-        }
+        verdict = _seal_mode_quality_verdict(
+            {
+                "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                "base_mode": base_mode,
+                "corrected_mode": corrected_mode,
+                "mode": corrected_mode,
+                "comparison_scope": "no_vs_corrected_mintpy_products",
+                "status": "RISK",
+                "reasons": [
+                    _quality_reason(
+                        exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
+                        "RISK",
+                        exc.message if isinstance(exc, WorkerError) else str(exc),
+                        **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
+                    )
+                ],
+                "metrics": {},
+                "thresholds": MODE_QUALITY_THRESHOLDS,
+                "inputs": {},
+            }
+        )
     persist_mode_quality_verdict(mintpy_dir, verdict)
     return verdict
 
@@ -1196,6 +1441,7 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
 
     geom_path = locate_geometry_file(mintpy_dir)
     tcoh_path = mintpy_dir / "temporalCoherence.h5"
+    signal_mask = Path(cfg["signal_mask"]) if str(cfg.get("signal_mask") or "").strip() else None
 
     with h5py.File(base_path, "r") as f_base:
         attrs = read_h5_attrs(f_base)
@@ -1408,8 +1654,10 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
         mintpy_dir,
         ts_out_path,
         vel_out_path,
+        pipeline_tropo,
         tropo_mode,
         temp_coh_thresh,
+        signal_mask,
     )
     return {
         "ok": True,
@@ -1781,28 +2029,41 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         "active_velocity_file": vel_path.name,
         "timeseries_base_sha256": base_sha,
     }
-    quality_mode = str(provenance.get("troposphere") or "").strip()
-    if not quality_mode:
-        marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
-        quality_mode = marker_path.read_text(encoding="utf-8").strip() if marker_path.is_file() else "unknown"
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    base_mode = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else "no"
+    active_mode = str(provenance.get("troposphere") or "").strip().lower()
+    corrected_mode = active_mode or (base_mode if ts_path.name == "timeseries_corrected.h5" else "no")
+    signal_mask = Path(cfg["signal_mask"]) if str(cfg.get("signal_mask") or "").strip() else None
     try:
         mode_quality_verdict = production_mode_quality(
             mintpy_dir,
             ts_path,
             vel_path,
-            quality_mode or "unknown",
+            base_mode or "no",
+            corrected_mode or "no",
+            signal_mask=signal_mask,
         )
-    except WorkerError as exc:
-        mode_quality_verdict = {
-            "schema_version": 1,
-            "mode": quality_mode or "unknown",
-            "comparison_scope": "no_vs_corrected_mintpy_products",
-            "status": "RISK",
-            "reasons": [_quality_reason(exc.code, "RISK", exc.message, **(exc.detail or {}))],
-            "metrics": {},
-            "thresholds": MODE_QUALITY_THRESHOLDS,
-            "inputs": {},
-        }
+    except Exception as exc:
+        mode_quality_verdict = _seal_mode_quality_verdict(
+            {
+                "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                "base_mode": base_mode or "unknown",
+                "corrected_mode": corrected_mode or "unknown",
+                "mode": corrected_mode or "unknown",
+                "comparison_scope": "no_vs_corrected_mintpy_products",
+                "status": "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK",
+                "reasons": [_quality_reason(
+                    exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
+                    "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK",
+                    exc.message if isinstance(exc, WorkerError) else str(exc),
+                    **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
+                )],
+                "metrics": {},
+                "thresholds": MODE_QUALITY_THRESHOLDS,
+                "inputs": {},
+            }
+        )
         persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
 
     payload: dict[str, Any] = {

@@ -4,13 +4,17 @@ import test from "node:test";
 import React from "react";
 import { fireEvent, render } from "@/test-utils/render-harness";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
-import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import { InsarModeQualityCard, localizeInsarModeQualityReason } from "./InsarModeQualityCard";
 
 const RISK_VERDICT: InsarModeQualityVerdict = {
-  schema_version: 1,
+  contract_version: 2,
+  schema_version: 2,
+  base_mode: "no",
+  corrected_mode: "height_correlation",
   mode: "height_correlation",
   comparison_scope: "no_vs_corrected_mintpy_products",
   status: "RISK",
+  verdict_id: "a".repeat(64),
   reasons: [
     {
       code: "STABLE_RMS_MEDIAN_WORSE",
@@ -21,8 +25,9 @@ const RISK_VERDICT: InsarModeQualityVerdict = {
     {
       code: "DEM_CORRELATION_INCREASE",
       severity: "RISK",
-      message: "DEM 相关显著升高。",
-      delta: 0.586,
+      message: "DEM 绝对相关显著升高。",
+      magnitude_delta: 0.586,
+      corrected_abs: 0.6083,
     },
   ],
   metrics: {
@@ -35,9 +40,16 @@ const RISK_VERDICT: InsarModeQualityVerdict = {
       median_ratio: 1.1725,
       p95_ratio: 1.888,
     },
-    dem_correlation: { no: 0.022, corrected: 0.6083, delta: 0.5863 },
+    dem_correlation: { no: 0.022, corrected: 0.6083, signed_delta: 0.5863, magnitude_delta: 0.5863 },
     valid_pixels: { no: 84399, corrected: 84399, retention_ratio: 1.0 },
-    high_signal_retention: { retention_ratio: 1.1555, field_correlation: 0.976 },
+    high_signal_retention: {
+      verification_status: "VERIFIED",
+      method: "provided_fault_or_high_signal_mask",
+      paired_pixel_count: 84399,
+      pixel_count: 1447,
+      retention_ratio: 1.1555,
+      field_correlation: 0.976,
+    },
   },
   thresholds: {},
   inputs: {},
@@ -52,6 +64,7 @@ test("step 05 quality card shows risk metrics and expands the same structured re
     assert.match(card.textContent ?? "", /2\.80 → 3\.29 mm/);
     assert.match(card.textContent ?? "", /0\.022 → 0\.608/);
     assert.match(card.textContent ?? "", /115\.5%/);
+    assert.match(card.textContent ?? "", /处理成功不代表改正质量更优/);
     assert.equal(view.queryByTestId("insar-mode-quality-reasons"), null);
 
     const toggle = view.getByTestId("insar-mode-quality-reasons-toggle");
@@ -60,13 +73,23 @@ test("step 05 quality card shows risk metrics and expands the same structured re
     assert.equal(toggle.getAttribute("aria-expanded"), "true");
     const reasons = view.getByTestId("insar-mode-quality-reasons");
     assert.match(reasons.textContent ?? "", /STABLE_RMS|RMS/);
-    assert.match(reasons.textContent ?? "", /DEM 相关/);
+    assert.match(reasons.textContent ?? "", /DEM 绝对相关/);
 
     fireEvent.click(toggle);
     assert.equal(view.queryByTestId("insar-mode-quality-reasons"), null);
   } finally {
     view.unmount();
   }
+});
+
+test("quality reasons are localized in English and Japanese", () => {
+    const reason = RISK_VERDICT.reasons[1];
+    const en = localizeInsarModeQualityReason(reason, "en");
+    const ja = localizeInsarModeQualityReason(reason, "ja");
+    assert.match(en, /Absolute DEM correlation increased/);
+    assert.match(ja, /DEM 絶対相関/);
+    assert.doesNotMatch(en, /[\u4e00-\u9fff]/);
+    assert.doesNotMatch(ja, /显著|产物|相关|质量/);
 });
 
 test("quality card preserves PASS and FAIL semantics and hides when not evaluated", () => {
