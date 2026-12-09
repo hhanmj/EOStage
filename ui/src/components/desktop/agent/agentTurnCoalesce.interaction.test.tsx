@@ -1259,4 +1259,35 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       );
     }
   );
+
+  await suite.test(
+    "15. 终态正文仅空白不同时不合并，保留代码块缩进语义",
+    async () => {
+      const conclusionText = `${EXPORT_FINAL}\n\n\`\`\`python\nif ready:\n    export()\n\`\`\``;
+      const messageText = `${EXPORT_FINAL}\n\n\`\`\`python\nif ready:\n  export()\n\`\`\``;
+      const events = buildExportTurnEvents(["conclusion", "message"]).map((event) => {
+        if (event.kind === "conclusion") {
+          return { ...event, payload: { ...event.payload, text: conclusionText } };
+        }
+        if (
+          event.kind === "message" &&
+          event.payload.role === "assistant" &&
+          event.payload.text === EXPORT_FINAL
+        ) {
+          return { ...event, payload: { ...event.payload, text: messageText } };
+        }
+        return event;
+      });
+      installExportEvents(events);
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+
+      await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      fireEvent.click(view.getByTestId("agent-turn-process-toggle"));
+      await waitFor(() =>
+        assert.ok((view.container.textContent || "").includes("    export()"))
+      );
+      assert.ok((view.container.textContent || "").includes("  export()"));
+      assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
+    }
+  );
 });

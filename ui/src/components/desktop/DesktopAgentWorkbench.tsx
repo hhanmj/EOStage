@@ -606,7 +606,8 @@ function normalizeInlineReasoning(text: string): string {
 
 /** 同一回合的 message/conclusion 终态可能重复投递同一份终稿，仅用于精确去重。 */
 function normalizeTerminalReplyText(text: string): string {
-  return normalizeInlineReasoning(text);
+  // 只统一换行符；不能折叠内部空白，否则代码块缩进或 Markdown 软换行可能改变语义。
+  return text.replace(/\r\n?/g, "\n");
 }
 
 function terminalReplyText(item: StreamItem): string | null {
