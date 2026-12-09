@@ -640,6 +640,512 @@ def compute_spatial_rms_mm(ts_slice_m: Any, valid_mask: Any) -> float:
     return float(np.sqrt(np.mean(np.square(vals))) * 1000.0)
 
 
+MODE_QUALITY_THRESHOLDS: dict[str, float] = {
+    "stable_coherence_min": 0.8,
+    "stable_velocity_max_mm_yr": 1.0,
+    "minimum_stable_pixels": 16.0,
+    "stable_rms_warn_ratio": 1.10,
+    "stable_rms_zero_floor_mm": 0.10,
+    "stable_rms_fail_median_ratio": 1.50,
+    "stable_rms_fail_p95_ratio": 2.00,
+    "dem_correlation_min_delta": 0.20,
+    "dem_correlation_min_abs": 0.50,
+    "dem_correlation_fail_delta": 0.50,
+    "dem_correlation_fail_abs": 0.85,
+    "retention_min": 0.80,
+    "retention_max": 1.20,
+    "retention_fail_min": 0.50,
+    "retention_fail_max": 1.50,
+    "high_signal_percentile": 99.0,
+    "high_signal_min_pixels": 16.0,
+    "high_signal_field_correlation_min": 0.50,
+}
+
+
+def _quality_quantiles(values: Any, percentiles: tuple[float, ...] = (5.0, 50.0, 95.0)) -> dict[str, Any]:
+    import numpy as np
+
+    vals = np.asarray(values, dtype=np.float64).reshape(-1)
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return {"count": 0, "p05": None, "p50": None, "p95": None}
+    q05, q50, q95 = np.percentile(vals, percentiles)
+    return {
+        "count": int(vals.size),
+        "p05": round(float(q05), 6),
+        "p50": round(float(q50), 6),
+        "p95": round(float(q95), 6),
+    }
+
+
+def _pearson_xy(x: Any, y: Any) -> float | None:
+    import numpy as np
+
+    xv = np.asarray(x, dtype=np.float64).reshape(-1)
+    yv = np.asarray(y, dtype=np.float64).reshape(-1)
+    valid = np.isfinite(xv) & np.isfinite(yv)
+    if int(np.sum(valid)) < 3:
+        return None
+    xv = xv[valid]
+    yv = yv[valid]
+    if float(np.std(xv)) <= 1e-12 or float(np.std(yv)) <= 1e-12:
+        return None
+    return float(np.clip(np.corrcoef(xv, yv)[0, 1], -1.0, 1.0))
+
+
+def _read_quality_dataset(path: Path, candidates: tuple[str, ...]) -> Any:
+    import h5py
+    import numpy as np
+
+    with h5py.File(path, "r") as f:
+        for key in candidates:
+            if key in f:
+                return np.array(f[key][:]), key
+    raise WorkerError(
+        "MINTPY_QUALITY_DATASET_MISSING",
+        f"质量比较文件缺少数据集 {candidates[0]}: {path}",
+        {"path": str(path), "expected_datasets": list(candidates)},
+    )
+
+
+def _stable_residual_rms_mm(timeseries_path: Path, stable_mask: Any, dates: list[str]) -> Any:
+    import numpy as np
+
+    ts, _ = _read_quality_dataset(timeseries_path, ("timeseries",))
+    if ts.ndim != 3 or ts.shape[1:] != stable_mask.shape:
+        raise WorkerError(
+            "MINTPY_QUALITY_SHAPE_MISMATCH",
+            f"时间序列与质量比较掩膜尺寸不一致: {timeseries_path}",
+            {"path": str(timeseries_path), "timeseries_shape": list(ts.shape), "mask_shape": list(stable_mask.shape)},
+        )
+    if len(dates) != ts.shape[0]:
+        raise WorkerError(
+            "MINTPY_QUALITY_DATE_MISMATCH",
+            f"时间序列历元数不一致: {timeseries_path}",
+            {"path": str(timeseries_path), "expected_epochs": len(dates), "actual_epochs": int(ts.shape[0])},
+        )
+    values = np.asarray(ts[:, stable_mask], dtype=np.float64)
+    if values.shape[1] == 0:
+        return np.empty(0, dtype=np.float64)
+    if values.shape[0] < 2:
+        return np.where(np.all(np.isfinite(values), axis=0), 0.0, np.nan)
+    t = np.asarray(dates_to_decimal_years(dates), dtype=np.float64)
+    centered = t - float(np.mean(t))
+    denom = float(np.sum(centered ** 2))
+    if denom <= 1e-12:
+        return np.where(np.all(np.isfinite(values), axis=0), 0.0, np.nan)
+    finite_pixels = np.all(np.isfinite(values), axis=0)
+    safe_values = np.where(np.isfinite(values), values, 0.0)
+    mean = np.mean(safe_values, axis=0, keepdims=True)
+    slope = np.sum(centered[:, None] * (safe_values - mean), axis=0) / denom
+    residual = safe_values - mean - centered[:, None] * slope[None, :]
+    rms = np.sqrt(np.mean(np.square(residual), axis=0)) * 1000.0
+    rms[~finite_pixels] = np.nan
+    return rms
+
+
+def _quality_reason(code: str, severity: str, message: str, **details: Any) -> dict[str, Any]:
+    return {"code": code, "severity": severity, "message": message, **details}
+
+
+def classify_mode_quality(metrics: dict[str, Any], thresholds: dict[str, float] | None = None) -> tuple[str, list[dict[str, Any]]]:
+    """Classify already-computed metrics using explicit, inspectable rules."""
+    th = {**MODE_QUALITY_THRESHOLDS, **(thresholds or {})}
+    reasons: list[dict[str, Any]] = []
+    has_fail = False
+
+    def add(severity: str, code: str, message: str, **details: Any) -> None:
+        nonlocal has_fail
+        has_fail = has_fail or severity == "FAIL"
+        reasons.append(_quality_reason(code, severity, message, **details))
+
+    stable = metrics.get("stable_rms") or {}
+    stable_count = int(stable.get("pixel_count") or 0)
+    if stable_count < int(th["minimum_stable_pixels"]):
+        add(
+            "RISK",
+            "STABLE_REGION_INSUFFICIENT",
+            f"稳定区域有效像元不足（{stable_count}），无法可靠评估残差 RMS。",
+            pixel_count=stable_count,
+            minimum_required=int(th["minimum_stable_pixels"]),
+        )
+    else:
+        median_ratio = stable.get("median_ratio")
+        p95_ratio = stable.get("p95_ratio")
+        if median_ratio is not None and float(median_ratio) >= float(th["stable_rms_fail_median_ratio"]):
+            add(
+                "FAIL",
+                "STABLE_RMS_SEVERE_DEGRADATION",
+                f"稳定区域 RMS 中位数严重恶化至未改正的 {float(median_ratio):.2f} 倍。",
+                ratio=float(median_ratio),
+            )
+        elif median_ratio is not None and float(median_ratio) > float(th["stable_rms_warn_ratio"]):
+            add(
+                "RISK",
+                "STABLE_RMS_MEDIAN_WORSE",
+                f"稳定区域 RMS 中位数恶化超过 10%（{float(median_ratio):.3f} 倍）。",
+                ratio=float(median_ratio),
+            )
+        if p95_ratio is not None and float(p95_ratio) >= float(th["stable_rms_fail_p95_ratio"]):
+            add(
+                "FAIL",
+                "STABLE_RMS_P95_SEVERE_DEGRADATION",
+                f"稳定区域 RMS P95 严重恶化至未改正的 {float(p95_ratio):.2f} 倍。",
+                ratio=float(p95_ratio),
+            )
+        elif p95_ratio is not None and float(p95_ratio) > float(th["stable_rms_warn_ratio"]):
+            add(
+                "RISK",
+                "STABLE_RMS_P95_WORSE",
+                f"稳定区域 RMS P95 恶化超过 10%（{float(p95_ratio):.3f} 倍）。",
+                ratio=float(p95_ratio),
+            )
+
+    dem = metrics.get("dem_correlation") or {}
+    dem_no = dem.get("no")
+    dem_corr = dem.get("corrected")
+    if dem_no is None or dem_corr is None:
+        add("RISK", "DEM_CORRELATION_UNAVAILABLE", "缺少有效 DEM/速度样本，无法确认高程相关误差变化。")
+    else:
+        delta = float(dem.get("delta") or 0.0)
+        abs_corr = abs(float(dem_corr))
+        if delta >= float(th["dem_correlation_fail_delta"]) and abs_corr >= float(th["dem_correlation_fail_abs"]):
+            add(
+                "FAIL",
+                "DEM_CORRELATION_SEVERE_INCREASE",
+                f"DEM 相关显著升高（Δ={delta:.3f}，改正后 |r|={abs_corr:.3f}）。",
+                delta=delta,
+                corrected_abs=abs_corr,
+            )
+        elif delta >= float(th["dem_correlation_min_delta"]) and abs_corr >= float(th["dem_correlation_min_abs"]):
+            add(
+                "RISK",
+                "DEM_CORRELATION_INCREASE",
+                f"DEM 相关显著升高（Δ={delta:.3f}，改正后 |r|={abs_corr:.3f}）。",
+                delta=delta,
+                corrected_abs=abs_corr,
+            )
+
+    valid = metrics.get("valid_pixels") or {}
+    valid_ratio = valid.get("retention_ratio")
+    if valid_ratio is None:
+        add("RISK", "VALID_PIXEL_RETENTION_UNAVAILABLE", "无法计算有效像元保留率。")
+    else:
+        ratio = float(valid_ratio)
+        if ratio < float(th["retention_fail_min"]) or ratio > float(th["retention_fail_max"]):
+            add("FAIL", "VALID_PIXEL_SIGNAL_SEVERE_CHANGE", f"有效像元保留率严重异常（{ratio:.1%}）。", ratio=ratio)
+        elif ratio < float(th["retention_min"]) or ratio > float(th["retention_max"]):
+            add("RISK", "VALID_PIXEL_RETENTION_OUT_OF_RANGE", f"有效像元保留率超出 80–120%（{ratio:.1%}）。", ratio=ratio)
+
+    signal = metrics.get("high_signal_retention") or {}
+    signal_ratio = signal.get("retention_ratio")
+    if signal_ratio is None:
+        add("RISK", "HIGH_SIGNAL_RETENTION_UNAVAILABLE", "高速信号样本不足，无法评估真实形变保留。")
+    else:
+        ratio = float(signal_ratio)
+        if ratio < float(th["retention_fail_min"]) or ratio > float(th["retention_fail_max"]):
+            add("FAIL", "HIGH_SIGNAL_SEVERE_CHANGE", f"高速信号保留率严重异常（{ratio:.1%}）。", ratio=ratio)
+        elif ratio < float(th["retention_min"]) or ratio > float(th["retention_max"]):
+            add("RISK", "HIGH_SIGNAL_RETENTION_OUT_OF_RANGE", f"高速信号保留率超出 80–120%（{ratio:.1%}）。", ratio=ratio)
+        field_corr = signal.get("field_correlation")
+        if field_corr is not None and float(field_corr) < float(th["high_signal_field_correlation_min"]):
+            add(
+                "RISK",
+                "HIGH_SIGNAL_FIELD_DECORRELATED",
+                f"高速信号空间场相关过低（r={float(field_corr):.3f}）。",
+                correlation=float(field_corr),
+            )
+
+    return ("FAIL" if has_fail else ("RISK" if reasons else "PASS"), reasons)
+
+
+def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Compare no/corrected MintPy time series and velocity on shared masks."""
+    import h5py
+    import numpy as np
+
+    required = (
+        "no_timeseries",
+        "no_velocity",
+        "corrected_timeseries",
+        "corrected_velocity",
+        "geometry",
+        "temporal_coherence",
+    )
+    for key in required:
+        if not str(cfg.get(key) or "").strip():
+            raise WorkerError("MINTPY_QUALITY_INPUT_MISSING", f"质量比较缺少输入: {key}", {"field": key})
+    no_ts_path = Path(cfg["no_timeseries"])
+    no_vel_path = Path(cfg["no_velocity"])
+    corr_ts_path = Path(cfg["corrected_timeseries"])
+    corr_vel_path = Path(cfg["corrected_velocity"])
+    geom_path = Path(cfg["geometry"])
+    tcoh_path = Path(cfg["temporal_coherence"])
+    for path in (no_ts_path, no_vel_path, corr_ts_path, corr_vel_path, geom_path, tcoh_path):
+        if not path.is_file():
+            raise WorkerError("MINTPY_QUALITY_INPUT_MISSING", f"质量比较输入文件不存在: {path}", {"path": str(path)})
+
+    thresholds = {**MODE_QUALITY_THRESHOLDS, **{k: float(v) for k, v in (cfg.get("thresholds") or {}).items()}}
+    with h5py.File(no_ts_path, "r") as f:
+        dates = [attr_to_str(d) for d in f["date"][:]]
+    with h5py.File(corr_ts_path, "r") as f:
+        corr_dates = [attr_to_str(d) for d in f["date"][:]]
+    if dates != corr_dates:
+        raise WorkerError("MINTPY_QUALITY_DATE_MISMATCH", "未改正与改正后时间序列历元不一致。", {"no": dates, "corrected": corr_dates})
+
+    no_vel, _ = _read_quality_dataset(no_vel_path, ("velocity",))
+    corr_vel, _ = _read_quality_dataset(corr_vel_path, ("velocity",))
+    tcoh, _ = _read_quality_dataset(tcoh_path, ("temporalCoherence",))
+    dem, _ = _read_quality_dataset(geom_path, ("height",))
+    if no_vel.ndim != 2 or corr_vel.shape != no_vel.shape or tcoh.shape != no_vel.shape or dem.shape != no_vel.shape:
+        raise WorkerError(
+            "MINTPY_QUALITY_SHAPE_MISMATCH",
+            "质量比较要求速度、DEM 与时序相干性严格同网格。",
+            {
+                "no_velocity_shape": list(no_vel.shape),
+                "corrected_velocity_shape": list(corr_vel.shape),
+                "temporal_coherence_shape": list(tcoh.shape),
+                "geometry_shape": list(dem.shape),
+            },
+        )
+    no_vel_mm = np.asarray(no_vel, dtype=np.float64) * 1000.0
+    corr_vel_mm = np.asarray(corr_vel, dtype=np.float64) * 1000.0
+
+    mask_path_raw = str(cfg.get("mask") or "").strip()
+    if mask_path_raw:
+        mask_arr, _ = _read_quality_dataset(Path(mask_path_raw), ("mask", "temporalCoherence"))
+        common_mask = np.asarray(mask_arr, dtype=bool)
+    else:
+        common_mask = np.isfinite(tcoh) & (tcoh >= float(cfg.get("temporal_coherence_threshold", 0.7)))
+    if common_mask.shape != no_vel.shape:
+        raise WorkerError("MINTPY_QUALITY_SHAPE_MISMATCH", "质量比较掩膜与速度场尺寸不一致。")
+
+    stable_mask = (
+        common_mask
+        & np.isfinite(no_vel_mm)
+        & np.isfinite(corr_vel_mm)
+        & np.isfinite(tcoh)
+        & (tcoh >= float(thresholds["stable_coherence_min"]))
+        & (np.abs(no_vel_mm) <= float(thresholds["stable_velocity_max_mm_yr"]))
+    )
+    no_stable_rms = _stable_residual_rms_mm(no_ts_path, stable_mask, dates)
+    corr_stable_rms = _stable_residual_rms_mm(corr_ts_path, stable_mask, dates)
+    paired_stable = np.isfinite(no_stable_rms) & np.isfinite(corr_stable_rms)
+    no_stable_rms = no_stable_rms[paired_stable]
+    corr_stable_rms = corr_stable_rms[paired_stable]
+    common_count = int(no_stable_rms.size)
+    if common_count:
+        no_median = float(np.median(no_stable_rms))
+        corr_median = float(np.median(corr_stable_rms))
+        no_p95 = float(np.percentile(no_stable_rms, 95.0))
+        corr_p95 = float(np.percentile(corr_stable_rms, 95.0))
+    else:
+        no_median = corr_median = no_p95 = corr_p95 = None
+
+    valid_no = common_mask & np.isfinite(no_vel_mm)
+    valid_corr = common_mask & np.isfinite(corr_vel_mm)
+    paired = valid_no & valid_corr
+    no_count = int(np.sum(valid_no))
+    corr_count = int(np.sum(valid_corr))
+
+    dem_no_corr = _pearson_xy(no_vel_mm[paired], dem[paired])
+    dem_corr_corr = _pearson_xy(corr_vel_mm[paired], dem[paired])
+    dem_delta = None if dem_no_corr is None or dem_corr_corr is None else float(dem_corr_corr - dem_no_corr)
+
+    high_signal: dict[str, Any] = {
+        "method": "top_percentile_abs_no_velocity",
+        "percentile": float(thresholds["high_signal_percentile"]),
+        "pixel_count": 0,
+        "threshold_abs_mm_yr": None,
+        "no_median_abs_mm_yr": None,
+        "corrected_median_abs_mm_yr": None,
+        "retention_ratio": None,
+        "field_correlation": None,
+    }
+    if int(np.sum(paired)) >= int(thresholds["high_signal_min_pixels"]):
+        threshold_abs = float(np.percentile(np.abs(no_vel_mm[paired]), float(thresholds["high_signal_percentile"])))
+        high_mask = paired & (np.abs(no_vel_mm) >= threshold_abs)
+        high_no = np.abs(no_vel_mm[high_mask])
+        high_corr = np.abs(corr_vel_mm[high_mask])
+        no_high_median = float(np.median(high_no)) if high_no.size else None
+        corr_high_median = float(np.median(high_corr)) if high_corr.size else None
+        retention = None
+        if no_high_median is not None and no_high_median > 1e-9 and corr_high_median is not None:
+            retention = float(corr_high_median / no_high_median)
+        field_correlation = _pearson_xy(no_vel_mm[high_mask], corr_vel_mm[high_mask])
+        high_signal.update(
+            {
+                "pixel_count": int(high_no.size),
+                "threshold_abs_mm_yr": round(threshold_abs, 6),
+                "no_median_abs_mm_yr": round(no_high_median, 6) if no_high_median is not None else None,
+                "corrected_median_abs_mm_yr": round(corr_high_median, 6) if corr_high_median is not None else None,
+                "retention_ratio": round(retention, 6) if retention is not None else None,
+                "field_correlation": round(field_correlation, 6) if field_correlation is not None else None,
+            }
+        )
+
+    def velocity_summary(values: Any, mask: Any) -> dict[str, Any]:
+        signed = _quality_quantiles(values[mask])
+        absolute = _quality_quantiles(np.abs(values[mask]))
+        return {
+            "signed_mm_yr": signed,
+            "abs_mm_yr": absolute,
+            "p05_mm_yr": signed["p05"],
+            "p50_mm_yr": signed["p50"],
+            "p95_mm_yr": signed["p95"],
+            "abs_p50_mm_yr": absolute["p50"],
+            "abs_p95_mm_yr": absolute["p95"],
+        }
+
+    stable_floor = max(float(thresholds["stable_rms_zero_floor_mm"]), 1e-9)
+    metrics: dict[str, Any] = {
+        "stable_rms": {
+            "pixel_count": common_count,
+            "definition": "temporal coherence >= 0.8 and abs(no velocity) <= 1 mm/yr; per-pixel linear detrended RMS",
+            "no_median_mm": round(no_median, 6) if no_median is not None else None,
+            "corrected_median_mm": round(corr_median, 6) if corr_median is not None else None,
+            "no_p95_mm": round(no_p95, 6) if no_p95 is not None else None,
+            "corrected_p95_mm": round(corr_p95, 6) if corr_p95 is not None else None,
+            "median_ratio": round(corr_median / max(no_median, stable_floor), 6) if no_median is not None and corr_median is not None else None,
+            "p95_ratio": round(corr_p95 / max(no_p95, stable_floor), 6) if no_p95 is not None and corr_p95 is not None else None,
+        },
+        "dem_correlation": {
+            "method": "pearson_velocity_vs_height_on_shared_valid_mask",
+            "pixel_count": int(np.sum(paired)),
+            "no": round(dem_no_corr, 6) if dem_no_corr is not None else None,
+            "corrected": round(dem_corr_corr, 6) if dem_corr_corr is not None else None,
+            "delta": round(dem_delta, 6) if dem_delta is not None else None,
+        },
+        "valid_pixels": {
+            "no": no_count,
+            "corrected": corr_count,
+            "paired": int(np.sum(paired)),
+            "retention_ratio": round(corr_count / no_count, 6) if no_count > 0 else None,
+        },
+        "high_signal_retention": high_signal,
+        "temporal_coherence": _quality_quantiles(tcoh[common_mask & np.isfinite(tcoh)]),
+        "velocity": {
+            "no": velocity_summary(no_vel_mm, valid_no),
+            "corrected": velocity_summary(corr_vel_mm, valid_corr),
+        },
+    }
+    status, reasons = classify_mode_quality(metrics, thresholds)
+    return {
+        "schema_version": 1,
+        "mode": str(cfg.get("mode") or "unknown"),
+        "comparison_scope": "no_vs_corrected_mintpy_products",
+        "status": status,
+        "reasons": reasons,
+        "metrics": metrics,
+        "thresholds": thresholds,
+        "inputs": {
+            "no_timeseries": str(no_ts_path),
+            "no_velocity": str(no_vel_path),
+            "corrected_timeseries": str(corr_ts_path),
+            "corrected_velocity": str(corr_vel_path),
+            "geometry": str(geom_path),
+            "temporal_coherence": str(tcoh_path),
+            "mask": mask_path_raw or None,
+        },
+    }
+
+
+def persist_mode_quality_verdict(mintpy_dir: Path, verdict: dict[str, Any]) -> None:
+    target = mintpy_dir / ".eostage" / "mode_quality.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(verdict, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def resolve_no_quality_files(mintpy_dir: Path) -> tuple[Path | None, Path | None]:
+    no_ts = next(
+        (
+            p
+            for p in (
+                mintpy_dir / "timeseries_SET_ramp_demErr.h5",
+                mintpy_dir / "timeseries_SET_ramp.h5",
+                mintpy_dir / "timeseries_demErr.h5",
+                mintpy_dir / "timeseries_ramp.h5",
+                mintpy_dir / "timeseries.h5",
+                mintpy_dir / "timeseries_base.h5",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    no_vel = mintpy_dir / "velocity.h5"
+    return no_ts, no_vel if no_vel.is_file() else None
+
+
+def production_mode_quality(
+    mintpy_dir: Path,
+    corrected_timeseries: Path,
+    corrected_velocity: Path,
+    mode: str,
+    temporal_coherence_threshold: float = 0.7,
+) -> dict[str, Any]:
+    no_ts, no_vel = resolve_no_quality_files(mintpy_dir)
+    geom = locate_geometry_file(mintpy_dir)
+    tcoh = mintpy_dir / "temporalCoherence.h5"
+    mask = mintpy_dir / "derived" / "mask_temp_coh.h5"
+    if not mask.is_file():
+        mask = mintpy_dir / "maskTempCoh.h5"
+    missing = [name for name, path in (
+        ("no_timeseries", no_ts),
+        ("no_velocity", no_vel),
+        ("geometry", geom),
+        ("temporal_coherence", tcoh if tcoh.is_file() else None),
+    ) if path is None]
+    if missing:
+        verdict = {
+            "schema_version": 1,
+            "mode": mode,
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": "RISK",
+            "reasons": [_quality_reason("QUALITY_COMPARISON_INPUT_MISSING", "RISK", "缺少未改正或辅助产物，无法完成质量比较。", missing=missing)],
+            "metrics": {},
+            "thresholds": MODE_QUALITY_THRESHOLDS,
+            "inputs": {},
+        }
+        persist_mode_quality_verdict(mintpy_dir, verdict)
+        return verdict
+    try:
+        verdict = mode_quality(
+            {
+                "mode": mode,
+                "no_timeseries": str(no_ts),
+                "no_velocity": str(no_vel),
+                "corrected_timeseries": str(corrected_timeseries),
+                "corrected_velocity": str(corrected_velocity),
+                "geometry": str(geom),
+                "temporal_coherence": str(tcoh),
+                "mask": str(mask) if mask.is_file() else None,
+                "temporal_coherence_threshold": temporal_coherence_threshold,
+            }
+        )
+    except Exception as exc:
+        verdict = {
+            "schema_version": 1,
+            "mode": mode,
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": "RISK",
+            "reasons": [
+                _quality_reason(
+                    exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
+                    "RISK",
+                    exc.message if isinstance(exc, WorkerError) else str(exc),
+                    **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
+                )
+            ],
+            "metrics": {},
+            "thresholds": MODE_QUALITY_THRESHOLDS,
+            "inputs": {},
+        }
+    persist_mode_quality_verdict(mintpy_dir, verdict)
+    return verdict
+
+
 def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
     import h5py
     import numpy as np
@@ -898,6 +1404,13 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
     os.replace(tmp_mask_out, mask_out_path)
 
     valid_vel_mm = vel_arr[valid_mask & np.isfinite(vel_arr)] * 1000.0
+    mode_quality_verdict = production_mode_quality(
+        mintpy_dir,
+        ts_out_path,
+        vel_out_path,
+        tropo_mode,
+        temp_coh_thresh,
+    )
     return {
         "ok": True,
         "streaming_mode": "row_block_streaming" if use_streaming else "in_memory",
@@ -923,6 +1436,7 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
         "velocity_h5_path": str(vel_out_path),
         "timeseries_h5_path": str(ts_out_path),
         "mask_h5_path": str(mask_out_path),
+        "mode_quality": mode_quality_verdict,
         "warnings": warnings,
     }
 
@@ -1267,6 +1781,29 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         "active_velocity_file": vel_path.name,
         "timeseries_base_sha256": base_sha,
     }
+    quality_mode = str(provenance.get("troposphere") or "").strip()
+    if not quality_mode:
+        marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+        quality_mode = marker_path.read_text(encoding="utf-8").strip() if marker_path.is_file() else "unknown"
+    try:
+        mode_quality_verdict = production_mode_quality(
+            mintpy_dir,
+            ts_path,
+            vel_path,
+            quality_mode or "unknown",
+        )
+    except WorkerError as exc:
+        mode_quality_verdict = {
+            "schema_version": 1,
+            "mode": quality_mode or "unknown",
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": "RISK",
+            "reasons": [_quality_reason(exc.code, "RISK", exc.message, **(exc.detail or {}))],
+            "metrics": {},
+            "thresholds": MODE_QUALITY_THRESHOLDS,
+            "inputs": {},
+        }
+        persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
 
     payload: dict[str, Any] = {
         "ok": True,
@@ -1288,6 +1825,7 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         "bperp_m": [round(x, 3) for x in bperp],
         "stats": stats,
         "provenance": provenance,
+        "mode_quality": mode_quality_verdict,
     }
     if map_overlay_info is not None:
         payload.update(map_overlay_info)
@@ -1732,7 +2270,7 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["probe", "clip_align", "run_stage", "apply_corrections", "query_result", "query_pixel", "export"],
+        choices=["probe", "clip_align", "run_stage", "apply_corrections", "mode_quality", "query_result", "query_pixel", "export"],
     )
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
@@ -1744,6 +2282,7 @@ def main() -> int:
             "clip_align": mode_clip_align,
             "run_stage": mode_run_stage,
             "apply_corrections": mode_apply_corrections,
+            "mode_quality": mode_quality,
             "query_result": mode_query_result,
             "query_pixel": mode_query_pixel,
             "export": mode_export,

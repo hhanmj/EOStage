@@ -198,6 +198,7 @@ export function applyInsarPipelineEvent(
       timeseries_base_path: null,
       timeseries_base_sha256: null,
       peak_memory_bytes: null,
+      mode_quality: null,
       updated_at: evt.timestamp,
       error: null,
       logs_tail: [],
@@ -227,6 +228,7 @@ export function applyInsarPipelineEvent(
     timeseries_base_path: null,
     timeseries_base_sha256: null,
     peak_memory_bytes: null,
+    mode_quality: null,
     updated_at: evt.timestamp,
     error: null,
     logs_tail: [],
@@ -331,9 +333,57 @@ export interface InsarPipelineRunStatus {
   timeseries_base_path?: string | null;
   timeseries_base_sha256?: string | null;
   peak_memory_bytes?: number | null;
+  mode_quality?: InsarModeQualityVerdict | null;
   updated_at: string;
   error?: InsarErrorPrescription | null;
   logs_tail: string[];
+}
+
+export type InsarModeQualityStatus = "PASS" | "RISK" | "FAIL" | string;
+
+export interface InsarModeQualityReason {
+  code: string;
+  severity: InsarModeQualityStatus;
+  message: string;
+  [detail: string]: unknown;
+}
+
+export interface InsarModeQualityVerdict {
+  schema_version: number;
+  mode: string;
+  comparison_scope: string;
+  status: InsarModeQualityStatus;
+  reasons: InsarModeQualityReason[];
+  metrics: {
+    stable_rms?: {
+      pixel_count: number;
+      no_median_mm?: number | null;
+      corrected_median_mm?: number | null;
+      no_p95_mm?: number | null;
+      corrected_p95_mm?: number | null;
+      median_ratio?: number | null;
+      p95_ratio?: number | null;
+    };
+    dem_correlation?: {
+      no?: number | null;
+      corrected?: number | null;
+      delta?: number | null;
+    };
+    valid_pixels?: {
+      no?: number;
+      corrected?: number;
+      retention_ratio?: number | null;
+    };
+    high_signal_retention?: {
+      retention_ratio?: number | null;
+      field_correlation?: number | null;
+    };
+    temporal_coherence?: { p05?: number | null; p50?: number | null; p95?: number | null };
+    velocity?: Record<string, unknown>;
+    [metric: string]: unknown;
+  };
+  thresholds: Record<string, unknown>;
+  inputs: Record<string, unknown>;
 }
 
 export interface InsarApplyCorrectionsRequest {

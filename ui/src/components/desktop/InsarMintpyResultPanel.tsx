@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils";
 import { formatBytes } from "@/shell/api/rowProjection";
 import {
   willShapefileExceedDbfLimit,
+  type InsarModeQualityVerdict,
   type InsarTransitWeatherReport,
 } from "@/shell/api/insarMintpy";
 import {
@@ -30,6 +31,7 @@ import {
   type PinnedPixelSeriesInput,
 } from "@/lib/insarMintpyPlot";
 import { SpSelect } from "@/components/ui/SpSelect";
+import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { Hyp3MintpyTropoMethod } from "@/shell/api/hyp3";
 
@@ -49,6 +51,7 @@ export interface MintpyOverviewData {
     control_point_count: number;
     roundtrip_exact_count: number;
   } | null;
+  mode_quality?: InsarModeQualityVerdict | null;
   provenance?: {
     engine?: string;
     engine_version?: string | null;
@@ -118,6 +121,7 @@ export interface MintpyCorrectionsSummary {
   velocity_min_mm_yr?: number | null;
   velocity_max_mm_yr?: number | null;
   warnings?: string[];
+  mode_quality?: InsarModeQualityVerdict | null;
 }
 
 export interface InsarMintpyResultPanelProps {
@@ -465,11 +469,6 @@ export function InsarMintpyResultPanel({
         ]
       : null;
 
-  const rmsImproved =
-    correctionsReport?.rms_before_mean_mm != null &&
-    correctionsReport?.rms_after_mean_mm != null &&
-    correctionsReport.rms_after_mean_mm <= correctionsReport.rms_before_mean_mm;
-
   const flaggedSet = new Set(
     (weatherReport?.flagged_dates ?? []).map((d) => d.replace(/[^0-9]/g, "").slice(0, 8))
   );
@@ -519,6 +518,8 @@ export function InsarMintpyResultPanel({
           )}
         </div>
       </div>
+
+      <InsarModeQualityCard verdict={overview.mode_quality ?? correctionsReport?.mode_quality ?? null} />
 
       {/* Main Split Analytical Surface */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)]">
@@ -1229,12 +1230,7 @@ export function InsarMintpyResultPanel({
           {correctionsReport && (
             <span
               data-testid="insar-rms-summary-badge"
-              className={cn(
-                "rounded-sp-sm border border-sp-line px-2 py-1 text-xs font-mono font-semibold tabular-nums",
-                rmsImproved
-                  ? "bg-sp-success-bg text-sp-success-text"
-                  : "bg-sp-card text-sp-text"
-              )}
+              className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1 text-xs font-mono font-semibold tabular-nums text-sp-text-secondary"
             >
               RMS: {(correctionsReport.rms_before_mean_mm ?? 0).toFixed(2)} →{" "}
               {(correctionsReport.rms_after_mean_mm ?? 0).toFixed(2)} mm

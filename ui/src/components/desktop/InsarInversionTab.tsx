@@ -856,6 +856,9 @@ export function InsarInversionTab({
       })) as MintpyCorrectionsSummary;
       if (!mountedRef.current) return;
       setCorrectionsReport(corrRes);
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
+      );
 
       const ov = (await insarMintpyQueryResult({
         workspace_dir: targetWsDir,
@@ -863,6 +866,9 @@ export function InsarInversionTab({
       })) as MintpyOverviewData;
       if (!mountedRef.current) return;
       setOverviewData(ov);
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: ov.mode_quality ?? corrRes.mode_quality ?? null } : prev,
+      );
 
       const nRows = ov.shape?.[0] ?? 0;
       const nCols = ov.shape?.[1] ?? 0;
@@ -930,12 +936,18 @@ export function InsarInversionTab({
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
       })) as MintpyCorrectionsSummary;
       setCorrectionsReport(corrRes);
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: corrRes.mode_quality ?? null } : prev,
+      );
 
       const ov = (await insarMintpyQueryResult({
         workspace_dir: activePipelineWs,
         conda_env_path: effectiveCondaPrefix,
       })) as MintpyOverviewData;
       setOverviewData(ov);
+      setPipelineStatus((prev) =>
+        prev ? { ...prev, mode_quality: ov.mode_quality ?? corrRes.mode_quality ?? null } : prev,
+      );
 
       if (lastPickedCoords) {
         await loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col);

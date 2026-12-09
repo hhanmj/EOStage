@@ -319,9 +319,39 @@ pub struct InsarPipelineRunStatus {
     pub timeseries_base_path: Option<String>,
     pub timeseries_base_sha256: Option<String>,
     pub peak_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub mode_quality: Option<InsarModeQualityVerdict>,
     pub updated_at: String,
     pub error: Option<InsarErrorPrescription>,
     pub logs_tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct InsarModeQualityReason {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+    #[serde(flatten)]
+    pub details: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct InsarModeQualityVerdict {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub comparison_scope: String,
+    pub status: String,
+    #[serde(default)]
+    pub reasons: Vec<InsarModeQualityReason>,
+    #[serde(default)]
+    pub metrics: serde_json::Value,
+    #[serde(default)]
+    pub thresholds: serde_json::Value,
+    #[serde(default)]
+    pub inputs: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1646,6 +1676,42 @@ fn persist_run_status(mintpy_dir: &Path, status: &InsarPipelineRunStatus) {
     let _ = write_atomic_json(&target, status);
 }
 
+fn read_persisted_run_status(mintpy_dir: &Path) -> Option<InsarPipelineRunStatus> {
+    let path = mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn persist_mode_quality_verdict(
+    mintpy_dir: &Path,
+    verdict: &InsarModeQualityVerdict,
+) -> Result<(), ShellError> {
+    let Some(mut status) = read_persisted_run_status(mintpy_dir) else {
+        return Ok(());
+    };
+    status.mode_quality = Some(verdict.clone());
+    status.updated_at = Utc::now().to_rfc3339();
+    write_atomic_json(
+        &mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME),
+        &status,
+    )
+}
+
+fn persist_mode_quality_value(
+    mintpy_dir: &Path,
+    value: &serde_json::Value,
+) -> Result<(), ShellError> {
+    let verdict =
+        serde_json::from_value::<InsarModeQualityVerdict>(value.clone()).map_err(|e| {
+            insar_err(
+                "INSAR_SERDE_ERROR",
+                &format!("解析改正质量 verdict 失败: {e}"),
+            )
+        })?;
+    persist_mode_quality_verdict(mintpy_dir, &verdict)
+}
+
 pub fn probe_workspace(
     app_data_dir: &Path,
     req: &InsarProbeRequest,
@@ -1779,6 +1845,7 @@ pub fn run_pipeline_with_events(
         timeseries_base_path: None,
         timeseries_base_sha256: None,
         peak_memory_bytes: None,
+        mode_quality: None,
         updated_at: Utc::now().to_rfc3339(),
         error: None,
         logs_tail: Vec::new(),
@@ -2231,20 +2298,28 @@ pub fn get_run_status(
 ) -> Result<InsarPipelineRunStatus, ShellError> {
     let ws = validate_insar_dir(workspace_dir, true, "工作区目录")?;
     let key = ws.to_string_lossy().to_string();
+    let persisted = read_persisted_run_status(&ws.join("mintpy"));
     if let Some(cached) = runtime.cached_status(&key) {
+        if let Some(latest) = persisted {
+            if latest.mode_quality.is_some()
+                && (cached.mode_quality.is_none() || latest.updated_at > cached.updated_at)
+            {
+                return Ok(latest);
+            }
+        }
         return Ok(cached);
     }
-    let persisted = ws
+    let persisted_path = ws
         .join("mintpy")
         .join(EOSTAGE_META_DIR)
         .join(RUN_STATUS_FILENAME);
-    if !persisted.is_file() {
+    if !persisted_path.is_file() {
         return Err(insar_err(
             "INSAR_RUN_NOT_FOUND",
             "该工作区尚无 MintPy 运行状态记录。",
         ));
     }
-    let text = fs::read_to_string(&persisted)
+    let text = fs::read_to_string(&persisted_path)
         .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("读取运行状态失败: {e}")))?;
     serde_json::from_str(&text)
         .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("解析运行状态失败: {e}")))
@@ -2300,6 +2375,9 @@ pub fn apply_corrections(
         .join(EOSTAGE_META_DIR)
         .join(CORRECTIONS_REPORT_FILENAME);
     write_atomic_json(&report_path, &report)?;
+    if let Some(verdict) = report.get("mode_quality") {
+        persist_mode_quality_value(&mintpy_dir, verdict)?;
+    }
     Ok(report)
 }
 
@@ -2328,6 +2406,9 @@ pub fn query_result(
         &controller,
         None,
     )?;
+    if let Some(verdict) = val.get("mode_quality") {
+        persist_mode_quality_value(&mintpy_dir, verdict)?;
+    }
     let derived_dir_canon = fs::canonicalize(mintpy_dir.join("derived")).ok();
     for (path_key, url_key) in [
         ("preview_png_path", "preview_png_data_url"),
@@ -2551,6 +2632,29 @@ pub fn build_deterministic_qc_brief(workspace_dir: &Path) -> Result<String, Shel
             for w in warnings {
                 if let Some(txt) = w.as_str() {
                     md.push_str(&format!("\n> ⚠️ 物理解译提醒: {txt}\n"));
+                }
+            }
+        }
+        if let Some(quality) = cr.get("mode_quality") {
+            let quality_status = quality
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UNKNOWN");
+            let quality_mode = quality
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            md.push_str(&format!(
+                "\n- 改正质量门禁: `{quality_status}` (`{quality_mode}`)\n"
+            ));
+            if let Some(reasons) = quality.get("reasons").and_then(|v| v.as_array()) {
+                for reason in reasons {
+                    let code = reason
+                        .get("code")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("UNKNOWN");
+                    let message = reason.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    md.push_str(&format!("  - `{code}`: {message}\n"));
                 }
             }
         }
@@ -2864,6 +2968,16 @@ mod tests {
                 "topographic_residual": true,
                 "rms_before_mean_mm": 12.5,
                 "rms_after_mean_mm": 4.2,
+                "mode_quality": {
+                    "schema_version": 1,
+                    "mode": "height_correlation",
+                    "comparison_scope": "no_vs_corrected_mintpy_products",
+                    "status": "RISK",
+                    "reasons": [{"code": "DEM_CORRELATION_INCREASE", "severity": "RISK", "message": "DEM 相关显著升高。"}],
+                    "metrics": {},
+                    "thresholds": {},
+                    "inputs": {}
+                },
                 "velocity_min_mm_yr": -18.0,
                 "velocity_max_mm_yr": 15.0,
                 "warnings": ["高程相关大气改正（height_correlation）可能误削弱真实地形相关形变。"]
@@ -2876,6 +2990,8 @@ mod tests {
         assert!(brief.contains("4.200 mm"));
         assert!(brief.contains("32611"));
         assert!(brief.contains("height_correlation"));
+        assert!(brief.contains("改正质量门禁: `RISK`"));
+        assert!(brief.contains("DEM_CORRELATION_INCREASE"));
 
         let rx_shp = diagnose_insar_error("SHP_DBF_255_COLUMN_LIMIT", "limit");
         assert!(rx_shp.actionable_fix.contains(".gpkg"));
@@ -2884,6 +3000,71 @@ mod tests {
             "RuntimeError: No pixel with average spatial coherence > 0.85",
         );
         assert_eq!(rx_coh.code, "INSAR_REF_POINT_COHERENCE_LOW");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn mode_quality_verdict_persists_into_pipeline_status_and_old_status_remains_readable() {
+        let ws = temp_test_dir("mode_quality_status");
+        let mintpy_dir = ws.join("mintpy");
+        fs::create_dir_all(mintpy_dir.join(EOSTAGE_META_DIR)).unwrap();
+        let status = InsarPipelineRunStatus {
+            run_id: "run-quality".to_owned(),
+            workspace_dir: ws.to_string_lossy().to_string(),
+            mintpy_dir: mintpy_dir.to_string_lossy().to_string(),
+            state: "completed".to_owned(),
+            current_step: None,
+            stages: Vec::new(),
+            cfg_path: mintpy_dir
+                .join("smallbaselineApp.cfg")
+                .to_string_lossy()
+                .to_string(),
+            timeseries_base_path: None,
+            timeseries_base_sha256: None,
+            peak_memory_bytes: None,
+            mode_quality: None,
+            updated_at: "2026-12-08T00:00:00Z".to_owned(),
+            error: None,
+            logs_tail: Vec::new(),
+        };
+        write_atomic_json(
+            &mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME),
+            &status,
+        )
+        .unwrap();
+
+        let legacy = serde_json::json!({
+            "run_id": "legacy", "workspace_dir": "/tmp/legacy", "mintpy_dir": "/tmp/legacy/mintpy",
+            "state": "completed", "current_step": null, "stages": [], "cfg_path": "/tmp/legacy/mintpy/cfg",
+            "timeseries_base_path": null, "timeseries_base_sha256": null, "peak_memory_bytes": null,
+            "updated_at": "2026-01-01T00:00:00Z", "error": null, "logs_tail": []
+        });
+        let parsed_legacy: InsarPipelineRunStatus = serde_json::from_value(legacy).unwrap();
+        assert!(parsed_legacy.mode_quality.is_none());
+
+        let verdict = InsarModeQualityVerdict {
+            schema_version: 1,
+            mode: "height_correlation".to_owned(),
+            comparison_scope: "no_vs_corrected_mintpy_products".to_owned(),
+            status: "RISK".to_owned(),
+            reasons: vec![InsarModeQualityReason {
+                code: "DEM_CORRELATION_INCREASE".to_owned(),
+                severity: "RISK".to_owned(),
+                message: "DEM 相关显著升高。".to_owned(),
+                details: BTreeMap::from([("delta".to_owned(), serde_json::json!(0.586))]),
+            }],
+            metrics: serde_json::json!({"stable_rms": {"median_ratio": 1.17}}),
+            thresholds: serde_json::json!({"stable_rms_warn_ratio": 1.10}),
+            inputs: serde_json::json!({}),
+        };
+        persist_mode_quality_verdict(&mintpy_dir, &verdict).unwrap();
+
+        let runtime = InsarMintpyRuntimeState::new();
+        runtime.record_status(&ws.to_string_lossy(), &status);
+        let exposed = get_run_status(&runtime, &ws.to_string_lossy()).unwrap();
+        assert_eq!(exposed.mode_quality, Some(verdict));
+        let serialized = serde_json::to_value(&exposed).unwrap();
+        assert_eq!(serialized["mode_quality"]["status"], "RISK");
         let _ = fs::remove_dir_all(&ws);
     }
 
