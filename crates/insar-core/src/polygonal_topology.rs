@@ -1,3 +1,4 @@
+use geo::sweep::{Cross, Intersections, LineOrPoint};
 use geo::{
     coordinate_position::{coord_pos_relative_to_ring, CoordPos, CoordinatePosition},
     line_intersection::{line_intersection, LineIntersection},
@@ -404,10 +405,10 @@ fn authoritative_component_within_bounds(polygon: &Polygon<f64>) -> bool {
 }
 
 /// Keeps the exact bounded simple-feature checks for small components, while
-/// oversized authoritative components use the sweep-line unary union as an
-/// O(N log N) topology check. A valid polygon survives that union with one
-/// component, the same hole count, and the same area; repaired invalid topology
-/// changes at least one of those properties.
+/// oversized authoritative components use an O(N log N) intersection sweep to
+/// prove ring simplicity and pairwise ring disjointness before any union work.
+/// Valid polygons with holes must also survive the sweep-line unary union with
+/// one component, the same hole count, and the same un-abs'd net area.
 fn valid_authoritative_union_component(polygon: &Polygon<f64>) -> bool {
     if !structurally_valid_authoritative_polygon(polygon) {
         return false;
@@ -415,11 +416,68 @@ fn valid_authoritative_union_component(polygon: &Polygon<f64>) -> bool {
     if authoritative_component_within_bounds(polygon) {
         return valid_polygon(polygon);
     }
-    let source = MultiPolygon(vec![polygon.clone()]);
-    let source_area = source.unsigned_area();
-    if !source_area.is_finite() || source_area <= 0.0 {
+    let exterior_area = union_ring_area(polygon.exterior());
+    let mut holes_area = 0.0;
+    for hole in polygon.interiors() {
+        let area = union_ring_area(hole);
+        if !area.is_finite() || area <= 0.0 {
+            return false;
+        }
+        holes_area += area;
+    }
+    let net_area = exterior_area - holes_area;
+    if !exterior_area.is_finite()
+        || exterior_area <= 0.0
+        || !net_area.is_finite()
+        || net_area <= 0.0
+    {
         return false;
     }
+
+    let edges = std::iter::once(polygon.exterior())
+        .chain(polygon.interiors().iter())
+        .enumerate()
+        .flat_map(|(ring_id, ring)| {
+            let edge_count = ring.0.len() - 1;
+            ring.0
+                .windows(2)
+                .enumerate()
+                .map(move |(edge_id, edge)| AuthoritativeRingEdge {
+                    ring_id,
+                    edge_id,
+                    edge_count,
+                    line: Line::new(edge[0], edge[1]),
+                })
+        });
+    for (first, second, intersection) in Intersections::from_iter(edges) {
+        if first.ring_id != second.ring_id || first.edge_count != second.edge_count {
+            return false;
+        }
+        let first_before_second = (first.edge_id + 1) % first.edge_count == second.edge_id;
+        let second_before_first = (second.edge_id + 1) % second.edge_count == first.edge_id;
+        if !first_before_second && !second_before_first {
+            return false;
+        }
+        let shared = if first_before_second {
+            first.line.end
+        } else {
+            second.line.end
+        };
+        if !matches!(
+            intersection,
+            LineIntersection::SinglePoint {
+                intersection: point,
+                is_proper: false
+            } if point == shared
+        ) {
+            return false;
+        }
+    }
+
+    if polygon.interiors().is_empty() {
+        return true;
+    }
+    let source = MultiPolygon(vec![polygon.clone()]);
     let Some(canonical) = catch_boolean_union(&source) else {
         return false;
     };
@@ -430,14 +488,25 @@ fn valid_authoritative_union_component(polygon: &Polygon<f64>) -> bool {
         return false;
     }
     let canonical_area = canonical.unsigned_area();
-    let scale = source_area.abs().max(canonical_area.abs());
-    if !canonical_area.is_finite()
-        || canonical_area <= 0.0
-        || (source_area - canonical_area).abs() > scale * 1.0e-9
-    {
-        return false;
+    canonical_area.is_finite()
+        && canonical_area > 0.0
+        && (net_area - canonical_area).abs() <= net_area * 1.0e-9
+}
+
+#[derive(Clone, Debug)]
+struct AuthoritativeRingEdge {
+    ring_id: usize,
+    edge_id: usize,
+    edge_count: usize,
+    line: Line<f64>,
+}
+
+impl Cross for AuthoritativeRingEdge {
+    type Scalar = f64;
+
+    fn line(&self) -> LineOrPoint<f64> {
+        self.line.into()
     }
-    true
 }
 
 fn catch_boolean_union(geometry: &MultiPolygon<f64>) -> Option<MultiPolygon<f64>> {
@@ -1001,7 +1070,7 @@ mod tests {
         assert_eq!(union.geometry.0.len(), 1);
         assert_eq!(union.geometry.0[0].interiors().len(), 1);
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
+            elapsed < std::time::Duration::from_secs(1),
             "union took {elapsed:?}"
         );
         println!("50,000-vertex authoritative union: {elapsed:?}");
@@ -1128,6 +1197,54 @@ mod tests {
             Vec::new(),
         );
         assert!(!valid_authoritative_union_component(&out_of_range));
+    }
+
+    #[test]
+    fn authoritative_union_rejects_oversized_inside_out_and_balanced_bowtie() {
+        let exterior = vec![
+            serde_json::json!([1.0, 1.0]),
+            serde_json::json!([2.0, 1.0]),
+            serde_json::json!([2.0, 2.0]),
+            serde_json::json!([1.0, 2.0]),
+            serde_json::json!([1.0, 1.0]),
+        ];
+        let mut inside_out_hole = (0..=2_050)
+            .map(|index| serde_json::json!([10.0 * index as f64 / 2_050.0, 0.0]))
+            .collect::<Vec<_>>();
+        inside_out_hole.extend([
+            serde_json::json!([10.0, 10.0]),
+            serde_json::json!([0.0, 10.0]),
+            serde_json::json!([0.0, 0.0]),
+        ]);
+        assert!(inside_out_hole.len() > MAX_POLYGONAL_COORDS_PER_RING);
+        let inside_out = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [exterior, inside_out_hole],
+        });
+        assert!(unioned_authoritative_polygonal_geojson(inside_out.as_object().unwrap()).is_none());
+
+        let mut balanced_ring = (0..=2_050)
+            .map(|index| serde_json::json!([10.0 * index as f64 / 2_050.0, 0.0]))
+            .collect::<Vec<_>>();
+        balanced_ring.extend([
+            serde_json::json!([10.0, 7.0]),
+            serde_json::json!([12.0, 7.0]),
+            serde_json::json!([12.0, 4.0]),
+            serde_json::json!([10.0, 4.0]),
+            serde_json::json!([10.0, 10.0]),
+            serde_json::json!([0.0, 10.0]),
+            serde_json::json!([0.0, 3.0]),
+            serde_json::json!([2.0, 3.0]),
+            serde_json::json!([2.0, 6.0]),
+            serde_json::json!([0.0, 6.0]),
+            serde_json::json!([0.0, 0.0]),
+        ]);
+        assert!(balanced_ring.len() > MAX_POLYGONAL_COORDS_PER_RING);
+        let balanced = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [balanced_ring],
+        });
+        assert!(unioned_authoritative_polygonal_geojson(balanced.as_object().unwrap()).is_none());
     }
 
     #[test]
