@@ -2030,21 +2030,19 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
                 "PASS verdict 的 DEM magnitude_delta 与绝对相关变化不一致。",
             ));
         }
-        if let Some(signed_delta) = dem.get("signed_delta") {
-            if (metric_number(signed_delta)? - (dem_corr - dem_no)).abs() > 1e-5 {
-                return Err(insar_err(
-                    "INSAR_QUALITY_CONTRACT_INVALID",
-                    "PASS verdict 的 DEM signed_delta 与相关变化不一致。",
-                ));
-            }
+        let dem_signed_delta = metric_number(&dem["signed_delta"])?;
+        let dem_absolute_change = metric_number(&dem["absolute_change"])?;
+        if (dem_signed_delta - (dem_corr - dem_no)).abs() > 1e-5 {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的 DEM signed_delta 与相关变化不一致。",
+            ));
         }
-        if let Some(absolute_change) = dem.get("absolute_change") {
-            if (metric_number(absolute_change)? - dem_delta.abs()).abs() > 1e-5 {
-                return Err(insar_err(
-                    "INSAR_QUALITY_CONTRACT_INVALID",
-                    "PASS verdict 的 DEM absolute_change 与 magnitude_delta 不一致。",
-                ));
-            }
+        if (dem_absolute_change - dem_delta.abs()).abs() > 1e-5 {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的 DEM absolute_change 与 magnitude_delta 不一致。",
+            ));
         }
         if dem_no.abs() > 1.0
             || dem_corr.abs() > 1.0
@@ -3783,6 +3781,25 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         let pass_err = validate_mode_quality_verdict(&invalid_pass).unwrap_err();
         assert_eq!(pass_err.code, "INSAR_QUALITY_CONTRACT_INVALID");
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn pass_schema_requires_dem_delta_fields_even_after_reseal() {
+        let verdict: InsarModeQualityVerdict = serde_json::from_str(include_str!(
+            "../tests/fixtures/insar_mode_quality_pass.json"
+        ))
+        .unwrap();
+        validate_mode_quality_verdict(&verdict).unwrap();
+        for field in ["signed_delta", "absolute_change"] {
+            let mut tampered = verdict.clone();
+            tampered.metrics["dem_correlation"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            tampered.verdict_id = compute_mode_quality_verdict_id(&tampered).unwrap();
+            let err = validate_mode_quality_verdict(&tampered).unwrap_err();
+            assert_eq!(err.code, "INSAR_QUALITY_CONTRACT_INVALID");
+        }
     }
 
     #[test]

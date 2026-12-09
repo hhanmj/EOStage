@@ -383,9 +383,9 @@ export interface InsarModeQualityVerdict {
     dem_correlation?: {
       no?: number | null;
       corrected?: number | null;
-      signed_delta?: number | null;
+      signed_delta: number | null;
       magnitude_delta?: number | null;
-      absolute_change?: number | null;
+      absolute_change: number | null;
     };
     valid_pixels?: {
       no?: number;

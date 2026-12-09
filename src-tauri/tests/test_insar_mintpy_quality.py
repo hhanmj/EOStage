@@ -183,6 +183,17 @@ class ModeQualityThresholdTests(unittest.TestCase):
         self.assertEqual(status, "RISK")
         self.assertIn("SIGNAL_RETENTION_UNVERIFIED", {r["code"] for r in reasons})
 
+    def test_pass_schema_requires_dem_delta_fields_even_after_reseal(self) -> None:
+        fixture = Path(__file__).parent / "fixtures" / "insar_mode_quality_pass.json"
+        verdict = json.loads(fixture.read_text(encoding="utf-8"))
+        WORKER.validate_mode_quality_verdict(verdict)
+        for field in ("signed_delta", "absolute_change"):
+            tampered = json.loads(json.dumps(verdict))
+            del tampered["metrics"]["dem_correlation"][field]
+            tampered = WORKER._seal_mode_quality_verdict(tampered)
+            with self.assertRaises(WORKER.WorkerError):
+                WORKER.validate_mode_quality_verdict(tampered)
+
     def test_dem_rise_and_severe_rms_rules(self) -> None:
         metrics = passing_metrics()
         metrics["stable_rms"]["median_ratio"] = 1.11

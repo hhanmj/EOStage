@@ -885,9 +885,11 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
         expected_dem_delta = abs(dem_corr) - abs(dem_no)
         if abs(dem_delta - expected_dem_delta) > 1e-5:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM magnitude_delta 与绝对相关变化不一致。")
-        if dem.get("signed_delta") is not None and abs(number(dem.get("signed_delta")) - (dem_corr - dem_no)) > 1e-5:
+        dem_signed_delta = number(dem.get("signed_delta"))
+        dem_absolute_change = number(dem.get("absolute_change"))
+        if abs(dem_signed_delta - (dem_corr - dem_no)) > 1e-5:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM signed_delta 与相关变化不一致。")
-        if dem.get("absolute_change") is not None and abs(number(dem.get("absolute_change")) - abs(dem_delta)) > 1e-5:
+        if abs(dem_absolute_change - abs(dem_delta)) > 1e-5:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM absolute_change 与 magnitude_delta 不一致。")
         if abs(dem_no) > 1.0 or abs(dem_corr) > 1.0:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM 相关指标非法。")

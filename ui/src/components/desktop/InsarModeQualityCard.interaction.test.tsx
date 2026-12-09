@@ -52,7 +52,7 @@ const RISK_VERDICT: InsarModeQualityVerdict = {
       median_ratio: 1.1725,
       p95_ratio: 1.888,
     },
-    dem_correlation: { no: 0.022, corrected: 0.6083, signed_delta: 0.5863, magnitude_delta: 0.5863 },
+    dem_correlation: { no: 0.022, corrected: 0.6083, signed_delta: 0.5863, magnitude_delta: 0.5863, absolute_change: 0.5863 },
     valid_pixels: { no: 84399, corrected: 84399, retention_ratio: 1.0 },
     high_signal_retention: {
       verification_status: "VERIFIED",
