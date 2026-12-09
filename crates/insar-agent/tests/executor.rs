@@ -293,6 +293,37 @@ fn agent_read_does_not_forward_unrecognized_arguments_to_the_service() {
 }
 
 #[test]
+fn local_file_exports_cannot_run_as_unconfirmed_reads() {
+    let (root, _store, mut writer) = setup("export-read-denied");
+    let mut executor = Executor::new(ContextPort { seen: None });
+    for (tool_id, input) in [
+        (
+            "export_local_table",
+            json!({"filename":"rows","format":"csv","columns":["scene"],"rows":[["S1A"]]}),
+        ),
+        (
+            "write_local_document",
+            json!({"filename":"report","format":"md","content":"# Report"}),
+        ),
+        (
+            "export_spatial_vector",
+            json!({"filename":"features","format":"geojson","features":[]}),
+        ),
+    ] {
+        assert!(
+            matches!(
+                executor.call_read(tool_id, &input, &mut writer),
+                Err(ExecutionError::ToolDenied)
+            ),
+            "{tool_id} must require an approved plan, not the read path"
+        );
+    }
+    assert_eq!(executor.into_port().seen, None);
+    let trace = insar_agent::run::read_trace(&root.join("agent/runs/run-execution")).unwrap();
+    assert!(trace.is_empty(), "denied exports must not reach the port");
+}
+
+#[test]
 fn result_unknown_requires_task_readback_not_replay() {
     assert_eq!(classify("unknown"), ErrorClass::ResultUnknown);
     assert_eq!(recovery(classify("unknown")), Recovery::ReadTask);

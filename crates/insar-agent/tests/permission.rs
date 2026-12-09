@@ -83,6 +83,13 @@ fn every_mode_keeps_tier_0_direct_and_refuses_the_forbidden_tier() {
     assert_eq!(Tier::of_tool("create_task"), Tier::Confirm);
     assert_eq!(Tier::of_tool("task_action"), Tier::Confirm);
     assert_eq!(Tier::of_tool("update_download_task"), Tier::Confirm);
+    for tool in [
+        "export_local_table",
+        "write_local_document",
+        "export_spatial_vector",
+    ] {
+        assert_eq!(Tier::of_tool(tool), Tier::Confirm, "{tool}");
+    }
 }
 
 /// Matrix rows "search_start" and "working_aoi_set": automatic and disclosed in every mode.
@@ -245,6 +252,30 @@ fn unmapped_tools_need_the_card_in_every_mode_and_the_mapping_covers_the_catalog
         tool.confirmation.as_str(),
         "none" | "disclose" | "plan_confirm"
     )));
+}
+
+#[test]
+fn reviewed_local_file_exports_need_the_card_in_every_mode() {
+    for tool in [
+        "export_local_table",
+        "write_local_document",
+        "export_spatial_vector",
+    ] {
+        assert!(CONFIRMED_TOOLS.contains(&tool), "{tool}");
+        assert_eq!(Tier::of_tool(tool), Tier::Confirm, "{tool}");
+        for mode in MODES {
+            assert_eq!(
+                decide(mode, Tier::of_tool(tool), &[Step::Unmapped]),
+                card(vec![CardReason::ToolRequiresConfirm]),
+                "{mode:?} {tool}"
+            );
+            assert_ne!(
+                decide(mode, Tier::of_tool(tool), &[Step::Unmapped]),
+                Verdict::Auto,
+                "{mode:?} {tool}: a local filesystem commit cannot auto-approve"
+            );
+        }
+    }
 }
 
 /// Matrix row "task_action pause/resume/retry/cancel on an Agent task" (and
