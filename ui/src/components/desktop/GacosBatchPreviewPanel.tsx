@@ -29,6 +29,7 @@ export interface GacosSentinel1ImportInfo {
   sourceLabel: string;
   dateCount: number;
   usedCheckedOnly: boolean;
+  importing?: boolean;
 }
 
 export interface GacosBatchPreviewPanelProps {
@@ -277,10 +278,16 @@ export function GacosBatchPreviewPanel({
               <button
                 type="button"
                 data-testid="gacos-empty-import-s1-btn"
+                disabled={Boolean(sentinel1ImportInfo.importing)}
+                aria-busy={Boolean(sentinel1ImportInfo.importing)}
                 onClick={onImportFromSentinel1}
-                className="eo-tactile-secondary inline-flex items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                className="eo-tactile-secondary inline-flex items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-60 disabled:cursor-wait cursor-pointer"
               >
-                <CalendarDays className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+                {sentinel1ImportInfo.importing ? (
+                  <Loader2 className="h-3.5 w-3.5 text-sp-accent shrink-0 animate-spin" />
+                ) : (
+                  <CalendarDays className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+                )}
                 <span>
                   {G.importFromResultsBtn
                     .replace("{source}", sentinel1ImportInfo.sourceLabel)

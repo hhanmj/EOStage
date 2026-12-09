@@ -194,6 +194,7 @@ import {
   extractGacosDatesAndUtcFromScenes,
   mergeGacosDatesText,
   parseGacosManualDatesList,
+  resolveFullSentinel1BatchForGacos,
   resolveSelectedSentinel1ScenesForGacos,
   splitGacosDatesIntoBatches,
   type GacosBatchSubmitState,
@@ -1806,11 +1807,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [gacosBatchStatuses, setGacosBatchStatuses] = useState<Map<number, GacosBatchSubmitState>>(() => new Map());
   const [selectedGacosBatchIndices, setSelectedGacosBatchIndices] = useState<number[] | null>(null);
   const [gacosSubmitting, setGacosSubmitting] = useState(false);
+  const [gacosSentinel1Importing, setGacosSentinel1Importing] = useState(false);
+  const gacosImportInFlightRef = useRef(false);
+  const gacosImportGenerationRef = useRef(0);
   const [lastSentinel1Snapshot, setLastSentinel1Snapshot] = useState<{
     resourceId: string;
     isBurst: boolean;
     scenes: SceneRow[];
     checkedSceneIds: string[];
+    batchId: string | null;
+    batchRevision: number | null;
+    totalCount: number;
+    loadedCount: number;
+    allMatchingSelected: boolean;
+    excludedSceneIds: string[];
   } | null>(null);
 
   const lastWorkingAoiKeyRef = useRef<string | null>(null);
@@ -1819,6 +1829,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       ? `${workingAoi.west},${workingAoi.south},${workingAoi.east},${workingAoi.north}`
       : "";
     if (lastWorkingAoiKeyRef.current !== null && lastWorkingAoiKeyRef.current !== nextKey) {
+      gacosImportGenerationRef.current += 1;
+      gacosImportInFlightRef.current = false;
+      setGacosSentinel1Importing(false);
       setLastSentinel1Snapshot(null);
     }
     lastWorkingAoiKeyRef.current = nextKey;
@@ -1834,13 +1847,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         allMatchingSelected,
         excludedSceneIds,
       });
+      const loadingBatchForResource =
+        loadingBatch && loadingBatch.resourceId === activeResourceId ? loadingBatch : null;
+      const activeView = sourceViews.find((candidate) => candidate.resource_id === activeResourceId) ?? null;
+      const candidateBatchId = loadingBatchForResource?.batchId ?? activeView?.batch_id ?? null;
+      const candidateRevision = loadingBatchForResource ? 0 : (activeView?.revision ?? null);
+      const isDisplayedBatch = Boolean(candidateBatchId && displayedBatchRef.current === candidateBatchId);
+      const totalCount = batchTotalCount ?? activeView?.item_count ?? scenes.length;
       setLastSentinel1Snapshot({
         resourceId: activeResourceId,
         isBurst: activeResourceId === "science.sentinel-1.slc-burst.v1",
         scenes: resolved.scenes,
         checkedSceneIds: resolved.checkedIds ?? [],
+        batchId: isDisplayedBatch ? candidateBatchId : null,
+        batchRevision: isDisplayedBatch ? candidateRevision : null,
+        totalCount,
+        loadedCount: scenes.length,
+        allMatchingSelected,
+        excludedSceneIds: Array.from(excludedSceneIds),
       });
     } else if (!sourceViewLoading && (!searchProgress || searchProgress.terminal)) {
+      gacosImportGenerationRef.current += 1;
+      gacosImportInFlightRef.current = false;
+      setGacosSentinel1Importing(false);
       setLastSentinel1Snapshot(null);
     }
   }, [
@@ -1851,20 +1880,31 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     excludedSceneIds,
     sourceViewLoading,
     searchProgress,
+    batchTotalCount,
+    sourceViews,
+    loadingBatch,
   ]);
 
   const gacosSentinel1Extracted = useMemo(() => {
-    if (!lastSentinel1Snapshot || lastSentinel1Snapshot.scenes.length === 0) {
+    if (!lastSentinel1Snapshot) return null;
+    const hasUnloadedMatching =
+      lastSentinel1Snapshot.allMatchingSelected &&
+      Boolean(lastSentinel1Snapshot.batchId) &&
+      lastSentinel1Snapshot.batchRevision !== null &&
+      lastSentinel1Snapshot.loadedCount < lastSentinel1Snapshot.totalCount &&
+      lastSentinel1Snapshot.totalCount > lastSentinel1Snapshot.excludedSceneIds.length;
+    if (lastSentinel1Snapshot.scenes.length === 0 && !hasUnloadedMatching) {
       return null;
     }
     const extracted = extractGacosDatesAndUtcFromScenes(
       lastSentinel1Snapshot.scenes,
       lastSentinel1Snapshot.checkedSceneIds
     );
-    if (extracted.dates.length === 0) return null;
+    if (extracted.dates.length === 0 && !hasUnloadedMatching) return null;
     return {
       ...extracted,
       sourceLabel: lastSentinel1Snapshot.isBurst ? "Sentinel-1 Burst" : "Sentinel-1",
+      hasUnloadedMatching,
     };
   }, [lastSentinel1Snapshot]);
 
@@ -1875,29 +1915,133 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             sourceLabel: gacosSentinel1Extracted.sourceLabel,
             dateCount: gacosSentinel1Extracted.dates.length,
             usedCheckedOnly: gacosSentinel1Extracted.usedCheckedOnly,
+            importing: gacosSentinel1Importing,
           }
         : null,
-    [gacosSentinel1Extracted]
+    [gacosSentinel1Extracted, gacosSentinel1Importing]
+  );
+
+  const applyExtractedGacosToToolOptions = useCallback(
+    (extracted: { dates: readonly string[]; utcHour: number | null; utcMinute: number | null }) => {
+      if (extracted.dates.length === 0) return;
+      const currentOpts = getWorkbenchToolOptions();
+      const mergedText = mergeGacosDatesText(
+        currentOpts.gacosDatesText || "",
+        extracted.dates
+      );
+      const patch: Partial<WorkbenchToolOptionsSnapshot> = {
+        gacosDatesText: mergedText,
+      };
+      if (extracted.utcHour !== null) {
+        patch.gacosUtcHour = String(extracted.utcHour);
+      }
+      if (extracted.utcMinute !== null) {
+        patch.gacosUtcMinute = String(extracted.utcMinute);
+      }
+      updateWorkbenchToolOptions(patch);
+    },
+    []
+  );
+
+  const runGacosImportFromParams = useCallback(
+    async (params: {
+      scenes: readonly SceneRow[];
+      checkedScenesMap?: ReadonlyMap<string, SceneRow> | null;
+      checkedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+      allMatchingSelected: boolean;
+      excludedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+      batchId: string | null;
+      batchRevision: number | null;
+      totalCount: number;
+      loadedCount: number;
+    }) => {
+      const needsBatchPaging =
+        params.allMatchingSelected &&
+        Boolean(params.batchId) &&
+        params.batchRevision !== null &&
+        params.loadedCount < params.totalCount;
+
+      if (!needsBatchPaging) {
+        const resolved = resolveSelectedSentinel1ScenesForGacos({
+          scenes: params.scenes,
+          checkedScenesMap: params.checkedScenesMap,
+          checkedSceneIds: params.checkedSceneIds,
+          allMatchingSelected: params.allMatchingSelected,
+          excludedSceneIds: params.excludedSceneIds,
+        });
+        const extracted = extractGacosDatesAndUtcFromScenes(
+          resolved.scenes,
+          resolved.checkedIds
+        );
+        applyExtractedGacosToToolOptions(extracted);
+        return;
+      }
+
+      if (gacosImportInFlightRef.current) return;
+      const reqGen = ++gacosImportGenerationRef.current;
+      const isCurrent = () =>
+        isMountedRef.current && gacosImportGenerationRef.current === reqGen;
+
+      gacosImportInFlightRef.current = true;
+      setGacosSentinel1Importing(true);
+      try {
+        const resolved = await resolveFullSentinel1BatchForGacos({
+          scenes: params.scenes,
+          checkedScenesMap: params.checkedScenesMap,
+          checkedSceneIds: params.checkedSceneIds,
+          allMatchingSelected: params.allMatchingSelected,
+          excludedSceneIds: params.excludedSceneIds,
+          batchId: params.batchId,
+          batchRevision: params.batchRevision,
+          totalCount: params.totalCount,
+          loadedCount: params.loadedCount,
+          pageSize: RESULT_PAGE_SIZE,
+          maxResults: SEARCH_RESULT_CEILING,
+          fetchBatchPage: getBatchPage,
+          isCurrent,
+        });
+        if (resolved.aborted || !isCurrent()) return;
+        const extracted = extractGacosDatesAndUtcFromScenes(
+          resolved.scenes,
+          resolved.checkedIds
+        );
+        applyExtractedGacosToToolOptions(extracted);
+      } catch (err) {
+        if (!isCurrent()) return;
+        console.warn("Failed to resolve full Sentinel-1 batch for GACOS import:", err);
+        setTaskOutcomeNotice({
+          tone: "danger",
+          text: translate("mapWorkbench.desktop.loadMoreFailed"),
+        });
+      } finally {
+        if (gacosImportGenerationRef.current === reqGen) {
+          gacosImportInFlightRef.current = false;
+          if (isMountedRef.current) {
+            setGacosSentinel1Importing(false);
+          }
+        }
+      }
+    },
+    [applyExtractedGacosToToolOptions, translate]
   );
 
   const handleImportGacosFromSentinel1 = useCallback(() => {
-    if (!gacosSentinel1Extracted || gacosSentinel1Extracted.dates.length === 0) return;
-    const currentOpts = getWorkbenchToolOptions();
-    const mergedText = mergeGacosDatesText(
-      currentOpts.gacosDatesText || "",
-      gacosSentinel1Extracted.dates
-    );
-    const patch: Partial<WorkbenchToolOptionsSnapshot> = {
-      gacosDatesText: mergedText,
-    };
-    if (gacosSentinel1Extracted.utcHour !== null) {
-      patch.gacosUtcHour = String(gacosSentinel1Extracted.utcHour);
+    if (!lastSentinel1Snapshot) return;
+    if (!gacosSentinel1Extracted) return;
+    if (gacosSentinel1Extracted.dates.length === 0 && !gacosSentinel1Extracted.hasUnloadedMatching) {
+      return;
     }
-    if (gacosSentinel1Extracted.utcMinute !== null) {
-      patch.gacosUtcMinute = String(gacosSentinel1Extracted.utcMinute);
-    }
-    updateWorkbenchToolOptions(patch);
-  }, [gacosSentinel1Extracted]);
+    void runGacosImportFromParams({
+      scenes: lastSentinel1Snapshot.scenes,
+      checkedSceneIds: lastSentinel1Snapshot.checkedSceneIds,
+      allMatchingSelected: lastSentinel1Snapshot.allMatchingSelected,
+      excludedSceneIds: lastSentinel1Snapshot.excludedSceneIds,
+      batchId: lastSentinel1Snapshot.batchId,
+      batchRevision: lastSentinel1Snapshot.batchRevision,
+      totalCount: lastSentinel1Snapshot.totalCount,
+      loadedCount: lastSentinel1Snapshot.loadedCount,
+    });
+  }, [lastSentinel1Snapshot, gacosSentinel1Extracted, runGacosImportFromParams]);
 
   useEffect(() => {
     let lastDates = getWorkbenchToolOptions().gacosDatesText;
@@ -12391,33 +12535,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
               onImportGacosFromSentinel1={handleImportGacosFromSentinel1}
               onJumpToGacos={() => {
-                const resolved = resolveSelectedSentinel1ScenesForGacos({
+                const currentBatch = batchFor(activeResourceId);
+                const currentBatchId =
+                  currentBatch && displayedBatchRef.current === currentBatch.batch_id
+                    ? currentBatch.batch_id
+                    : null;
+                const currentBatchRevision = currentBatchId ? currentBatch!.revision : null;
+                void runGacosImportFromParams({
                   scenes: scenesRef.current,
-                  checkedScenesMap: checkedScenesRef.current,
-                  checkedSceneIds,
+                  checkedScenesMap: new Map(checkedScenesRef.current),
+                  checkedSceneIds: new Set(checkedSceneIds),
                   allMatchingSelected,
-                  excludedSceneIds,
+                  excludedSceneIds: new Set(excludedSceneIds),
+                  batchId: currentBatchId,
+                  batchRevision: currentBatchRevision,
+                  totalCount: effectiveBatchTotalCount,
+                  loadedCount: scenesRef.current.length,
                 });
-                const extracted = extractGacosDatesAndUtcFromScenes(
-                  resolved.scenes,
-                  resolved.checkedIds
-                );
-                if (extracted.dates.length > 0) {
-                  const currentOpts = getWorkbenchToolOptions();
-                  const patch: Partial<WorkbenchToolOptionsSnapshot> = {
-                    gacosDatesText: mergeGacosDatesText(
-                      currentOpts.gacosDatesText || "",
-                      extracted.dates
-                    ),
-                  };
-                  if (extracted.utcHour !== null) {
-                    patch.gacosUtcHour = String(extracted.utcHour);
-                  }
-                  if (extracted.utcMinute !== null) {
-                    patch.gacosUtcMinute = String(extracted.utcMinute);
-                  }
-                  updateWorkbenchToolOptions(patch);
-                }
                 void handleSelectSource("atmospheric.gacos.ztd.v1");
               }}
               canBatchOpticalAoiClip

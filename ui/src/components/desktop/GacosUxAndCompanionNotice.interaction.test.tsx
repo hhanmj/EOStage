@@ -3,10 +3,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { useState } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
 import { I18nProvider, LOCALE_STORAGE_KEY, type Locale } from "@/i18n";
 import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
 import { CompanionDownloadPopover } from "./CompanionDownloadPopover";
-import { ManualConditionsPanel, updateWorkbenchToolOptions } from "./ManualConditionsPanel";
+import {
+  ManualConditionsPanel,
+  getWorkbenchToolOptions,
+  updateWorkbenchToolOptions,
+} from "./ManualConditionsPanel";
+import {
+  extractGacosDatesAndUtcFromScenes,
+  mergeGacosDatesText,
+  resolveFullSentinel1BatchForGacos,
+} from "@/lib/companionGacosFlow";
 import { InplaceLoginCard } from "@/shell/components/InplaceLoginCard";
 import { AccountsSettingsTab } from "@/shell/components/settings/AccountsSettingsTab";
 import { createAccountSettingsFixture } from "@/test-utils/account-settings-fixture";
@@ -431,4 +441,228 @@ test("6. Wired InplaceLoginCard -> onOpenSettings -> AccountsSettingsTab handoff
   const cancelView = renderInLocale("zh-CN", <HandoffHarness companion={true} />);
   fireEvent.click(cancelView.getByRole("button", { name: "稍后处理" }));
   assert.strictEqual(window.sessionStorage.getItem("eostage:companion-credential-notice"), null);
+});
+
+test("7. Multi-page Sentinel-1/Burst allMatchingSelected resolves unloaded pages and applies excludedSceneIds for both Companion jump and GACOS quick-import", async () => {
+  const page0: SceneRow[] = [
+    {
+      scene_id: "S1A_IW_SLC__1SDV_20240501T101400_20240501T101430_001",
+      acquisition_datetime: "2024-05-01T10:14:00Z",
+      footprint_bbox: [116.5, 31.2, 118.1, 32.6],
+    },
+    {
+      scene_id: "S1A_IW_SLC__1SDV_20240507T101400_20240507T101430_002",
+      acquisition_datetime: "2024-05-07T10:14:00Z",
+      footprint_bbox: [116.5, 31.2, 118.1, 32.6],
+    },
+  ];
+  const page1: SceneRow[] = [
+    {
+      scene_id: "S1A_IW_SLC__1SDV_20240513T101500_20240513T101530_003",
+      acquisition_datetime: "2024-05-13T10:15:00Z",
+      footprint_bbox: [116.5, 31.2, 118.1, 32.6],
+    },
+    {
+      scene_id: "S1A_IW_SLC__1SDV_20240513T101530_20240513T101600_003b",
+      acquisition_datetime: "2024-05-13T10:15:30Z",
+      footprint_bbox: [116.5, 31.2, 118.1, 32.6],
+    },
+  ];
+  const page2: SceneRow[] = [
+    {
+      scene_id: "S1_123456_IW1_20240519T101600_VV_0004-BURST",
+      acquisition_datetime: "2024-05-19T10:16:00Z",
+      footprint_bbox: [116.5, 31.2, 118.1, 32.6],
+    },
+    {
+      scene_id: "S1_123456_IW2_20240525T101600_VV_0005-BURST",
+      acquisition_datetime: "2024-05-25T10:16:00Z",
+      footprint_bbox: [116.5, 31.2, 118.1, 32.6],
+    },
+  ];
+  const excludedIds = new Set([
+    "S1A_IW_SLC__1SDV_20240507T101400_20240507T101430_002",
+    "S1_123456_IW1_20240519T101600_VV_0004-BURST",
+  ]);
+
+  let resolvePage1!: (val: { total_count: number; scenes: SceneRow[] }) => void;
+  const fetchBatchPage = async (_batchId: string, _revision: number, page: number) => {
+    if (page === 1) {
+      return new Promise<{ total_count: number; scenes: SceneRow[] }>((resolve) => {
+        resolvePage1 = resolve;
+      });
+    }
+    if (page === 2) return { total_count: 6, scenes: page2 };
+    throw new Error(`Unexpected page ${page}`);
+  };
+
+  // Caller A: CompanionDownloadPopover jump entry
+  let jumpCloseCount = 0;
+  const companionView = renderInLocale(
+    "zh-CN",
+    <CompanionDownloadPopover
+      isOpen={true}
+      onClose={() => {
+        jumpCloseCount += 1;
+      }}
+      activeResourceId="science.sentinel-1.standard.v1"
+      selectedScenes={page0.filter((s) => !excludedIds.has(s.scene_id))}
+      workingAoiBbox={sampleAoi}
+      companionState={{
+        preciseOrbit: true,
+        dem: false,
+        gacos: false,
+        extentMode: "study_area",
+      }}
+      onCompanionStateChange={() => {}}
+      onJumpToGacos={() => {
+        void (async () => {
+          const resolved = await resolveFullSentinel1BatchForGacos({
+            scenes: page0,
+            allMatchingSelected: true,
+            excludedSceneIds: excludedIds,
+            batchId: "batch-s1-jump",
+            batchRevision: 1,
+            totalCount: 6,
+            loadedCount: 2,
+            pageSize: 2,
+            fetchBatchPage,
+          });
+          const extracted = extractGacosDatesAndUtcFromScenes(resolved.scenes, resolved.checkedIds);
+          updateWorkbenchToolOptions({
+            gacosDatesText: mergeGacosDatesText(getWorkbenchToolOptions().gacosDatesText, extracted.dates),
+            ...(extracted.utcHour !== null ? { gacosUtcHour: String(extracted.utcHour) } : {}),
+            ...(extracted.utcMinute !== null ? { gacosUtcMinute: String(extracted.utcMinute) } : {}),
+          });
+        })();
+      }}
+    />
+  );
+
+  fireEvent.click(companionView.getByTestId("btn-jump-to-gacos"));
+  assert.strictEqual(jumpCloseCount, 1);
+  resolvePage1({ total_count: 6, scenes: page1 });
+  await waitFor(() => {
+    assert.strictEqual(getWorkbenchToolOptions().gacosDatesText, "20240501\n20240513\n20240525");
+  });
+  assert.strictEqual(getWorkbenchToolOptions().gacosUtcHour, "10");
+  assert.strictEqual(getWorkbenchToolOptions().gacosUtcMinute, "15");
+  cleanup();
+
+  // Reset tool options before Caller B
+  updateWorkbenchToolOptions({
+    gacosDatesText: "",
+    gacosUtcHour: "10",
+    gacosUtcMinute: "0",
+  });
+
+  // Caller B: GACOS panel quick-import button (both ManualConditionsPanel & GacosBatchPreviewPanel)
+  function GacosQuickImportHarness() {
+    const [importing, setImporting] = useState(false);
+    const handleImport = () => {
+      if (importing) return;
+      setImporting(true);
+      void (async () => {
+        try {
+          const resolved = await resolveFullSentinel1BatchForGacos({
+            scenes: page0.filter((s) => !excludedIds.has(s.scene_id)),
+            allMatchingSelected: true,
+            excludedSceneIds: excludedIds,
+            batchId: "batch-s1-panel",
+            batchRevision: 2,
+            totalCount: 6,
+            loadedCount: 2,
+            pageSize: 2,
+            fetchBatchPage,
+          });
+          const extracted = extractGacosDatesAndUtcFromScenes(resolved.scenes, resolved.checkedIds);
+          updateWorkbenchToolOptions({
+            gacosDatesText: mergeGacosDatesText(getWorkbenchToolOptions().gacosDatesText, extracted.dates),
+            ...(extracted.utcHour !== null ? { gacosUtcHour: String(extracted.utcHour) } : {}),
+            ...(extracted.utcMinute !== null ? { gacosUtcMinute: String(extracted.utcMinute) } : {}),
+          });
+        } finally {
+          setImporting(false);
+        }
+      })();
+    };
+
+    const info = {
+      sourceLabel: "Sentinel-1 Burst",
+      dateCount: 1,
+      usedCheckedOnly: false,
+      importing,
+    };
+
+    return (
+      <>
+        <ManualConditionsPanel
+          scientificMode="sar"
+          onScientificModeChange={() => {}}
+          availableSources={[gacosSource]}
+          activeResourceId="atmospheric.gacos.ztd.v1"
+          onSelectSource={() => {}}
+          onOpenCatalog={() => {}}
+          platforms={[]}
+          onPlatformsChange={() => {}}
+          productType=""
+          onProductTypeChange={() => {}}
+          polarizations={[]}
+          onPolarizationsChange={() => {}}
+          workingAoi={sampleAoi}
+          workingGeometry={null}
+          aoiLabel="合肥"
+          onReplaceAoi={() => {}}
+          startDate="2024-05-01"
+          endDate="2024-05-31"
+          onStartDateChange={() => {}}
+          onEndDateChange={() => {}}
+          orbitDirection="all"
+          onOrbitDirectionChange={() => {}}
+          relativeOrbit=""
+          onRelativeOrbitChange={() => {}}
+          path=""
+          onPathChange={() => {}}
+          frame=""
+          onFrameChange={() => {}}
+          searching={false}
+          onTriggerSearch={() => {}}
+          gacosSentinel1ImportInfo={info}
+          onImportGacosFromSentinel1={handleImport}
+        />
+        <GacosBatchPreviewPanel
+          workingAoi={sampleAoi}
+          aoiLabel="合肥"
+          startDate={null}
+          endDate={null}
+          gacosEmail="user@example.org"
+          sentinel1ImportInfo={info}
+          onImportFromSentinel1={handleImport}
+        />
+      </>
+    );
+  }
+
+  const gacosView = renderInLocale("zh-CN", <GacosQuickImportHarness />);
+  const importBtn = gacosView.getByTestId("gacos-import-s1-dates-btn") as HTMLButtonElement;
+  const emptyImportBtn = gacosView.getByTestId("gacos-empty-import-s1-btn") as HTMLButtonElement;
+
+  fireEvent.click(importBtn);
+  // While page 1 is in flight, both quick-import buttons show loading/disabled state
+  assert.strictEqual(importBtn.disabled, true);
+  assert.strictEqual(importBtn.getAttribute("aria-busy"), "true");
+  assert.strictEqual(emptyImportBtn.disabled, true);
+  assert.strictEqual(emptyImportBtn.getAttribute("aria-busy"), "true");
+
+  resolvePage1({ total_count: 6, scenes: page1 });
+  await waitFor(() => {
+    assert.match(gacosView.getByTestId("gacos-batch-count-badge").textContent ?? "", /共 1 批 · 3 个日期/);
+  });
+  assert.strictEqual(getWorkbenchToolOptions().gacosDatesText, "20240501\n20240513\n20240525");
+  assert.ok(gacosView.getByText("20240501"));
+  assert.ok(gacosView.getByText("20240513"));
+  assert.ok(gacosView.getByText("20240525"));
+  assert.strictEqual(gacosView.queryByText("20240507"), null);
+  assert.strictEqual(gacosView.queryByText("20240519"), null);
+  assert.strictEqual(importBtn.disabled, false);
 });

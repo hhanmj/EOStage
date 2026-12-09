@@ -5,6 +5,7 @@ import {
   executeStandaloneGacosRequest,
   extractGacosDatesAndUtcFromScenes,
   mergeGacosDatesText,
+  resolveFullSentinel1BatchForGacos,
   resolveSelectedSentinel1ScenesForGacos,
 } from "../src/lib/companionGacosFlow";
 
@@ -172,4 +173,84 @@ test("resolveSelectedSentinel1ScenesForGacos includes off-page checked scenes an
     resolvedAll.checkedIds
   );
   assert.deepEqual(extractedAll.dates, ["20240501", "20240525"]);
+});
+
+test("resolveFullSentinel1BatchForGacos pages all unloaded pages for allMatchingSelected, applies excludedSceneIds, and aborts when stale", async () => {
+  const page0: SceneRow[] = [
+    makeScene({ scene_id: "s1-p0-1", acquisition_datetime: "2024-05-01T10:14:00Z" }),
+    makeScene({ scene_id: "s1-p0-2-excl", acquisition_datetime: "2024-05-07T10:14:00Z" }),
+  ];
+  const page1: SceneRow[] = [
+    makeScene({ scene_id: "s1-p1-1", acquisition_datetime: "2024-05-13T10:15:00Z" }),
+    makeScene({ scene_id: "s1-p1-2", acquisition_datetime: "2024-05-19T10:15:00Z" }),
+  ];
+  const page2: SceneRow[] = [
+    makeScene({
+      scene_id: "S1_999999_IW1_20240525T101600_VV_0001-BURST",
+      acquisition_datetime: undefined,
+      product_key: "burst-key-excl",
+    }),
+    makeScene({
+      scene_id: "S1_999999_IW2_20240606T101600_VV_0002-BURST",
+      acquisition_datetime: "2024-06-06T10:16:00Z",
+    }),
+  ];
+
+  const fetchedPages: number[] = [];
+  const resolved = await resolveFullSentinel1BatchForGacos({
+    scenes: page0,
+    checkedScenesMap: new Map(),
+    checkedSceneIds: new Set(),
+    allMatchingSelected: true,
+    excludedSceneIds: new Set(["s1-p0-2-excl", "burst-key-excl"]),
+    batchId: "batch-s1-multipage",
+    batchRevision: 3,
+    totalCount: 6,
+    loadedCount: 2,
+    pageSize: 2,
+    fetchBatchPage: async (batchId, revision, page) => {
+      assert.equal(batchId, "batch-s1-multipage");
+      assert.equal(revision, 3);
+      fetchedPages.push(page);
+      if (page === 1) return { total_count: 6, scenes: page1 };
+      if (page === 2) return { total_count: 6, scenes: page2 };
+      throw new Error(`Unexpected page ${page}`);
+    },
+  });
+
+  assert.equal(resolved.aborted, false);
+  assert.deepEqual(fetchedPages, [1, 2]);
+  assert.equal(resolved.checkedIds, null);
+  assert.deepEqual(
+    resolved.scenes.map((s) => s.scene_id),
+    ["s1-p0-1", "s1-p1-1", "s1-p1-2", "S1_999999_IW2_20240606T101600_VV_0002-BURST"]
+  );
+
+  const extracted = extractGacosDatesAndUtcFromScenes(resolved.scenes, resolved.checkedIds);
+  assert.deepEqual(extracted.dates, ["20240501", "20240513", "20240519", "20240606"]);
+  assert.equal(extracted.utcHour, 10);
+  assert.equal(extracted.utcMinute, 15);
+
+  // Stale/aborted invocation stops before fetching page 2
+  let current = true;
+  const abortedPages: number[] = [];
+  const abortedRes = await resolveFullSentinel1BatchForGacos({
+    scenes: page0,
+    allMatchingSelected: true,
+    excludedSceneIds: new Set(),
+    batchId: "batch-s1-multipage",
+    batchRevision: 3,
+    totalCount: 6,
+    loadedCount: 2,
+    pageSize: 2,
+    isCurrent: () => current,
+    fetchBatchPage: async (_batchId, _revision, page) => {
+      abortedPages.push(page);
+      current = false;
+      return { total_count: 6, scenes: page1 };
+    },
+  });
+  assert.equal(abortedRes.aborted, true);
+  assert.deepEqual(abortedPages, [1]);
+  assert.deepEqual(abortedRes.scenes, []);
 });

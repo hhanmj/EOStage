@@ -3599,11 +3599,17 @@ export function ManualConditionsPanel({
                               <button
                                 type="button"
                                 data-testid="gacos-import-s1-dates-btn"
+                                disabled={Boolean(gacosSentinel1ImportInfo.importing)}
+                                aria-busy={Boolean(gacosSentinel1ImportInfo.importing)}
                                 onClick={onImportGacosFromSentinel1}
-                                className="w-full h-7 px-2.5 rounded-sp-sm border border-sp-accent/40 bg-sp-accent/10 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 inline-flex items-center justify-between gap-1.5 cursor-pointer"
+                                className="w-full h-7 px-2.5 rounded-sp-sm border border-sp-accent/40 bg-sp-accent/10 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 disabled:opacity-60 disabled:cursor-wait inline-flex items-center justify-between gap-1.5 cursor-pointer"
                               >
                                 <span className="inline-flex items-center gap-1.5 truncate">
-                                  <CalendarDays className="w-3.5 h-3.5 shrink-0" />
+                                  {gacosSentinel1ImportInfo.importing ? (
+                                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                                  ) : (
+                                    <CalendarDays className="w-3.5 h-3.5 shrink-0" />
+                                  )}
                                   <span className="truncate">
                                     {G.importFromResultsBtn
                                       .replace("{source}", gacosSentinel1ImportInfo.sourceLabel)
