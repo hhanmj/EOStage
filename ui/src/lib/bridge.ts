@@ -508,7 +508,7 @@ export type TreeOk = {
   current_region_id: string | null;
 };
 export type Tree = TreeOk | ApiError;
-export type PickResult = { ok: boolean; path: string };
+export type PickResult = { ok: boolean; path: string; paths?: string[]; error?: string; code?: string | null };
 export type ActivityEntry = { ts: string; text: string; kind: string };
 export type ActivityFeed = { ok: true; activities: ActivityEntry[] };
 export type DownloadArchiveItem = {
@@ -3786,6 +3786,13 @@ export async function pickOpenFile(
   return getDesktopShellBridge().dialog.pickOpenFile(title, filters);
 }
 
+export async function pickOpenFiles(
+  title = "",
+  filters: string[] = [],
+): Promise<PickResult> {
+  return getDesktopShellBridge().dialog.pickOpenFiles(title, filters);
+}
+
 export async function pickDirectory(title = ""): Promise<PickResult> {
   return getDesktopShellBridge().dialog.pickDirectory(title);
 }
@@ -4360,6 +4367,17 @@ export async function setRegionAoiFile(path: string): Promise<AoiResult> {
   };
 }
 
+function aoiPreviewFailure(value: Record<string, unknown> | null | undefined, fallback: string): AoiPreviewResult {
+  const error = String(value?.error ?? fallback);
+  const context = typeof value?.context === "string" ? value.context : undefined;
+  return {
+    ok: false,
+    error: context && context !== error ? `${error}：${context}` : error,
+    code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
+    context,
+  };
+}
+
 export async function previewAoiFile(path: string): Promise<AoiPreviewResult> {
   if (isTauriDesktopHost()) {
     const runner = getDesktopShellBridge().application.aoiImport;
@@ -4370,12 +4388,7 @@ export async function previewAoiFile(path: string): Promise<AoiPreviewResult> {
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return {
-      ok: false,
-      error: String(value?.error ?? "ApplicationService 未返回有效 AOI 预览"),
-      code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
-      context: typeof value?.context === "string" ? value.context : undefined,
-    };
+    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
   }
   if (hasBridge()) return api().preview_aoi_file(path);
   if (!path.trim()) return { ok: false, error: "请提供矢量文件路径", code: "AOI001" };
@@ -4427,12 +4440,19 @@ export async function setWorkingAoiGeojsonFeatures(
     if (record.ok !== true) {
       return {
         ok: false,
-        error: String(record.error ?? "AOI 要素归一化失败"),
+        error: typeof record.context === "string" && record.context !== record.error
+          ? `${String(record.error ?? "AOI 要素归一化失败")}：${record.context}`
+          : String(record.error ?? "AOI 要素归一化失败"),
         code: typeof record.code === "string" ? record.code : "AOI_NORMALIZE_INVALID",
       };
     }
-    const normalizedGeojson = (record.geojson ?? record.aoi_geojson ?? geojson) as Json;
-    return setWorkingAoi(normalizedGeojson, displayName, "uploaded_geometry");
+    // `geojson` is still a FeatureCollection here; Store authority accepts
+    // only the normalizer's merged Polygon/MultiPolygon `geometry` field.
+    const normalizedGeometry = record.geometry ?? record.aoi_geojson;
+    if (!normalizedGeometry || typeof normalizedGeometry !== "object") {
+      return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
+    }
+    return setWorkingAoi(normalizedGeometry as Json, displayName, "uploaded_geometry");
   }
 
   return setWorkingAoi(geojson, displayName, "uploaded_geometry");
@@ -4469,12 +4489,7 @@ export async function previewAoiFileContent(fileName: string, text: string): Pro
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return {
-      ok: false,
-      error: String(value?.error ?? "ApplicationService 未返回有效 AOI 预览"),
-      code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
-      context: typeof value?.context === "string" ? value.context : undefined,
-    };
+    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_content;
@@ -4494,12 +4509,7 @@ export async function previewAoiFileBytes(fileName: string, base64Data: string):
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return {
-      ok: false,
-      error: String(value?.error ?? "ApplicationService 未返回有效 AOI 预览"),
-      code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
-      context: typeof value?.context === "string" ? value.context : undefined,
-    };
+    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_bytes;
@@ -10109,12 +10119,7 @@ export async function previewAoiFileBundle(
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return {
-      ok: false,
-      error: String(value?.error ?? "兼容 Worker 未返回有效 AOI Bundle 预览"),
-      code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
-      context: typeof value?.context === "string" ? value.context : undefined,
-    };
+    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI Bundle 预览");
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_bundle;
