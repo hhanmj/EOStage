@@ -1194,7 +1194,47 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
   );
 
   await suite.test(
-    "13. 最终回答后到达的迟到工具步骤仍渲染在最终回答之前",
+    "13. 同文终态去重时保留结论的引用核验元数据",
+    async () => {
+      const events = buildExportTurnEvents(["conclusion", "message"]).map((event) =>
+        event.kind === "conclusion"
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                claims: [
+                  {
+                    statement: "已导出 2 个产物。",
+                    verified: true,
+                    refs: [
+                      {
+                        kind: "batch",
+                        id: "batch-export",
+                        label: "导出批次",
+                        trace_sequence: 6,
+                        response_count: 2,
+                      },
+                    ],
+                  },
+                ],
+              },
+            }
+          : event
+      );
+      installExportEvents(events);
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+
+      await waitFor(() => view.getByTestId("eo-conclusion-card"));
+      assert.equal(view.queryAllByTestId("eo-conclusion-card").length, 1);
+      fireEvent.click(view.getByTestId("btn-turn-citations"));
+      const popover = view.getByTestId("turn-citations-popover");
+      assert.ok(popover.textContent?.includes("已核验（1 条引用）"));
+      assert.ok(popover.textContent?.includes("导出批次"));
+    }
+  );
+
+  await suite.test(
+    "14. 最终回答后到达的迟到工具步骤仍渲染在最终回答之前",
     async () => {
       installExportEvents(buildLateToolExportEvents());
       const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);

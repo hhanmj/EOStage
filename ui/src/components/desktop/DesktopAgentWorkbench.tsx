@@ -3392,7 +3392,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
       // 完成态按事件顺序选择最后一条终态：混合 message/conclusion 终态可能分别到达。
       // 若固定优先 conclusion，后到正文会被误当作中间回复，导致终稿顺序颠倒、
-      // 全部回复模式下重复显示/重复结束控件。运行中仍只把已到达的 conclusion 视作终态，
+      // 全部回复模式下重复显示/重复结束控件。同文终态则保留结论表示，避免丢失 claims、
+      // 引用核验与关联任务等结构化元数据。运行中仍只把已到达的 conclusion 视作终态，
       // 避免流式 assistant message 被提前当作最终回答而脱离工作过程。
       const terminalReplyIndices: number[] = [];
       let activeConclusionIdx = -1;
@@ -3406,9 +3407,26 @@ function saveStoredSessionDraft(key: string, value: string): void {
           if (it.kind === "conclusion") activeConclusionIdx = i;
         }
       }
-      const finalReplyIdx = isTurnActive
+      let finalReplyIdx = isTurnActive
         ? activeConclusionIdx
         : (terminalReplyIndices.at(-1) ?? -1);
+      if (!isTurnActive && finalReplyIdx >= 0) {
+        const selectedFinalText = terminalReplyText(classifiedItems[finalReplyIdx]);
+        if (selectedFinalText !== null) {
+          for (let i = terminalReplyIndices.length - 1; i >= 0; i--) {
+            const candidateIdx = terminalReplyIndices[i];
+            const candidate = classifiedItems[candidateIdx];
+            if (
+              candidate.kind === "conclusion" &&
+              normalizeTerminalReplyText(candidate.text) ===
+                normalizeTerminalReplyText(selectedFinalText)
+            ) {
+              finalReplyIdx = candidateIdx;
+              break;
+            }
+          }
+        }
+      }
       const finalReplyText =
         finalReplyIdx >= 0 ? terminalReplyText(classifiedItems[finalReplyIdx]) : null;
       for (const terminalIdx of terminalReplyIndices) {
@@ -6346,6 +6364,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
                         case "conclusion": {
                           const isLastTerminalForRun = lastTerminalIdxByRunId.get(item.run_id) === idx;
+                          const isSelectedFinalReply =
+                            turnProcessMeta.finalReplyIdxByItemIdx.get(idx) === idx;
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full flex flex-col gap-2 select-text">
                               <AgentConclusionCard
@@ -6368,7 +6388,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   runsWithStandaloneThinkingCard.has(item.run_id) ||
                                   turnProcessMeta.suppressedConclusionIndices.has(idx)
                                 }
-                                usageTotal={isLastTerminalForRun ? (usageTotalByRun.get(item.run_id) ?? null) : null}
+                                usageTotal={
+                                  isLastTerminalForRun || isSelectedFinalReply
+                                    ? (usageTotalByRun.get(item.run_id) ?? null)
+                                    : null
+                                }
                                 batchLabelsById={batchLabelsById}
                                 onSelectBatchRef={(bid) => void handleFocusScenesOnMap({ batchId: bid })}
                               />
