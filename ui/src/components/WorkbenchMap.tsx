@@ -2936,7 +2936,7 @@ export interface WorkbenchMapProps {
   onRemovePinnedPreview?: (sceneId: string) => void;
   /** Invoked when the layer manager clears the DEM / geodata raster overlay. */
   onClearGeodataOverlay?: () => void;
-
+}
 
 /** Newer Zoom-to-Layer request always wins, whether it came from the panel, the parent or the store. */
 export function resolveEffectiveFocusRequest(
