@@ -148,6 +148,7 @@ export const accounts = {
     openSettings: "前往账号设置",
     loggingIn: "登录中…",
     configure: "配置凭据",
+    companionSaveNoAutoDownloadNotice: "提示：保存账号配置后不会自动开始下载；请完成全部所需账号/凭证配置后，返回重新勾选并提交配套下载。",
   },
   gee: {
     channelSummary: "公共 STAC 与 13 个云端科学数据集免账号检索 · 云端按区裁剪下载需配置 Project ID 与凭据",

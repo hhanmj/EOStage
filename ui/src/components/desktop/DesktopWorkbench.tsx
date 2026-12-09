@@ -191,7 +191,11 @@ import {
 import {
   executeCompanionGacosRequest,
   executeStandaloneGacosRequest,
+  extractGacosDatesAndUtcFromScenes,
+  mergeGacosDatesText,
   parseGacosManualDatesList,
+  resolveFullSentinel1BatchForGacos,
+  resolveSelectedSentinel1ScenesForGacos,
   splitGacosDatesIntoBatches,
   type GacosBatchSubmitState,
 } from "@/lib/companionGacosFlow";
@@ -864,6 +868,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const handleCloseSettings = useCallback(() => {
+    try {
+      window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+    } catch {
+      // ignore storage errors
+    }
     setSettingsOpen(false);
     const fallback = lastNonSettingsRouteRef.current || "agent";
     navigate(fallback);
@@ -1798,6 +1807,241 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [gacosBatchStatuses, setGacosBatchStatuses] = useState<Map<number, GacosBatchSubmitState>>(() => new Map());
   const [selectedGacosBatchIndices, setSelectedGacosBatchIndices] = useState<number[] | null>(null);
   const [gacosSubmitting, setGacosSubmitting] = useState(false);
+  const [gacosSentinel1Importing, setGacosSentinel1Importing] = useState(false);
+  const gacosImportInFlightRef = useRef(false);
+  const gacosImportGenerationRef = useRef(0);
+  const [lastSentinel1Snapshot, setLastSentinel1Snapshot] = useState<{
+    resourceId: string;
+    isBurst: boolean;
+    scenes: SceneRow[];
+    checkedSceneIds: string[];
+    batchId: string | null;
+    batchRevision: number | null;
+    totalCount: number;
+    loadedCount: number;
+    allMatchingSelected: boolean;
+    excludedSceneIds: string[];
+  } | null>(null);
+
+  const lastWorkingAoiKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextKey = workingAoi
+      ? `${workingAoi.west},${workingAoi.south},${workingAoi.east},${workingAoi.north}`
+      : "";
+    if (lastWorkingAoiKeyRef.current !== null && lastWorkingAoiKeyRef.current !== nextKey) {
+      gacosImportGenerationRef.current += 1;
+      gacosImportInFlightRef.current = false;
+      setGacosSentinel1Importing(false);
+      setLastSentinel1Snapshot(null);
+    }
+    lastWorkingAoiKeyRef.current = nextKey;
+  }, [workingAoi]);
+
+  useEffect(() => {
+    if (!isSentinel1Resource(activeResourceId)) return;
+    if (scenes.length > 0) {
+      const resolved = resolveSelectedSentinel1ScenesForGacos({
+        scenes,
+        checkedScenesMap: checkedScenesRef.current,
+        checkedSceneIds,
+        allMatchingSelected,
+        excludedSceneIds,
+      });
+      const loadingBatchForResource =
+        loadingBatch && loadingBatch.resourceId === activeResourceId ? loadingBatch : null;
+      const activeView = sourceViews.find((candidate) => candidate.resource_id === activeResourceId) ?? null;
+      const candidateBatchId = loadingBatchForResource?.batchId ?? activeView?.batch_id ?? null;
+      const candidateRevision = loadingBatchForResource ? 0 : (activeView?.revision ?? null);
+      const isDisplayedBatch = Boolean(candidateBatchId && displayedBatchRef.current === candidateBatchId);
+      const totalCount = batchTotalCount ?? activeView?.item_count ?? scenes.length;
+      setLastSentinel1Snapshot({
+        resourceId: activeResourceId,
+        isBurst: activeResourceId === "science.sentinel-1.slc-burst.v1",
+        scenes: resolved.scenes,
+        checkedSceneIds: resolved.checkedIds ?? [],
+        batchId: isDisplayedBatch ? candidateBatchId : null,
+        batchRevision: isDisplayedBatch ? candidateRevision : null,
+        totalCount,
+        loadedCount: scenes.length,
+        allMatchingSelected,
+        excludedSceneIds: Array.from(excludedSceneIds),
+      });
+    } else if (!sourceViewLoading && (!searchProgress || searchProgress.terminal)) {
+      gacosImportGenerationRef.current += 1;
+      gacosImportInFlightRef.current = false;
+      setGacosSentinel1Importing(false);
+      setLastSentinel1Snapshot(null);
+    }
+  }, [
+    activeResourceId,
+    scenes,
+    checkedSceneIds,
+    allMatchingSelected,
+    excludedSceneIds,
+    sourceViewLoading,
+    searchProgress,
+    batchTotalCount,
+    sourceViews,
+    loadingBatch,
+  ]);
+
+  const gacosSentinel1Extracted = useMemo(() => {
+    if (!lastSentinel1Snapshot) return null;
+    const hasUnloadedMatching =
+      lastSentinel1Snapshot.allMatchingSelected &&
+      Boolean(lastSentinel1Snapshot.batchId) &&
+      lastSentinel1Snapshot.batchRevision !== null &&
+      lastSentinel1Snapshot.loadedCount < lastSentinel1Snapshot.totalCount &&
+      lastSentinel1Snapshot.totalCount > lastSentinel1Snapshot.excludedSceneIds.length;
+    if (lastSentinel1Snapshot.scenes.length === 0 && !hasUnloadedMatching) {
+      return null;
+    }
+    const extracted = extractGacosDatesAndUtcFromScenes(
+      lastSentinel1Snapshot.scenes,
+      lastSentinel1Snapshot.checkedSceneIds
+    );
+    if (extracted.dates.length === 0 && !hasUnloadedMatching) return null;
+    return {
+      ...extracted,
+      sourceLabel: lastSentinel1Snapshot.isBurst ? "Sentinel-1 Burst" : "Sentinel-1",
+      hasUnloadedMatching,
+    };
+  }, [lastSentinel1Snapshot]);
+
+  const gacosSentinel1ImportInfo = useMemo(
+    () =>
+      gacosSentinel1Extracted
+        ? {
+            sourceLabel: gacosSentinel1Extracted.sourceLabel,
+            dateCount: gacosSentinel1Extracted.dates.length,
+            usedCheckedOnly: gacosSentinel1Extracted.usedCheckedOnly,
+            importing: gacosSentinel1Importing,
+          }
+        : null,
+    [gacosSentinel1Extracted, gacosSentinel1Importing]
+  );
+
+  const applyExtractedGacosToToolOptions = useCallback(
+    (extracted: { dates: readonly string[]; utcHour: number | null; utcMinute: number | null }) => {
+      if (extracted.dates.length === 0) return;
+      const currentOpts = getWorkbenchToolOptions();
+      const mergedText = mergeGacosDatesText(
+        currentOpts.gacosDatesText || "",
+        extracted.dates
+      );
+      const patch: Partial<WorkbenchToolOptionsSnapshot> = {
+        gacosDatesText: mergedText,
+      };
+      if (extracted.utcHour !== null) {
+        patch.gacosUtcHour = String(extracted.utcHour);
+      }
+      if (extracted.utcMinute !== null) {
+        patch.gacosUtcMinute = String(extracted.utcMinute);
+      }
+      updateWorkbenchToolOptions(patch);
+    },
+    []
+  );
+
+  const runGacosImportFromParams = useCallback(
+    async (params: {
+      scenes: readonly SceneRow[];
+      checkedScenesMap?: ReadonlyMap<string, SceneRow> | null;
+      checkedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+      allMatchingSelected: boolean;
+      excludedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+      batchId: string | null;
+      batchRevision: number | null;
+      totalCount: number;
+      loadedCount: number;
+    }) => {
+      const needsBatchPaging =
+        params.allMatchingSelected &&
+        Boolean(params.batchId) &&
+        params.batchRevision !== null &&
+        params.loadedCount < params.totalCount;
+
+      if (!needsBatchPaging) {
+        const resolved = resolveSelectedSentinel1ScenesForGacos({
+          scenes: params.scenes,
+          checkedScenesMap: params.checkedScenesMap,
+          checkedSceneIds: params.checkedSceneIds,
+          allMatchingSelected: params.allMatchingSelected,
+          excludedSceneIds: params.excludedSceneIds,
+        });
+        const extracted = extractGacosDatesAndUtcFromScenes(
+          resolved.scenes,
+          resolved.checkedIds
+        );
+        applyExtractedGacosToToolOptions(extracted);
+        return;
+      }
+
+      if (gacosImportInFlightRef.current) return;
+      const reqGen = ++gacosImportGenerationRef.current;
+      const isCurrent = () =>
+        isMountedRef.current && gacosImportGenerationRef.current === reqGen;
+
+      gacosImportInFlightRef.current = true;
+      setGacosSentinel1Importing(true);
+      try {
+        const resolved = await resolveFullSentinel1BatchForGacos({
+          scenes: params.scenes,
+          checkedScenesMap: params.checkedScenesMap,
+          checkedSceneIds: params.checkedSceneIds,
+          allMatchingSelected: params.allMatchingSelected,
+          excludedSceneIds: params.excludedSceneIds,
+          batchId: params.batchId,
+          batchRevision: params.batchRevision,
+          totalCount: params.totalCount,
+          loadedCount: params.loadedCount,
+          pageSize: RESULT_PAGE_SIZE,
+          maxResults: SEARCH_RESULT_CEILING,
+          fetchBatchPage: getBatchPage,
+          isCurrent,
+        });
+        if (resolved.aborted || !isCurrent()) return;
+        const extracted = extractGacosDatesAndUtcFromScenes(
+          resolved.scenes,
+          resolved.checkedIds
+        );
+        applyExtractedGacosToToolOptions(extracted);
+      } catch (err) {
+        if (!isCurrent()) return;
+        console.warn("Failed to resolve full Sentinel-1 batch for GACOS import:", err);
+        setTaskOutcomeNotice({
+          tone: "danger",
+          text: translate("mapWorkbench.desktop.loadMoreFailed"),
+        });
+      } finally {
+        if (gacosImportGenerationRef.current === reqGen) {
+          gacosImportInFlightRef.current = false;
+          if (isMountedRef.current) {
+            setGacosSentinel1Importing(false);
+          }
+        }
+      }
+    },
+    [applyExtractedGacosToToolOptions, translate]
+  );
+
+  const handleImportGacosFromSentinel1 = useCallback(() => {
+    if (!lastSentinel1Snapshot) return;
+    if (!gacosSentinel1Extracted) return;
+    if (gacosSentinel1Extracted.dates.length === 0 && !gacosSentinel1Extracted.hasUnloadedMatching) {
+      return;
+    }
+    void runGacosImportFromParams({
+      scenes: lastSentinel1Snapshot.scenes,
+      checkedSceneIds: lastSentinel1Snapshot.checkedSceneIds,
+      allMatchingSelected: lastSentinel1Snapshot.allMatchingSelected,
+      excludedSceneIds: lastSentinel1Snapshot.excludedSceneIds,
+      batchId: lastSentinel1Snapshot.batchId,
+      batchRevision: lastSentinel1Snapshot.batchRevision,
+      totalCount: lastSentinel1Snapshot.totalCount,
+      loadedCount: lastSentinel1Snapshot.loadedCount,
+    });
+  }, [lastSentinel1Snapshot, gacosSentinel1Extracted, runGacosImportFromParams]);
 
   useEffect(() => {
     let lastDates = getWorkbenchToolOptions().gacosDatesText;
@@ -2360,6 +2604,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     }
     beginResultTransition(preserveDownloadConfirmation);
+    setLastSentinel1Snapshot(null);
     setSourceViewLoading(false);
     setCancellingSearch(false);
     sourceViewsRef.current = [];
@@ -7224,6 +7469,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             };
           }
         } else if (isCurrentRequest()) {
+          const isMissingGacosEmail =
+            gacosOutcome.error.includes("GACOS 接收邮箱") ||
+            gacosOutcome.error.includes("GACOS_EMAIL_NOT_CONFIGURED");
+          if (isMissingGacosEmail) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setInlineLoginError({
+              code: "GACOS_EMAIL_NOT_CONFIGURED",
+              message_zh: gacosOutcome.error,
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: "gacos",
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+          }
           setTaskWarning(`主影像下载已创建；GACOS 配套申请未完成：${gacosOutcome.error}`);
         }
       }
@@ -7315,7 +7578,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           && current?.batch_id === batchId && current.revision === revision) {
           setDownloadDrawerOpen(false);
           setPendingRetryAction({ batchId, revision, itemIds: [...itemIds], excludedItemIds: excludedItemIds ? [...excludedItemIds] : undefined, selectionDigest, admissibleCount, outputRoot, concurrency, layout, includePreciseOrbit, includeGacos, scope, generation });
-          setInlineLoginError(typedErr);
+          const isCompanionTriggered = Boolean(includePreciseOrbit || includeGacos);
+          if (isCompanionTriggered) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+          }
+          setInlineLoginError(
+            isCompanionTriggered
+              ? ({ ...typedErr, companion_setup: true } as TypedError & { companion_setup?: boolean })
+              : typedErr
+          );
         }
       } else {
         const resolvedObj =
@@ -11281,11 +11556,44 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           targetScenes.slice(0, 100),
           targetScenes.slice(0, 100).map((s) => s.scene_id),
           sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks
-        ).catch((e) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }));
+        ).catch((e) => ({
+          ok: false as const,
+          error: e instanceof Error ? e.message : (e as { message_zh?: string })?.message_zh || String(e),
+          code: (e as { code?: string })?.code ?? null,
+          needs_account: (e as { needs_account?: AccountId })?.needs_account,
+        }));
         if (orbitRes && orbitRes.ok) {
           notes.push(`精密轨道 (${targetScenes.length} 景)`);
         } else {
-          errors.push(`精密轨道：${(orbitRes as any)?.error || "创建失败"}`);
+          const orbitErrObj = orbitRes as unknown as {
+            needs_account?: AccountId;
+            code?: string | null;
+            error?: string;
+          } | undefined;
+          const inferredAccount =
+            orbitErrObj?.needs_account ??
+            resolveAccountActionFromError(
+              { code: orbitErrObj?.code, message: orbitErrObj?.error },
+              currentResId
+            ).actionAccountId;
+          if (inferredAccount) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setDownloadDrawerOpen(false);
+            setInlineLoginError({
+              code: orbitErrObj?.code || "AUTH_REQUIRED",
+              message_zh: orbitErrObj?.error || "请先配置数据服务账号凭据",
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: inferredAccount,
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+            return;
+          }
+          errors.push(`精密轨道：${orbitErrObj?.error || "创建失败"}`);
         }
       }
       if (wantDem) {
@@ -11320,6 +11628,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (gacosRes.ok) {
           notes.push(`GACOS (${gacosRes.requestGroupCount} 批)`);
         } else {
+          const isMissingGacosEmail =
+            gacosRes.error.includes("GACOS 接收邮箱") ||
+            gacosRes.error.includes("GACOS_EMAIL_NOT_CONFIGURED");
+          if (isMissingGacosEmail) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setDownloadDrawerOpen(false);
+            setInlineLoginError({
+              code: "GACOS_EMAIL_NOT_CONFIGURED",
+              message_zh: gacosRes.error,
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: "gacos",
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+            return;
+          }
           errors.push(`GACOS：${gacosRes.error}`);
         }
       }
@@ -12204,6 +12532,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   .finally(() => setGacosSubmitting(false));
               }}
               gacosSubmitting={gacosSubmitting}
+              gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
+              onImportGacosFromSentinel1={handleImportGacosFromSentinel1}
+              onJumpToGacos={() => {
+                const currentBatch = batchFor(activeResourceId);
+                const currentBatchId =
+                  currentBatch && displayedBatchRef.current === currentBatch.batch_id
+                    ? currentBatch.batch_id
+                    : null;
+                const currentBatchRevision = currentBatchId ? currentBatch!.revision : null;
+                void runGacosImportFromParams({
+                  scenes: scenesRef.current,
+                  checkedScenesMap: new Map(checkedScenesRef.current),
+                  checkedSceneIds: new Set(checkedSceneIds),
+                  allMatchingSelected,
+                  excludedSceneIds: new Set(excludedSceneIds),
+                  batchId: currentBatchId,
+                  batchRevision: currentBatchRevision,
+                  totalCount: effectiveBatchTotalCount,
+                  loadedCount: scenesRef.current.length,
+                });
+                void handleSelectSource("atmospheric.gacos.ztd.v1");
+              }}
               canBatchOpticalAoiClip
               opticalAoiClipDisabledReason={opticalAoiClipDisabledReason}
               onOpenBatchOpticalAoiClip={handleOpenBatchOpticalAoiClip}
@@ -12239,10 +12589,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
               onCloseInlineLogin={() => {
+                try {
+                  window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                } catch {
+                  // ignore storage errors
+                }
                 setInlineLoginError(null);
                 setPendingRetryAction(null);
               }}
               onSuccessInlineLogin={async () => {
+                try {
+                  window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                } catch {
+                  // ignore storage errors
+                }
                 const retry = pendingRetryAction;
                 setPendingRetryAction(null);
                 setInlineLoginError(null);
@@ -12253,7 +12613,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   await executeDownloadTask(retry);
                 }
               }}
-              onOpenSettings={() => {
+              onOpenSettings={(accountId) => {
+                const fromCompanion = Boolean(
+                  (inlineLoginError as (TypedError & { companion_setup?: boolean }) | null)
+                    ?.companion_setup
+                );
+                try {
+                  if (fromCompanion) {
+                    window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+                  } else {
+                    window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                  }
+                } catch {
+                  // ignore storage errors
+                }
+                if (accountId) {
+                  dispatchPendingAccountCardFocus(accountId);
+                }
                 setInlineLoginError(null);
                 setPendingRetryAction(null);
                 setSettingsCategory("auth");
@@ -12506,6 +12882,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onOutputRootChange={setDownloadTargetOutputDir}
           onCancel={() => setDownloadConfirmationDraft(null)}
           onOpenAccountSettings={(accountId) => {
+            if (
+              downloadConfirmationDraft?.acquisition.frozenParameters?.download_orbit === true ||
+              downloadConfirmationDraft?.acquisition.frozenParameters?.request_gacos === true
+            ) {
+              try {
+                window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+              } catch {
+                // ignore storage errors
+              }
+            }
             dispatchPendingAccountCardFocus(accountId);
             setDownloadConfirmationDraft(null);
             setSettingsCategory("auth");

@@ -239,6 +239,384 @@ export interface ExecuteStandaloneGacosParams {
   onBatchStatusChange?: (batchIndex: number, state: GacosBatchSubmitState) => void;
 }
 
+export interface ExtractedGacosScenesInfo {
+  dates: string[];
+  utcHour: number | null;
+  utcMinute: number | null;
+  usedCheckedOnly: boolean;
+  sceneCount: number;
+}
+
+function applyUtcOffset(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  sign: string | undefined,
+  offHourStr: string | undefined,
+  offMinStr: string | undefined
+): { date: string; hour: number; minute: number } | null {
+  const offsetSign = sign === "-" ? -1 : 1;
+  const offsetMinutes =
+    sign && offHourStr
+      ? offsetSign * (Number(offHourStr) * 60 + Number(offMinStr || "0"))
+      : 0;
+  const utcMs =
+    Date.UTC(year, month - 1, day, hour, minute, second) - offsetMinutes * 60_000;
+  const dt = new Date(utcMs);
+  if (Number.isNaN(dt.getTime())) return null;
+  const utcCompact =
+    String(dt.getUTCFullYear()).padStart(4, "0") +
+    String(dt.getUTCMonth() + 1).padStart(2, "0") +
+    String(dt.getUTCDate()).padStart(2, "0");
+  if (!isValidCalendarYyyymmdd(utcCompact)) return null;
+  return {
+    date: utcCompact,
+    hour: dt.getUTCHours(),
+    minute: dt.getUTCMinutes(),
+  };
+}
+
+function parseUtcDateAndTimeFromScene(scene: SceneRow): {
+  date: string | null;
+  hour: number | null;
+  minute: number | null;
+} {
+  const meta = (scene.native_metadata ?? {}) as Record<string, unknown>;
+  const rawCandidates = [
+    scene.acquisition_datetime,
+    (scene as unknown as { acquisition_date?: string }).acquisition_date,
+    (scene as unknown as { start_time?: string }).start_time,
+    typeof meta.startTime === "string" ? meta.startTime : undefined,
+    typeof meta.acquisition_datetime === "string" ? meta.acquisition_datetime : undefined,
+  ];
+
+  let date: string | null = null;
+  let hour: number | null = null;
+  let minute: number | null = null;
+
+  for (const raw of rawCandidates) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    // 1. Compact ISO timestamp: YYYYMMDDTHHMMSS(Z|[+-]HH:?MM)?
+    const compactIsoMatch = trimmed.match(
+      /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):?(\d{2})?)?$/i
+    );
+    if (compactIsoMatch) {
+      const y = Number(compactIsoMatch[1]);
+      const mo = Number(compactIsoMatch[2]);
+      const da = Number(compactIsoMatch[3]);
+      const h = Number(compactIsoMatch[4]);
+      const mi = Number(compactIsoMatch[5]);
+      const se = Number(compactIsoMatch[6]);
+      if (isValidCalendarYyyymmdd(`${compactIsoMatch[1]}${compactIsoMatch[2]}${compactIsoMatch[3]}`) && h <= 23 && mi <= 59 && se <= 59) {
+        const resolved = applyUtcOffset(y, mo, da, h, mi, se, compactIsoMatch[7], compactIsoMatch[8], compactIsoMatch[9]);
+        if (resolved) {
+          date = resolved.date;
+          hour = resolved.hour;
+          minute = resolved.minute;
+          break;
+        }
+      }
+    }
+
+    // 2. Extended ISO timestamp: YYYY-MM-DD([T ]HH:MM(:SS(.sss)?)?(Z|[+-]HH(:?MM)?)?)?
+    const isoTimeMatch = trimmed.match(
+      /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|([+-])(\d{2}):?(\d{2})?)?)?$/i
+    );
+    if (isoTimeMatch) {
+      const compact = `${isoTimeMatch[1]}${isoTimeMatch[2]}${isoTimeMatch[3]}`;
+      if (isValidCalendarYyyymmdd(compact)) {
+        if (isoTimeMatch[4] !== undefined && isoTimeMatch[5] !== undefined) {
+          const y = Number(isoTimeMatch[1]);
+          const mo = Number(isoTimeMatch[2]);
+          const da = Number(isoTimeMatch[3]);
+          const h = Number(isoTimeMatch[4]);
+          const mi = Number(isoTimeMatch[5]);
+          const se = isoTimeMatch[6] !== undefined ? Number(isoTimeMatch[6]) : 0;
+          if (h <= 23 && mi <= 59 && se <= 59) {
+            const resolved = applyUtcOffset(y, mo, da, h, mi, se, isoTimeMatch[7], isoTimeMatch[8], isoTimeMatch[9]);
+            if (resolved) {
+              date = resolved.date;
+              hour = resolved.hour;
+              minute = resolved.minute;
+              break;
+            }
+          }
+        }
+        date = compact;
+        break;
+      }
+    }
+
+    // 3. Pure 8-digit compact date: YYYYMMDD
+    if (/^\d{8}$/.test(trimmed) && isValidCalendarYyyymmdd(trimmed)) {
+      date = trimmed;
+      break;
+    }
+  }
+
+  // Fallback to Sentinel-1 / Burst filename timestamp (YYYYMMDDTHHMMSS)
+  if (!date || hour === null || minute === null) {
+    const idCandidates = [
+      scene.scene_id,
+      (scene as unknown as { product_name?: string }).product_name,
+      scene.file_name,
+      typeof meta.scene_id === "string" ? meta.scene_id : undefined,
+    ];
+    for (const idRaw of idCandidates) {
+      if (typeof idRaw !== "string") continue;
+      const m = idRaw.match(/(\d{8})T(\d{2})(\d{2})\d{2}/);
+      if (m && isValidCalendarYyyymmdd(m[1])) {
+        if (!date) date = m[1];
+        if (hour === null || minute === null) {
+          const h = Number(m[2]);
+          const min = Number(m[3]);
+          if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+            hour = h;
+            minute = min;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return { date, hour, minute };
+}
+
+/**
+ * 从 Sentinel-1 / Sentinel-1 Burst 检索结果中提取去重排序的 YYYYMMDD 日期列表与典型 UTC 过境时刻。
+ * 若有已勾选影像则优先使用已勾选影像；否则使用当前批次全部已加载影像。
+ */
+export function extractGacosDatesAndUtcFromScenes(
+  scenes: readonly SceneRow[],
+  checkedSceneIds?: ReadonlySet<string> | readonly string[] | null
+): ExtractedGacosScenesInfo {
+  const checkedSet =
+    checkedSceneIds instanceof Set
+      ? checkedSceneIds
+      : Array.isArray(checkedSceneIds)
+        ? new Set(checkedSceneIds)
+        : null;
+
+  const checkedScenes =
+    checkedSet && checkedSet.size > 0
+      ? scenes.filter((s) => checkedSet.has(s.scene_id))
+      : [];
+  const usedCheckedOnly = checkedScenes.length > 0;
+  const targetScenes = usedCheckedOnly ? checkedScenes : scenes;
+
+  const dateSet = new Set<string>();
+  const minutesOfDay: number[] = [];
+
+  for (const scene of targetScenes) {
+    const { date, hour, minute } = parseUtcDateAndTimeFromScene(scene);
+    if (date) {
+      dateSet.add(date);
+    }
+    if (hour !== null && minute !== null) {
+      minutesOfDay.push(hour * 60 + minute);
+    }
+  }
+
+  const dates = Array.from(dateSet).sort();
+  let utcHour: number | null = null;
+  let utcMinute: number | null = null;
+  if (minutesOfDay.length > 0) {
+    const sortedMinutes = [...minutesOfDay].sort((a, b) => a - b);
+    const medianTotal = sortedMinutes[Math.floor((sortedMinutes.length - 1) / 2)]!;
+    utcHour = Math.floor(medianTotal / 60);
+    utcMinute = medianTotal % 60;
+  }
+
+  return {
+    dates,
+    utcHour,
+    utcMinute,
+    usedCheckedOnly,
+    sceneCount: targetScenes.length,
+  };
+}
+
+/**
+ * 结合当前页、跨页勾选缓存（checkedScenesMap）以及全选排除状态（allMatchingSelected / excludedSceneIds），
+ * 构造用于 GACOS 导入的真实候选景列表与优先勾选 ID 列表。
+ */
+export function resolveSelectedSentinel1ScenesForGacos(params: {
+  scenes: readonly SceneRow[];
+  checkedScenesMap?: ReadonlyMap<string, SceneRow> | null;
+  checkedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+  allMatchingSelected?: boolean;
+  excludedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+}): { scenes: SceneRow[]; checkedIds: string[] | null } {
+  const dedup = new Map<string, SceneRow>();
+  for (const s of params.scenes) {
+    dedup.set(s.scene_id, s);
+  }
+  if (params.checkedScenesMap) {
+    for (const s of params.checkedScenesMap.values()) {
+      if (!dedup.has(s.scene_id)) {
+        dedup.set(s.scene_id, s);
+      }
+    }
+  }
+  const allScenes = Array.from(dedup.values());
+
+  if (params.allMatchingSelected) {
+    const excludedSet = toStringSet(params.excludedSceneIds);
+    const activeMatching = allScenes.filter((s) => !isSceneExcluded(s, excludedSet));
+    return {
+      scenes: activeMatching,
+      checkedIds: null,
+    };
+  }
+
+  const checkedList =
+    params.checkedSceneIds instanceof Set
+      ? Array.from(params.checkedSceneIds)
+      : Array.isArray(params.checkedSceneIds)
+        ? [...params.checkedSceneIds]
+        : [];
+  return {
+    scenes: allScenes,
+    checkedIds: checkedList.length > 0 ? checkedList : null,
+  };
+}
+
+function toStringSet(ids?: ReadonlySet<string> | readonly string[] | null): Set<string> {
+  if (ids instanceof Set) return new Set(ids);
+  if (Array.isArray(ids)) return new Set(ids);
+  return new Set<string>();
+}
+
+function isSceneExcluded(scene: SceneRow, excludedSet: ReadonlySet<string>): boolean {
+  if (excludedSet.size === 0) return false;
+  if (excludedSet.has(scene.scene_id)) return true;
+  if (scene.product_key && excludedSet.has(scene.product_key)) return true;
+  return false;
+}
+
+export interface GacosBatchPageLike {
+  total_count: number;
+  scenes: readonly SceneRow[];
+}
+
+export interface ResolveFullSentinel1BatchForGacosParams {
+  scenes: readonly SceneRow[];
+  checkedScenesMap?: ReadonlyMap<string, SceneRow> | null;
+  checkedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+  allMatchingSelected?: boolean;
+  excludedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+  batchId?: string | null;
+  batchRevision?: number | null;
+  totalCount?: number | null;
+  loadedCount?: number | null;
+  pageSize?: number;
+  maxResults?: number;
+  fetchBatchPage?: (
+    batchId: string,
+    revision: number,
+    page: number,
+    pageSize: number
+  ) => Promise<GacosBatchPageLike>;
+  isCurrent?: () => boolean;
+}
+
+/**
+ * 在「全选全部匹配结果（allMatchingSelected）」且存在未加载分页时，
+ * 按冻结批次逐页拉取完整候选景并应用排除列表，确保 GACOS 导入不遗漏未翻页日期。
+ */
+export async function resolveFullSentinel1BatchForGacos(
+  params: ResolveFullSentinel1BatchForGacosParams
+): Promise<{ scenes: SceneRow[]; checkedIds: string[] | null; aborted: boolean }> {
+  if (params.isCurrent && !params.isCurrent()) {
+    return { scenes: [], checkedIds: null, aborted: true };
+  }
+
+  const loadedCount = params.loadedCount ?? params.scenes.length;
+  const totalCount = params.totalCount ?? loadedCount;
+  const canFetchUnloadedPages =
+    Boolean(params.allMatchingSelected) &&
+    Boolean(params.batchId) &&
+    params.batchRevision !== null &&
+    params.batchRevision !== undefined &&
+    Boolean(params.fetchBatchPage) &&
+    loadedCount < totalCount;
+
+  if (!canFetchUnloadedPages) {
+    const syncResolved = resolveSelectedSentinel1ScenesForGacos(params);
+    return { ...syncResolved, aborted: false };
+  }
+
+  const dedup = new Map<string, SceneRow>();
+  for (const s of params.scenes) {
+    dedup.set(s.scene_id, s);
+  }
+  if (params.checkedScenesMap) {
+    for (const s of params.checkedScenesMap.values()) {
+      if (!dedup.has(s.scene_id)) {
+        dedup.set(s.scene_id, s);
+      }
+    }
+  }
+
+  const pageSize = Math.max(1, params.pageSize ?? 250);
+  const maxResults = Math.max(1, params.maxResults ?? 10_000);
+  const batchId = params.batchId!;
+  const revision = params.batchRevision!;
+  const fetchPage = params.fetchBatchPage!;
+  const targetLimit = Math.min(totalCount, maxResults);
+
+  let nextOffset = Math.floor(Math.max(0, loadedCount) / pageSize) * pageSize;
+  while (nextOffset < targetLimit) {
+    if (params.isCurrent && !params.isCurrent()) {
+      return { scenes: [], checkedIds: null, aborted: true };
+    }
+    const pageIndex = Math.floor(nextOffset / pageSize);
+    const page = await fetchPage(batchId, revision, pageIndex, pageSize);
+    if (params.isCurrent && !params.isCurrent()) {
+      return { scenes: [], checkedIds: null, aborted: true };
+    }
+    for (const s of page.scenes) {
+      if (!dedup.has(s.scene_id)) {
+        dedup.set(s.scene_id, s);
+      }
+    }
+    if (page.scenes.length === 0) break;
+    const pageEnd = pageIndex * pageSize + page.scenes.length;
+    const cap = Math.min(page.total_count, maxResults);
+    if (pageEnd >= cap || page.scenes.length < pageSize) break;
+    nextOffset = pageEnd;
+  }
+
+  const excludedSet = toStringSet(params.excludedSceneIds);
+  const activeMatching = Array.from(dedup.values()).filter(
+    (s) => !isSceneExcluded(s, excludedSet)
+  );
+  return {
+    scenes: activeMatching,
+    checkedIds: null,
+    aborted: false,
+  };
+}
+
+/**
+ * 将导入的 YYYYMMDD 日期列表与现有文本框内容去重合并（按日期升序排列）
+ */
+export function mergeGacosDatesText(
+  existingText: string,
+  importedDates: readonly string[]
+): string {
+  const existingValid = parseGacosManualDatesList(existingText || "").validDates;
+  const validImported = importedDates.filter((d) => isValidCalendarYyyymmdd(d));
+  return Array.from(new Set([...existingValid, ...validImported])).sort().join("\n");
+}
+
 export function splitGacosDatesIntoBatches(
   validDates: readonly string[],
   batchSize = 20
@@ -387,37 +765,19 @@ export async function executeStandaloneGacosRequest(
     }
   }
 
-  let dates: string[] = [];
-  if (params.manualDatesText !== undefined && params.manualDatesText !== null) {
-    const parsed = parseGacosManualDatesList(params.manualDatesText);
-    if (parsed.invalidTokens.length > 0) {
-      return {
-        ok: false,
-        error: `GACOS 日期格式错误：${parsed.invalidTokens.slice(0, 3).join(", ")} 须为 8 位有效公历日期 YYYYMMDD（如 20260501）`,
-      };
-    }
-    dates = parsed.validDates;
-    if (dates.length === 0) {
-      return {
-        ok: false,
-        error: "请至少填写一个 8 位影像日期 (YYYYMMDD)，再提交 GACOS 申请",
-      };
-    }
-  } else {
-    dates = Array.from(
-      new Set(
-        [
-          normalizeCompactGacosDate(params.startDate),
-          normalizeCompactGacosDate(params.endDate),
-        ].filter((d): d is string => Boolean(d))
-      )
-    );
-    if (dates.length === 0) {
-      return {
-        ok: false,
-        error: "请至少填写一个 8 位影像日期 (YYYYMMDD)",
-      };
-    }
+  const parsed = parseGacosManualDatesList(params.manualDatesText ?? "");
+  if (parsed.invalidTokens.length > 0) {
+    return {
+      ok: false,
+      error: `GACOS 日期格式错误：${parsed.invalidTokens.slice(0, 3).join(", ")} 须为 8 位有效公历日期 YYYYMMDD（如 20260501）`,
+    };
+  }
+  const dates = parsed.validDates;
+  if (dates.length === 0) {
+    return {
+      ok: false,
+      error: "请至少填写一个 8 位影像日期 (YYYYMMDD)，再提交 GACOS 申请",
+    };
   }
 
   const slot = parseSingleGacosUtcTime(params.utcHour, params.utcMinute, params.utcTime);

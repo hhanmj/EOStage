@@ -150,6 +150,7 @@ export const accounts: Messages["accounts"] = {
     openSettings: "Open account settings",
     loggingIn: "Logging in…",
     configure: "Configure credentials",
+    companionSaveNoAutoDownloadNotice: "Note: Saving credentials will not start the download automatically. After configuring all required accounts, return and re-select your companion download.",
   },
   gee: {
     channelSummary: "Account-free public STAC catalog & 13 curated datasets search · Official region clipping & download requires Project ID and credentials",

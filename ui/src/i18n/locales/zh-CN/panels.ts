@@ -401,6 +401,7 @@ layerManagerGeodataMosaic: "瓦片拼接成果",
     companionButtonText: "配套下载",
     companionButtonTextSingle: "配套：{name}",
     companionButtonTextMultiple: "配套：{count} 项",
+    jumpToGacos: "前往 GACOS 批量申请",
   },
   toolsPanel: {
     dataTab: "数据",

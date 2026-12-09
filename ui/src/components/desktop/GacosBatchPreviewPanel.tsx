@@ -10,6 +10,8 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/i18n";
+import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 import { getCredentialStatus, type Bbox } from "@/lib/bridge";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
 import {
@@ -23,6 +25,13 @@ import {
   type WorkbenchToolOptionsSnapshot,
 } from "./ManualConditionsPanel";
 
+export interface GacosSentinel1ImportInfo {
+  sourceLabel: string;
+  dateCount: number;
+  usedCheckedOnly: boolean;
+  importing?: boolean;
+}
+
 export interface GacosBatchPreviewPanelProps {
   workingAoi: Bbox | null;
   aoiLabel?: string;
@@ -35,18 +44,15 @@ export interface GacosBatchPreviewPanelProps {
   onSelectAllBatches?: (totalBatches: number) => void;
   onRetryBatch?: (batchIndex: number, dates: readonly string[]) => void;
   submitting?: boolean;
-}
-
-function compactDate(raw?: string | null): string | null {
-  const digits = (raw ?? "").replace(/[^0-9]/g, "");
-  return /^\d{8}$/.test(digits) ? digits : null;
+  sentinel1ImportInfo?: GacosSentinel1ImportInfo | null;
+  onImportFromSentinel1?: () => void;
 }
 
 export function GacosBatchPreviewPanel({
   workingAoi,
   aoiLabel,
-  startDate,
-  endDate,
+  startDate: _startDate,
+  endDate: _endDate,
   gacosEmail,
   batchStatuses,
   selectedBatchIndices,
@@ -54,7 +60,11 @@ export function GacosBatchPreviewPanel({
   onSelectAllBatches,
   onRetryBatch,
   submitting = false,
+  sentinel1ImportInfo,
+  onImportFromSentinel1,
 }: GacosBatchPreviewPanelProps) {
+  const { locale } = useI18n();
+  const G = WORKBENCH_LOCALE_TEXT[locale].gacos;
   const [toolOptions, setToolOptions] = useState<WorkbenchToolOptionsSnapshot>(() =>
     getWorkbenchToolOptions()
   );
@@ -109,14 +119,11 @@ export function GacosBatchPreviewPanel({
 
   const parsedDates = useMemo(() => {
     const raw = (toolOptions.gacosDatesText || "").trim();
-    if (raw) {
-      return parseGacosManualDatesList(raw);
+    if (!raw) {
+      return { validDates: [] as string[], invalidTokens: [] as string[] };
     }
-    const fallback = Array.from(
-      new Set([compactDate(startDate), compactDate(endDate)].filter((d): d is string => Boolean(d)))
-    );
-    return { validDates: fallback, invalidTokens: [] as string[] };
-  }, [toolOptions.gacosDatesText, startDate, endDate]);
+    return parseGacosManualDatesList(raw);
+  }, [toolOptions.gacosDatesText]);
 
   const batches = useMemo(
     () => splitGacosDatesIntoBatches(parsedDates.validDates, 20),
@@ -167,7 +174,7 @@ export function GacosBatchPreviewPanel({
           >
             {batches.length > 0
               ? `共 ${batches.length} 批 · ${parsedDates.validDates.length} 个日期`
-              : "暂未添加有效日期"}
+              : G.zeroBatchBadge}
           </span>
         </div>
 
@@ -255,12 +262,40 @@ export function GacosBatchPreviewPanel({
 
       {/* Batch Cards */}
       {batches.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-sp-line bg-sp-surface-muted/50 px-4 py-8 text-center text-xs text-sp-text-muted space-y-1.5">
+        <div
+          data-testid="gacos-batch-empty-state"
+          className="rounded-xl border border-dashed border-sp-line bg-sp-surface-muted/50 px-4 py-8 text-center text-xs text-sp-text-muted space-y-2.5"
+        >
           <CalendarDays className="h-7 w-7 mx-auto text-sp-text-muted/80" />
           <p className="m-0 font-medium text-sp-text-secondary">
-            在左侧输入 8 位日期或扫描本地 SLC 目录后，此处将自动拆批预览
+            {G.emptyPreviewTitle}
           </p>
-          <p className="m-0">单批最多包含 20 个日期，支持逐批勾选与单批重试</p>
+          <p className="m-0 max-w-md mx-auto leading-relaxed">
+            {G.emptyPreviewDesc}
+          </p>
+          {sentinel1ImportInfo && sentinel1ImportInfo.dateCount > 0 && onImportFromSentinel1 && (
+            <div className="pt-1 flex justify-center">
+              <button
+                type="button"
+                data-testid="gacos-empty-import-s1-btn"
+                disabled={Boolean(sentinel1ImportInfo.importing)}
+                aria-busy={Boolean(sentinel1ImportInfo.importing)}
+                onClick={onImportFromSentinel1}
+                className="eo-tactile-secondary inline-flex items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+              >
+                {sentinel1ImportInfo.importing ? (
+                  <Loader2 className="h-3.5 w-3.5 text-sp-accent shrink-0 animate-spin" />
+                ) : (
+                  <CalendarDays className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+                )}
+                <span>
+                  {G.importFromResultsBtn
+                    .replace("{source}", sentinel1ImportInfo.sourceLabel)
+                    .replace("{count}", String(sentinel1ImportInfo.dateCount))}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-2.5">
