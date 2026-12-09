@@ -482,12 +482,14 @@ class ModeQualityHdf5Tests(unittest.TestCase):
                 Path(report["velocity_h5_path"]),
             )
             self.assertEqual(reused, verdict)
-            fake_matplotlib = types.ModuleType("matplotlib")
-            fake_matplotlib.use = lambda _backend: None
-            fake_pyplot = types.ModuleType("matplotlib.pyplot")
-            fake_pyplot.imsave = lambda path, _rgba: Path(path).write_bytes(b"png")
-            fake_matplotlib.pyplot = fake_pyplot
-            with mock.patch.dict(sys.modules, {"matplotlib": fake_matplotlib, "matplotlib.pyplot": fake_pyplot}), mock.patch.object(
+            import matplotlib
+            import matplotlib.pyplot as plt
+
+            with mock.patch.object(matplotlib, "use"), mock.patch.object(
+                plt,
+                "imsave",
+                side_effect=lambda path, _rgba: Path(path).write_bytes(b"png"),
+            ), mock.patch.object(
                 WORKER,
                 "render_velocity_rgba",
                 return_value=np.zeros((1, 1, 4), dtype=np.uint8),
@@ -586,6 +588,20 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         mask[2937:3018, 1242:1323] = 1
         with h5py.File(self.signal_mask, "w") as f:
             f.create_dataset("mask", data=mask)
+        self.no_timeseries = Path(self.temp.name) / "no_timeseries.h5"
+        self.no_velocity = Path(self.temp.name) / "no_velocity.h5"
+        external_link_h5(
+            self.NO / "timeseries_SET_ramp_demErr.h5",
+            self.no_timeseries,
+            keep_tropo_attr=True,
+            tropo_attr="no",
+        )
+        external_link_h5(
+            self.NO / "velocity.h5",
+            self.no_velocity,
+            keep_tropo_attr=True,
+            tropo_attr="no",
+        )
         self.height_timeseries = Path(self.temp.name) / "height_timeseries.h5"
         self.height_velocity = Path(self.temp.name) / "height_velocity.h5"
         external_link_h5(
@@ -605,8 +621,8 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         self.temp.cleanup()
 
     def cfg(self, corrected_mode: str) -> dict[str, str]:
-        no_ts = str(self.NO / "timeseries_SET_ramp_demErr.h5")
-        no_vel = str(self.NO / "velocity.h5")
+        no_ts = str(self.no_timeseries)
+        no_vel = str(self.no_velocity)
         return {
             "base_mode": "no",
             "corrected_mode": corrected_mode,
@@ -645,8 +661,8 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         (mintpy_dir / "derived").mkdir()
         (mintpy_dir / ".eostage_pipeline_tropo").write_text("no", encoding="utf-8")
         links = {
-            "timeseries_SET_ramp_demErr.h5": self.NO / "timeseries_SET_ramp_demErr.h5",
-            "velocity.h5": self.NO / "velocity.h5",
+            "timeseries_SET_ramp_demErr.h5": self.no_timeseries,
+            "velocity.h5": self.no_velocity,
             "temporalCoherence.h5": self.NO / "temporalCoherence.h5",
             "maskTempCoh.h5": self.NO / "maskTempCoh.h5",
             "inputs/geometryGeo.h5": self.NO / "inputs" / "geometryGeo.h5",
@@ -692,8 +708,8 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         (mintpy_dir / "derived").mkdir()
         (mintpy_dir / ".eostage_pipeline_tropo").write_text("no", encoding="utf-8")
         links = {
-            "timeseries_SET_ramp_demErr.h5": self.NO / "timeseries_SET_ramp_demErr.h5",
-            "velocity.h5": self.NO / "velocity.h5",
+            "timeseries_SET_ramp_demErr.h5": self.no_timeseries,
+            "velocity.h5": self.no_velocity,
             "temporalCoherence.h5": self.NO / "temporalCoherence.h5",
             "maskTempCoh.h5": self.NO / "maskTempCoh.h5",
             "inputs/geometryGeo.h5": self.NO / "inputs" / "geometryGeo.h5",
@@ -732,8 +748,8 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         (mintpy_dir / "derived").mkdir()
         (mintpy_dir / ".eostage_pipeline_tropo").write_text("no", encoding="utf-8")
         links = {
-            "timeseries_SET_ramp_demErr.h5": self.NO / "timeseries_SET_ramp_demErr.h5",
-            "velocity.h5": self.NO / "velocity.h5",
+            "timeseries_SET_ramp_demErr.h5": self.no_timeseries,
+            "velocity.h5": self.no_velocity,
             "temporalCoherence.h5": self.NO / "temporalCoherence.h5",
             "maskTempCoh.h5": self.NO / "maskTempCoh.h5",
             "inputs/geometryGeo.h5": self.NO / "inputs" / "geometryGeo.h5",

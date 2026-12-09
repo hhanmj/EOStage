@@ -2213,6 +2213,7 @@ fn clear_canonical_mode_quality(mintpy_dir: &Path) -> Result<(), ShellError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn persist_mode_quality_verdict(
     mintpy_dir: &Path,
     verdict: &InsarModeQualityVerdict,
@@ -3497,6 +3498,15 @@ mod tests {
         dir
     }
 
+    fn insar_test_python() -> PathBuf {
+        if let Some(path) =
+            std::env::var_os("EOSTAGE_INSAR_PYTHON").filter(|value| !value.is_empty())
+        {
+            return PathBuf::from(path);
+        }
+        PathBuf::from("python3")
+    }
+
     #[test]
     fn portable_stage_fingerprint_survives_directory_move_and_invalidates_param_change() {
         let pairs = vec![
@@ -3720,7 +3730,7 @@ mod tests {
         let ws = temp_test_dir("quality_hash_parity");
         let input = ws.join("verdict.json");
         fs::write(&input, serde_json::to_vec(&verdict).unwrap()).unwrap();
-        let output = Command::new("python3")
+        let output = Command::new(insar_test_python())
             .arg("-c")
             .arg(
                 r#"import hashlib, json, sys
@@ -4128,6 +4138,8 @@ import tempfile
 import types
 from pathlib import Path
 
+import h5py
+
 calls: list[str] = []
 corrected_files = {
     "pyaps": "timeseries_ERA5.h5",
@@ -4136,15 +4148,19 @@ corrected_files = {
     "height_correlation": "timeseries_tropHgt.h5",
 }
 
+def write_h5(path, value):
+    with h5py.File(path, "w") as f:
+        f.create_dataset("value", data=value.encode())
+
 def fake_main(args):
     step = args[-1]
     calls.append(step)
     mintpy_dir = Path.cwd()
     if step == "invert_network":
-        (mintpy_dir / "timeseries.h5").write_bytes(b"raw")
+        write_h5(mintpy_dir / "timeseries.h5", "raw")
     elif step == "correct_troposphere":
         method = (mintpy_dir / "smallbaselineApp.cfg").read_text().split("=", 1)[1].strip()
-        (mintpy_dir / corrected_files[method]).write_bytes(("corrected:" + method).encode())
+        write_h5(mintpy_dir / corrected_files[method], "corrected:" + method)
 
 mintpy = types.ModuleType("mintpy")
 cli = types.ModuleType("mintpy.cli")
@@ -4168,15 +4184,17 @@ for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
             module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
             expected_calls = ["invert_network"] if method == "no" else ["invert_network", "correct_troposphere"]
             assert calls == expected_calls, (method, calls)
-            expected = b"raw" if method == "no" else ("corrected:" + method).encode()
-            assert (mintpy_dir / "timeseries_base.h5").read_bytes() == expected
+            expected = "raw" if method == "no" else "corrected:" + method
+            with h5py.File(mintpy_dir / "timeseries_base.h5", "r") as f:
+                assert f["value"][()].decode() == expected
+                assert f.attrs["EOSTAGE_TROPO"] == method
             assert (mintpy_dir / ".eostage_pipeline_tropo").read_text() == method
         finally:
             os.chdir(original_cwd)
 "#,
         )
         .unwrap();
-        let output = Command::new("python3")
+        let output = Command::new(insar_test_python())
             .arg(&runner_path)
             .arg(&worker_path)
             .output()
