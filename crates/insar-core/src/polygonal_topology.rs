@@ -102,17 +102,19 @@ pub fn unioned_authoritative_polygonal_geojson(
     value: &Map<String, Value>,
 ) -> Option<ValidatedAuthoritativePolygonalGeometry> {
     let serialized = serde_json::to_vec(&Value::Object(value.clone())).ok()?;
-    if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
+    if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES
+        || !raw_polygonal_rings_are_closed(value)
+    {
         return None;
     }
     let mut polygons = parse_polygonal(value)?.0.into_iter();
     let first = polygons.next()?;
-    if !valid_polygon(&first) {
+    if !valid_authoritative_union_component(&first) {
         return None;
     }
     let mut geometry = MultiPolygon(vec![first]);
     for polygon in polygons {
-        if !valid_polygon(&polygon) {
+        if !valid_authoritative_union_component(&polygon) {
             return None;
         }
         let next = MultiPolygon(vec![polygon]);
@@ -137,6 +139,27 @@ pub fn unioned_authoritative_polygonal_geojson(
         geometry,
         geojson,
         bbox,
+    })
+}
+
+fn raw_polygonal_rings_are_closed(value: &Map<String, Value>) -> bool {
+    let Some(coordinates) = value.get("coordinates").and_then(Value::as_array) else {
+        return false;
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("Polygon") => coordinates.iter().all(raw_ring_is_closed),
+        Some("MultiPolygon") => coordinates.iter().all(|polygon| {
+            polygon
+                .as_array()
+                .is_some_and(|rings| rings.iter().all(raw_ring_is_closed))
+        }),
+        _ => false,
+    }
+}
+
+fn raw_ring_is_closed(ring: &Value) -> bool {
+    ring.as_array().is_some_and(|coordinates| {
+        coordinates.len() >= 4 && coordinates.first() == coordinates.last()
     })
 }
 
@@ -340,23 +363,81 @@ fn parse_polygonal(value: &Map<String, Value>) -> Option<MultiPolygon<f64>> {
     }
 }
 
-fn structurally_valid_authoritative_geometry(geometry: &MultiPolygon<f64>) -> bool {
-    !geometry.0.is_empty()
-        && geometry.0.iter().all(|polygon| {
-            std::iter::once(polygon.exterior())
-                .chain(polygon.interiors().iter())
-                .all(|ring| {
-                    ring.0.len() >= 4
-                        && ring.0.first() == ring.0.last()
-                        && ring.0.windows(2).all(|edge| edge[0] != edge[1])
-                        && ring.0.iter().all(|coord| {
-                            coord.x.is_finite()
-                                && coord.y.is_finite()
-                                && (-180.0..=180.0).contains(&coord.x)
-                                && (-90.0..=90.0).contains(&coord.y)
-                        })
+fn structurally_valid_authoritative_polygon(polygon: &Polygon<f64>) -> bool {
+    std::iter::once(polygon.exterior())
+        .chain(polygon.interiors().iter())
+        .all(|ring| {
+            ring.0.len() >= 4
+                && ring.0.first() == ring.0.last()
+                && ring.0.windows(2).all(|edge| edge[0] != edge[1])
+                && ring.0.iter().all(|coord| {
+                    coord.x.is_finite()
+                        && coord.y.is_finite()
+                        && (-180.0..=180.0).contains(&coord.x)
+                        && (-90.0..=90.0).contains(&coord.y)
                 })
         })
+}
+
+fn structurally_valid_authoritative_geometry(geometry: &MultiPolygon<f64>) -> bool {
+    !geometry.0.is_empty()
+        && geometry
+            .0
+            .iter()
+            .all(structurally_valid_authoritative_polygon)
+}
+
+fn authoritative_component_within_bounds(polygon: &Polygon<f64>) -> bool {
+    if polygon.interiors().len() + 1 > MAX_POLYGONAL_RINGS_PER_POLYGON {
+        return false;
+    }
+    std::iter::once(polygon.exterior())
+        .chain(polygon.interiors().iter())
+        .try_fold(0usize, |total, ring| {
+            if ring.0.len() > MAX_POLYGONAL_COORDS_PER_RING {
+                return None;
+            }
+            let total = total.checked_add(ring.0.len())?;
+            (total <= MAX_POLYGONAL_TOTAL_COORDS).then_some(total)
+        })
+        .is_some()
+}
+
+/// Keeps the exact bounded simple-feature checks for small components, while
+/// oversized authoritative components use the sweep-line unary union as an
+/// O(N log N) topology check. A valid polygon survives that union with one
+/// component, the same hole count, and the same area; repaired invalid topology
+/// changes at least one of those properties.
+fn valid_authoritative_union_component(polygon: &Polygon<f64>) -> bool {
+    if !structurally_valid_authoritative_polygon(polygon) {
+        return false;
+    }
+    if authoritative_component_within_bounds(polygon) {
+        return valid_polygon(polygon);
+    }
+    let source = MultiPolygon(vec![polygon.clone()]);
+    let source_area = source.unsigned_area();
+    if !source_area.is_finite() || source_area <= 0.0 {
+        return false;
+    }
+    let Some(canonical) = catch_boolean_union(&source) else {
+        return false;
+    };
+    if canonical.0.len() != 1
+        || canonical.0[0].interiors().len() != polygon.interiors().len()
+        || !structurally_valid_authoritative_polygon(&canonical.0[0])
+    {
+        return false;
+    }
+    let canonical_area = canonical.unsigned_area();
+    let scale = source_area.abs().max(canonical_area.abs());
+    if !canonical_area.is_finite()
+        || canonical_area <= 0.0
+        || (source_area - canonical_area).abs() > scale * 1.0e-9
+    {
+        return false;
+    }
+    true
 }
 
 fn catch_boolean_union(geometry: &MultiPolygon<f64>) -> Option<MultiPolygon<f64>> {
@@ -843,6 +924,211 @@ fn segments_have_disallowed_intersection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn subdivided_ring(points: &[[f64; 2]], minimum_edges: usize) -> LineString<f64> {
+        let edge_count = points.len() - 1;
+        let subdivisions = minimum_edges.div_ceil(edge_count).max(1);
+        let mut ring = Vec::with_capacity(edge_count * subdivisions + 1);
+        for (index, pair) in points.windows(2).enumerate() {
+            for step in 0..subdivisions {
+                let t = step as f64 / subdivisions as f64;
+                ring.push(Coord {
+                    x: pair[0][0] + (pair[1][0] - pair[0][0]) * t,
+                    y: pair[0][1] + (pair[1][1] - pair[0][1]) * t,
+                });
+            }
+            if index + 2 == points.len() {
+                ring.push(Coord {
+                    x: pair[1][0],
+                    y: pair[1][1],
+                });
+            }
+        }
+        LineString::new(ring)
+    }
+
+    fn polygon_value(polygon: &Polygon<f64>) -> Value {
+        serde_json::to_value(geojson::Geometry::new(geojson::Value::from(polygon))).unwrap()
+    }
+
+    fn multipolygon_value(polygons: &[Polygon<f64>]) -> Value {
+        let geometry = MultiPolygon(polygons.to_vec());
+        serde_json::to_value(geojson::Geometry::new(geojson::Value::from(&geometry))).unwrap()
+    }
+
+    #[test]
+    fn authoritative_union_scales_to_fifty_thousand_vertices() {
+        let segments = 50_000;
+        let mut ring = (0..segments)
+            .map(|index| {
+                let angle = std::f64::consts::TAU * index as f64 / segments as f64;
+                Coord {
+                    x: angle.cos(),
+                    y: angle.sin(),
+                }
+            })
+            .collect::<Vec<_>>();
+        ring.push(ring[0]);
+        let mut hole = (0..256)
+            .map(|index| {
+                let angle = std::f64::consts::TAU * index as f64 / 256.0;
+                Coord {
+                    x: 0.2 * angle.cos(),
+                    y: 0.2 * angle.sin(),
+                }
+            })
+            .collect::<Vec<_>>();
+        hole.push(hole[0]);
+        let circle = Polygon::new(LineString::new(ring), vec![LineString::new(hole)]);
+        let overlap = Polygon::new(
+            subdivided_ring(
+                &[
+                    [0.9, -0.1],
+                    [1.1, -0.1],
+                    [1.1, 0.1],
+                    [0.9, 0.1],
+                    [0.9, -0.1],
+                ],
+                4,
+            ),
+            Vec::new(),
+        );
+        let value = multipolygon_value(&[circle, overlap]);
+        let started = std::time::Instant::now();
+        let union = unioned_authoritative_polygonal_geojson(value.as_object().unwrap())
+            .expect("high-resolution authoritative union");
+        let elapsed = started.elapsed();
+        assert_eq!(union.geometry.0.len(), 1);
+        assert_eq!(union.geometry.0[0].interiors().len(), 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "union took {elapsed:?}"
+        );
+        println!("50,000-vertex authoritative union: {elapsed:?}");
+    }
+
+    #[test]
+    fn authoritative_union_rejects_invalid_components_at_all_sizes() {
+        for minimum_edges in [4, MAX_POLYGONAL_COORDS_PER_RING + 1] {
+            let exterior = subdivided_ring(
+                &[
+                    [0.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 10.0],
+                    [0.0, 10.0],
+                    [0.0, 0.0],
+                ],
+                minimum_edges,
+            );
+            let bowtie = Polygon::new(
+                subdivided_ring(
+                    &[
+                        [0.0, 0.0],
+                        [2.0, 2.0],
+                        [0.0, 2.0],
+                        [2.0, 0.0],
+                        [3.0, -1.0],
+                        [0.0, 0.0],
+                    ],
+                    minimum_edges,
+                ),
+                Vec::new(),
+            );
+            assert!(unioned_authoritative_polygonal_geojson(
+                polygon_value(&bowtie).as_object().unwrap()
+            )
+            .is_none());
+
+            let outside_hole = Polygon::new(
+                exterior.clone(),
+                vec![subdivided_ring(
+                    &[
+                        [20.0, 20.0],
+                        [21.0, 20.0],
+                        [21.0, 21.0],
+                        [20.0, 21.0],
+                        [20.0, 20.0],
+                    ],
+                    minimum_edges,
+                )],
+            );
+            assert!(unioned_authoritative_polygonal_geojson(
+                polygon_value(&outside_hole).as_object().unwrap()
+            )
+            .is_none());
+
+            let overlapping_holes = Polygon::new(
+                exterior.clone(),
+                vec![
+                    subdivided_ring(
+                        &[[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0], [2.0, 2.0]],
+                        minimum_edges,
+                    ),
+                    subdivided_ring(
+                        &[[3.0, 3.0], [5.0, 3.0], [5.0, 5.0], [3.0, 5.0], [3.0, 3.0]],
+                        minimum_edges,
+                    ),
+                ],
+            );
+            assert!(unioned_authoritative_polygonal_geojson(
+                polygon_value(&overlapping_holes).as_object().unwrap()
+            )
+            .is_none());
+
+            let zero_area = Polygon::new(
+                subdivided_ring(
+                    &[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 0.0]],
+                    minimum_edges,
+                ),
+                Vec::new(),
+            );
+            assert!(unioned_authoritative_polygonal_geojson(
+                polygon_value(&zero_area).as_object().unwrap()
+            )
+            .is_none());
+
+            let mut unclosed = exterior;
+            unclosed.0.pop();
+            let unclosed_coordinates = unclosed
+                .0
+                .iter()
+                .map(|coord| [coord.x, coord.y])
+                .collect::<Vec<_>>();
+            assert!(unioned_authoritative_polygonal_geojson(
+                serde_json::json!({"type": "Polygon", "coordinates": [unclosed_coordinates]})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_none());
+        }
+        let non_finite = Polygon::new(
+            LineString::new(vec![
+                Coord { x: 0.0, y: 0.0 },
+                Coord {
+                    x: f64::NAN,
+                    y: 0.0,
+                },
+                Coord { x: 1.0, y: 1.0 },
+                Coord { x: 0.0, y: 0.0 },
+            ]),
+            Vec::new(),
+        );
+        assert!(!valid_authoritative_union_component(&non_finite));
+        let out_of_range = Polygon::new(
+            subdivided_ring(
+                &[
+                    [0.0, 0.0],
+                    [181.0, 0.0],
+                    [181.0, 1.0],
+                    [0.0, 1.0],
+                    [0.0, 0.0],
+                ],
+                MAX_POLYGONAL_COORDS_PER_RING + 1,
+            ),
+            Vec::new(),
+        );
+        assert!(!valid_authoritative_union_component(&out_of_range));
+    }
 
     #[test]
     fn explicit_union_combines_overlapping_polygon_interiors() {
