@@ -133,6 +133,7 @@ import {
   type GeodataRasterOverlaySpec,
   type SyncedAgentMapLayer,
 } from "@/components/WorkbenchMap";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import { isSettingsModalOpen } from "@/shell/api/settingsModalLayer";
 import { InplaceLoginCard } from "@/shell/components/InplaceLoginCard";
@@ -343,6 +344,10 @@ export interface ManualWorkbenchProps {
   syncedAgentLayers?: readonly SyncedAgentMapLayer[];
   onToggleSyncedAgentLayer?: (layerId: string) => void;
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
+  /** Unified layer-store workspace id; agent conversations pass their own bucket for strict isolation. */
+  mapWorkspaceId?: MapWorkspaceId;
+  /** Clears the DEM / geodata raster overlay from the unified layer manager. */
+  onClearGeodataOverlay?: () => void;
   onSendToAgent?: () => void;
   /** True only while a splitter owns the pointer; map framebuffer resizing waits for release. */
   resizeSuspended?: boolean;
@@ -502,6 +507,8 @@ export function ManualWorkbench({
   syncedAgentLayers = [],
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
+  mapWorkspaceId = "manual",
+  onClearGeodataOverlay,
   onSendToAgent,
   resizeSuspended = false,
   mapGlobeMode,
@@ -1160,6 +1167,7 @@ export function ManualWorkbench({
     pinnedPreviews,
     togglePinPreviewScene,
     clearPinnedPreviews,
+    removePinnedPreview,
     handlePinnedPreviewError,
     hoveredSceneId,
     setHoveredSceneId,
@@ -1404,6 +1412,12 @@ export function ManualWorkbench({
       onPlaceLabelModeChange={onMapPlaceLabelModeChange}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
       extraFootprintLayers={syncedAgentLayers}
+      onToggleAgentLayer={onToggleSyncedAgentLayer}
+      onRemoveAgentLayer={onRemoveSyncedAgentLayer}
+      onClearPinnedPreviews={clearPinnedPreviews}
+      onRemovePinnedPreview={removePinnedPreview}
+      onClearGeodataOverlay={onClearGeodataOverlay}
+      mapWorkspaceId={mapWorkspaceId}
       topControls={
         <>
           {syncedAgentLayers.length > 0 && (
