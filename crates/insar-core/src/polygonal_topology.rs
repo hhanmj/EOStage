@@ -140,38 +140,75 @@ pub fn unioned_authoritative_polygonal_geojson(
     })
 }
 
-fn clean_union_ring(ring: &LineString<f64>) -> Option<LineString<f64>> {
-    let mut cleaned: Vec<Coord<f64>> = Vec::with_capacity(ring.0.len());
-    for coordinate in &ring.0 {
-        if cleaned.last() != Some(coordinate) {
-            cleaned.push(*coordinate);
+fn union_ring_spike(a: Coord<f64>, b: Coord<f64>, c: Coord<f64>) -> bool {
+    let ab = Coord {
+        x: b.x - a.x,
+        y: b.y - a.y,
+    };
+    let bc = Coord {
+        x: c.x - b.x,
+        y: c.y - b.y,
+    };
+    a == c || (ab.x * bc.y - ab.y * bc.x == 0.0 && ab.x * bc.x + ab.y * bc.y < 0.0)
+}
+
+fn collapse_union_ring_chain(vertices: &mut Vec<Coord<f64>>) {
+    let mut cleaned: Vec<Coord<f64>> = Vec::with_capacity(vertices.len());
+    for coordinate in vertices.drain(..) {
+        if cleaned.last() == Some(&coordinate) {
+            continue;
         }
+        cleaned.push(coordinate);
         while cleaned.len() >= 3 {
             let len = cleaned.len();
-            let a = cleaned[len - 3];
-            let b = cleaned[len - 2];
-            let c = cleaned[len - 1];
-            let ab = Coord {
-                x: b.x - a.x,
-                y: b.y - a.y,
-            };
-            let bc = Coord {
-                x: c.x - b.x,
-                y: c.y - b.y,
-            };
-            let spike =
-                a == c || (ab.x * bc.y - ab.y * bc.x == 0.0 && ab.x * bc.x + ab.y * bc.y < 0.0);
-            if !spike {
+            if !union_ring_spike(cleaned[len - 3], cleaned[len - 2], cleaned[len - 1]) {
                 break;
             }
-            cleaned.truncate(len - 2);
+            if cleaned[len - 3] == cleaned[len - 1] {
+                cleaned.truncate(len - 2);
+            } else {
+                cleaned.remove(len - 2);
+            }
         }
     }
-    let cleaned = LineString::new(cleaned);
-    (cleaned.0.len() >= 4
-        && cleaned.0.first() == cleaned.0.last()
-        && cleaned.0.windows(2).all(|edge| edge[0] != edge[1]))
-    .then_some(cleaned)
+    while cleaned.len() > 1 && cleaned.first() == cleaned.last() {
+        cleaned.pop();
+    }
+    *vertices = cleaned;
+}
+
+fn clean_union_ring(ring: &LineString<f64>) -> Option<LineString<f64>> {
+    let mut vertices = ring.0.clone();
+    while vertices.len() > 1 && vertices.first() == vertices.last() {
+        vertices.pop();
+    }
+    loop {
+        collapse_union_ring_chain(&mut vertices);
+        if vertices.len() < 3 {
+            return None;
+        }
+        let seam_spike = (0..vertices.len()).find(|index| {
+            let previous = (index + vertices.len() - 1) % vertices.len();
+            let next = (index + 1) % vertices.len();
+            union_ring_spike(vertices[previous], vertices[*index], vertices[next])
+        });
+        let Some(index) = seam_spike else {
+            break;
+        };
+        vertices.remove(index);
+    }
+    let start = (0..vertices.len())
+        .min_by(|left, right| {
+            vertices[*left]
+                .x
+                .total_cmp(&vertices[*right].x)
+                .then_with(|| vertices[*left].y.total_cmp(&vertices[*right].y))
+        })
+        .unwrap();
+    vertices.rotate_left(start);
+    vertices.push(vertices[0]);
+    let cleaned = LineString::new(vertices);
+    (cleaned.0.len() >= 4 && cleaned.0.windows(2).all(|edge| edge[0] != edge[1])).then_some(cleaned)
 }
 
 fn union_ring_area(ring: &LineString<f64>) -> f64 {
@@ -845,6 +882,72 @@ mod tests {
         assert!(std::iter::once(polygon.exterior())
             .chain(polygon.interiors())
             .all(|ring| union_ring_area(ring) > 0.0));
+    }
+
+    #[test]
+    fn union_ring_cleanup_is_rotation_invariant_for_collinear_and_fold_spikes() {
+        let expected = vec![
+            Coord { x: 0.0, y: 0.0 },
+            Coord { x: 1.0, y: 0.0 },
+            Coord { x: 1.0, y: 1.0 },
+            Coord { x: 0.0, y: 1.0 },
+            Coord { x: 0.0, y: 0.0 },
+        ];
+        let cases = [
+            vec![
+                [0.0, 0.0],
+                [2.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+            ],
+            vec![
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+                [2.0, 0.0],
+                [1.0, 0.0],
+            ],
+            vec![
+                [2.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+                [2.0, 0.0],
+            ],
+            vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [2.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+            ],
+            vec![
+                [2.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [2.0, 0.0],
+            ],
+        ];
+        for coordinates in cases {
+            let ring = LineString::new(
+                coordinates
+                    .into_iter()
+                    .map(|[x, y]| Coord { x, y })
+                    .collect::<Vec<_>>(),
+            );
+            let cleaned = clean_union_ring(&ring).expect("closed cleaned ring");
+            assert_eq!(cleaned.0, expected);
+            assert!((union_ring_area(&cleaned) - 1.0).abs() < 1e-12);
+        }
     }
 
     #[test]

@@ -10,8 +10,14 @@ fn vector_aoi_import_command_and_native_window_drop_are_registered() {
     let shell = include_str!("../src/lib.rs");
     let config: serde_json::Value =
         serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid Tauri config");
-    for command in ["application_aoi_import", "application_aoi_normalize"] {
-        assert!(commands.contains(&format!("pub fn {command}")));
+    for (command, signature) in [
+        ("application_aoi_import", "pub fn application_aoi_import"),
+        (
+            "application_aoi_normalize",
+            "pub async fn application_aoi_normalize",
+        ),
+    ] {
+        assert!(commands.contains(signature));
         assert!(shell.contains(&format!("commands::{command}")));
     }
     assert_eq!(config["app"]["windows"][0]["dragDropEnabled"], true);
@@ -62,6 +68,7 @@ fn blocking_search_commands_are_dispatched_off_the_tauri_main_thread() {
         "application_sar_background_count",
         "application_admin_boundary_search",
         "application_admin_boundary_resolve",
+        "application_aoi_normalize",
     ] {
         assert_eq!(
             nearest_tauri_command_attribute(commands, command),
