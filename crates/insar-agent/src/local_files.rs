@@ -1215,6 +1215,18 @@ pub fn render_table(
                             })
                             .collect(),
                     ),
+                    Value::Array(values) => Value::Object(
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(index, column)| {
+                                (
+                                    column.clone(),
+                                    values.get(index).cloned().unwrap_or(Value::Null),
+                                )
+                            })
+                            .collect(),
+                    ),
                     other => {
                         let cells = row_cells(columns, other)?;
                         Value::Object(
@@ -1248,7 +1260,11 @@ pub fn render_table(
                     "| {} |\r\n",
                     cells
                         .iter()
-                        .map(|cell| cell.replace('|', "\\|"))
+                        .map(|cell| {
+                            cell.replace("\r\n", "\n")
+                                .replace(['\r', '\n'], "<br>")
+                                .replace('|', "\\|")
+                        })
                         .collect::<Vec<_>>()
                         .join(" | ")
                 ));
@@ -3419,6 +3435,40 @@ mod tests {
         assert!(sheet.contains("<row r=\"4\">"));
         let workbook = zip_entry(&mut archive, "xl/workbook.xml");
         assert!(workbook.contains("SAR 景"));
+    }
+
+    #[test]
+    fn json_positional_rows_preserve_value_types() {
+        let bytes = render_table(
+            "json",
+            &[
+                "cloud_cover".to_owned(),
+                "selected".to_owned(),
+                "note".to_owned(),
+            ],
+            &[json!([12.5, true, null])],
+            None,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value,
+            json!([{"cloud_cover": 12.5, "selected": true, "note": null}])
+        );
+    }
+
+    #[test]
+    fn markdown_cells_keep_multiline_content_in_one_row() {
+        let bytes = render_table(
+            "md",
+            &["scene_id".to_owned(), "note".to_owned()],
+            &[json!(["S1A", "line one\r\nline two"])],
+            None,
+        )
+        .unwrap();
+        let markdown = String::from_utf8(bytes).unwrap();
+        assert!(markdown.contains("line one<br>line two"), "{markdown}");
+        assert_eq!(markdown.lines().count(), 3);
     }
 
     #[test]
