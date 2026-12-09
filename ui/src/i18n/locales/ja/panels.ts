@@ -838,6 +838,7 @@ export const panels: Messages["panels"] = {
     statusBarDiagZero: "診断: 0",
     statusBarDiagCount: "診断: {count}",
     secondaryScriptsTitle: "ワークスペース・スクリプト出力",
+    localSafePreflightTitle: "ローカル SAFE 出力・事前検査",
     jobsBatchSummary: "{succeeded}/{total} 完了 · {size}",
     workflowRailTitle: "InSAR 処理フロー",
     workflowPhase1Label: "Phase I · クラウド干渉処理",

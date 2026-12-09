@@ -12,6 +12,7 @@ import {
 } from "../../lib/burstLocal2SafeCommand";
 import { BurstLocal2SafeActionBar } from "./BurstLocal2SafeActionBar";
 import { DownloadTaskRow } from "./DownloadTaskRow";
+import { TaskDetailView } from "./DesktopDownloadDrawer";
 import { TaskArtifactsVerificationPanel } from "./TaskArtifactsVerificationPanel";
 
 const ACTION_BAR_TEST_ID = "burst-local2safe-action-bar";
@@ -242,6 +243,16 @@ test("artifact verification panel mounts the action bar only for completed burst
     </I18nProvider>,
   );
   assert.ok(view.queryByTestId(ACTION_BAR_TEST_ID) === null);
+});
+
+test("task detail view mounts the action bar for completed burst tasks", () => {
+  const view = render(
+    <I18nProvider>
+      <TaskDetailView task={burstTask()} />
+    </I18nProvider>,
+  );
+
+  assert.ok(view.getByTestId(ACTION_BAR_TEST_ID));
 });
 
 test("expanded download row mounts the action bar for bursts and preserves non-burst rows", async () => {

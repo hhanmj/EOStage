@@ -60,7 +60,7 @@ pub struct BurstSafeProbeResponse {
     pub install_hint: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BurstSafeExportRequest {
     pub burst_input_dir: String,
     pub output_dir: String,
@@ -210,7 +210,7 @@ fn display_path(path: &Path) -> String {
 fn normalize_run_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return "burst-safe-default".to_owned();
+        "burst-safe-default".to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -256,12 +256,12 @@ fn validate_input_dir(raw: &str) -> Result<PathBuf, ShellError> {
             "burst_input_dir 不是目录",
         ));
     }
-    Ok(fs::canonicalize(&path).map_err(|error| {
+    fs::canonicalize(&path).map_err(|error| {
         burst_err(
             "BURST_INPUT_DIR_INVALID",
             &format!("无法规范化 burst 输入目录: {error}"),
         )
-    })?)
+    })
 }
 
 #[derive(Debug, Default)]
@@ -1128,4 +1128,150 @@ pub fn validate_safe_directory(
 
 pub fn cancel_burst_safe_export(state: &InsarBurstSafeRuntimeState, run_key: &str) -> bool {
     state.cancel_run(run_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let serial = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "eostage-burst-safe-{}-{serial}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn classic_tiff(width: u32, height: u32) -> Vec<u8> {
+        let data_offset = 8 + 2 + 4 * 12 + 4;
+        let mut bytes = b"II\x2a\x00\x08\x00\x00\x00\x04\x00".to_vec();
+        for (tag, value) in [
+            (256_u16, width),
+            (257, height),
+            (273, data_offset),
+            (279, 8_u32),
+        ] {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&4_u16.to_le_bytes());
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0]);
+        bytes
+    }
+
+    fn write_valid_safe(safe: &Path) {
+        fs::create_dir_all(safe.join("annotation")).unwrap();
+        fs::create_dir_all(safe.join("measurement")).unwrap();
+        fs::write(safe.join("manifest.safe"), "<xml/>\n").unwrap();
+        fs::write(
+            safe.join("measurement/iw1.tiff"),
+            classic_tiff(21351, 17019),
+        )
+        .unwrap();
+        fs::write(
+            safe.join("annotation/iw1.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<product xmlns="urn:sentinel:test">
+  <imageAnnotation><imageInformation>
+    <numberOfSamples>21351</numberOfSamples>
+    <sliceList count="1"><slice count="1">keep</slice></sliceList>
+  </imageInformation></imageAnnotation>
+  <swathTiming><samplesPerBurst>21351</samplesPerBurst></swathTiming>
+</product>
+"#,
+        )
+        .unwrap();
+    }
+
+    fn entries(root: &Path) -> Vec<PathBuf> {
+        let mut entries = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn validate_safe_directory_uses_pure_rust_without_conda_or_python() {
+        let scratch = Scratch::new();
+        let safe = scratch.0.join("input.SAFE");
+        write_valid_safe(&safe);
+        let before = fs::read(safe.join("annotation/iw1.xml")).unwrap();
+
+        let report = validate_safe_directory(&SafePreflightRequest {
+            safe_dir: display_path(&safe),
+            mode: SafePreflightMode::InspectOnly,
+        })
+        .expect("pure-Rust SAFE validation succeeds without a Python runtime");
+
+        assert!(report.overall_ok);
+        assert_eq!(report.swaths.len(), 1);
+        assert_eq!(report.swaths[0].tiff_image_width, 21351);
+        assert_eq!(before, fs::read(safe.join("annotation/iw1.xml")).unwrap());
+    }
+
+    #[test]
+    fn export_rejects_nested_output_and_incomplete_pairs_without_disk_side_effects() {
+        let scratch = Scratch::new();
+        let complete_input = scratch.0.join("complete-bursts");
+        fs::create_dir(&complete_input).unwrap();
+        fs::write(complete_input.join("iw1.tiff"), classic_tiff(2, 2)).unwrap();
+        fs::write(complete_input.join("iw1.xml"), "<xml/>\n").unwrap();
+        let nested_output = complete_input.join("nested-output");
+        let before_nested = entries(&scratch.0);
+
+        let nested_error = export_local_bursts_to_safe(
+            &InsarBurstSafeRuntimeState::new(),
+            &scratch.0.join("app-data"),
+            &BurstSafeExportRequest {
+                burst_input_dir: display_path(&complete_input),
+                output_dir: display_path(&nested_output),
+                ..Default::default()
+            },
+        )
+        .expect_err("output inside the burst input directory must be rejected");
+
+        assert_eq!(nested_error.code, "BURST_OUTPUT_DIR_INVALID");
+        assert!(!nested_output.exists());
+        assert_eq!(before_nested, entries(&scratch.0));
+
+        let incomplete_input = scratch.0.join("incomplete-bursts");
+        fs::create_dir(&incomplete_input).unwrap();
+        fs::write(incomplete_input.join("iw1.tiff"), classic_tiff(2, 2)).unwrap();
+        let output = scratch.0.join("export-output");
+        let before_incomplete = entries(&scratch.0);
+
+        let incomplete_error = export_local_bursts_to_safe(
+            &InsarBurstSafeRuntimeState::new(),
+            &scratch.0.join("app-data"),
+            &BurstSafeExportRequest {
+                burst_input_dir: display_path(&incomplete_input),
+                output_dir: display_path(&output),
+                ..Default::default()
+            },
+        )
+        .expect_err("an incomplete TIFF/XML burst pair must fail closed");
+
+        assert_eq!(incomplete_error.code, "BURST_ASSET_PAIR_INCOMPLETE");
+        assert!(!output.exists());
+        assert_eq!(before_incomplete, entries(&scratch.0));
+    }
 }

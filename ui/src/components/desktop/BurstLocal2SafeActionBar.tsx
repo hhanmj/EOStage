@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -15,10 +15,12 @@ import {
   type BurstCommandShell,
 } from "@/lib/burstLocal2SafeCommand";
 import type { ApplicationTask } from "@/shell/api/types";
+import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
 
 export interface BurstLocal2SafeActionBarProps {
   task: ApplicationTask;
   compact?: boolean;
+  onOpenRuntimeSettings?: () => void;
   onOpenInsarHyp3?: () => void;
 }
 
@@ -44,6 +46,7 @@ function taskOutputDirKey(task: ApplicationTask): string {
 export function BurstLocal2SafeActionBar({
   task,
   compact = false,
+  onOpenRuntimeSettings,
   onOpenInsarHyp3,
 }: BurstLocal2SafeActionBarProps) {
   if (!isCompletedAsfBurstTask(task)) return null;
@@ -51,6 +54,7 @@ export function BurstLocal2SafeActionBar({
     <BurstLocal2SafeActionBarContent
       task={task}
       compact={compact}
+      onOpenRuntimeSettings={onOpenRuntimeSettings}
       onOpenInsarHyp3={onOpenInsarHyp3}
     />
   );
@@ -59,10 +63,16 @@ export function BurstLocal2SafeActionBar({
 function BurstLocal2SafeActionBarContent({
   task,
   compact,
+  onOpenRuntimeSettings,
   onOpenInsarHyp3,
 }: Required<Pick<BurstLocal2SafeActionBarProps, "compact">> &
-  Pick<BurstLocal2SafeActionBarProps, "task" | "onOpenInsarHyp3">) {
+  Pick<
+    BurstLocal2SafeActionBarProps,
+    "task" | "onOpenRuntimeSettings" | "onOpenInsarHyp3"
+  >) {
   const { t } = useI18n();
+  const commandPreviewId = useId();
+  const [safePreflightOpen, setSafePreflightOpen] = useState(false);
   const [shell, setShell] = useState<BurstCommandShell>(initialShell);
   const [previewOpen, setPreviewOpen] = useState(false);
   const result = useMemo(
@@ -179,7 +189,7 @@ function BurstLocal2SafeActionBarContent({
         <div
           role="alert"
           data-testid="burst-local2safe-warning"
-          className="mt-2 flex items-start gap-2 rounded-sp-sm border border-sp-warning/30 bg-sp-warning-bg p-2 text-xs text-sp-warning-text"
+          className="mt-2 flex items-start gap-2 rounded-sp-sm border border-sp-warning-text/30 bg-sp-warning-bg p-2 text-xs text-sp-warning-text"
         >
           <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <div className="min-w-0">
@@ -209,7 +219,7 @@ function BurstLocal2SafeActionBarContent({
               type="button"
               data-testid="burst-local2safe-preview-toggle"
               aria-expanded={previewOpen}
-              aria-controls="burst-local2safe-command-preview"
+              aria-controls={commandPreviewId}
               onClick={() => setPreviewOpen((open) => !open)}
               className="inline-flex h-sp-control shrink-0 items-center gap-1 rounded-sp-sm px-2 text-xs font-medium text-sp-text-secondary transition-colors duration-fast ease-sp hover:bg-sp-hover hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
             >
@@ -226,7 +236,7 @@ function BurstLocal2SafeActionBarContent({
 
           {previewOpen && (
             <pre
-              id="burst-local2safe-command-preview"
+              id={commandPreviewId}
               data-testid="burst-local2safe-command-preview"
               className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-sp-sm border border-sp-line bg-sp-canvas p-2 font-mono text-xs leading-relaxed text-sp-text-secondary select-all"
             >
@@ -260,6 +270,25 @@ function BurstLocal2SafeActionBarContent({
           <span>{copyLabel}</span>
         </button>
       )}
+
+      <details
+        data-testid="burst-local2safe-preflight-details"
+        className="mt-3 border-t border-sp-line pt-2"
+        onToggle={(event) => setSafePreflightOpen(event.currentTarget.open)}
+      >
+        <summary className="cursor-pointer text-xs font-semibold text-sp-text-secondary select-none">
+          {t("downloads.local2Safe.localSafeExportTitle")}
+        </summary>
+        {safePreflightOpen && (
+          <div className="mt-2">
+            <BurstSafePreflightCard
+              burstInputDir={outputDirKey || null}
+              onOpenRuntimeSettings={onOpenRuntimeSettings}
+              onOpenInsarHyp3={onOpenInsarHyp3}
+            />
+          </div>
+        )}
+      </details>
     </section>
   );
 }

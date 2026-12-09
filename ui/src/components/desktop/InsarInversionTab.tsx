@@ -79,6 +79,7 @@ import {
   type MintpyOverviewData,
   type MintpyPixelData,
 } from "./InsarMintpyResultPanel";
+import { BurstSafePreflightCard } from "./BurstSafePreflightCard";
 
 export type InsarInversionSubStep = "03" | "04" | "05";
 
@@ -115,6 +116,7 @@ export interface InsarInversionTabProps {
   onRuntimeStatusChange?: (summary: InsarInversionRuntimeSummary) => void;
   onGoToJobs?: () => void;
   onOpenRuntimeSettings?: () => void;
+  onOpenInsarHyp3?: () => void;
   onOpenGacosRequest?: () => void;
   onPushToMap?: (layer: InsarMapOverlayLayer) => void;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
@@ -198,6 +200,7 @@ export function InsarInversionTab({
   onRuntimeStatusChange,
   onGoToJobs,
   onOpenRuntimeSettings,
+  onOpenInsarHyp3,
   onOpenGacosRequest,
   onPushToMap,
   inspectExternalGisOverride,
@@ -1442,6 +1445,19 @@ export function InsarInversionTab({
                   </button>
                 </div>
               </div>
+
+              <section
+                data-testid="insar-local-safe-preflight"
+                className="space-y-2 border-t border-sp-line pt-3"
+              >
+                <div className="text-xs font-semibold text-sp-text-secondary">
+                  {t("panels.hyp3.localSafePreflightTitle")}
+                </div>
+                <BurstSafePreflightCard
+                  onOpenRuntimeSettings={onOpenRuntimeSettings}
+                  onOpenInsarHyp3={onOpenInsarHyp3}
+                />
+              </section>
 
               {/* Collapsed-by-default Secondary Workspace & CLI Script Export */}
               <details

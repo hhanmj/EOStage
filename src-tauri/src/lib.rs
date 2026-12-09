@@ -17,6 +17,7 @@ pub mod geodata_tools;
 mod hyp3;
 mod hyp3_agent;
 mod ifg_manifest;
+mod insar_burst_safe;
 mod insar_mintpy;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
@@ -2089,12 +2090,14 @@ fn run_desktop_with_application_service(
     let hyp3_state = hyp3::Hyp3RuntimeState::new_with_manifest(ifg_manifest_state.clone());
     let agent_state = agent::AgentHostState::new(state.agent_application(), hyp3_state.clone());
     let insar_mintpy_runtime = insar_mintpy::InsarMintpyRuntimeState::new();
+    let insar_burst_safe_runtime = insar_burst_safe::InsarBurstSafeRuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
         .manage(hyp3_state)
         .manage(ifg_manifest_state)
         .manage(insar_mintpy_runtime)
+        .manage(insar_burst_safe_runtime)
         .manage(commands::SavedWindowBounds::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
@@ -2322,6 +2325,12 @@ fn run_desktop_with_application_service(
                         .try_state::<insar_mintpy::InsarMintpyRuntimeState>()
                     {
                         insar_state.cancel_all_runs();
+                    }
+                    if let Some(burst_safe_state) = window
+                        .app_handle()
+                        .try_state::<insar_burst_safe::InsarBurstSafeRuntimeState>()
+                    {
+                        burst_safe_state.cancel_all_runs();
                     }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
@@ -2678,6 +2687,10 @@ fn run_desktop_with_application_service(
             commands::insar_mintpy_query_result,
             commands::insar_mintpy_query_pixel,
             commands::insar_mintpy_export,
+            commands::insar_burst_safe_probe,
+            commands::insar_burst_safe_export,
+            commands::insar_burst_safe_validate,
+            commands::insar_burst_safe_cancel,
             commands::insar_check_transit_weather,
             commands::ifg_manifest_list,
             commands::ifg_manifest_import_local_dir,

@@ -15,18 +15,18 @@ ASF distributes `SLC-BURST` products as two complementary asset types:
 
 A standard ESA SAFE product is a structured directory manifest with measurement and annotation paths. ISCE2, GAMMA, GMTSAR, and SNAP expect standard SAFE inputs; none reads the raw ASF burst pair directly. `ASFHyP3/burst2safe` is a converter for this boundary, not a processor that makes the raw burst pair interchangeable with SAFE.
 
-Upstream `Product.create_image_annotation` introduces the 1-pixel `numberOfSamples` mismatch and the self-closing `<sliceList count="0"/>` form during SAFE conversion, inside the generated `*.SAFE/annotation/*.xml`. These are generated-SAFE defects, not defects in the raw downloaded ASF `.tiff` or `.xml` assets. Keep the raw assets immutable and repair only the generated SAFE.
+Upstream `Product.create_image_annotation` introduces the 1-pixel `numberOfSamples` mismatch and the self-closing `<sliceList count="0"/>` form during SAFE conversion, inside the generated SAFE's `annotation/*.xml` files. These are generated-SAFE defects, not defects in the raw downloaded ASF `.tiff` or `.xml` assets. Keep the raw assets immutable and repair only the generated SAFE.
 
 ## 2. Processor Compatibility Matrix (Verified against Upstream Sources)
 
 | Processor | Raw ASF Burst Input | Upstream Metadata Reader and Compatibility Consequence |
 |---|---|---|
 | **ISCE2** | Not supported directly. Convert to SAFE first. | ISCE2 reads `swathTiming/samplesPerBurst` from the SAFE produced by `burst2safe`; the 1-pixel `numberOfSamples` mismatch does not change this width field. For ISCE3, pass `--all_anns` when all annotations are required. |
-| **GAMMA** | Not supported directly. Convert to SAFE first. | GAMMA reads `imageAnnotation/imageInformation/numberOfSamples` from the generated SAFE. A 1-pixel range-width mismatch therefore affects processing and can cause a black-stripe range shift or coregistration failure. |
+| **GAMMA** | Not supported directly. Convert to SAFE first. | GAMMA reads `imageAnnotation` → `imageInformation` → `numberOfSamples` from the generated SAFE. A 1-pixel range-width mismatch therefore affects processing and can cause a black-stripe range shift or coregistration failure. |
 | **GMTSAR** | Not supported directly. Convert to SAFE first. | `make_s1a_tops.c` reads `numberOfSamples` from the generated SAFE, so the 1-pixel mismatch affects processing. In addition, `create_frame_tops.csh` and `make_s1a_tops` can segfault on the self-closing empty `<sliceList count="0"/>` form. |
 | **SNAP** | Not supported directly. Convert to standard SAFE first. | Upstream `burst2safe` compatibility with SNAP is officially untested. Treat conversion success there as advisory only; prefer full standard ESA SAFE metadata for local SNAP processing. |
 
-The source-verification basis is the `ASFHyP3/burst2safe` conversion interface, `Product.create_image_annotation`, and annotation handling, the ISCE2 and ISCE3 `swathTiming` consumers, the GAMMA `imageAnnotation/imageInformation/numberOfSamples` reader, and GMTSAR `make_s1a_tops.c`, `create_frame_tops.csh`, and `make_s1a_tops` XML parsing. This is a static upstream-source compatibility statement, not a claim that every processor version was executed on this machine.
+The source-verification basis is the `ASFHyP3/burst2safe` conversion interface, `Product.create_image_annotation`, and annotation handling, the ISCE2 and ISCE3 `swathTiming` consumers, the GAMMA `imageAnnotation` → `imageInformation` → `numberOfSamples` reader, and GMTSAR `make_s1a_tops.c`, `create_frame_tops.csh`, and `make_s1a_tops` XML parsing. This is a static upstream-source compatibility statement, not a claim that every processor version was executed on this machine.
 
 ## 3. Mandatory Post-Conversion Pre-flight Checks and Safe Local Invocation
 
@@ -36,20 +36,20 @@ Run this section after `burst2safe` creates the `*.SAFE/` directory and before a
 
 For each generated burst and each swath, verify all three values in the generated `*.SAFE/` directory:
 
-1. Read the TIFF `ImageWidth` from the matching `*.SAFE/measurement/*.tiff` file.
-2. Read `imageAnnotation/imageInformation/numberOfSamples` from the matching `*.SAFE/annotation/*.xml` file.
+1. Read the TIFF `ImageWidth` from the matching generated SAFE's `measurement/*.tiff` file.
+2. Read `imageAnnotation` → `imageInformation` → `numberOfSamples` from the matching generated SAFE's `annotation/*.xml` file.
 3. Read `swathTiming/samplesPerBurst` from the matching generated SAFE swath timing annotation.
 
 Apply these decision rules only after conversion:
 
 - If `ImageWidth == numberOfSamples == samplesPerBurst`, continue to local processor execution.
-- If `numberOfSamples` differs while `samplesPerBurst == ImageWidth`, patch only `numberOfSamples` to the TIFF `ImageWidth` in the generated `*.SAFE/annotation/*.xml`. Write the complete modified XML to a temporary file in the same generated annotation directory, flush and close it, then atomically replace that generated XML file with `os.replace`. Preserve the original permissions and leave other elements unchanged.
+- If `numberOfSamples` differs while `samplesPerBurst == ImageWidth`, patch only `numberOfSamples` to the TIFF `ImageWidth` in the generated SAFE's `annotation/*.xml`. Write the complete modified XML to a temporary file in the same generated annotation directory, flush and close it, then atomically replace that generated XML file with `os.replace`. Preserve the original permissions and leave other elements unchanged.
 - If `samplesPerBurst != ImageWidth`, fail closed before local processor execution. Do not guess a scale factor, crop the raster, or patch one field to conceal disagreement between the image and timing geometry.
 - If a required field or swath is missing from the generated SAFE, fail closed before local processor execution and report the burst, swath, and field name.
 
 ### 3.2 GMTSAR XML Normalization on Generated SAFE
 
-After conversion and before GMTSAR execution, expand the self-closing empty element `<sliceList count="0"/>` to `<sliceList count="0"></sliceList>` in the generated `*.SAFE/annotation/*.xml`. Apply the same atomic replacement procedure used for geometry corrections, verify the normalized generated XML parses, and leave the raw downloaded XML untouched.
+After conversion and before GMTSAR execution, expand the self-closing empty element `<sliceList count="0"/>` to an explicit start tag `<sliceList count="0">` followed by its matching end tag in the generated SAFE's `annotation/*.xml`. Apply the same atomic replacement procedure used for geometry corrections, verify the normalized generated XML parses, and leave the raw downloaded XML untouched.
 
 ### 3.3 Non-destructive `local2safe` Invocation
 
@@ -75,4 +75,4 @@ Stop before conversion if source preservation cannot be guaranteed. After conver
 
 ## Verification Protocol
 
-Record the three generated-SAFE range-width values per swath, whether any atomic patch to a generated `*.SAFE/annotation/*.xml` occurred, the normalized generated-SAFE `sliceList` form when GMTSAR is targeted, the explicit `local2safe` keyword arguments and nested `slc_tree` shape, and a post-conversion source-file existence check proving the raw downloaded `.tiff` and `.xml` assets remained immutable. For cloud routing, state the selected HyP3 recipe and the expected output stage so the user does not mistake burst inputs or SAFE conversion for an inverted time series.
+Record the three generated-SAFE range-width values per swath, whether any atomic patch to a generated SAFE's `annotation/*.xml` occurred, the normalized generated-SAFE `sliceList` form when GMTSAR is targeted, the explicit `local2safe` keyword arguments and nested `slc_tree` shape, and a post-conversion source-file existence check proving the raw downloaded `.tiff` and `.xml` assets remained immutable. For cloud routing, state the selected HyP3 recipe and the expected output stage so the user does not mistake burst inputs or SAFE conversion for an inverted time series.

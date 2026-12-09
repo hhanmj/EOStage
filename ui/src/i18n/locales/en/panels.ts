@@ -841,6 +841,7 @@ export const panels: Messages["panels"] = {
     statusBarDiagZero: "Diagnostics: 0",
     statusBarDiagCount: "Diagnostics: {count}",
     secondaryScriptsTitle: "Workspace & Script Export",
+    localSafePreflightTitle: "Local SAFE Export & Pre-flight",
     jobsBatchSummary: "{succeeded}/{total} done · {size}",
     workflowRailTitle: "InSAR Workflow",
     workflowPhase1Label: "Phase I · Cloud Interferometry",
