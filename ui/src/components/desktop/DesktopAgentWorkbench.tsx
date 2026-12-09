@@ -219,7 +219,6 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { notifyChannelsChanged, subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
-import { extractBase64FromDataUrl } from "@/shell/api/vectorAoiImport";
 import { resolveEffectiveModelSelection } from "@/shell/api/channelModels";
 import { setChannelHealth } from "@/shell/api/channelHealth";
 import { AgentComposer } from "./AgentComposer";

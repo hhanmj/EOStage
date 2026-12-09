@@ -3527,7 +3527,18 @@ mod tests {
         {
             return PathBuf::from(path);
         }
-        PathBuf::from("python3")
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python", "python3"]
+        } else {
+            &["python3", "python"]
+        };
+        for candidate in candidates {
+            let probe = Command::new(candidate).arg("--version").output();
+            if probe.is_ok_and(|output| output.status.success()) {
+                return PathBuf::from(candidate);
+            }
+        }
+        panic!("Python is required for InSAR worker tests but was not found on PATH")
     }
 
     #[test]
@@ -4155,13 +4166,57 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         fs::write(
             &runner_path,
             r#"import importlib.util
+import json
 import os
 import sys
 import tempfile
 import types
 from pathlib import Path
 
-import h5py
+try:
+    import h5py
+except ImportError:
+    class _StubDataset:
+        def __init__(self, value):
+            self.value = value
+
+        def __getitem__(self, key):
+            if key != ():
+                raise KeyError(key)
+            return self.value
+
+    class _StubFile:
+        def __init__(self, path, mode):
+            self.path = Path(path)
+            self.mode = mode
+            self.data = None
+
+        def __enter__(self):
+            if self.mode == "w":
+                self.data = {"datasets": {}, "attrs": {}}
+            elif self.mode in ("r", "r+"):
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            else:
+                raise ValueError(f"unsupported stub h5py mode: {self.mode}")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if exc_type is None and self.mode in ("w", "r+"):
+                self.path.write_text(json.dumps(self.data), encoding="utf-8")
+
+        @property
+        def attrs(self):
+            return self.data["attrs"]
+
+        def create_dataset(self, name, data):
+            self.data["datasets"][name] = data.decode() if isinstance(data, bytes) else data
+
+        def __getitem__(self, name):
+            return _StubDataset(self.data["datasets"][name].encode())
+
+    h5py = types.ModuleType("h5py")
+    h5py.File = _StubFile
+    sys.modules["h5py"] = h5py
 
 calls: list[str] = []
 corrected_files = {
@@ -4221,7 +4276,7 @@ for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
             .arg(&runner_path)
             .arg(&worker_path)
             .output()
-            .expect("python3 must be available to validate the MintPy worker");
+            .expect("Python must be available to validate the MintPy worker");
         assert!(
             output.status.success(),
             "MintPy worker tropo test failed: {}",

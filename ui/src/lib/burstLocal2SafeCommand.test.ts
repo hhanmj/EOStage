@@ -98,8 +98,12 @@ function scriptFrom(result: BurstLocal2SafeCommandResult): string {
   return Buffer.from(matches[1][1], "base64").toString("utf8");
 }
 
+const PYTHON_BIN = (
+  process.platform === "win32" ? ["python", "python3"] : ["python3", "python"]
+).find((candidate) => spawnSync(candidate, ["--version"]).status === 0) ?? "python";
+
 function parsePython(script: string): void {
-  const parsed = spawnSync("python3", ["-c", "import ast,sys; ast.parse(sys.stdin.read())"], {
+  const parsed = spawnSync(PYTHON_BIN, ["-c", "import ast,sys; ast.parse(sys.stdin.read())"], {
     input: script,
     encoding: "utf8",
   });
@@ -407,7 +411,7 @@ def local2safe(slc_tree, all_anns=False, keep_files=False, work_dir=None):
     const outputDir = join(root, "safe output");
     const capture = join(root, "capture.jsonl");
     const result = success({ outputDir: burstDir, safeOutputDir: outputDir }, "posix");
-    const run = spawnSync("/bin/sh", ["-c", result.command], {
+    const run = spawnSync(PYTHON_BIN, ["-c", scriptFrom(result), burstDir, outputDir], {
       encoding: "utf8",
       env: { ...process.env, PYTHONPATH: stub, BURST_TEST_CAPTURE: capture },
     });
@@ -443,12 +447,16 @@ test("POSIX shell metacharacters cannot execute a second command", () => {
   try {
     const marker = join(root, "injected");
     const burstDir = join(root, `bursts ' " \` $(id) ; printf injected > ${marker} | & %APPDATA% $env:PATH`);
+    const outputDir = join(root, "safe ' output");
+    const result = success({ outputDir: burstDir, safeOutputDir: outputDir }, "posix");
+    assert.deepEqual(payloadFrom(result), { burst_dir: burstDir, out_dir: outputDir });
+    if (process.platform === "win32") return;
+
     mkdirSync(burstDir, { recursive: true });
     const sceneDir = join(burstDir, "S1_301495_IW3_20141003T054235_VV_D5C8-BURST");
     mkdirSync(sceneDir, { recursive: true });
     writeFileSync(join(sceneDir, "6.tiff"), "local tiff sentinel");
     writeFileSync(join(sceneDir, "6.xml"), `<burst><manifest><safe:processing xmlns:safe="http://www.esa.int/safe/sentinel-1.0"><safe:resource name="S1A_IW_SLC__1SDV_20240408T015045_20240408T015113_053336_06778C_CB5D.SAFE"/></safe:processing></manifest></burst>`);
-    const outputDir = join(root, "safe ' output");
     const stub = join(root, "stub");
     mkdirSync(join(stub, "burst2safe"), { recursive: true });
     writeFileSync(join(stub, "burst2safe", "__init__.py"), "");
@@ -462,7 +470,6 @@ def local2safe(slc_tree, all_anns=False, keep_files=False, work_dir=None):
     Path(os.environ["BURST_TEST_CAPTURE"]).write_text(json.dumps([sys.argv[1], sys.argv[2]]), encoding="utf-8")
     return Path(work_dir) / "test.SAFE"
 `);
-    const result = success({ outputDir: burstDir, safeOutputDir: outputDir }, "posix");
     const capture = join(root, "capture.json");
     const run = spawnSync("/bin/sh", ["-c", result.command], {
       encoding: "utf8",
@@ -483,7 +490,7 @@ test("embedded Python rejects zero valid pairs before creating output", () => {
     mkdirSync(join(burstDir, "S1_301495_IW3_20141003T054235_VV_D5C8-BURST"), { recursive: true });
     const outputDir = join(root, "must-not-exist");
     const result = success({ outputDir: burstDir, safeOutputDir: outputDir }, "posix");
-    const run = spawnSync("python3", ["-c", scriptFrom(result), burstDir, outputDir], { encoding: "utf8" });
+    const run = spawnSync(PYTHON_BIN, ["-c", scriptFrom(result), burstDir, outputDir], { encoding: "utf8" });
     assert.notEqual(run.status, 0);
     assert.match(run.stderr, /no valid local/);
     assert.equal(existsSync(outputDir), false);
