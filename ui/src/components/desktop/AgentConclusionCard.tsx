@@ -39,6 +39,7 @@ export interface AgentConclusionCardProps {
     action: "pause" | "resume" | "cancel" | "retry"
   ) => Promise<void>;
   showActionBar?: boolean;
+  evidenceOnly?: boolean;
   turnIndex?: number;
   isRunning?: boolean;
   onRetryTurn?: (runId?: string, turnIndex?: number) => void | Promise<void>;
@@ -92,7 +93,8 @@ export function AgentConclusionCard({
   item,
   agentTasks = [],
   onTaskAction,
-  showActionBar = false,
+  showActionBar,
+  evidenceOnly = false,
   turnIndex,
   isRunning = false,
   onRetryTurn,
@@ -159,7 +161,7 @@ export function AgentConclusionCard({
   const taskRefs = projEvidence.refs.filter((r) => r.kind === "task");
   const taskModels = buildTaskCardModels(taskRefs, agentTasks);
   const shouldRenderActionBar =
-    showActionBar || Boolean(onRetryTurn || onStopRun || usageTotal || citationEvidence);
+    showActionBar ?? Boolean(onRetryTurn || onStopRun || usageTotal || citationEvidence);
 
   return (
     <div
@@ -241,6 +243,7 @@ export function AgentConclusionCard({
           onRequestUsageDetail={onRequestUsageDetail}
           citationEvidence={citationEvidence}
           onSelectBatchRef={onSelectBatchRef}
+          evidenceOnly={evidenceOnly}
         />
       )}
     </div>
