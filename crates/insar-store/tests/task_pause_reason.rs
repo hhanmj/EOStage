@@ -172,6 +172,43 @@ fn engine_pause_is_the_user_transition_plus_a_persisted_reason() {
 }
 
 #[test]
+fn network_pause_survives_restart_but_a_later_manual_pause_clears_eligibility() {
+    let database = TempDatabase::new("network-pause");
+    let mut store = TaskStore::open(&database.0).unwrap();
+    seed_task(&mut store, "network-task");
+    let request = command(
+        &store,
+        "network-task",
+        TaskStateCommandKind::PauseTask,
+        "network-pause",
+    );
+    store
+        .pause_task_for_network(&request, "connect", "network-task-item-0")
+        .unwrap();
+    assert!(store
+        .pause_task_for_network(&request, "auth", "network-task-item-0")
+        .is_err());
+    drop(store);
+    let mut store = TaskStore::open(&database.0).unwrap();
+    assert_eq!(
+        store
+            .load_network_paused_tasks()
+            .unwrap()
+            .get("network-task")
+            .map(|pause| pause.cause.as_str()),
+        Some("connect")
+    );
+    let manual = command(
+        &store,
+        "network-task",
+        TaskStateCommandKind::PauseTask,
+        "manual-pause",
+    );
+    store.update_task(&manual).unwrap();
+    assert!(store.load_network_paused_tasks().unwrap().is_empty());
+}
+
+#[test]
 fn resume_or_a_later_user_pause_clears_the_reason() {
     let database = TempDatabase::new("clears");
     let mut store = TaskStore::open(&database.0).expect("open store");

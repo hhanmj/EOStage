@@ -93,6 +93,20 @@ impl crate::ApplicationService {
         policy_for_settings(service, &settings)
     }
 
+    /// Update the existing worker's shared clients without tearing down the
+    /// runtime or disturbing active connection state until the next request.
+    pub(crate) fn apply_live_network_policy(&self) {
+        let policy = self.network_policy(ServiceRoute::Ordinary).route();
+        if let Ok(runtime) = self.runtime.try_lock() {
+            if let Some(scheduler) = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.scheduler.as_ref())
+            {
+                scheduler.set_network_policy(policy);
+            }
+        }
+    }
+
     pub(crate) fn request_network_policy_apply(&self) {
         let state = &self.network_apply;
         state.requested.fetch_add(1, Ordering::AcqRel);

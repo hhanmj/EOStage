@@ -342,7 +342,7 @@ impl TaskTransferActivityRegistry {
         tasks
             .get(task_id)
             .and_then(|state| state.members.get(&member))
-            .map(|sample| finite_rate(sample.bytes_per_second))
+            .map(|sample| live_member_rate(sample, Instant::now()))
             .ok_or(TransferActivityError::NonMonotonicTime)
     }
 
@@ -488,7 +488,7 @@ fn task_sample(
             state
                 .members
                 .values()
-                .map(|member| member.bytes_per_second)
+                .map(|member| live_member_rate(member, now))
                 .sum(),
         )
     };
@@ -498,6 +498,16 @@ fn task_sample(
         active_count,
         bytes_per_second,
     })
+}
+
+/// A card must not keep showing the last EMA forever while a socket is
+/// idle. Two seconds without a body sample is reported as zero throughput.
+fn live_member_rate(sample: &MemberSample, now: Instant) -> f64 {
+    if now.saturating_duration_since(sample.observed_at) >= Duration::from_secs(2) {
+        0.0
+    } else {
+        finite_rate(sample.bytes_per_second)
+    }
 }
 
 fn finite_rate(value: f64) -> f64 {
@@ -511,6 +521,23 @@ fn finite_rate(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_member_speed_decays_to_zero_after_two_quiet_seconds() {
+        let now = Instant::now();
+        let sample = MemberSample {
+            bytes_completed: 1024,
+            observed_at: now,
+            rate_window_started_at: now,
+            rate_window_started_bytes: 0,
+            bytes_per_second: 4096.0,
+        };
+        assert_eq!(
+            live_member_rate(&sample, now + Duration::from_secs(1)),
+            4096.0
+        );
+        assert_eq!(live_member_rate(&sample, now + Duration::from_secs(2)), 0.0);
+    }
 
     #[test]
     fn recent_stalls_track_within_window_and_prune_expired() {

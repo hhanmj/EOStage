@@ -2,7 +2,83 @@
 //! settings. Every provider and transfer client builder goes through here so
 //! a saved manual proxy reaches all ordinary data-source requests.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use insar_core::{ManualProxy, ProxyPolicy};
+
+/// Identity of the route a newly built client will use. It includes both the
+/// product policy and the effective ambient route, because a System client
+/// captures environment/OS proxy discovery when its connection pool is built.
+/// The digest is only an equality token; it is never logged or persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProxyFingerprint(u64);
+
+impl ProxyFingerprint {
+    pub fn token(&self) -> u64 {
+        self.0
+    }
+
+    pub fn for_policy(policy: ProxyPolicy) -> Self {
+        let mut hash = DefaultHasher::new();
+        format!("{policy:?}").hash(&mut hash);
+        if policy == ProxyPolicy::System {
+            for key in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                key.hash(&mut hash);
+                std::env::var_os(key).hash(&mut hash);
+            }
+            #[cfg(target_os = "macos")]
+            "macos-scutil".hash(&mut hash);
+            #[cfg(target_os = "macos")]
+            if let Ok(output) = std::process::Command::new("/usr/bin/scutil")
+                .arg("--proxy")
+                .output()
+            {
+                output.stdout.hash(&mut hash);
+                output.status.code().hash(&mut hash);
+            }
+            #[cfg(target_os = "windows")]
+            "windows-wininet".hash(&mut hash);
+            #[cfg(target_os = "windows")]
+            if let Ok(output) = std::process::Command::new("reg.exe")
+                .args([
+                    "query",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                    "/v",
+                    "ProxyEnable",
+                ])
+                .output()
+            {
+                output.stdout.hash(&mut hash);
+                output.status.code().hash(&mut hash);
+            }
+            #[cfg(target_os = "windows")]
+            if let Ok(output) = std::process::Command::new("reg.exe")
+                .args([
+                    "query",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                    "/v",
+                    "ProxyServer",
+                ])
+                .output()
+            {
+                output.stdout.hash(&mut hash);
+                output.status.code().hash(&mut hash);
+            }
+            // Linux system clients follow the environment variables above.
+        }
+        Self(hash.finish())
+    }
+}
 
 pub fn blocking_builder_with_proxy(
     builder: reqwest::blocking::ClientBuilder,

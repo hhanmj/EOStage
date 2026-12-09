@@ -2,9 +2,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::Digest;
 
 use insar_core::{
     DownloadFailure, DownloadItemProgress, DownloadItemResult, DownloadOutcome, FrozenTaskSnapshot,
@@ -1225,6 +1227,9 @@ pub trait DownloadWorker: Send + Sync + 'static {
         0
     }
 
+    /// Apply a changed effective route to clients shared with running workers.
+    fn set_network_policy(&self, _policy: insar_core::ProxyPolicy) {}
+
     /// Execute with access to the Scheduler-owned NISAR V2 plan-freeze handshake.
     /// Existing workers remain unchanged until they explicitly enter V2 planning.
     fn execute_with_authority(
@@ -1612,11 +1617,20 @@ fn transfer_checkpoint_retry_delay(retry_count: u32) -> Duration {
         .min(TRANSFER_CHECKPOINT_RETRY_MAX)
 }
 
+#[derive(Clone, Copy)]
+struct LiveNetworkPolicy {
+    policy: insar_core::ProxyPolicy,
+    fingerprint: insar_provider::network_proxy::ProxyFingerprint,
+    generation: u64,
+}
+
 pub struct DownloadScheduler {
     sender: Sender<Message>,
     coordinator: Option<JoinHandle<()>>,
     coordinator_stopping: Arc<AtomicBool>,
     dem_limits: Arc<AtomicU64>,
+    worker: Arc<dyn DownloadWorker>,
+    network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
 }
 
 /// Whole-task admission limits, independent of each task's item concurrency.
@@ -1838,6 +1852,32 @@ impl DownloadScheduler {
         self.wake();
     }
 
+    /// Apply a saved product route immediately, including to clients shared
+    /// with running workers. The coordinator separately watches ambient OS/env
+    /// changes while work or network-paused tasks exist.
+    pub fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        let fingerprint = insar_provider::network_proxy::ProxyFingerprint::for_policy(policy);
+        let mut slot = self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let generation = match slot.as_ref() {
+            Some(current) if current.policy == policy && current.fingerprint == fingerprint => {
+                current.generation
+            }
+            Some(current) => current.generation.saturating_add(1),
+            None => 1,
+        };
+        *slot = Some(LiveNetworkPolicy {
+            policy,
+            fingerprint,
+            generation,
+        });
+        drop(slot);
+        self.worker.set_network_policy(policy);
+        self.wake();
+    }
+
     #[cfg(test)]
     pub(crate) fn start_with_store_and_nisar_freeze_handler_gate_for_test(
         store: SharedTaskStore,
@@ -1876,10 +1916,13 @@ impl DownloadScheduler {
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let worker_sender = sender.clone();
+        let scheduler_worker = Arc::clone(&worker);
         let coordinator_stopping = Arc::new(AtomicBool::new(false));
         let worker_coordinator_stopping = Arc::clone(&coordinator_stopping);
         let dem_limits = Arc::new(AtomicU64::new(limits.packed()));
         let coordinator_dem_limits = Arc::clone(&dem_limits);
+        let network_policy = Arc::new(RwLock::new(None));
+        let coordinator_network_policy = Arc::clone(&network_policy);
         let coordinator = thread::Builder::new()
             .name("insar-download-coordinator".to_string())
             .spawn(move || {
@@ -1896,6 +1939,7 @@ impl DownloadScheduler {
                         dem_limits: coordinator_dem_limits,
                         disk_probe,
                         disk_log,
+                        network_policy: coordinator_network_policy,
                         #[cfg(test)]
                         freeze_handler_gate,
                     },
@@ -1907,6 +1951,8 @@ impl DownloadScheduler {
             coordinator: Some(coordinator),
             coordinator_stopping,
             dem_limits,
+            worker: scheduler_worker,
+            network_policy,
         }
     }
 
@@ -1938,6 +1984,7 @@ struct CoordinatorControl {
     dem_limits: Arc<AtomicU64>,
     disk_probe: Arc<dyn FreeSpaceProbe>,
     disk_log: DiskProbeLogSink,
+    network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
     #[cfg(test)]
     freeze_handler_gate: Option<Arc<NisarPlanFreezeHandlerGate>>,
 }
@@ -1973,6 +2020,11 @@ fn coordinate(
         Arc::clone(&control.disk_probe),
         Arc::clone(&control.disk_log),
     );
+    let mut last_network_check = Instant::now();
+    let mut observed_network_generation = 0_u64;
+    // One startup pass discovers persisted network pauses; once neither active
+    // nor network-paused work exists, fingerprint polling stops completely.
+    let mut network_watch_active = true;
     loop {
         // §3.4: the nearest future orbit recheck folds into the existing
         // receive-timeout computation so a due check wakes the coordinator
@@ -2305,8 +2357,52 @@ fn coordinate(
                             }
                             runtime
                         } else {
-                            persist_result(&mut store, &result);
-                            let runtime = finish_runtime(&mut store, &result);
+                            // Keep the transient item Active under a task hold.
+                            // It resumes from .part without becoming terminal.
+                            let mut network_paused = false;
+                            if let Some(cause) = transient_network_pause_cause(&result) {
+                                if let Ok(Some(runtime)) =
+                                    store.load_scheduler_control_runtime(&result.task_id)
+                                {
+                                    if !runtime.task_paused {
+                                        let request = StoreUpdateTaskRequest {
+                                            task_id: result.task_id.clone(),
+                                            expected_revision: runtime.revision,
+                                            command: StoreTaskCommand {
+                                                kind: TaskStateCommandKind::PauseTask,
+                                                item_ids: vec![],
+                                            },
+                                            event_id: event_id(
+                                                &result.task_id,
+                                                &format!("network-pause-{}", result.item_id),
+                                            ),
+                                            occurred_at: result.finished_at.clone(),
+                                        };
+                                        if store
+                                            .pause_task_for_network(
+                                                &request,
+                                                cause,
+                                                &result.item_id,
+                                            )
+                                            .is_ok()
+                                        {
+                                            network_paused = true;
+                                            let _ = reconcile_live_controls(&store, &mut running);
+                                        }
+                                    }
+                                }
+                            }
+                            if !network_paused {
+                                persist_result(&mut store, &result);
+                            }
+                            let runtime = if network_paused {
+                                store
+                                    .load_scheduler_control_runtime(&result.task_id)
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                finish_runtime(&mut store, &result)
+                            };
                             if result.outcome != DownloadOutcome::Interrupted {
                                 let recorded = runtime.is_some()
                                     || !finished_item_still_active(&store, &result);
@@ -2362,6 +2458,57 @@ fn coordinate(
         }
         if let Ok(mut store) = store.lock() {
             let now = Instant::now();
+            if !running.is_empty() {
+                network_watch_active = true;
+            }
+            if network_watch_active
+                && now.duration_since(last_network_check) >= Duration::from_secs(4)
+            {
+                let paused = store.load_network_paused_tasks().unwrap_or_default();
+                network_watch_active = !running.is_empty() || !paused.is_empty();
+                let current = control
+                    .network_policy
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .copied();
+                if let Some(current) = current {
+                    let fingerprint =
+                        insar_provider::network_proxy::ProxyFingerprint::for_policy(current.policy);
+                    if fingerprint != current.fingerprint
+                        || current.generation != observed_network_generation
+                    {
+                        worker.set_network_policy(current.policy);
+                        if let Some(slot) = control
+                            .network_policy
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_mut()
+                        {
+                            slot.fingerprint = fingerprint;
+                        }
+                        observed_network_generation = current.generation;
+                        for (task_id, network_pause) in paused {
+                            resume_network_paused_task(
+                                &mut store,
+                                &task_id,
+                                &network_pause.item_ids,
+                                fingerprint.token(),
+                            );
+                        }
+                        run_schedule = true;
+                    }
+                }
+                if !network_watch_active {
+                    observed_network_generation = control
+                        .network_policy
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map_or(0, |p| p.generation);
+                }
+                last_network_check = now;
+            }
             if retry_pending_cancelled_finishes(
                 &mut store,
                 &mut pending_cancelled,
@@ -3222,6 +3369,80 @@ fn would_open_item(
     let free_slot =
         usize::try_from(runtime.concurrency).unwrap_or(usize::MAX) > runtime.active_item_ids.len();
     unstarted_active || (free_slot && !runtime.queued_item_ids.is_empty())
+}
+
+/// The narrow failure set eligible for proxy-triggered recovery. Retryable
+/// alone is insufficient: auth, disk and invalid-request failures must stay put.
+fn transient_network_pause_cause(result: &DownloadItemResult) -> Option<&'static str> {
+    if result.outcome != DownloadOutcome::Failed {
+        return None;
+    }
+    let failure = result.failure.as_ref()?;
+    if !failure.retryable || failure.code != "DL005" {
+        return None;
+    }
+    let marker = "network_cause=";
+    let start = failure.reason_zh.find(marker)? + marker.len();
+    let cause = failure.reason_zh[start..]
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    match cause {
+        "connect" => Some("connect"),
+        "proxy" => Some("proxy"),
+        "dns" => Some("dns"),
+        "timeout" => Some("timeout"),
+        "stream_interrupted" => Some("stream_interrupted"),
+        _ => None,
+    }
+}
+
+fn resume_network_paused_task(
+    store: &mut TaskStore,
+    task_id: &str,
+    network_item_ids: &[String],
+    fingerprint: u64,
+) -> bool {
+    let Ok(Some(runtime)) = store.load_scheduler_control_runtime(task_id) else {
+        return false;
+    };
+    if !runtime.task_paused
+        || !network_item_ids
+            .iter()
+            .all(|item_id| runtime.active_item_ids.contains(item_id))
+    {
+        return false;
+    }
+    let request = StoreUpdateTaskRequest {
+        task_id: task_id.to_owned(),
+        expected_revision: runtime.revision,
+        command: StoreTaskCommand {
+            kind: TaskStateCommandKind::ResumeTask,
+            item_ids: vec![],
+        },
+        event_id: event_id(task_id, &format!("proxy-recovery-{fingerprint}")),
+        occurred_at: timestamp_now(),
+    };
+    let Ok(updated) = store.update_task(&request) else {
+        return false;
+    };
+    let digest = sha2::Sha256::digest(request.event_id.as_bytes());
+    if !updated.runtime.paused_item_ids.is_empty() {
+        let _ = store.update_task(&StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: updated.runtime.revision,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ResumeItems,
+                item_ids: updated.runtime.paused_item_ids.clone(),
+            },
+            event_id: format!(
+                "proxy-recovery-items-{}-{digest:x}",
+                updated.runtime.revision
+            ),
+            occurred_at: request.occurred_at,
+        });
+    }
+    true
 }
 
 /// The user's pause transition with the typed reason on its event. A lost

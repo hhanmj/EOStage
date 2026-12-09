@@ -554,6 +554,7 @@ pub struct ResolvedTransferSession {
     recovery_identity: Option<String>,
     recovered_checkpoint: Option<PartCheckpoint>,
     checkpoint_checked: bool,
+    speed_collapse: crate::stream_health::SpeedCollapseWatchdog,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -578,6 +579,7 @@ impl ResolvedTransferSession {
             recovery_identity: None,
             recovered_checkpoint: None,
             checkpoint_checked: false,
+            speed_collapse: crate::stream_health::SpeedCollapseWatchdog::new(Default::default()),
         })
     }
 
@@ -907,7 +909,7 @@ fn apply_resolved_asset_access(
     current_url: &Url,
     runtime_bearer: Option<&SecretString>,
     builder: RequestBuilder,
-    uncredentialed_client: &Client,
+    uncredentialed_client: Client,
 ) -> RequestBuilder {
     let carries_asset_access = current_url == initial_url
         || asset.host_policy().is_some_and(|policy| {
@@ -977,9 +979,9 @@ impl Default for TransferEngineRuntimeConfig {
 }
 
 pub struct HttpTransfer {
-    client: Client,
-    range_client: OnceLock<Client>,
-    uncredentialed_client: OnceLock<Client>,
+    clients: std::sync::RwLock<HttpClientBundle>,
+    proxy_policy: std::sync::RwLock<ProxyPolicy>,
+    proxy_fingerprint: std::sync::RwLock<insar_provider::network_proxy::ProxyFingerprint>,
     cookie_jar: Arc<Jar>,
     resolved_earthdata_session_endpoints: ResolvedEarthdataSessionEndpoints,
     /// One Earthdata session (bearer plus the ASF cookie in `cookie_jar`) shared
@@ -992,7 +994,6 @@ pub struct HttpTransfer {
     options: TransferOptions,
     #[cfg(test)]
     checkpoint_interval_bytes: Option<u64>,
-    proxy_policy: ProxyPolicy,
     /// Downloader D3: the SHA-256 each streaming landing computed, keyed by
     /// destination, until the worker takes it for the landing ledger.
     landed_sha256: std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
@@ -1007,6 +1008,28 @@ pub struct HttpTransfer {
     dynamic_segment_splits_count: AtomicU64,
     slow_connection_shed_count: AtomicU64,
     resume_overlap_verified_count: AtomicU64,
+}
+
+struct HttpClientBundle {
+    client: Client,
+    range_client: OnceLock<Client>,
+    uncredentialed_client: OnceLock<Client>,
+}
+
+fn build_primary_client(
+    options: TransferOptions,
+    proxy_policy: ProxyPolicy,
+    cookie_jar: Arc<Jar>,
+) -> Result<Client, reqwest::Error> {
+    insar_provider::network_proxy::blocking_builder_with_proxy(
+        Client::builder()
+            .redirect(Policy::none())
+            .cookie_provider(cookie_jar)
+            .timeout(options.timeout)
+            .connect_timeout(options.timeout.min(Duration::from_secs(30))),
+        proxy_policy,
+    )
+    .build()
 }
 
 #[derive(Default)]
@@ -1251,8 +1274,8 @@ impl HttpTransfer {
         Self::new_with_proxy_policy(options, ProxyPolicy::Direct)
     }
 
-    pub const fn proxy_policy(&self) -> ProxyPolicy {
-        self.proxy_policy
+    pub fn proxy_policy(&self) -> ProxyPolicy {
+        *self.proxy_policy.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Contact Earthdata Login without creating, renewing, or revoking a token.
@@ -1272,7 +1295,7 @@ impl HttpTransfer {
             TransferAuth::Basic { username, password } => {
                 let url = endpoint_origin_path("/api/users/tokens");
                 let response = self
-                    .client
+                    .active_streaming_client()
                     .get(url)
                     .basic_auth(username.expose(), Some(password.expose()))
                     .send();
@@ -1314,7 +1337,12 @@ impl HttpTransfer {
                 }
                 if let Some(uid) = uid_candidate {
                     let profile_url = endpoint_origin_path(&format!("/api/users/{uid}"));
-                    match self.client.get(profile_url).bearer_auth(raw_token).send() {
+                    match self
+                        .active_streaming_client()
+                        .get(profile_url)
+                        .bearer_auth(raw_token)
+                        .send()
+                    {
                         Ok(resp) if resp.status().is_success() => {
                             return EarthdataAuthProbeOutcome::Valid;
                         }
@@ -1341,7 +1369,7 @@ impl HttpTransfer {
                     .authorize_url
                     .clone();
                 let response = self
-                    .client
+                    .active_streaming_client()
                     .get(auth_url.clone())
                     .bearer_auth(raw_token)
                     .send();
@@ -1428,20 +1456,19 @@ impl HttpTransfer {
             return Err(TransferRequestError::InvalidOptions);
         }
         let cookie_jar = Arc::new(Jar::default());
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .cookie_provider(cookie_jar.clone())
-            .timeout(options.timeout)
-            .connect_timeout(options.timeout.min(Duration::from_secs(30)));
-        let client =
-            insar_provider::network_proxy::blocking_builder_with_proxy(client, proxy_policy)
-                .build()
-                .map_err(|_| TransferRequestError::ClientBuild)?;
+        let client = build_primary_client(options, proxy_policy, cookie_jar.clone())
+            .map_err(|_| TransferRequestError::ClientBuild)?;
         let engine_config = TransferEngineRuntimeConfig::default();
         Ok(Self {
-            client,
-            range_client: OnceLock::new(),
-            uncredentialed_client: OnceLock::new(),
+            clients: std::sync::RwLock::new(HttpClientBundle {
+                client,
+                range_client: OnceLock::new(),
+                uncredentialed_client: OnceLock::new(),
+            }),
+            proxy_policy: std::sync::RwLock::new(proxy_policy),
+            proxy_fingerprint: std::sync::RwLock::new(
+                insar_provider::network_proxy::ProxyFingerprint::for_policy(proxy_policy),
+            ),
             cookie_jar,
             resolved_earthdata_session_endpoints: ResolvedEarthdataSessionEndpoints::official(),
             earthdata_session: std::sync::Mutex::new(EarthdataSessionCache::default()),
@@ -1449,7 +1476,6 @@ impl HttpTransfer {
             options,
             #[cfg(test)]
             checkpoint_interval_bytes: None,
-            proxy_policy,
             landed_sha256: std::sync::Mutex::new(std::collections::HashMap::new()),
             engine_config,
             staging_free_space_probe: default_free_space_probe(),
@@ -1465,44 +1491,101 @@ impl HttpTransfer {
         })
     }
 
-    fn range_client(&self) -> &Client {
-        self.range_client.get_or_init(|| {
-            let range_client = Client::builder()
-                .redirect(Policy::none())
-                // Earthdata/ASF cumulus objects resolve through an EDL OAuth 302
-                // chain that issues an `asf-urs` session cookie; the Range client
-                // must share the same cookie jar so the redirect chain converges.
-                .cookie_provider(self.cookie_jar.clone())
-                // reqwest blocking timeouts apply independently to connect, send,
-                // and each body read. Continuous progress therefore resets this
-                // idle-I/O bound; it is not a total deadline for the Range body.
-                // Earthdata/ASF EDL OAuth redirects and Bhoonidhi proxy hops can
-                // spend several seconds waiting on response headers, so allow up
-                // to 30s per phase/read while still bounded by `self.options.timeout`.
-                .timeout(self.options.timeout.min(Duration::from_secs(30)))
-                .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
-            insar_provider::network_proxy::blocking_builder_with_proxy(
-                range_client,
-                self.proxy_policy,
-            )
-            .build()
-            .unwrap_or_else(|_| self.client.clone())
-        })
+    fn range_client(&self) -> Client {
+        let clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        clients
+            .range_client
+            .get_or_init(|| {
+                let range_client = Client::builder()
+                    .redirect(Policy::none())
+                    // Earthdata/ASF cumulus objects resolve through an EDL OAuth 302
+                    // chain that issues an `asf-urs` session cookie; the Range client
+                    // must share the same cookie jar so the redirect chain converges.
+                    .cookie_provider(self.cookie_jar.clone())
+                    // reqwest blocking timeouts apply independently to connect, send,
+                    // and each body read. Continuous progress therefore resets this
+                    // idle-I/O bound; it is not a total deadline for the Range body.
+                    // Earthdata/ASF EDL OAuth redirects and Bhoonidhi proxy hops can
+                    // spend several seconds waiting on response headers, so allow up
+                    // to 30s per phase/read while still bounded by `self.options.timeout`.
+                    .timeout(self.options.timeout.min(Duration::from_secs(30)))
+                    .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
+                insar_provider::network_proxy::blocking_builder_with_proxy(
+                    range_client,
+                    self.proxy_policy(),
+                )
+                .build()
+                .unwrap_or_else(|_| clients.client.clone())
+            })
+            .clone()
     }
 
-    fn uncredentialed_client(&self) -> &Client {
-        self.uncredentialed_client.get_or_init(|| {
-            let uncredentialed_client = Client::builder()
-                .redirect(Policy::none())
-                .timeout(self.options.timeout)
-                .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
-            insar_provider::network_proxy::blocking_builder_with_proxy(
-                uncredentialed_client,
-                self.proxy_policy,
-            )
-            .build()
-            .unwrap_or_else(|_| self.client.clone())
-        })
+    fn uncredentialed_client(&self) -> Client {
+        let clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        clients
+            .uncredentialed_client
+            .get_or_init(|| {
+                let uncredentialed_client = Client::builder()
+                    .redirect(Policy::none())
+                    .timeout(self.options.timeout)
+                    .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
+                insar_provider::network_proxy::blocking_builder_with_proxy(
+                    uncredentialed_client,
+                    self.proxy_policy(),
+                )
+                .build()
+                .unwrap_or_else(|_| clients.client.clone())
+            })
+            .clone()
+    }
+
+    /// Rebuild all connection pools when the effective route changes. Existing
+    /// responses retain their old sockets; the next request uses the new route.
+    pub fn set_proxy_policy(&self, proxy_policy: ProxyPolicy) -> bool {
+        let fingerprint = insar_provider::network_proxy::ProxyFingerprint::for_policy(proxy_policy);
+        if proxy_policy == self.proxy_policy()
+            && fingerprint
+                == *self
+                    .proxy_fingerprint
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+        {
+            return false;
+        }
+        let Ok(client) =
+            build_primary_client(self.options, proxy_policy, Arc::clone(&self.cookie_jar))
+        else {
+            return false;
+        };
+        let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        *clients = HttpClientBundle {
+            client,
+            range_client: OnceLock::new(),
+            uncredentialed_client: OnceLock::new(),
+        };
+        *self.proxy_policy.write().unwrap_or_else(|e| e.into_inner()) = proxy_policy;
+        *self
+            .proxy_fingerprint
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = fingerprint;
+        true
+    }
+
+    /// A failed transport must never leave a poisoned keep-alive circuit in
+    /// reuse. The route itself stays unchanged, but every pool is fresh.
+    pub fn rebuild_after_transport_error(&self) {
+        if let Ok(client) = build_primary_client(
+            self.options,
+            self.proxy_policy(),
+            Arc::clone(&self.cookie_jar),
+        ) {
+            let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+            *clients = HttpClientBundle {
+                client,
+                range_client: OnceLock::new(),
+                uncredentialed_client: OnceLock::new(),
+            };
+        }
     }
 
     /// Overrides the per-file HTTP Range connection count (`1`, `2`, `4`, or `8`).
@@ -1709,8 +1792,12 @@ impl HttpTransfer {
             .unwrap_or_else(|| active_transfer_engine_prefs().stall_reconnect_enabled)
     }
 
-    fn active_streaming_client(&self) -> &Client {
-        &self.client
+    fn active_streaming_client(&self) -> Client {
+        self.clients
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .client
+            .clone()
     }
 
     fn resolve_ssd_staging_dir(&self, destination: &Path) -> Option<PathBuf> {
@@ -1859,9 +1946,12 @@ impl HttpTransfer {
             return Err(earthdata_session_cancelled_failure());
         }
 
-        let token_response = authorize(self.client.post(endpoints.token_url.clone()))
-            .send()
-            .map_err(|err| earthdata_session_transport_failure_for_reqwest(&err))?;
+        let token_response = authorize(
+            self.active_streaming_client()
+                .post(endpoints.token_url.clone()),
+        )
+        .send()
+        .map_err(|err| earthdata_session_transport_failure_for_reqwest(&err))?;
         let token_status = token_response.status();
         if matches!(
             token_status,
@@ -1912,7 +2002,7 @@ impl HttpTransfer {
                     retryable: true,
                 });
             }
-            let mut builder = self.client.get(current.clone());
+            let mut builder = self.active_streaming_client().get(current.clone());
             if same_origin(&initial, &current) {
                 builder = authorize(builder);
             }
@@ -2373,7 +2463,7 @@ impl HttpTransfer {
     {
         let range_header = (resume_from > 0).then(|| format!("bytes={resume_from}-"));
         self.send_with_range_header(
-            self.active_streaming_client(),
+            &self.active_streaming_client(),
             initial_url,
             range_header.as_deref(),
             if_range,
@@ -2427,7 +2517,12 @@ impl HttpTransfer {
                     builder = builder.header(IF_RANGE, if_range);
                 }
             }
-            let response = builder.send().map_err(AttemptError::transport)?;
+            let response = builder.send().map_err(|error| {
+                if error.is_connect() || error.is_timeout() || error.is_body() {
+                    self.rebuild_after_transport_error();
+                }
+                AttemptError::transport(error)
+            })?;
             crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
                 response.url(),
                 response.status().as_u16(),
@@ -2960,6 +3055,9 @@ impl HttpTransfer {
                     return self.clear_completed_checkpoint(effective_request, session, result);
                 }
                 Err(error) => {
+                    if error.failure.reason_zh.contains("network_cause=") {
+                        self.rebuild_after_transport_error();
+                    }
                     last_failure = error.failure;
                     if !apply_part_action(&effective_request.destination, error.part) {
                         return ResolvedTransferResult::Finished(part_set_aside_failure(
@@ -3393,7 +3491,8 @@ impl HttpTransfer {
                 .map(|binding| (binding, response_validator.clone()));
             session.record_response_validator(response_validator, validator_diagnostic)?;
             let expected = expected_size.or(remote_total);
-            match self.stream_response_to_part(
+            let mut part_opened = false;
+            let stream_result = self.stream_response_to_part(
                 request,
                 final_destination,
                 attempt,
@@ -3412,8 +3511,13 @@ impl HttpTransfer {
                 checkpoint
                     .as_ref()
                     .map(|(binding, validator)| (binding.as_str(), validator)),
-                &mut || session.mark_part_opened(),
-            ) {
+                &mut || part_opened = true,
+                &mut session.speed_collapse,
+            );
+            if part_opened {
+                session.mark_part_opened();
+            }
+            match stream_result {
                 Ok(result) => {
                     if result.outcome == DownloadOutcome::Completed {
                         self.effective_host_concurrency()
@@ -3438,10 +3542,15 @@ impl HttpTransfer {
                             zero_progress_stalls,
                         ));
                     }
+                    self.rebuild_after_transport_error();
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
                     is_stall_retry = true;
-                    if wait_backoff(Duration::from_millis(25), cancelled) {
+                    let exponent = stall_reconnects.saturating_sub(1).min(4);
+                    let jitter_ms =
+                        (offset ^ u64::from(attempt) ^ u64::from(stall_reconnects)) % 100;
+                    let delay = Duration::from_millis(25_u64 * (1_u64 << exponent) + jitter_ms);
+                    if wait_backoff(delay, cancelled) {
                         return Ok(ResolvedTransferResult::Finished(interrupted(
                             &request.destination,
                             attempt,
@@ -3463,7 +3572,7 @@ impl HttpTransfer {
             return Err(BurstSessionError::CookieRequired);
         };
         let token_response = self
-            .client
+            .active_streaming_client()
             .post(endpoints.token_url.clone())
             .basic_auth(username.expose(), Some(password.expose()))
             .send()
@@ -3483,7 +3592,7 @@ impl HttpTransfer {
         let mut current = initial.clone();
         let mut redirect_budget = RedirectBudget::default();
         loop {
-            let mut builder = self.client.get(current.clone());
+            let mut builder = self.active_streaming_client().get(current.clone());
             if current == initial || auth_allowed_redirect(&initial, &current) {
                 builder = builder.basic_auth(username.expose(), Some(password.expose()));
             }
@@ -3612,6 +3721,9 @@ impl HttpTransfer {
             ) {
                 Ok(result) => return result,
                 Err(error) => {
+                    if error.failure.reason_zh.contains("network_cause=") {
+                        self.rebuild_after_transport_error();
+                    }
                     last_failure = error.failure;
                     if !apply_part_action(&effective_request.destination, error.part) {
                         return part_set_aside_failure(&effective_request.destination, attempt);
@@ -3824,10 +3936,15 @@ impl HttpTransfer {
                             zero_progress_stalls,
                         ));
                     }
+                    self.rebuild_after_transport_error();
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
                     is_stall_retry = true;
-                    if wait_backoff(Duration::from_millis(25), cancelled) {
+                    let exponent = stall_reconnects.saturating_sub(1).min(4);
+                    let jitter_ms =
+                        (offset ^ u64::from(attempt) ^ u64::from(stall_reconnects)) % 100;
+                    let delay = Duration::from_millis(25_u64 * (1_u64 << exponent) + jitter_ms);
+                    if wait_backoff(delay, cancelled) {
                         return Ok(interrupted(&request.destination, attempt));
                     }
                     continue;
@@ -3962,6 +4079,7 @@ impl HttpTransfer {
         progress: &mut dyn FnMut(TransferUpdate),
         checkpoint: Option<(&str, &RemoteValidator)>,
         on_open: &mut dyn FnMut(),
+        speed_collapse: &mut crate::stream_health::SpeedCollapseWatchdog,
     ) -> Result<TransferResult, AttemptError> {
         let response_status = IntegrityResponseStatusClass::from_status(response.status());
         let integrity_diagnostic = |subtype, size_relation| IntegrityDiagnostic {
@@ -4101,6 +4219,7 @@ impl HttpTransfer {
         } else {
             Vec::new()
         };
+        let health_started = Instant::now();
         let mut watchdog = StallWatchdog::new(
             self.effective_stall_enabled(),
             self.engine_config.stall_min_bps,
@@ -4272,6 +4391,7 @@ impl HttpTransfer {
                     if let Some(started) = acquire_started {
                         watchdog.extend_for_pacing(started.elapsed());
                     }
+                    let read_started = Instant::now();
                     let count = match reader.read(&mut buffer[..grant]) {
                         Ok(n) => {
                             limiter.refund(grant.saturating_sub(n));
@@ -4364,6 +4484,28 @@ impl HttpTransfer {
                         )
                     })?;
                     watchdog.record(count as u64, Instant::now());
+                    if speed_collapse.observe(
+                        count as u64,
+                        read_started.elapsed(),
+                        expected.unwrap_or(written).saturating_sub(written),
+                        health_started.elapsed(),
+                    ) {
+                        self.rebuild_after_transport_error();
+                        writer.flush().map_err(AttemptError::file_io)?;
+                        writer
+                            .get_ref()
+                            .sync_data()
+                            .map_err(AttemptError::file_io)?;
+                        let _ = save_part_meta_checkpoint(
+                            &request.destination,
+                            writer.get_ref(),
+                            &url_digest,
+                            response_etag.clone(),
+                            response_last_modified.clone(),
+                            None,
+                        );
+                        return Err(AttemptError::stalled(written));
+                    }
                     if watchdog.is_stalled(
                         Instant::now(),
                         limiter.effective_stall_min_bps(self.engine_config.stall_min_bps),
@@ -4633,6 +4775,8 @@ impl HttpTransfer {
             ));
         }
         let expected = request.expected_size.or(remote_total);
+        let mut speed_collapse =
+            crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
         let result = self.stream_response_to_part(
             request,
             final_destination,
@@ -4651,6 +4795,7 @@ impl HttpTransfer {
             progress,
             None,
             &mut || {},
+            &mut speed_collapse,
         )?;
         if result.outcome == DownloadOutcome::Completed {
             self.effective_host_concurrency()
@@ -4885,7 +5030,7 @@ impl HttpTransfer {
             let range_header = format!("bytes={}-{}", first_range.start, first_range.end - 1);
             let if_range = prior_validator.as_ref().and_then(if_range_value);
             let Some(probe_resp) = self.send_with_range_header(
-                self.active_streaming_client(),
+                &self.active_streaming_client(),
                 &request.url,
                 Some(&range_header),
                 if_range,
@@ -5420,6 +5565,9 @@ impl HttpTransfer {
             let seg_id = acquired.seg_id;
             let mut partial_eof_retries: u32 = 0;
 
+            let health_started = Instant::now();
+            let mut speed_collapse =
+                crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
             'segment: loop {
                 if cancelled() || worker_abort.load(Ordering::Acquire) {
                     pool.release_segment(seg_id, worker_id, false);
@@ -5451,7 +5599,7 @@ impl HttpTransfer {
                     let range_header = format!("bytes={req_start}-{}", req_end - 1);
                     let Some(resp) = self
                         .send_with_range_header(
-                            self.active_streaming_client(),
+                            &self.active_streaming_client(),
                             initial_url,
                             Some(&range_header),
                             if_range,
@@ -5730,9 +5878,13 @@ impl HttpTransfer {
                                     ),
                                 ));
                             }
+                            self.rebuild_after_transport_error();
                             self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                             segment_stall_reconnects.fetch_add(1, Ordering::Relaxed);
-                            thread::sleep(Duration::from_millis(25));
+                            let reconnects = segment_stall_reconnects.load(Ordering::Relaxed);
+                            let exponent = reconnects.saturating_sub(1).min(4);
+                            let delay = Duration::from_millis(25_u64 * (1_u64 << exponent));
+                            thread::sleep(delay);
                             continue 'segment;
                         }
                         Err(err) => {
@@ -5795,6 +5947,7 @@ impl HttpTransfer {
                     if let Some(started) = acquire_started {
                         watchdog.extend_for_pacing(started.elapsed());
                     }
+                    let read_started = Instant::now();
                     let count = match reader.read(&mut buf[..grant]) {
                         Ok(0) => {
                             limiter.refund(grant);
@@ -5825,6 +5978,17 @@ impl HttpTransfer {
                             ));
                         }
                     };
+                    if speed_collapse.observe(
+                        count as u64,
+                        read_started.elapsed(),
+                        plan.total_length()
+                            .saturating_sub(offset.saturating_add(count as u64)),
+                        health_started.elapsed(),
+                    ) {
+                        self.rebuild_after_transport_error();
+                        stalled_this_stream = true;
+                        break;
+                    }
                     let claim = pool.claim_write(seg_id, count as u64);
                     if claim.allowed > 0 {
                         let allowed_usize = claim.allowed as usize;
@@ -5927,9 +6091,12 @@ impl HttpTransfer {
                             AttemptError::stall_exhausted(stall_reconnects, zero_progress_stalls),
                         ));
                     }
+                    self.rebuild_after_transport_error();
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     segment_stall_reconnects.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(25));
+                    let reconnects = segment_stall_reconnects.load(Ordering::Relaxed);
+                    let exponent = reconnects.saturating_sub(1).min(4);
+                    thread::sleep(Duration::from_millis(25_u64 * (1_u64 << exponent)));
                     continue 'segment;
                 }
 
@@ -7871,6 +8038,79 @@ fn trusted_redirect_evidence(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn effective_proxy_change_rebuilds_client_and_routes_through_new_proxy() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn proxy(status: &'static str) -> (std::net::SocketAddr, thread::JoinHandle<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 2048];
+                let count = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                String::from_utf8_lossy(&request[..count]).into_owned()
+            });
+            (address, handle)
+        }
+
+        let (first_address, first_seen) = proxy("502 Bad Gateway");
+        let (second_address, second_seen) = proxy("503 Service Unavailable");
+        let first = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", first_address.port()).unwrap(),
+        );
+        let second = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", second_address.port()).unwrap(),
+        );
+        let fingerprint = insar_provider::network_proxy::ProxyFingerprint::for_policy(first);
+        assert_ne!(
+            fingerprint,
+            insar_provider::network_proxy::ProxyFingerprint::for_policy(second)
+        );
+        let transfer = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                timeout: Duration::from_secs(2),
+                ..TransferOptions::default()
+            },
+            first,
+        )
+        .unwrap();
+        assert_eq!(
+            transfer
+                .active_streaming_client()
+                .get("http://127.0.0.1:9/proxy-probe")
+                .send()
+                .unwrap()
+                .status(),
+            502
+        );
+        assert!(first_seen
+            .join()
+            .unwrap()
+            .starts_with("GET http://127.0.0.1:9/proxy-probe HTTP/1.1"));
+        assert!(!transfer.set_proxy_policy(first));
+        assert!(transfer.set_proxy_policy(second));
+        assert_eq!(
+            transfer
+                .active_streaming_client()
+                .get("http://127.0.0.1:9/proxy-probe")
+                .send()
+                .unwrap()
+                .status(),
+            503
+        );
+        assert!(second_seen
+            .join()
+            .unwrap()
+            .starts_with("GET http://127.0.0.1:9/proxy-probe HTTP/1.1"));
+    }
+
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -7949,7 +8189,7 @@ mod tests {
             &source,
             &source,
             None,
-            transfer.client.get(source.clone()),
+            transfer.active_streaming_client().get(source.clone()),
             transfer.uncredentialed_client(),
         )
         .build()
@@ -7960,7 +8200,9 @@ mod tests {
             &source,
             &signed_object,
             None,
-            transfer.client.get(signed_object.clone()),
+            transfer
+                .active_streaming_client()
+                .get(signed_object.clone()),
             transfer.uncredentialed_client(),
         )
         .build()

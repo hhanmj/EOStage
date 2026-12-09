@@ -5230,6 +5230,7 @@ impl ApplicationService {
             })?;
         }
         drop(io_guard);
+        self.apply_live_network_policy();
         self.request_network_policy_apply();
         Ok(settings)
     }
@@ -12913,6 +12914,10 @@ impl ApplicationService {
                 dem_settings.max_concurrent_conversions,
             )
             .expect("validated persisted DEM settings"),
+        );
+        scheduler.set_network_policy(
+            self.network_policy(network_routes::ServiceRoute::Ordinary)
+                .route(),
         );
         Ok(ServiceRuntime {
             store,

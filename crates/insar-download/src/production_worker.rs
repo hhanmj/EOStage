@@ -513,8 +513,8 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
 type NisarSubsetV2ScienceRetryBackoff = Arc<dyn Fn(u32, Option<u16>) -> Duration + Send + Sync>;
 
 pub struct ProductionDownloadWorker {
-    asf: AsfHttpClient,
-    orbit: OrbitHttpClient,
+    asf: std::sync::RwLock<AsfHttpClient>,
+    orbit: std::sync::RwLock<OrbitHttpClient>,
     /// Existing ASF/Orbit system-route transfer. It remains unchanged when a
     /// CDSE session is attached with an explicit diagnostic route.
     transfer: Arc<HttpTransfer>,
@@ -744,8 +744,12 @@ impl ProductionDownloadWorker {
         );
         let native_backend: Arc<dyn TransferBackend> = transfer.clone();
         Ok(Self {
-            asf: AsfHttpClient::production().map_err(|_| ProductionWorkerError::AsfClient)?,
-            orbit: OrbitHttpClient::production().map_err(|_| ProductionWorkerError::OrbitClient)?,
+            asf: std::sync::RwLock::new(
+                AsfHttpClient::production().map_err(|_| ProductionWorkerError::AsfClient)?,
+            ),
+            orbit: std::sync::RwLock::new(
+                OrbitHttpClient::production().map_err(|_| ProductionWorkerError::OrbitClient)?,
+            ),
             transfer,
             cdse_transfer,
             bhoonidhi_transfer: None,
@@ -795,21 +799,16 @@ impl ProductionDownloadWorker {
         network_policy: ProviderNetworkPolicy,
     ) -> Result<(), ProductionWorkerError> {
         let policy = network_policy.route();
-        let transfer = Arc::new(
-            HttpTransfer::new_with_proxy_policy(self.transfer_options, policy)
-                .map_err(|_| ProductionWorkerError::TransferClient)?,
-        );
-        let backend: Arc<dyn TransferBackend> = transfer.clone();
-        self.transfer = transfer;
-        self.transfer_backends = TransferBackendSelector::native(backend);
-        self.mpc_transfer = Arc::new(
-            HttpTransfer::new_with_proxy_policy(self.transfer_options, policy)
-                .map_err(|_| ProductionWorkerError::TransferClient)?,
-        );
-        self.asf = AsfHttpClient::production_with_network_policy(network_policy)
-            .map_err(|_| ProductionWorkerError::AsfClient)?;
-        self.orbit = OrbitHttpClient::production_with_network_policy(network_policy)
-            .map_err(|_| ProductionWorkerError::OrbitClient)?;
+        // Mutate the shared transfer in place: workers already executing hold
+        // this Arc and must see the new route on their next Range request.
+        self.transfer.set_proxy_policy(policy);
+        self.mpc_transfer.set_proxy_policy(policy);
+        *self.asf.write().unwrap_or_else(|e| e.into_inner()) =
+            AsfHttpClient::production_with_network_policy(network_policy)
+                .map_err(|_| ProductionWorkerError::AsfClient)?;
+        *self.orbit.write().unwrap_or_else(|e| e.into_inner()) =
+            OrbitHttpClient::production_with_network_policy(network_policy)
+                .map_err(|_| ProductionWorkerError::OrbitClient)?;
         Ok(())
     }
 
@@ -1887,6 +1886,37 @@ impl EarthdataSessionOwner for ProductionDownloadWorker {
 }
 
 impl DownloadWorker for ProductionDownloadWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        self.transfer.set_proxy_policy(policy);
+        self.mpc_transfer.set_proxy_policy(policy);
+        if let Some(transfer) = self.cdse_transfer.as_ref() {
+            transfer.set_proxy_policy(policy);
+        }
+        if let Some(transfer) = self.usgs_transfer.as_ref() {
+            transfer.set_proxy_policy(policy);
+        }
+        // Preserve the existing Bhoonidhi contract: Direct mode keeps its
+        // system route, while Manual/Auto follow the effective ordinary route.
+        if policy != insar_core::ProxyPolicy::Direct {
+            if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
+                transfer.set_proxy_policy(policy);
+            }
+        }
+        let network_policy = match policy {
+            insar_core::ProxyPolicy::Direct => insar_core::ProviderNetworkPolicy::direct(),
+            insar_core::ProxyPolicy::System => insar_core::ProviderNetworkPolicy::system(),
+            insar_core::ProxyPolicy::Manual(proxy) => {
+                insar_core::ProviderNetworkPolicy::manual(proxy)
+            }
+        };
+        if let Ok(client) = AsfHttpClient::production_with_network_policy(network_policy) {
+            *self.asf.write().unwrap_or_else(|e| e.into_inner()) = client;
+        }
+        if let Ok(client) = OrbitHttpClient::production_with_network_policy(network_policy) {
+            *self.orbit.write().unwrap_or_else(|e| e.into_inner()) = client;
+        }
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         let resolver_state = if self.resolver_runtime_ready() {
             insar_core::RuntimeReadinessState::Ready
@@ -3269,6 +3299,23 @@ impl ProductionDownloadWorker {
                     bytes_completed,
                     now,
                 );
+                // A resumed body starts at zero throughput. Publish that
+                // immediately instead of leaving the previous socket's EMA
+                // on the task card until the first new byte arrives.
+                progress(DownloadItemProgress {
+                    task_id: task_id.to_owned(),
+                    item_id: item_id.to_owned(),
+                    status: if control.is_paused() {
+                        DownloadItemStatus::Paused
+                    } else {
+                        DownloadItemStatus::Active
+                    },
+                    bytes_completed,
+                    total_bytes: None,
+                    bytes_per_second: 0.0,
+                    attempt: u64::from(attempt),
+                    updated_at: timestamp_now(),
+                });
             }
             TransferUpdate::Progress(value) => {
                 let _ = self.transfer_activity.observe_bytes(
@@ -3402,12 +3449,15 @@ impl ProductionDownloadWorker {
                     Some("RESORB") => insar_core::OrbitProductType::RESORB,
                     _ => insar_core::OrbitProductType::POEORB,
                 };
-                self.orbit.resolve_with_orbit_type(
-                    &work.item.item_id,
-                    work.item.acquisition_datetime.as_deref(),
-                    requested_orbit_type,
-                    &|| control.is_cancelled(),
-                )
+                self.orbit
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolve_with_orbit_type(
+                        &work.item.item_id,
+                        work.item.acquisition_datetime.as_deref(),
+                        requested_orbit_type,
+                        &|| control.is_cancelled(),
+                    )
             }
             DownloadProviderKind::AsfSentinel1 => match sentinel_resolution_plan(&work) {
                 Ok(SentinelResolutionPlan::Frozen {
@@ -3419,7 +3469,7 @@ impl ProductionDownloadWorker {
                     file_name,
                     product_type,
                 }) => resolve_asf_download(
-                    &self.asf,
+                    &*self.asf.read().unwrap_or_else(|e| e.into_inner()),
                     &work.item.item_id,
                     &file_name,
                     &product_type,
