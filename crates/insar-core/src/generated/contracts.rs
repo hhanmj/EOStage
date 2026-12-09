@@ -1941,10 +1941,20 @@ pub struct TaskOverviewOperation {
     pub source_vertical_datum: Option<String>,
     #[serde(default)]
     pub convert: Option<bool>,
+    #[serde(default)]
+    pub bbox: Option<Vec<f64>>,
 }
 
 impl TaskOverviewOperation {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.bbox {
+            if value.len() < 4 {
+                return Err("bbox must contain at least 4 items".to_string());
+            }
+            if value.len() > 4 {
+                return Err("bbox must contain at most 4 items".to_string());
+            }
+        }
         Ok(())
     }
 }

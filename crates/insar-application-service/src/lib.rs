@@ -1246,6 +1246,8 @@ pub trait DemOperationPort: Send + Sync + 'static {
 }
 
 /// Native HTTP body activity only; never raster size or estimated output progress.
+/// `BytesReceived` is the cumulative body-local byte count for the current
+/// `BodyStarted`/`BodyStopped` interval, matching `TaskTransferActivityRegistry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemTransferEvent {
     BodyStarted,
@@ -3406,9 +3408,13 @@ impl Sentinel2L1cBandWorker {
             &mut |delta| {
                 received = received.saturating_add(delta);
                 let observed_at = std::time::Instant::now();
-                let _ =
-                    self.transfer_activity
-                        .observe_bytes(&task_id, &item_id, 1, delta, observed_at);
+                let _ = self.transfer_activity.observe_bytes(
+                    &task_id,
+                    &item_id,
+                    1,
+                    received,
+                    observed_at,
+                );
                 progress(DownloadItemProgress {
                     task_id: task_id.clone(),
                     item_id: item_id.clone(),
@@ -20699,8 +20705,15 @@ mod tests {
         let active =
             insar_download::DownloadWorker::task_transfer_sample(&worker, "native-dem").unwrap();
         assert_eq!(active.bytes_per_second, 4096.0);
+        assert_eq!(active.network_bytes_received, 4096);
         assert_eq!(active.active_count, 1);
         assert!(active.active_millis >= 1000);
+        let second = worker
+            .transfer_activity
+            .observe_bytes("native-dem", "tile", 1, 10_240, std::time::Instant::now())
+            .unwrap();
+        assert_eq!(second.network_bytes_received, 10_240);
+        assert!(second.bytes_per_second > 0.0);
         worker
             .transfer_activity
             .body_stopped("native-dem", "tile", 1, std::time::Instant::now())

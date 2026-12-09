@@ -39,7 +39,7 @@ import {
   type OrbitRowAction,
 } from "../../shell/api/orbitChildRows.ts";
 import { orbitItemAction } from "../../shell/api/orbitItemAction.ts";
-import { pauseReasonLine, taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
+import { pauseReasonLine, taskBboxCenter, taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
 import {
   lookupSceneItemSubsetEstimate,
   lookupSubsetSizeEstimate,
@@ -66,12 +66,13 @@ import {
 import {
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
+  taskDataChannelLabel,
   shouldHideRedundantDatasetToken,
   taskProductBadgeMeta,
 } from "./downloadFilterLogic.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
-import { RasterPixelProbePanel } from "./RasterPixelProbePanel.tsx";
+import { CompletedTaskRasterProbe } from "./CompletedTaskRasterProbe.tsx";
 import { exportDownloadFolderCatalogFiles } from "../../lib/downloadFolderCatalog.ts";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
 
@@ -470,6 +471,10 @@ export function DownloadTaskRow({
   const isHistoryRow = isTaskHistoryRow(task);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const dataChannelLabel = taskDataChannelLabel(task.data_channel);
+  const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
+  const showDataChannel = task.data_channel !== undefined;
+  const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
   const dataType =
     badgeMeta.label === "精密轨道 POEORB" && badgeMeta.label === displayTitle
@@ -537,7 +542,7 @@ export function DownloadTaskRow({
 
   // 拼接第二行摘要信息
   const line2Parts: string[] = [];
-  if (providerLabel) line2Parts.push(providerLabel);
+  if (providerLabel && !isDem) line2Parts.push(providerLabel);
   if (task.dataset && !shouldHideRedundantDatasetToken(task.dataset)) {
     line2Parts.push(task.dataset);
   }
@@ -558,9 +563,17 @@ export function DownloadTaskRow({
       );
     }
     const sizeText = taskCardSizeLine(task, formatBytes);
-    if (sizeText) line2Parts.push(sizeText);
-    if (task.status === "running" && task.speed_formatted) {
-      line2Parts.push(task.speed_formatted);
+    const showFinalSize = !isDem || task.status === "completed";
+    if (showFinalSize && sizeText) line2Parts.push(sizeText);
+    if (typeof task.network_bytes_received === "number" || isDem) {
+      line2Parts.push(
+        t("downloads.row.networkReceived", {
+          bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
+        }),
+      );
+    }
+    if (task.status === "running") {
+      line2Parts.push(t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }));
     }
     if (task.status === "running" && eta.kind !== "hidden") {
       line2Parts.push(eta.textZh);
@@ -652,6 +665,20 @@ export function DownloadTaskRow({
                   </span>
                 )}
               </span>
+              {showDataChannel && (
+                <span
+                  data-testid="task-data-channel-badge"
+                  title={t("downloads.row.dataChannelTitle")}
+                  className={cn(
+                    "inline-flex shrink-0 rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold leading-tight",
+                    dataChannelKnown
+                      ? "bg-sp-success-bg text-sp-success-text"
+                      : "bg-sp-surface-muted text-sp-text-muted",
+                  )}
+                >
+                  {dataChannelLabel}
+                </span>
+              )}
               {priority === "high" && (
                 <span
                   data-testid="task-priority-badge"
@@ -1051,26 +1078,12 @@ export function DownloadTaskRow({
             task.status === "completed" &&
             outputDir !== null &&
             !String(task.category).includes("orbit") && (() => {
-              const taskBbox = (task as { bbox?: [number, number, number, number] }).bbox;
-              const defaultLon =
-                Array.isArray(taskBbox) &&
-                taskBbox.length === 4 &&
-                Number.isFinite(taskBbox[0]) &&
-                Number.isFinite(taskBbox[2])
-                  ? (taskBbox[0] + taskBbox[2]) * 0.5
-                  : null;
-              const defaultLat =
-                Array.isArray(taskBbox) &&
-                taskBbox.length === 4 &&
-                Number.isFinite(taskBbox[1]) &&
-                Number.isFinite(taskBbox[3])
-                  ? (taskBbox[1] + taskBbox[3]) * 0.5
-                  : null;
+              const center = taskBboxCenter(task.bbox);
               return (
-                <RasterPixelProbePanel
+                <CompletedTaskRasterProbe
                   sourcePath={outputDir}
-                  defaultLon={defaultLon}
-                  defaultLat={defaultLat}
+                  defaultLon={center?.lon ?? null}
+                  defaultLat={center?.lat ?? null}
                 />
               );
             })()}

@@ -1715,6 +1715,7 @@ export type DesktopApplicationBridge = {
   installCustomSkillFromFolder?(folderPath: string): Promise<any>;
   getUsageStatistics?(): Promise<any>;
   gisRasterInspect?(request: any): Promise<any>;
+  gisRasterProbeSource?(request: { source: string }): Promise<any>;
   gisRasterPixelProbe?(request: { source: string; lon: number; lat: number }): Promise<any>;
   gisRasterProcess?(request: any): Promise<any>;
   gisVectorProcess?(request: any): Promise<any>;

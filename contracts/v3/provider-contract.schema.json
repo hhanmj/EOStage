@@ -1693,7 +1693,8 @@
         "source_provider": {"type": ["string", "null"], "default": null},
         "input_path": {"type": ["string", "null"], "default": null},
         "source_vertical_datum": {"type": ["string", "null"], "default": null},
-        "convert": {"type": ["boolean", "null"], "default": null}
+        "convert": {"type": ["boolean", "null"], "default": null},
+        "bbox": {"description": "Frozen task AOI bounds in WGS84 [west, south, east, north]; null for old payloads.", "type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "default": null}
       }
     },
     "TaskOverviewTask": {

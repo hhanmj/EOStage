@@ -3920,6 +3920,9 @@ export function createTauriDesktopShellBridge(
       gisRasterInspect: async (request: any): Promise<any> => {
         return tauriInvoke("application_gis_raster_inspect", { request });
       },
+      gisRasterProbeSource: async (request: { source: string }): Promise<any> => {
+        return dependencies.invoke("application_gis_raster_probe_source", { request });
+      },
       gisRasterPixelProbe: async (request: { source: string; lon: number; lat: number }): Promise<any> => {
         return tauriInvoke("application_gis_raster_pixel_probe", { request });
       },
