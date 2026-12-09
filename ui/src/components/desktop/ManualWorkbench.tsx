@@ -41,7 +41,10 @@ import type { WaybackSyncedResultsPayload, WaybackTimelineContext } from "./Wayb
 import { MapTimelineBar } from "./MapTimelineBar";
 import { buildIdentityIndex } from "@/shell/api/mapLinkLogic";
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
-import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
+import {
+  GacosBatchPreviewPanel,
+  type GacosSentinel1ImportInfo,
+} from "./GacosBatchPreviewPanel";
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
@@ -59,6 +62,7 @@ import type {
   SearchProgress,
   RowTaskState,
   RowAction,
+  AccountId,
   TypedError,
   ApplicationTask,
 } from "@/shell/api/types";
@@ -315,7 +319,7 @@ export interface ManualWorkbenchProps {
   inlineLoginError?: TypedError | null;
   onCloseInlineLogin?: () => void;
   onSuccessInlineLogin?: () => Promise<void>;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (accountId?: AccountId) => void;
   onOpenCatalog?: (opts?: { geeOnly?: boolean }) => void;
   companionState?: CompanionState;
   onCompanionStateChange?: (next: CompanionState) => void;
@@ -335,6 +339,9 @@ export interface ManualWorkbenchProps {
   onSelectAllGacosBatches?: (totalBatches: number) => void;
   onRetryGacosBatch?: (batchIndex: number, dates: readonly string[]) => void;
   gacosSubmitting?: boolean;
+  gacosSentinel1ImportInfo?: GacosSentinel1ImportInfo | null;
+  onImportGacosFromSentinel1?: () => void;
+  onJumpToGacos?: () => void;
   forceExpandSearchSignal?: number;
   onRequireRuntimeComponents?: (
     missing: RequiredRuntimeComponentId[],
@@ -502,6 +509,9 @@ export function ManualWorkbench({
   onSelectAllGacosBatches,
   onRetryGacosBatch,
   gacosSubmitting = false,
+  gacosSentinel1ImportInfo = null,
+  onImportGacosFromSentinel1,
+  onJumpToGacos,
   forceExpandSearchSignal = 0,
   onRequireRuntimeComponents,
   syncedAgentLayers = [],
@@ -1605,6 +1615,8 @@ export function ManualWorkbench({
         onWaybackTimelineChange={setWaybackTimelineCtx}
         waybackPreviewActive={waybackPreviewActive}
         onWaybackPreviewActiveChange={onWaybackPreviewActiveChange}
+        gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
+        onImportGacosFromSentinel1={onImportGacosFromSentinel1}
       />
 
       {/* 2. 地图列（中）：依托 resolveManualColumnLayout 保持常驻停靠至 920px 最小窗口，杜绝窄屏白屏 */}
@@ -2364,6 +2376,8 @@ export function ManualWorkbench({
             onSelectAllBatches={onSelectAllGacosBatches}
             onRetryBatch={onRetryGacosBatch}
             submitting={gacosSubmitting}
+            sentinel1ImportInfo={gacosSentinel1ImportInfo}
+            onImportFromSentinel1={onImportGacosFromSentinel1}
           />
         ) : sourceViewLoading ? (
           <div role="status" aria-busy="true" aria-label={t("mapWorkbench.desktop.sourceViewLoading")} className="flex-1 overflow-y-auto p-2">
@@ -2799,6 +2813,7 @@ export function ManualWorkbench({
                       }
                     : undefined
                 }
+                onJumpToGacos={onJumpToGacos}
                 standaloneBusy={standaloneCompanionBusy}
               />
             </div>
@@ -2835,6 +2850,9 @@ export function ManualWorkbench({
       {inlineLoginError && onCloseInlineLogin && onSuccessInlineLogin && onOpenSettings && (
         <InplaceLoginCard
           error={inlineLoginError}
+          fromCompanionDownload={Boolean(
+            (inlineLoginError as TypedError & { companion_setup?: boolean }).companion_setup
+          )}
           onClose={onCloseInlineLogin}
           onSuccess={onSuccessInlineLogin}
           onOpenSettings={onOpenSettings}
