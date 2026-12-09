@@ -232,6 +232,7 @@ export const settings = {
     tiandituTitle: "天地图（Tianditu）",
     notificationEmail: "通知邮箱",
     gacosNotificationEmail: "GACOS 通知邮箱",
+    companionSaveNoAutoDownloadNotice: "提示：保存账号配置后不会自动开始下载；请完成全部所需账号/凭证配置后，返回重新勾选并提交配套下载。",
   },
   channels: {
     delete: "删除渠道",

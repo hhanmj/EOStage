@@ -403,6 +403,7 @@ layerManagerGeodataMosaic: "タイル貼り合わせ成果",
     companionButtonText: "同梱ダウンロード",
     companionButtonTextSingle: "同梱：{name}",
     companionButtonTextMultiple: "同梱：{count} 項目",
+    jumpToGacos: "GACOS 一括申請へ",
   },
   toolsPanel: {
     dataTab: "データ",

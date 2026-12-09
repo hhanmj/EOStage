@@ -239,6 +239,174 @@ export interface ExecuteStandaloneGacosParams {
   onBatchStatusChange?: (batchIndex: number, state: GacosBatchSubmitState) => void;
 }
 
+export interface ExtractedGacosScenesInfo {
+  dates: string[];
+  utcHour: number | null;
+  utcMinute: number | null;
+  usedCheckedOnly: boolean;
+  sceneCount: number;
+}
+
+function parseUtcDateAndTimeFromScene(scene: SceneRow): {
+  date: string | null;
+  hour: number | null;
+  minute: number | null;
+} {
+  const meta = (scene.native_metadata ?? {}) as Record<string, unknown>;
+  const rawCandidates = [
+    scene.acquisition_datetime,
+    (scene as unknown as { acquisition_date?: string }).acquisition_date,
+    (scene as unknown as { start_time?: string }).start_time,
+    typeof meta.startTime === "string" ? meta.startTime : undefined,
+    typeof meta.acquisition_datetime === "string" ? meta.acquisition_datetime : undefined,
+  ];
+
+  let date: string | null = null;
+  let hour: number | null = null;
+  let minute: number | null = null;
+
+  for (const raw of rawCandidates) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    const isoTimeMatch = trimmed.match(
+      /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/i
+    );
+    if (isoTimeMatch) {
+      const compact = `${isoTimeMatch[1]}${isoTimeMatch[2]}${isoTimeMatch[3]}`;
+      if (isValidCalendarYyyymmdd(compact)) {
+        date = compact;
+        if (isoTimeMatch[4] !== undefined && isoTimeMatch[5] !== undefined) {
+          // If there is an explicit timezone offset other than Z, normalize to UTC
+          if (/[+-]\d{2}:?\d{2}$/.test(trimmed)) {
+            const parsed = new Date(trimmed);
+            if (!Number.isNaN(parsed.getTime())) {
+              const utcY = String(parsed.getUTCFullYear()).padStart(4, "0");
+              const utcM = String(parsed.getUTCMonth() + 1).padStart(2, "0");
+              const utcD = String(parsed.getUTCDate()).padStart(2, "0");
+              const utcCompact = `${utcY}${utcM}${utcD}`;
+              if (isValidCalendarYyyymmdd(utcCompact)) {
+                date = utcCompact;
+                hour = parsed.getUTCHours();
+                minute = parsed.getUTCMinutes();
+              }
+            }
+          } else {
+            const h = Number(isoTimeMatch[4]);
+            const m = Number(isoTimeMatch[5]);
+            if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+              hour = h;
+              minute = m;
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    const compactDateOnly = normalizeCompactGacosDate(trimmed.slice(0, 10));
+    if (compactDateOnly) {
+      date = compactDateOnly;
+      break;
+    }
+  }
+
+  // Fallback to Sentinel-1 / Burst filename timestamp (YYYYMMDDTHHMMSS)
+  if (!date || hour === null || minute === null) {
+    const idCandidates = [
+      scene.scene_id,
+      (scene as unknown as { product_name?: string }).product_name,
+      scene.file_name,
+      typeof meta.scene_id === "string" ? meta.scene_id : undefined,
+    ];
+    for (const idRaw of idCandidates) {
+      if (typeof idRaw !== "string") continue;
+      const m = idRaw.match(/(\d{8})T(\d{2})(\d{2})\d{2}/);
+      if (m && isValidCalendarYyyymmdd(m[1])) {
+        if (!date) date = m[1];
+        if (hour === null || minute === null) {
+          const h = Number(m[2]);
+          const min = Number(m[3]);
+          if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+            hour = h;
+            minute = min;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return { date, hour, minute };
+}
+
+/**
+ * 从 Sentinel-1 / Sentinel-1 Burst 检索结果中提取去重排序的 YYYYMMDD 日期列表与典型 UTC 过境时刻。
+ * 若有已勾选影像则优先使用已勾选影像；否则使用当前批次全部已加载影像。
+ */
+export function extractGacosDatesAndUtcFromScenes(
+  scenes: readonly SceneRow[],
+  checkedSceneIds?: ReadonlySet<string> | readonly string[] | null
+): ExtractedGacosScenesInfo {
+  const checkedSet =
+    checkedSceneIds instanceof Set
+      ? checkedSceneIds
+      : Array.isArray(checkedSceneIds)
+        ? new Set(checkedSceneIds)
+        : null;
+
+  const checkedScenes =
+    checkedSet && checkedSet.size > 0
+      ? scenes.filter((s) => checkedSet.has(s.scene_id))
+      : [];
+  const usedCheckedOnly = checkedScenes.length > 0;
+  const targetScenes = usedCheckedOnly ? checkedScenes : scenes;
+
+  const dateSet = new Set<string>();
+  const minutesOfDay: number[] = [];
+
+  for (const scene of targetScenes) {
+    const { date, hour, minute } = parseUtcDateAndTimeFromScene(scene);
+    if (date) {
+      dateSet.add(date);
+    }
+    if (hour !== null && minute !== null) {
+      minutesOfDay.push(hour * 60 + minute);
+    }
+  }
+
+  const dates = Array.from(dateSet).sort();
+  let utcHour: number | null = null;
+  let utcMinute: number | null = null;
+  if (minutesOfDay.length > 0) {
+    const sortedMinutes = [...minutesOfDay].sort((a, b) => a - b);
+    const medianTotal = sortedMinutes[Math.floor((sortedMinutes.length - 1) / 2)]!;
+    utcHour = Math.floor(medianTotal / 60);
+    utcMinute = medianTotal % 60;
+  }
+
+  return {
+    dates,
+    utcHour,
+    utcMinute,
+    usedCheckedOnly,
+    sceneCount: targetScenes.length,
+  };
+}
+
+/**
+ * 将导入的 YYYYMMDD 日期列表与现有文本框内容去重合并（按日期升序排列）
+ */
+export function mergeGacosDatesText(
+  existingText: string,
+  importedDates: readonly string[]
+): string {
+  const existingValid = parseGacosManualDatesList(existingText || "").validDates;
+  const validImported = importedDates.filter((d) => isValidCalendarYyyymmdd(d));
+  return Array.from(new Set([...existingValid, ...validImported])).sort().join("\n");
+}
+
 export function splitGacosDatesIntoBatches(
   validDates: readonly string[],
   batchSize = 20
@@ -387,37 +555,19 @@ export async function executeStandaloneGacosRequest(
     }
   }
 
-  let dates: string[] = [];
-  if (params.manualDatesText !== undefined && params.manualDatesText !== null) {
-    const parsed = parseGacosManualDatesList(params.manualDatesText);
-    if (parsed.invalidTokens.length > 0) {
-      return {
-        ok: false,
-        error: `GACOS 日期格式错误：${parsed.invalidTokens.slice(0, 3).join(", ")} 须为 8 位有效公历日期 YYYYMMDD（如 20260501）`,
-      };
-    }
-    dates = parsed.validDates;
-    if (dates.length === 0) {
-      return {
-        ok: false,
-        error: "请至少填写一个 8 位影像日期 (YYYYMMDD)，再提交 GACOS 申请",
-      };
-    }
-  } else {
-    dates = Array.from(
-      new Set(
-        [
-          normalizeCompactGacosDate(params.startDate),
-          normalizeCompactGacosDate(params.endDate),
-        ].filter((d): d is string => Boolean(d))
-      )
-    );
-    if (dates.length === 0) {
-      return {
-        ok: false,
-        error: "请至少填写一个 8 位影像日期 (YYYYMMDD)",
-      };
-    }
+  const parsed = parseGacosManualDatesList(params.manualDatesText ?? "");
+  if (parsed.invalidTokens.length > 0) {
+    return {
+      ok: false,
+      error: `GACOS 日期格式错误：${parsed.invalidTokens.slice(0, 3).join(", ")} 须为 8 位有效公历日期 YYYYMMDD（如 20260501）`,
+    };
+  }
+  const dates = parsed.validDates;
+  if (dates.length === 0) {
+    return {
+      ok: false,
+      error: "请至少填写一个 8 位影像日期 (YYYYMMDD)，再提交 GACOS 申请",
+    };
   }
 
   const slot = parseSingleGacosUtcTime(params.utcHour, params.utcMinute, params.utcTime);

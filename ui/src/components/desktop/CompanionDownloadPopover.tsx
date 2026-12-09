@@ -6,7 +6,7 @@
  */
 
 import React, { useEffect, useRef } from "react";
-import { Check, Download, Loader2, X } from "lucide-react";
+import { ArrowRight, Check, Download, Loader2, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import type { SceneRow, Bbox } from "../../lib/bridge";
 import {
@@ -33,6 +33,7 @@ export interface CompanionDownloadPopoverProps {
   companionState: CompanionState;
   onCompanionStateChange: (nextState: CompanionState) => void;
   onTriggerStandaloneCompanion?: () => void | Promise<void>;
+  onJumpToGacos?: () => void;
   standaloneBusy?: boolean;
   anchorClassName?: string;
 }
@@ -46,6 +47,7 @@ export function CompanionDownloadPopover({
   companionState,
   onCompanionStateChange,
   onTriggerStandaloneCompanion,
+  onJumpToGacos,
   standaloneBusy = false,
 }: CompanionDownloadPopoverProps) {
   const { t } = useI18n();
@@ -302,6 +304,23 @@ export function CompanionDownloadPopover({
             <span className="text-xs text-sp-text-muted">
               {t("panels.companionDownload.gacosSubtitle")}
             </span>
+            {isSar && onJumpToGacos && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  data-testid="btn-jump-to-gacos"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onJumpToGacos();
+                    onClose();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-accent hover:bg-sp-hover cursor-pointer"
+                >
+                  <span>{t("panels.companionDownload.jumpToGacos")}</span>
+                  <ArrowRight className="h-3 w-3 shrink-0" />
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>

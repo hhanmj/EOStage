@@ -191,6 +191,7 @@ export const settings: Messages["settings"] = {
     developmentFixture: "Development demo data", statusUnavailable: "Account status unavailable",
     gacosTitle: "GACOS atmospheric correction", tiandituTitle: "Tianditu", notificationEmail: "Notification email",
     gacosNotificationEmail: "GACOS notification email",
+    companionSaveNoAutoDownloadNotice: "Note: Saving credentials will not start the download automatically. After configuring all required accounts, return and re-select your companion download.",
   },
   channels: {
     delete: "Delete channel", deleteWarning: "This permanently removes the channel configuration and saved key.",

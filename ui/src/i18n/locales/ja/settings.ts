@@ -191,6 +191,7 @@ export const settings: Messages["settings"] = {
     developmentFixture: "開発用デモデータ", statusUnavailable: "アカウントの状態を取得できません",
     gacosTitle: "GACOS 大気補正", tiandituTitle: "天地図（Tianditu）", notificationEmail: "通知メールアドレス",
     gacosNotificationEmail: "GACOS 通知メールアドレス",
+    companionSaveNoAutoDownloadNotice: "ヒント：アカウント設定を保存してもダウンロードは自動開始されません。必要なアカウント設定をすべて完了後、戻って付随ダウンロードを再選択してください。",
   },
   channels: {
     delete: "チャンネルを削除", deleteWarning: "チャンネル設定と保存済みキーは削除され、元に戻せません。",

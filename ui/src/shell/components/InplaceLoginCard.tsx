@@ -26,6 +26,7 @@ const ACCOUNT_DISPLAY_NAMES: Record<string, string> = {
   usgs_m2m: "USGS EarthExplorer / M2M",
   mpc: "Microsoft Planetary Computer (MPC)",
   opentopography: "OpenTopography",
+  gacos: "GACOS Generic Atmospheric Correction",
 };
 
 export function InplaceLoginCard({
@@ -119,6 +120,16 @@ export function InplaceLoginCard({
               <div className="flex items-center gap-2 text-sp-success-text">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
                 <span>{t(INPLACE_LOGIN_RETRYING_TEXT_KEY)}</span>
+              </div>
+            ) : !isFixture ||
+              (error as { companion_setup?: boolean }).companion_setup === true ||
+              accountId === "gacos" ? (
+              <div
+                data-testid="companion-credential-no-auto-download-notice"
+                className="flex items-start gap-2 text-sp-text-secondary"
+              >
+                <div className="mt-1 h-1.5 w-1.5 rounded-full bg-sp-accent-strong shrink-0" />
+                <span>{t("accounts.loginCard.companionSaveNoAutoDownloadNotice")}</span>
               </div>
             ) : (
               <div className="flex items-center gap-2 text-sp-text-muted">

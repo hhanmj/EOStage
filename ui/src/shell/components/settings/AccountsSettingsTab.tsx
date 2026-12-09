@@ -105,6 +105,7 @@ export interface AccountsSettingsTabProps {
   earthdataPanel?: React.ReactNode;
   bhoonidhiPanel?: React.ReactNode;
   usgsPanel?: React.ReactNode;
+  companionSetupNotice?: boolean;
 }
 
 const GEE_SECRET_MASK = "••••••••••••••••••••••••••••••••";
@@ -244,9 +245,20 @@ export const OPEN_DIRECT_EXTRA_SOURCES: Array<{
   },
 ];
 
-export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel, usgsPanel }: AccountsSettingsTabProps) {
+export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel, usgsPanel, companionSetupNotice = false }: AccountsSettingsTabProps) {
   const { locale, t } = useI18n();
   const [statuses, setStatuses] = useState<Record<string, AccountStatus>>({});
+  const [companionNoticeVisible, setCompanionNoticeVisible] = useState<boolean>(() => {
+    if (companionSetupNotice) return true;
+    if (typeof window === "undefined") return false;
+    try {
+      const flag = window.sessionStorage?.getItem("eostage:companion-credential-notice") === "1";
+      if (flag) window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+      return flag;
+    } catch {
+      return false;
+    }
+  });
   const [expandedAccountIds, setExpandedAccountIds] = useState<Set<AccountId>>(() => {
     if (typeof window === "undefined") return new Set<AccountId>();
     const initial = new Set<AccountId>();
@@ -598,6 +610,16 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     focusTargetFromHashOrEvent();
     const onFocusCard = (ev: Event) => {
       const detail = (ev as CustomEvent<{ accountId?: string }>).detail;
+      if (typeof window !== "undefined") {
+        try {
+          if (window.sessionStorage?.getItem("eostage:companion-credential-notice") === "1") {
+            window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+            setCompanionNoticeVisible(true);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
       if (detail?.accountId) focusTargetFromHashOrEvent(detail.accountId);
     };
     const onHashChange = () => focusTargetFromHashOrEvent();
@@ -928,6 +950,18 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       </div>
 
       {!wired && <p role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.statusUnavailable")}</p>}
+      {(companionSetupNotice || companionNoticeVisible || isGacosExpanded) && (
+        <div
+          role="note"
+          data-testid="companion-credential-setup-notice"
+          className="rounded-card border border-sp-accent/35 bg-sp-accent/10 p-3 text-xs text-sp-text flex items-start gap-2"
+        >
+          <AlertCircle className="h-4 w-4 text-sp-accent shrink-0" />
+          <span className="leading-relaxed">
+            {t("settings.accounts.companionSaveNoAutoDownloadNotice")}
+          </span>
+        </div>
+      )}
       {/* Section 1: 需认证授权的数据源 */}
       <div className="eo-settings-section">
         <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("accounts.catalog.authSectionTitle")}</h3>

@@ -406,6 +406,7 @@ layerManagerGeodataMosaic: "Tile mosaic result",
     companionButtonText: "Companion Downloads",
     companionButtonTextSingle: "Companion: {name}",
     companionButtonTextMultiple: "Companion: {count} items",
+    jumpToGacos: "Go to GACOS Batch Request",
   },
   toolsPanel: {
     dataTab: "Data",

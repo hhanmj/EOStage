@@ -191,6 +191,8 @@ import {
 import {
   executeCompanionGacosRequest,
   executeStandaloneGacosRequest,
+  extractGacosDatesAndUtcFromScenes,
+  mergeGacosDatesText,
   parseGacosManualDatesList,
   splitGacosDatesIntoBatches,
   type GacosBatchSubmitState,
@@ -1798,6 +1800,69 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [gacosBatchStatuses, setGacosBatchStatuses] = useState<Map<number, GacosBatchSubmitState>>(() => new Map());
   const [selectedGacosBatchIndices, setSelectedGacosBatchIndices] = useState<number[] | null>(null);
   const [gacosSubmitting, setGacosSubmitting] = useState(false);
+  const [lastSentinel1Snapshot, setLastSentinel1Snapshot] = useState<{
+    resourceId: string;
+    isBurst: boolean;
+    scenes: SceneRow[];
+    checkedSceneIds: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (isSentinel1Resource(activeResourceId) && scenes.length > 0) {
+      setLastSentinel1Snapshot({
+        resourceId: activeResourceId,
+        isBurst: activeResourceId === "science.sentinel-1.slc-burst.v1",
+        scenes,
+        checkedSceneIds: Array.from(checkedSceneIds),
+      });
+    }
+  }, [activeResourceId, scenes, checkedSceneIds]);
+
+  const gacosSentinel1Extracted = useMemo(() => {
+    if (!lastSentinel1Snapshot || lastSentinel1Snapshot.scenes.length === 0) {
+      return null;
+    }
+    const extracted = extractGacosDatesAndUtcFromScenes(
+      lastSentinel1Snapshot.scenes,
+      lastSentinel1Snapshot.checkedSceneIds
+    );
+    if (extracted.dates.length === 0) return null;
+    return {
+      ...extracted,
+      sourceLabel: lastSentinel1Snapshot.isBurst ? "Sentinel-1 Burst" : "Sentinel-1",
+    };
+  }, [lastSentinel1Snapshot]);
+
+  const gacosSentinel1ImportInfo = useMemo(
+    () =>
+      gacosSentinel1Extracted
+        ? {
+            sourceLabel: gacosSentinel1Extracted.sourceLabel,
+            dateCount: gacosSentinel1Extracted.dates.length,
+            usedCheckedOnly: gacosSentinel1Extracted.usedCheckedOnly,
+          }
+        : null,
+    [gacosSentinel1Extracted]
+  );
+
+  const handleImportGacosFromSentinel1 = useCallback(() => {
+    if (!gacosSentinel1Extracted || gacosSentinel1Extracted.dates.length === 0) return;
+    const currentOpts = getWorkbenchToolOptions();
+    const mergedText = mergeGacosDatesText(
+      currentOpts.gacosDatesText || "",
+      gacosSentinel1Extracted.dates
+    );
+    const patch: Partial<WorkbenchToolOptionsSnapshot> = {
+      gacosDatesText: mergedText,
+    };
+    if (gacosSentinel1Extracted.utcHour !== null) {
+      patch.gacosUtcHour = String(gacosSentinel1Extracted.utcHour);
+    }
+    if (gacosSentinel1Extracted.utcMinute !== null) {
+      patch.gacosUtcMinute = String(gacosSentinel1Extracted.utcMinute);
+    }
+    updateWorkbenchToolOptions(patch);
+  }, [gacosSentinel1Extracted]);
 
   useEffect(() => {
     let lastDates = getWorkbenchToolOptions().gacosDatesText;
@@ -11279,6 +11344,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (orbitRes && orbitRes.ok) {
           notes.push(`精密轨道 (${targetScenes.length} 景)`);
         } else {
+          const orbitTypedErr = orbitRes as unknown as TypedError | undefined;
+          if (orbitTypedErr?.needs_account) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setDownloadDrawerOpen(false);
+            setInlineLoginError({
+              ...orbitTypedErr,
+              companion_setup: true,
+            } as TypedError);
+            return;
+          }
           errors.push(`精密轨道：${(orbitRes as any)?.error || "创建失败"}`);
         }
       }
@@ -11314,6 +11393,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (gacosRes.ok) {
           notes.push(`GACOS (${gacosRes.requestGroupCount} 批)`);
         } else {
+          const isMissingGacosEmail =
+            gacosRes.error.includes("GACOS 接收邮箱") ||
+            gacosRes.error.includes("GACOS_EMAIL_NOT_CONFIGURED");
+          if (isMissingGacosEmail) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setDownloadDrawerOpen(false);
+            setInlineLoginError({
+              code: "GACOS_EMAIL_NOT_CONFIGURED",
+              message_zh: gacosRes.error,
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: "gacos",
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+            return;
+          }
           errors.push(`GACOS：${gacosRes.error}`);
         }
       }
@@ -12198,6 +12297,38 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   .finally(() => setGacosSubmitting(false));
               }}
               gacosSubmitting={gacosSubmitting}
+              gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
+              onImportGacosFromSentinel1={handleImportGacosFromSentinel1}
+              onJumpToGacos={() => {
+                const allKnownScenes = [
+                  ...scenesRef.current,
+                  ...Array.from(checkedScenesRef.current.values()),
+                ];
+                const dedupScenes = Array.from(
+                  new Map(allKnownScenes.map((s) => [s.scene_id, s])).values()
+                );
+                const extracted = extractGacosDatesAndUtcFromScenes(
+                  dedupScenes,
+                  checkedSceneIds
+                );
+                if (extracted.dates.length > 0) {
+                  const currentOpts = getWorkbenchToolOptions();
+                  const patch: Partial<WorkbenchToolOptionsSnapshot> = {
+                    gacosDatesText: mergeGacosDatesText(
+                      currentOpts.gacosDatesText || "",
+                      extracted.dates
+                    ),
+                  };
+                  if (extracted.utcHour !== null) {
+                    patch.gacosUtcHour = String(extracted.utcHour);
+                  }
+                  if (extracted.utcMinute !== null) {
+                    patch.gacosUtcMinute = String(extracted.utcMinute);
+                  }
+                  updateWorkbenchToolOptions(patch);
+                }
+                void handleSelectSource("atmospheric.gacos.ztd.v1");
+              }}
               canBatchOpticalAoiClip
               opticalAoiClipDisabledReason={opticalAoiClipDisabledReason}
               onOpenBatchOpticalAoiClip={handleOpenBatchOpticalAoiClip}
@@ -12500,6 +12631,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onOutputRootChange={setDownloadTargetOutputDir}
           onCancel={() => setDownloadConfirmationDraft(null)}
           onOpenAccountSettings={(accountId) => {
+            if (
+              downloadConfirmationDraft?.acquisition.frozenParameters?.download_orbit === true ||
+              downloadConfirmationDraft?.acquisition.frozenParameters?.request_gacos === true ||
+              companionStateRef.current.dem ||
+              companionStateRef.current.gacos ||
+              companionStateRef.current.preciseOrbit
+            ) {
+              try {
+                window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+              } catch {
+                // ignore storage errors
+              }
+            }
             dispatchPendingAccountCardFocus(accountId);
             setDownloadConfirmationDraft(null);
             setSettingsCategory("auth");
