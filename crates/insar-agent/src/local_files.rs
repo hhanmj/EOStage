@@ -656,6 +656,36 @@ pub fn parse_eo_filename_metadata(filename: &str) -> Option<Value> {
 /// Scans every 8-digit window so platform digits such as `LC08` do not
 /// shift the year/month/day window.
 fn find_acquisition_date(stem: &str) -> Option<String> {
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 10 {
+        for start in 0..=bytes.len() - 10 {
+            if bytes[start + 4] != b'-' || bytes[start + 7] != b'-' {
+                continue;
+            }
+            let numeric = [0, 1, 2, 3, 5, 6, 8, 9]
+                .into_iter()
+                .all(|offset| bytes[start + offset].is_ascii_digit());
+            if !numeric {
+                continue;
+            }
+            let year = std::str::from_utf8(&bytes[start..start + 4])
+                .ok()?
+                .parse::<u32>()
+                .ok()?;
+            let month = std::str::from_utf8(&bytes[start + 5..start + 7])
+                .ok()?
+                .parse::<u32>()
+                .ok()?;
+            let day = std::str::from_utf8(&bytes[start + 8..start + 10])
+                .ok()?
+                .parse::<u32>()
+                .ok()?;
+            if (1..=12).contains(&month) && (1..=31).contains(&day) && (1990..=2100).contains(&year)
+            {
+                return Some(format!("{year:04}-{month:02}-{day:02}"));
+            }
+        }
+    }
     for field in stem.split(['-', '.', '_', ' ']) {
         let digits: String = field.chars().filter(|ch| ch.is_ascii_digit()).collect();
         for start in 0..digits.len().saturating_sub(7) {
@@ -684,10 +714,9 @@ fn bundle_size(primary: &Path) -> u64 {
         .map(|part| part.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if ext == "shp" {
-        let stem = primary.with_extension("");
         let mut total = primary.metadata().map(|m| m.len()).unwrap_or(0);
         for companion in [".shx", ".dbf", ".prj", ".cpg"] {
-            total += stem
+            total += primary
                 .with_extension(companion.trim_start_matches('.'))
                 .metadata()
                 .map(|m| m.len())
@@ -3037,6 +3066,12 @@ mod tests {
     }
 
     #[test]
+    fn hyphenated_acquisition_dates_remain_recognized() {
+        let metadata = parse_eo_filename_metadata("S1A_2025-12-10.zip").unwrap();
+        assert_eq!(metadata["acquisition_date"], json!("2025-12-10"));
+    }
+
+    #[test]
     fn acquisition_dates_do_not_cross_filename_field_boundaries() {
         let metadata =
             parse_eo_filename_metadata("LC08_L2SP_202010_20251210_20251212_02_T1").unwrap();
@@ -3151,6 +3186,16 @@ mod tests {
                 json!("2025-12-15")
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shapefile_bundle_size_preserves_dotted_basenames() {
+        let dir = unique_dir("shp-dotted-bundle");
+        write_fixture(&dir, "scene.v1.shp", b"0123456789");
+        write_fixture(&dir, "scene.v1.dbf", b"01234567890123456789");
+        write_fixture(&dir, "scene.dbf", b"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789");
+        assert_eq!(bundle_size(&dir.join("scene.v1.shp")), 30);
         let _ = fs::remove_dir_all(&dir);
     }
 
