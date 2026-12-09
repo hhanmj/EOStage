@@ -17,7 +17,7 @@ Do **not** treat all open InSAR catalog datasets as interchangeable inputs for S
 
 ### 1.1 ASF Burst to SAFE Local-Processor Boundary
 
-ASF `SLC-BURST` downloads are `primary` GeoTIFF plus `metadata` XML dual assets, not standard ESA SAFE directories. ISCE2, GAMMA, GMTSAR, and SNAP require conversion to SAFE before local processing, and their annotation requirements differ; apply `references/asf-burst-safe-compatibility.md` before conversion, especially its three-way range-width check and non-destructive `local2safe` invocation. Users who want ready-to-invert interferograms or MintPy time series should use ASF HyP3 Cloud (`INSAR_ISCE_BURST` / `INSAR_ISCE_MULTI_BURST`) rather than maintain a local processor stack.
+ASF `SLC-BURST` downloads are immutable `primary` GeoTIFF plus `metadata` XML dual assets, not standard ESA SAFE directories. ISCE2, GAMMA, GMTSAR, and SNAP require conversion to SAFE before local processing, and their annotation requirements differ; follow `references/asf-burst-safe-compatibility.md` for non-destructive `local2safe` conversion, then perform the three-way range-width check, atomic `os.replace` XML patch, and GMTSAR `sliceList` normalization only on the generated `*.SAFE/measurement/*.tiff` and `*.SAFE/annotation/*.xml` before local processor execution. Users who want ready-to-invert interferograms or MintPy time series should use ASF HyP3 Cloud (`INSAR_ISCE_BURST` / `INSAR_ISCE_MULTI_BURST`) rather than maintain a local processor stack.
 
 ## 2. High-Latitude & Epoch Auxiliary DEM Boundaries
 

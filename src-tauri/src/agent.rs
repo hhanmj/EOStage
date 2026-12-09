@@ -10763,7 +10763,14 @@ data: [DONE]
             "references/asf-burst-safe-compatibility.md",
         )
         .expect("embedded ASF burst compatibility reference present");
-        for keyword in ["burst2safe", "numberOfSamples", "sliceList", "local2safe"] {
+        for keyword in [
+            "burst2safe",
+            "numberOfSamples",
+            "sliceList",
+            "local2safe",
+            "post-conversion",
+            "immutable",
+        ] {
             assert!(
                 asf_burst_compat.contains(keyword),
                 "ASF burst compatibility reference missing {keyword}"
@@ -10779,6 +10786,10 @@ data: [DONE]
         assert_eq!(asf_burst_served["ok"], true, "{asf_burst_served}");
         let asf_burst_content = asf_burst_served["content"].as_str().unwrap_or_default();
         assert!(!asf_burst_content.trim().is_empty());
+        assert!(
+            !asf_burst_content.contains("[local-reference]"),
+            "served ASF burst compatibility reference contains [local-reference] redactions"
+        );
         assert_ne!(
             insar_agent::outbound::nested_value(&json!(asf_burst_content)),
             json!("[local]"),
@@ -10807,6 +10818,7 @@ data: [DONE]
             ("radar-satellite-analysis", "Bperp"),
             ("sar-insar-textbook", "connCompMinArea"),
             ("sar-insar-textbook", "EGMS"),
+            ("sar-insar-textbook", "local2safe"),
         ] {
             let query_res = execute_skill_read(
                 None,

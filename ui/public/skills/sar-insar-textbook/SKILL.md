@@ -30,7 +30,7 @@ Call `skill_read(skill_id="sar-insar-textbook", file_path=...)` or `skill_read(s
 | `references/atmospheric-orbit-error-mitigation.md` | Precise orbits (`AUX_POEORB` / `NISAR_OE`), ramp estimation, GACOS ZTD & ERA5 stratified delay correction, IONEX ionosphere & GNSS calibration | `s1-precise-orbit`, `gacos-ztd-atmo` |
 | `references/insar-products-selection-boundaries.md` | Raw stacks vs on-demand (`ASF HyP3` 14d expiry) vs unwrapped stacks (`COMET-LiCSAR`, `ARIA GUNW`) vs pre-inverted Level-3 (`OPERA DISP-S1`, `EGMS` L2A/L2B/L3), high-latitude DEM limits, LOS semantics | Official open InSAR catalog selection |
 | `references/mintpy-snaphu-guardrails.md` | MintPy/SNAPHU pitfalls: underscore `unwrapError.method` naming, `connCompMinArea` silent-skip trap, `weightFunc` vs `maskDataset`, `keepMinSpanTree = yes`, and source-level error diagnosis table | `MintPy` / `SNAPHU` troubleshooting |
-| `references/asf-burst-safe-compatibility.md` | ASF `SLC-BURST` dual assets vs standard ESA SAFE, ISCE2/GAMMA/GMTSAR/SNAP compatibility, three-way range-width checks, atomic XML repair, and non-destructive `local2safe` invocation | `ASF HyP3` cloud burst recipes vs local SAFE conversion |
+| `references/asf-burst-safe-compatibility.md` | Immutable ASF `SLC-BURST` raw assets vs generated SAFE, ISCE2/GAMMA/GMTSAR/SNAP compatibility, post-conversion three-way range-width checks, atomic generated-XML repair, and non-destructive `local2safe` invocation | `ASF HyP3` cloud burst recipes vs local SAFE conversion |
 
 ## Hard Data-Preparation & Scientific Invariants
 
@@ -39,13 +39,13 @@ Call `skill_read(skill_id="sar-insar-textbook", file_path=...)` or `skill_read(s
 3. **Never Confuse Product Stages**: Do not re-run SBAS time-series inversion on pre-inverted Level-3 displacement products (`OPERA DISP-S1`, `EGMS` L2A/L2B/L3), and never mosaic or compare `EGMS L2A Basic` across separate local processing units.
 4. **LOS Is Not Vertical**: Never report single-track LOS velocity as pure vertical subsidence where horizontal motion (strike-slip faults, landslides) is active; require ascending + descending decomposition or GNSS tie-in.
 5. **NISAR Byte-Range Subsetting**: Prefer `nisar-rslc-subset` (`_SUBSET.h5`) when downloading large NISAR HDF5 products over localized AOIs.
-6. **ASF Burst vs. SAFE Boundary**: Raw ASF `SLC-BURST` GeoTIFF/XML pairs are not standard ESA SAFE inputs for ISCE2, GAMMA, GMTSAR, or SNAP. Follow `references/asf-burst-safe-compatibility.md` for processor-specific metadata checks and non-destructive conversion, or route ready-to-invert outputs to ASF HyP3 Cloud.
+6. **ASF Burst vs. SAFE Boundary**: Raw ASF `SLC-BURST` GeoTIFF/XML pairs are immutable and are not standard ESA SAFE inputs for ISCE2, GAMMA, GMTSAR, or SNAP. Follow `references/asf-burst-safe-compatibility.md` for non-destructive conversion, then check three-way range-width alignment and normalize XML only in the generated `*.SAFE/` directory before local processor execution, or route ready-to-invert outputs to ASF HyP3 Cloud.
 
 ## Failure & Stop Conditions
 
 - Refuse to combine `ASCENDING` and `DESCENDING` scenes into a single interferometric stack or treat uncalibrated `EGMS L2A` values as continental-scale absolute velocities.
 - Stop and surface exact configuration causes when `conncomp` layers are missing, `PhaseClosure` / `MintPy` errors match known failure signatures in `references/mintpy-snaphu-guardrails.md`, or target terrain falls outside `SRTM` latitude bounds.
-- Fail closed before ASF burst conversion when `samplesPerBurst != ImageWidth`, a required XML field is missing, or source preservation cannot be guaranteed; never hide a geometry mismatch by patching only one annotation.
+- Fail closed before ASF burst conversion if raw source preservation cannot be guaranteed. After conversion, fail closed before local processor execution from generated `*.SAFE/` when `samplesPerBurst != ImageWidth` or a required XML field is missing; never mutate the raw downloaded assets or hide a generated-SAFE geometry mismatch by patching only one annotation.
 
 ## Deliverable & Verification Protocol
 
