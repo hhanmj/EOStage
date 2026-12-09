@@ -692,6 +692,29 @@ fn bundle_size(primary: &Path) -> u64 {
         }
         return total;
     }
+    if ext == "safe" && primary.is_dir() {
+        let mut total = 0u64;
+        let mut stack = vec![primary.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            let Ok(read) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if metadata.file_type().is_symlink() {
+                    continue;
+                }
+                if metadata.is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    total = total.saturating_add(metadata.len());
+                }
+            }
+        }
+        return total;
+    }
     primary.metadata().map(|m| m.len()).unwrap_or(0)
 }
 
@@ -758,18 +781,17 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
                 Some(name) => name.to_string_lossy().to_string(),
                 None => continue,
             };
-            if is_dir {
+            let lower = name.to_ascii_lowercase();
+            let ext = lower.rsplit_once('.').map(|(_, tail)| tail).unwrap_or("");
+            let is_safe_bundle = is_dir && ext == "safe";
+            if is_dir && !is_safe_bundle {
                 if input.recursive {
                     stack.push(path);
                 }
                 continue;
             }
-            if !wanted.is_empty() {
-                let lower = name.to_ascii_lowercase();
-                let ext = lower.rsplit_once('.').map(|(_, tail)| tail).unwrap_or("");
-                if !wanted.iter().any(|filter| filter == ext) {
-                    continue;
-                }
+            if !wanted.is_empty() && !wanted.iter().any(|filter| filter == ext) {
+                continue;
             }
             total_files += 1;
             let size = bundle_size(&path);
@@ -2216,8 +2238,10 @@ fn compute_bbox(records: &[Vec<u8>], shape_types: &[i32]) -> [f64; 4] {
             break;
         }
         let st = shape_types[i];
-        // Payload starts at byte 8 (after record header + shape type).
-        let payload = &record[8..];
+        // Payload starts at byte 12 (8-byte record header + 4-byte shape type).
+        let Some(payload) = record.get(12..) else {
+            continue;
+        };
         match st {
             1 if payload.len() >= 16 => {
                 // Point: 2 x f64
@@ -3069,6 +3093,37 @@ mod tests {
         })
         .unwrap();
         assert!(!capped.truncated);
+    }
+
+    #[test]
+    fn scan_reports_safe_directories_as_product_bundles() {
+        let dir = unique_dir("scan-safe-bundle");
+        let safe = dir.join("S1A_IW_SLC__1SDV_20251215T01_20251215T01_00397_00D5B_01.SAFE");
+        fs::create_dir_all(safe.join("measurement")).unwrap();
+        write_fixture(&safe, "manifest.safe", b"manifest");
+        write_fixture(&safe.join("measurement"), "scene.tiff", b"raster-data");
+        for recursive in [false, true] {
+            let summary = scan_local_directory(&ScanDirectoryInput {
+                directory: dir.to_string_lossy().to_string(),
+                recursive,
+                max_entries: Some(50),
+                extensions: None,
+            })
+            .unwrap();
+            assert_eq!(summary.total_files, 1, "recursive={recursive}");
+            assert_eq!(summary.entries.len(), 1, "recursive={recursive}");
+            assert_eq!(
+                summary.entries[0].filename,
+                safe.file_name().unwrap().to_string_lossy()
+            );
+            assert_eq!(summary.entries[0].category, "sentinel1_safe");
+            assert_eq!(summary.entries[0].size_bytes, 19);
+            assert_eq!(
+                summary.entries[0].filename_metadata["acquisition_date"],
+                json!("2025-12-15")
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4218,6 +4273,34 @@ mod tests {
             u32::from_be_bytes(first[4..8].try_into().unwrap()) as usize * 2,
             first.len() - 8
         );
+    }
+
+    #[test]
+    fn shapefile_headers_use_geometry_bounds_not_shape_type_bytes() {
+        let dir = unique_dir("shp-point-bounds");
+        let (path, _) = export_spatial_vector(
+            &ExportVectorInput {
+                filename: "point".into(),
+                format: "shp".into(),
+                features: json!([{"type": "Feature", "geometry": {"type": "Point", "coordinates": [120.0, 30.0]}}]),
+                output_dir: Some(dir.to_string_lossy().into()),
+                batch_id: None,
+                selected_only: None,
+            },
+            None,
+        )
+        .unwrap();
+        for extension in ["shp", "shx"] {
+            let bytes = fs::read(path.with_extension(extension)).unwrap();
+            let bounds = [
+                f64::from_le_bytes(bytes[36..44].try_into().unwrap()),
+                f64::from_le_bytes(bytes[44..52].try_into().unwrap()),
+                f64::from_le_bytes(bytes[52..60].try_into().unwrap()),
+                f64::from_le_bytes(bytes[60..68].try_into().unwrap()),
+            ];
+            assert_eq!(bounds, [120.0, 30.0, 120.0, 30.0], "{extension}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
