@@ -37,8 +37,12 @@ jobs:
             exit 0
           fi
 
-          FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
-          if [ -z "$FILES" ]; then
+          CHANGED_FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}" --jq '.changed_files')
+          FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')
+          FILE_COUNT=$(printf '%s\n' "$FILES" | grep -c . || true)
+          # The REST files endpoint is capped at 3,000 entries. Never classify
+          # a truncated or boundary-size pull request as docs/frontend-only.
+          if [ -z "$FILES" ] || [ "$CHANGED_FILES" -ge 3000 ] || [ "$FILE_COUNT" -ge 3000 ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
             echo "rust_needed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -47,13 +51,11 @@ jobs:
           DOCS_ONLY=true
           RUST_NEEDED=false
           while IFS= read -r file; do
+            [ -n "$file" ] || continue
             case "$file" in
               docs/fixtures/*|ui/public/skills/*)
                 DOCS_ONLY=false
                 RUST_NEEDED=true
-                continue
-                ;;
-              docs/*|*.md|CITATION.cff|LICENSE|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md)
                 continue
                 ;;
               ui/*)
@@ -64,6 +66,16 @@ jobs:
                    git grep -F -q -e "$file" -- crates src-tauri scripts contracts tests; then
                   RUST_NEEDED=true
                 fi
+                ;;
+              docs/*)
+                continue
+                ;;
+              */*.md)
+                DOCS_ONLY=false
+                RUST_NEEDED=true
+                ;;
+              *.md|CITATION.cff|LICENSE)
+                continue
                 ;;
               *)
                 DOCS_ONLY=false
@@ -139,7 +151,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "windows-rust-ci"
-          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain*') }}
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain*') }}
           env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD"
           cache-on-failure: true
           cache-workspace-crates: true
