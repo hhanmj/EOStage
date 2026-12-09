@@ -954,6 +954,7 @@ struct TransferEngineRuntimeConfig {
     max_stall_reconnects: u32,
     ssd_staging_override: Option<SsdStagingOverride>,
     slow_target_override: Option<bool>,
+    speed_collapse_config: crate::stream_health::SpeedCollapseConfig,
 }
 
 impl Default for TransferEngineRuntimeConfig {
@@ -975,6 +976,7 @@ impl Default for TransferEngineRuntimeConfig {
             max_stall_reconnects: DEFAULT_MAX_STALL_RECONNECTS,
             ssd_staging_override: None,
             slow_target_override: None,
+            speed_collapse_config: Default::default(),
         }
     }
 }
@@ -2590,8 +2592,21 @@ impl HttpTransfer {
     }
 
     pub fn resolved_session(&self) -> ResolvedTransferSession {
-        ResolvedTransferSession::new(self.options.max_attempts)
-            .expect("validated transfer options always create a resolved session")
+        let mut session = ResolvedTransferSession::new(self.options.max_attempts)
+            .expect("validated transfer options always create a resolved session");
+        session.speed_collapse = crate::stream_health::SpeedCollapseWatchdog::new(
+            self.engine_config.speed_collapse_config,
+        );
+        session
+    }
+
+    #[cfg(test)]
+    fn with_speed_collapse_config_for_test(
+        mut self,
+        config: crate::stream_health::SpeedCollapseConfig,
+    ) -> Self {
+        self.engine_config.speed_collapse_config = config;
+        self
     }
 
     #[cfg(test)]
@@ -3707,8 +3722,9 @@ impl HttpTransfer {
         let effective_request = effective_request_owned.as_ref().unwrap_or(request);
 
         let mut last_failure = transient_failure();
-        let mut speed_collapse =
-            crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
+        let mut speed_collapse = crate::stream_health::SpeedCollapseWatchdog::new(
+            self.engine_config.speed_collapse_config,
+        );
         for attempt in 1..=self.options.max_attempts {
             if cancelled() {
                 return interrupted(&effective_request.destination, attempt - 1);
@@ -8073,6 +8089,180 @@ fn trusted_redirect_evidence(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_and_download_resolved_preserve_collapse_cooldown_across_reconnects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        fn fixture() -> (String, Vec<u8>, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/collapse.bin", listener.local_addr().unwrap());
+            let payload = (0..64 * 1024)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>();
+            let expected = payload.clone();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let server_connections = Arc::clone(&connections);
+            let server = thread::spawn(move || {
+                for _ in 0..3 {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if Instant::now() >= deadline {
+                                    return;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => return,
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    server_connections.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).unwrap();
+                    let mut range_start = 0_usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        if line.to_ascii_lowercase().starts_with("range: bytes=") {
+                            range_start = line
+                                .split('=')
+                                .nth(1)
+                                .unwrap_or("0")
+                                .split('-')
+                                .next()
+                                .unwrap_or("0")
+                                .parse()
+                                .unwrap();
+                        }
+                    }
+                    let status = if range_start == 0 {
+                        "200 OK"
+                    } else {
+                        "206 Partial Content"
+                    };
+                    let content_range = if range_start == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            "Content-Range: bytes {}-{}/{}\r\n",
+                            range_start,
+                            expected.len() - 1,
+                            expected.len()
+                        )
+                    };
+                    write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"cooldown\"\r\n{content_range}Content-Length: {}\r\n\r\n", expected.len() - range_start).unwrap();
+                    let mut position = range_start;
+                    let fast_end = (position + 16 * 1024).min(expected.len());
+                    if stream.write_all(&expected[position..fast_end]).is_err() {
+                        continue;
+                    }
+                    position = fast_end;
+                    for _ in 0..20 {
+                        thread::sleep(Duration::from_millis(20));
+                        if stream.write_all(&expected[position..position + 1]).is_err() {
+                            break;
+                        }
+                        position += 1;
+                    }
+                    if position < expected.len() {
+                        let _ = stream.write_all(&expected[position..]);
+                    }
+                    let _ = stream.flush();
+                    if server_connections.load(Ordering::SeqCst) >= 2 {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+            (url, payload, connections, server)
+        }
+
+        let config = crate::stream_health::SpeedCollapseConfig {
+            minimum_baseline_bps: 1024,
+            collapse_ratio: 0.2,
+            sustained_window: Duration::from_millis(200),
+            cooldown: Duration::from_secs(1),
+            max_reconnects: 2,
+            minimum_remaining_bytes: 1024,
+            rate_window: Duration::from_millis(100),
+        };
+        for resolved in [false, true] {
+            let (url, payload, connections, server) = fixture();
+            let directory = std::env::temp_dir().join(format!(
+                "collapse-cooldown-{}-{resolved}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let destination = directory.join("result.bin");
+            let transfer = HttpTransfer::new_with_proxy_policy(
+                TransferOptions {
+                    max_attempts: 1,
+                    backoff: Duration::ZERO,
+                    timeout: Duration::from_secs(3),
+                    chunk_size: 4096,
+                    ..TransferOptions::default()
+                },
+                insar_core::ProxyPolicy::Direct,
+            )
+            .unwrap()
+            .with_per_file_segments(1)
+            .with_speed_collapse_config_for_test(config);
+            let request = TransferRequest::new(
+                "task",
+                "item",
+                &url,
+                destination.clone(),
+                Some(payload.len() as u64),
+            )
+            .unwrap();
+            if resolved {
+                let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+                    .unwrap()
+                    .with_expected_size(Some(payload.len() as u64))
+                    .with_host_policy(ResolvedHostPolicy::LoopbackFixture);
+                let mut session = transfer.resolved_session();
+                let result = transfer.download_resolved(
+                    &request,
+                    &asset,
+                    AuthRefreshPolicyId::PublicAnonymousHttpsV1,
+                    &mut session,
+                    &|| false,
+                    &|| false,
+                    &mut |_| {},
+                );
+                assert!(
+                    matches!(result, ResolvedTransferResult::Finished(ref result) if result.outcome == DownloadOutcome::Completed),
+                    "{result:?}"
+                );
+            } else {
+                let result = transfer.download(&request, &|| false, &|| false, &mut |_| {});
+                assert_eq!(
+                    result.outcome,
+                    DownloadOutcome::Completed,
+                    "{:?}",
+                    result.failure
+                );
+            }
+            server.join().unwrap();
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                2,
+                "cooldown must prevent a second reconnect"
+            );
+            assert_eq!(std::fs::read(destination).unwrap(), payload);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
     #[test]
     fn resolved_session_preserves_speed_collapse_cooldown_across_reconnects() {
         use super::ResolvedTransferSession;
