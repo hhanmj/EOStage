@@ -118,6 +118,7 @@ import {
   projectSearchCard,
   findTerminalProgressForPlan,
   progressStatusLineZh,
+  exportedFilesByFinalReply,
 } from "@/shell/api/agentConversationLogic";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import {
@@ -161,6 +162,7 @@ import { AgentTaskCard } from "./AgentTaskCard";
 import { AgentErrorCard } from "./AgentErrorCard";
 import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
+import { AgentExportedFileResults } from "./ExportedFileCard";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
   AgentThinkingCard,
@@ -2961,6 +2963,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
     return classifyStreamEvents(events);
   }, [events]);
 
+  const exportedFilesByReplyIndex = useMemo(
+    () => exportedFilesByFinalReply(classifiedItems),
+    [classifiedItems],
+  );
+
   // 记录所有已被 confirm_card 或 plan_card 消费的 plan_id，防止 progress_card 产生冗余「状态：执行中/已完成」行
   const allConfirmPlanIds = useMemo(() => {
     const set = new Set<string>();
@@ -5739,6 +5746,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   }
                                 />
                                 <AgentMarkdownRenderer content={item.text} />
+                                <AgentExportedFileResults files={exportedFilesByReplyIndex.get(idx) ?? []} />
                                 <AgentMessageActionBar
                                   role="assistant"
                                   content={item.text}
@@ -5955,6 +5963,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full flex flex-col gap-2 select-text">
                               <AgentConclusionCard
                                 item={item}
+                                exportedFiles={exportedFilesByReplyIndex.get(idx) ?? []}
                                 agentTasks={agentTasks}
                                 isEvidenceExpanded={expandedEvidences[item.run_id] || false}
                                 onToggleEvidenceExpand={toggleEvidenceExpand}

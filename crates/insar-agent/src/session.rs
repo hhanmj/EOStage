@@ -1314,7 +1314,7 @@ Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW
 当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
-用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；没有时省略，由默认下载目录或用户在确认卡上选择，不要自己写出任何路径。\
+用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；scan_local_directory 的 directory 或本地导出工具的 output_dir 也可填 [local-reference:message_dir]，由主机还原成本机目录；导出时省略 output_dir 则使用默认导出目录。不要自己写出任何路径。\
 用户消息、以前各轮摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，回复中不要复述这些标记，改用「你提供的本机文件」或本地工作目录等自然中文指代。\
 propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。\
 工具结果的 error 为 plan_refused 时，是主机按 reason 拒绝了这个计划，不是用户拒绝，也没有显示确认卡：\
@@ -1324,7 +1324,7 @@ propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input �
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
 面对长周期或跨阶段复合目标（2–6 个阶段目标）时，应使用 goal_manifest（先 define 初始化，再到 bind 严格区分状态：找到候选数据标 candidates_ready 并绑 batch_id、已建任务未验证落盘标 task_created 并绑 task_id、确认任务完成/文件落盘标 delivered 并绑 task_id，最后 check 核对）；零散单次只读查询或简单单步问答不要创建 goal_manifest；仅 task_created 不代表已交付，未完成项必须如实逐项说明。\
-当用户要求查看本地目录内容（审计、去重、盘点下载景）或把整理好的表格、报告、矢量成果落成文件时，直接调用 scan_local_directory（只读目录审计）、export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
+当用户要求查看本地目录内容（审计、去重、盘点下载景）或把整理好的表格、报告、矢量成果落成文件时，直接调用 scan_local_directory（只读目录审计）、export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -1466,7 +1466,7 @@ fn input_schema(tool_id: &str) -> Value {
             json!(["directory"]),
             json!({
                 "directory": {"type": "string", "minLength": 1, "maxLength": 1024,
-                    "description": "要审计的绝对目录路径，例如下载景所在的文件夹"},
+                    "description": "要审计的绝对目录路径，例如下载景所在的文件夹；用户消息目录占位符可填 [local-reference:message_dir]，由主机还原"},
                 "recursive": {"type": "boolean", "description": "是否递归列出子目录中的文件"},
                 "max_entries": {"type": "integer", "minimum": 1, "maximum": 500,
                     "description": "最多列出的文件数，默认 200，上限 500"},
@@ -1493,7 +1493,7 @@ fn input_schema(tool_id: &str) -> Value {
                 "sheet_name": {"type": "string", "maxLength": 31,
                     "description": "可选；xlsx 的工作表名，默认 Sheet1"},
                 "output_dir": {"type": "string", "maxLength": 1024,
-                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录"},
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
                 "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "可选；直接读取本会话冻结批次的全部景并导出（零手工复制，避免长文件名截断）；给出时不得同时给 rows 或 columns"},
                 "selected_only": {"type": "boolean",
@@ -1511,7 +1511,7 @@ fn input_schema(tool_id: &str) -> Value {
                 "content": {"type": "string", "maxLength": 2000000,
                     "description": "文档正文（Markdown 或纯文本），UTF-8"},
                 "output_dir": {"type": "string", "maxLength": 1024,
-                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录"},
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
                 "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "可选；直接读取本会话冻结批次的全部景并生成 Markdown 清单（零手工复制）；给出时不得同时给 content"},
                 "selected_only": {"type": "boolean",
@@ -1531,7 +1531,7 @@ fn input_schema(tool_id: &str) -> Value {
                 ],
                     "description": "WGS84 要素：geometry 支持 Point/LineString/Polygon，properties 可带 scene_id、date、orbit、cloud_cover、label"},
                 "output_dir": {"type": "string", "maxLength": 1024,
-                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录"},
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
                 "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "可选；直接读取本会话冻结批次中带真实足迹的景并导出（零手工复制）；给出时不得同时给 features"},
                 "selected_only": {"type": "boolean",
@@ -6292,7 +6292,13 @@ where
     /// copying). `Err(result)` carries the user-facing denial result when the
     /// batch is not owned by this session or cannot be loaded.
     fn export_frozen_batch(&self, call: &ToolCall) -> Result<Value, Value> {
-        let arguments = &call.arguments;
+        let mut resolved_arguments = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut resolved_arguments,
+            self.local.message_dir.as_deref(),
+        );
+        let arguments = &resolved_arguments;
         let batch_id = arguments
             .get("batch_id")
             .and_then(Value::as_str)
@@ -6663,6 +6669,12 @@ where
             );
         };
         round("running", false, None);
+        let mut local_file_args = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut local_file_args,
+            self.local.message_dir.as_deref(),
+        );
         let mut ext_args = call.arguments.clone();
         if ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null) {
             let session_aoi = self
@@ -7684,7 +7696,12 @@ where
                 return Ok(result);
             }
         }
-        let outcome = match ToolDenial::before_read(&call.name, &call.arguments) {
+        let read_args = if is_local_file_tool(&call.name) {
+            &local_file_args
+        } else {
+            &call.arguments
+        };
+        let outcome = match ToolDenial::before_read(&call.name, read_args) {
             Some(denial) => Err(denial),
             None => {
                 let read_context = crate::executor::ReadContext {
@@ -7692,7 +7709,7 @@ where
                 };
                 match lock(&self.executor).call_read_outcome_with_context(
                     &call.name,
-                    &call.arguments,
+                    read_args,
                     &mut writer,
                     &read_context,
                 ) {
@@ -7755,6 +7772,45 @@ where
                 round("failed", true, Some(&result));
                 Ok(result)
             }
+        }
+    }
+}
+
+fn is_local_file_tool(tool_id: &str) -> bool {
+    matches!(
+        tool_id,
+        "scan_local_directory"
+            | "export_local_table"
+            | "write_local_document"
+            | "export_spatial_vector"
+    )
+}
+
+/// The model sees local paths as placeholders. Resolve only the host-owned
+/// message-directory reference for local file tools; arbitrary placeholder
+/// text remains invalid and is rejected by the normal path sandbox.
+fn resolve_local_file_message_dir(tool_id: &str, args: &mut Value, message_dir: Option<&str>) {
+    if !is_local_file_tool(tool_id) {
+        return;
+    }
+    let Some(message_dir) = message_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let Some(object) = args.as_object_mut() else {
+        return;
+    };
+    for field in ["directory", "output_dir"] {
+        let is_reference = object
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| {
+                matches!(
+                    value.trim(),
+                    "[local-reference:message_dir]" | "[local-reference]" | "[local]"
+                )
+            });
+        if is_reference {
+            object.insert(field.to_owned(), Value::String(message_dir.to_owned()));
         }
     }
 }
@@ -15575,5 +15631,29 @@ mod tests {
                 "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
             );
         }
+    }
+
+    #[test]
+    fn local_file_message_dir_references_resolve_only_for_local_tools() {
+        for placeholder in [
+            "[local-reference:message_dir]",
+            "[local-reference]",
+            "[local]",
+        ] {
+            let mut args = json!({"directory": placeholder, "output_dir": placeholder});
+            resolve_local_file_message_dir(
+                "scan_local_directory",
+                &mut args,
+                Some("/tmp/home/Downloads"),
+            );
+            assert_eq!(args["directory"], "/tmp/home/Downloads");
+            assert_eq!(args["output_dir"], "/tmp/home/Downloads");
+        }
+        let mut args = json!({"directory": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("scan_local_directory", &mut args, None);
+        assert_eq!(args["directory"], "[local-reference:message_dir]");
+        let mut args = json!({"output_dir": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("create_task", &mut args, Some("/tmp/home/Downloads"));
+        assert_eq!(args["output_dir"], "[local-reference:message_dir]");
     }
 }

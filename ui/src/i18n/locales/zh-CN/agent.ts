@@ -447,6 +447,9 @@ export const agent = {
   },
   exportedFile: {
     title: "导出文件",
+    cardAria: "{name} 文件操作",
+    moreActions: "更多文件操作",
+    activity: "已创建文件：{name}",
     open: "打开文件",
     reveal: "打开所在文件夹",
     rows: "{count} 行",

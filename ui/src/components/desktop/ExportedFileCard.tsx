@@ -1,16 +1,15 @@
 /**
  * ExportedFileCard.tsx
- * 导出文件结果卡片：Agent 导出工具（export_local_table / write_local_document /
- * export_spatial_vector）成功后在工具行内渲染一张 crisp 文件卡：
- * 文件名 + 格式徽章 + 行/要素数 + 文件大小 + 路径，并提供
- * 「打开文件 / 打开所在文件夹」操作（本地化 zh-CN / en / ja）。
+ * 导出文件结果卡片：在最终助手回复中呈现文件名、格式、数量、大小与真实路径，
+ * 并提供主操作「打开文件」、次操作「打开所在文件夹」以及右键/键盘菜单兜底。
  */
 
 import React from "react";
-import { FileText, FolderOpen } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { createPortal } from "react-dom";
+import { FileText, FolderOpen, MoreHorizontal } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { openLocalFile, revealLocalFile } from "@/lib/bridge";
+import { Button } from "@/components/ui/button";
 import type { AgentExportCard } from "@/lib/generated/v3-contracts";
 
 export interface ExportedFileCardProps {
@@ -28,6 +27,8 @@ function formatBytes(bytes: number | null | undefined): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+const MENU_VIEWPORT_PAD = 8;
+
 export function ExportedFileCard({
   card,
   onOpenFile,
@@ -35,6 +36,10 @@ export function ExportedFileCard({
 }: ExportedFileCardProps) {
   const { t } = useI18n();
   const [error, setError] = React.useState<string | null>(null);
+  const [menuPosition, setMenuPosition] = React.useState<{ x: number; y: number } | null>(null);
+  const cardRef = React.useRef<HTMLDivElement | null>(null);
+  const menuRef = React.useRef<HTMLDivElement | null>(null);
+  const moreButtonRef = React.useRef<HTMLButtonElement | null>(null);
   const path = typeof card.path === "string" ? card.path : "";
   const filename = typeof card.filename === "string" ? card.filename : "";
   const format = typeof card.format === "string" ? card.format : "";
@@ -80,78 +85,221 @@ export function ExportedFileCard({
     }
   };
 
+  const openMenu = (x: number, y: number) => {
+    setMenuPosition({ x, y });
+  };
+
+  React.useLayoutEffect(() => {
+    if (!menuPosition) return;
+    const menu = menuRef.current;
+    if (!menu) return;
+    const rect = menu.getBoundingClientRect();
+    const maxX = Math.max(MENU_VIEWPORT_PAD, window.innerWidth - rect.width - MENU_VIEWPORT_PAD);
+    const maxY = Math.max(MENU_VIEWPORT_PAD, window.innerHeight - rect.height - MENU_VIEWPORT_PAD);
+    menu.style.left = `${Math.min(menuPosition.x, maxX)}px`;
+    menu.style.top = `${Math.min(menuPosition.y, maxY)}px`;
+    menu.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  }, [menuPosition]);
+
+  React.useEffect(() => {
+    if (!menuPosition) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target) || cardRef.current?.contains(target)) return;
+      setMenuPosition(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMenuPosition(null);
+        moreButtonRef.current?.focus();
+      }
+    };
+    const handleViewportChange = () => setMenuPosition(null);
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", handleViewportChange);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", handleViewportChange);
+    };
+  }, [menuPosition]);
+
+  const runMenuAction = (action: () => Promise<void>) => {
+    setMenuPosition(null);
+    void action();
+  };
+
   return (
-    <div
-      data-testid="exported-file-card"
-      className="mt-1.5 flex flex-col gap-2 rounded-md border border-sp-line bg-sp-card/70 px-2.5 py-2 text-xs"
-    >
-      <div className="flex min-w-0 items-center gap-2">
-        <FileText
-          className={cn("h-4 w-4 shrink-0 text-sp-accent")}
-          aria-hidden="true"
-        />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="truncate font-medium text-sp-text" title={filename}>
-              {filename}
-            </span>
-            <span
-              data-testid="exported-file-format-badge"
-              className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-1.5 py-0.5 font-mono text-xs uppercase text-sp-text-secondary"
-            >
-              {format}
-            </span>
-          </div>
-          <div className="mt-0.5 flex items-center gap-2 text-sp-text-muted tabular-nums">
-            <span>{countLabel}</span>
-            <span>·</span>
-            <span data-testid="exported-file-size">
-              {t("agent.exportedFile.size", { size: formatBytes(card.size_bytes) })}
-            </span>
-            {card.renamed_from_existing === true && (
-              <span className="truncate italic text-sp-text-secondary">
-                {t("agent.exportedFile.renamed", { name: filename })}
+    <>
+      <div
+        ref={cardRef}
+        data-testid="exported-file-card"
+        role="group"
+        aria-label={t("agent.exportedFile.cardAria", { name: filename })}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openMenu(event.clientX, event.clientY);
+        }}
+        className="flex flex-col gap-3 rounded-sp-card border border-sp-line bg-sp-card p-3 text-xs shadow-card"
+      >
+        <div className="flex min-w-0 items-start gap-3">
+          <FileText className="mt-0.5 h-4 w-4 shrink-0 text-sp-accent" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="break-all font-medium text-sp-text" title={filename}>
+                {filename}
               </span>
-            )}
-          </div>
-          <div
-            data-testid="exported-file-path"
-            className="mt-0.5 truncate font-mono text-xs text-sp-text-muted"
-            title={path}
-          >
-            {path}
+              <span
+                data-testid="exported-file-format-badge"
+                className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-1.5 py-0.5 font-mono text-xs uppercase text-sp-text-secondary"
+              >
+                {format}
+              </span>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-sp-text-muted tabular-nums">
+              <span>{countLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span data-testid="exported-file-size">
+                {t("agent.exportedFile.size", { size: formatBytes(card.size_bytes) })}
+              </span>
+              {card.renamed_from_existing === true && (
+                <span className="text-sp-text-secondary">
+                  {t("agent.exportedFile.renamed", { name: filename })}
+                </span>
+              )}
+            </div>
+            <div
+              data-testid="exported-file-path"
+              className="mt-1 break-all font-mono text-xs text-sp-text-muted select-text"
+              title={path}
+            >
+              {path}
+            </div>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <button
+        <div className="flex flex-wrap items-center gap-2 pl-7">
+          <Button
             type="button"
+            variant="default"
+            size="sm"
             data-testid="btn-export-card-open"
-            onClick={handleOpen}
-            className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+            onClick={() => void handleOpen()}
           >
-            <FileText className="h-3 w-3 shrink-0" />
+            <FileText className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{t("agent.exportedFile.open")}</span>
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            variant="outline"
+            size="sm"
             data-testid="btn-export-card-reveal"
-            onClick={handleReveal}
-            className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+            onClick={() => void handleReveal()}
           >
-            <FolderOpen className="h-3 w-3 shrink-0" />
+            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{t("agent.exportedFile.reveal")}</span>
-          </button>
+          </Button>
+          <Button
+            ref={moreButtonRef}
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={t("agent.exportedFile.moreActions")}
+            title={t("agent.exportedFile.moreActions")}
+            aria-haspopup="menu"
+            aria-expanded={menuPosition !== null}
+            data-testid="btn-export-card-more"
+            className="h-8 w-8"
+            onClick={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              if (menuPosition) setMenuPosition(null);
+              else openMenu(rect.left, rect.bottom + 4);
+            }}
+          >
+            <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+          </Button>
         </div>
+        {error && (
+          <div
+            role="alert"
+            data-testid="exported-file-card-error"
+            className="rounded-sp-sm bg-sp-danger-bg px-2 py-1 text-xs text-sp-danger-text"
+          >
+            {error}
+          </div>
+        )}
       </div>
-      {error && (
-        <div
-          role="alert"
-          data-testid="exported-file-card-error"
-          className="rounded-sp-sm bg-sp-danger-bg px-2 py-1 text-xs text-sp-danger-text"
-        >
-          {error}
-        </div>
-      )}
-    </div>
+      {menuPosition &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label={t("agent.exportedFile.moreActions")}
+            data-testid="exported-file-context-menu"
+            style={{ left: menuPosition.x, top: menuPosition.y }}
+            onKeyDown={(event) => {
+              const items = Array.from(
+                menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+              );
+              const index = items.indexOf(document.activeElement as HTMLButtonElement);
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                items[(index + 1) % items.length]?.focus();
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                items[(index - 1 + items.length) % items.length]?.focus();
+              }
+            }}
+            className="fixed z-[1200] min-w-[184px] rounded-sp-md border border-sp-line bg-sp-surface p-1.5 text-xs text-sp-text shadow-overlay"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="menu-export-card-open"
+              onClick={() => runMenuAction(handleOpen)}
+              className="flex h-8 w-full items-center gap-2 rounded-sp-sm px-2.5 text-left hover:bg-sp-hover focus-visible:bg-sp-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer"
+            >
+              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("agent.exportedFile.open")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="menu-export-card-reveal"
+              onClick={() => runMenuAction(handleReveal)}
+              className="flex h-8 w-full items-center gap-2 rounded-sp-sm px-2.5 text-left hover:bg-sp-hover focus-visible:bg-sp-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer"
+            >
+              <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("agent.exportedFile.reveal")}</span>
+            </button>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
+export function AgentExportedFileResults({ files }: { files: readonly AgentExportCard[] }) {
+  const { t } = useI18n();
+  if (files.length === 0) return null;
+  return (
+    <section
+      data-testid="agent-exported-file-results"
+      aria-label={t("agent.exportedFile.title")}
+      className="flex flex-col gap-2 pt-1"
+    >
+      <h3 className="m-0 text-xs font-semibold text-sp-text-secondary">
+        {t("agent.exportedFile.title")}
+      </h3>
+      <div className="flex flex-col gap-2">
+        {files.map((file, index) => (
+          <ExportedFileCard key={`${file.path}:${file.filename}:${index}`} card={file} />
+        ))}
+      </div>
+    </section>
   );
 }

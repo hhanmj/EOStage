@@ -7,12 +7,10 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Loader2, MapPin } from "lucide-react";
+import { ChevronRight, FileText, Loader2, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { AgentToolRoundPayload } from "@/lib/generated/v3-contracts";
-import { ExportedFileCard } from "./ExportedFileCard";
-import type { ExportedFileCardProps } from "./ExportedFileCard";
 import type { StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
@@ -357,8 +355,10 @@ export function AgentToolGroupCard({
               const rawRec = rawRound as Record<string, unknown> | undefined;
               const exportCard =
                 rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
-                  ? (rawRec.export_card as ExportedFileCardProps["card"])
+                  ? (rawRec.export_card as { filename?: unknown })
                   : null;
+              const exportedFilename =
+                exportCard && typeof exportCard.filename === "string" ? exportCard.filename : "";
               const targetLabel =
                 row.targetLabel ??
                 (typeof rawRec?.target_label === "string" && rawRec.target_label.trim()
@@ -583,8 +583,16 @@ export function AgentToolGroupCard({
                         )}
                       </div>
                     )}
-                    {exportCard && (
-                      <ExportedFileCard card={exportCard} />
+                    {exportedFilename && (
+                      <div
+                        data-testid="agent-tool-file-activity"
+                        className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-sp-text-muted"
+                      >
+                        <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate" title={exportedFilename}>
+                          {t("agent.exportedFile.activity", { name: exportedFilename })}
+                        </span>
+                      </div>
                     )}
                   </div>
                 </div>

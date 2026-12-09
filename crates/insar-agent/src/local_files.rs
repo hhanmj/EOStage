@@ -2602,10 +2602,10 @@ pub fn batch_table_rows(
     Ok((columns, rows))
 }
 
-fn batch_document_items<'a>(
-    items: &'a [Value],
+fn batch_document_items(
+    items: &[Value],
     selected_only: bool,
-) -> Result<Vec<&'a Value>, LocalFileError> {
+) -> Result<Vec<&Value>, LocalFileError> {
     let selected: Vec<&Value> = items
         .iter()
         .filter(|item| {

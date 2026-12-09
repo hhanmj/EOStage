@@ -449,7 +449,10 @@ export const agent: Messages["agent"] = {
     viewOnMap: "View on map",
   },
   exportedFile: {
-    title: "Exported file",
+    title: "Exported files",
+    cardAria: "File actions for {name}",
+    moreActions: "More file actions",
+    activity: "Created file: {name}",
     open: "Open file",
     reveal: "Reveal in folder",
     rows: "{count} rows",

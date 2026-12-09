@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { StreamConclusionItem } from "@/shell/api/agentStreamLogic";
 import type { ApplicationTask } from "@/shell/api/types";
+import type { AgentExportCard } from "@/lib/generated/v3-contracts";
 import {
   projectEvidence,
   buildTaskCardModels,
@@ -20,6 +21,7 @@ import {
 import { splitConclusionJsonBlock } from "@/shell/api/conclusionBodyLogic";
 import { splitInlineThink } from "@/shell/api/agentThinkSplitLogic";
 import { AgentTaskCard } from "./AgentTaskCard";
+import { AgentExportedFileResults } from "./ExportedFileCard";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import { AgentThinkingCard } from "./agent/AgentThinkingCard";
 import {
@@ -30,6 +32,7 @@ import type { RunUsageDetailState } from "./agentRunUsageHooks";
 
 export interface AgentConclusionCardProps {
   item: StreamConclusionItem;
+  exportedFiles?: readonly AgentExportCard[];
   agentTasks?: ApplicationTask[];
   isEvidenceExpanded?: boolean;
   onToggleEvidenceExpand?: (runId: string) => void;
@@ -90,6 +93,7 @@ function formatHumanEvidenceRefLabel(
 
 export function AgentConclusionCard({
   item,
+  exportedFiles = [],
   agentTasks = [],
   onTaskAction,
   showActionBar = false,
@@ -179,6 +183,9 @@ export function AgentConclusionCard({
 
       {/* 结论 Markdown 正文 */}
       <AgentMarkdownRenderer content={conclusionBody} />
+
+      {/* 最终回复拥有导出文件结果与打开/揭示操作 */}
+      <AgentExportedFileResults files={exportedFiles} />
 
       {/* 折叠的重复 JSON 代码块 */}
       {jsonBlocks.length > 0 && (

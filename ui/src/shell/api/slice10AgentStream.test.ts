@@ -18,6 +18,7 @@ import type {
   AgentConfirmCard,
   AgentChannelView,
 } from "../../lib/generated/v3-contracts.ts";
+import { exportedFilesByFinalReply } from "./agentConversationLogic.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -189,6 +190,24 @@ test("W4 Slice 10 Subtask 2: Agent Stream Logic Suite", async (t) => {
     assert.equal(groups.length, 1);
     assert.equal(groups[0].rounds.length, 3);
     assert.deepEqual(groups[0].rounds.map((round) => round.export_card?.filename), ["a.csv", "b.md", "c.kml"]);
+  });
+
+  await t.test("exported files attach only to each turn's final assistant reply", () => {
+    const events: AgentStreamEvent[] = [
+      { seq: 1, kind: "message", payload: { role: "user", run_id: "run-1", text: "第一轮", context: null } },
+      { seq: 2, kind: "tool_round", payload: { run_id: "run-1", call_id: "call-1", tool_id: "export_local_table", status: "done", export_card: { path: "/tmp/a.csv", filename: "a.csv", format: "csv", row_count: 1 } } },
+      { seq: 3, kind: "message", payload: { role: "assistant", run_id: "run-1", text: "中间说明", context: null } },
+      { seq: 4, kind: "conclusion", payload: { run_id: "run-1", text: "第一轮完成", claims: [] } },
+      { seq: 5, kind: "message", payload: { role: "user", run_id: "run-2", text: "第二轮", context: null } },
+      { seq: 6, kind: "tool_round", payload: { run_id: "run-2", call_id: "call-2", tool_id: "write_local_document", status: "done", export_card: { path: "/tmp/b.md", filename: "b.md", format: "md", row_count: 2 } } },
+      { seq: 7, kind: "message", payload: { role: "assistant", run_id: "run-2", text: "第二轮完成", context: null } },
+    ];
+    const items = classifyStreamEvents(events);
+    const filesByReply = exportedFilesByFinalReply(items);
+    assert.deepEqual(filesByReply.get(3)?.map((file) => file.filename), ["a.csv"]);
+    assert.deepEqual(filesByReply.get(6)?.map((file) => file.filename), ["b.md"]);
+    assert.equal(filesByReply.has(2), false, "intermediate assistant text must not own file results");
+    assert.equal(filesByReply.size, 2);
   });
 
   // -------------------------------------------------------------

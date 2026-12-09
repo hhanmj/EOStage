@@ -449,6 +449,9 @@ export const agent: Messages["agent"] = {
   },
   exportedFile: {
     title: "エクスポートファイル",
+    cardAria: "{name} のファイル操作",
+    moreActions: "その他のファイル操作",
+    activity: "ファイルを作成しました：{name}",
     open: "ファイルを開く",
     reveal: "フォルダーで表示",
     rows: "{count} 行",

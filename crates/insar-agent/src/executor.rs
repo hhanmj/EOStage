@@ -190,7 +190,11 @@ impl<P: ToolPort> Executor<P> {
             return Err(ExecutionError::ToolDenied);
         }
         if tool_id != "credential_readiness" {
-            trace.append("tool_call",&json!({"tool_id":tool_id,"version":tool.version,"tier":tool.confirmation,"input":input}))?;
+            // Inputs may contain authorized absolute local paths. Preserve
+            // their semantics for the service, but never let the run-record
+            // privacy fence turn a valid call into AGENT_RECORD_FAILED.
+            let trace_input = crate::host::sanitize(input);
+            trace.append("tool_call",&json!({"tool_id":tool_id,"version":tool.version,"tier":tool.confirmation,"input":trace_input}))?;
         }
         let response = self
             .port

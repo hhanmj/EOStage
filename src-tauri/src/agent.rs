@@ -13263,4 +13263,209 @@ data: [DONE]
         let _ = app.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn real_desktop_local_file_tools_record_export_and_scan_through_symlinked_home() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"done","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted-local-files".to_owned(),
+                })
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "eostage-real-local-home-{}-{nonce}",
+            std::process::id()
+        ));
+        let output_dir = home.join("Downloads/eostage-exports");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let root = home.join("app-data");
+        std::fs::create_dir_all(&root).unwrap();
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("real Store startup");
+        let mut policy = svc_inner.get_sar_download_policy_settings().unwrap();
+        policy.default_output_root = output_dir.to_string_lossy().into_owned();
+        svc_inner
+            .save_sar_download_policy_settings(&policy)
+            .unwrap();
+        let app = AgentApplication(Arc::new(svc_inner));
+        let service = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host =
+            AgentHost::open(root.clone(), service, ScriptedSource(Arc::clone(&queue))).unwrap();
+        let session = host
+            .session_create(Some("real-local-files".into()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&session, Some(PermissionMode::AutoApprove))
+            .unwrap();
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![
+                ToolCall {
+                    id: "real-export-xlsx".into(),
+                    name: "export_local_table".into(),
+                    arguments: json!({
+                        "filename": "scenes_summary", "format": "xlsx",
+                        "columns": ["filename", "acquisition_date", "orbit", "path", "frame"],
+                        "rows": [["S1A.SAFE", "2024-01-15", "ASCENDING", 116, 1]],
+                        "output_dir": output_dir.to_string_lossy(),
+                    }),
+                },
+                ToolCall {
+                    id: "real-export-md".into(),
+                    name: "write_local_document".into(),
+                    arguments: json!({
+                        "filename": "scenes_summary", "format": "md",
+                        "content": "# Sentinel-1 SLC 场景摘要\n\n- S1A.SAFE\n",
+                    }),
+                },
+                ToolCall {
+                    id: "real-scan".into(),
+                    name: "scan_local_directory".into(),
+                    arguments: json!({
+                        "directory": "[local-reference:message_dir]",
+                        "recursive": false, "max_entries": 20,
+                    }),
+                },
+            ],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"已完成","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+        let run = host
+            .send(
+                &session,
+                &format!(
+                    "请调用 export_local_table 和 write_local_document 导出到 {}，然后调用 scan_local_directory 扫描该目录。",
+                    output_dir.display()
+                ),
+                SendContext::default(),
+            )
+            .unwrap();
+        let mut detail = None;
+        for _ in 0..500 {
+            if let Ok(current) = host.run_open(&run) {
+                if matches!(
+                    current.run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    detail = Some(current);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let detail = detail.expect("real desktop local-file run must finish");
+        assert_eq!(detail.run.status, "completed", "{detail:?}");
+        assert!(
+            !format!("{detail:?}").contains("record_failed"),
+            "{detail:?}"
+        );
+        let events = host.stream_poll(&session, 0).unwrap().events;
+        let xlsx = output_dir.join("scenes_summary.xlsx");
+        let md = output_dir.join("scenes_summary.md");
+        assert!(
+            xlsx.is_file(),
+            "XLSX must be written by the real desktop host"
+        );
+        assert!(
+            md.is_file(),
+            "Markdown must be written by the real desktop host"
+        );
+        let xlsx_bytes = std::fs::read(&xlsx).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(xlsx_bytes)).unwrap();
+        for name in [
+            "[Content_Types].xml",
+            "xl/workbook.xml",
+            "xl/worksheets/sheet1.xml",
+        ] {
+            assert!(archive.by_name(name).is_ok(), "missing XLSX part {name}");
+        }
+        assert!(std::fs::read_to_string(&md).unwrap().contains("S1A.SAFE"));
+        for call_id in ["real-export-xlsx", "real-export-md"] {
+            let card = events
+                .iter()
+                .find(|event| {
+                    event.kind == "tool_round"
+                        && event.payload["call_id"] == call_id
+                        && event.payload["status"] == "done"
+                })
+                .and_then(|event| event.payload.get("export_card"))
+                .unwrap_or_else(|| panic!("missing export_card for {call_id}: {events:?}"));
+            assert!(card["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("scenes_summary.xlsx")
+                    || path.ends_with("scenes_summary.md")));
+        }
+        let scan = events
+            .iter()
+            .find(|event| {
+                event.kind == "tool_round"
+                    && event.payload["call_id"] == "real-scan"
+                    && event.payload["status"] == "done"
+            })
+            .unwrap_or_else(|| panic!("missing successful scan: {events:?}"));
+        assert_eq!(scan.payload["call_id"], "real-scan");
+        let trace = insar_agent::run::read_trace(&root.join(format!("agent/runs/{run}"))).unwrap();
+        assert!(!format!("{trace:?}").contains(output_dir.to_string_lossy().as_ref()));
+        assert!(trace.iter().any(|event| event.kind == "tool_result"
+            && event.payload["tool_id"] == "scan_local_directory"
+            && event.payload["summary"]["total_files"] == 2));
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
