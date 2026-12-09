@@ -9,7 +9,6 @@
 
 import type { AdminBoundary, Bbox } from "./bridge.ts";
 import { canonicalAdministrativeAoiGeometry } from "./administrativeAoiGeometry.ts";
-import { unionPolygons } from "./polygonUnion.ts";
 
 export interface AoiBookmarkItem {
   id: string;
@@ -410,19 +409,104 @@ export function computeGeometryBbox(geometry: Record<string, unknown> | null | u
   return { west, south, east, north, crs: "EPSG:4326" };
 }
 
+function sanitizeRing(rawRing: unknown): [number, number][] | null {
+  if (!Array.isArray(rawRing) || rawRing.length < 3) return null;
+  const cleaned: [number, number][] = [];
+  for (const pt of rawRing) {
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const x = pt[0];
+    const y = pt[1];
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      x < -180 ||
+      x > 180 ||
+      y < -90 ||
+      y > 90
+    ) {
+      continue;
+    }
+    const prev = cleaned[cleaned.length - 1];
+    if (prev && prev[0] === x && prev[1] === y) continue;
+    cleaned.push([x, y]);
+  }
+  if (cleaned.length < 3) return null;
+  const first = cleaned[0];
+  const last = cleaned[cleaned.length - 1];
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    cleaned.push([first[0], first[1]]);
+  }
+  return cleaned.length >= 4 ? cleaned : null;
+}
+
+function sanitizePolygon(rawPolygon: unknown): [number, number][][] | null {
+  if (!Array.isArray(rawPolygon) || rawPolygon.length === 0) return null;
+  const exterior = sanitizeRing(rawPolygon[0]);
+  if (!exterior) return null;
+  const result: [number, number][][] = [exterior];
+  for (let i = 1; i < rawPolygon.length; i += 1) {
+    const hole = sanitizeRing(rawPolygon[i]);
+    if (hole) result.push(hole);
+  }
+  return result;
+}
+
 /**
- * 将多个区域（行政区或收藏范围）一键合并为单个 MultiPolygon 几何与联合 Bbox
+ * 将多个区域封装为 FeatureCollection，供后端 application_aoi_normalize 进行权威拓扑归一化
+ */
+export function buildMergeFeatureCollection(
+  regions: ReadonlyArray<MergeableRegionItem>,
+): Record<string, unknown> | null {
+  if (!regions || regions.length === 0) return null;
+  const features: Array<Record<string, unknown>> = [];
+  for (const reg of regions) {
+    const polys = extractPolygonCoordinateList(reg.geometry)
+      .map(sanitizePolygon)
+      .filter((p): p is [number, number][][] => p !== null);
+    if (polys.length === 0) continue;
+    const geometry =
+      polys.length === 1
+        ? { type: "Polygon", coordinates: polys[0] }
+        : { type: "MultiPolygon", coordinates: polys };
+    features.push({
+      type: "Feature",
+      id: reg.id,
+      properties: { name: reg.label },
+      geometry,
+    });
+  }
+  if (features.length === 0) return null;
+  return { type: "FeatureCollection", features };
+}
+
+/**
+ * 将多个区域（行政区或收藏范围）合并为单个 Polygon / MultiPolygon 几何与联合 Bbox
  */
 export function mergeAoiRegions(regions: ReadonlyArray<MergeableRegionItem>): MergedRegionResult | null {
   if (!regions || regions.length === 0) return null;
 
-  const rawPolygons: unknown[] = [];
+  const allPolygons: [number, number][][][] = [];
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
   const labels: string[] = [];
 
   for (const reg of regions) {
-    const polys = extractPolygonCoordinateList(reg.geometry);
+    const polys = extractPolygonCoordinateList(reg.geometry)
+      .map(sanitizePolygon)
+      .filter((p): p is [number, number][][] => p !== null);
     for (const p of polys) {
-      rawPolygons.push(p);
+      allPolygons.push(p);
+    }
+    const b = reg.bbox ?? computeGeometryBbox(reg.geometry);
+    if (b) {
+      if (b.west < west) west = b.west;
+      if (b.south < south) south = b.south;
+      if (b.east > east) east = b.east;
+      if (b.north > north) north = b.north;
     }
     const shortName = reg.label.split(/[·,，]/)[0]?.trim() || reg.label.trim();
     if (shortName && !labels.includes(shortName)) {
@@ -430,30 +514,25 @@ export function mergeAoiRegions(regions: ReadonlyArray<MergeableRegionItem>): Me
     }
   }
 
-  const unioned = unionPolygons(rawPolygons);
-  if (unioned.length === 0) {
+  if (allPolygons.length === 0 || !Number.isFinite(west)) {
     return null;
   }
 
   const geometry: Record<string, unknown> =
-    unioned.length === 1
-      ? { type: "Polygon", coordinates: unioned[0] }
-      : { type: "MultiPolygon", coordinates: unioned };
-
-  const bbox = computeGeometryBbox(geometry);
-  if (!bbox) {
-    return null;
-  }
+    allPolygons.length === 1
+      ? { type: "Polygon", coordinates: allPolygons[0] }
+      : { type: "MultiPolygon", coordinates: allPolygons };
 
   const label =
     labels.length <= 3
       ? labels.join(" + ")
       : `${labels.slice(0, 2).join(" + ")} 等 ${regions.length} 个区域合并`;
 
+  const bbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
   return {
     label,
     bbox,
-    tupleBbox: [bbox.west, bbox.south, bbox.east, bbox.north],
+    tupleBbox: [west, south, east, north],
     geometry,
     regionCount: regions.length,
   };

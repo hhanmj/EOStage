@@ -25,6 +25,7 @@ import {
   saveAoiBookmark,
   removeAoiBookmark,
   clearAoiBookmarks,
+  buildMergeFeatureCollection,
   mergeAoiRegions,
 } from "../../lib/aoiBookmarksAndMerge.ts";
 import {
@@ -739,33 +740,34 @@ test("2. 行政区境内外权威源判定、范围收藏夹与多区域一键�
       north: 40.15,
       crs: "EPSG:4326",
     });
-    assert.equal(merged.geometry.type, "Polygon");
-    assert.equal((merged.geometry.coordinates as unknown[]).length, 1);
+    assert.equal(merged.geometry.type, "MultiPolygon");
+    assert.equal((merged.geometry.coordinates as unknown[]).length, 2);
 
-    // Disjoint regions remain a MultiPolygon with 2 disjoint components
-    const disjointMerged = mergeAoiRegions([
+    const fc = buildMergeFeatureCollection([
       {
         id: "p1",
-        label: "区域一",
+        label: "六安市",
         bbox: { west: 116.0, south: 31.0, east: 117.0, north: 32.0 },
         geometry: {
           type: "Polygon",
-          coordinates: [[[116.0, 31.0], [117.0, 31.0], [117.0, 32.0], [116.0, 32.0], [116.0, 31.0]]],
+          coordinates: [[[116.0, 31.0], [117.0, 31.0], [117.0, 32.0], [116.0, 32.0]]],
         },
       },
       {
         id: "p2",
-        label: "区域二",
-        bbox: { west: 118.0, south: 31.0, east: 119.0, north: 32.0 },
+        label: "合肥市",
+        bbox: { west: 117.0, south: 31.0, east: 118.0, north: 32.0 },
         geometry: {
-          type: "Polygon",
-          coordinates: [[[118.0, 31.0], [119.0, 31.0], [119.0, 32.0], [118.0, 32.0], [118.0, 31.0]]],
+          type: "MultiPolygon",
+          coordinates: [[[[117.0, 31.0], [118.0, 31.0], [118.0, 32.0], [117.0, 32.0], [117.0, 31.0]]]],
         },
       },
     ]);
-    assert.ok(disjointMerged);
-    assert.equal(disjointMerged.geometry.type, "MultiPolygon");
-    assert.equal((disjointMerged.geometry.coordinates as unknown[]).length, 2);
+    assert.ok(fc);
+    assert.equal(fc.type, "FeatureCollection");
+    const features = fc.features as Array<{ type: string; geometry: { type: string; coordinates: number[][][] } }>;
+    assert.equal(features.length, 2);
+    assert.deepEqual(features[0].geometry.coordinates[0][0], features[0].geometry.coordinates[0][4]);
   });
 });
 

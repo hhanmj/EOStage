@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Bookmark, History, Layers, Loader2, Plus, RotateCcw, Search, ShieldCheck, Trash2, X } from "lucide-react";
 import { useI18n, type t as I18nTranslateFn } from "@/i18n";
 import { cn } from "@/lib/utils";
-import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox } from "@/lib/bridge";
-import { searchAdminBoundaries, resolveAdminBoundary } from "@/lib/bridge";
+import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox, Json, NormalizedAoiGeometryResult } from "@/lib/bridge";
+import { searchAdminBoundaries, resolveAdminBoundary, normalizeMergedAoiGeometry } from "@/lib/bridge";
 import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeometry";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AdminBoundaryModal } from "./AdminBoundaryModal";
@@ -17,6 +17,7 @@ import {
   saveAoiSearchHistory,
   removeAoiSearchHistoryItem,
   clearAoiSearchHistory,
+  buildMergeFeatureCollection,
   mergeAoiRegions,
   resolveAdminBoundaryAuthority,
   type AoiBookmarkItem,
@@ -33,12 +34,20 @@ export type WorkingAoiSnapshot = {
 type BoundaryServices = {
   search: (query: string, limit: number) => Promise<AdminBoundaryResult>;
   resolve: (candidate: AdminBoundary) => Promise<AdminBoundary | ApiError>;
+  normalize?: (geojson: Json, fallbackGeometry?: Record<string, unknown> | null) => Promise<NormalizedAoiGeometryResult>;
 };
 
 const defaultBoundaryServices: BoundaryServices = {
   search: (query, limit) => searchAdminBoundaries(query, "", "", "", limit),
   resolve: resolveAdminBoundary,
+  normalize: normalizeMergedAoiGeometry,
 };
+
+function normalizeMergeRegionKey(label: string, bbox: Bbox | null | undefined): string {
+  const baseName = label.split(/[·,，]/)[0]?.trim().toLowerCase() || label.trim().toLowerCase();
+  if (!bbox) return baseName;
+  return `${baseName}|${bbox.west.toFixed(3)},${bbox.south.toFixed(3)},${bbox.east.toFixed(3)},${bbox.north.toFixed(3)}`;
+}
 
 function formatCandidateAdminLevel(levelRaw: string | null | undefined): string {
   const level = levelRaw?.trim() || "";
@@ -301,8 +310,13 @@ export function AdminRegionSearch({
 
   const addRegionToMergeBasket = useCallback((item: MergeableRegionItem) => {
     const geometry = canonicalAdministrativeAoiGeometry(item.geometry) ?? item.geometry;
+    const itemKey = normalizeMergeRegionKey(item.label, item.bbox);
     setMergeBasket((prev) =>
-      prev.some((x) => x.id === item.id)
+      prev.some(
+        (x) =>
+          x.id === item.id ||
+          normalizeMergeRegionKey(x.label, x.bbox) === itemKey,
+      )
         ? prev
         : [...prev, { ...item, geometry }]
     );
@@ -329,20 +343,43 @@ export function AdminRegionSearch({
   }, [addRegionToMergeBasket, resolveGeometry, t]);
 
   const handleApplyMergedRegions = useCallback(async () => {
-    if (mergeBasket.length === 0) return;
+    if (mergeBasket.length === 0 || applyingKey !== null) return;
     const merged = mergeAoiRegions(mergeBasket);
-    if (!merged) {
+    const featureCollection = buildMergeFeatureCollection(mergeBasket);
+    if (!merged || !featureCollection) {
       setError(t("mapWorkbench.admin.invalidBoundary"));
       return;
     }
     const previous = currentSnapshot.current;
+    setError(null);
+    setApplyingKey("merge");
+    const applyVersion = ++applyVersionRef.current;
     try {
-      await onReplaceAoi(merged.geometry, merged.label, merged.tupleBbox);
+      const normalizeFn = services.normalize ?? normalizeMergedAoiGeometry;
+      const normalized = await normalizeFn(
+        featureCollection as unknown as Json,
+        merged.geometry,
+      );
+      if (!mounted.current || applyVersion !== applyVersionRef.current) return;
+      if (!normalized.ok) {
+        setError(normalized.error || t("mapWorkbench.admin.replaceFailed"));
+        return;
+      }
+      const finalTupleBbox = normalized.bbox ?? merged.tupleBbox;
+      const finalBbox: Bbox = {
+        west: finalTupleBbox[0],
+        south: finalTupleBbox[1],
+        east: finalTupleBbox[2],
+        north: finalTupleBbox[3],
+        crs: "EPSG:4326",
+      };
+      await onReplaceAoi(normalized.geometry, merged.label, finalTupleBbox);
+      if (!mounted.current || applyVersion !== applyVersionRef.current) return;
       setHistoryList(
         saveAoiSearchHistory({
           label: merged.label,
-          bbox: merged.bbox,
-          geometry: merged.geometry,
+          bbox: finalBbox,
+          geometry: normalized.geometry,
           authoritySource: "merged_regions",
         })
       );
@@ -354,9 +391,15 @@ export function AdminRegionSearch({
       setHistoryOpen(false);
       onPreviewGeometry(null);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
+      if (mounted.current && applyVersion === applyVersionRef.current) {
+        setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
+      }
+    } finally {
+      if (mounted.current && applyVersion === applyVersionRef.current) {
+        setApplyingKey(null);
+      }
     }
-  }, [mergeBasket, onPreviewGeometry, onReplaceAoi, t]);
+  }, [applyingKey, mergeBasket, onPreviewGeometry, onReplaceAoi, services, t]);
 
   const handleBookmarkCurrent = useCallback(() => {
     if (!workingAoi || !workingGeometry) return;
@@ -465,8 +508,9 @@ export function AdminRegionSearch({
               <button
                 type="button"
                 data-testid="aoi-merge-apply-btn"
+                disabled={applyingKey !== null}
                 onClick={() => void handleApplyMergedRegions()}
-                className="rounded-[6px] bg-sp-accent-fill px-2 py-0.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 cursor-pointer"
+                className="rounded-[6px] bg-sp-accent-fill px-2 py-0.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 cursor-pointer disabled:opacity-50"
               >
                 {t("mapWorkbench.admin.mergeApplyBtn")}
               </button>
@@ -657,15 +701,15 @@ export function AdminRegionSearch({
 
       {error && <div role="alert" className="mt-1 text-xs text-sp-danger-text">{error}</div>}
       {candidates.length > 0 && (
-        <div role="listbox" aria-label={t("mapWorkbench.admin.candidates")} className="absolute inset-x-0 top-full z-[1100] mt-1 max-h-80 overflow-y-auto rounded-[10px] bg-sp-surface p-1.5 shadow-overlay border border-sp-line">
+        <div role="listbox" aria-label={t("mapWorkbench.admin.candidates")} className="absolute left-0 right-[-34px] top-full z-[1100] mt-1 max-h-80 overflow-y-auto rounded-[10px] bg-sp-surface p-1.5 shadow-overlay border border-sp-line">
           {topCandidateAuthority && (
             <div
               data-testid="aoi-candidates-header"
               className="flex flex-nowrap items-center justify-between gap-1.5 px-2 py-1 text-xs leading-tight text-sp-text-muted border-b border-sp-divider mb-0.5"
             >
-              <span className="inline-flex min-w-0 flex-1 items-center gap-1">
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
                 <ShieldCheck className="h-3 w-3 shrink-0 text-sp-accent" />
-                <span className="truncate whitespace-nowrap">
+                <span>
                   {t("mapWorkbench.admin.sourcePrefix", {
                     source: formatAuthorityBadgeDisplay(
                       topCandidateAuthority.badgeZh,
@@ -675,7 +719,7 @@ export function AdminRegionSearch({
                   })}
                 </span>
               </span>
-              <span className="whitespace-nowrap shrink-0">{t("mapWorkbench.admin.clickReplacePlusMerge")}</span>
+              <span className="truncate whitespace-nowrap text-right">{t("mapWorkbench.admin.clickReplacePlusMerge")}</span>
             </div>
           )}
           {candidates.map((candidate) => {
