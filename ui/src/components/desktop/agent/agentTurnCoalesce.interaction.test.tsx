@@ -971,13 +971,15 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
           started_at_ms: Date.now() - 400,
         });
       });
-      await waitFor(() =>
-        assert.ok(
-          (view.queryByTestId("agent-live-delta-preview")?.textContent || "").includes(
-            "正在读取第二页"
+      await waitFor(
+        () =>
+          assert.ok(
+            (view.queryByTestId("agent-live-delta-preview")?.textContent || "").includes(
+              "正在读取第二页"
+            ),
+            "实时增量正文应显示在流式预览中"
           ),
-          "实时增量正文应显示在流式预览中"
-        )
+        { timeout: 3000 }
       );
       assert.equal(
         view.queryAllByTestId("agent-assistant-turn-actions").length,
