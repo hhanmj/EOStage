@@ -2270,7 +2270,7 @@ fn dbf_payload(
     }
     header.push(0x0D);
 
-    let mut records = Vec::with_capacity(features.len() * record_size);
+    let mut records = Vec::with_capacity(features.len());
     for feature in features {
         let props = feature.get("properties").and_then(Value::as_object);
         let mut record = vec![b' '];
