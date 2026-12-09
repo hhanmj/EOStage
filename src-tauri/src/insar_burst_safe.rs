@@ -191,7 +191,7 @@ fn burst_err_context(code: &'static str, message: &str, context: String) -> Shel
     ShellError {
         code: code.to_owned(),
         message_key: "insar.burst_safe.error".to_owned(),
-        context: Some(context),
+        context: Some(format!("{message}: {context}")),
         diagnostic: None,
     }
 }

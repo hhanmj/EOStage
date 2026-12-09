@@ -32,7 +32,14 @@ BURST_FOLDER_RE = re.compile(
     r"^S1_(\d+)_(IW[1-3]|EW[1-5])_(\d{8}T\d{6})_(VV|VH|HV|HH)_([0-9A-F]{4})(?:-BURST)?$",
     re.IGNORECASE,
 )
-POL_CODES = {"HH": "H", "VV": "V", "VH": "VH", "HV": "HV"}
+SCENE_POL_CODES = {
+    frozenset({"VV", "VH"}): "DV",
+    frozenset({"HH", "HV"}): "DH",
+    frozenset({"VV"}): "V",
+    frozenset({"HH"}): "H",
+    frozenset({"VH"}): "VH",
+    frozenset({"HV"}): "HV",
+}
 MAX_BURST_FILES = 200_000
 
 
@@ -173,14 +180,22 @@ def mission_data_take(root: ET.Element) -> str:
     return f"{value:06X}"
 
 
-def manifest_swath_polarization(root: ET.Element) -> tuple[str | None, str | None]:
-    swath = first_text(root, {"swath", "subswathname"}).upper() or None
-    polarization = first_text(root, {"polarisation", "polarization"}).upper() or None
-    if swath is not None and not SWATH_RE.fullmatch(swath):
-        raise WorkerError("BURST_METADATA_INVALID", f"manifest swath 无效: {swath!r}")
-    if polarization is not None and not POL_RE.fullmatch(polarization):
-        raise WorkerError("BURST_METADATA_INVALID", f"manifest polarization 无效: {polarization!r}")
-    return swath, polarization
+def manifest_swath_polarization(root: ET.Element) -> tuple[set[str], set[str]]:
+    swaths = {
+        (node.text or "").strip().upper()
+        for node in root.iter()
+        if local_name(node.tag).lower() in {"swath", "subswathname"} and (node.text or "").strip()
+    }
+    polarizations = {
+        (node.text or "").strip().upper()
+        for node in root.iter()
+        if local_name(node.tag).lower() in {"polarisation", "polarization"} and (node.text or "").strip()
+    }
+    if any(not SWATH_RE.fullmatch(swath) for swath in swaths):
+        raise WorkerError("BURST_METADATA_INVALID", f"manifest swath 无效: {sorted(swaths)}")
+    if any(not POL_RE.fullmatch(polarization) for polarization in polarizations):
+        raise WorkerError("BURST_METADATA_INVALID", f"manifest polarization 无效: {sorted(polarizations)}")
+    return swaths, polarizations
 
 
 def manifest_beam(root: ET.Element) -> str | None:
@@ -230,19 +245,22 @@ def reconstruct_slc_name(
     time_pattern = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?"
     if not re.fullmatch(time_pattern, start) or not re.fullmatch(time_pattern, stop):
         raise WorkerError("BURST_METADATA_INVALID", "acquisitionPeriod 时间格式无效")
-    swath, polarization = manifest_swath_polarization(root)
+    xml_swaths, xml_pols = manifest_swath_polarization(root)
     beam = manifest_beam(root)
     if folder:
-        for key, manifest_value in (("swath", swath), ("polarization", polarization), ("beam", beam)):
-            if manifest_value is not None and manifest_value != folder[key]:
-                raise WorkerError("BURST_METADATA_INVALID", f"burst 文件夹与 manifest {key} 不一致")
-        swath = swath or folder["swath"]
-        polarization = polarization or folder["polarization"]
+        swath = folder["swath"]
+        polarization = folder["polarization"]
         beam = beam or folder["beam"]
         crc = folder["crc"]
     else:
-        # Canonical SAFE-style local folders may carry swath/polarization in
-        # parent folders and the original CRC as their final underscore token.
+        # Canonical SAFE-style local folders carry swath/polarization in
+        # ancestor directories. XML is only a fallback for a singleton set.
+        swath = next((part.upper() for part in parts if SWATH_RE.fullmatch(part.upper())), None)
+        polarization = next((part.upper() for part in parts if POL_RE.fullmatch(part.upper())), None)
+        if swath is None and len(xml_swaths) == 1:
+            swath = next(iter(xml_swaths))
+        if polarization is None and len(xml_pols) == 1:
+            polarization = next(iter(xml_pols))
         if swath is None or polarization is None or beam is None:
             raise WorkerError("BURST_METADATA_INVALID", "无法从真实 burst 文件夹确定 swath/polarization/beam")
         crc = None
@@ -253,12 +271,20 @@ def reconstruct_slc_name(
                 break
         if crc is None:
             raise WorkerError("BURST_METADATA_INVALID", "无法从 burst 文件夹恢复四位十六进制 unique ID")
+    if xml_swaths and swath not in xml_swaths:
+        raise WorkerError("BURST_METADATA_INVALID", f"burst swath {swath} 不在 manifest swaths {sorted(xml_swaths)} 中")
+    if xml_pols and polarization not in xml_pols:
+        raise WorkerError("BURST_METADATA_INVALID", f"burst polarization {polarization} 不在 manifest polarizations {sorted(xml_pols)} 中")
     if beam not in {"IW", "EW"} or swath is None or polarization is None or not swath.startswith(beam):
         raise WorkerError("BURST_METADATA_INVALID", "burst beam/swath/polarization 身份不完整")
     start_compact = start[:19].replace("-", "").replace(":", "")
     stop_compact = stop[:19].replace("-", "").replace(":", "")
+    scene_pols = xml_pols or {polarization}
+    scene_pol_code = SCENE_POL_CODES.get(frozenset(scene_pols))
+    if scene_pol_code is None:
+        raise WorkerError("BURST_METADATA_INVALID", f"不支持的父场景 polarization 组合: {sorted(scene_pols)}")
     return (
-        f"{platform}_{beam}_SLC__1S{POL_CODES[polarization]}_"
+        f"{platform}_{beam}_SLC__1S{scene_pol_code}_"
         f"{start_compact}_{stop_compact}_{orbit:06d}_{mission_data_take(root)}_{crc}"
     )
 
@@ -318,28 +344,34 @@ def classify_burst(tiff: Path, xml: Path, root: ET.Element | None = None) -> dic
     parts = (tiff.parent.name, tiff.parent.parent.name, tiff.parent.parent.parent.name)
     folder = burst_folder_fields(parts)
     canonical_match = SLC_RE.fullmatch(canonical_slc_name(parts) or "")
-    swath, polarization = manifest_swath_polarization(root) if root is not None else (None, None)
+    xml_swaths, xml_pols = manifest_swath_polarization(root) if root is not None else (set(), set())
     beam = manifest_beam(root) if root is not None else None
+    # Local burst identity always wins over a multi-swath/multi-pol parent
+    # manifest; XML fallback is safe only when its set is a singleton.
+    swath = folder["swath"] if folder else next((part.upper() for part in parts if SWATH_RE.fullmatch(part.upper())), None)
+    polarization = folder["polarization"] if folder else next((part.upper() for part in parts if POL_RE.fullmatch(part.upper())), None)
     if folder:
-        swath = swath or folder["swath"]
-        polarization = polarization or folder["polarization"]
         beam = beam or folder["beam"]
     if canonical_match:
         beam = beam or canonical_match.group(2)
     if swath is None:
-        swath = next((part.upper() for part in parts if SWATH_RE.fullmatch(part.upper())), None)
-    if polarization is None:
-        polarization = next((part.upper() for part in parts if POL_RE.fullmatch(part.upper())), None)
-    if swath is None:
         match_swath = re.search(r"((?:IW[1-3]|EW[1-5]))", tiff.stem.upper())
         swath = match_swath.group(1) if match_swath else None
+    if swath is None and len(xml_swaths) == 1:
+        swath = next(iter(xml_swaths))
     if polarization is None:
         match_pol = re.search(r"(VV|VH|HV|HH)", xml.stem.upper())
         polarization = match_pol.group(1) if match_pol else None
+    if polarization is None and len(xml_pols) == 1:
+        polarization = next(iter(xml_pols))
     if swath is None or not SWATH_RE.fullmatch(swath):
         raise WorkerError("BURST_METADATA_INVALID", f"无法确定有效 burst swath: {tiff}")
     if polarization is None or not POL_RE.fullmatch(polarization):
         raise WorkerError("BURST_METADATA_INVALID", f"无法确定有效 burst polarization: {xml}")
+    if xml_swaths and swath not in xml_swaths:
+        raise WorkerError("BURST_METADATA_INVALID", f"burst swath {swath} 不在 manifest swaths {sorted(xml_swaths)} 中")
+    if xml_pols and polarization not in xml_pols:
+        raise WorkerError("BURST_METADATA_INVALID", f"burst polarization {polarization} 不在 manifest polarizations {sorted(xml_pols)} 中")
     beam = beam or swath[:2]
     if beam not in {"IW", "EW"} or not swath.startswith(beam):
         raise WorkerError("BURST_METADATA_INVALID", f"无效 beam/swath: {beam}/{swath}")

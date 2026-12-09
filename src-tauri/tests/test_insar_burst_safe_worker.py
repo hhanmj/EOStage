@@ -28,8 +28,12 @@ def manifest(
     swath: str = "IW3",
     polarization: str = "VV",
     datatake: int = 41564,
+    swaths: tuple[str, ...] | None = None,
+    polarizations: tuple[str, ...] | None = None,
 ) -> str:
     """Realistic ESA/ASF 0.xml: SL1__/SL2__ resources and decimal take ID."""
+    swath_tags = "".join(f"<s1sarl1:swath>{value}</s1sarl1:swath>" for value in (swaths or (swath,)))
+    polarization_tags = "".join(f"<s1sarl1:polarisation>{value}</s1sarl1:polarisation>" for value in (polarizations or (polarization,)))
     return f'''<?xml version="1.0" encoding="UTF-8"?>
 <xfdu:XFDU xmlns:xfdu="urn:esa:xfdu:1.0" xmlns:safe="http://www.esa.int/safe/sentinel-1.0" xmlns:s1sarl1="http://www.esa.int/safe/sentinel-1.0/sarl1/s1-sarl1.xsd">
   <metadataSection ID="metadata">
@@ -53,8 +57,8 @@ def manifest(
   <metadata><adsHeader>
     <s1sarl1:missionId>S1{platform}</s1sarl1:missionId>
     <s1sarl1:mode>{swath[:2]}</s1sarl1:mode>
-    <s1sarl1:swath>{swath}</s1sarl1:swath>
-    <s1sarl1:polarisation>{polarization}</s1sarl1:polarisation>
+    {swath_tags}
+    {polarization_tags}
     <s1sarl1:missionDataTakeID>{datatake}</s1sarl1:missionDataTakeID>
   </adsHeader></metadata>
   <dataObjectSection>
@@ -75,13 +79,15 @@ def make_burst(
     polarization: str = "VV",
     datatake: int = 41564,
     filename: str = "0",
+    swaths: tuple[str, ...] | None = None,
+    polarizations: tuple[str, ...] | None = None,
 ) -> tuple[Path, Path]:
     burst_dir = root / folder
     burst_dir.mkdir(parents=True, exist_ok=True)
     tiff = burst_dir / f"{filename}.tiff"
     xml = burst_dir / f"{filename}.xml"
     tiff.write_bytes((f"tiff-fixture:{folder}:{filename}".encode()) * 13)
-    xml.write_text(manifest(platform, orbit, date, level, swath=swath, polarization=polarization, datatake=datatake), encoding="utf-8")
+    xml.write_text(manifest(platform, orbit, date, level, swath=swath, polarization=polarization, datatake=datatake, swaths=swaths, polarizations=polarizations), encoding="utf-8")
     return tiff, xml
 
 
@@ -141,6 +147,64 @@ class BurstSafeWorkerTests(unittest.TestCase):
         self.assertNotIn("SL1__", expected)
         decimal_take_xml = worker.ET.fromstring(manifest("D", 4019, "2026-10-06", "SL1__", datatake=415640))
         self.assertEqual(worker.mission_data_take(decimal_take_xml), f"{415640:06X}")
+
+    def test_multi_swath_manifest_uses_local_iw3_for_eostage_and_canonical_layouts(self) -> None:
+        all_swaths = ("IW1", "IW2", "IW3")
+        for layout in ("eostage", "canonical"):
+            with self.subTest(layout=layout):
+                input_dir = self.root / layout
+                if layout == "eostage":
+                    make_burst(
+                        input_dir,
+                        "S1_078090_IW3_20261006T054934_VV_A25C-BURST",
+                        "D",
+                        4019,
+                        "2026-10-06",
+                        "SL1__",
+                        swaths=all_swaths,
+                    )
+                else:
+                    burst_dir = input_dir / "S1D_IW_SLC__1SV_20261006T061122_20261006T061135_004019_00A25C_A25C" / "IW3" / "VV"
+                    burst_dir.mkdir(parents=True)
+                    (burst_dir / "6.tiff").write_bytes(b"tiff")
+                    (burst_dir / "6.xml").write_text(manifest("D", 4019, "2026-10-06", "SL1__", swaths=all_swaths))
+                bursts = worker.discover_bursts(input_dir)
+                trees = worker.build_orbit_trees(bursts)
+                slc_name = next(iter(trees[4019]))
+                self.assertIn("IW3", trees[4019][slc_name])
+                self.assertNotIn("IW1", trees[4019][slc_name])
+                self.assertEqual(set(trees[4019][slc_name]["IW3"]["VV"]), {"0" if layout == "eostage" else "6"})
+
+    def test_dual_polarization_scene_shares_one_parent_slc_name(self) -> None:
+        input_dir = self.root / "bursts"
+        both_pols = ("VV", "VH")
+        make_burst(
+            input_dir,
+            "S1_078090_IW3_20261006T054934_VV_A25C-BURST",
+            "D",
+            4019,
+            "2026-10-06",
+            "SL1__",
+            polarization="VV",
+            polarizations=both_pols,
+        )
+        make_burst(
+            input_dir,
+            "S1_078090_IW3_20261006T054934_VH_A25C-BURST",
+            "D",
+            4019,
+            "2026-10-06",
+            "SL1__",
+            polarization="VH",
+            polarizations=both_pols,
+        )
+        trees = worker.build_orbit_trees(worker.discover_bursts(input_dir))
+        self.assertEqual(len(trees[4019]), 1)
+        slc_name = next(iter(trees[4019]))
+        self.assertIn("_SLC__1SDV_", slc_name)
+        self.assertEqual(set(trees[4019][slc_name]["IW3"]), {"VV", "VH"})
+        self.assertEqual(set(trees[4019][slc_name]["IW3"]["VV"]), {"0"})
+        self.assertEqual(set(trees[4019][slc_name]["IW3"]["VH"]), {"0"})
 
     def test_multi_orbit_manifest_reconstruction_and_lossless_export(self) -> None:
         input_dir = self.root / "bursts"
