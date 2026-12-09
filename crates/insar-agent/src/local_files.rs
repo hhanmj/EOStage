@@ -815,7 +815,12 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
             }
             let relative = path
                 .strip_prefix(&dir)
-                .map(|rel| rel.to_string_lossy().to_string())
+                .map(|rel| {
+                    rel.components()
+                        .map(|component| component.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
                 .unwrap_or_else(|_| name.clone());
             let modified_unix = metadata
                 .modified()
