@@ -579,6 +579,9 @@ impl AgentApplication {
                 .into_iter()
                 .map(|item| {
                     let mut map = Map::new();
+                    if let Some(size_bytes) = item_size_bytes(&item) {
+                        map.insert("size_bytes".to_owned(), json!(size_bytes));
+                    }
                     map.insert("item_id".to_owned(), json!(item.item_id));
                     map.insert("scene_id".to_owned(), json!(item.item_id));
                     map.insert("name".to_owned(), json!(item.display_name));
@@ -2055,7 +2058,7 @@ mod tests {
                     acquisition_datetime: Some("2026-01-01T00:00:00Z".to_owned()),
                     footprint_geojson: None,
                     metadata: serde_json::Map::new(),
-                    payload: serde_json::Map::new(),
+                    payload: serde_json::from_value(json!({"file_size_remote": 123})).unwrap(),
                     asset_access: None,
                     execution_policy: None,
                 },
@@ -2065,7 +2068,10 @@ mod tests {
                     display_name: "Scene B".to_owned(),
                     acquisition_datetime: None,
                     footprint_geojson: None,
-                    metadata: serde_json::Map::new(),
+                    metadata: serde_json::from_value(json!({
+                        "assets": [{"bytes": 20}, {"file_size": 22}]
+                    }))
+                    .unwrap(),
                     payload: serde_json::Map::new(),
                     asset_access: None,
                     execution_policy: None,
@@ -2100,6 +2106,8 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0]["selected"], true);
+        assert_eq!(loaded[0]["size_bytes"], 123);
+        assert_eq!(loaded[1]["size_bytes"], 42);
         assert!(loaded[1].get("selected").is_none());
         // The loader also resolves the persisted checked set when a caller
         // cannot supply it, so selected_only cannot silently become empty.

@@ -656,18 +656,21 @@ pub fn parse_eo_filename_metadata(filename: &str) -> Option<Value> {
 /// Scans every 8-digit window so platform digits such as `LC08` do not
 /// shift the year/month/day window.
 fn find_acquisition_date(stem: &str) -> Option<String> {
-    let digits: String = stem
-        .replace(['-', '.', '_', ' '], "")
-        .chars()
-        .filter(|ch| ch.is_ascii_digit())
-        .collect();
-    for start in 0..digits.len().saturating_sub(7) {
-        let window = &digits[start..start + 8];
-        let year: u32 = window[..4].parse().ok()?;
-        let month: u32 = window[4..6].parse().ok()?;
-        let day: u32 = window[6..8].parse().ok()?;
-        if (1..=12).contains(&month) && (1..=31).contains(&day) && (1990..=2100).contains(&year) {
-            return Some(format!("{year:04}-{month:02}-{day:02}"));
+    for field in stem.split(['-', '.', '_', ' ']) {
+        let digits: String = field.chars().filter(|ch| ch.is_ascii_digit()).collect();
+        for start in 0..digits.len().saturating_sub(7) {
+            let window = &digits[start..start + 8];
+            let (Ok(year), Ok(month), Ok(day)) = (
+                window[..4].parse::<u32>(),
+                window[4..6].parse::<u32>(),
+                window[6..8].parse::<u32>(),
+            ) else {
+                continue;
+            };
+            if (1..=12).contains(&month) && (1..=31).contains(&day) && (1990..=2100).contains(&year)
+            {
+                return Some(format!("{year:04}-{month:02}-{day:02}"));
+            }
         }
     }
     None
@@ -795,7 +798,9 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
             }
             total_files += 1;
             let size = bundle_size(&path);
-            total_size_bytes += size;
+            // The displayed SHP entry includes companion bytes, while the
+            // directory total counts each physical file exactly once.
+            total_size_bytes += if ext == "shp" { metadata.len() } else { size };
             if size == 0 {
                 zero_byte_files.push(name.clone());
             }
@@ -1170,7 +1175,17 @@ pub fn render_table(
             let mut objects = Vec::with_capacity(rows.len());
             for row in rows {
                 let object = match row {
-                    Value::Object(map) => Value::Object(map.clone()),
+                    Value::Object(map) => Value::Object(
+                        columns
+                            .iter()
+                            .map(|column| {
+                                (
+                                    column.clone(),
+                                    map.get(column).cloned().unwrap_or(Value::Null),
+                                )
+                            })
+                            .collect(),
+                    ),
                     other => {
                         let cells = row_cells(columns, other)?;
                         Value::Object(
@@ -3022,6 +3037,14 @@ mod tests {
     }
 
     #[test]
+    fn acquisition_dates_do_not_cross_filename_field_boundaries() {
+        let metadata =
+            parse_eo_filename_metadata("LC08_L2SP_202010_20251210_20251212_02_T1").unwrap();
+        assert_eq!(metadata["acquisition_date"], json!("2025-12-10"));
+        assert_eq!(metadata["platform"], json!("LC08"));
+    }
+
+    #[test]
     fn scan_parses_eo_metadata_duplicates_and_zero_byte_files() {
         let dir = unique_dir("scan");
         write_fixture(
@@ -3128,6 +3151,29 @@ mod tests {
                 json!("2025-12-15")
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_totals_count_shapefile_companion_bytes_once() {
+        let dir = unique_dir("scan-shp-total");
+        write_fixture(&dir, "scene.shp", b"0123456789");
+        write_fixture(&dir, "scene.dbf", b"01234567890123456789");
+        let summary = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: false,
+            max_entries: Some(50),
+            extensions: None,
+        })
+        .unwrap();
+        assert_eq!(summary.total_files, 2);
+        assert_eq!(summary.total_size_bytes, 30);
+        let shp = summary
+            .entries
+            .iter()
+            .find(|entry| entry.filename == "scene.shp")
+            .unwrap();
+        assert_eq!(shp.size_bytes, 30);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3323,6 +3369,19 @@ mod tests {
         assert!(sheet.contains("<row r=\"4\">"));
         let workbook = zip_entry(&mut archive, "xl/workbook.xml");
         assert!(workbook.contains("SAR 景"));
+    }
+
+    #[test]
+    fn json_object_rows_are_projected_onto_declared_columns() {
+        let bytes = render_table(
+            "json",
+            &["scene_id".to_owned()],
+            &[json!({"scene_id": "S1A", "notes": "not requested"})],
+            None,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value, json!([{"scene_id": "S1A"}]));
     }
 
     #[test]
