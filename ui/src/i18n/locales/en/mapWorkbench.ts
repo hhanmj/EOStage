@@ -346,7 +346,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     undo: "Undo",
     searching: "Searching administrative regions",
     candidates: "Administrative region candidates",
-    authorityOsm: "OpenStreetMap Boundaries",
+    authorityOsm: "OSM Boundaries",
     authorityDatav: "Alibaba Cloud DataV",
     invalidPolygonHint: "This candidate has no valid polygon boundary; select a province, city, or county",
     currentWorkspaceExtent: "Current Workspace AOI",

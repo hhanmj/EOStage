@@ -344,7 +344,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     undo: "元に戻す",
     searching: "行政区を検索中",
     candidates: "行政区候補",
-    authorityOsm: "OpenStreetMap 行政境界",
+    authorityOsm: "OSM 行政境界",
     authorityDatav: "Alibaba Cloud DataV",
     invalidPolygonHint: "この候補には有効な行政ポリゴン境界がありません。都道府県・市区町村を選択してください",
     currentWorkspaceExtent: "現在のワークスペース範囲",

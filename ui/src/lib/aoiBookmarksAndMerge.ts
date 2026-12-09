@@ -9,6 +9,7 @@
 
 import type { AdminBoundary, Bbox } from "./bridge.ts";
 import { canonicalAdministrativeAoiGeometry } from "./administrativeAoiGeometry.ts";
+import { unionPolygons } from "./polygonUnion.ts";
 
 export interface AoiBookmarkItem {
   id: string;
@@ -332,19 +333,37 @@ export function clearAoiSearchHistory(): AoiHistoryItem[] {
 }
 
 /**
- * 提取单个 Polygon 或 MultiPolygon 的多边形坐标数组 (Polygon rings 列表)
+ * 提取单个 Polygon、MultiPolygon、Feature、FeatureCollection 或 GeometryCollection 的多边形坐标数组
  */
-function extractPolygonCoordinateList(geometry: Record<string, unknown> | null | undefined): unknown[][][] {
+function extractPolygonCoordinateList(geometry: Record<string, unknown> | null | undefined): unknown[][] {
   if (!geometry || typeof geometry !== "object") return [];
-  const canonical = canonicalAdministrativeAoiGeometry(geometry) ?? geometry;
-  const type = canonical.type;
-  const coords = canonical.coordinates;
-  if (!Array.isArray(coords)) return [];
-  if (type === "Polygon") {
-    return [coords as unknown[][]];
+  const canonical = canonicalAdministrativeAoiGeometry(geometry);
+  const target = canonical ?? geometry;
+  const type = target.type;
+  const coords = target.coordinates;
+  if (type === "Polygon" && Array.isArray(coords)) {
+    return [coords];
   }
-  if (type === "MultiPolygon") {
-    return coords as unknown[][][];
+  if (type === "MultiPolygon" && Array.isArray(coords)) {
+    return coords as unknown[][];
+  }
+  if (type === "FeatureCollection" && Array.isArray(target.features)) {
+    const out: unknown[][] = [];
+    for (const feat of target.features) {
+      if (feat && typeof feat === "object") {
+        out.push(...extractPolygonCoordinateList(feat as Record<string, unknown>));
+      }
+    }
+    return out;
+  }
+  if (type === "GeometryCollection" && Array.isArray(target.geometries)) {
+    const out: unknown[][] = [];
+    for (const geom of target.geometries) {
+      if (geom && typeof geom === "object") {
+        out.push(...extractPolygonCoordinateList(geom as Record<string, unknown>));
+      }
+    }
+    return out;
   }
   return [];
 }
@@ -397,24 +416,13 @@ export function computeGeometryBbox(geometry: Record<string, unknown> | null | u
 export function mergeAoiRegions(regions: ReadonlyArray<MergeableRegionItem>): MergedRegionResult | null {
   if (!regions || regions.length === 0) return null;
 
-  const allPolygons: unknown[][][] = [];
-  let west = Infinity;
-  let south = Infinity;
-  let east = -Infinity;
-  let north = -Infinity;
+  const rawPolygons: unknown[] = [];
   const labels: string[] = [];
 
   for (const reg of regions) {
     const polys = extractPolygonCoordinateList(reg.geometry);
     for (const p of polys) {
-      allPolygons.push(p);
-    }
-    const b = reg.bbox ?? computeGeometryBbox(reg.geometry);
-    if (b) {
-      if (b.west < west) west = b.west;
-      if (b.south < south) south = b.south;
-      if (b.east > east) east = b.east;
-      if (b.north > north) north = b.north;
+      rawPolygons.push(p);
     }
     const shortName = reg.label.split(/[·,，]/)[0]?.trim() || reg.label.trim();
     if (shortName && !labels.includes(shortName)) {
@@ -422,25 +430,30 @@ export function mergeAoiRegions(regions: ReadonlyArray<MergeableRegionItem>): Me
     }
   }
 
-  if (allPolygons.length === 0 || !Number.isFinite(west)) {
+  const unioned = unionPolygons(rawPolygons);
+  if (unioned.length === 0) {
     return null;
   }
 
   const geometry: Record<string, unknown> =
-    allPolygons.length === 1
-      ? { type: "Polygon", coordinates: allPolygons[0] }
-      : { type: "MultiPolygon", coordinates: allPolygons };
+    unioned.length === 1
+      ? { type: "Polygon", coordinates: unioned[0] }
+      : { type: "MultiPolygon", coordinates: unioned };
+
+  const bbox = computeGeometryBbox(geometry);
+  if (!bbox) {
+    return null;
+  }
 
   const label =
     labels.length <= 3
       ? labels.join(" + ")
       : `${labels.slice(0, 2).join(" + ")} 等 ${regions.length} 个区域合并`;
 
-  const bbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
   return {
     label,
     bbox,
-    tupleBbox: [west, south, east, north],
+    tupleBbox: [bbox.west, bbox.south, bbox.east, bbox.north],
     geometry,
     regionCount: regions.length,
   };

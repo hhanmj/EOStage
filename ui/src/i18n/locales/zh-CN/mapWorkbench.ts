@@ -342,7 +342,7 @@ export const mapWorkbench = {
     undo: "撤销",
     searching: "行政区检索中",
     candidates: "行政区候选",
-    authorityOsm: "OpenStreetMap 行政区划",
+    authorityOsm: "OSM 行政区划",
     authorityDatav: "阿里云 DataV",
     invalidPolygonHint: "该候选项不含有效行政区多边形边界，请选择省/市/县级行政区",
     currentWorkspaceExtent: "当前工作区范围",

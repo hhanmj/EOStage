@@ -299,6 +299,15 @@ export function AdminRegionSearch({
     }
   }, [draft, onPreviewGeometry, onReplaceAoi, resolveGeometry, t]);
 
+  const addRegionToMergeBasket = useCallback((item: MergeableRegionItem) => {
+    const geometry = canonicalAdministrativeAoiGeometry(item.geometry) ?? item.geometry;
+    setMergeBasket((prev) =>
+      prev.some((x) => x.id === item.id)
+        ? prev
+        : [...prev, { ...item, geometry }]
+    );
+  }, []);
+
   const addCandidateToMergeBasket = useCallback(async (candidate: AdminBoundary) => {
     setError(null);
     const geometry = await resolveGeometry(candidate);
@@ -310,20 +319,14 @@ export function AdminRegionSearch({
     const id = `${candidate.provider || ""}:${candidate.provider_object_id || candidate.boundary_id || candidate.label}`;
     const label = candidate.display_name || candidate.label;
     const auth = resolveAdminBoundaryAuthority(candidate);
-    setMergeBasket((prev) => {
-      if (prev.some((item) => item.id === id)) return prev;
-      return [
-        ...prev,
-        {
-          id,
-          label,
-          bbox: candidate.bbox,
-          geometry,
-          authoritySource: auth.sourceKey,
-        },
-      ];
+    addRegionToMergeBasket({
+      id,
+      label,
+      bbox: candidate.bbox,
+      geometry,
+      authoritySource: auth.sourceKey,
     });
-  }, [resolveGeometry, t]);
+  }, [addRegionToMergeBasket, resolveGeometry, t]);
 
   const handleApplyMergedRegions = useCallback(async () => {
     if (mergeBasket.length === 0) return;
@@ -656,10 +659,13 @@ export function AdminRegionSearch({
       {candidates.length > 0 && (
         <div role="listbox" aria-label={t("mapWorkbench.admin.candidates")} className="absolute inset-x-0 top-full z-[1100] mt-1 max-h-80 overflow-y-auto rounded-[10px] bg-sp-surface p-1.5 shadow-overlay border border-sp-line">
           {topCandidateAuthority && (
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-2 py-1 text-xs text-sp-text-muted border-b border-sp-divider mb-0.5">
-              <span className="inline-flex min-w-0 items-center gap-1">
+            <div
+              data-testid="aoi-candidates-header"
+              className="flex flex-nowrap items-center justify-between gap-1.5 px-2 py-1 text-xs leading-tight text-sp-text-muted border-b border-sp-divider mb-0.5"
+            >
+              <span className="inline-flex min-w-0 flex-1 items-center gap-1">
                 <ShieldCheck className="h-3 w-3 shrink-0 text-sp-accent" />
-                <span className="truncate">
+                <span className="truncate whitespace-nowrap">
                   {t("mapWorkbench.admin.sourcePrefix", {
                     source: formatAuthorityBadgeDisplay(
                       topCandidateAuthority.badgeZh,
@@ -732,7 +738,8 @@ export function AdminRegionSearch({
               {historyList.slice(0, 4).map((item) => (
                 <div
                   key={item.id}
-                  className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 hover:bg-sp-hover"
+                  data-testid="aoi-candidates-history-item"
+                  className="flex items-center justify-between gap-1.5 rounded-[8px] px-2.5 py-1.5 hover:bg-sp-hover"
                 >
                   <button
                     type="button"
@@ -747,14 +754,37 @@ export function AdminRegionSearch({
                       <span className="ml-1.5 text-sp-text-muted">· {item.adminLevel}</span>
                     )}
                   </button>
-                  <button
-                    type="button"
-                    aria-label={t("mapWorkbench.admin.deleteHistoryAria", { label: item.label })}
-                    onClick={() => setHistoryList(removeAoiSearchHistoryItem(item.id))}
-                    className="rounded-[6px] p-1 text-sp-text-muted hover:text-sp-danger-text hover:bg-sp-hover cursor-pointer"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      title={t("mapWorkbench.admin.addMultiMergeTitle")}
+                      aria-label={t("mapWorkbench.admin.mergeHistoryAria", { label: item.label })}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        addRegionToMergeBasket({
+                          id: item.id,
+                          label: item.label,
+                          bbox: item.bbox,
+                          geometry: item.geometry,
+                          authoritySource: item.authoritySource,
+                        });
+                      }}
+                      className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-xs text-sp-accent hover:bg-sp-card cursor-pointer"
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t("mapWorkbench.admin.deleteHistoryAria", { label: item.label })}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setHistoryList(removeAoiSearchHistoryItem(item.id));
+                      }}
+                      className="rounded-[6px] p-1 text-sp-text-muted hover:text-sp-danger-text hover:bg-sp-hover cursor-pointer"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -827,21 +857,15 @@ export function AdminRegionSearch({
                       type="button"
                       title={t("mapWorkbench.admin.addMultiMergeTitle")}
                       aria-label={t("mapWorkbench.admin.mergeHistoryAria", { label: item.label })}
-                      onClick={() => {
-                        setMergeBasket((prev) =>
-                          prev.some((x) => x.id === item.id)
-                            ? prev
-                            : [
-                                ...prev,
-                                {
-                                  id: item.id,
-                                  label: item.label,
-                                  bbox: item.bbox,
-                                  geometry: item.geometry,
-                                  authoritySource: item.authoritySource,
-                                },
-                              ]
-                        );
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        addRegionToMergeBasket({
+                          id: item.id,
+                          label: item.label,
+                          bbox: item.bbox,
+                          geometry: item.geometry,
+                          authoritySource: item.authoritySource,
+                        });
                       }}
                       className="rounded-[6px] px-1.5 py-0.5 text-xs text-sp-accent hover:bg-sp-card cursor-pointer"
                     >
@@ -920,21 +944,15 @@ export function AdminRegionSearch({
                       type="button"
                       title={t("mapWorkbench.admin.addMultiMergeTitle")}
                       aria-label={t("mapWorkbench.admin.mergeBookmarkAria", { label: bm.label })}
-                      onClick={() => {
-                        setMergeBasket((prev) =>
-                          prev.some((x) => x.id === bm.id)
-                            ? prev
-                            : [
-                                ...prev,
-                                {
-                                  id: bm.id,
-                                  label: bm.label,
-                                  bbox: bm.bbox,
-                                  geometry: bm.geometry,
-                                  authoritySource: bm.authoritySource,
-                                },
-                              ]
-                        );
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        addRegionToMergeBasket({
+                          id: bm.id,
+                          label: bm.label,
+                          bbox: bm.bbox,
+                          geometry: bm.geometry,
+                          authoritySource: bm.authoritySource,
+                        });
                       }}
                       className="rounded-[6px] px-1.5 py-0.5 text-xs text-sp-accent hover:bg-sp-card cursor-pointer"
                     >

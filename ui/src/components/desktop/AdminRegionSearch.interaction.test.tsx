@@ -6,6 +6,8 @@ import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { AdminRegionSearch } from "./AdminRegionSearch";
 import type { AdminBoundary, AdminBoundaryResult, Bbox } from "../../lib/bridge";
+import { clearAoiSearchHistory, saveAoiSearchHistory } from "../../lib/aoiBookmarksAndMerge";
+import { setCurrentLocale } from "../../i18n";
 
 const oldGeometry = {
   type: "Polygon",
@@ -194,4 +196,106 @@ test("clicking magnifying glass icon opens AdminBoundaryModal", async () => {
   fireEvent.click(searchIconBtn);
   const dialog = await view.findByRole("dialog");
   assert.ok(dialog);
+});
+
+test("search dropdown header uses OSM on a single non-wrapping line across locales", async () => {
+  try {
+    for (const [locale, expected] of [
+      ["zh-CN", "来源：OSM 行政区划"],
+      ["en", "Source: OSM Boundaries"],
+      ["ja", "出典：OSM 行政境界"],
+    ] as const) {
+      setCurrentLocale(locale);
+      const view = render(<Harness services={{
+        search: async () => ok([candidate]),
+        resolve: async (value) => ({ ...value, geometry: newGeometry }),
+      }} />);
+      const input = view.getByRole("textbox");
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: "朝阳区" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      const header = await view.findByTestId("aoi-candidates-header");
+      assert.ok(header.className.includes("flex-nowrap"));
+      assert.ok(header.textContent?.includes(expected), `expected ${expected} in ${header.textContent}`);
+      assert.equal(header.textContent?.includes("OpenStreetMap"), false);
+      cleanup();
+    }
+  } finally {
+    setCurrentLocale("zh-CN");
+  }
+});
+
+test("search dropdown history row has + merge button that queues without replacing, and merge-apply produces valid unioned Polygon", async () => {
+  clearAoiSearchHistory();
+  const luanGeom = {
+    type: "Polygon",
+    coordinates: [[[116.0, 31.0], [117.01, 31.0], [117.01, 32.0], [116.0, 32.0], [116.0, 31.0]]],
+  };
+  const hefeiGeom = {
+    type: "MultiPolygon",
+    coordinates: [[[[117.0, 31.0], [118.0, 31.0], [118.0, 32.0], [117.0, 32.0], [117.0, 31.0]]]],
+  };
+  saveAoiSearchHistory({
+    label: "六安市",
+    bbox: { west: 116.0, south: 31.0, east: 117.01, north: 32.0 },
+    geometry: luanGeom,
+    adminLevel: "地级市",
+    authoritySource: "nominatim",
+  });
+
+  const hefeiCandidate: AdminBoundary = {
+    label: "合肥市",
+    display_name: "合肥市, 安徽省",
+    admin_level: "地级市",
+    provider: "nominatim",
+    provider_object_id: "relation:hefei",
+    bbox: { west: 117.0, south: 31.0, east: 118.0, north: 32.0, crs: "EPSG:4326" },
+    geometry: hefeiGeom,
+  };
+
+  const applied: Array<{ geometry: Record<string, unknown> | null; label: string }> = [];
+  const view = render(<Harness
+    services={{
+      search: async () => ok([hefeiCandidate]),
+      resolve: async (value) => value,
+    }}
+    onApplied={(geometry, label) => {
+      applied.push({ geometry, label });
+    }}
+  />);
+
+  const input = view.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "合肥" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+
+  // History row inside dropdown has both + merge button and delete button
+  const historyRow = await view.findByTestId("aoi-candidates-history-item");
+  const mergeHistoryBtn = historyRow.querySelector('button[aria-label="合并历史范围 六安市"]') as HTMLButtonElement | null;
+  const deleteHistoryBtn = historyRow.querySelector('button[aria-label="删除历史记录 六安市"]') as HTMLButtonElement | null;
+  assert.ok(mergeHistoryBtn, "history row inside search dropdown must have + merge button");
+  assert.ok(deleteHistoryBtn, "history row inside search dropdown must have delete button");
+
+  // Clicking + on history row adds to merge basket WITHOUT replacing current AOI
+  fireEvent.click(mergeHistoryBtn);
+  assert.equal(applied.length, 0, "clicking + on history must not immediately replace current AOI");
+  assert.equal(view.getByTestId("aoi").textContent, "武汉市");
+  assert.ok(view.getByTestId("aoi-merge-basket").textContent?.includes("多区域合并 (1)"));
+
+  // Add second region (合肥市) from search results
+  const addSearchMergeBtn = view.getByRole("button", { name: /加入合并 合肥市/ });
+  fireEvent.click(addSearchMergeBtn);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("aoi-merge-basket").textContent?.includes("多区域合并 (2)"));
+  });
+
+  // Click 一键合并应用
+  fireEvent.click(view.getByTestId("aoi-merge-apply-btn"));
+  await waitFor(() => assert.equal(applied.length, 1));
+  assert.equal(applied[0].label, "六安市 + 合肥市");
+  assert.equal(applied[0].geometry?.type, "Polygon");
+  const coords = applied[0].geometry?.coordinates as number[][][];
+  assert.equal(coords.length, 1);
+  assert.deepEqual(coords[0][0], coords[0][coords[0].length - 1]);
+  clearAoiSearchHistory();
 });

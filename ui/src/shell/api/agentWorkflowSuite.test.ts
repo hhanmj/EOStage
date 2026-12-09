@@ -739,8 +739,33 @@ test("2. 行政区境内外权威源判定、范围收藏夹与多区域一键�
       north: 40.15,
       crs: "EPSG:4326",
     });
-    assert.equal(merged.geometry.type, "MultiPolygon");
-    assert.equal((merged.geometry.coordinates as unknown[]).length, 2);
+    assert.equal(merged.geometry.type, "Polygon");
+    assert.equal((merged.geometry.coordinates as unknown[]).length, 1);
+
+    // Disjoint regions remain a MultiPolygon with 2 disjoint components
+    const disjointMerged = mergeAoiRegions([
+      {
+        id: "p1",
+        label: "区域一",
+        bbox: { west: 116.0, south: 31.0, east: 117.0, north: 32.0 },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[116.0, 31.0], [117.0, 31.0], [117.0, 32.0], [116.0, 32.0], [116.0, 31.0]]],
+        },
+      },
+      {
+        id: "p2",
+        label: "区域二",
+        bbox: { west: 118.0, south: 31.0, east: 119.0, north: 32.0 },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[118.0, 31.0], [119.0, 31.0], [119.0, 32.0], [118.0, 32.0], [118.0, 31.0]]],
+        },
+      },
+    ]);
+    assert.ok(disjointMerged);
+    assert.equal(disjointMerged.geometry.type, "MultiPolygon");
+    assert.equal((disjointMerged.geometry.coordinates as unknown[]).length, 2);
   });
 });
 
