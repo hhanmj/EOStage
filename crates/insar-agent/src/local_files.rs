@@ -750,7 +750,7 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
                 Ok(metadata) => metadata,
                 Err(_) => continue,
             };
-            if metadata.file_type().is_symlink() {
+            if metadata.file_type().is_symlink() || sensitive_reason(&path).is_some() {
                 continue;
             }
             let is_dir = metadata.is_dir();
@@ -2510,11 +2510,11 @@ pub fn export_spatial_vector(
 // Direct batch export: read a frozen session batch with ZERO LLM copying
 // ---------------------------------------------------------------------------
 
-/// Stable column set of one frozen batch item, in display order. `fields`
-/// (when given) selects and reorders a subset; unknown names are refused so
-/// a typo never silently produces an empty column.
+/// Stable column set shared by the filtered frozen batch items, in display
+/// order. `fields` (when given) selects and reorders a subset; unknown names are
+/// refused so a typo never silently produces an empty column.
 pub fn batch_item_columns(
-    item: &Value,
+    items: &[&Value],
     fields: Option<&[String]>,
 ) -> Result<Vec<String>, LocalFileError> {
     let present: Vec<&str> = [
@@ -2530,7 +2530,11 @@ pub fn batch_item_columns(
         "size_bytes",
     ]
     .iter()
-    .filter(|key| item.get(*key).is_some_and(|value| !value.is_null()))
+    .filter(|key| {
+        items
+            .iter()
+            .any(|item| item.get(*key).is_some_and(|value| !value.is_null()))
+    })
     .copied()
     .collect();
     match fields {
@@ -2596,7 +2600,7 @@ pub fn batch_table_rows(
             "the batch carries no scenes to export; check the batch_id or export without selected_only".into(),
         ));
     }
-    let columns = batch_item_columns(items[0], fields)?;
+    let columns = batch_item_columns(&items, fields)?;
     let rows = items
         .iter()
         .map(|item| batch_item_row(item, &columns))
@@ -3086,6 +3090,32 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.relative_path == "sub/inner.tif"));
+    }
+
+    #[test]
+    fn recursive_scan_excludes_sensitive_descendants_and_files() {
+        let dir = unique_dir("scan-sensitive-descendants");
+        fs::create_dir_all(dir.join(".ssh")).unwrap();
+        fs::create_dir_all(dir.join(".aws")).unwrap();
+        write_fixture(&dir, "scene.tif", b"raster");
+        write_fixture(&dir.join(".ssh"), "config", b"secret");
+        write_fixture(&dir.join(".aws"), "credentials", b"secret");
+        write_fixture(&dir, ".env", b"SECRET=value");
+        write_fixture(&dir, "settings.production.env", b"SECRET=value");
+        let summary = scan_local_directory(&ScanDirectoryInput {
+            directory: dir.to_string_lossy().to_string(),
+            recursive: true,
+            max_entries: Some(50),
+            extensions: None,
+        })
+        .unwrap();
+        assert_eq!(summary.total_files, 1);
+        assert_eq!(summary.entries[0].filename, "scene.tif");
+        let rendered = serde_json::to_string(&summary).unwrap();
+        for protected in ["config", "credentials", ".env", "settings.production.env"] {
+            assert!(!rendered.contains(protected), "{rendered}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3808,6 +3838,28 @@ mod tests {
         assert!(batch_table_rows(&[], false, None).is_err());
         assert!(batch_document_content(&[], false).is_err());
         assert!(batch_features(&[], false).is_err());
+    }
+
+    #[test]
+    fn batch_columns_cover_heterogeneous_scenes_and_requested_late_fields() {
+        let items = vec![
+            json!({"item_id": "S1A", "scene_id": "S1A", "name": "first"}),
+            json!({"item_id": "S1B", "scene_id": "S1B", "name": "second", "acquisition_datetime": "2025-12-15T00:00:00Z", "polarization": "VV"}),
+        ];
+        let (columns, rows) = batch_table_rows(&items, false, None).unwrap();
+        assert_eq!(
+            columns,
+            vec!["scene_id", "name", "acquisition_datetime", "polarization"]
+        );
+        assert!(rows[0]
+            .get("acquisition_datetime")
+            .is_some_and(Value::is_null));
+        assert_eq!(rows[1]["acquisition_datetime"], "2025-12-15T00:00:00Z");
+        let (columns, rows) =
+            batch_table_rows(&items, false, Some(&["polarization".to_owned()])).unwrap();
+        assert_eq!(columns, vec!["polarization"]);
+        assert!(rows[0]["polarization"].is_null());
+        assert_eq!(rows[1]["polarization"], "VV");
     }
 
     // ---- Major 8: XLSX column lettering (0-based) ----

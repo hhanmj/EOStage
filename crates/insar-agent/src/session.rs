@@ -1126,6 +1126,9 @@ pub struct AgentHost<S, M> {
     max_steps: AtomicUsize,
     /// Optional real-time push callback registered by the Tauri shell.
     notifier: Mutex<Option<AgentHostNotifier>>,
+    /// Canonical paths successfully written by approved Agent export steps.
+    /// These exact files may be previewed/opened even outside default roots.
+    exported_files: Mutex<Vec<PathBuf>>,
     /// Trace event kinds whose next write fails (fault injection for tests
     /// of the run-record failure paths; empty in the desktop).
     trace_faults: Mutex<Vec<&'static str>>,
@@ -8331,6 +8334,7 @@ where
             activity: Mutex::new(None),
             max_steps: AtomicUsize::new(8),
             notifier: Mutex::new(None),
+            exported_files: Mutex::new(Vec::new()),
             trace_faults: Mutex::new(Vec::new()),
             workspace_publication: Mutex::new(()),
         });
@@ -8339,6 +8343,32 @@ where
 
     pub fn service(&self) -> &S {
         &self.service
+    }
+
+    pub(crate) fn note_exported_file(&self, path: &str) {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return;
+        };
+        let mut files = lock(&self.exported_files);
+        if !files.contains(&path) {
+            files.push(path);
+        }
+        const MAX_EXPORTED_FILES: usize = 512;
+        if files.len() > MAX_EXPORTED_FILES {
+            files.remove(0);
+        }
+    }
+
+    /// `path` must already be canonical; only exact successful export targets
+    /// are admitted, never their parent directories or arbitrary aliases.
+    pub fn is_exported_file(&self, path: &Path) -> bool {
+        self.exported_files()
+            .iter()
+            .any(|candidate| candidate == path)
+    }
+
+    pub fn exported_files(&self) -> Vec<PathBuf> {
+        lock(&self.exported_files).clone()
     }
 
     pub fn max_steps(&self) -> usize {
@@ -9683,14 +9713,34 @@ where
         {
             return Err(ExecutionError::Service(executor::ErrorClass::Permission));
         }
-        let checked_item_ids = self
-            .service
-            .application_agent_checked_item_ids(batch_id)
-            .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?;
+        let selected = self.session_batch_selected_item_ids(session_id, batch_id);
+        let checked_item_ids = match selected {
+            Some(item_ids) => item_ids,
+            None => self
+                .service
+                .application_agent_checked_item_ids(batch_id)
+                .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?,
+        };
         self.service
             .application_load_agent_batch(batch_id, &checked_item_ids)
             .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?
             .ok_or_else(|| ExecutionError::Service(executor::ErrorClass::Business))
+    }
+
+    fn session_batch_selected_item_ids(
+        &self,
+        session_id: &str,
+        batch_id: &str,
+    ) -> Option<Vec<String>> {
+        let _files = lock(&self.files);
+        let state = self
+            .read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()?;
+        if state.selected_item_batch_id.as_deref() != Some(batch_id) {
+            return None;
+        }
+        Some(state.selected_item_ids)
     }
 
     fn session_selected_item_ids(&self, session_id: &str) -> Vec<String> {
@@ -12589,6 +12639,12 @@ where
             } else if tool_id != "search_start" && tool_id != "working_aoi_set" {
                 let mut validation_input = input.clone();
                 if is_local_file_tool(tool_id) {
+                    resolve_local_file_message_dir(
+                        tool_id,
+                        &mut input,
+                        local.message_dir.as_deref(),
+                    );
+                    validation_input = input.clone();
                     if let Some(object) = validation_input.as_object_mut() {
                         object.remove("event_id");
                     }
@@ -14049,6 +14105,13 @@ where
                     };
                     progress(index, tool_id, "done", created);
                     if is_local_file_tool(tool_id) {
+                        if let Some(path) =
+                            export_card_payload(Some(progress_summary)).and_then(|card| {
+                                card.get("path").and_then(Value::as_str).map(str::to_owned)
+                            })
+                        {
+                            self.note_exported_file(&path);
+                        }
                         let _ = self.append_event_for_run(
                             &session_id,
                             session_epoch,

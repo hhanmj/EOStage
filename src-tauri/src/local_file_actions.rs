@@ -117,13 +117,15 @@ fn authorized_roots(configured: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Validate an existing regular file inside the configured export root or the
-/// user's Downloads/Documents. Canonical containment permits in-root aliases
-/// but rejects symlinks escaping those roots.
+/// Validate an existing regular file inside the configured export root, the
+/// user's Downloads/Documents, or an exact successfully exported file.
+/// Canonical containment permits in-root aliases but rejects symlinks escaping
+/// those roots. The exported-file exception never admits a whole directory.
 pub fn validate_local_file_action_target(
     path: &str,
     for_open: bool,
     configured_root: Option<&str>,
+    approved_exports: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
@@ -147,9 +149,11 @@ pub fn validate_local_file_action_target(
             return Err("V3_LOCAL_FILE_EXTENSION_DENIED".to_string());
         }
     }
-    if !authorized_roots(configured_root)
-        .iter()
-        .any(|root| resolved.starts_with(root))
+    let approved_export = approved_exports.contains(&resolved);
+    if !approved_export
+        && !authorized_roots(configured_root)
+            .iter()
+            .any(|root| resolved.starts_with(root))
     {
         return Err("V3_LOCAL_FILE_ROOT_DENIED".to_string());
     }
@@ -381,6 +385,7 @@ mod tests {
             alias.to_str().unwrap(),
             true,
             Some(dir.to_str().unwrap()),
+            &[],
         )
         .unwrap();
         assert_eq!(resolved, canonical(&file).unwrap());
@@ -396,15 +401,47 @@ mod tests {
         let file = dir.join("scene.csv");
         std::fs::write(&file, b"id\n1\n").unwrap();
         let resolved =
-            validate_local_file_action_target(file.to_str().unwrap(), true, dir.to_str()).unwrap();
+            validate_local_file_action_target(file.to_str().unwrap(), true, dir.to_str(), &[])
+                .unwrap();
         assert_eq!(resolved, canonical(&file).unwrap());
         let outside =
             std::env::temp_dir().join(format!("eostage-outside-{}.csv", std::process::id()));
         std::fs::write(&outside, b"id\n").unwrap();
-        assert!(
-            validate_local_file_action_target(outside.to_str().unwrap(), true, dir.to_str())
-                .is_err()
-        );
+        assert!(validate_local_file_action_target(
+            outside.to_str().unwrap(),
+            true,
+            dir.to_str(),
+            &[]
+        )
+        .is_err());
+        let sibling = std::env::temp_dir().join(format!(
+            "eostage-outside-sibling-{}.csv",
+            std::process::id()
+        ));
+        std::fs::write(&sibling, b"id\n").unwrap();
+        let approved = vec![canonical(&outside).unwrap(), canonical(&sibling).unwrap()];
+        assert!(validate_local_file_action_target(
+            outside.to_str().unwrap(),
+            true,
+            dir.to_str(),
+            &approved
+        )
+        .is_ok());
+        assert!(validate_local_file_action_target(
+            sibling.to_str().unwrap(),
+            true,
+            dir.to_str(),
+            &approved
+        )
+        .is_ok());
+        assert!(validate_local_file_action_target(
+            dir.to_str().unwrap(),
+            true,
+            dir.to_str(),
+            &approved
+        )
+        .is_err());
+        let _ = std::fs::remove_file(sibling);
         let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir_all(dir);
     }

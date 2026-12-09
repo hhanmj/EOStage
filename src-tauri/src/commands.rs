@@ -10474,10 +10474,12 @@ pub async fn application_read_local_file_preview(
     let default_root = crate::agent::default_agent_export_root(
         &app.state::<crate::application::ApplicationServiceState>(),
     );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
     let resolved = crate::local_file_actions::validate_local_file_action_target(
         &path,
         true,
         default_root.as_deref(),
+        &approved_exports,
     )
     .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
@@ -10507,10 +10509,12 @@ pub async fn application_open_local_file(
     let default_root = crate::agent::default_agent_export_root(
         &app.state::<crate::application::ApplicationServiceState>(),
     );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
     let resolved = crate::local_file_actions::validate_local_file_action_target(
         &path,
         true,
         default_root.as_deref(),
+        &approved_exports,
     )
     .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();
@@ -10534,10 +10538,12 @@ pub async fn application_reveal_local_file(
     let default_root = crate::agent::default_agent_export_root(
         &app.state::<crate::application::ApplicationServiceState>(),
     );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
     let resolved = crate::local_file_actions::validate_local_file_action_target(
         &path,
         false,
         default_root.as_deref(),
+        &approved_exports,
     )
     .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
     let path_for_ack = resolved.clone();

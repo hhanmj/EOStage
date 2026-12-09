@@ -4513,6 +4513,14 @@ impl AgentHostState {
         &self.application
     }
 
+    pub fn exported_files(&self) -> Vec<PathBuf> {
+        self.host
+            .lock()
+            .ok()
+            .and_then(|host| host.as_ref().map(|host| host.exported_files()))
+            .unwrap_or_default()
+    }
+
     fn root(&self) -> Result<PathBuf, HostError> {
         self.root.clone().ok_or(HostError::StoreUnavailable)
     }
@@ -13362,7 +13370,7 @@ data: [DONE]
                         "filename": "scenes_summary", "format": "xlsx",
                         "columns": ["filename", "acquisition_date", "orbit", "path", "frame"],
                         "rows": [["S1A.SAFE", "2024-01-15", "ASCENDING", 116, 1]],
-                        "output_dir": output_dir.to_string_lossy(),
+                        "output_dir": "[local-reference:message_dir]",
                     }},
                     {"tool_id": "write_local_document", "input": {
                         "filename": "scenes_summary", "format": "md",
@@ -13457,6 +13465,9 @@ data: [DONE]
             assert!(archive.by_name(name).is_ok(), "missing XLSX part {name}");
         }
         assert!(std::fs::read_to_string(&md).unwrap().contains("S1A.SAFE"));
+        assert!(host.is_exported_file(&std::fs::canonicalize(&xlsx).unwrap()));
+        assert!(host.is_exported_file(&std::fs::canonicalize(&md).unwrap()));
+        assert!(!host.is_exported_file(&std::fs::canonicalize(&output_dir).unwrap()));
         for tool_id in ["export_local_table", "write_local_document"] {
             let card = events
                 .iter()

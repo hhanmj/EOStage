@@ -387,6 +387,31 @@ impl UnifiedApplication for Fake {
         batch_id: &str,
         checked_item_ids: &[String],
     ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        if let Some(batch) = self
+            .store
+            .lock()
+            .unwrap()
+            .load_search_batch(batch_id)
+            .map_err(|_| ErrorClass::Internal)?
+        {
+            return Ok(Some(
+                batch
+                    .candidates
+                    .iter()
+                    .map(|item| {
+                        let mut row = json!({
+                            "item_id": item.item_id,
+                            "scene_id": item.item_id,
+                            "name": item.display_name,
+                        });
+                        if checked_item_ids.contains(&item.item_id) {
+                            row["selected"] = json!(true);
+                        }
+                        row
+                    })
+                    .collect(),
+            ));
+        }
         if batch_id != "batch-export" {
             return Ok(None);
         }
@@ -12434,6 +12459,63 @@ fn batch_only_export_wires_persisted_selection_through_the_session_tool_path() {
     let csv = fs::read_to_string(f.root.join("out/selected.csv")).unwrap();
     assert!(csv.contains("S1A"));
     assert!(!csv.contains("S1B"));
+}
+
+#[test]
+fn imported_batch_export_uses_the_owning_sessions_selection() {
+    let f = fixture("imported-batch-export", vec![]);
+    seed_batch(
+        &f,
+        "manual-source",
+        json!({}),
+        vec![product("SCENE-A", json!({})), product("SCENE-B", json!({}))],
+        &[],
+    );
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-source".into(),
+                source_resource_id: None,
+                selected_item_ids: vec!["SCENE-B".into()],
+                aoi_geojson: None,
+                aoi_bbox: None,
+                aoi_label: None,
+            },
+        )
+        .unwrap();
+    let batch_id = imported.workspace.active_batch_id.unwrap();
+    assert!(f
+        .fake
+        .application_agent_checked_item_ids(&batch_id)
+        .unwrap()
+        .is_empty());
+    f.replay.turns.lock().unwrap().extend([
+        export_plan_turn(
+            "export-imported-selection",
+            "export_local_table",
+            json!({"filename": "imported-selected", "format": "csv", "batch_id": batch_id,
+                "selected_only": true, "output_dir": f.root.join("out").to_string_lossy()}),
+        ),
+        raw_turn("已导出导入批次中勾选的场景。"),
+    ]);
+    let _run = f
+        .host
+        .send(&f.session, "导出导入批次中勾选的场景", with_aoi())
+        .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let csv = fs::read_to_string(f.root.join("out/imported-selected.csv")).unwrap();
+    assert!(csv.contains("SCENE-B"), "{csv}");
+    assert!(!csv.contains("SCENE-A"), "{csv}");
 }
 
 #[test]
