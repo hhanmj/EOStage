@@ -69,6 +69,33 @@ fn expected_polygon_area_km2(coordinates: &Value) -> f64 {
     sum.abs() * 6_371.008_8_f64.powi(2) / 2.0
 }
 
+fn assert_positive_shoelace_ring_areas(geometry: &Value) {
+    fn assert_ring(ring: &Value) {
+        let coordinates = ring.as_array().unwrap();
+        let mut twice_area = 0.0;
+        for pair in coordinates.windows(2) {
+            twice_area += pair[0][0].as_f64().unwrap() * pair[1][1].as_f64().unwrap()
+                - pair[1][0].as_f64().unwrap() * pair[0][1].as_f64().unwrap();
+        }
+        assert!(twice_area.abs() > 0.0, "degenerate ring: {ring}");
+    }
+    match geometry["type"].as_str().unwrap() {
+        "Polygon" => {
+            for ring in geometry["coordinates"].as_array().unwrap() {
+                assert_ring(ring);
+            }
+        }
+        "MultiPolygon" => {
+            for polygon in geometry["coordinates"].as_array().unwrap() {
+                for ring in polygon.as_array().unwrap() {
+                    assert_ring(ring);
+                }
+            }
+        }
+        other => panic!("unexpected geometry type: {other}"),
+    }
+}
+
 fn normalize_and_persist(
     service: &ApplicationService,
     features: Value,
@@ -236,6 +263,45 @@ fn multipolygon_plus_polygon_union_persists_with_only_disjoint_components() {
         normalized["area_km2"],
         expected,
         normalized["geometry"]
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn jagged_shared_border_slivers_are_removed_but_genuine_holes_persist() {
+    let temp = TempStore::new();
+    let service = ApplicationService::new(ApplicationServiceConfig::business_store(
+        temp.0.join("tasks.sqlite3"),
+    ));
+    let (normalized, authoritative) = normalize_and_persist(
+        &service,
+        json!([
+            {"type":"Feature","id":"west","properties":{"name":"西区"},"geometry":{
+                "type":"Polygon",
+                "coordinates":[[
+                    [0.0,0.0],[2.0,0.0],[2.0,0.9],[0.9,0.9],[0.9,1.1],[2.0,1.1],
+                    [2.0,1.5],[0.9,1.5],[0.9,1.500000001],[2.0,1.500000001],[2.0,2.0],[0.0,2.0],[0.0,0.0]
+                ]]
+            }},
+            {"type":"Feature","id":"east","properties":{"name":"东区"},"geometry":{
+                "type":"Polygon",
+                "coordinates":[[
+                    [0.0,0.0],[2.0,0.0],[2.0,2.0],[0.0,2.0],[0.0,1.500000001],
+                    [1.1,1.500000001],[1.1,1.5],[0.0,1.5],[0.0,1.1],[1.1,1.1],[1.1,0.9],[0.0,0.9],[0.0,0.0]
+                ]]
+            }}
+        ]),
+    );
+    assert_eq!(normalized["geometry"]["type"], "Polygon");
+    assert_eq!(authoritative.geometry.0.len(), 1);
+    assert_eq!(authoritative.geometry.0[0].interiors().len(), 1);
+    assert_positive_shoelace_ring_areas(&normalized["geometry"]);
+    let expected = expected_area_km2(0.0, 0.0, 2.0, 2.0) - expected_area_km2(0.9, 0.9, 1.1, 1.1);
+    assert!(
+        (normalized["area_km2"].as_f64().unwrap() - expected).abs() < 1e-3,
+        "area: {}, expected: {}",
+        normalized["area_km2"],
+        expected
     );
     service.shutdown().unwrap();
 }

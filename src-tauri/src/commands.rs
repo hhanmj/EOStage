@@ -596,13 +596,19 @@ pub fn application_aoi_import(
 }
 
 #[tauri::command]
-pub fn application_aoi_normalize(
+pub async fn application_aoi_normalize(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: ApplicationAoiNormalizeRequest,
 ) -> Result<Value, ShellError> {
     validate_application_window(&window)?;
-    state.aoi_normalize(&request).map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .aoi_normalize(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -6361,11 +6367,10 @@ pub fn dispatch_macos_cdp_command(
         "application_aoi_normalize" => {
             let arg_request: ApplicationAoiNormalizeRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_aoi_normalize(
+            match tauri::async_runtime::block_on(application_aoi_normalize(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
