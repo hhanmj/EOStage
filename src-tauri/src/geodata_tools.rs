@@ -23,6 +23,11 @@ pub struct GisRasterInspectRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GisRasterProbeSourceRequest {
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LbsCoordTransformRequest {
     pub from: String,
     pub to: String,
@@ -330,6 +335,79 @@ fn collect_geotiffs_bounded(dir: &Path, depth: usize, out: &mut Vec<(u64, PathBu
     }
 }
 
+fn local_raster_probe_candidates(source: &str) -> Vec<String> {
+    let trimmed = source.trim();
+    if !Path::new(trimmed).is_dir() {
+        return if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_owned()]
+        };
+    }
+    let mut candidates = Vec::new();
+    collect_geotiffs_bounded(Path::new(trimmed), 0, &mut candidates);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+        .into_iter()
+        .map(|(_, path)| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn resolve_local_raster_probe_source(source: &str) -> Result<String, String> {
+    local_raster_probe_candidates(source)
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            "DEM_INVALID_RASTER: 任务输出目录中未找到可供像元采样的 GeoTIFF 影像".to_owned()
+        })
+}
+
+/// Verify that a completed task output still contains a readable raster
+/// supported by the native pixel-probe engine before offering the UI panel.
+pub fn execute_gis_raster_probe_source(
+    _app_data_dir: &Path,
+    req: &GisRasterProbeSourceRequest,
+) -> Result<Value, String> {
+    let candidates = local_raster_probe_candidates(&req.source);
+    let available = |source: String| {
+        json!({
+            "ok": true,
+            "available": true,
+            "source_path": source,
+            "reason_code": null,
+            "reason": null,
+        })
+    };
+    let engine = discover_native_gis_engine();
+    let mut candidates = candidates.into_iter();
+    let Some(first) = candidates.next() else {
+        return Ok(json!({
+            "ok": true,
+            "available": false,
+            "source_path": null,
+            "reason_code": "DEM_INVALID_RASTER",
+            "reason": "DEM_INVALID_RASTER: 任务输出目录中未找到可供像元采样的 GeoTIFF 影像",
+        }));
+    };
+    let mut last_error = match engine.inspect_raster_source(&first) {
+        Ok(_) => return Ok(available(first)),
+        Err(error) => error,
+    };
+    for resolved in candidates {
+        match engine.inspect_raster_source(&resolved) {
+            Ok(_) => return Ok(available(resolved)),
+            Err(error) => last_error = error,
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "available": false,
+        "source_path": null,
+        "reason_code": last_error.code().as_str(),
+        "reason": last_error.to_string(),
+    }))
+}
+
 pub fn execute_gis_raster_pixel_probe(
     app_data_dir: &Path,
     req: &insar_gis::RasterPixelProbeRequest,
@@ -355,20 +433,7 @@ pub fn execute_gis_raster_pixel_probe(
                 .map_err(|err| format!("{}: {err}", err.code().as_str()))
         });
     }
-    let resolved_source = if Path::new(trimmed).is_dir() {
-        let mut candidates = Vec::new();
-        collect_geotiffs_bounded(Path::new(trimmed), 0, &mut candidates);
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        candidates
-            .into_iter()
-            .next()
-            .map(|(_, path)| path.to_string_lossy().into_owned())
-            .ok_or_else(|| {
-                "DEM_INVALID_RASTER: 任务输出目录中未找到可供像元采样的 GeoTIFF 影像".to_owned()
-            })?
-    } else {
-        trimmed.to_owned()
-    };
+    let resolved_source = resolve_local_raster_probe_source(trimmed)?;
     let resolved_req = insar_gis::RasterPixelProbeRequest {
         source: resolved_source,
         lon: req.lon,
@@ -45976,5 +46041,35 @@ files = [\n\
 
         let _ = svc.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod raster_probe_source_tests {
+    use super::*;
+
+    #[test]
+    fn archive_only_completed_output_has_no_probe_source() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-probe-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("scene.zip"), b"not-a-raster").unwrap();
+        let result = execute_gis_raster_probe_source(
+            &root,
+            &GisRasterProbeSourceRequest {
+                source: root.to_string_lossy().into_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(result["available"], false);
+        assert_eq!(result["reason_code"], "DEM_INVALID_RASTER");
+        assert_eq!(result["source_path"], Value::Null);
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -14,6 +14,7 @@ use insar_provider::gacos_delivery::GacosOutputFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_AOI_BYTES: usize = 64 * 1024 * 1024;
@@ -595,33 +596,82 @@ fn read_path(path: &str) -> Result<Vec<u8>, ApplicationServiceError> {
     std::fs::read(path).map_err(|_| invalid("AOI 文件读取失败"))
 }
 
-fn read_vector_sidecars(path: &str) -> Vec<(String, Vec<u8>)> {
+fn read_vector_sidecar(path: &Path) -> Result<Option<Vec<u8>>, ApplicationServiceError> {
+    let display_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("sidecar");
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(invalid(format!(
+                "AOI 伴随文件 {display_name} 无法读取属性: {err}"
+            )))
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_AOI_BYTES as u64 {
+        return Err(invalid(format!(
+            "AOI 伴随文件 {display_name} 不是普通文件或超过 {} 字节上限",
+            MAX_AOI_BYTES
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取: {err}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取属性: {err}")))?;
+    if !metadata.is_file() || metadata.len() > MAX_AOI_BYTES as u64 {
+        return Err(invalid(format!(
+            "AOI 伴随文件 {display_name} 不是普通文件或超过 {} 字节上限",
+            MAX_AOI_BYTES
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_AOI_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 读取失败: {err}")))?;
+    if bytes.len() > MAX_AOI_BYTES {
+        return Err(invalid(format!(
+            "AOI 伴随文件 {display_name} 超过 {} 字节上限",
+            MAX_AOI_BYTES
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn read_vector_sidecars(path: &str) -> Result<Vec<(String, Vec<u8>)>, ApplicationServiceError> {
     let source = Path::new(path);
     let Some(stem) = source.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(parent) = source.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return ["dbf", "prj", "shx", "cpg"]
-            .into_iter()
-            .filter_map(|extension| {
-                let sidecar = source.with_extension(extension);
-                let bytes = std::fs::read(&sidecar).ok()?;
-                Some((
+        let mut sidecars = Vec::new();
+        for extension in ["dbf", "prj", "shx", "cpg"] {
+            let sidecar = source.with_extension(extension);
+            if let Some(bytes) = read_vector_sidecar(&sidecar)? {
+                sidecars.push((
                     sidecar
                         .file_name()
-                        .and_then(|value| value.to_str())
+                        .and_then(|v| v.to_str())
                         .unwrap_or_default()
                         .to_owned(),
                     bytes,
-                ))
-            })
-            .collect();
+                ));
+            }
+        }
+        return Ok(sidecars);
     };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Vec::new();
-    };
+    let entries =
+        std::fs::read_dir(parent).map_err(|err| invalid(format!("AOI 伴随目录无法读取: {err}")))?;
     let mut sidecars = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            invalid(format!(
+                "AOI 伴随目录 {} 条目读取失败: {err}",
+                parent.display()
+            ))
+        })?;
         let entry_path = entry.path();
         let Some(entry_stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
@@ -637,13 +687,13 @@ fn read_vector_sidecars(path: &str) -> Vec<(String, Vec<u8>)> {
         {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&entry_path) {
+        if let Some(bytes) = read_vector_sidecar(&entry_path)? {
             if let Some(name) = entry_path.file_name().and_then(|v| v.to_str()) {
                 sidecars.push((name.to_owned(), bytes));
             }
         }
     }
-    sidecars
+    Ok(sidecars)
 }
 
 impl ApplicationService {
@@ -668,7 +718,7 @@ impl ApplicationService {
                 let file_name = path_name(path);
                 let bytes = read_path(path)?;
                 let mut bundle = vec![(file_name.clone(), bytes.clone())];
-                bundle.extend(read_vector_sidecars(path));
+                bundle.extend(read_vector_sidecars(path)?);
                 (file_name, path.to_owned(), bytes, bundle)
             }
             "text" => {
@@ -738,9 +788,9 @@ impl ApplicationService {
             Ok(preview) => preview,
             Err(err) if err.code() == insar_gis::NativeGisErrorCode::GisEngineUnavailable => {
                 insar_gis::import_vector(&file_name, &bytes, &bundle)
-                    .map_err(|error| invalid(error.code().as_str()))?
+                    .map_err(|error| invalid(error.to_string()))?
             }
-            Err(err) => return Err(invalid(err.code().as_str())),
+            Err(err) => return Err(invalid(err.to_string())),
         };
         preview["path"] = Value::String(path);
         preview["source_kind"] = Value::String(source.to_owned());
@@ -1450,6 +1500,17 @@ fn geometry_for_binding(value: &Value) -> Result<Value, ApplicationServiceError>
                     polygons.extend(items.iter().cloned());
                 }
             }
+            Some("GeometryCollection") => {
+                let nested = json!({"type": "FeatureCollection", "features": geometry
+                    .get("geometries").and_then(Value::as_array)
+                    .ok_or_else(|| invalid("normalized AOI GeometryCollection is empty"))?
+                    .iter().map(|geometry| json!({"type": "Feature", "geometry": geometry, "properties": {}}))
+                    .collect::<Vec<_>>()});
+                let flattened = geometry_for_binding(&nested)?;
+                if let Some(items) = flattened.get("coordinates").and_then(Value::as_array) {
+                    polygons.extend(items.iter().cloned());
+                }
+            }
             _ => return Err(invalid("normalized AOI contains unsupported geometry")),
         }
     }
@@ -1460,6 +1521,7 @@ fn geometry_for_binding(value: &Value) -> Result<Value, ApplicationServiceError>
 mod tests {
     use super::{ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest, ApplicationService};
     use crate::ApplicationServiceConfig;
+    use base64::Engine;
     use insar_core::{FrozenSearchBatch, SnapshotItem};
     use serde_json::{json, Map};
 
@@ -1510,6 +1572,155 @@ mod tests {
             ..Default::default()
         });
         assert!(invalid_mode.is_err());
+    }
+
+    #[test]
+    fn click_and_drop_payloads_import_bytes_and_shapefile_sidecars() {
+        let service = service();
+        let encoded = crate::BASE64_STANDARD.encode(geojson().to_string().as_bytes());
+        let imported = service
+            .aoi_import(&ApplicationAoiImportRequest {
+                source: "bytes".to_owned(),
+                file_name: Some("click.geojson".to_owned()),
+                base64_data: Some(encoded),
+                ..Default::default()
+            })
+            .expect("click bytes payload");
+        assert_eq!(imported["total_features"], 1);
+
+        // A projected polygon without its sibling .prj must fail closed with
+        // the real local cause, not silently treat metre coordinates as degrees.
+        let mut shp = Vec::new();
+        shp.extend_from_slice(&9994i32.to_be_bytes());
+        shp.extend_from_slice(&[0; 20]);
+        shp.extend_from_slice(&118u32.to_be_bytes());
+        shp.extend_from_slice(&1000i32.to_le_bytes());
+        shp.extend_from_slice(&5i32.to_le_bytes());
+        for value in [500000.0f64, 0.0, 500001.0, 1.0] {
+            shp.extend_from_slice(&value.to_le_bytes());
+        }
+        shp.extend_from_slice(&[0; 32]);
+        shp.extend_from_slice(&1i32.to_be_bytes());
+        shp.extend_from_slice(&64u32.to_be_bytes());
+        shp.extend_from_slice(&5i32.to_le_bytes());
+        for value in [500000.0f64, 0.0, 500001.0, 1.0] {
+            shp.extend_from_slice(&value.to_le_bytes());
+        }
+        shp.extend_from_slice(&1i32.to_le_bytes());
+        shp.extend_from_slice(&5i32.to_le_bytes());
+        shp.extend_from_slice(&0i32.to_le_bytes());
+        for point in [
+            [500000.0f64, 0.0],
+            [500001.0, 0.0],
+            [500001.0, 1.0],
+            [500000.0, 1.0],
+            [500000.0, 0.0],
+        ] {
+            shp.extend_from_slice(&point[0].to_le_bytes());
+            shp.extend_from_slice(&point[1].to_le_bytes());
+        }
+        let missing_prj = service
+            .aoi_import(&ApplicationAoiImportRequest {
+                source: "bundle".to_owned(),
+                files: Some(vec![super::ApplicationAoiBundleFile {
+                    name: "aoi.shp".to_owned(),
+                    base64: crate::BASE64_STANDARD.encode(&shp),
+                }]),
+                ..Default::default()
+            })
+            .expect_err("projected Shapefile requires its CRS");
+        match missing_prj {
+            crate::ApplicationServiceError::InvalidRequest { reason } => {
+                assert!(
+                    reason.contains(".prj"),
+                    "missing-CRS diagnostic survives: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let request = ApplicationAoiImportRequest {
+            source: "bundle".to_owned(),
+            files: Some(vec![
+                super::ApplicationAoiBundleFile {
+                    name: "aoi.shp".to_owned(),
+                    base64: crate::BASE64_STANDARD.encode(&shp),
+                },
+                super::ApplicationAoiBundleFile {
+                    name: "aoi.prj".to_owned(),
+                    base64: crate::BASE64_STANDARD.encode(b"EPSG:32651"),
+                },
+            ]),
+            ..Default::default()
+        };
+        let imported = service
+            .aoi_import(&request)
+            .expect("standard projected Shapefile imports without external PROJ");
+        assert_eq!(imported["total_features"], 1);
+        let ring = imported["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("polygon ring");
+        let first = ring[0].as_array().expect("position");
+        assert!((first[0].as_f64().unwrap() - 123.0).abs() < 1e-9);
+        assert!(first[1].as_f64().unwrap().abs() < 1e-9);
+        assert!(imported["features"][0]["bbox"]["west"]
+            .as_f64()
+            .is_some_and(|west| (west - 123.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn shapefile_sidecars_enforce_size_cap_and_report_io_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-aoi-sidecar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let shp = root.join("aoi.shp");
+        std::fs::write(&shp, b"not-parsed-before-sidecar-validation").unwrap();
+        let dbf = root.join("aoi.dbf");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dbf)
+            .unwrap();
+        file.set_len(super::MAX_AOI_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let service = service();
+        let err = service
+            .aoi_import(&ApplicationAoiImportRequest {
+                source: "path".to_owned(),
+                path: Some(shp.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect_err("oversized sidecar must be rejected");
+        match err {
+            crate::ApplicationServiceError::InvalidRequest { reason } => {
+                assert!(reason.contains("上限"), "{reason}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        std::fs::remove_file(&dbf).unwrap();
+        std::fs::create_dir(&dbf).unwrap();
+        let err = service
+            .aoi_import(&ApplicationAoiImportRequest {
+                source: "path".to_owned(),
+                path: Some(shp.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect_err("non-file sidecar must be rejected");
+        match err {
+            crate::ApplicationServiceError::InvalidRequest { reason } => {
+                assert!(reason.contains("不是普通文件"), "{reason}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        std::fs::remove_dir(&dbf).unwrap();
+        std::fs::remove_file(&shp).unwrap();
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[test]

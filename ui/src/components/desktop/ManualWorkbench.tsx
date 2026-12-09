@@ -25,6 +25,7 @@ import {
   RefreshCw,
   ChevronsDownUp,
   ChevronsUpDown,
+  MessageSquarePlus,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
@@ -42,7 +43,10 @@ import type { InsarMapOverlayBinding } from "./InsarMapOverlay";
 import { MapTimelineBar } from "./MapTimelineBar";
 import { buildIdentityIndex } from "@/shell/api/mapLinkLogic";
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
-import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
+import {
+  GacosBatchPreviewPanel,
+  type GacosSentinel1ImportInfo,
+} from "./GacosBatchPreviewPanel";
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
@@ -60,6 +64,7 @@ import type {
   SearchProgress,
   RowTaskState,
   RowAction,
+  AccountId,
   TypedError,
   ApplicationTask,
 } from "@/shell/api/types";
@@ -134,6 +139,7 @@ import {
   type GeodataRasterOverlaySpec,
   type SyncedAgentMapLayer,
 } from "@/components/WorkbenchMap";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import { isSettingsModalOpen } from "@/shell/api/settingsModalLayer";
 import { InplaceLoginCard } from "@/shell/components/InplaceLoginCard";
@@ -317,7 +323,7 @@ export interface ManualWorkbenchProps {
   inlineLoginError?: TypedError | null;
   onCloseInlineLogin?: () => void;
   onSuccessInlineLogin?: () => Promise<void>;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (accountId?: AccountId) => void;
   onOpenCatalog?: (opts?: { geeOnly?: boolean }) => void;
   companionState?: CompanionState;
   onCompanionStateChange?: (next: CompanionState) => void;
@@ -337,6 +343,9 @@ export interface ManualWorkbenchProps {
   onSelectAllGacosBatches?: (totalBatches: number) => void;
   onRetryGacosBatch?: (batchIndex: number, dates: readonly string[]) => void;
   gacosSubmitting?: boolean;
+  gacosSentinel1ImportInfo?: GacosSentinel1ImportInfo | null;
+  onImportGacosFromSentinel1?: () => void;
+  onJumpToGacos?: () => void;
   forceExpandSearchSignal?: number;
   onRequireRuntimeComponents?: (
     missing: RequiredRuntimeComponentId[],
@@ -349,6 +358,11 @@ export interface ManualWorkbenchProps {
   focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
   insarMapStageNonce?: number;
   insarMapBinding?: InsarMapOverlayBinding | null;
+  /** Unified layer-store workspace id; agent conversations pass their own bucket for strict isolation. */
+  mapWorkspaceId?: MapWorkspaceId;
+  /** Clears the DEM / geodata raster overlay from the unified layer manager. */
+  onClearGeodataOverlay?: () => void;
+  onSendToAgent?: () => void;
   /** True only while a splitter owns the pointer; map framebuffer resizing waits for release. */
   resizeSuspended?: boolean;
   /** Shared map display preferences synced with Agent view (strictly UI/display only, never data/results). */
@@ -504,6 +518,9 @@ export function ManualWorkbench({
   onSelectAllGacosBatches,
   onRetryGacosBatch,
   gacosSubmitting = false,
+  gacosSentinel1ImportInfo = null,
+  onImportGacosFromSentinel1,
+  onJumpToGacos,
   forceExpandSearchSignal = 0,
   onRequireRuntimeComponents,
   syncedAgentLayers = [],
@@ -512,6 +529,9 @@ export function ManualWorkbench({
   focusBoundsRequest = null,
   insarMapStageNonce = 0,
   insarMapBinding = null,
+  mapWorkspaceId = "manual",
+  onClearGeodataOverlay,
+  onSendToAgent,
   resizeSuspended = false,
   mapGlobeMode,
   onMapGlobeModeChange,
@@ -1212,6 +1232,7 @@ export function ManualWorkbench({
     pinnedPreviews,
     togglePinPreviewScene,
     clearPinnedPreviews,
+    removePinnedPreview,
     handlePinnedPreviewError,
     hoveredSceneId,
     setHoveredSceneId,
@@ -1458,6 +1479,12 @@ export function ManualWorkbench({
       focusBoundsRequest={focusBoundsRequest}
       insarMapBinding={insarMapBinding}
       extraFootprintLayers={syncedAgentLayers}
+      onToggleAgentLayer={onToggleSyncedAgentLayer}
+      onRemoveAgentLayer={onRemoveSyncedAgentLayer}
+      onClearPinnedPreviews={clearPinnedPreviews}
+      onRemovePinnedPreview={removePinnedPreview}
+      onClearGeodataOverlay={onClearGeodataOverlay}
+      mapWorkspaceId={mapWorkspaceId}
       topControls={
         <>
           {syncedAgentLayers.length > 0 && (
@@ -1645,6 +1672,8 @@ export function ManualWorkbench({
         onWaybackTimelineChange={setWaybackTimelineCtx}
         waybackPreviewActive={waybackPreviewActive}
         onWaybackPreviewActiveChange={onWaybackPreviewActiveChange}
+        gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
+        onImportGacosFromSentinel1={onImportGacosFromSentinel1}
       />
 
       {/* 2. 地图列（中）：依托 resolveManualColumnLayout 保持常驻停靠至 920px 最小窗口，杜绝窄屏白屏 */}
@@ -1878,6 +1907,34 @@ export function ManualWorkbench({
               >
                 <Cloud className="w-3.5 h-3.5 text-sp-accent shrink-0" />
                 <span>{t("panels.hyp3.actionBtn")}</span>
+              </button>
+            )}
+            {onSendToAgent && (
+              <button
+                type="button"
+                data-testid="btn-send-workbench-to-agent"
+                onClick={onSendToAgent}
+                disabled={scenes.length === 0}
+                title={
+                  scenes.length === 0
+                    ? t("mapWorkbench.results.askAgentEmptyTitle")
+                    : summary.count > 0
+                      ? t("mapWorkbench.results.askAgentTitleSelected", {
+                          total: counts.headline || scenes.length,
+                          selected: summary.count,
+                        })
+                      : t("mapWorkbench.results.askAgentTitle", {
+                          total: counts.headline || scenes.length,
+                        })
+                }
+                className="h-8 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5 text-sp-accent shrink-0" />
+                <span className="tabular-nums">
+                  {summary.count > 0
+                    ? t("mapWorkbench.results.askAgentWithSelected", { selected: summary.count })
+                    : t("mapWorkbench.results.askAgent")}
+                </span>
               </button>
             )}
             {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
@@ -2393,6 +2450,8 @@ export function ManualWorkbench({
             onSelectAllBatches={onSelectAllGacosBatches}
             onRetryBatch={onRetryGacosBatch}
             submitting={gacosSubmitting}
+            sentinel1ImportInfo={gacosSentinel1ImportInfo}
+            onImportFromSentinel1={onImportGacosFromSentinel1}
           />
         ) : sourceViewLoading ? (
           <div role="status" aria-busy="true" aria-label={t("mapWorkbench.desktop.sourceViewLoading")} className="flex-1 overflow-y-auto p-2">
@@ -2828,6 +2887,7 @@ export function ManualWorkbench({
                       }
                     : undefined
                 }
+                onJumpToGacos={onJumpToGacos}
                 standaloneBusy={standaloneCompanionBusy}
               />
             </div>
@@ -2864,6 +2924,9 @@ export function ManualWorkbench({
       {inlineLoginError && onCloseInlineLogin && onSuccessInlineLogin && onOpenSettings && (
         <InplaceLoginCard
           error={inlineLoginError}
+          fromCompanionDownload={Boolean(
+            (inlineLoginError as TypedError & { companion_setup?: boolean }).companion_setup
+          )}
           onClose={onCloseInlineLogin}
           onSuccess={onSuccessInlineLogin}
           onOpenSettings={onOpenSettings}

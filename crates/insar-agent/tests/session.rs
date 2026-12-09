@@ -6,8 +6,8 @@ use insar_agent::{
     host::UnifiedApplication,
     permission::{PermissionMode, StopAllResult},
     session::{
-        AgentHost, HostError, ModelSelection, ModelSource, OpenedModel, SendAttachment,
-        SendContext, StoreAccess, StreamEvent,
+        AgentHost, AgentImportWorkbenchBatchRequest, HostError, ModelSelection, ModelSource,
+        OpenedModel, SendAttachment, SendContext, StoreAccess, StreamEvent,
     },
 };
 use insar_agent_model::{
@@ -21,7 +21,7 @@ use insar_core::{
 use insar_store::{StoreBatchPageRequest, TaskStore};
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     future::Future,
     path::{Path, PathBuf},
@@ -212,6 +212,7 @@ impl UnifiedApplication for Fake {
         revision: u64,
         page: u32,
         page_size: u32,
+        _fields: Option<&[String]>,
     ) -> Result<Value, ErrorClass> {
         let page = self
             .store
@@ -15102,6 +15103,278 @@ fn host_enforces_strict_workbench_and_cross_session_batch_isolation() {
     .unwrap();
     assert_eq!(port_wb.summary["total_count"], 0);
     assert_eq!(port_wb.summary["items"], json!([]));
+}
+
+#[test]
+fn workbench_import_wire_request_uses_exact_rust_serde_field_names() {
+    let request = serde_json::from_value::<AgentImportWorkbenchBatchRequest>(json!({
+        "source_batch_id": "manual-250",
+        "source_resource_id": "science.sentinel-1.standard.v1",
+        "selected_item_ids": ["SCENE-000", "SCENE-249"],
+        "aoi_geojson": {
+            "type": "Polygon",
+            "coordinates": [[[117.0, 31.5], [117.6, 31.5], [117.6, 32.1], [117.0, 32.1], [117.0, 31.5]]]
+        },
+        "aoi_bbox": [117.0, 31.5, 117.6, 32.1],
+        "aoi_label": "合肥市"
+    }))
+    .expect("the exact frontend nested request shape must deserialize");
+    assert_eq!(request.source_batch_id, "manual-250");
+    assert_eq!(request.selected_item_ids, vec!["SCENE-000", "SCENE-249"]);
+    assert_eq!(request.aoi_bbox, Some(vec![117.0, 31.5, 117.6, 32.1]));
+
+    assert!(
+        serde_json::from_value::<AgentImportWorkbenchBatchRequest>(json!({
+            "sourceBatchId": "manual-250",
+            "source_resource_id": "science.sentinel-1.standard.v1",
+            "selected_item_ids": [],
+            "aoi_geojson": null,
+            "aoi_bbox": null,
+            "aoi_label": null
+        }))
+        .is_err(),
+        "deny_unknown_fields must reject camelCase nested fields"
+    );
+}
+
+#[test]
+fn explicit_workbench_import_clones_all_250_scenes_and_is_session_isolated() {
+    let f = fixture("explicit-workbench-import-250", vec![]);
+    let mut items = Vec::new();
+    for index in 0..250 {
+        let mut item = product(&format!("SCENE-{index:03}"), json!({}));
+        item.display_name = format!("Sentinel-1 scene {index:03}.zip");
+        items.push(item);
+    }
+    seed_batch(&f, "manual-250", json!({}), items, &[]);
+    let session_b = f
+        .host
+        .session_create(Some("empty-session-b".into()))
+        .unwrap()
+        .session_id;
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-250".into(),
+                source_resource_id: Some("science.sentinel-1.standard.v1".into()),
+                selected_item_ids: vec!["SCENE-000".into(), "SCENE-249".into()],
+                aoi_geojson: Some(
+                    json!({
+                        "type": "Polygon",
+                        "coordinates": [[[117.0, 31.5], [117.6, 31.5], [117.6, 32.1], [117.0, 32.1], [117.0, 31.5]]]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                aoi_bbox: Some(vec![117.0, 31.5, 117.6, 32.1]),
+                aoi_label: Some("合肥市".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(imported.total_count, 250);
+    assert_eq!(imported.selected_count, 2);
+    assert_ne!(
+        imported.workspace.active_batch_id.as_deref(),
+        Some("manual-250")
+    );
+    assert_eq!(imported.workspace.working_aoi["display_name"], "合肥市");
+    assert_eq!(imported.workspace.selected_item_ids.len(), 2);
+    assert_eq!(
+        imported.workspace.selected_item_batch_id.as_deref(),
+        imported.workspace.active_batch_id.as_deref()
+    );
+    assert!(imported
+        .workspace
+        .imported_batch_ids
+        .contains(imported.workspace.active_batch_id.as_ref().unwrap()));
+    assert_eq!(
+        f.fake
+            .store
+            .lock()
+            .unwrap()
+            .load_workbench()
+            .unwrap()
+            .unwrap()
+            .batch
+            .batch_id,
+        "manual-250",
+        "explicit import must not activate the detached Agent batch globally"
+    );
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "import-page-0",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        tool_turn(
+            "import-page-1",
+            "workbench_page",
+            json!({"page_index": 1, "page_size": 100}),
+        ),
+        tool_turn(
+            "import-page-2",
+            "workbench_page",
+            json!({"page_index": 2, "page_size": 100}),
+        ),
+        raw_turn("已读取全部 250 景。"),
+    ]);
+    let run_a = f
+        .host
+        .send(&f.session, "列出所有影像名称", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    assert_eq!(f.run_status(&run_a), "completed");
+    let detail_a = f.host.run_open(&run_a).unwrap();
+    let pages = detail_a
+        .events
+        .iter()
+        .filter(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .map(|event| event.payload["summary"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page["total_count"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![250, 250, 250]
+    );
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page["items"].as_array().unwrap().len())
+            .collect::<Vec<_>>(),
+        vec![100, 100, 50]
+    );
+    assert_eq!(
+        pages[0]["selected_item_ids"],
+        json!(["SCENE-000", "SCENE-249"])
+    );
+    let ids = pages
+        .iter()
+        .flat_map(|page| page["items"].as_array().unwrap().iter())
+        .map(|item| item["item_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 250);
+    assert_eq!(ids.into_iter().collect::<HashSet<_>>().len(), 250);
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "empty-b-page",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        raw_turn("会话 B 为空。"),
+    ]);
+    let run_b = f
+        .host
+        .send(&session_b, "读取工作台结果", SendContext::default())
+        .unwrap();
+    events_via(&f.host, &session_b, "conclusion", 1);
+    let detail_b = f.host.run_open(&run_b).unwrap();
+    let page_b = detail_b
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .unwrap();
+    assert_eq!(page_b.payload["summary"]["total_count"], 0);
+    assert!(page_b.payload["summary"]["batch_id"].is_null());
+}
+
+#[test]
+fn agent_search_replacement_clears_selection_but_keeps_imported_batch_owned() {
+    let f = fixture("import-ownership-after-search", vec![]);
+    seed_batch(&f, "manual-imported", json!({}), sar_products(), &[]);
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-imported".into(),
+                source_resource_id: Some("science.sentinel-1.standard.v1".into()),
+                selected_item_ids: vec!["B1".into(), "B2".into()],
+                aoi_geojson: None,
+                aoi_bbox: Some(vec![117.0, 31.5, 117.6, 32.1]),
+                aoi_label: Some("合肥市".into()),
+            },
+        )
+        .unwrap();
+    let imported_batch_id = imported.workspace.active_batch_id.clone().unwrap();
+
+    seed_batch(
+        &f,
+        "batch-agent-s2",
+        json!({}),
+        vec![product("S2-1", json!({})), product("S2-2", json!({}))],
+        &[],
+    );
+    f.fake.search_start_terminal.store(true, Ordering::SeqCst);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-agent-s2".into());
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("replacement-search"),
+        tool_turn(
+            "replacement-workbench-page",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        raw_turn("新检索已完成"),
+    ]);
+    let search_run = f
+        .host
+        .send(&f.session, "检索另一批影像", with_aoi())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    assert_eq!(f.run_status(&search_run), "completed");
+    let search_detail = f.host.run_open(&search_run).unwrap();
+    let replacement_page = search_detail
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .unwrap();
+    assert_eq!(
+        replacement_page.payload["summary"]["selected_item_ids"],
+        json!([])
+    );
+    assert_eq!(replacement_page.payload["summary"]["selected_count"], 0);
+
+    let workspace = f.host.session_workspace_state(&f.session).unwrap();
+    assert_eq!(workspace.active_batch_id.as_deref(), Some("batch-agent-s2"));
+    assert!(workspace.selected_item_ids.is_empty());
+    assert_eq!(workspace.selected_item_batch_id, None);
+    assert!(workspace.imported_batch_ids.contains(&imported_batch_id));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "read-imported-after-replacement",
+            "batch_page",
+            json!({"batch_id": imported_batch_id, "revision": 0, "page": 0, "page_size": 100}),
+        ),
+        raw_turn("已读取此前导入的批次"),
+    ]);
+    let read_run = f
+        .host
+        .send(
+            &f.session,
+            "读取此前导入的 Sentinel-1 批次",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 2);
+    assert_eq!(f.run_status(&read_run), "completed");
+    let detail = f.host.run_open(&read_run).unwrap();
+    assert!(!detail.events.iter().any(|event| {
+        event.kind == "tool_denied" && event.payload["reason"] == "batch_outside_session"
+    }));
+    let page = detail
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "batch_page")
+        .unwrap();
+    assert_eq!(page.payload["summary"]["total_count"], 3);
 }
 
 #[test]

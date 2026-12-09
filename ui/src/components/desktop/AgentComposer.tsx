@@ -18,8 +18,10 @@ import {
   X,
   Paperclip,
   FileText,
+  Layers,
 } from "lucide-react";
 import { getAgentSkills, getEnabledAgentSkills, type AgentSkill } from "@/lib/agentSkills";
+import { isTauriDesktopHost } from "@/lib/desktopShellBridge";
 import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
 import {
   extractSelectedSkillsFromPrompt,
@@ -128,6 +130,8 @@ export interface AgentComposerProps {
   onDrawRect?: () => void;
   onOpenAdminRegion?: () => void;
   onVectorFile?: (file: File) => void;
+  onVectorFiles?: (files: File[]) => void;
+  onPickVectorFiles?: () => Promise<void> | void;
   onSelectWorkflow?: () => void;
   onSelectSkillsTools?: () => void;
   attachments?: readonly ComposerAttachment[];
@@ -136,6 +140,14 @@ export interface AgentComposerProps {
   onAddAttachments?: (files: File[]) => void | Promise<void>;
   onRemoveAttachment?: (id: string) => void;
   attachmentError?: string | null;
+  hasWorkbenchHandoff?: boolean;
+  manualWorkbenchHandoff?: {
+    hasResults: boolean;
+    sourceLabel: string;
+    totalCount: number;
+    selectedCount: number;
+  } | null;
+  onPullFromManualWorkbench?: () => void;
   vectorBusy?: boolean;
   vectorError?: string | null;
   placeholder?: string;
@@ -199,11 +211,16 @@ export function AgentComposer({
   onDrawRect,
   onOpenAdminRegion,
   onVectorFile,
+  onVectorFiles,
+  onPickVectorFiles,
   attachments: controlledAttachments,
   sessionHasImages = false,
   onAddAttachments,
   onRemoveAttachment,
   attachmentError: controlledAttachmentError = null,
+  hasWorkbenchHandoff = false,
+  manualWorkbenchHandoff = null,
+  onPullFromManualWorkbench,
   vectorBusy = false,
   vectorError = null,
   placeholder,
@@ -404,6 +421,7 @@ export function AgentComposer({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vectorInputRevision, setVectorInputRevision] = useState(0);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuardRef = useRef(createImeEnterGuardState());
@@ -691,6 +709,10 @@ export function AgentComposer({
     } else if (id === "admin-region") {
       onOpenAdminRegion?.();
     } else if (id === "vector-upload") {
+      if (isTauriDesktopHost()) {
+        void onPickVectorFiles?.();
+        return;
+      }
       fileInputRef.current?.click();
     } else if (id === "workflow") {
       if (onSelectWorkflow) {
@@ -710,11 +732,11 @@ export function AgentComposer({
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file && isAcceptedVectorFileName(file.name)) {
-      onVectorFile?.(file);
-    }
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 1 && isAcceptedVectorFileName(files[0].name)) onVectorFile?.(files[0]);
+    else if (files.length > 1) onVectorFiles?.(files);
     e.target.value = "";
+    setVectorInputRevision((revision) => revision + 1);
   };
 
   const handleAttachmentInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -743,13 +765,17 @@ export function AgentComposer({
     setIsDragOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
-    if (
-      onVectorFile &&
-      files.length === 1 &&
-      isAcceptedVectorFileName(files[0].name) &&
-      !files[0].name.toLowerCase().endsWith(".json")
-    ) {
-      onVectorFile(files[0]);
+    const vectorFiles = files.filter((file) => {
+      const lowerName = file.name.toLowerCase();
+      const isExplicitVector = isAcceptedVectorFileName(file.name) && !lowerName.endsWith(".json");
+      const isShapefileSidecar = [".dbf", ".shx", ".prj", ".cpg"].some((extension) => lowerName.endsWith(extension));
+      return isExplicitVector || isShapefileSidecar;
+    });
+    if (vectorFiles.length > 0 && (onVectorFiles || (onVectorFile && vectorFiles.length === 1 && isAcceptedVectorFileName(vectorFiles[0].name)))) {
+      const attachmentFiles = files.filter((file) => !vectorFiles.includes(file));
+      if (attachmentFiles.length > 0) void handleAddFiles(attachmentFiles);
+      if (onVectorFiles) onVectorFiles(vectorFiles);
+      else onVectorFile?.(vectorFiles[0]);
       return;
     }
     void handleAddFiles(files);
@@ -770,9 +796,11 @@ export function AgentComposer({
     >
       {/* Hidden vector file input */}
       <input
+        key={vectorInputRevision}
         ref={fileInputRef}
         type="file"
-        accept={AGENT_VECTOR_EXTENSIONS.join(",")}
+        accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
+        multiple
         aria-label={t("agent.composer.uploadVector")}
         className="hidden"
         onChange={handleFileInputChange}
@@ -1339,6 +1367,37 @@ export function AgentComposer({
                 onClearSession={onPermissionClearSession}
                 compact={compact}
               />
+
+              {/* 4. Explicit Pull from Manual Workbench (Entry B — visible ONLY when manual workbench has results) */}
+              {manualWorkbenchHandoff?.hasResults && onPullFromManualWorkbench && (
+                <button
+                  type="button"
+                  data-testid="btn-pull-workbench-handoff"
+                  onClick={onPullFromManualWorkbench}
+                  aria-label={t("agent.liveContext.pullWorkbenchResults")}
+                  title={
+                    manualWorkbenchHandoff.selectedCount > 0
+                      ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
+                          name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                          count: manualWorkbenchHandoff.totalCount,
+                          selected: manualWorkbenchHandoff.selectedCount,
+                        })
+                      : t("agent.liveContext.pullWorkbenchResultsTooltip", {
+                          name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                          count: manualWorkbenchHandoff.totalCount,
+                        })
+                  }
+                  className={cn(
+                    "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
+                    hasWorkbenchHandoff
+                      ? "bg-sp-hover text-sp-accent"
+                      : "text-sp-text-secondary hover:bg-[#f4f4f5] hover:text-[#18181b] dark:hover:bg-[#27272a] dark:hover:text-white"
+                  )}
+                >
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t("agent.liveContext.pullWorkbenchResults")}</span>
+                </button>
+              )}
             </div>
 
             {/* Right: Pulse HUD (minimal circle or pro inline pills) + Model Picker + Single Circular Send Button */}

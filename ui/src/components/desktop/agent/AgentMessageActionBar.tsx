@@ -89,6 +89,7 @@ export interface AgentMessageActionBarProps {
   onRequestUsageDetail?: () => void;
   citationEvidence?: ActionBarCitationEvidence | null;
   onSelectBatchRef?: (batchId: string) => void;
+  evidenceOnly?: boolean;
   className?: string;
 }
 
@@ -113,6 +114,7 @@ export function AgentMessageActionBar({
   onRequestUsageDetail,
   citationEvidence = null,
   onSelectBatchRef,
+  evidenceOnly = false,
   className,
 }: AgentMessageActionBarProps) {
   const { t } = useI18n();
@@ -334,29 +336,33 @@ export function AgentMessageActionBar({
 
   return (
     <div
-      data-testid="agent-assistant-turn-actions"
+      data-testid={
+        evidenceOnly ? "agent-assistant-evidence-actions" : "agent-assistant-turn-actions"
+      }
       className={cn(
         "flex items-center justify-start gap-0.5 opacity-80 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-fast select-none",
         className
       )}
     >
-      <button
-        type="button"
-        data-testid="btn-copy-assistant-msg"
-        data-copied={copied ? "true" : "false"}
-        onClick={() => void handleCopy()}
-        title={copied ? t("agent.actions.copied") : t("agent.actions.copyMessage")}
-        aria-label={copied ? t("agent.actions.copied") : t("agent.actions.copyMessage")}
-        className={ICON_BTN_CLASS}
-      >
-        {copied ? (
-          <Check className="h-3.5 w-3.5 text-sp-status-success" />
-        ) : (
-          <Copy className="h-3.5 w-3.5" />
-        )}
-      </button>
+      {!evidenceOnly && (
+        <button
+          type="button"
+          data-testid="btn-copy-assistant-msg"
+          data-copied={copied ? "true" : "false"}
+          onClick={() => void handleCopy()}
+          title={copied ? t("agent.actions.copied") : t("agent.actions.copyMessage")}
+          aria-label={copied ? t("agent.actions.copied") : t("agent.actions.copyMessage")}
+          className={ICON_BTN_CLASS}
+        >
+          {copied ? (
+            <Check className="h-3.5 w-3.5 text-sp-status-success" />
+          ) : (
+            <Copy className="h-3.5 w-3.5" />
+          )}
+        </button>
+      )}
 
-      {isRunning
+      {!evidenceOnly && (isRunning
         ? onStopRun && (
             <button
               type="button"
@@ -380,9 +386,9 @@ export function AgentMessageActionBar({
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
-          )}
+          ))}
 
-      {usageSummary !== null && (
+      {!evidenceOnly && usageSummary !== null && (
         <div
           ref={usageWrapRef}
           className="relative inline-flex"

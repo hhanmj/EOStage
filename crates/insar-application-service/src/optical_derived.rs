@@ -2234,6 +2234,7 @@ pub(crate) fn execute_optical_derived_item(
                     1,
                     std::time::Instant::now(),
                 );
+                let mut body_received = 0_u64;
                 let dl =
                     crate::sentinel2_band_delivery::download_http_asset_to_path_with_cdse_retry(
                         &client,
@@ -2244,11 +2245,12 @@ pub(crate) fn execute_optical_derived_item(
                         &|| control.is_cancelled() || control.is_paused(),
                         &mut |delta| {
                             total_staged = total_staged.saturating_add(delta);
+                            body_received = body_received.saturating_add(delta);
                             let _ = transfer_activity.observe_bytes(
                                 &task_id,
                                 &item_id,
                                 1,
-                                delta,
+                                body_received,
                                 std::time::Instant::now(),
                             );
                             progress(DownloadItemProgress {
@@ -2335,7 +2337,7 @@ pub(crate) fn execute_optical_derived_item(
         }
     };
 
-    let mut observed_bytes = 0u64;
+    let mut observed_bytes = 0_u64;
     let operation_result = port.call_with_transfer_progress(
         "optical_derived_execute",
         staged_spec_value,
@@ -2347,7 +2349,7 @@ pub(crate) fn execute_optical_derived_item(
                     transfer_activity.body_started(&task_id, &item_id, 1, observed_at)
                 }
                 crate::DemTransferEvent::BytesReceived(bytes) => {
-                    observed_bytes = observed_bytes.saturating_add(bytes);
+                    observed_bytes = bytes;
                     transfer_activity.observe_bytes(&task_id, &item_id, 1, bytes, observed_at)
                 }
                 crate::DemTransferEvent::BodyStopped => {

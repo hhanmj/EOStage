@@ -3324,7 +3324,11 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
         if let Some(optical_code) = optical_derived_error_code(reason) {
             return ShellError::application_service(optical_code);
         }
-        let context = sanitize_invalid_request_reason(reason);
+        let context = if reason.starts_with("AOI ") || reason.starts_with("AOI_") {
+            sanitize_aoi_invalid_request_reason(reason)
+        } else {
+            sanitize_invalid_request_reason(reason)
+        };
         if context != "invalid request reason redacted" {
             return ShellError::application_service_with_context(code, context);
         }
@@ -3509,6 +3513,36 @@ fn sanitize_diagnostic_values(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    let bounded = trimmed.chars().count() <= 240;
+    let safe = trimmed.chars().all(|character| {
+        character.is_alphanumeric()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                '_' | '-' | '.' | ',' | ':' | ';' | '(' | ')' | '+' | '=' | '>' | '<'
+            )
+    });
+    let lower = trimmed.to_ascii_lowercase();
+    let secret_free = ![
+        "password",
+        "token",
+        "secret",
+        "authorization",
+        "bearer",
+        "http://",
+        "https://",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if bounded && safe && secret_free {
+        trimmed.to_owned()
+    } else {
+        "invalid request reason redacted".to_owned()
+    }
+}
+
 fn sanitize_invalid_request_reason(reason: &str) -> String {
     let trimmed = reason.trim();
     if is_safe_diagnostic_scalar(trimmed, 240) {
@@ -3637,6 +3671,21 @@ mod tests {
     };
     use insar_core::ContractError;
     use serde_json::{json, Map, Value};
+
+    #[test]
+    fn application_error_preserves_localized_aoi_parser_diagnostics() {
+        let error = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 伴随文件 aoi.dbf 超过 67108864 字节上限".to_owned(),
+        });
+        assert_eq!(
+            error.context.as_deref(),
+            Some("AOI 伴随文件 aoi.dbf 超过 67108864 字节上限")
+        );
+        let redacted = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI token=secret-value".to_owned(),
+        });
+        assert_eq!(redacted.context, None);
+    }
 
     #[test]
     fn application_error_projection_discards_write_only_cdse_input() {
@@ -4357,6 +4406,26 @@ pub async fn agent_session_truncate(
             );
         }
         Ok(out)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Explicitly clones the complete Manual Workbench batch into one Agent
+/// session without activating or mutating the global workbench.
+#[tauri::command]
+pub async fn agent_import_workbench_batch(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    request: crate::agent::AgentImportWorkbenchBatchRequest,
+) -> Result<crate::agent::AgentImportWorkbenchBatchResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .host()?
+            .session_import_workbench_batch(&session_id, request)
+            .map_err(agent_error)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -5708,6 +5777,23 @@ pub async fn application_gis_raster_inspect(
     tauri::async_runtime::spawn_blocking(move || {
         crate::geodata_tools::execute_gis_raster_inspect(&app_data, &request).map_err(|err| {
             ShellError::application_service_with_context("V3_GIS_RASTER_INSPECT_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_gis_raster_probe_source(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
+    request: crate::geodata_tools::GisRasterProbeSourceRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app_data = crate::application::resolve_app_data_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::execute_gis_raster_probe_source(&app_data, &request).map_err(|err| {
+            ShellError::application_service_with_context("V3_GIS_RASTER_PROBE_SOURCE_FAILED", err)
         })
     })
     .await
@@ -9733,6 +9819,23 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "agent_import_workbench_batch" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            let request: crate::agent::AgentImportWorkbenchBatchRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(agent_import_workbench_batch(
+                window.clone(),
+                arg_session_id,
+                request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "agent_session_workspace_state" => {
             let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
             match tauri::async_runtime::block_on(agent_session_workspace_state(
@@ -10594,6 +10697,22 @@ pub fn dispatch_macos_cdp_command(
             let arg_request: crate::geodata_tools::GisRasterInspectRequest =
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_gis_raster_inspect(
+                window.clone(),
+                app.state::<ApplicationServiceState>(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_gis_raster_probe_source" => {
+            let arg_request: crate::geodata_tools::GisRasterProbeSourceRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_gis_raster_probe_source(
                 window.clone(),
                 app.state::<ApplicationServiceState>(),
                 arg_request,

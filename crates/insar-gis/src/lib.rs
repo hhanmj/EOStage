@@ -24,6 +24,7 @@ pub mod safe_preflight;
 pub mod stream_ops;
 mod vector;
 pub mod vector_ops;
+mod vector_projection;
 mod vertical;
 
 pub use geo_vector::{

@@ -165,6 +165,11 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       batchPreviewHeading: string;
       syncSubmitLabel: string;
       footerCountLabel: string;
+      importFromResultsBtn: string;
+      importFromResultsCheckedHint: string;
+      zeroBatchBadge: string;
+      emptyPreviewTitle: string;
+      emptyPreviewDesc: string;
     };
     xyz: {
       sourcePickerHint: string;
@@ -682,6 +687,11 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       batchPreviewHeading: "GACOS 批量申请预览",
       syncSubmitLabel: "GACOS 同步申请",
       footerCountLabel: "GACOS {count} 次申请",
+      importFromResultsBtn: "从 {source} 检索结果导入日期（{count} 个日期）",
+      importFromResultsCheckedHint: "已优先提取勾选影像",
+      zeroBatchBadge: "共 0 批 · 0 个日期",
+      emptyPreviewTitle: "当前有效日期为 0 个，尚无待提交的 GACOS 批次",
+      emptyPreviewDesc: "请在左侧输入 8 位 YYYYMMDD 日期、扫描本地 SLC 目录/ASF 脚本，或从已有的 Sentinel-1 / Burst 检索结果一键导入。",
     },
     xyz: {
       sourcePickerHint: "图源选择（内置 15 种 · 含 Wayback 历史存档）",
@@ -1198,6 +1208,11 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       batchPreviewHeading: "GACOS Batch Request Preview",
       syncSubmitLabel: "Companion GACOS Request",
       footerCountLabel: "GACOS ({count} req)",
+      importFromResultsBtn: "Import dates from {source} results ({count} dates)",
+      importFromResultsCheckedHint: "Checked scenes prioritized",
+      zeroBatchBadge: "0 batches · 0 dates",
+      emptyPreviewTitle: "0 valid dates — no GACOS batches to submit",
+      emptyPreviewDesc: "Add 8-digit YYYYMMDD dates on the left, extract from a local SLC folder or ASF script, or quick-import from Sentinel-1 / Burst search results.",
     },
     xyz: {
       sourcePickerHint: "Tile Source (15 Built-in incl. Wayback + Custom)",
@@ -1714,6 +1729,11 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       batchPreviewHeading: "GACOS 一括申請プレビュー",
       syncSubmitLabel: "GACOS 同時申請",
       footerCountLabel: "GACOS {count} 件申請",
+      importFromResultsBtn: "{source} 検索結果から日付を取込（{count} 日付）",
+      importFromResultsCheckedHint: "チェック済みシーンを優先",
+      zeroBatchBadge: "0 バッチ · 0 日付",
+      emptyPreviewTitle: "有効な日付が 0 件のため、送信待ちの GACOS バッチはありません",
+      emptyPreviewDesc: "左側で 8 桁の YYYYMMDD 日付を入力するか、ローカル SLC フォルダ/ASF スクリプトから抽出、または Sentinel-1 / Burst 検索結果から取り込んでください。",
     },
     xyz: {
       sourcePickerHint: "タイルソース（内蔵 15 種 · Wayback 含む）",

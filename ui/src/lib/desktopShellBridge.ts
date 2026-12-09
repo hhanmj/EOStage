@@ -51,6 +51,7 @@ export type DesktopCommandResult =
 export type DesktopPickResult = {
   ok: boolean;
   path: string;
+  paths?: string[];
   error?: string;
   code?: string | null;
 };
@@ -1714,6 +1715,7 @@ export type DesktopApplicationBridge = {
   installCustomSkillFromFolder?(folderPath: string): Promise<any>;
   getUsageStatistics?(): Promise<any>;
   gisRasterInspect?(request: any): Promise<any>;
+  gisRasterProbeSource?(request: { source: string }): Promise<any>;
   gisRasterPixelProbe?(request: { source: string; lon: number; lat: number }): Promise<any>;
   gisRasterProcess?(request: any): Promise<any>;
   gisVectorProcess?(request: any): Promise<any>;
@@ -2128,6 +2130,7 @@ export interface DesktopShellBridge {
   };
   readonly dialog: {
     pickOpenFile(title?: string, filters?: string[]): Promise<DesktopPickResult>;
+    pickOpenFiles(title?: string, filters?: string[]): Promise<DesktopPickResult>;
     pickDirectory(title?: string): Promise<DesktopPickResult>;
   };
 }
@@ -2305,6 +2308,13 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       pickOpenFile: async () => ({
         ok: false,
         path: "",
+        error: "Desktop shell bridge is unavailable",
+        code: "GUI003",
+      }),
+      pickOpenFiles: async () => ({
+        ok: false,
+        path: "",
+        paths: [],
         error: "Desktop shell bridge is unavailable",
         code: "GUI003",
       }),

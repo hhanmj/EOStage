@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   ExternalLink,
   Square,
+  CalendarDays,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -41,6 +42,7 @@ import {
   getDataSourceFilterSpec,
 } from "@/lib/dataSourceFilterContract";
 import { openExternalUrl, type AoiPreviewOk, type Bbox } from "@/lib/bridge";
+import type { GacosSentinel1ImportInfo } from "./GacosBatchPreviewPanel";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
 import {
   initialGroupState,
@@ -100,17 +102,18 @@ import {
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
 import {
-  previewAoiFileBytes,
   setWorkingAoiGeojsonFeatures,
   pickDirectory,
   pickOpenFile,
+  pickOpenFiles,
+  isTauriDesktopHost,
   planDemDownloadBbox,
   planLocalDemConversion,
   queryOpenGeodata,
 } from "@/lib/bridge";
 import { explainActionError } from "@/shell/api/errorExplanations";
-import { bboxArrayToBbox, readFileAsBase64 } from "@/shell/api/vectorAoiImport";
-import { importVectorFromHtml5Files } from "@/lib/vectorDropImport";
+import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
 import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
 import {
   sarFilterProfile,
@@ -775,6 +778,8 @@ export interface ManualConditionsPanelProps {
   onWaybackTimelineChange?: (context: WaybackTimelineContext | null) => void;
   waybackPreviewActive?: boolean;
   onWaybackPreviewActiveChange?: (active: boolean) => void;
+  gacosSentinel1ImportInfo?: GacosSentinel1ImportInfo | null;
+  onImportGacosFromSentinel1?: () => void;
 }
 
 function GeeDatasetSelectorSection({
@@ -959,6 +964,8 @@ export function ManualConditionsPanel({
   onWaybackTimelineChange,
   waybackPreviewActive,
   onWaybackPreviewActiveChange,
+  gacosSentinel1ImportInfo,
+  onImportGacosFromSentinel1,
 }: ManualConditionsPanelProps) {
   const { t, locale } = useI18n();
   const [localCollapsed, setLocalCollapsed] = useState<boolean>(false);
@@ -1029,6 +1036,7 @@ export function ManualConditionsPanel({
   const [vectorError, setVectorError] = useState<string | null>(null);
   const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vectorInputRevision, setVectorInputRevision] = useState(0);
   const [toolOptions, setToolOptions] = useState<WorkbenchToolOptionsSnapshot>(() =>
     getWorkbenchToolOptions()
   );
@@ -1590,7 +1598,7 @@ export function ManualConditionsPanel({
         displayName
       );
       if (!result.ok) {
-        setVectorError(explainActionError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"), t("mapWorkbench.conditions.vectorImportFailed")));
+        setVectorError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"));
         return;
       }
       const bbox = bboxArrayToBbox(result.bbox);
@@ -1605,32 +1613,32 @@ export function ManualConditionsPanel({
         result.display_name || displayName
       );
     } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
     } finally {
       setVectorBusy(false);
     }
   };
 
-  const processVectorFile = async (file: File) => {
-    if (!isAcceptedVectorFileName(file.name)) {
+  const processVectorFiles = async (files: readonly File[]) => {
+    if (!files.some((file) => isAcceptedVectorFileName(file.name))) {
       setVectorError(t("mapWorkbench.conditions.unsupportedVector"));
       return;
     }
     setVectorBusy(true);
     setVectorError(null);
     try {
-      const base64Data = await readFileAsBase64(file);
-      const preview = await previewAoiFileBytes(file.name, base64Data);
-      if (!preview.ok) {
-        setVectorError(explainActionError(preview.error || t("mapWorkbench.conditions.vectorPreviewFailed"), t("mapWorkbench.conditions.vectorImportFailed")));
+      const parsed = await previewVectorFromHtml5Files(files);
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
         if (onRequireRuntimeComponents) {
-          const missing = detectMissingComponentsFromError(preview);
+          const missing = detectMissingComponentsFromError(parsed);
           if (missing.length > 0) {
-            onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+            onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFiles(files));
           }
         }
         return;
       }
+      const preview = parsed.preview;
       if (!preview.geojson) {
         setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
         return;
@@ -1644,14 +1652,14 @@ export function ManualConditionsPanel({
             (f) => f.id || (f.properties?.id as string) || String(f.index ?? 0)
           )
         : [];
-      const displayName = vectorAoiDisplayName(file.name) || t("mapWorkbench.conditions.vectorSelectionName");
+      const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
       await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName);
     } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       if (onRequireRuntimeComponents) {
         const missing = detectMissingComponentsFromError(err);
         if (missing.length > 0) {
-          onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+          onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFiles(files));
         }
       }
     } finally {
@@ -1660,10 +1668,69 @@ export function ManualConditionsPanel({
   };
 
   const handleVectorFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files ?? []);
     e.target.value = "";
-    await processVectorFile(file);
+    // Remount after every selection so a failed import or picker cancellation
+    // cannot leave the WebView's native chooser tied to a stale input control.
+    setVectorInputRevision((revision) => revision + 1);
+    if (files.length > 0) await processVectorFiles(files);
+  };
+
+  const importDroppedPaths = async (paths: readonly string[]) => {
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const parsed = await previewVectorFromNativePaths(paths);
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
+        return;
+      }
+      if ((parsed.preview.features?.length ?? 0) > 1) {
+        setPendingVectorPreview(parsed.preview);
+        return;
+      }
+      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: true });
+      if (!imported.ok) {
+        setVectorError(imported.error);
+        return;
+      }
+      setPendingVectorPreview(null);
+      onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
+    } catch (err) {
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+    } finally {
+      setVectorBusy(false);
+    }
+  };
+
+  // Native window drops must work even when the map pane is hidden. Map-level
+  // targets keep higher priority so dropping on the map follows its own flow.
+  useNativeVectorDropTarget({
+    enabled: true,
+    priority: 5,
+    onHoverChange: () => {},
+    onPathsDropped: (paths) => { void importDroppedPaths(paths); },
+  });
+
+  const handleVectorImportClick = async () => {
+    if (!isTauriDesktopHost()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const picked = await pickOpenFiles(t("mapWorkbench.conditions.importVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
+      if (!picked.ok) {
+        setVectorError(vectorImportErrorMessage(picked, t("mapWorkbench.conditions.vectorImportFailed")));
+        return;
+      }
+      if (picked.paths && picked.paths.length > 0) await importDroppedPaths(picked.paths);
+    } catch (err) {
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+    } finally {
+      setVectorBusy(false);
+    }
   };
 
   const handleAoiDrop = async (e: React.DragEvent<HTMLDivElement>) => {
@@ -1671,45 +1738,7 @@ export function ManualConditionsPanel({
     e.stopPropagation();
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    if (files.length === 1 && !/\.shp$/i.test(files[0].name)) {
-      await processVectorFile(files[0]);
-      return;
-    }
-    const droppedFiles = Array.from(files);
-    const runDropImport = async (fileList: readonly File[]) => {
-      setVectorBusy(true);
-      setVectorError(null);
-      try {
-        const imported = await importVectorFromHtml5Files(fileList, { persistWorkingAoi: true });
-        if (!imported.ok) {
-          setVectorError(imported.error);
-          if (onRequireRuntimeComponents) {
-            const missing = detectMissingComponentsFromError(imported);
-            if (missing.length > 0) {
-              onRequireRuntimeComponents(missing, "vector_reproject", () =>
-                runDropImport(droppedFiles),
-              );
-            }
-          }
-          return;
-        }
-        setPendingVectorPreview(null);
-        onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
-      } catch (err) {
-        setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
-        if (onRequireRuntimeComponents) {
-          const missing = detectMissingComponentsFromError(err);
-          if (missing.length > 0) {
-            onRequireRuntimeComponents(missing, "vector_reproject", () =>
-              runDropImport(droppedFiles),
-            );
-          }
-        }
-      } finally {
-        setVectorBusy(false);
-      }
-    };
-    await runDropImport(droppedFiles);
+    await processVectorFiles(Array.from(files));
   };
 
   const handleSelectOrbitSubMode = (mode: "current" | "local") => {
@@ -1780,6 +1809,17 @@ export function ManualConditionsPanel({
           return true;
         }
       }
+      if (activeResourceId === "atmospheric.gacos.ztd.v1") {
+        if (
+          !workingAoi ||
+          gacosAudit.spanStatus === "too_large" ||
+          gacosAudit.spanStatus === "too_small" ||
+          gacosAudit.validDates.length === 0 ||
+          gacosAudit.invalidTokens.length > 0
+        ) {
+          return true;
+        }
+      }
       return validationErrors.length > 0;
     }
     if (scientificMode === "dem") return !workingAoi;
@@ -1792,6 +1832,7 @@ export function ManualConditionsPanel({
     activeResourceId,
     validationErrors.length,
     workingAoi,
+    gacosAudit,
     selectedXyzZooms.length,
     xyzEstimate,
     isWaybackSource,
@@ -1917,7 +1958,7 @@ export function ManualConditionsPanel({
             type="button"
             disabled={vectorBusy}
             aria-busy={vectorBusy}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => { void handleVectorImportClick(); }}
             aria-label={t("mapWorkbench.conditions.importVector")}
             title={t("mapWorkbench.conditions.importVector")}
             className="h-9 w-[30px] shrink-0 rounded-[8px] border border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:opacity-50 inline-flex items-center justify-center transition-colors cursor-pointer"
@@ -1925,9 +1966,11 @@ export function ManualConditionsPanel({
             {showVectorSpinner ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
           </button>
           <input
+            key={vectorInputRevision}
             ref={fileInputRef}
             type="file"
-            accept={AGENT_VECTOR_EXTENSIONS.join(",")}
+            accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
+            multiple
             onChange={handleVectorFileSelect}
             className="hidden"
           />
@@ -3550,6 +3593,36 @@ export function ManualConditionsPanel({
                               {G.batchCapBadge}
                             </span>
                           </div>
+                          {gacosSentinel1ImportInfo &&
+                            gacosSentinel1ImportInfo.dateCount > 0 &&
+                            onImportGacosFromSentinel1 && (
+                              <button
+                                type="button"
+                                data-testid="gacos-import-s1-dates-btn"
+                                disabled={Boolean(gacosSentinel1ImportInfo.importing)}
+                                aria-busy={Boolean(gacosSentinel1ImportInfo.importing)}
+                                onClick={onImportGacosFromSentinel1}
+                                className="w-full h-7 px-2.5 rounded-sp-sm border border-sp-accent/40 bg-sp-accent/10 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 disabled:opacity-60 disabled:cursor-wait inline-flex items-center justify-between gap-1.5 cursor-pointer"
+                              >
+                                <span className="inline-flex items-center gap-1.5 truncate">
+                                  {gacosSentinel1ImportInfo.importing ? (
+                                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                                  ) : (
+                                    <CalendarDays className="w-3.5 h-3.5 shrink-0" />
+                                  )}
+                                  <span className="truncate">
+                                    {G.importFromResultsBtn
+                                      .replace("{source}", gacosSentinel1ImportInfo.sourceLabel)
+                                      .replace("{count}", String(gacosSentinel1ImportInfo.dateCount))}
+                                  </span>
+                                </span>
+                                {gacosSentinel1ImportInfo.usedCheckedOnly && (
+                                  <span className="text-xs opacity-80 shrink-0 whitespace-nowrap">
+                                    {G.importFromResultsCheckedHint}
+                                  </span>
+                                )}
+                              </button>
+                            )}
                           <div className="flex items-center gap-1.5">
                             <input
                               type="date"
@@ -6066,7 +6139,11 @@ export function ManualConditionsPanel({
         open={Boolean(pendingVectorPreview)}
         preview={pendingVectorPreview}
         busy={vectorBusy}
-        onCancel={() => setPendingVectorPreview(null)}
+        onCancel={() => {
+          setPendingVectorPreview(null);
+          setVectorBusy(false);
+          setVectorInputRevision((revision) => revision + 1);
+        }}
         onConfirm={async ({ featureIds, displayField, displayName }) => {
           if (pendingVectorPreview) {
             await finalizeVectorFeatures(pendingVectorPreview, featureIds, displayField, displayName);

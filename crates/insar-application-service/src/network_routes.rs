@@ -760,6 +760,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn task_overview_flushes_pending_network_policy_without_business_operation() {
+        let dir =
+            std::env::temp_dir().join(format!("w1-overview-network-apply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(dir.join("store.sqlite3")),
+        );
+        service
+            .save_network_settings(&ApplicationNetworkSettings {
+                proxy_enabled: true,
+                proxy_url: "http://127.0.0.1:7890".to_owned(),
+                ..ApplicationNetworkSettings::default()
+            })
+            .unwrap();
+        let _dispatcher = service.dispatcher_handle().unwrap();
+        let gate = service.catalogue_policy_gate.lock().unwrap();
+        service
+            .save_network_settings(&ApplicationNetworkSettings {
+                proxy_enabled: true,
+                proxy_url: "http://127.0.0.1:7897".to_owned(),
+                ..ApplicationNetworkSettings::default()
+            })
+            .unwrap();
+        assert!(
+            service.network_apply.requested.load(Ordering::Acquire)
+                > service.network_apply.applied.load(Ordering::Acquire)
+        );
+        drop(gate);
+
+        service.task_overview().unwrap();
+        assert!(
+            service.network_apply.requested.load(Ordering::Acquire)
+                <= service.network_apply.applied.load(Ordering::Acquire)
+        );
+        let _dispatcher = service.dispatcher_handle().unwrap();
+        assert_eq!(
+            service.cdse_session_runtime().unwrap().network_policy,
+            ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn runtime(
         status: insar_core::TaskLifecycleStatus,
         active: &[&str],

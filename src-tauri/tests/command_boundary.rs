@@ -4,6 +4,21 @@
 // dual-runtime command surface.
 include!("single_host_boundary.rs");
 
+#[test]
+fn vector_aoi_import_command_and_native_window_drop_are_registered() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid Tauri config");
+    for command in ["application_aoi_import", "application_aoi_normalize"] {
+        assert!(commands.contains(&format!("pub fn {command}")));
+        assert!(shell.contains(&format!("commands::{command}")));
+    }
+    assert_eq!(config["app"]["windows"][0]["dragDropEnabled"], true);
+    assert!(shell.contains("tauri::WindowEvent::DragDrop"));
+    assert!(shell.contains("\"workbench:file-drop\""));
+}
+
 fn nearest_tauri_command_attribute<'a>(source: &'a str, command: &str) -> &'a str {
     let function = format!("pub fn {command}");
     let async_function = format!("pub async fn {command}");
@@ -143,6 +158,20 @@ fn sar_download_policy_commands_are_typed_and_registered() {
         assert!(shell.contains(&format!("commands::{command}")));
     }
     assert!(commands.contains("settings: SarDownloadPolicySettings"));
+}
+
+#[test]
+fn explicit_agent_workbench_batch_import_is_typed_and_registered() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    assert!(commands.contains("pub async fn agent_import_workbench_batch"));
+    assert!(commands.contains("session_import_workbench_batch(&session_id, request)"));
+    assert!(commands.contains("request: crate::agent::AgentImportWorkbenchBatchRequest"));
+    assert!(shell.contains("commands::agent_import_workbench_batch"));
+    assert_eq!(
+        nearest_tauri_command_attribute(commands, "agent_import_workbench_batch"),
+        "#[tauri::command]"
+    );
 }
 
 #[test]

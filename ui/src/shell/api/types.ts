@@ -29,6 +29,7 @@ import type {
   TaskPauseReason as GeneratedTaskPauseReason,
   OrbitRecheckInfo as GeneratedOrbitRecheckInfo,
   DownloadFailure as GeneratedDownloadFailure,
+  TaskOverviewOperation as GeneratedTaskOverviewOperation,
 } from "../../lib/generated/v3-contracts.ts";
 import type { AccountSessionStatus as BridgeAccountSessionStatus } from "../../lib/accountSessions.ts";
 
@@ -187,6 +188,10 @@ export interface StoreTaskSummary {
   transferred_bytes: number;
   total_bytes: number | null;
   source_total_bytes?: number | null;
+  /** Actual HTTP body bytes observed by the native transfer engine. */
+  network_bytes_received?: number | null;
+  /** Frozen operation metadata; absent on older task-overview payloads. */
+  operation?: GeneratedTaskOverviewOperation | null;
   bytes_per_second?: number;
   transfer_active_millis?: number;
   failure?: TaskFailureSummary | null;
@@ -365,6 +370,12 @@ export interface ApplicationTask {
   done_bytes: number;
   total_bytes?: number | null;
   source_total_bytes?: number | null;
+  /** Actual network body bytes, never the final cropped-raster size. */
+  network_bytes_received?: number | null;
+  /** Frozen source-provider code used for the truthful data-channel badge. */
+  data_channel?: string;
+  /** Frozen task AOI bounds in WGS84 [west, south, east, north]. */
+  bbox?: [number, number, number, number] | null;
   /**
    * false：字节字段不是后端上报值。归档历史摘要的字节字段由后端写死为 0 / null
    * （core_restore.rs history_summary_from_sql），只在 history_page 条目上设置；队列条目不设。
