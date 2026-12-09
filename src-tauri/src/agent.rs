@@ -10730,8 +10730,8 @@ data: [DONE]
         let insar_textbook_files = embedded_builtin_skill_files("sar-insar-textbook");
         assert_eq!(
             insar_textbook_files.len(),
-            7,
-            "expected SKILL.md + 6 reference guides in sar-insar-textbook, got {}",
+            8,
+            "expected SKILL.md + 7 reference guides in sar-insar-textbook, got {}",
             insar_textbook_files.len()
         );
         for (sid, rel_files) in [
@@ -10757,6 +10757,33 @@ data: [DONE]
                 );
             }
         }
+
+        let asf_burst_compat = read_embedded_builtin_skill_file(
+            "sar-insar-textbook",
+            "references/asf-burst-safe-compatibility.md",
+        )
+        .expect("embedded ASF burst compatibility reference present");
+        for keyword in ["burst2safe", "numberOfSamples", "sliceList", "local2safe"] {
+            assert!(
+                asf_burst_compat.contains(keyword),
+                "ASF burst compatibility reference missing {keyword}"
+            );
+        }
+        let asf_burst_served = execute_skill_read(
+            None,
+            &json!({
+                "skill_id": "sar-insar-textbook",
+                "file_path": "references/asf-burst-safe-compatibility.md"
+            }),
+        );
+        assert_eq!(asf_burst_served["ok"], true, "{asf_burst_served}");
+        let asf_burst_content = asf_burst_served["content"].as_str().unwrap_or_default();
+        assert!(!asf_burst_content.trim().is_empty());
+        assert_ne!(
+            insar_agent::outbound::nested_value(&json!(asf_burst_content)),
+            json!("[local]"),
+            "nested_value collapsed served ASF burst compatibility reference to [local]"
+        );
 
         let core_rule_probe =
             execute_skill_read(None, &json!({ "skill_id": "builtin-insar-copilot-core" }));

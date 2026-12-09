@@ -1073,9 +1073,9 @@
       "badge": "内置",
       "author": "EOStage",
       "license": "Apache-2.0",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "slashCommand": "/sar-insar-textbook",
-      "shortDescriptionZh": "SAR 成像几何、D-InSAR 解缠、MintPy/SNAPHU 防呆排错、官方干涉与形变产品选型边界（LiCSAR/ARIA/OPERA/EGMS/HyP3）及高纬 DEM/轨道/大气改正 6 篇规程。",
+      "shortDescriptionZh": "SAR 成像几何、D-InSAR 解缠、MintPy/SNAPHU 防呆排错、官方干涉与形变产品选型边界（LiCSAR/ARIA/OPERA/EGMS/HyP3）及高纬 DEM/轨道/大气改正 7 篇规程。",
       "overviewZh": "系统覆盖雷达斜距成像畸变、双轨 E-W/Vertical 分解与 LOS 物理语义、干涉相位五分量、SNAPHU/MCF 二维解缠与 MintPy 源码级静态陷阱/报错诊断、COMET-LiCSAR/ARIA GUNW/OPERA DISP-S1/EGMS L2A-L3/ASF HyP3 产品阶段边界、SRTM 60°N–56°S 高纬 DEM 替代选型，以及 AUX_POEORB/GACOS/ERA5 误差分离。",
       "sharedComponents": [
         "native-gis-runtime"
@@ -1086,13 +1086,18 @@
         "对比研究区升轨和降轨 Sentinel-1 SLC 成像几何，判断是否会发生叠掩失相干",
         "配置 MintPy SBAS 反演前如何通过三角闭合相位判断土壤湿度导致的漂移误差？"
       ],
-      "fileCount": 7,
-      "totalBytes": 21167,
+      "fileCount": 8,
+      "totalBytes": 29241,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 5487,
+          "sizeBytes": 6317,
           "kind": "skill_md"
+        },
+        {
+          "path": "references/asf-burst-safe-compatibility.md",
+          "sizeBytes": 6702,
+          "kind": "reference"
         },
         {
           "path": "references/atmospheric-orbit-error-mitigation.md",
@@ -1106,7 +1111,7 @@
         },
         {
           "path": "references/insar-products-selection-boundaries.md",
-          "sizeBytes": 3550,
+          "sizeBytes": 4092,
           "kind": "reference"
         },
         {
@@ -1825,14 +1830,14 @@
       "totalBytes": 6444,
       "files": [
         {
-          "path": "references/check-capability-prerequisites.md",
-          "sizeBytes": 1223,
-          "kind": "reference"
-        },
-        {
           "path": "SKILL.md",
           "sizeBytes": 5221,
           "kind": "skill_md"
+        },
+        {
+          "path": "references/check-capability-prerequisites.md",
+          "sizeBytes": 1223,
+          "kind": "reference"
         }
       ]
     },

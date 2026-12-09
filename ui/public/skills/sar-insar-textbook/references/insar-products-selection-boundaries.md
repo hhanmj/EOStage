@@ -1,6 +1,6 @@
 # InSAR Derived Products vs. On-Demand Processing Selection Boundaries
 
-Distilled from upstream community engineering benchmarks (`guaaaxy/InSAR-OpenSource`, `CC0-1.0`). Use this guide whenever advising on official InSAR / ground-motion products vs. raw SLC interferometric workflows or selecting auxiliary DEMs.
+Use this guide whenever advising on official InSAR / ground-motion products vs. raw SLC interferometric workflows or selecting auxiliary DEMs.
 
 ## 1. Raw Stacks & On-Demand Interferograms vs. Pre-Inverted Displacement Products
 
@@ -14,6 +14,10 @@ Do **not** treat all open InSAR catalog datasets as interchangeable inputs for S
 | **ARIA S1 GUNW** | Permanent archived NetCDF4 unwrapped interferograms (`S1-GUNW-*.nc`) | Global curated tracks | Mind mixed layer resolutions: primary unwrapped/coherence layers (~90 m) vs. ionosphere (~1 km), solid Earth tides ($0.1^\circ$), and HRRR troposphere ($0.05^\circ$). |
 | **OPERA DISP-S1** | **Level-3 pre-inverted LOS displacement time series** (`OPERA_L3_DISP-S1_*.h5` / `.nc` / Zarr) | North America & surroundings, 30 m | **Already inverted** line-of-sight (LOS) surface displacement time series. Do **not** re-run SBAS time-series inversion on DISP-S1. |
 | **EGMS** (European Ground Motion Service) | Annual pan-European PSI/DS displacement (`EGMS_L2a_*`, `EGMS_L2b_*`, `EGMS_L3_*`) | Europe, annual updates | **L2A Basic** is valid **only relative to its local processing unit** — never mosaic or compare L2A values across separate units/regions. Use GNSS-calibrated **L2B Calibrated** for cross-region comparison; use **L3 Ortho** (100 m, `EPSG:3035`) directly when pre-decomposed **vertical + east-west** horizontal components are needed. |
+
+### 1.1 ASF Burst to SAFE Local-Processor Boundary
+
+ASF `SLC-BURST` downloads are `primary` GeoTIFF plus `metadata` XML dual assets, not standard ESA SAFE directories. ISCE2, GAMMA, GMTSAR, and SNAP require conversion to SAFE before local processing, and their annotation requirements differ; apply `references/asf-burst-safe-compatibility.md` before conversion, especially its three-way range-width check and non-destructive `local2safe` invocation. Users who want ready-to-invert interferograms or MintPy time series should use ASF HyP3 Cloud (`INSAR_ISCE_BURST` / `INSAR_ISCE_MULTI_BURST`) rather than maintain a local processor stack.
 
 ## 2. High-Latitude & Epoch Auxiliary DEM Boundaries
 
