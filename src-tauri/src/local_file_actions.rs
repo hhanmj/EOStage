@@ -351,7 +351,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
             // Root can read mode-000 files; the mapper regression above still
             // covers the platform error without making the test root-dependent.
-            if !std::fs::read(&file).is_ok() {
+            if std::fs::read(&file).is_err() {
                 assert_eq!(
                     read_local_file_preview(&file).unwrap_err(),
                     "V3_LOCAL_FILE_PREVIEW_DENIED"

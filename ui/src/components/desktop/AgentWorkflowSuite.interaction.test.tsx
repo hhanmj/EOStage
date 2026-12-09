@@ -33,7 +33,7 @@ test.afterEach(() => {
   setWorkStepsPrefs({
     stepDetailMode: "concise",
     collapseTiming: "completion",
-    foldedReplies: "all",
+    foldedReplies: "final_only",
   });
 });
 

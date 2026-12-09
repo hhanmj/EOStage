@@ -1,4 +1,7 @@
 import { formatByteSize } from "@/lib/formatByteSize";
+import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
+import { metersPerPixel, resolveMetricScale } from "@/lib/mapScale";
+import { uniqueAttributionLinks } from "@/lib/mapAttribution";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
 import { defaultMapFitReporter } from "@/shell/api/mapFitReporter";
 import {
@@ -34,7 +37,6 @@ import {
 import {
   AlertTriangle,
   ArrowUpRight,
-  Check,
   ChevronDown,
   Eye,
   EyeOff,
@@ -83,7 +85,15 @@ import {
   isEnabledMapProvider,
   type MapProviderKey,
 } from "@/lib/mapProviders";
-import { getGeeLayerStoreSnapshot, subscribeGeeLayerStore } from "@/lib/geeCloudSuiteClient";
+import {
+  clearUnpinnedGeeMapLayers,
+  getGeeLayerStoreSnapshot,
+  removeGeeMapLayer,
+  setGeeSwipeState,
+  subscribeGeeLayerStore,
+  updateGeeMapLayer,
+  zoomToGeeBbox,
+} from "@/lib/geeCloudSuiteClient";
 import {
   MAP_ANNOTATION_PROVIDERS,
   type MapAnnotationProviderKey,
@@ -138,6 +148,32 @@ import {
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import {
+  isOpticalScene,
+  MAP_ASC_COLOR,
+  MAP_DESC_COLOR,
+  MAP_GENERAL_FOOTPRINT_COLOR,
+  orbitDirectionColor,
+  sceneFootprintColor,
+} from "@/lib/sceneFootprintColor";
+import { GisLayerManagerPanel } from "@/components/map/GisLayerManagerPanel";
+import {
+  getMapLayerStoreSnapshot,
+  isLayerEffectivelyVisible,
+  selectRenderableLayersBottomUp,
+  selectWorkspaceState,
+  setLayerVisibility,
+  subscribeMapLayerStore,
+  syncDerivedMapLayers,
+  type DerivedMapLayerInput,
+  type MapLayerGroup,
+  type MapLayerRecord,
+  type MapWorkspaceId,
+  nextFocusSequence,
+} from "@/lib/mapLayerStore";
+
+export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
 
 export type { MapSwipeLayerSpec };
 
@@ -152,6 +188,110 @@ export interface GeodataRasterOverlaySpec {
   bbox?: Bbox | null;
   attribution?: string;
   maxZoom?: number;
+}
+
+function GeoJsonOverlay({
+  id,
+  geojson,
+  opacity,
+  paneName,
+}: {
+  id: string;
+  geojson: unknown;
+  opacity: number;
+  paneName: string;
+}) {
+  const map = useMap();
+  useEffect(() => {
+    if (!map || !geojson) return;
+    const L = ((LeafletNs as any).default ?? LeafletNs) as any;
+    const layer = L.geoJson(geojson, {
+      pane: paneName,
+      style: { opacity, fillOpacity: opacity * 0.5 },
+    });
+    layer.addTo(map);
+    return () => {
+      map.removeLayer(layer);
+    };
+  }, [map, geojson, opacity, paneName, id]);
+  return null;
+}
+
+/**
+ * Declarative external overlays (e.g. InSAR LOS velocity): rasters render as
+ * image/tile overlays, vectors as GeoJSON — both honoring store visibility,
+ * opacity and z-order in the live 2D renderer.
+ */
+function GisExternalOverlayLayers({
+  overlays,
+  paneZIndex,
+}: {
+  overlays: readonly MapLayerRecord[];
+  paneZIndex: (layerId: string, fallback: number) => number | undefined;
+}) {
+  return (
+    <>
+      {overlays.map((layer) => {
+        if (layer.kind === "external_vector") {
+          if (!layer.source.geojson) return null;
+          return (
+            <Pane
+              key={`gis-external-vector:${layer.id}`}
+              name={`gis-external-vector:${layer.id}`}
+              style={{
+                zIndex: paneZIndex(layer.id, MAP_PREVIEW_PANE_Z_INDEX + 8),
+              }}
+            >
+              <GeoJsonOverlay
+                id={layer.id}
+                geojson={layer.source.geojson}
+                opacity={layer.opacity}
+                paneName={`gis-external-vector:${layer.id}`}
+              />
+            </Pane>
+          );
+        }
+        if (!layer.source.bbox) return null;
+        const projectedBbox = isValidBbox(layer.source.bbox)
+          ? projectBboxForMapProvider(layer.source.bbox, "EPSG:4326")
+          : null;
+        if (!isValidBbox(projectedBbox)) return null;
+        return (
+          <Pane
+            key={`gis-external-raster:${layer.id}`}
+            name={`gis-external-raster:${layer.id}`}
+            style={{
+              zIndex: paneZIndex(layer.id, MAP_PREVIEW_PANE_Z_INDEX + 7),
+            }}
+          >
+            {layer.source.tileUrlTemplate ? (
+              <TileLayer
+                key={`external-tile:${layer.id}`}
+                pane={`gis-external-raster:${layer.id}`}
+                url={layer.source.tileUrlTemplate}
+                bounds={boundsFromBbox(projectedBbox)}
+                maxZoom={layer.source.maxZoom ?? 21}
+                opacity={layer.opacity}
+                updateWhenIdle
+                updateWhenZooming={false}
+                detectRetina={false}
+              />
+            ) : null}
+            {layer.source.imageUrl ? (
+              <ImageOverlay
+                key={`external-img:${layer.id}`}
+                pane={`gis-external-raster:${layer.id}`}
+                url={layer.source.imageUrl}
+                bounds={boundsFromBbox(projectedBbox)}
+                opacity={layer.opacity}
+                interactive={false}
+              />
+            ) : null}
+          </Pane>
+        );
+      })}
+    </>
+  );
 }
 
 function LocalPmTilesLeafletLayer({
@@ -585,11 +725,15 @@ const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Record<
   terrainAnnotation: "terrain",
 };
 
-const DEFAULT_ANNOTATION_PREFERENCE: AnnotationOverlayPreference = {
-  image: true,
-  vector: false,
-  terrain: false,
-};
+const PLACE_LABEL_OPTIONS: ReadonlyArray<{
+  mode: PlaceLabelMode;
+  labelKey: "panels.map.placeLabelsOff" | "panels.map.placeLabelsImage" | "panels.map.placeLabelsVector" | "panels.map.placeLabelsTerrain";
+}> = [
+  { mode: "off", labelKey: "panels.map.placeLabelsOff" },
+  { mode: "image", labelKey: "panels.map.placeLabelsImage" },
+  { mode: "vector", labelKey: "panels.map.placeLabelsVector" },
+  { mode: "terrain", labelKey: "panels.map.placeLabelsTerrain" },
+];
 
 const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Record<MapProviderKey, string> = {
   osm: "osm",
@@ -806,17 +950,6 @@ function polarizationLabel(value: string | null | undefined, missing = "-"): str
     SH: "HH",
   };
   return labels[upper] ? `${labels[upper]} (${upper})` : upper || missing;
-}
-
-export const MAP_ASC_COLOR = "#2563eb";
-export const MAP_DESC_COLOR = "#f97316";
-export const MAP_GENERAL_FOOTPRINT_COLOR = "#22d3ee";
-
-function orbitDirectionColor(value: string | null | undefined): string {
-  const upper = (value || "").toUpperCase();
-  if (upper === "ASCENDING" || upper === "A") return MAP_ASC_COLOR;
-  if (upper === "DESCENDING" || upper === "D") return MAP_DESC_COLOR;
-  return MAP_GENERAL_FOOTPRINT_COLOR;
 }
 
 function unionBbox(boxes: (Bbox | null | undefined)[]): Bbox | null {
@@ -1051,28 +1184,6 @@ function kmlDocument(name: string, bbox: Bbox, polygons: string[]): string {
   ].join("\n");
 }
 
-function isOpticalScene(scene: SceneRow): boolean {
-  const dataset = String(scene.dataset ?? "").trim().toLowerCase();
-  const provider = String(scene.provider ?? "").trim().toLowerCase();
-  const productType = String(scene.product_type ?? "").trim().toUpperCase();
-  const family = String(scene.product_family ?? "").trim().toLowerCase();
-  const platform = String(scene.platform ?? "").trim().toLowerCase();
-  const nativeLogical = String(
-    (scene.native_metadata as Record<string, unknown> | undefined)?.logical_dataset ?? "",
-  ).trim().toLowerCase();
-  return dataset.startsWith("optical.")
-    || nativeLogical.startsWith("optical.")
-    || family.startsWith("optical")
-    || /(^|[^a-z])(hls|landsat|sentinel-2|modis)([^a-z]|$)/.test(dataset)
-    || /^(landsat|sentinel-2|hls)/.test(platform)
-    || platform === "terra" || platform === "aqua"
-    || provider === "copernicus.dataspace.odata"
-    || provider === "element84.earth-search"
-    || provider === "usgs.eros.m2m"
-    || (provider === "microsoft.planetary-computer"
-      && (dataset.includes("landsat") || dataset.includes("sentinel-2") || productType.startsWith("S2MSI")));
-}
-
 function sceneDownloadEntryLabel(scene: SceneRow): string {
   if (scene.has_url && scene.download_url?.trim()) return translateNow("panels.map.downloadEntryFrozen");
   const provider = String(scene.provider ?? "").trim().toLowerCase();
@@ -1215,6 +1326,8 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
   selected,
   hovered = false,
   drawActive,
+  opacityScale = 1,
+  paneName,
   onSceneSelect,
   onTooltipShow,
   onTooltipHide,
@@ -1225,6 +1338,9 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
   selected: boolean;
   hovered?: boolean;
   drawActive: boolean;
+  opacityScale?: number;
+  /** Optional dedicated Leaflet pane so the unified layer store controls z-order. */
+  paneName?: string;
   onSceneSelect: (sceneId: string) => void;
   onTooltipShow: (
     scene: SceneRow,
@@ -1234,9 +1350,7 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
   ) => void;
   onTooltipHide: () => void;
 }) {
-  const footprintColor = isOpticalScene(scene)
-    ? "#8b5cf6"
-    : orbitDirectionColor(scene.orbit_direction);
+  const footprintColor = sceneFootprintColor(scene);
   return (
     <SceneFootprintLayer
       scene={scene}
@@ -1250,24 +1364,27 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
         const isGeneralFootprint =
           !isOpticalScene(scene) && footprintColor === MAP_GENERAL_FOOTPRINT_COLOR;
         const options = {
+          pane: paneName,
           color: footprintColor,
           weight: partSelected ? 4.8 : isHovered ? 3.2 : isGeneralFootprint ? 2.2 : 1.8,
-          opacity: partSelected ? 1 : isHovered ? 0.95 : isGeneralFootprint ? 0.92 : 0.82,
+          opacity: (partSelected ? 1 : isHovered ? 0.95 : isGeneralFootprint ? 0.92 : 0.82) * opacityScale,
           fillColor: footprintColor,
-          fillOpacity: isGeneralFootprint ? (partSelected || isHovered ? 0.14 : 0.08) : 0,
+          fillOpacity: (isGeneralFootprint ? (partSelected || isHovered ? 0.14 : 0.08) : 0) * opacityScale,
           className: cn(className, isHovered && "scene-footprint--hovered"),
         };
         const haloOptions = {
+          pane: paneName,
           color: "#ffffff",
           weight: 9,
-          opacity: 0.92,
+          opacity: 0.92 * opacityScale,
           fillOpacity: 0,
           className: "scene-footprint scene-footprint--selected",
         };
         const hoverHaloOptions = {
+          pane: paneName,
           color: "#fde047",
           weight: 7,
-          opacity: 0.9,
+          opacity: 0.9 * opacityScale,
           fillOpacity: 0,
           className: "scene-footprint scene-footprint--hover-halo",
         };
@@ -1431,7 +1548,7 @@ function FitToData({
   const prevAoiKeyRef = useRef<string | null>(null);
   const isFirstAoiRenderRef = useRef<boolean>(true);
   const hasInitialFitRef = useRef<boolean>(false);
-  const lastFocusNonceRef = useRef<number | null>(null);
+  const lastFocusRequestRef = useRef<{ bbox: Bbox; nonce: number } | null>(null);
 
   useEffect(() => {
     if (hasInitialFitRef.current && lockViewportOnSceneChange) {
@@ -1484,8 +1601,8 @@ function FitToData({
   }, [aoiFocusBbox, map]);
 
   useEffect(() => {
-    if (!focusBoundsRequest || focusBoundsRequest.nonce === lastFocusNonceRef.current) return;
-    lastFocusNonceRef.current = focusBoundsRequest.nonce;
+    if (!focusBoundsRequest || focusBoundsRequest === lastFocusRequestRef.current) return;
+    lastFocusRequestRef.current = focusBoundsRequest;
     map.fitBounds(boundsFromBbox(focusBoundsRequest.bbox), {
       padding: [36, 36],
       maxZoom: 13,
@@ -1519,46 +1636,16 @@ function MapApiBridge({ onReady }: { onReady: (map: LeafletMap | null) => void }
   return null;
 }
 
-function ResizeMapWithContainer() {
+function ResizeMapWithContainer({ suspended = false }: { suspended?: boolean }) {
   const map = useMap();
-
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return;
-    const container = map.getContainer();
-    const schedule =
-      typeof window.requestAnimationFrame === "function"
-        ? window.requestAnimationFrame.bind(window)
-        : (cb: FrameRequestCallback) => window.setTimeout(() => cb(Date.now()), 0);
-    const cancel =
-      typeof window.cancelAnimationFrame === "function"
-        ? window.cancelAnimationFrame.bind(window)
-        : (handle: number) => window.clearTimeout(handle);
-    let frame = 0;
-    const syncInvalidate = () => {
-      map.invalidateSize({ animate: false, pan: true });
-      const rect = container.getBoundingClientRect();
-      markUiSmoke("map_width", Math.round(rect.width));
-      markUiSmoke("map_height", Math.round(rect.height));
-      markUiSmoke("map_resized", true);
-    };
-    const invalidate = () => {
-      syncInvalidate();
-      cancel(frame);
-      frame = schedule(() => {
-        syncInvalidate();
-      });
-    };
-    const observer = new ResizeObserver(invalidate);
-    observer.observe(container);
-    window.addEventListener("resize", invalidate);
-    invalidate();
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", invalidate);
-      cancel(frame);
-    };
+  const invalidate = useCallback(() => {
+    map.invalidateSize({ animate: false, pan: true });
+    const rect = map.getContainer().getBoundingClientRect();
+    markUiSmoke("map_width", Math.round(rect.width));
+    markUiSmoke("map_height", Math.round(rect.height));
+    markUiSmoke("map_resized", true);
   }, [map]);
-
+  useDeferredMapResize(map, invalidate, suspended);
   return null;
 }
 
@@ -2576,10 +2663,12 @@ function MapProviderStatusOverlay({
   status,
   chrome = "default",
   declutter = false,
+  embedded = false,
 }: {
   status: MapRuntimeStatus;
   chrome?: "default" | "panel";
   declutter?: boolean;
+  embedded?: boolean;
 }) {
   const { t } = useI18n();
   // 底图加载完成后立即自动隐藏；异常状态照常醒目提示
@@ -2598,16 +2687,20 @@ function MapProviderStatusOverlay({
     <div
       data-map-status={status}
       className={cn(
-        "absolute left-3 z-[520] max-w-[min(28rem,calc(100%-1.5rem))] rounded-sp-sm border border-sp-line/80 bg-sp-surface/85 backdrop-blur-md px-2 py-1 text-[11px] shadow-overlay select-none transition-opacity",
+        embedded
+          ? "flex max-w-[min(28rem,calc(100vw-1.5rem))] items-center gap-1.5 rounded-sp-sm border border-sp-line/80 bg-sp-surface/85 px-2 py-1 text-[11px] shadow-overlay select-none backdrop-blur-md"
+          : cn(
+              "absolute left-3 z-[520] max-w-[min(28rem,calc(100%-1.5rem))] rounded-sp-sm border border-sp-line/80 bg-sp-surface/85 backdrop-blur-md px-2 py-1 text-[11px] shadow-overlay select-none transition-opacity",
+              declutter || chrome === "panel" ? "bottom-11" : "",
+            ),
         blocked
           ? "pointer-events-auto text-sp-text"
           : "pointer-events-none text-sp-text-secondary",
-        declutter || chrome === "panel" ? "bottom-11" : "",
       )}
       style={
-        declutter || chrome === "panel"
-          ? undefined
-          : { bottom: "max(3.25rem, calc(env(safe-area-inset-bottom) + 3.25rem))" }
+        !embedded && !(declutter || chrome === "panel")
+          ? { bottom: "max(3.25rem, calc(env(safe-area-inset-bottom) + 3.25rem))" }
+          : undefined
       }
       role={blocked ? "alert" : "status"}
       aria-live="polite"
@@ -2622,6 +2715,55 @@ function MapProviderStatusOverlay({
       </div>
     </div>
   );
+}
+
+function MetricScaleBar({ resolution }: { resolution: number }) {
+  const scale = resolveMetricScale(resolution);
+  return (
+    <div
+      data-testid="map-scale-bar"
+      aria-label={`比例尺 ${scale.label}`}
+      className={cn(
+        MAP_CHIP_BASE_CLASS,
+        "pointer-events-none flex shrink-0 select-none flex-col items-center justify-center gap-0.5 px-2 text-[10px] leading-none font-medium tabular-nums text-sp-text backdrop-blur-md",
+      )}
+    >
+      <span className="whitespace-nowrap text-sp-text">{scale.label}</span>
+      <span className="block border-x border-b border-sp-text" style={{ width: `${scale.widthPx}px`, height: 4 }} />
+    </div>
+  );
+}
+
+function LeafletMetricScaleBar({ onResolutionChange }: { onResolutionChange?: (resolution: number) => void }) {
+  const map = useMap();
+  const readResolution = useCallback(() => {
+    if (typeof map.getCenter !== "function" || typeof map.getZoom !== "function") return 0;
+    const center = map.getCenter();
+    return metersPerPixel(center.lat, map.getZoom());
+  }, [map]);
+  useEffect(() => {
+    const update = () => {
+      const next = readResolution();
+      if (next > 0) onResolutionChange?.(next);
+    };
+    if (typeof map.on !== "function") {
+      update();
+      return;
+    }
+    map.on("move zoom moveend zoomend resize", update);
+    update();
+    return () => {
+      if (typeof map.off === "function") map.off("move zoom moveend zoomend resize", update);
+    };
+  }, [map, readResolution, onResolutionChange]);
+  return null;
+}
+
+function GlobeMetricScaleBar({ status }: { status: GlobeMapStatus }) {
+  const resolution = typeof status.resolution === "number" && Number.isFinite(status.resolution) && status.resolution > 0
+    ? status.resolution
+    : metersPerPixel(status.center[1], status.zoom, 512);
+  return <MetricScaleBar resolution={resolution} />;
 }
 
 function UiSmokeMapChecks({ aoiOverlayRendered }: { aoiOverlayRendered: boolean }) {
@@ -2756,10 +2898,43 @@ export interface WorkbenchMapProps {
   /** Runtime injection keeps the WebGL boundary replaceable in interaction tests. */
   globeRuntimeLoader?: () => Promise<GlobeRuntime>;
   globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
-  /** Enable the pure basemap view switch only on the main manual map workbench. */
+  /** Enable the 2D/3D globe view switch on workbenches that support 3D mode. */
   globeToggleEnabled?: boolean;
+  /** Controlled 2D/3D globe mode (falls back to internal state when omitted). */
+  globeMode?: boolean;
+  onGlobeModeChange?: (enabled: boolean) => void;
+  /** Controlled 3D terrain toggle (falls back to internal state when omitted). */
+  terrainEnabled?: boolean;
+  onTerrainEnabledChange?: (enabled: boolean) => void;
+  /** Controlled Tianditu place-label mode (falls back to internal state when omitted). */
+  placeLabelMode?: PlaceLabelMode;
+  onPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  /** Override top offset class for the declutter same-frame stack popover (e.g. top-14 to clear Agent top toggle bar). */
+  stackPopoverTopClass?: string;
+  /** Suppresses framebuffer resizing while a splitter or sidebar is moving. */
+  resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
+  /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
+  mapWorkspaceId?: MapWorkspaceId;
+  /** Invoked when the layer manager toggles a synced Agent layer's visibility. */
+  onToggleAgentLayer?: (agentLayerId: string) => void;
+  /** Invoked when the layer manager removes a synced Agent layer. */
+  onRemoveAgentLayer?: (agentLayerId: string) => void;
+  /** Invoked when the layer manager clears unpinned pinned quicklook previews. */
+  onClearPinnedPreviews?: () => void;
+  onRemovePinnedPreview?: (sceneId: string) => void;
+  /** Invoked when the layer manager clears the DEM / geodata raster overlay. */
+  onClearGeodataOverlay?: () => void;
+}
+
+/** Newer Zoom-to-Layer request always wins, whether it came from the panel, the parent or the store. */
+export function resolveEffectiveFocusRequest(
+  requests: { bbox: Bbox; nonce: number }[],
+): { bbox: Bbox; nonce: number } | null {
+  if (requests.length === 0) return null;
+  return requests.reduce((best, candidate) =>
+    candidate.nonce >= best.nonce ? candidate : best);
 }
 
 function WorkbenchMapComponent({
@@ -2835,7 +3010,21 @@ function WorkbenchMapComponent({
   globeRuntimeLoader,
   globeImageLoader,
   globeToggleEnabled = false,
+  globeMode: globeModeProp,
+  onGlobeModeChange,
+  terrainEnabled: terrainEnabledProp,
+  onTerrainEnabledChange,
+  placeLabelMode: placeLabelModeProp,
+  onPlaceLabelModeChange,
+  stackPopoverTopClass = "top-2",
+  resizeSuspended = false,
   extraFootprintLayers = [],
+  mapWorkspaceId = "manual",
+  onToggleAgentLayer,
+  onRemoveAgentLayer,
+  onClearPinnedPreviews,
+  onRemovePinnedPreview,
+  onClearGeodataOverlay,
 }: WorkbenchMapProps) {
   const { t, locale } = useI18n();
   const smokeMode = isUiSmokeMode();
@@ -3037,13 +3226,34 @@ function WorkbenchMapComponent({
     : requestedLayerKey;
   const layer = MAP_LAYERS[effectiveLayerKey];
   const providerCrs = layer.crs;
-  const [annotationPreference, setAnnotationPreference] = useState<AnnotationOverlayPreference>(
-    DEFAULT_ANNOTATION_PREFERENCE,
+  const [uncontrolledPlaceLabelMode, setUncontrolledPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const placeLabelMode = placeLabelModeProp ?? uncontrolledPlaceLabelMode;
+  const setPlaceLabelMode = useCallback(
+    (next: PlaceLabelMode) => {
+      if (placeLabelModeProp === undefined) setUncontrolledPlaceLabelMode(next);
+      onPlaceLabelModeChange?.(next);
+    },
+    [placeLabelModeProp, onPlaceLabelModeChange],
   );
-  const effectiveAnnotations = effectiveAnnotationOverlays(
-    annotationPreference,
-    effectiveLayerKey === "googleHybrid",
+  const annotationPreference = useMemo<AnnotationOverlayPreference>(
+    () => ({
+      image: placeLabelMode === "image",
+      vector: placeLabelMode === "vector",
+      terrain: placeLabelMode === "terrain",
+    }),
+    [placeLabelMode],
   );
+  const effectiveAnnotations = useMemo(
+    () => effectiveAnnotationOverlays(annotationPreference, effectiveLayerKey === "googleHybrid"),
+    [annotationPreference, effectiveLayerKey],
+  );
+  const effectivePlaceLabelMode: PlaceLabelMode = effectiveAnnotations.image
+    ? "image"
+    : effectiveAnnotations.vector
+      ? "vector"
+      : effectiveAnnotations.terrain
+        ? "terrain"
+        : "off";
   const aoiEnvelope = useMemo(
     () => aoiDisplayAuthority?.envelope ?? (aoiGeometry ? deriveWrappedAoiEnvelope(aoiGeometry) : null),
     [aoiDisplayAuthority, aoiGeometry],
@@ -3194,11 +3404,30 @@ function WorkbenchMapComponent({
     [displayFitBbox, providerCrs],
   );
   const [mapStatus, setMapStatus] = useState<MapRuntimeStatus>("map_initializing");
-  const [globeMode, setGlobeMode] = useState(false);
+  const [uncontrolledGlobeMode, setUncontrolledGlobeMode] = useState(false);
+  const globeMode = globeToggleEnabled ? (globeModeProp ?? uncontrolledGlobeMode) : false;
+  const setGlobeMode = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(globeMode) : next;
+      if (globeModeProp === undefined) setUncontrolledGlobeMode(resolved);
+      onGlobeModeChange?.(resolved);
+    },
+    [globeMode, globeModeProp, onGlobeModeChange],
+  );
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const [leafletScaleResolution, setLeafletScaleResolution] = useState(0);
   const [mapContextMenu, setMapContextMenu] = useState<MapContextMenuState | null>(null);
-  const [terrainEnabled, setTerrainEnabled] = useState(true);
+  const [uncontrolledTerrainEnabled, setUncontrolledTerrainEnabled] = useState(true);
+  const terrainEnabled = terrainEnabledProp ?? uncontrolledTerrainEnabled;
+  const setTerrainEnabled = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(terrainEnabled) : next;
+      if (terrainEnabledProp === undefined) setUncontrolledTerrainEnabled(resolved);
+      onTerrainEnabledChange?.(resolved);
+    },
+    [terrainEnabled, terrainEnabledProp, onTerrainEnabledChange],
+  );
   const [mapClearEpoch, setMapClearEpoch] = useState(0);
   const clearMapLayers = useCallback(() => {
     setMapClearEpoch((value) => value + 1);
@@ -3223,6 +3452,149 @@ function WorkbenchMapComponent({
     getGeeLayerStoreSnapshot,
   );
   const hasVisibleGeeRasterOverlay = geeLayerSnap.layers.some((layer) => layer.visible);
+  const hasGlobeGeeConflict = globeMode && (
+    hasVisibleGeeRasterOverlay || Boolean(swipeLeftLayer || swipeRightLayer)
+  );
+
+  // ------------------------------------------------------------------
+  // Unified GIS Layer Store (production Variant A backing model)
+  // ------------------------------------------------------------------
+  const layerStoreSnapshot = useSyncExternalStore(
+    subscribeMapLayerStore,
+    getMapLayerStoreSnapshot,
+    getMapLayerStoreSnapshot,
+  );
+  const gisWorkspace = selectWorkspaceState(layerStoreSnapshot, mapWorkspaceId);
+  const gisRenderable = useMemo(
+    () => selectRenderableLayersBottomUp(layerStoreSnapshot, mapWorkspaceId),
+    [layerStoreSnapshot, mapWorkspaceId],
+  );
+  const gisRenderZIndexById = useMemo(() => {
+    const byId: Record<string, number> = {};
+    for (const layer of gisRenderable) byId[layer.id] = layer.renderZIndex;
+    return byId;
+  }, [gisRenderable]);
+  const gisLayerById = useMemo(() => {
+    const byId: Record<string, MapLayerRecord> = {};
+    for (const id of gisWorkspace.orderedLayerIds) {
+      const layer = gisWorkspace.layersById[id];
+      if (layer) byId[id] = layer;
+    }
+    return byId;
+  }, [gisWorkspace.orderedLayerIds, gisWorkspace.layersById]);
+  const gisEffectiveVisible = useCallback(
+    (layerId: string | null | undefined): boolean => {
+      if (!layerId) return true;
+      const layer = gisLayerById[layerId];
+      return layer ? isLayerEffectivelyVisible(gisWorkspace, layer) : true;
+    },
+    [gisLayerById, gisWorkspace],
+  );
+  const gisLayerOpacity = useCallback(
+    (layerId: string | null | undefined, fallback: number): number => {
+      const layer = layerId ? gisLayerById[layerId] : null;
+      return layer ? layer.opacity : fallback;
+    },
+    [gisLayerById],
+  );
+  const gisPaneZIndex = useCallback(
+    (layerId: string | null | undefined, fallback: number): number | undefined => {
+      if (!layerId) return undefined;
+      const z = gisRenderZIndexById[layerId];
+      return z === undefined ? fallback : z;
+    },
+    [gisRenderZIndexById],
+  );
+  // Declarative external overlays (e.g. InSAR velocity) rendered by both engines.
+  const gisExternalOverlays = useMemo(
+    () =>
+      selectRenderableLayersBottomUp(layerStoreSnapshot, mapWorkspaceId).filter(
+        (layer) => layer.external,
+      ),
+    [layerStoreSnapshot, mapWorkspaceId],
+  );
+  // Store-driven overrides handed to the GEE Leaflet renderer (visibility,
+  // opacity, z-order and group hide), plus strict workspace isolation.
+  // Built from ALL workspace GEE layers (including hidden groups/layers) so
+  // hidden GEE groups explicitly pass visible=false / groupHidden=true.
+  const geeStoreBridge = useMemo(() => {
+    const layers: Record<string, { visible: boolean; opacity: number; zIndex: number | null; group?: MapLayerGroup }> = {};
+    for (const id of gisWorkspace.orderedLayerIds) {
+      const layer = gisWorkspace.layersById[id];
+      if (!layer || !layer.id.startsWith("gee:")) continue;
+      layers[layer.source.geeLayerId ?? layer.id] = {
+        visible: isLayerEffectivelyVisible(gisWorkspace, layer),
+        opacity: layer.opacity,
+        zIndex: gisRenderZIndexById[layer.id] ?? null,
+        group: layer.group,
+      };
+    }
+    return {
+      enabled: mapWorkspaceId === "manual",
+      layers,
+      groupHidden: {
+        overlay: !gisWorkspace.groupVisible.overlay,
+        vector: !gisWorkspace.groupVisible.vector,
+      },
+    };
+  }, [gisWorkspace, gisRenderZIndexById, mapWorkspaceId]);
+
+  const [gisFocusRequest, setGisFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
+  const handleGisFocusBounds = useCallback((bbox: Bbox) => {
+    setGisFocusRequest((current) => ({
+      bbox,
+      nonce: nextFocusSequence(),
+    }));
+  }, []);
+  // Stamp incoming parent requests with the shared sequence counter on arrival
+  // so a newer panel/store request always wins over an older parent nonce.
+  const [stampedParentFocus, setStampedParentFocus] = useState<{ bbox: Bbox; nonce: number } | null>(null);
+  const lastParentFocusRef = useRef<{ bbox: Bbox; nonce: number } | null>(null);
+  useEffect(() => {
+    if (!focusBoundsRequest) {
+      lastParentFocusRef.current = null;
+      setStampedParentFocus(null);
+      return;
+    }
+    if (focusBoundsRequest === lastParentFocusRef.current) return;
+    lastParentFocusRef.current = focusBoundsRequest;
+    setStampedParentFocus({ bbox: focusBoundsRequest.bbox, nonce: nextFocusSequence() });
+  }, [focusBoundsRequest]);
+  // Newer Zoom-to-Layer request always wins: merge parent, panel and store
+  // requests by the shared sequence counter (ties prefer the later source).
+  const gisViewportCommand = gisWorkspace.viewportCommand;
+  const effectiveFocusBoundsRequest = resolveEffectiveFocusRequest([
+    stampedParentFocus,
+    gisFocusRequest,
+    gisViewportCommand,
+  ].filter((request): request is { bbox: Bbox; nonce: number } => request !== null));
+
+  const handleGisToggleGeeLayer = useCallback((geeLayerId: string, visible: boolean) => {
+    updateGeeMapLayer(geeLayerId, { visible });
+  }, []);
+  const handleGisOpacityGeeLayer = useCallback((geeLayerId: string, opacity: number) => {
+    updateGeeMapLayer(geeLayerId, { opacity });
+  }, []);
+  const handleGisPinGeeLayer = useCallback((geeLayerId: string, pinned: boolean) => {
+    updateGeeMapLayer(geeLayerId, { pinned });
+  }, []);
+  const handleGisRemoveGeeLayer = useCallback((geeLayerId: string) => {
+    removeGeeMapLayer(geeLayerId);
+  }, []);
+  const handleGisClearUnpinnedGeeLayers = useCallback(() => {
+    clearUnpinnedGeeMapLayers();
+  }, []);
+  const handleGisSwipeGeeChange = useCallback((patch: {
+    enabled: boolean;
+    leftLayerId: string | null;
+    rightLayerId: string | null;
+    positionPct: number;
+  }) => {
+    setGeeSwipeState(patch);
+  }, []);
+  const handleGisZoomGeeBbox = useCallback((bbox: Bbox) => {
+    zoomToGeeBbox([bbox.west, bbox.south, bbox.east, bbox.north]);
+  }, []);
   const renderedGeodataOverlayBbox = useMemo(() => {
     const rawBbox = effectiveGeodataOverlay?.bbox ?? null;
     if (!isValidBbox(rawBbox)) return null;
@@ -3245,6 +3617,300 @@ function WorkbenchMapComponent({
       (effectiveGeodataOverlay.tileUrlTemplate ||
         (effectiveGeodataOverlay.previewDataUrl && isValidBbox(renderedGeodataOverlayBbox))),
   );
+
+  const derivedMapLayerInputs = useMemo<DerivedMapLayerInput[]>(() => {
+    const inputs: DerivedMapLayerInput[] = [];
+    if (isValidBbox(aoiBbox)) {
+      inputs.push({
+        id: "aoi:active",
+        kind: "aoi",
+        group: "vector",
+        origin: "aoi",
+        title: aoiName,
+        subtitle: aoiKind,
+        persistence: "system",
+        visible: true,
+        opacity: 1,
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: false,
+        status: "ready",
+        capabilities: { flat: true, globe: true },
+        legend: { items: [{ label: translateNow("panels.map.customAoi"), color: "#facc15" }] },
+        source: { bbox: aoiBbox },
+      });
+    }
+    if (scenes.length > 0) {
+      const footprintBboxes = scenes
+        .map((scene) => scene.footprint_bbox)
+        .filter((value): value is NonNullable<SceneRow["footprint_bbox"]> => isValidBbox(value));
+      const unionBbox = footprintBboxes.length > 0
+        ? footprintBboxes.reduce(
+            (acc, b) => ({
+              west: Math.min(acc.west, b.west),
+              south: Math.min(acc.south, b.south),
+              east: Math.max(acc.east, b.east),
+              north: Math.max(acc.north, b.north),
+              crs: b.crs ?? "EPSG:4326",
+            }),
+            { west: Infinity, south: Infinity, east: -Infinity, north: -Infinity, crs: "EPSG:4326" } as Bbox,
+          )
+        : null;
+      inputs.push({
+        id: "workbench:scene-footprints",
+        kind: "scene_footprint",
+        group: "vector",
+        origin: "workbench",
+        title: t("panels.map.layerManagerDefaultFootprintsTitle"),
+        subtitle: `${scenes.length}`,
+        persistence: "system",
+        visible: true,
+        opacity: 1,
+        pinned: true,
+        removable: false,
+        reorderable: true,
+        swipeEligible: false,
+        status: "ready",
+        capabilities: { flat: true, globe: true },
+        legend: {
+          items: [
+            { label: orbitLabels?.ascending ?? t("panels.map.layerManagerLegendAscending"), color: MAP_ASC_COLOR },
+            { label: orbitLabels?.descending ?? t("panels.map.layerManagerLegendDescending"), color: MAP_DESC_COLOR },
+          ],
+        },
+        source: { bbox: unionBbox ?? sceneBbox ?? null },
+      });
+    }
+    if (pinnedPreviews !== undefined) {
+      for (const entry of pinnedPreviews) {
+        inputs.push({
+          id: `preview:${entry.identity}`,
+          kind: "preview",
+          group: "overlay",
+          origin: "preview",
+          title: entry.productKey || entry.sceneId,
+          subtitle: entry.sceneId,
+          persistence: "ephemeral",
+          visible: true,
+          opacity: 1,
+          pinned: false,
+          removable: false,
+          reorderable: true,
+          swipeEligible: true,
+          status: "ready",
+          capabilities: { flat: true, globe: true },
+          legend: { items: [{ label: translateNow("panels.map.rasterLayerDefault"), color: "#0284c7" }] },
+          source: {
+            bbox: entry.bbox,
+            imageUrl: entry.url,
+            tileUrlTemplate: entry.tileLayer?.urlTemplate ?? null,
+            sceneId: entry.sceneId,
+          },
+        });
+      }
+    }
+    // Strict Manual vs Agent isolation: global GEE layers must never leak into
+    // an isolated Agent workspace.
+    if (mapWorkspaceId === "manual") {
+      for (const geeLayer of geeLayerSnap.layers) {
+        const isVector = Boolean(geeLayer.vectorGeoJson);
+        inputs.push({
+          id: `gee:${geeLayer.id}`,
+          kind: isVector ? "gee_vector" : "gee_raster",
+          group: isVector ? "vector" : "overlay",
+          origin: "gee",
+          title: geeLayer.title,
+          subtitle: geeLayer.datasetId,
+          persistence: "ephemeral",
+          visible: geeLayer.visible,
+          opacity: geeLayer.opacity,
+          pinned: geeLayer.pinned,
+          removable: true,
+          reorderable: true,
+          swipeEligible: !isVector,
+          status: "ready",
+          capabilities: { flat: true, globe: true },
+          legend: {
+            continuous: {
+              min: geeLayer.visMin,
+              max: geeLayer.visMax,
+              unit: geeLayer.unit,
+              palette: geeLayer.palette,
+            },
+          },
+          source: {
+            bbox: {
+              west: geeLayer.bbox[0],
+              south: geeLayer.bbox[1],
+              east: geeLayer.bbox[2],
+              north: geeLayer.bbox[3],
+              crs: "EPSG:4326",
+            } as Bbox,
+            imageUrl: geeLayer.previewDataUrl,
+            tileUrlTemplate: geeLayer.tileUrlTemplate,
+            geeLayerId: geeLayer.id,
+          },
+        });
+      }
+    }
+    for (const agentLayer of extraFootprintLayers) {
+      inputs.push({
+        id: `agent:${agentLayer.id}`,
+        kind: "agent_synced",
+        group: "vector",
+        origin: "agent",
+        title: agentLayer.sourceLabel || agentLayer.aoiLabel,
+        subtitle: agentLayer.sessionTitle ?? undefined,
+        persistence: "persistent",
+        visible: agentLayer.visible,
+        opacity: 1,
+        pinned: true,
+        removable: true,
+        reorderable: true,
+        swipeEligible: false,
+        status: "ready",
+        capabilities: { flat: true, globe: false },
+        legend: { items: [{ label: t("panels.map.layerManagerLegendAgentSynced"), color: "#8b5cf6" }] },
+        source: { bbox: agentLayer.aoiBbox ?? null, agentLayerId: agentLayer.id },
+      });
+    }
+    if (hasGeodataOverlayAvailable && effectiveGeodataOverlay) {
+      inputs.push({
+        id: "geodata:active",
+        kind: "dem_geodata",
+        group: "overlay",
+        origin: "geodata",
+        title: effectiveGeodataOverlay.label || t("panels.map.layerManagerDefaultGeodataTitle"),
+        subtitle: effectiveGeodataOverlay.tileUrlTemplate ? t("panels.map.layerManagerGeodataMosaic") : t("panels.map.rasterOverlayFallback"),
+        persistence: "ephemeral",
+        visible: geodataOverlayVisible,
+        opacity: 0.88,
+        pinned: false,
+        removable: true,
+        reorderable: true,
+        swipeEligible: true,
+        status: "ready",
+        capabilities: { flat: true, globe: true },
+        legend: { items: [{ label: effectiveGeodataOverlay.label || translateNow("panels.map.rasterLayerDefault"), color: "#d97706" }] },
+        source: {
+          bbox: effectiveGeodataOverlay.bbox ?? null,
+          imageUrl: effectiveGeodataOverlay.previewDataUrl,
+          tileUrlTemplate: effectiveGeodataOverlay.tileUrlTemplate,
+        },
+      });
+    }
+    if (activeLocalPmTiles) {
+      const [w, s, e, n] = activeLocalPmTiles.bounds;
+      inputs.push({
+        id: "local:pmtiles",
+        kind: "local_artifact",
+        group: "overlay",
+        origin: "local",
+        title: activeLocalPmTiles.name,
+        subtitle: activeLocalPmTiles.path,
+        persistence: "ephemeral",
+        visible: localPmTilesVisible,
+        opacity: 1,
+        pinned: false,
+        removable: true,
+        reorderable: true,
+        swipeEligible: false,
+        status: "ready",
+        capabilities: { flat: true, globe: false },
+        legend: { items: [{ label: t("panels.map.loadLocalPmTiles"), color: "#64748b" }] },
+        source: {
+          bbox: {
+            west: w,
+            south: s,
+            east: e,
+            north: n,
+            crs: "EPSG:4326",
+          } as Bbox,
+        },
+      });
+    }
+    inputs.push({
+      id: "system:basemap",
+      kind: "basemap",
+      group: "overlay",
+      origin: "workbench",
+      title: t("panels.map.basemap"),
+      subtitle: MAP_LAYERS[effectiveLayerKey]?.label ?? undefined,
+      persistence: "system",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: {},
+    });
+    const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) =>
+      effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]],
+    );
+    inputs.push({
+      id: "system:place-labels",
+      kind: "place_labels",
+      group: "vector",
+      origin: "workbench",
+      title: t("panels.map.annotation"),
+      subtitle: labelsOn ? translateNow("panels.map.annotationShown") : translateNow("panels.map.annotationHidden"),
+      persistence: "system",
+      visible: labelsOn && hasTiandituToken && effectiveLayerKey !== "googleHybrid",
+      authoritativeVisible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: false },
+      legend: {},
+      source: {},
+    });
+    inputs.push({
+      id: "system:terrain",
+      kind: "terrain",
+      group: "overlay",
+      origin: "workbench",
+      title: t("panels.map.terrain3d"),
+      subtitle: undefined,
+      persistence: "system",
+      visible: terrainEnabled,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: false, globe: true },
+      legend: {},
+      source: {},
+    });
+    return inputs;
+  }, [
+    mapWorkspaceId,
+    aoiBbox, aoiName, aoiKind, scenes, sceneBbox, orbitLabels, pinnedPreviews,
+    geeLayerSnap.layers, extraFootprintLayers, hasGeodataOverlayAvailable,
+    effectiveGeodataOverlay, geodataOverlayVisible, activeLocalPmTiles, localPmTilesVisible,
+    effectiveLayerKey, effectiveAnnotations, hasTiandituToken, terrainEnabled, t,
+  ]);
+
+  useEffect(() => {
+    syncDerivedMapLayers(mapWorkspaceId, derivedMapLayerInputs);
+  }, [mapWorkspaceId, derivedMapLayerInputs]);
+
+  // Panel-driven terrain toggle feeds the globe terrain state (store -> renderer).
+  const gisTerrainRecord = gisLayerById["system:terrain"];
+  useEffect(() => {
+    if (!gisTerrainRecord) return;
+    setTerrainEnabled((current) => (current === gisTerrainRecord.visible ? current : gisTerrainRecord.visible));
+  }, [gisTerrainRecord]);
+
   const geodataOverlayToggleChip = hasGeodataOverlayAvailable ? (
     <button
       type="button"
@@ -3380,12 +4046,26 @@ function WorkbenchMapComponent({
     if (!activeStackScenes) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        setMapHoveredSceneId(null);
         setActiveStackScenes(null);
       }
     };
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as (Node & { closest?: (selector: string) => Element | null }) | null;
+      if (target && stackPopoverRef.current?.contains(target)) {
+        return;
+      }
+      if (typeof target?.closest === "function" && target.closest(".scene-footprint")) {
+        return;
+      }
+      setMapHoveredSceneId(null);
+      setActiveStackScenes(null);
+    };
     window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown, true);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
     };
   }, [activeStackScenes]);
 
@@ -3624,14 +4304,20 @@ function WorkbenchMapComponent({
       const maxDockW = narrowShortVerticalDockActive
         ? 116
         : containerWidth > 0
-          ? Math.max(88, containerWidth - 68)
+          ? Math.min(448, Math.max(88, containerWidth - 68))
           : 320;
       const leftW = leftEl && leftEl.scrollWidth > 0
         ? Math.ceil(leftEl.scrollWidth)
         : 44 + declutterLegendItems.length * 12;
       const closedW = Math.min(maxDockW, Math.max(88, leftW + 38));
-      const gridW = gridEl && gridEl.scrollWidth > 0 ? Math.ceil(gridEl.scrollWidth) + 2 : 176;
-      const gridH = gridEl && gridEl.scrollHeight > 0 ? Math.ceil(gridEl.scrollHeight) : 52;
+      const measuredGridW = gridEl
+        ? Math.max(gridEl.scrollWidth, Math.ceil(gridEl.getBoundingClientRect().width))
+        : 0;
+      const measuredGridH = gridEl
+        ? Math.max(gridEl.scrollHeight, Math.ceil(gridEl.getBoundingClientRect().height))
+        : 0;
+      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 4 : 176;
+      const gridH = measuredGridH > 0 ? Math.ceil(measuredGridH) : 52;
       const openW = Math.min(maxDockW, Math.max(closedW + 12, gridW));
       const openH = 28 + gridH + 2;
       setDockMetrics((prev) =>
@@ -3903,7 +4589,6 @@ function WorkbenchMapComponent({
       : layer.attributionFull || effectiveBaseAttribution;
 
   const attributionLayerCredits = useMemo(() => {
-    if (!declutter) return [];
     const credits: string[] = [];
     const clean = (text: string) =>
       text
@@ -3918,10 +4603,12 @@ function WorkbenchMapComponent({
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
     if (globeMode) {
-      if (effectiveAnnotations.image) {
-        const imageLabels = MAP_ANNOTATION_PROVIDERS.find((annotation) => annotation.key === "tiandituImageLabels");
-        const cleaned = imageLabels ? clean(imageLabels.attribution) : "";
-        if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+      for (const annotation of MAP_ANNOTATION_PROVIDERS) {
+        const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
+        if (enabled && hasTiandituToken && annotation.attribution) {
+          const cleaned = clean(annotation.attribution);
+          if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+        }
       }
       if (terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) credits.push(TERRAIN_ATTRIBUTION);
       return credits;
@@ -3945,7 +4632,6 @@ function WorkbenchMapComponent({
     }
     return credits;
   }, [
-    declutter,
     effectiveBaseAttribution,
     globeMode,
     globeAttributionLayer,
@@ -3962,7 +4648,6 @@ function WorkbenchMapComponent({
   ]);
 
   const attributionCreditsText = useMemo(() => {
-    if (!declutter) return "";
     const fullBase = (globeMode ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution : effectiveBaseAttributionFull)
       .replaceAll("&copy;", "©")
       .replaceAll("&amp;", "&")
@@ -3972,7 +4657,14 @@ function WorkbenchMapComponent({
     const extraCredits = attributionLayerCredits.slice(1);
     const parts = [globeMode ? "MapLibre" : "Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
     return parts.join(" · ");
-  }, [declutter, globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+  }, [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+
+  const attributionLinks = useMemo(() => uniqueAttributionLinks([
+    globeMode
+      ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution
+      : effectiveBaseAttributionFull,
+    ...attributionLayerCredits,
+  ]), [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits]);
 
   useEffect(() => {
     if (baseTileRuntime.status === "loading") {
@@ -4059,25 +4751,9 @@ function WorkbenchMapComponent({
   const suppressHorizontalDockForPopoverRef = useRef(false);
 
   useEffect(() => {
-    if (!hasDeclutterTopRightDock || verticalTopRightControls) {
-      setHorizontalDockBottomPx(0);
-      return;
-    }
-    if (legendOpen) return;
-    const el = topRightDockRef.current;
-    if (!el) return;
-    const measureHorizontalDock = () => {
-      if (suppressHorizontalDockForPopoverRef.current && el.offsetHeight === 0) {
-        return;
-      }
-      const bottomPx = Math.ceil(el.offsetTop + el.offsetHeight);
-      setHorizontalDockBottomPx((prev) => (prev === bottomPx ? prev : bottomPx));
-    };
-    measureHorizontalDock();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measureHorizontalDock);
-    observer.observe(el);
-    return () => observer.disconnect();
+    // The former top-right dock now lives above the coordinate HUD; keep the
+    // layer popover anchored below the top-left toolbar instead of measuring it.
+    setHorizontalDockBottomPx(0);
   }, [hasDeclutterTopRightDock, verticalTopRightControls, legendOpen, containerWidth, topOverlayOffsetClass]);
 
   const isShortHeight = containerHeight > 0 && containerHeight < 340;
@@ -4103,16 +4779,16 @@ function WorkbenchMapComponent({
         ? "top-24"
         : "top-14";
   const declutterPopoverMaxHClass = !hasDeclutterTopRightDock
-    ? "max-h-[calc(100%-4rem)]"
+    ? "max-h-[calc(100%-10rem)]"
     : verticalTopRightControls
       ? isShortHeight
-        ? "max-h-[calc(100%-4rem)]"
+        ? "max-h-[calc(100%-10rem)]"
         : shiftedTopOverlay
           ? "max-h-[calc(100%-15.75rem)]"
           : "max-h-[calc(100%-13rem)]"
       : shiftedTopOverlay
         ? "max-h-[calc(100%-9.5rem)]"
-        : "max-h-[calc(100%-7rem)]";
+        : "max-h-[calc(100%-10rem)]";
   const declutterStackWidthClass =
     hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight
       ? isNarrowMap
@@ -4142,19 +4818,55 @@ function WorkbenchMapComponent({
   suppressHorizontalDockForPopoverRef.current = suppressHorizontalDockForPopover;
   const wrappedDockTopPx = suppressHorizontalDockForPopover ? null : rawWrappedDockTopPx;
   const globeLayers = useMemo(() => {
+    // Store-ordered 3D overlays: external rasters, geodata and previews follow
+    // the live mapLayerStore z-order instead of a hardcoded array.
     const images: GlobeRasterOverlay[] = [];
-    if (hasGeodataOverlayAvailable && geodataOverlayVisible && effectiveGeodataOverlay?.bbox) {
-      images.push({
-        id: effectiveGeodataOverlay.id,
-        bbox: effectiveGeodataOverlay.bbox,
-        url: effectiveGeodataOverlay.previewDataUrl,
-        tileUrlTemplate: effectiveGeodataOverlay.tileUrlTemplate,
-        maxZoom: effectiveGeodataOverlay.maxZoom,
-        attribution: effectiveGeodataOverlay.attribution,
-      });
+    const externalVectors: { id: string; geojson: unknown; opacity: number }[] = [];
+    const storeOverlayIds = new Set<string>();
+    for (const layer of gisRenderable) {
+      if (layer.kind === "external_raster") {
+        if (!layer.source.bbox) continue;
+        images.push({
+          id: layer.id,
+          bbox: layer.source.bbox,
+          url: layer.source.imageUrl ?? undefined,
+          tileUrlTemplate: layer.source.tileUrlTemplate ?? undefined,
+          maxZoom: layer.source.maxZoom,
+          opacity: layer.opacity,
+        });
+      } else if (layer.kind === "external_vector" && layer.source.geojson) {
+        externalVectors.push({
+          id: layer.id,
+          geojson: layer.source.geojson,
+          opacity: layer.opacity,
+        });
+      } else if (layer.kind === "preview" && layer.source.bbox) {
+        storeOverlayIds.add(layer.id);
+        images.push({
+          id: layer.id,
+          bbox: layer.source.bbox,
+          url: layer.source.imageUrl ?? undefined,
+          tileUrlTemplate: layer.source.tileUrlTemplate ?? undefined,
+          opacity: layer.opacity,
+        });
+      } else if (layer.kind === "dem_geodata" && layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
+        storeOverlayIds.add("geodata:active");
+        images.push({
+          id: effectiveGeodataOverlay.id,
+          bbox: effectiveGeodataOverlay.bbox,
+          url: effectiveGeodataOverlay.previewDataUrl,
+          tileUrlTemplate: effectiveGeodataOverlay.tileUrlTemplate,
+          maxZoom: effectiveGeodataOverlay.maxZoom,
+          attribution: effectiveGeodataOverlay.attribution,
+          opacity: gisLayerOpacity("geodata:active", 0.88),
+        });
+      }
     }
     if (pinnedPreviews !== undefined) {
       for (const entry of pinnedPreviews) {
+        const storeId = `preview:${entry.identity}`;
+        if (storeOverlayIds.has(storeId)) continue;
+        if (!gisEffectiveVisible(storeId)) continue;
         images.push({
           id: `preview-${entry.identity}`,
           bbox: entry.bbox,
@@ -4162,6 +4874,7 @@ function WorkbenchMapComponent({
           tileUrlTemplate: entry.tileLayer?.urlTemplate,
           maxZoom: 15,
           attribution: entry.tileLayer?.attribution,
+          opacity: gisLayerOpacity(storeId, 1),
         });
       }
     } else {
@@ -4177,15 +4890,20 @@ function WorkbenchMapComponent({
         images.push({ id: "catalog-preview", bbox: previewBbox, url: preview.url });
       }
     }
+    const footprintsVisible = gisEffectiveVisible("workbench:scene-footprints");
     return buildGlobeLayers({
-      aoiGeometry,
-      aoiBbox,
-      scenes,
+      aoiGeometry: gisEffectiveVisible("aoi:active") ? aoiGeometry : null,
+      aoiBbox: gisEffectiveVisible("aoi:active") ? aoiBbox : null,
+      scenes: footprintsVisible ? scenes : [],
       selectedSceneId,
       hoveredSceneId,
       images,
+      externalVectors,
+      aoiOpacity: gisLayerOpacity("aoi:active", 1),
+      scenesOpacity: gisLayerOpacity("workbench:scene-footprints", 1),
     });
-  }, [hasGeodataOverlayAvailable, geodataOverlayVisible, effectiveGeodataOverlay, pinnedPreviews,
+  }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
+    hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
     aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId]);
 
@@ -4249,7 +4967,7 @@ function WorkbenchMapComponent({
           onStatusChange={setGlobeStatus}
           onContextMenuChange={setMapContextMenu}
           terrainEnabled={terrainEnabled}
-          placeLabelsEnabled={effectiveAnnotations.image}
+          placeLabelMode={effectivePlaceLabelMode}
           drawMode={drawMode}
           drawActive={drawDisabled ? false : drawActive}
           clearEpoch={mapClearEpoch}
@@ -4258,6 +4976,8 @@ function WorkbenchMapComponent({
           onDrawActiveChange={onDrawActiveChange}
           loadRuntime={globeRuntimeLoader}
           loadImage={globeImageLoader}
+          resizeSuspended={resizeSuspended}
+          focusBoundsRequest={effectiveFocusBoundsRequest}
         />
       ) : (
       <MapContainer
@@ -4267,9 +4987,12 @@ function WorkbenchMapComponent({
         scrollWheelZoom
         zoomControl={false}
         attributionControl={false}
+        trackResize={false}
         className={cn("relative z-0 isolate h-full w-full", drawActive && "cursor-crosshair")}
       >
         {!declutter && <AttributionControl />}
+        {gisEffectiveVisible("system:basemap") && (
+        <>
         <TileLayer
           key={`base:${effectiveLayerKey}:${cartoFallbackActive ? "fallback" : "primary"}`}
           zIndex={MAP_TILE_Z_INDEX.base}
@@ -4331,14 +5054,15 @@ function WorkbenchMapComponent({
             detectRetina={false}
           />
         )}
+        </>
+        )}
         {pinnedPreviews !== undefined ? (
           !unsupportedAoiProjection &&
           pinnedPreviews.length > 0 && (
-            <Pane
-              name="catalog-preview-image-pane"
-              style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX, pointerEvents: "none" }}
-            >
+            <>
               {pinnedPreviews.map((entry) => {
+                const previewLayerId = `preview:${entry.identity}`;
+                if (!gisEffectiveVisible(previewLayerId)) return null;
                 const displayEntryBbox = aoiEnvelope
                   ? shiftBboxToDisplayDomain(entry.bbox, aoiEnvelope)
                   : entry.bbox;
@@ -4346,70 +5070,84 @@ function WorkbenchMapComponent({
                   ? projectBboxForMapProvider(displayEntryBbox, providerCrs)
                   : null;
                 if (!isValidBbox(projectedEntryBbox)) return null;
-                if (entry.tileLayer) {
-                  const isCoarseOptical = entry.tileLayer.urlTemplate.includes("landsat") || entry.tileLayer.urlTemplate.includes("hls");
-                  return (
-                    <TileLayer
-                      key={`pinned-tile:${entry.identity}`}
-                      pane="catalog-preview-image-pane"
-                      url={entry.tileLayer.urlTemplate}
-                      bounds={boundsFromBbox(projectedEntryBbox)}
-                      attribution={entry.tileLayer.attribution}
-                      maxNativeZoom={isCoarseOptical ? 13 : 15}
-                      maxZoom={21}
-                      opacity={1}
-                      updateWhenIdle
-                      updateWhenZooming={false}
-                      keepBuffer={2}
-                      detectRetina={false}
-                      referrerPolicy="no-referrer"
-                    />
-                  );
-                }
-                if (!entry.url) return null;
-                const projectedEntryGeom = entry.footprintGeojson
-                  ? projectGeometryForMapProvider(
-                      (aoiEnvelope && !isFullWorldDisplayEnvelope(aoiEnvelope)
-                        ? shiftPolygonalGeojsonToLongitudeReference(entry.footprintGeojson as Json, aoiEnvelope) ??
-                          (entry.footprintGeojson as Json)
-                        : (entry.footprintGeojson as Json)) as any,
-                      providerCrs,
-                    )
-                  : null;
+                const entryOpacity = gisLayerOpacity(previewLayerId, 1);
                 return (
-                  <PreviewImageOverlay
-                    key={`pinned-img:${entry.identity}`}
-                    identity={entry.identity}
-                    url={entry.url}
-                    bounds={boundsFromBbox(projectedEntryBbox)}
-                    footprintGeojson={projectedEntryGeom}
-                    renderImage={({ url, bounds, opacity, className, clipPath, onLoad, onError }) => (
-                      <ImageOverlay
-                        pane="catalog-preview-image-pane"
-                        url={url}
-                        bounds={bounds}
-                        opacity={opacity}
-                        className={className}
-                        clipPath={clipPath}
-                        zIndex={MAP_TILE_Z_INDEX.preview}
-                        interactive={false}
-                        eventHandlers={{
-                          add: (ev) => applyPreviewPolygonClip(ev.target, clipPath),
-                          load: (ev) => {
-                            applyPreviewPolygonClip(ev.target, clipPath);
-                            onLoad();
-                          },
-                          error: () => {
-                            onError();
-                            onPinnedPreviewError?.(entry.sceneId);
-                          },
-                        }}
+                  <Pane
+                    key={`gis-preview:${entry.identity}`}
+                    name={`gis-preview:${entry.identity}`}
+                    style={{
+                      zIndex: gisPaneZIndex(previewLayerId, MAP_PREVIEW_PANE_Z_INDEX),
+                      pointerEvents: "none",
+                    }}
+                  >
+                    {entry.tileLayer ? (
+                      <TileLayer
+                        key={`pinned-tile:${entry.identity}`}
+                        pane={`gis-preview:${entry.identity}`}
+                        url={entry.tileLayer.urlTemplate}
+                        bounds={boundsFromBbox(projectedEntryBbox)}
+                        attribution={entry.tileLayer.attribution}
+                        maxNativeZoom={
+                          entry.tileLayer.urlTemplate.includes("landsat") || entry.tileLayer.urlTemplate.includes("hls")
+                            ? 13
+                            : 15
+                        }
+                        maxZoom={21}
+                        opacity={entryOpacity}
+                        updateWhenIdle
+                        updateWhenZooming={false}
+                        keepBuffer={2}
+                        detectRetina={false}
+                        referrerPolicy="no-referrer"
                       />
-                    )}
-                  />
+                    ) : null}
+                    {entry.url ? (
+                      <PreviewImageOverlay
+                        key={`pinned-img:${entry.identity}`}
+                        identity={entry.identity}
+                        url={entry.url}
+                        bounds={boundsFromBbox(projectedEntryBbox)}
+                        footprintGeojson={
+                          entry.footprintGeojson
+                            ? projectGeometryForMapProvider(
+                                (aoiEnvelope && !isFullWorldDisplayEnvelope(aoiEnvelope)
+                                  ? shiftPolygonalGeojsonToLongitudeReference(entry.footprintGeojson as Json, aoiEnvelope) ??
+                                    (entry.footprintGeojson as Json)
+                                  : (entry.footprintGeojson as Json)) as any,
+                                providerCrs,
+                              )
+                            : null
+                        }
+                        opacity={entryOpacity}
+                        renderImage={({ url, bounds, opacity, className, clipPath, onLoad, onError }) => (
+                          <ImageOverlay
+                            pane={`gis-preview:${entry.identity}`}
+                            url={url}
+                            bounds={bounds}
+                            opacity={opacity}
+                            className={className}
+                            clipPath={clipPath}
+                            zIndex={MAP_TILE_Z_INDEX.preview}
+                            interactive={false}
+                            eventHandlers={{
+                              add: (ev) => applyPreviewPolygonClip(ev.target, clipPath),
+                              load: (ev) => {
+                                applyPreviewPolygonClip(ev.target, clipPath);
+                                onLoad();
+                              },
+                              error: () => {
+                                onError();
+                                onPinnedPreviewError?.(entry.sceneId);
+                              },
+                            }}
+                          />
+                        )}
+                      />
+                    ) : null}
+                  </Pane>
                 );
               })}
-            </Pane>
+            </>
           )
         ) : (
           <>
@@ -4499,10 +5237,16 @@ function WorkbenchMapComponent({
             )}
           </>
         )}
-        {geodataOverlayVisible && hasGeodataOverlayAvailable && effectiveGeodataOverlay && (
+        {gisEffectiveVisible("geodata:active") &&
+          geodataOverlayVisible &&
+          hasGeodataOverlayAvailable &&
+          effectiveGeodataOverlay && (
           <Pane
             name="geodata-raster-overlay-pane"
-            style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX + 1, pointerEvents: "none" }}
+            style={{
+              zIndex: gisPaneZIndex("geodata:active", MAP_PREVIEW_PANE_Z_INDEX + 1),
+              pointerEvents: "none",
+            }}
           >
             {effectiveGeodataOverlay.tileUrlTemplate && (
               <TileLayer
@@ -4525,7 +5269,7 @@ function WorkbenchMapComponent({
                 } as Pick<L.TileLayerOptions, "noWrap">)}
                 maxNativeZoom={effectiveGeodataOverlay.maxZoom ?? 20}
                 maxZoom={21}
-                opacity={0.88}
+                opacity={gisLayerOpacity("geodata:active", 0.88)}
                 updateWhenIdle
                 updateWhenZooming={false}
                 keepBuffer={0}
@@ -4539,7 +5283,7 @@ function WorkbenchMapComponent({
                   pane="geodata-raster-overlay-pane"
                   url={effectiveGeodataOverlay.previewDataUrl}
                   bounds={boundsFromBbox(renderedGeodataOverlayBbox)}
-                  opacity={0.88}
+                  opacity={gisLayerOpacity("geodata:active", 0.88)}
                   zIndex={MAP_TILE_Z_INDEX.preview + 2}
                   interactive={false}
                   className="geodata-raster-image-overlay"
@@ -4550,9 +5294,15 @@ function WorkbenchMapComponent({
         <GeodataOverlayPaneClipper
           bbox={renderedGeodataOverlayBbox}
           polygons={aoiPolygons}
-          enabled={Boolean(geodataOverlayVisible && hasGeodataOverlayAvailable && effectiveGeodataOverlay)}
+          enabled={Boolean(
+            gisEffectiveVisible("geodata:active") &&
+            geodataOverlayVisible &&
+            hasGeodataOverlayAvailable &&
+            effectiveGeodataOverlay,
+          )}
         />
-        {geodataOverlayVisible &&
+        {gisEffectiveVisible("geodata:active") &&
+          geodataOverlayVisible &&
           hasGeodataOverlayAvailable &&
           effectiveGeodataOverlay &&
           isValidBbox(renderedGeodataOverlayBbox) &&
@@ -4598,11 +5348,16 @@ function WorkbenchMapComponent({
               />
             </Pane>
           )}
-        {activeLocalPmTiles && localPmTilesVisible && (
-          <Pane
-            name="local-pmtiles-pane"
-            style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX + 2, pointerEvents: "none" }}
-          >
+        {activeLocalPmTiles &&
+          gisEffectiveVisible("local:pmtiles") &&
+          localPmTilesVisible && (
+            <Pane
+              name="local-pmtiles-pane"
+              style={{
+                zIndex: gisPaneZIndex("local:pmtiles", MAP_PREVIEW_PANE_Z_INDEX + 2),
+                pointerEvents: "none",
+              }}
+            >
             <LocalPmTilesLeafletLayer
               archive={activeLocalPmTiles}
               visible={localPmTilesVisible}
@@ -4611,7 +5366,7 @@ function WorkbenchMapComponent({
         )}
         {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
           const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
-          if (!enabled || !hasTiandituToken) return null;
+          if (!enabled || !hasTiandituToken || !gisEffectiveVisible("system:place-labels")) return null;
           return (
           <TileLayer
             key={`annotation:${annotation.key}`}
@@ -4629,12 +5384,12 @@ function WorkbenchMapComponent({
           );
         })}
         <MapApiBridge onReady={setMapApi} />
-        <ResizeMapWithContainer />
+        <ResizeMapWithContainer suspended={resizeSuspended} />
         <FitToData
           bbox={fitBbox}
           aoiFocusBbox={aoiFocusBbox}
           lockViewportOnSceneChange={lockViewportOnSceneChange}
-          focusBoundsRequest={focusBoundsRequest}
+          focusBoundsRequest={effectiveFocusBoundsRequest}
         />
         {subsetFootprintGeometries.map((itemGeometry, index) => (
           <AoiOverlay
@@ -4821,7 +5576,11 @@ function WorkbenchMapComponent({
         )}
         <Pane
           name="aoi-boundary-pane"
-          style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX + 15, pointerEvents: "none" }}
+          style={{
+            zIndex: MAP_PREVIEW_PANE_Z_INDEX + 15,
+            pointerEvents: "none",
+            opacity: gisLayerOpacity("aoi:active", 1),
+          }}
         >
           {(() => {
             const hasActiveRasterOverlay = Boolean(
@@ -4851,12 +5610,13 @@ function WorkbenchMapComponent({
                     renderRectangle={() => null}
                   />
                 )}
-                <AoiOverlay
-                  geometry={aoiGeometry}
-                  renderGeometry={renderedAoi}
-                  bbox={aoiOverlayBbox}
-                  suppressInteriorFill={hasActiveRasterOverlay}
-                  renderPolygon={({ key, positions, pathOptions }) => (
+                {gisEffectiveVisible("aoi:active") && (
+                  <AoiOverlay
+                    geometry={aoiGeometry}
+                    renderGeometry={renderedAoi}
+                    bbox={aoiOverlayBbox}
+                    suppressInteriorFill={hasActiveRasterOverlay}
+                    renderPolygon={({ key, positions, pathOptions }) => (
                     <Fragment key={key}>
                       <Polygon
                         positions={positions!}
@@ -4889,6 +5649,7 @@ function WorkbenchMapComponent({
                     </Fragment>
                   )}
                 />
+                )}
                 {smokeAoiBbox && (
                   <AoiOverlay
                     geometry={null}
@@ -4954,27 +5715,45 @@ function WorkbenchMapComponent({
             )}
           />
         )}
-        {orderedSceneEntries.map(({ scene, footprint, index }) => {
-          const identity = sceneIdentity(scene);
-          return (
-            <MapSceneFootprintEntry
-              key={identity}
-              scene={scene}
-              footprint={footprint}
-              index={index}
-              selected={identity === selectedSceneId}
-              hovered={identity === effectiveHoveredSceneId || identity === hoveredSceneId}
-              drawActive={drawActive}
-              onSceneSelect={handleSceneSelect}
-              onTooltipShow={handleSceneTooltipShow}
-              onTooltipHide={handleSceneTooltipHide}
-            />
-          );
-        })}
+        {gisEffectiveVisible("workbench:scene-footprints") && (
+          <Pane
+            name="gis-scene-footprints"
+            style={{
+              zIndex: gisPaneZIndex("workbench:scene-footprints", MAP_PREVIEW_PANE_Z_INDEX + 5),
+            }}
+          >
+            {orderedSceneEntries.map(({ scene, footprint, index }) => {
+              const identity = sceneIdentity(scene);
+              return (
+                <MapSceneFootprintEntry
+                  key={identity}
+                  scene={scene}
+                  footprint={footprint}
+                  index={index}
+                  selected={identity === selectedSceneId}
+                  hovered={identity === effectiveHoveredSceneId || identity === hoveredSceneId}
+                  drawActive={drawActive}
+                  paneName="gis-scene-footprints"
+                  opacityScale={gisLayerOpacity("workbench:scene-footprints", 1)}
+                  onSceneSelect={handleSceneSelect}
+                  onTooltipShow={handleSceneTooltipShow}
+                  onTooltipHide={handleSceneTooltipHide}
+                />
+              );
+            })}
+          </Pane>
+        )}
         {extraFootprintLayers
-          .filter((layer) => layer.visible)
-          .map((layer) => (
+          .filter((layer) => layer.visible && gisEffectiveVisible(`agent:${layer.id}`))
+          .map((layer) => {
+            const agentPaneName = `gis-agent:${layer.id}`;
+            const agentOpacity = gisLayerOpacity(`agent:${layer.id}`, 1);
+            return (
             <Fragment key={`synced-layer:${layer.id}`}>
+              <Pane
+                name={agentPaneName}
+                style={{ zIndex: gisPaneZIndex(`agent:${layer.id}`, MAP_PREVIEW_PANE_Z_INDEX + 6) }}
+              >
               {(layer.aoiGeometry || layer.aoiBbox) && (
                 <AoiOverlay
                   geometry={layer.aoiGeometry ?? null}
@@ -4986,11 +5765,12 @@ function WorkbenchMapComponent({
                       positions={positions!}
                       pathOptions={{
                         ...pathOptions,
+                        pane: agentPaneName,
                         color: "#7c3aed",
                         weight: 2,
                         dashArray: "6 4",
                         fillColor: "#8b5cf6",
-                        fillOpacity: 0.04,
+                        fillOpacity: 0.04 * agentOpacity,
                       }}
                       interactive={false}
                     />
@@ -5001,11 +5781,12 @@ function WorkbenchMapComponent({
                       bounds={bounds!}
                       pathOptions={{
                         ...pathOptions,
+                        pane: agentPaneName,
                         color: "#7c3aed",
                         weight: 2,
                         dashArray: "6 4",
                         fillColor: "#8b5cf6",
-                        fillOpacity: 0.04,
+                        fillOpacity: 0.04 * agentOpacity,
                       }}
                       interactive={false}
                     />
@@ -5023,12 +5804,13 @@ function WorkbenchMapComponent({
                       key={`synced-${layer.id}:${key}`}
                       positions={positions}
                       pathOptions={{
+                        pane: agentPaneName,
                         color: "#8b5cf6",
                         weight: 1.8,
-                        opacity: 0.85,
+                        opacity: 0.85 * agentOpacity,
                         dashArray: "4 3",
                         fillColor: "#8b5cf6",
-                        fillOpacity: 0.06,
+                        fillOpacity: 0.06 * agentOpacity,
                         className: cn(className, "synced-agent-footprint"),
                       }}
                       interactive={false}
@@ -5036,8 +5818,14 @@ function WorkbenchMapComponent({
                   )}
                 />
               ))}
+            </Pane>
             </Fragment>
-          ))}
+            );
+          })}
+        <GisExternalOverlayLayers
+          overlays={gisExternalOverlays}
+          paneZIndex={gisPaneZIndex}
+        />
         <DrawLayer
           mode={drawMode}
           active={!drawDisabled && drawActive}
@@ -5049,9 +5837,11 @@ function WorkbenchMapComponent({
           swipeLeftLayer={swipeLeftLayer}
           swipeRightLayer={swipeRightLayer}
           swipePosition={swipePosition}
+          storeBridge={geeStoreBridge}
         />
         <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
         <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} onContextMenuChange={setMapContextMenu} />
+        <LeafletMetricScaleBar onResolutionChange={setLeafletScaleResolution} />
       </MapContainer>
       )}
 
@@ -5067,12 +5857,19 @@ function WorkbenchMapComponent({
         />
       )}
 
-      {globeToggleEnabled && globeMode && globeBasemapFallback && (
+      {globeToggleEnabled && globeMode && globeBasemapFallback && !declutter && (
         <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-14 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
           {t("panels.map.globeGcj02FallbackHint")}
         </div>
       )}
 
+      {hasGlobeGeeConflict && !declutter && (
+        <div role="status" data-testid="globe-gee-2d-hint" className="pointer-events-none absolute bottom-[8.5rem] left-3 z-[700] max-w-[min(26rem,calc(100%-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+          {t("panels.map.globeGee2dOnlyHint")}
+        </div>
+      )}
+
+      {!hasGlobeGeeConflict && (
       <GeeLayerStackHud
         swipeLeftLayer={swipeLeftLayer}
         swipeRightLayer={swipeRightLayer}
@@ -5080,6 +5877,7 @@ function WorkbenchMapComponent({
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
       />
+      )}
 
       <BoundedSceneTooltip
         map={mapApi}
@@ -5102,7 +5900,7 @@ function WorkbenchMapComponent({
         areaKm2={aoiAreaKm2}
       />
 
-      {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />}
+      {!declutter && chrome !== "panel" && !globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />}
 
       {((chrome === "panel" && footprintCount > 0 && !declutter) || Boolean(activeStackScenes)) && (
         <div
@@ -5110,7 +5908,7 @@ function WorkbenchMapComponent({
           className={cn(
             "pointer-events-none absolute bottom-3 overflow-hidden z-[550] flex flex-col items-start gap-2",
             declutter
-              ? cn("left-14", declutterStackWidthClass, declutterPopoverTopClass)
+              ? cn("left-14", stackPopoverTopClass, declutterStackWidthClass)
               : chrome === "panel"
                 ? cn(
                     "left-3 w-[min(360px,calc(100%-4.75rem))]",
@@ -5265,14 +6063,14 @@ function WorkbenchMapComponent({
       )}
 
       {chrome === "panel" && !declutter && geodataOverlayToggleChip && (
-        <div className="pointer-events-auto absolute right-14 top-3 z-[500] flex max-w-[calc(100%-4.75rem)] items-center gap-1.5 overflow-hidden">
+        <div className="pointer-events-auto absolute left-14 top-3 z-[500] flex max-w-[calc(100%-4.75rem)] items-center gap-1.5 overflow-hidden">
           {geodataOverlayToggleChip}
         </div>
       )}
 
       {chrome === "panel" && !declutter && (
         <div
-          className="pointer-events-auto absolute right-3 top-3 z-[760] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line p-1"
+          className="pointer-events-auto absolute left-3 top-3 z-[760] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line p-1"
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
         >
@@ -5314,8 +6112,10 @@ function WorkbenchMapComponent({
 
       {chrome === "panel" && !declutter && (
         <div
-          className="pointer-events-none absolute left-3 bottom-3 z-[500] flex items-center gap-3 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line px-3 py-1 text-xs text-sp-text-secondary select-none flex-wrap max-w-[calc(100%-1.5rem)]"
+          data-testid="map-bottom-left-dock"
+          className="pointer-events-none absolute bottom-11 left-3 z-[500] flex max-w-[calc(100%-1.5rem)] flex-col items-start gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-3 py-1 text-xs text-sp-text-secondary shadow-overlay select-none"
         >
+          {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} embedded />}
           <span className="inline-flex items-center gap-1.5 shrink-0">
             <span className="w-2 h-2 rounded-full" style={{ background: MAP_ASC_COLOR }} />
             <span>Ascending</span>
@@ -5334,20 +6134,12 @@ function WorkbenchMapComponent({
       )}
 
       {declutter ? (
-        (!hideDefaultLegend && declutterLegendItems.length > 0) || topControls || geodataOverlayToggleChip ? (
+        (!hideDefaultLegend && declutterLegendItems.length > 0) || topControls || geodataOverlayToggleChip || mapStatus !== "external_tiles_ready" || (globeMode && globeBasemapFallback) || hasGlobeGeeConflict ? (
           <div
             ref={topRightDockRef}
-            data-testid={verticalTopRightControls ? "agent-map-vertical-toolbar" : "map-declutter-top-right-dock"}
-            data-suppressed-for-popover={suppressHorizontalDockForPopover ? "true" : undefined}
-            aria-hidden={suppressHorizontalDockForPopover || undefined}
+            data-testid="map-bottom-left-dock"
             className={cn(
-              "absolute right-3 z-[760] flex",
-              compactVerticalDockForShortNarrow
-                ? "max-w-[7.25rem] overflow-hidden"
-                : "max-w-[calc(100%-4.25rem)]",
-              suppressHorizontalDockForPopover ? "invisible pointer-events-none" : "pointer-events-auto",
-              verticalTopRightControls ? "flex-col items-end gap-1.5" : "flex-wrap items-start justify-end gap-1.5",
-              topOverlayOffsetClass,
+              "pointer-events-auto absolute bottom-11 left-3 z-[760] flex max-w-[calc(100%-4.25rem)] flex-col-reverse items-start gap-1.5",
             )}
           >
             {!hideDefaultLegend && declutterLegendItems.length > 0 && (
@@ -5365,7 +6157,7 @@ function WorkbenchMapComponent({
                   } as React.CSSProperties
                 }
                 className={cn(
-                  "sp-dock-legend select-none pointer-events-auto",
+                  "sp-dock-legend sp-dock-legend--up select-none pointer-events-auto",
                   legendOpen && "is-open",
                 )}
               >
@@ -5407,10 +6199,11 @@ function WorkbenchMapComponent({
                   <div className="sp-dock-grid-inner">
                     <div
                       ref={legendGridContentRef}
+                      data-testid="map-dock-legend-grid"
                       className={cn(
-                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max max-w-[min(20rem,100%)] overflow-x-auto border-t border-sp-divider",
+                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max min-w-full border-t border-sp-divider",
                         declutterLegendItems.length === 1
-                          ? "grid-cols-1"
+                          ? "grid-cols-[max-content]"
                           : "grid-cols-[max-content_max-content]"
                       )}
                     >
@@ -5424,7 +6217,7 @@ function WorkbenchMapComponent({
                           <span className="sp-dock-item-bg" />
                           <span className="relative z-10 flex items-center gap-2 min-w-0">
                             {item.dot}
-                            <span className="truncate text-sp-text">{item.label}</span>
+                            <span className="whitespace-nowrap text-sp-text">{item.label}</span>
                           </span>
                         </div>
                       ))}
@@ -5433,12 +6226,23 @@ function WorkbenchMapComponent({
                 </div>
               </div>
             )}
+            {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} embedded />}
+            {globeMode && globeBasemapFallback && (
+              <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none max-w-[min(26rem,calc(100vw-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+                {t("panels.map.globeGcj02FallbackHint")}
+              </div>
+            )}
+            {hasGlobeGeeConflict && (
+              <div role="status" data-testid="globe-gee-2d-hint" className="pointer-events-none max-w-[min(26rem,calc(100vw-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+                {t("panels.map.globeGee2dOnlyHint")}
+              </div>
+            )}
             {geodataOverlayToggleChip}
             {topControls}
           </div>
         ) : null
       ) : chrome === "default" ? (
-        <div className="pointer-events-none absolute right-3 top-3 z-[500] max-w-[min(44rem,calc(100%-5rem))] overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text shadow-overlay">
+        <div className="pointer-events-none absolute left-1/2 top-3 z-[500] w-max max-w-[calc(100%-5rem)] -translate-x-1/2 overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text shadow-overlay">
           <div className="flex min-w-0 flex-nowrap items-center justify-start gap-2 whitespace-nowrap">
             <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">
               <MapPinned className="h-4 w-4 text-primary" />
@@ -5501,21 +6305,23 @@ function WorkbenchMapComponent({
       ) : null}
 
       {globeMode && (
-        <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-12 z-[530] flex flex-col items-center gap-2">
-          <button
-            type="button"
-            data-testid="camera-dock-compass"
-            title={t("panels.map.resetNorthPitch")}
-            aria-label={t("panels.map.resetNorthPitch")}
-            onClick={() => globeZoomControls?.resetNorth()}
-            className="flex h-9 w-9 select-none items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus-visible:bg-sp-surface cursor-pointer"
-          >
-            <svg viewBox="0 0 24 24" className="pointer-events-none h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
-              <path d="M12 3 15 12 12 10 9 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
-              <path d="M12 21 9 12 12 14 15 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
-              <circle cx="12" cy="12" r="1.25" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
-            </svg>
-          </button>
+        <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-16 z-[530] flex flex-col items-center gap-2">
+          <div className="flex items-center justify-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+            <button
+              type="button"
+              data-testid="camera-dock-compass"
+              title={t("panels.map.resetNorthPitch")}
+              aria-label={t("panels.map.resetNorthPitch")}
+              onClick={() => globeZoomControls?.resetNorth()}
+              className="flex h-8 w-8 select-none items-center justify-center rounded-full bg-sp-surface text-sp-text-secondary transition-colors hover:bg-sp-surface-muted hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus:bg-sp-surface focus-visible:bg-sp-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent/40 cursor-pointer"
+            >
+              <svg viewBox="0 0 24 24" className="pointer-events-none h-[18px] w-[18px]" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
+                <path d="M12 2.75 15.25 12 12 10.25 8.75 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
+                <path d="M12 21.25 8.75 12 12 13.75 15.25 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
+                <circle cx="12" cy="12" r="1.4" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
+              </svg>
+            </button>
+          </div>
           <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
             <button
               type="button"
@@ -5542,7 +6348,11 @@ function WorkbenchMapComponent({
               title={t("panels.map.terrain3d")}
               aria-label={t("panels.map.terrain3d")}
               aria-pressed={terrainEnabled}
-              onClick={() => setTerrainEnabled((value) => !value)}
+              onClick={() => {
+                const next = !terrainEnabled;
+                setTerrainEnabled(next);
+                setLayerVisibility(mapWorkspaceId, "system:terrain", next);
+              }}
               className={cn(
                 "flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
                 terrainEnabled ? "bg-sp-selected text-sp-text" : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
@@ -5554,35 +6364,61 @@ function WorkbenchMapComponent({
         </div>
       )}
 
-      {declutter && (
+      {(declutter || globeMode) && (
         <div
           ref={attributionRef}
           onMouseEnter={() => setAttributionHovered(true)}
           onMouseLeave={() => setAttributionHovered(false)}
           className="pointer-events-auto absolute right-3 bottom-3 z-[520] flex max-w-[calc(100%-1.5rem)] items-center justify-end gap-2 select-none"
         >
-          {attributionOpen && (
-            <div
-              className={cn(
-                MAP_CHIP_BASE_CLASS,
-                "sp-popover-blur-in origin-right flex min-w-0 max-w-[28rem] items-center gap-1 select-none",
-              )}
-              title={attributionCreditsText}
-            >
-              <a
-                href={globeMode ? "https://maplibre.org/" : "https://leafletjs.com"}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="shrink-0 text-sp-text hover:underline cursor-pointer"
-                onClick={(e) => e.stopPropagation()}
+          <div className="pointer-events-auto flex min-w-0 items-center gap-2">
+            {globeMode && globeStatus ? (
+              <GlobeMetricScaleBar status={globeStatus} />
+            ) : !globeMode && leafletScaleResolution > 0 ? (
+              <MetricScaleBar resolution={leafletScaleResolution} />
+            ) : null}
+            {attributionOpen && (
+              <div
+                className={cn(
+                  MAP_CHIP_BASE_CLASS,
+                  "sp-popover-blur-in origin-right flex min-w-0 max-w-[28rem] flex-wrap items-center gap-x-1 gap-y-0.5 text-[11px] select-none",
+                )}
+                title={attributionCreditsText}
               >
-                {globeMode ? "MapLibre" : "Leaflet"}
-              </a>
-              {attributionLayerCredits.length > 0 && (
-                <span className="min-w-0 truncate"> · {attributionLayerCredits.join(" · ")}</span>
-              )}
-            </div>
-          )}
+                <a
+                  href={globeMode ? "https://maplibre.org/" : "https://leafletjs.com"}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="shrink-0 text-sp-text hover:underline cursor-pointer"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void openExternalUrl(globeMode ? "https://maplibre.org/" : "https://leafletjs.com");
+                  }}
+                >
+                  {globeMode ? "MapLibre" : "Leaflet"}
+                </a>
+                {attributionLinks.map((link) => (
+                  <Fragment key={link.url}>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={link.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:underline cursor-pointer"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void openExternalUrl(link.url);
+                      }}
+                    >
+                      {link.label}
+                    </a>
+                  </Fragment>
+                ))}
+              </div>
+            )}
+          </div>
           <button
             ref={attributionButtonRef}
             type="button"
@@ -5633,7 +6469,7 @@ function WorkbenchMapComponent({
           ref={layerPanelRef}
           data-testid="map-layers-popover"
           className={cn(
-            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-64px)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
+            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-64px)] flex-col",
             chrome === "panel" && !declutter
               ? isShortHeight
                 ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-7rem)] origin-top-right"
@@ -5657,223 +6493,199 @@ function WorkbenchMapComponent({
           onDoubleClick={(event) => event.stopPropagation()}
           onContextMenu={(event) => event.stopPropagation()}
         >
-          <div className="flex shrink-0 items-center gap-2 px-1.5 pb-2 text-xs font-semibold text-sp-text">
-            <Layers className="h-3.5 w-3.5 text-sp-accent" />
-            {t("panels.map.mapLayers")}
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
-          {globeMode && (
-            <div className="mb-2 flex items-center justify-between gap-3 border-b border-sp-line px-1.5 pb-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sp-text">
-                <Mountain className="h-3.5 w-3.5 text-sp-text-secondary" />
-                {t("panels.map.terrain3d")}
+          <GisLayerManagerPanel
+            workspaceId={mapWorkspaceId}
+            swipeSupported={!globeMode && mapWorkspaceId === "manual"}
+            footerSummary={{
+              basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
+              labelsLabel: t(
+                placeLabelMode === "off"
+                  ? "panels.map.basemapLabelsNone"
+                  : placeLabelMode === "image"
+                    ? "panels.map.basemapLabelsImage"
+                    : placeLabelMode === "vector"
+                      ? "panels.map.basemapLabelsVector"
+                      : "panels.map.basemapLabelsTerrain",
+              ),
+            }}
+            footer={
+          <div className="space-y-2 px-2.5 py-2">
+            <div className="space-y-1">
+              <span className="block text-[10px] font-medium uppercase tracking-wide text-sp-text-muted">
+                {t("panels.map.basemap")}
               </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={terrainEnabled}
-                aria-label={t("panels.map.terrain3d")}
-                data-testid="toggle-3d-terrain"
-                data-state={terrainEnabled ? "checked" : "unchecked"}
-                onClick={() => setTerrainEnabled((value) => !value)}
-                className="eo-settings-switch shrink-0 cursor-pointer"
-              >
-                <span className="eo-settings-switch-thumb" />
-              </button>
-            </div>
-          )}
-          <div className="px-1.5 pb-1 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.basemap")}</span></div>
-          <div className="space-y-1">
-            {MAP_PROVIDERS.map((provider) => {
-              const item = MAP_LAYERS[provider.key];
-              const active = provider.key === effectiveLayerKey;
-              const locked =
-                provider.production_available !== true
-                || !provider.enabled_in_preview
-                || (provider.requires_token && !hasTiandituToken);
-              const description = provider.requires_token && !hasTiandituToken
-                ? t("panels.map.tokenRequired")
-                : !provider.enabled_in_preview
-                  ? t("panels.map.previewDisabled")
-                  : item.desc;
-              const tooltipText = item.category
-                ? `${item.label} · ${description}（${item.category}）`
-                : `${item.label} · ${description}`;
-              return (
-                <button
-                  key={provider.key}
-                  type="button"
-                  title={tooltipText}
-                  disabled={locked}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onPointerUp={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (locked) return;
-                    if (active) {
-                      setLayersOpen(false);
-                      return;
-                    }
-                    window.requestAnimationFrame(() => onLayerChange(provider.key));
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-sp-sm border px-2 py-1.5 text-left text-xs transition-colors disabled:cursor-default",
-                    active
-                      ? "border-sp-accent/30 bg-sp-selected text-sp-text"
-                      : "border-transparent hover:bg-sp-hover",
-                    locked && "opacity-50",
-                  )}
-                >
-                  <span
+              <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label={t("panels.map.basemap")}>
+              {MAP_PROVIDERS.map((provider) => {
+                const item = MAP_LAYERS[provider.key];
+                const active = provider.key === effectiveLayerKey;
+                const locked =
+                  provider.production_available !== true
+                  || !provider.enabled_in_preview
+                  || (provider.requires_token && !hasTiandituToken);
+                const description = provider.requires_token && !hasTiandituToken
+                  ? t("panels.map.tokenRequired")
+                  : !provider.enabled_in_preview
+                    ? t("panels.map.previewDisabled")
+                    : item.desc;
+                const tooltipText = item.category
+                  ? `${item.label} · ${description}（${item.category}）`
+                  : `${item.label} · ${description}`;
+                return (
+                  <button
+                    key={provider.key}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    title={tooltipText}
+                    disabled={locked}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (locked || active) return;
+                      window.requestAnimationFrame(() => onLayerChange(provider.key));
+                    }}
                     className={cn(
-                      "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
+                      "flex h-7 w-full min-w-0 items-center justify-center rounded-sp-sm px-1.5 text-xs transition-colors cursor-pointer",
                       active
-                        ? "border-sp-accent bg-sp-accent-fill text-sp-accent-ink"
-                        : "border-sp-line",
+                        ? "bg-sp-accent-fill font-medium text-sp-accent-ink"
+                        : "border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                      locked && "opacity-50",
                     )}
                   >
-                    {active && <Check className="h-3 w-3" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{item.label}</span>
-                    <span
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            </div>
+            <div className="space-y-1">
+              <span className="block text-[10px] font-medium uppercase tracking-wide text-sp-text-muted">
+                {t("panels.map.placeLabels")}
+              </span>
+              <div
+                data-testid="gis-place-labels-control"
+                role="radiogroup"
+                aria-label={t("panels.map.placeLabels")}
+                className={cn(
+                  "eo-segmented-track !flex w-full gap-0.5",
+                  effectiveLayerKey === "googleHybrid" && "opacity-60",
+                )}
+              >
+                {PLACE_LABEL_OPTIONS.map(({ mode, labelKey }) => {
+                  const selected = placeLabelMode === mode;
+                  const active = selected && effectiveLayerKey !== "googleHybrid" && hasTiandituToken;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      data-testid={`gis-place-labels-option-${mode}`}
+                      data-active={active ? "true" : "false"}
+                      aria-label={t(labelKey)}
+                      disabled={effectiveLayerKey === "googleHybrid" || !hasTiandituToken}
+                      title={t(labelKey)}
+                      onClick={() => setPlaceLabelMode(mode)}
                       className={cn(
-                        "block truncate text-[11px]",
-                        active ? "text-sp-text-secondary" : "text-sp-text-muted",
+                        "eo-segmented-pill flex-1 min-w-0 justify-center !h-6 !px-1 text-[11px] disabled:cursor-default",
+                        active && "eo-segmented-pill-active",
                       )}
                     >
-                      {description}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="mt-3 border-t border-sp-line px-1.5 pb-1 pt-2 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.annotation")}</span></div>
-          <div className="space-y-1">
-            {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
-              const preferenceKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
-              const preferred = annotationPreference[preferenceKey];
-              const effective = effectiveAnnotations[preferenceKey];
-              const lockedByLabels = effectiveLayerKey === "googleHybrid";
-              const locked = !hasTiandituToken || lockedByLabels;
-              const description = !hasTiandituToken
-                ? t("panels.map.tokenRequired")
-                : lockedByLabels
-                  ? t("panels.map.annotationSuppressed")
-                  : effective ? t("panels.map.annotationShown") : t("panels.map.annotationHidden");
-              const annotationLabel = ANNOTATION_LABEL_KEYS[annotation.key]
-                ? t(ANNOTATION_LABEL_KEYS[annotation.key])
-                : annotation.display_name;
-              return (
-                <button
-                  key={annotation.key}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={preferred}
-                  title={`${annotationLabel} · ${description}`}
-                  disabled={locked}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onPointerUp={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (locked) return;
-                    setAnnotationPreference((value) => ({
-                      ...value,
-                      [preferenceKey]: !value[preferenceKey],
-                    }));
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-sp-sm border px-2 py-1.5 text-left text-xs transition-colors disabled:cursor-default",
-                    effective
-                      ? "border-sp-accent/30 bg-sp-selected text-sp-text"
-                      : "border-transparent hover:bg-sp-hover",
-                    locked && "opacity-50",
-                  )}
-                >
-                  <span className={cn(
-                    "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
-                    preferred ? "border-sp-accent bg-sp-accent-fill text-sp-accent-ink" : "border-sp-line",
-                  )}>
-                    {preferred && <Check className="h-3 w-3" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{annotationLabel}</span>
-                    <span className="block truncate text-[11px] text-sp-text-muted">{description}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="mt-3 border-t border-sp-line px-1.5 pt-2 text-[11px] leading-5 text-sp-text-muted">
-            {t("panels.map.tiandituNote")}
-          </div>
-          {tiandituToken.trim().length === 0 && (
-            <div className="mt-2 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg p-2 text-[11px] leading-relaxed text-sp-warning-text">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <div className="min-w-0 flex-1">
-                <span>{t("panels.map.tiandituSharedKeyNotice")} </span>
-                <a
-                  href={TIANDITU_TOKEN_CONSOLE_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    void openExternalUrl(TIANDITU_TOKEN_CONSOLE_URL).then((res) => {
-                      if (!res?.ok && typeof window !== "undefined") {
-                        window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
-                      }
-                    }).catch(() => {
-                      if (typeof window !== "undefined") {
-                        window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
-                      }
-                    });
-                  }}
-                  className="inline-flex items-center gap-0.5 underline hover:opacity-80 cursor-pointer"
-                >
-                  <span>{t("panels.map.tiandituApplyTokenLink")}</span>
-                  <ArrowUpRight className="h-3 w-3 shrink-0" />
-                </a>
+                      {t(labelKey)}
+                    </button>
+                  );
+                })}
               </div>
             </div>
-          )}
-          </div>
-          <div className="mt-2 shrink-0 border-t border-sp-line px-1 pt-2 flex flex-col gap-1.5">
-            {hasLocalPmTilesSupport && (
+            <div className="border-t border-sp-line/70" aria-hidden="true" />
+            <div className="flex flex-col gap-1">
+              {hasLocalPmTilesSupport && (
+                <button
+                  type="button"
+                  data-testid="map-load-local-pmtiles-btn"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    void handlePickLocalPmTiles();
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1.5 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+                >
+                  <span>{t("panels.map.loadLocalPmTiles")}</span>
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+                </button>
+              )}
               <button
                 type="button"
-                data-testid="map-load-local-pmtiles-btn"
+                data-testid="map-open-tile-download-workbench-btn"
                 onClick={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
-                  void handlePickLocalPmTiles();
+                  const resolvedCurrentKey =
+                    PROVIDER_TO_XYZ_DOWNLOAD_SOURCE[effectiveLayerKey] ?? "arcgis_satellite";
+                  setLayersOpen(false);
+                  onOpenTileDownloadWorkbench?.(resolvedCurrentKey);
                 }}
-                className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+                className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1.5 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
               >
-                <span>{t("panels.map.loadLocalPmTiles")}</span>
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+                <span>{t("panels.map.openTileDownloadWorkbench")}</span>
+                <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
               </button>
+            </div>
+            {effectiveLayerKey.startsWith("tianditu") && (
+              <div className="text-[10.5px] leading-4 text-sp-text-muted">
+                {t("panels.map.tiandituNote")}
+              </div>
             )}
-            <button
-              type="button"
-              data-testid="map-open-tile-download-workbench-btn"
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                const resolvedCurrentKey =
-                  PROVIDER_TO_XYZ_DOWNLOAD_SOURCE[effectiveLayerKey] ?? "arcgis_satellite";
-                setLayersOpen(false);
-                onOpenTileDownloadWorkbench?.(resolvedCurrentKey);
-              }}
-              className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
-            >
-              <span>{t("panels.map.openTileDownloadWorkbench")}</span>
-              <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
-            </button>
+            {tiandituToken.trim().length === 0 &&
+              (effectiveLayerKey.startsWith("tianditu") ||
+                (placeLabelMode !== "off" && effectiveLayerKey !== "googleHybrid")) && (
+              <div className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-1.5 text-[10.5px] leading-relaxed text-sp-warning-text">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <span>{t("panels.map.tiandituSharedKeyNotice")} </span>
+                  <a
+                    href={TIANDITU_TOKEN_CONSOLE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      void openExternalUrl(TIANDITU_TOKEN_CONSOLE_URL).then((res) => {
+                        if (!res?.ok && typeof window !== "undefined") {
+                          window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
+                        }
+                      }).catch(() => {
+                        if (typeof window !== "undefined") {
+                          window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
+                        }
+                      });
+                    }}
+                    className="inline-flex items-center gap-0.5 underline hover:opacity-80 cursor-pointer"
+                  >
+                    <span>{t("panels.map.tiandituApplyTokenLink")}</span>
+                    <ArrowUpRight className="h-3 w-3 shrink-0" />
+                  </a>
+                </div>
+              </div>
+            )}
           </div>
+            }
+            onFocusBounds={handleGisFocusBounds}
+            onToggleGeeLayer={handleGisToggleGeeLayer}
+            onOpacityGeeLayer={handleGisOpacityGeeLayer}
+            onPinGeeLayer={handleGisPinGeeLayer}
+            onRemoveGeeLayer={handleGisRemoveGeeLayer}
+            onClearUnpinnedGeeLayers={handleGisClearUnpinnedGeeLayers}
+            onSwipeGeeChange={handleGisSwipeGeeChange}
+            onZoomGeeBbox={handleGisZoomGeeBbox}
+            onToggleAgentLayer={onToggleAgentLayer}
+            onRemoveAgentLayer={onRemoveAgentLayer}
+            onToggleGeodataVisible={(visible) => setGeodataOverlayVisible(visible)}
+            onClearGeodataOverlay={onClearGeodataOverlay}
+            onClearLocalPmTiles={() => updateActiveLocalPmTiles(null)}
+            onClearPinnedPreviews={onClearPinnedPreviews}
+            onRemovePinnedPreview={onRemovePinnedPreview}
+          />
         </div>
       )}
 

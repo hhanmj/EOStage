@@ -8,6 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 import type { SceneRow } from "../../lib/bridge.ts";
+import { formatBytes } from "./rowProjection.ts";
 import type { RowTaskState, ApplicationTask, TaskFailureSummary, StoreTaskSummary } from "./types.ts";
 import {
   sortScenes,
@@ -218,6 +219,8 @@ test("W5-3b (c) 勾选摘要 checkedSummary", async (t) => {
     assert.strictEqual(resAllKnown.count, 2);
     assert.strictEqual(resAllKnown.unknownCount, 0);
     assert.strictEqual(resAllKnown.summaryText, "已勾选 2（3.0 GB）");
+    assert.strictEqual(formatBytes(s1.file_size_remote), "1.0 GB");
+    assert.strictEqual(formatBytes(s2.file_size_remote), "2.0 GB");
 
     // 部分未知
     const resPartial = checkedSummary(scenes, new Set(["S1", "S2", "S3"]));

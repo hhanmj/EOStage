@@ -7,13 +7,13 @@
  * 2. 「工作步骤显示」(transcript-view / work-steps)：
  *    - stepDetailMode: "concise" | "detailed" —— 选择希望看到多少工具调用与思考链细节（简洁 / 详细）
  *    - collapseTiming: "completion" | "next-input" —— 工作步骤收起时机（回答结束后 / 下次有新消息时）
- *    - foldedReplies: "all" | "final" —— 收起后显示的回复（全部回复 / 仅最终回答）
+ *    - foldedReplies: "all" | "final_only" —— 收起后显示的回复（全部回复 / 仅最终回答）
  */
 
 export type ContextHudMode = "minimal" | "pro";
 export type AgentStepDetailMode = "concise" | "detailed";
 export type WorkStepsCollapseTiming = "completion" | "next-input";
-export type WorkStepsFoldedReplies = "all" | "final";
+export type WorkStepsFoldedReplies = "all" | "final_only";
 
 export interface PerformanceOnlyPrefs {
   hudMode: ContextHudMode;
@@ -39,7 +39,7 @@ const DEFAULT_PREFS: PerformanceAndUsagePrefs = {
   hudMode: "minimal",
   stepDetailMode: "concise",
   collapseTiming: "completion",
-  foldedReplies: "all",
+  foldedReplies: "final_only",
 };
 
 let memoryPrefs: PerformanceAndUsagePrefs = { ...DEFAULT_PREFS };
@@ -68,7 +68,9 @@ function normalizeCollapseTiming(val: unknown): WorkStepsCollapseTiming {
 }
 
 function normalizeFoldedReplies(val: unknown): WorkStepsFoldedReplies {
-  return val === "final" ? "final" : "all";
+  // 默认统一为「仅最终回答」(final_only)：多步工具回合默认合并展示，保持内聚。
+  // 仅当用户显式选择「全部回复」(all) 时才保留逐条展示；旧值 "final" 及未知值一并迁移为 final_only。
+  return val === "all" ? "all" : "final_only";
 }
 
 export function getPerformanceAndUsagePrefs(): PerformanceAndUsagePrefs {
@@ -310,17 +312,45 @@ export interface FoldedReplyVisibilityInput {
 }
 
 /**
- * 计算在工作步骤收起后是否隐藏本轮中间助手回复（对齐 DSH foldedReplies: "all" | "final"）：
- * - 仅当处于简洁模式、工作步骤已收起、且「收起后显示的回复」设为「仅最终回答」(final) 时，
+ * 计算在工作步骤收起后是否隐藏本轮中间助手回复（foldedReplies: "all" | "final_only"）：
+ * - 仅当处于简洁模式、工作步骤已收起、且「收起后显示的回复」设为「仅最终回答」(final_only) 时，
  *   隐藏同一回合内后续仍有最终回答/结论的中间助手回复。
  */
 export function shouldHideIntermediateReply(
   input: FoldedReplyVisibilityInput
 ): boolean {
   if (input.stepDetailMode === "detailed") return false;
-  if (input.foldedReplies !== "final") return false;
+  if (input.foldedReplies !== "final_only") return false;
   if (!input.isWorkStepsCollapsed) return false;
   return input.hasLaterAssistantReplyInTurn;
+}
+
+export interface FoldIntermediateReplyToTraceInput {
+  role: string;
+  /** 该条是否是本回合的最终回答（结论或末条 assistant 正文） */
+  isFinalReply: boolean;
+  /** 本回合是否存在真实工作步骤（工具调用 / 思考 / 计划卡）可折叠收纳 */
+  hasProcessItem: boolean;
+  /** 用户「收起后显示的回复」偏好："all" 时显式逐条展示，不折入时间线 */
+  foldedReplies: WorkStepsFoldedReplies;
+}
+
+/**
+ * 判断一条工具调用前的中间过渡助手正文是否应折入轮次工作过程时间线。
+ * 多步工具调用回合中，模型在每次工具调用前输出的过渡句若各自成独立气泡，
+ * 会各自带一份重复的 [复制][重试] 操作栏，视觉上割裂。
+ * 在默认的「仅最终回答」(final_only) 策略下，只要本回合存在工作步骤，这些过渡正文一律
+ * 收纳进时间线，折叠态外层仅保留唯一最终回答及其唯一操作栏；当用户显式选择「全部回复」(all)
+ * 时则不折入，仍在时间线外逐条展示中间回复（但不重复挂操作栏）。
+ * 单步纯文本回答（hasProcessItem=false，或该条即最终回答）不受影响。
+ */
+export function shouldFoldIntermediateReplyToTrace(
+  input: FoldIntermediateReplyToTraceInput
+): boolean {
+  if (input.role !== "assistant") return false;
+  if (input.isFinalReply) return false;
+  if (!input.hasProcessItem) return false;
+  return input.foldedReplies !== "all";
 }
 
 export interface ContextTelemetryRunSummary {

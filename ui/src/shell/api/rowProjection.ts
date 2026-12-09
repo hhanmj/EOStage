@@ -9,6 +9,7 @@
 import type { SnapshotItem, RowTaskState, RowAction } from "./types.ts";
 import { t } from "../../i18n/index.ts";
 import type { SceneRow } from "../../lib/bridge.ts";
+import { formatBinaryByteSize } from "../../lib/formatByteSize.ts";
 
 /**
  * 长文件名中间截断（视觉基线 §4b-6）
@@ -20,12 +21,7 @@ export function truncateMiddle(name: string, headChars = 20, tailChars = 14): st
 }
 
 export function formatBytes(bytes?: number | null): string {
-  if (bytes === undefined || bytes === null || Number.isNaN(bytes) || bytes < 0) return t("mapWorkbench.row.unknown");
-  if (bytes === 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const val = (bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1);
-  return `${val} ${units[i]}`;
+  return formatBinaryByteSize(bytes, t("mapWorkbench.row.unknown"));
 }
 
 /** 科学属性里的数值：有限数字，或可完整解析为整数的数字字符串；其他一律视为缺失。 */

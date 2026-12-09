@@ -373,6 +373,7 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
   // Basemap switcher renders localized Japanese basemap & annotation titles and tooltips (zero Simplified Chinese)
   const layersBtn = view.getByTestId("map-tool-btn-layers");
   fireEvent.click(layersBtn);
+  fireEvent.click(view.getByTestId("gis-basemap-tiles-toggle"));
   const fullTextAfterLayers = view.container.textContent || "";
   const fullTitlesAfterLayers = Array.from(view.container.querySelectorAll("*"))
     .map((el) => el.getAttribute("title") || "")
@@ -388,8 +389,7 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
     "高徳衛星",
     "天地図 衛星",
     "天地図 ベクタ",
-    "天地図 画像注記",
-    "天地図 ベクタ注記",
+    "注記",
   ]) {
     assert.equal(fullTextAfterLayers.includes(expectedJaLabel), true, `basemap switcher missing ja label: ${expectedJaLabel}`);
   }
@@ -403,8 +403,6 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
     "高德卫星",
     "天地图卫星",
     "天地图矢量",
-    "天地图影像注记",
-    "天地图矢量注记",
     "部分网络不可达",
     "GCJ-02 图源",
   ]) {

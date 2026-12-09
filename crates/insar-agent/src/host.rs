@@ -50,6 +50,7 @@ pub trait UnifiedApplication: Send {
         revision: u64,
         page: u32,
         page_size: u32,
+        fields: Option<&[String]>,
     ) -> Result<Value, ErrorClass>;
     fn application_create_task(
         &self,
@@ -206,6 +207,10 @@ pub struct AgentBatchPageInput {
     pub revision: u64,
     pub page: u32,
     pub page_size: u32,
+    /// Optional compact projection: canonical field names or common aliases.
+    /// Omitted or empty keeps the default compact scene summary.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,7 +299,18 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
             require(
                 (1..=100).contains(&r.page_size),
                 "page_size must be 1 to 100",
-            )
+            )?;
+            if let Some(fields) = &r.fields {
+                require(
+                    fields.len() <= 64,
+                    "fields must name at most 64 entries",
+                )?;
+                require(
+                    fields.iter().all(|field| scalar(field, 64)),
+                    &format!("every field name {SCALAR}"),
+                )?;
+            }
+            Ok(())
         }),
         "search_progress" => parse::<AgentSearchProgressInput>(input)
             .and_then(|r| require(scalar(&r.request_id, 128), &format!("request_id {SCALAR}"))),
@@ -920,6 +936,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                     request.revision,
                     request.page,
                     request.page_size,
+                    request.fields.as_deref(),
                 )?
             }
             "search_progress" => self

@@ -182,6 +182,20 @@ fn agent_local_file_tools_are_typed_and_exports_have_no_direct_registration() {
 }
 
 #[test]
+fn explicit_agent_workbench_batch_import_is_typed_and_registered() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    assert!(commands.contains("pub async fn agent_import_workbench_batch"));
+    assert!(commands.contains("session_import_workbench_batch(&session_id, request)"));
+    assert!(commands.contains("request: crate::agent::AgentImportWorkbenchBatchRequest"));
+    assert!(shell.contains("commands::agent_import_workbench_batch"));
+    assert_eq!(
+        nearest_tauri_command_attribute(commands, "agent_import_workbench_batch"),
+        "#[tauri::command]"
+    );
+}
+
+#[test]
 fn external_urls_use_the_registered_native_os_opener() {
     let commands = include_str!("../src/commands.rs");
     let external_url = include_str!("../src/external_url.rs");

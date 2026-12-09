@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatByteSize } from "./formatByteSize.ts";
+import { formatBinaryByteSize, formatByteSize } from "./formatByteSize.ts";
 
 test("sizes use decimal units consistently from bytes through multi-GB NISAR products", () => {
   for (const [value, label] of [
@@ -16,4 +16,10 @@ test("unknown sizes stay distinct from a measured zero", () => {
     assert.equal(formatByteSize(value), "—");
     assert.equal(formatByteSize(value, "总量未知"), "总量未知");
   }
+});
+
+test("result rows and checked totals share the same binary GB formatter", () => {
+  assert.equal(formatBinaryByteSize(3 * 1024 ** 3), "3.0 GB");
+  assert.equal(formatBinaryByteSize(0), "0 B");
+  assert.equal(formatBinaryByteSize(-1, "未知"), "未知");
 });

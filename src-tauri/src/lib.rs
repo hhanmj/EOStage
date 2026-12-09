@@ -2596,6 +2596,7 @@ fn run_desktop_with_application_service(
             commands::agent_run_cancel,
             commands::agent_runs_list,
             commands::agent_session_work,
+            commands::agent_import_workbench_batch,
             commands::agent_session_truncate,
             commands::agent_session_workspace_state,
             commands::agent_session_set_working_aoi,

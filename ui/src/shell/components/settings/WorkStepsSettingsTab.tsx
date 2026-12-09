@@ -5,7 +5,7 @@
  * 专门管理 Agent 思考链与工作步骤的信息显示完整程度：
  * 1. 工作步骤显示 (stepDetailMode): 简洁 (concise) ⇄ 详细 (detailed)
  * 2. 工作步骤收起时机 (collapseTiming): 回答结束后 (completion) ⇄ 下次有新消息时 (next-input)
- * 3. 收起后显示的回复 (foldedReplies): 全部回复 (all) ⇄ 仅最终回答 (final)
+ * 3. 收起后显示的回复 (foldedReplies): 全部回复 (all) ⇄ 仅最终回答 (final_only)
  */
 
 import React, { useEffect, useState } from "react";
@@ -161,9 +161,9 @@ export function WorkStepsSettingsTab() {
                 <button
                   type="button"
                   data-testid="work-step-replies-final"
-                  aria-pressed={prefs.foldedReplies === "final"}
-                  data-active={prefs.foldedReplies === "final"}
-                  onClick={() => handleFoldedReplies("final")}
+                  aria-pressed={prefs.foldedReplies === "final_only"}
+                  data-active={prefs.foldedReplies === "final_only"}
+                  onClick={() => handleFoldedReplies("final_only")}
                   className="eo-segmented-pill h-[26px] px-3 text-[12px] cursor-pointer"
                 >
                   <span>{t("settings.transcript.foldedRepliesFinal")}</span>

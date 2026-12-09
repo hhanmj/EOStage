@@ -390,7 +390,7 @@
   {
    "tool_id": "batch_page",
    "version": 1,
-   "description": "Page one frozen search batch with task row states",
+   "description": "Page one frozen search batch with task row states. Pass optional fields (e.g. [filename, acquisition_date]) to return a compact per-scene listing that can list 100+ filenames in a single call; default omits heavy payloads, URLs, metadata and geometry. If a page is too large the result is capped with truncated/returned_count/omitted_count and an actionable hint instead of being silently cut.",
    "target_command": "application_batch_page",
    "input_ref": "AgentBatchPageInput",
    "output_ref": "AgentBatchPageOutput",
