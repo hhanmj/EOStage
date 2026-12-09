@@ -16,6 +16,7 @@ import {
   Cpu,
   Database,
   Download,
+  Eye,
   FileCode2,
   FileText,
   Gauge,
@@ -25,6 +26,7 @@ import {
   Layers,
   ListChecks,
   ListTodo,
+  LocateFixed,
   MapPin,
   MessageSquareMore,
   Plug,
@@ -36,13 +38,11 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   SquareTerminal,
-  Terminal,
-  Waypoints,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
 
-export type ToolSemanticCategory = "spatial" | "sensing" | "delivery" | "system";
+export type ToolSemanticCategory = "spatial" | "sensing" | "delivery" | "system" | "local_execution";
 
 export interface ToolSemanticMeta {
   category: ToolSemanticCategory;
@@ -66,6 +66,7 @@ const TONE_BY_CATEGORY: Record<
   sensing: MONOCHROME_TONE,
   delivery: MONOCHROME_TONE,
   system: MONOCHROME_TONE,
+  local_execution: MONOCHROME_TONE,
 };
 
 interface RawToolEntry {
@@ -80,6 +81,16 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     category: "spatial",
     icon: Compass,
     defaultBriefZh: "读取当前绑定的研究区范围",
+  },
+  local_raster_inspect: {
+    category: "spatial",
+    icon: Eye,
+    defaultBriefZh: "读取本机栅格文件结构与预览信息",
+  },
+  coordinate_convert: {
+    category: "spatial",
+    icon: LocateFixed,
+    defaultBriefZh: "转换坐标参考系与空间坐标",
   },
   working_aoi_set: {
     category: "spatial",
@@ -117,14 +128,14 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     defaultBriefZh: "检测本机 GDAL/PROJ 与外部 GIS 环境",
   },
   gis_local_process: {
-    category: "spatial",
-    icon: Waypoints,
-    defaultBriefZh: "执行保精度栅格重投影或矢量缓冲",
+    category: "local_execution",
+    icon: SquareTerminal,
+    defaultBriefZh: "执行宿主受控的本机 GIS 处理命令",
   },
   gis_external_execute: {
-    category: "spatial",
+    category: "local_execution",
     icon: SquareTerminal,
-    defaultBriefZh: "调用外部 GIS 引擎生成交付工程",
+    defaultBriefZh: "调用宿主受控的外部 GIS 执行命令",
   },
   geo_vector_prepare: {
     category: "spatial",
@@ -312,6 +323,39 @@ export function resolveToolSemanticMeta(toolId: string | undefined | null): Tool
   }
 
   const lower = normalized.toLowerCase();
+  if (
+    lower.includes("mcp") ||
+    lower.startsWith("mcp_") ||
+    lower.startsWith("mcp__")
+  ) {
+    return {
+      category: "system",
+      icon: Plug,
+      ...TONE_BY_CATEGORY.system,
+      defaultBriefZh: "调用外部 MCP 扩展工具",
+    };
+  }
+  if (
+    lower === "bash" ||
+    lower === "exec" ||
+    lower === "shell" ||
+    lower === "local_shell" ||
+    lower === "run_command" ||
+    lower === "local_command" ||
+    lower === "command_execution" ||
+    lower === "execute_command" ||
+    lower === "shell_command" ||
+    lower === "terminal_command" ||
+    lower === "local_controlled_execution" ||
+    lower === "controlled_local_execution"
+  ) {
+    return {
+      category: "local_execution",
+      icon: SquareTerminal,
+      ...TONE_BY_CATEGORY.local_execution,
+      defaultBriefZh: "执行宿主受控的本机命令",
+    };
+  }
   if (lower.includes("web") || lower.includes("fetch") || lower.includes("http") || lower.includes("reader") || lower.includes("browser")) {
     return {
       category: "system",
@@ -328,21 +372,17 @@ export function resolveToolSemanticMeta(toolId: string | undefined | null): Tool
       defaultBriefZh: "检索外部工具或关联数据记录",
     };
   }
-  if (lower.startsWith("mcp_") || lower.startsWith("mcp__") || lower.includes("mcp")) {
-    return {
-      category: "system",
-      icon: Plug,
-      ...TONE_BY_CATEGORY.system,
-      defaultBriefZh: "调用外部 MCP 扩展工具",
-    };
-  }
 
   return {
     category: "system",
-    icon: Terminal,
+    icon: Wrench,
     ...TONE_BY_CATEGORY.system,
     defaultBriefZh: "执行辅助诊断与上下文读取",
   };
+}
+
+export function isLocalControlledExecutionTool(toolId: string | undefined | null): boolean {
+  return resolveToolSemanticMeta(toolId).category === "local_execution";
 }
 
 export function renderToolSemanticGlyph(

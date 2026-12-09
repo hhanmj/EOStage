@@ -664,6 +664,7 @@ export const shell: Messages["shell"] = {
     layoutContract: "A1 layout specification",
     standardScene: "Standard full view",
     conversationFull: "Full conversation (search + confirmation + task cards + evidence rows)",
+    harnessToolStates: "Tool and permission states",
     planPending: "Plan card · Pending approval",
     confirmPending: "Confirmation card · Pending",
     confirmApproved: "Confirmation card · Approved",

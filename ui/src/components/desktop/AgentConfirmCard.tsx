@@ -5,7 +5,8 @@
  */
 
 import React, { useState, useId, useMemo } from "react";
-import { ShieldCheck, MapPin, Download, ChevronRight } from "lucide-react";
+import { MapPin, Download, ChevronRight } from "lucide-react";
+import { AgentStatusBadge, AgentStatusIcon, resolveAgentStatusPresentation } from "./agent/agentStatusPresentation";
 import { cn } from "@/lib/utils";
 import type {
   StreamConfirmCardItem,
@@ -361,6 +362,12 @@ export function AgentConfirmCard({
       : [];
 
   const isPendingManual = proj.state === "pending" && !isAuto;
+  const confirmStatus = isAuto
+    ? "auto_by_mode"
+    : proj.state === "pending"
+    ? "approval_pending"
+    : proj.state;
+  const confirmStatusLabel = t(resolveAgentStatusPresentation(confirmStatus).labelKey);
 
   return (
     <div
@@ -375,7 +382,7 @@ export function AgentConfirmCard({
     >
       {/* 同心圆外框眉栏（EOStage ChatArtifactCardEyebrow 风格 + MCP 决策顶栏） */}
       <div className="cds-decision-header flex items-center gap-2 px-3 py-1.5">
-        <ShieldCheck className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+        <AgentStatusIcon status={confirmStatus} label={confirmStatusLabel} />
         <span className="text-xs font-semibold text-sp-text flex-1 tracking-tight">
           {t("agent.confirm.title")}
         </span>
@@ -394,28 +401,27 @@ export function AgentConfirmCard({
           </>
         ) : (
           <>
+            {proj.state === "pending" && (
+              <AgentStatusBadge
+                status="approval_pending"
+                label={t("agent.confirm.pending")}
+                testId="agent-confirm-pending-badge"
+              />
+            )}
             {proj.state === "approved" && (
-              <span className="rounded-full bg-sp-success-bg text-sp-success-text px-2 py-0.5 text-xs font-semibold">
-                {t("agent.confirm.approved")}
-              </span>
+              <AgentStatusBadge status="approved" testId="agent-confirm-approved-badge" />
             )}
             {proj.state === "rejected" && (
-              <span className="rounded-full bg-sp-danger-bg text-sp-danger-text px-2 py-0.5 text-xs font-semibold">
-                {t("agent.confirm.rejected")}
-              </span>
+              <AgentStatusBadge status="rejected" testId="agent-confirm-rejected-badge" />
             )}
             {proj.state === "expired" && (
-              <span className="rounded-full bg-sp-warning-bg text-sp-warning-text px-2 py-0.5 text-xs font-semibold">
-                {t("agent.confirm.expired")}
-              </span>
+              <AgentStatusBadge status="expired" testId="agent-confirm-expired-badge" />
             )}
             {proj.state === "superseded" && (
-              <span
-                data-testid="agent-confirm-superseded-badge"
-                className="rounded-full bg-sp-surface text-sp-text-muted border border-sp-line px-2 py-0.5 text-xs font-medium"
-              >
-                {t("agent.confirm.superseded")}
-              </span>
+              <AgentStatusBadge
+                status="superseded"
+                testId="agent-confirm-superseded-badge"
+              />
             )}
           </>
         )}
