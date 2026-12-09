@@ -39,6 +39,7 @@ export interface AgentConclusionCardProps {
     action: "pause" | "resume" | "cancel" | "retry"
   ) => Promise<void>;
   showActionBar?: boolean;
+  evidenceOnly?: boolean;
   turnIndex?: number;
   isRunning?: boolean;
   onRetryTurn?: (runId?: string, turnIndex?: number) => void | Promise<void>;
@@ -93,6 +94,7 @@ export function AgentConclusionCard({
   agentTasks = [],
   onTaskAction,
   showActionBar,
+  evidenceOnly = false,
   turnIndex,
   isRunning = false,
   onRetryTurn,
@@ -241,6 +243,7 @@ export function AgentConclusionCard({
           onRequestUsageDetail={onRequestUsageDetail}
           citationEvidence={citationEvidence}
           onSelectBatchRef={onSelectBatchRef}
+          evidenceOnly={evidenceOnly}
         />
       )}
     </div>

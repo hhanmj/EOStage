@@ -6365,8 +6365,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
                         case "conclusion": {
                           const isLastTerminalForRun = lastTerminalIdxByRunId.get(item.run_id) === idx;
-                          const isSelectedFinalReply =
-                            turnProcessMeta.finalReplyIdxByItemIdx.get(idx) === idx;
+                          const isSelectedFinalReply = turnProcessMeta.finalReplyIdxByItemIdx.has(idx)
+                            ? turnProcessMeta.finalReplyIdxByItemIdx.get(idx) === idx
+                            : isLastTerminalForRun;
+                          const conclusionEvidence = projectEvidence(item);
+                          const hasCitationEvidence =
+                            conclusionEvidence.status !== "uncited" &&
+                            (conclusionEvidence.refs.length > 0 || (item.claims?.length ?? 0) > 0);
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full flex flex-col gap-2 select-text">
                               <AgentConclusionCard
@@ -6375,11 +6380,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 isEvidenceExpanded={expandedEvidences[item.run_id] || false}
                                 onToggleEvidenceExpand={toggleEvidenceExpand}
                                 onTaskAction={onTaskAction}
-                                showActionBar={
-                                  turnProcessMeta.finalReplyIdxByItemIdx.get(idx) === idx ||
-                                  (!turnProcessMeta.finalReplyIdxByItemIdx.has(idx) &&
-                                    lastTerminalIdxByRunId.get(item.run_id) === idx)
-                                }
+                                showActionBar={isSelectedFinalReply || hasCitationEvidence}
+                                evidenceOnly={!isSelectedFinalReply}
                                 turnIndex={idx}
                                 isRunning={activeRunId === item.run_id}
                                 onRetryTurn={() => handleRetryTurn(item.run_id)}

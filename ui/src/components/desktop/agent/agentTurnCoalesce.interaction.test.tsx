@@ -1290,4 +1290,49 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
     }
   );
+
+  await suite.test(
+    "16. 不同正文的中间结论仍可访问引用凭据且不重复结束控件",
+    async () => {
+      const events = buildExportTurnEvents(["conclusion", "message"]).map((event) =>
+        event.kind === "conclusion"
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                text: DISTINCT_CONCLUSION,
+                claims: [
+                  {
+                    statement: "备用目录已确认。",
+                    verified: true,
+                    refs: [
+                      {
+                        kind: "batch",
+                        id: "batch-fallback",
+                        label: "备用目录批次",
+                        trace_sequence: 5,
+                        response_count: 1,
+                      },
+                    ],
+                  },
+                ],
+              },
+            }
+          : event
+      );
+      installExportEvents(events);
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+
+      await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      fireEvent.click(view.getByTestId("agent-turn-process-toggle"));
+      await waitFor(() => view.getByTestId("btn-turn-citations"));
+      assert.equal(view.queryAllByTestId("agent-assistant-evidence-actions").length, 1);
+      assert.equal(view.queryAllByTestId("agent-assistant-turn-actions").length, 1);
+      const evidenceActions = view.getByTestId("agent-assistant-evidence-actions");
+      assert.equal(evidenceActions.querySelector("[data-testid='btn-copy-assistant-msg']"), null);
+      assert.equal(evidenceActions.querySelector("[data-testid='btn-retry-turn']"), null);
+      fireEvent.click(view.getByTestId("btn-turn-citations"));
+      assert.ok(view.getByTestId("turn-citations-popover").textContent?.includes("备用目录批次"));
+    }
+  );
 });
