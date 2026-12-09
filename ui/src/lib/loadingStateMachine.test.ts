@@ -176,18 +176,38 @@ test("resumed tasks never divide historical pre-existing bytes or items by sessi
   assert.equal(liveSpeedEta.kind, "eta");
   assert.match(liveSpeedEta.textZh, /^约 12 天/);
 
-  // Incremental fallback only counts bytes completed since session baseline
+  // Incremental fallback only counts bytes completed since session baseline when ratePerSecond is absent (null/undefined)
   const deltaBytes = 20 * 1024 * 1024; // +20 MB in 10s => 2 MB/s
   const incrementalBytesEta = estimateRemainingEta({
     startedAtMs: 1000,
     nowMs: 11000,
     completed: doneBytes + deltaBytes,
     total: totalBytes,
-    ratePerSecond: 0,
+    ratePerSecond: undefined,
     baselineCompleted: doneBytes,
   });
   assert.equal(incrementalBytesEta.kind, "eta");
   assert.ok((incrementalBytesEta.secondsLeft ?? 0) > 100_000);
+
+  // Authoritative bytes_per_second === 0 NEVER falls back to sessionDelta / elapsed
+  // (e.g. local_reuse skipped a 5 GB file in 1.5s while the next scene stalls at 0 B/s)
+  const localReuseJump = 5 * 1024 * 1024 * 1024;
+  const authoritativeZeroSpeed = estimateDownloadTaskEta(
+    {
+      task_id: "resumed-local-reuse",
+      status: "running",
+      done_bytes: doneBytes + localReuseJump,
+      total_bytes: totalBytes,
+      bytes_per_second: 0,
+      items_count: 110,
+      completed_items_count: 64,
+    },
+    1000,
+    2500,
+    { doneBytes, completedItems: 63 }
+  );
+  assert.equal(authoritativeZeroSpeed.kind, "estimating");
+  assert.equal(authoritativeZeroSpeed.textZh, "估算中…");
 
   // Item-count fallback with baseline=63: 0 new items -> "估算中…"; +2 items in 10s -> 0.2 items/s -> 225s
   const stalledItems = estimateDownloadTaskEta(

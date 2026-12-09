@@ -114,3 +114,50 @@ test("resumed high-byte DownloadTaskRow shows realistic multi-day ETA at 195.6 K
   assert.ok(view.getByText(/估算中…/));
   assert.equal(view.queryByText(/秒剩余/), null);
 });
+
+test("DownloadTaskRow shows '估算中…' when bytes_per_second drops to 0 after +100MB or +5GB local_reuse jump", async () => {
+  const baseDone = Math.round(342.1 * 1024 * 1024 * 1024);
+  const totalBytes = Math.round(550.4 * 1024 * 1024 * 1024);
+  const initial: ApplicationTask = {
+    task_id: "resumed-stall-row-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 断流测试",
+    provider: "ASF",
+    dataset: "SENTINEL-1",
+    status: "running",
+    done_bytes: baseDone,
+    total_bytes: totalBytes,
+    bytes_per_second: 10 * 1024 * 1024,
+    speed_formatted: "10.0 MB/s",
+    items_count: 110,
+    completed_items_count: 63,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[initial]} />);
+  assert.ok(view.getByText(/速度 10\.0 MB\/s/));
+  await waitFor(() => {
+    assert.ok(view.getByText(/小时/));
+  }, { timeout: 2500 });
+
+  // Simulate +5 GB local_reuse jump + 100 MB transferred, then stall to 0 B/s
+  view.rerender(
+    <DesktopDownloadDrawer
+      open
+      variant="page"
+      tasks={[
+        {
+          ...initial,
+          done_bytes: baseDone + 5 * 1024 * 1024 * 1024 + 100 * 1024 * 1024,
+          bytes_per_second: 0,
+          speed_formatted: undefined,
+        },
+      ]}
+    />,
+  );
+  assert.ok(view.getByText(/速度 --/));
+  assert.ok(view.getByText(/估算中…/));
+  assert.equal(view.queryByText(/秒剩余/), null);
+  assert.equal(view.queryByText(/分剩余/), null);
+});

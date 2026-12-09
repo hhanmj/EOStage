@@ -88,9 +88,11 @@ export function formatEtaSecondsZh(seconds: number): string {
  * Shows "估算中…" during the first 1 second (or before measurable rate), then
  * returns remaining seconds & formatted text.
  *
- * When `ratePerSecond` is absent or 0, fallback rate is derived ONLY from
- * strictly positive progress completed since `baselineCompleted` in the current
- * session (never dividing cumulative pre-existing `completed` by `elapsedMs`).
+ * When `ratePerSecond` is a finite number <= 0 (or non-finite number), it is treated
+ * as authoritative zero live speed and immediately returns "估算中…".
+ * Only when `ratePerSecond` is null/undefined (e.g. item-count or LongWork progress
+ * without byte-rate telemetry) is fallback rate derived from strictly positive
+ * progress completed since `baselineCompleted` in the current session.
  */
 export function estimateRemainingEta(input: EtaEstimateInput): EtaEstimateResult {
   const { startedAtMs, nowMs, completed, total, ratePerSecond, baselineCompleted } = input;
@@ -107,18 +109,25 @@ export function estimateRemainingEta(input: EtaEstimateInput): EtaEstimateResult
     return { kind: "estimating", secondsLeft: null, textZh: "估算中…" };
   }
 
+  if (typeof ratePerSecond === "number") {
+    if (!Number.isFinite(ratePerSecond) || ratePerSecond <= 0) {
+      return { kind: "estimating", secondsLeft: null, textZh: "估算中…" };
+    }
+    const remainingUnits = total - done;
+    const secondsLeft = Math.max(1, Math.ceil(remainingUnits / ratePerSecond));
+    return {
+      kind: "eta",
+      secondsLeft,
+      textZh: formatEtaSecondsZh(secondsLeft),
+    };
+  }
+
   const baseline =
     baselineCompleted != null && Number.isFinite(baselineCompleted)
       ? Math.max(0, Math.min(done, baselineCompleted))
       : 0;
   const sessionDelta = Math.max(0, done - baseline);
-
-  const measuredRate =
-    ratePerSecond != null && Number.isFinite(ratePerSecond) && ratePerSecond > 0
-      ? ratePerSecond
-      : sessionDelta > 0
-      ? sessionDelta / (elapsedMs / 1000)
-      : 0;
+  const measuredRate = sessionDelta > 0 ? sessionDelta / (elapsedMs / 1000) : 0;
 
   if (!Number.isFinite(measuredRate) || measuredRate <= 0) {
     return { kind: "estimating", secondsLeft: null, textZh: "估算中…" };
@@ -173,9 +182,7 @@ export function estimateDownloadTaskEta(
       completed: task.done_bytes,
       total: task.total_bytes,
       ratePerSecond:
-        typeof task.bytes_per_second === "number" && task.bytes_per_second > 0
-          ? task.bytes_per_second
-          : null,
+        typeof task.bytes_per_second === "number" ? task.bytes_per_second : null,
       baselineCompleted: baseline?.doneBytes ?? 0,
     });
   }

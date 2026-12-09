@@ -90,24 +90,29 @@ export function ProgressNotificationHost({
   const [pausedCardIds, setPausedCardIds] = useState<Set<string>>(() => new Set());
   const [dragState, setDragState] = useState<{ id: string; startX: number; offsetX: number } | null>(null);
 
-  // Track start times & active->terminal transitions seen in this session so historical
-  // completed tasks at boot do not flood the top-right corner, while newly finished tasks
-  // smoothly re-appear for 2s as a clickable completed/failed result notification.
-  const seenTaskStartedRef = useRef<Map<string, number>>(new Map());
-  const taskEtaSessionRef = useRef<
-    Map<
-      string,
-      {
-        status: string;
-        runningSinceMs: number;
-        baselineDoneBytes: number;
-        baselineCompletedItems: number;
-      }
-    >
-  >(new Map());
-  const seenActiveTaskIdsRef = useRef<Set<string>>(new Set());
-  const completedTaskAtRef = useRef<Map<string, number>>(new Map());
-  const prepStartedAtRef = useRef<Map<string, number>>(new Map());
+  // Track start times, active->terminal transitions, and per-session ETA baselines
+  // in state synchronized via useEffect (never mutating refs during render) and prune
+  // removed tasks so archived-then-retried task_ids start with a fresh baseline.
+  type TaskEtaSessionEntry = {
+    status: string;
+    runningSinceMs: number;
+    baselineDoneBytes: number;
+    baselineCompletedItems: number;
+  };
+  type ProgressTrackingState = {
+    seenTaskStarted: Map<string, number>;
+    seenActiveTaskIds: Set<string>;
+    completedTaskAt: Map<string, number>;
+    prepStartedAt: Map<string, number>;
+    taskEtaSession: Map<string, TaskEtaSessionEntry>;
+  };
+  const [tracking, setTracking] = useState<ProgressTrackingState>(() => ({
+    seenTaskStarted: new Map(),
+    seenActiveTaskIds: new Set(),
+    completedTaskAt: new Map(),
+    prepStartedAt: new Map(),
+    taskEtaSession: new Map(),
+  }));
   const cardTimersRef = useRef<Map<string, CardTimerEntry>>(new Map());
   const exitTimersRef = useRef<Map<string, number>>(new Map());
   const pausedCardIdsRef = useRef<Set<string>>(pausedCardIds);
@@ -176,72 +181,125 @@ export function ProgressNotificationHost({
     [clearCardAutoTimer, clearCardExitTimer, exitAnimationMs]
   );
 
-  // Keep transition timestamps synchronized with incoming `tasks` and `pendingPreparations`
-  // so newly terminal (completed/failed) cards render immediately and start their 2s TTL.
-  {
+  // Synchronize transition timestamps & per-session ETA baselines in useEffect
+  // and prune removed task/prep IDs so StrictMode double-renders and reused task IDs stay clean.
+  useEffect(() => {
     const syncNow = Date.now();
-    const activePrepIds = new Set(pendingPreparations.map((p) => p.id));
-    for (const id of prepStartedAtRef.current.keys()) {
-      if (!activePrepIds.has(id)) {
-        prepStartedAtRef.current.delete(id);
-      }
-    }
-    for (const prep of pendingPreparations) {
-      if (!prepStartedAtRef.current.has(prep.id)) {
-        prepStartedAtRef.current.set(prep.id, syncNow);
-      }
-    }
-    for (const task of tasks) {
-      if (task.status === "running" || task.status === "queued") {
-        seenActiveTaskIdsRef.current.add(task.task_id);
-        if (!seenTaskStartedRef.current.has(task.task_id)) {
-          const createdMs = task.created_at ? Date.parse(task.created_at) : NaN;
-          seenTaskStartedRef.current.set(
-            task.task_id,
-            Number.isFinite(createdMs) ? Math.min(createdMs, syncNow) : syncNow
-          );
+    setTracking((prev) => {
+      let changed = false;
+      const prepStartedAt = new Map(prev.prepStartedAt);
+      const seenTaskStarted = new Map(prev.seenTaskStarted);
+      const seenActiveTaskIds = new Set(prev.seenActiveTaskIds);
+      const completedTaskAt = new Map(prev.completedTaskAt);
+      const taskEtaSession = new Map(prev.taskEtaSession);
+
+      const activePrepIds = new Set(pendingPreparations.map((p) => p.id));
+      for (const id of prepStartedAt.keys()) {
+        if (!activePrepIds.has(id)) {
+          prepStartedAt.delete(id);
+          changed = true;
         }
-        const curDoneBytes = Number.isFinite(task.done_bytes) ? Math.max(0, task.done_bytes) : 0;
-        const curDoneItems =
-          typeof task.completed_items_count === "number" && Number.isFinite(task.completed_items_count)
-            ? Math.max(0, task.completed_items_count)
-            : 0;
-        if (task.status === "running") {
-          const prevSession = taskEtaSessionRef.current.get(task.task_id);
-          if (
-            !prevSession ||
-            prevSession.status !== "running" ||
-            curDoneBytes < prevSession.baselineDoneBytes ||
-            curDoneItems < prevSession.baselineCompletedItems
-          ) {
-            taskEtaSessionRef.current.set(task.task_id, {
-              status: "running",
+      }
+      for (const prep of pendingPreparations) {
+        if (!prepStartedAt.has(prep.id)) {
+          prepStartedAt.set(prep.id, syncNow);
+          changed = true;
+        }
+      }
+
+      const currentTaskIds = new Set(tasks.map((t) => t.task_id));
+      for (const id of seenTaskStarted.keys()) {
+        if (!currentTaskIds.has(id)) {
+          seenTaskStarted.delete(id);
+          changed = true;
+        }
+      }
+      for (const id of seenActiveTaskIds.keys()) {
+        if (!currentTaskIds.has(id)) {
+          seenActiveTaskIds.delete(id);
+          changed = true;
+        }
+      }
+      for (const id of completedTaskAt.keys()) {
+        if (!currentTaskIds.has(id)) {
+          completedTaskAt.delete(id);
+          changed = true;
+        }
+      }
+      for (const id of taskEtaSession.keys()) {
+        if (!currentTaskIds.has(id)) {
+          taskEtaSession.delete(id);
+          changed = true;
+        }
+      }
+
+      for (const task of tasks) {
+        if (task.status === "running" || task.status === "queued") {
+          if (!seenActiveTaskIds.has(task.task_id)) {
+            seenActiveTaskIds.add(task.task_id);
+            changed = true;
+          }
+          if (!seenTaskStarted.has(task.task_id)) {
+            const createdMs = task.created_at ? Date.parse(task.created_at) : NaN;
+            seenTaskStarted.set(
+              task.task_id,
+              Number.isFinite(createdMs) ? Math.min(createdMs, syncNow) : syncNow
+            );
+            changed = true;
+          }
+          const curDoneBytes = Number.isFinite(task.done_bytes) ? Math.max(0, task.done_bytes) : 0;
+          const curDoneItems =
+            typeof task.completed_items_count === "number" && Number.isFinite(task.completed_items_count)
+              ? Math.max(0, task.completed_items_count)
+              : 0;
+          const prevSession = taskEtaSession.get(task.task_id);
+          if (task.status === "running") {
+            if (
+              !prevSession ||
+              prevSession.status !== "running" ||
+              curDoneBytes < prevSession.baselineDoneBytes ||
+              curDoneItems < prevSession.baselineCompletedItems
+            ) {
+              taskEtaSession.set(task.task_id, {
+                status: "running",
+                runningSinceMs: syncNow,
+                baselineDoneBytes: curDoneBytes,
+                baselineCompletedItems: curDoneItems,
+              });
+              changed = true;
+            }
+          } else if (!prevSession || prevSession.status !== task.status) {
+            taskEtaSession.set(task.task_id, {
+              status: task.status,
               runningSinceMs: syncNow,
               baselineDoneBytes: curDoneBytes,
               baselineCompletedItems: curDoneItems,
             });
+            changed = true;
+          }
+          if (completedTaskAt.delete(task.task_id)) {
+            changed = true;
           }
         } else {
-          taskEtaSessionRef.current.set(task.task_id, {
-            status: task.status,
-            runningSinceMs: syncNow,
-            baselineDoneBytes: curDoneBytes,
-            baselineCompletedItems: curDoneItems,
-          });
-        }
-        completedTaskAtRef.current.delete(task.task_id);
-      } else {
-        taskEtaSessionRef.current.delete(task.task_id);
-        if (
-          (task.status === "completed" || task.status === "failed") &&
-          seenActiveTaskIdsRef.current.has(task.task_id) &&
-          !completedTaskAtRef.current.has(task.task_id)
-        ) {
-          completedTaskAtRef.current.set(task.task_id, syncNow);
+          if (taskEtaSession.delete(task.task_id)) {
+            changed = true;
+          }
+          if (
+            (task.status === "completed" || task.status === "failed") &&
+            seenActiveTaskIds.has(task.task_id) &&
+            !completedTaskAt.has(task.task_id)
+          ) {
+            completedTaskAt.set(task.task_id, syncNow);
+            changed = true;
+          }
         }
       }
-    }
-  }
+
+      return changed
+        ? { seenTaskStarted, seenActiveTaskIds, completedTaskAt, prepStartedAt, taskEtaSession }
+        : prev;
+    });
+  }, [tasks, pendingPreparations]);
 
   const terminalFallbackTtl = useCallback(
     (status: "completed" | "failed") => {
@@ -265,7 +323,7 @@ export function ProgressNotificationHost({
       if (t.status !== "completed" && t.status !== "failed") return false;
       if (dismissedTaskIds.has(t.task_id)) return false;
       if (autoDismissedPhases.has(`task:${t.task_id}:${t.status}`)) return false;
-      const finishedAt = completedTaskAtRef.current.get(t.task_id);
+      const finishedAt = tracking.completedTaskAt.get(t.task_id);
       if (finishedAt == null) return false;
       if (pausedCardIds.has(`task:${t.task_id}`)) return true;
       return nowMs - finishedAt < terminalFallbackTtl(t.status);
@@ -303,6 +361,7 @@ export function ProgressNotificationHost({
     pausedCardIds,
     nowMs,
     terminalFallbackTtl,
+    tracking,
   ]);
 
   useEffect(() => {
@@ -351,7 +410,7 @@ export function ProgressNotificationHost({
       const phaseKey = `${cardId}:${cardStatus}`;
       if (autoDismissedPhases.has(phaseKey)) continue;
 
-      const completedAt = completedTaskAtRef.current.get(task.task_id);
+      const completedAt = tracking.completedTaskAt.get(task.task_id);
       const justFinished =
         (task.status === "completed" || task.status === "failed") &&
         completedAt != null &&
@@ -360,7 +419,7 @@ export function ProgressNotificationHost({
 
       const parsedCreated = task.created_at ? Date.parse(task.created_at) : NaN;
       const fallbackStart = Number.isFinite(parsedCreated) ? Math.min(parsedCreated, nowMs) : nowMs;
-      const startedAt = seenTaskStartedRef.current.get(task.task_id) ?? fallbackStart;
+      const startedAt = tracking.seenTaskStarted.get(task.task_id) ?? fallbackStart;
       if (isRunning && nowMs - startedAt < LONG_WORK_ENTRY_DELAY_MS) continue;
 
       const hasBytesTotal =
@@ -383,7 +442,7 @@ export function ProgressNotificationHost({
             ? Math.min(100, Math.round((itemsDone / task.items_count!) * 100))
             : null;
 
-      const etaSession = taskEtaSessionRef.current.get(task.task_id);
+      const etaSession = tracking.taskEtaSession.get(task.task_id);
       const hasLiveRate =
         typeof task.bytes_per_second === "number" &&
         Number.isFinite(task.bytes_per_second) &&
@@ -485,7 +544,7 @@ export function ProgressNotificationHost({
       const phaseKey = `${cardId}:${cardStatus}`;
       if (autoDismissedPhases.has(phaseKey)) continue;
 
-      const startedAt = prepStartedAtRef.current.get(prep.id) ?? nowMs;
+      const startedAt = tracking.prepStartedAt.get(prep.id) ?? nowMs;
       if (prep.status === "preparing" && nowMs - startedAt < LONG_WORK_ENTRY_DELAY_MS) {
         continue;
       }
@@ -603,6 +662,7 @@ export function ProgressNotificationHost({
     longWorks,
     nowMs,
     dismissedTaskIds,
+    tracking,
     dismissedPrepIds,
     autoDismissedPhases,
     pausedCardIds,
