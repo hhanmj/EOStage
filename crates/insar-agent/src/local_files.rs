@@ -1658,14 +1658,21 @@ fn validate_coordinates(value: &Value, depth: usize, kind: &str) -> Result<(), L
     Ok(())
 }
 
+fn property_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.trim().to_owned()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
+    .filter(|text| !text.is_empty())
+}
+
 fn property_string(feature: &Value, key: &str) -> Option<String> {
     feature
         .get("properties")
         .and_then(|props| props.get(key))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
+        .and_then(property_text)
 }
 
 fn feature_label(feature: &Value) -> String {
@@ -1678,15 +1685,7 @@ fn feature_label(feature: &Value) -> String {
 fn feature_description(feature: &Value) -> String {
     let parts: Vec<String> = ["scene_id", "date", "orbit", "cloud_cover", "label"]
         .iter()
-        .filter_map(|key| {
-            feature
-                .get("properties")
-                .and_then(|props| props.get(key))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(|text| format!("{key}: {text}"))
-        })
+        .filter_map(|key| property_string(feature, key).map(|text| format!("{key}: {text}")))
         .collect();
     parts.join(" | ")
 }
@@ -2755,7 +2754,7 @@ pub fn batch_features(items: &[Value], selected_only: bool) -> Result<Value, Loc
         if let Some(value) = item.get("item_id").or_else(|| item.get("scene_id")) {
             properties.insert("scene_id".into(), value.clone());
         }
-        if let Some(value) = item.get("display_name") {
+        if let Some(value) = item.get("name").or_else(|| item.get("display_name")) {
             properties.insert("name".into(), value.clone());
         }
         if let Some(value) = item.get("acquisition_datetime") {
@@ -4267,6 +4266,23 @@ mod tests {
     // ---- Major 6: No fabricated footprints ----
 
     #[test]
+    fn batch_features_use_the_loader_name_field() {
+        let collection = batch_features(
+            &[json!({
+                "item_id": "S1A",
+                "name": "Product display name",
+                "footprint": {"type": "Point", "coordinates": [120.0, 30.0]}
+            })],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            collection["features"][0]["properties"]["name"],
+            json!("Product display name")
+        );
+    }
+
+    #[test]
     fn batch_features_skips_without_valid_geometry() {
         let items = vec![
             json!({"item_id": "S1A", "footprint": {"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]}}),
@@ -4461,6 +4477,21 @@ mod tests {
         let (path, second) = export_spatial_vector(&input("scene"), None).unwrap();
         assert!(second.renamed_from_existing);
         assert!(path.ends_with("scene_1.shp"));
+    }
+
+    #[test]
+    fn kml_descriptions_preserve_numeric_properties() {
+        let kml = String::from_utf8(
+            render_kml(&[json!({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [120.0, 30.0]},
+                "properties": {"cloud_cover": 12.5, "orbit": 116}
+            })])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(kml.contains("cloud_cover: 12.5"), "{kml}");
+        assert!(kml.contains("orbit: 116"), "{kml}");
     }
 
     #[test]
