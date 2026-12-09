@@ -1595,6 +1595,7 @@ export function InsarProcessingPage({
       pipelineStatus: inversionRuntime?.pipelineState ?? "idle",
       completedSteps,
       resultMetrics,
+      modeQuality: inversionRuntime?.modeQuality ?? null,
       recentErrors: insarErrorLog,
     });
   };

@@ -113,6 +113,34 @@ test("produces every required section with the closed whitelist shape", () => {
   assert.equal(validation.ok, true, validation.errors.join("; "));
 });
 
+test("projects the canonical mode-quality verdict into the Agent whitelist summary", () => {
+  const verdictId = "b".repeat(64);
+  const snapshot = buildInsarLiveContextSnapshot(baseInput({
+    modeQuality: {
+      status: "RISK",
+      base_mode: "no",
+      corrected_mode: "height_correlation",
+      verdict_id: verdictId,
+      reasons: [
+        { code: "STABLE_RMS_MEDIAN_WORSE" },
+        { code: "DEM_CORRELATION_INCREASE" },
+        { code: "SIGNAL_RETENTION_UNVERIFIED" },
+        { code: "VALID_MASK_UNAVAILABLE" },
+        { code: "FIFTH_REASON_MUST_BE_BOUNDED" },
+      ],
+    },
+  }));
+  const summary = String(snapshot.inversion?.result_metrics?.summary ?? "");
+  assert.match(summary, /mode_quality=RISK/);
+  assert.match(summary, /base_mode=no/);
+  assert.match(summary, /corrected_mode=height_correlation/);
+  assert.ok(summary.includes(`verdict_id=${verdictId}`));
+  assert.match(summary, /reason_codes=STABLE_RMS_MEDIAN_WORSE,DEM_CORRELATION_INCREASE,SIGNAL_RETENTION_UNVERIFIED/);
+  assert.doesNotMatch(summary, /VALID_MASK_UNAVAILABLE|FIFTH_REASON/);
+  assert.equal(snapshot.truncated, true);
+  assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+});
+
 test("builds a valid snapshot for every module 01-05 and the empty state", () => {
   for (const module of ["01", "02", "03", "04", "05"] as const) {
     const snapshot = buildInsarLiveContextSnapshot(

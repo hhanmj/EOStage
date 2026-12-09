@@ -83,6 +83,15 @@ export interface InsarCloudJobInput {
   deployment?: string | null;
 }
 
+/** Canonical quality identity copied from the Step 05 verdict. */
+export interface InsarModeQualityContextInput {
+  status: string;
+  base_mode: string;
+  corrected_mode: string;
+  verdict_id: string;
+  reasons?: ReadonlyArray<{ code: string }>;
+}
+
 /** One captured diagnostic; the four fields are encoded into a bounded string. */
 export interface InsarRecentErrorInput {
   module?: string | null;
@@ -126,6 +135,8 @@ export interface InsarLiveContextInput {
   pipelineStatus?: string | null;
   completedSteps?: readonly string[];
   resultMetrics?: Readonly<Record<string, unknown>> | null;
+  /** Canonical correction verdict shown by the UI; never inferred from status. */
+  modeQuality?: InsarModeQualityContextInput | null;
 
   /** Newest first; the builder keeps the first three for the wire snapshot. */
   recentErrors?: readonly InsarRecentErrorInput[];
@@ -228,6 +239,8 @@ const RESULT_METRIC_NUMBER_KEYS = [
   "steps_failed",
 ] as const;
 const RESULT_METRIC_STRING_KEYS = ["summary", "units", "stack"] as const;
+const MODE_QUALITY_MAX_REASON_CODES = 3;
+const MODE_QUALITY_REASON_CODE_MAX = 32;
 
 /**
  * Builds the passive InSAR process snapshot from page state.
@@ -298,7 +311,7 @@ export function buildInsarLiveContextSnapshot(
         flags,
       ),
       completed_steps: buildCompletedSteps(input.completedSteps, flags),
-      result_metrics: buildResultMetrics(input.resultMetrics, flags),
+      result_metrics: buildResultMetrics(input.resultMetrics, input.modeQuality, flags),
     },
     recent_errors: buildRecentErrors(input.recentErrors, flags),
     truncated: flags.truncated,
@@ -459,25 +472,63 @@ function buildCompletedSteps(
 
 function buildResultMetrics(
   metrics: Readonly<Record<string, unknown>> | null | undefined,
+  modeQuality: InsarModeQualityContextInput | null | undefined,
   flags: TrimFlags,
 ): Record<string, unknown> | null {
-  if (!metrics) return null;
   const out: Record<string, unknown> = {};
-  for (const key of RESULT_METRIC_NUMBER_KEYS) {
-    if (!(key in metrics)) continue;
-    const value = metrics[key];
-    if (typeof value === "number" && Number.isFinite(value)) {
-      out[key] = value;
+  if (metrics) {
+    for (const key of RESULT_METRIC_NUMBER_KEYS) {
+      if (!(key in metrics)) continue;
+      const value = metrics[key];
+      if (typeof value === "number" && Number.isFinite(value)) {
+        out[key] = value;
+      }
+    }
+    for (const key of RESULT_METRIC_STRING_KEYS) {
+      if (!(key in metrics)) continue;
+      const value = metrics[key];
+      if (typeof value === "string") {
+        out[key] = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
+      }
     }
   }
-  for (const key of RESULT_METRIC_STRING_KEYS) {
-    if (!(key in metrics)) continue;
-    const value = metrics[key];
-    if (typeof value === "string") {
-      out[key] = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
-    }
+  if (modeQuality) {
+    // Keep the complete canonical identity inside the existing whitelisted
+    // summary field.  This is additive at the wire-contract level: older
+    // snapshots simply omit it, while the backend preserves the string.
+    out.summary = formatModeQualitySummary(modeQuality, flags);
   }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+function formatModeQualitySummary(
+  verdict: InsarModeQualityContextInput,
+  flags: TrimFlags,
+): string {
+  const status = text(verdict.status, 16, flags) || "UNKNOWN";
+  const baseMode = text(verdict.base_mode, 32, flags) || "unknown";
+  const correctedMode = text(verdict.corrected_mode, 32, flags) || "unknown";
+  const verdictId = text(verdict.verdict_id, 64, flags) || "unknown";
+  const reasonCodes: string[] = [];
+  for (const reason of verdict.reasons ?? []) {
+    if (reasonCodes.length >= MODE_QUALITY_MAX_REASON_CODES) {
+      flags.truncated = true;
+      break;
+    }
+    const code = text(reason.code, MODE_QUALITY_REASON_CODE_MAX, flags);
+    if (code && !reasonCodes.includes(code)) reasonCodes.push(code);
+  }
+  return text(
+    [
+      `mode_quality=${status}`,
+      `base_mode=${baseMode}`,
+      `corrected_mode=${correctedMode}`,
+      `verdict_id=${verdictId}`,
+      `reason_codes=${reasonCodes.join(",") || "none"}`,
+    ].join(";"),
+    INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS,
+    flags,
+  );
 }
 
 /**

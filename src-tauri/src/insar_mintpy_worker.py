@@ -429,6 +429,10 @@ TROPO_TIMESERIES_FILES = {
     "height_correlation": "timeseries_tropHgt.h5",
 }
 PIPELINE_TROPO_MARKER = ".eostage_pipeline_tropo"
+MODE_QUALITY_CONTEXT_FILENAME = "mode_quality_context.json"
+NO_BASELINE_SOURCE = ".eostage/no_timeseries_source.h5"
+NO_BASELINE_TIMESERIES = ".eostage/no_baseline_timeseries.h5"
+NO_BASELINE_VELOCITY = ".eostage/no_baseline_velocity.h5"
 
 
 def expected_unwrap_dataset_name(method: str | None) -> str | None:
@@ -515,6 +519,20 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
                 "invert_network 执行完毕但未生成 timeseries.h5",
             )
         tropo_method = read_tropo_method_from_cfg(cfg_path)
+        # Preserve the immutable pre-troposphere stack before MintPy creates
+        # its corrected products.  Both the public raw stack and the private
+        # source copy carry explicit provenance so they can never be confused
+        # with timeseries_base.h5 when that file contains a correction.
+        import shutil
+
+        _stamp_h5_tropo(ts_path, "no")
+        no_source = mintpy_dir / NO_BASELINE_SOURCE
+        no_source.parent.mkdir(parents=True, exist_ok=True)
+        tmp_no_source = no_source.with_name(f".{no_source.name}.{os.getpid()}.tmp")
+        shutil.copy2(ts_path, tmp_no_source)
+        os.replace(tmp_no_source, no_source)
+        _stamp_h5_tropo(no_source, "no")
+
         corrected_path = None
         if tropo_method != "no":
             smallbaselineApp.main([str(cfg_path), "--dostep", "correct_troposphere"])
@@ -526,12 +544,13 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
                     f"MintPy correct_troposphere ({tropo_method}) 执行完毕但未生成预期的改正时间序列文件。",
                     {"troposphere": tropo_method, "expected_file": corrected_name},
                 )
+        if corrected_path is not None:
+            _stamp_h5_tropo(corrected_path, tropo_method)
         base_path = mintpy_dir / "timeseries_base.h5"
         tmp_base = mintpy_dir / ".timeseries_base.h5.tmp"
-        import shutil
-
         shutil.copy2(corrected_path or ts_path, tmp_base)
         os.replace(tmp_base, base_path)
+        _stamp_h5_tropo(base_path, tropo_method)
         (mintpy_dir / PIPELINE_TROPO_MARKER).write_text(tropo_method, encoding="utf-8")
         base_sha256 = sha256_file(base_path)
 
@@ -540,6 +559,14 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
         "step": step,
         "timeseries_base_sha256": base_sha256,
     }
+
+
+def _stamp_h5_tropo(path: Path, mode: str) -> None:
+    """Write explicit correction provenance without rewriting dataset links."""
+    import h5py
+
+    with h5py.File(path, "r+") as f:
+        f.attrs["EOSTAGE_TROPO"] = mode
 
 
 def locate_geometry_file(mintpy_dir: Path) -> Path | None:
@@ -821,9 +848,9 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 缺少完整输入或 signal_mask。")
         if provenance.get("signal_mask") != inputs.get("signal_mask"):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 signal_mask provenance 不一致。")
-        if provenance.get("base_observed_modes") not in ([], ["no"]):
+        if provenance.get("base_observed_modes") != ["no"]:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的基线产物来源不是 no。")
-        if provenance.get("base_timeseries_mode") not in ("", "no") or provenance.get("base_velocity_mode") not in ("", "no"):
+        if provenance.get("base_timeseries_mode") != "no" or provenance.get("base_velocity_mode") != "no":
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的基线文件来源不是 no。")
         if verdict.get("corrected_mode") != "no":
             if provenance.get("corrected_observed_modes") != [verdict.get("corrected_mode")]:
@@ -834,9 +861,9 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
                 raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正输入与基线相同。")
             if inputs["no_timeseries"] == inputs["corrected_timeseries"] or inputs["no_velocity"] == inputs["corrected_velocity"]:
                 raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正模式输入不能与基线相同。")
-        elif provenance.get("corrected_observed_modes") not in ([], ["no"]):
+        elif provenance.get("corrected_observed_modes") != ["no"]:
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 no 校正产物带有其他来源。")
-        elif provenance.get("corrected_timeseries_mode") not in ("", "no") or provenance.get("corrected_velocity_mode") not in ("", "no"):
+        elif provenance.get("corrected_timeseries_mode") != "no" or provenance.get("corrected_velocity_mode") != "no":
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 no 校正文件带有其他来源。")
 
         metrics = verdict.get("metrics") or {}
@@ -1215,7 +1242,17 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
     corr_vel_attrs = _read_quality_mode_attrs(corr_vel_path)
     no_attr_modes = {v for v in (*no_attrs.values(), *no_vel_attrs.values()) if v}
     corr_attr_modes = {v for v in (*corr_attrs.values(), *corr_vel_attrs.values()) if v}
-    if no_attr_modes and no_attr_modes != {"no"}:
+    if no_attrs.get("timeseries") != "no" or no_vel_attrs.get("velocity") != "no":
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "BASE_MODE_PROVENANCE_MISSING",
+            "未改正基线时间序列与速度文件必须同时标注 EOSTAGE_TROPO=no。",
+            observed_modes=sorted(no_attr_modes),
+            timeseries_mode=no_attrs.get("timeseries"),
+            velocity_mode=no_vel_attrs.get("velocity"),
+        )
+    if no_attr_modes != {"no"}:
         return _failed_mode_quality_verdict(
             base_mode,
             corrected_mode,
@@ -1224,6 +1261,16 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
             observed_modes=sorted(no_attr_modes),
         )
     if corrected_mode == "no":
+        if corr_attrs.get("timeseries") != "no" or corr_vel_attrs.get("velocity") != "no":
+            return _failed_mode_quality_verdict(
+                base_mode,
+                corrected_mode,
+                "CORRECTED_MODE_PROVENANCE_MISSING" if not corr_attr_modes else "CORRECTED_MODE_PROVENANCE_MISMATCH",
+                "no 改正产物必须同时标注 EOSTAGE_TROPO=no。",
+                observed_modes=sorted(corr_attr_modes),
+                timeseries_mode=corr_attrs.get("timeseries"),
+                velocity_mode=corr_vel_attrs.get("velocity"),
+            )
         if corr_attr_modes and corr_attr_modes != {"no"}:
             return _failed_mode_quality_verdict(
                 base_mode,
@@ -1480,24 +1527,56 @@ def persist_mode_quality_verdict(mintpy_dir: Path, verdict: dict[str, Any]) -> N
     os.replace(tmp, target)
 
 
+def _h5_has_tropo_mode(path: Path, expected: str) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        return _read_quality_mode_attrs(path).get("timeseries") == expected
+    except Exception:
+        return False
+
+
 def resolve_no_quality_files(mintpy_dir: Path) -> tuple[Path | None, Path | None]:
+    # New runs always materialize a baseline with the same reference, deramp
+    # and topographic-residual settings as the corrected result.  Older
+    # products remain readable, but timeseries_base.h5 is accepted only when
+    # its own provenance explicitly says it is the uncorrected stack.
     no_ts = next(
         (
             p
             for p in (
-                mintpy_dir / "timeseries_SET_ramp_demErr.h5",
-                mintpy_dir / "timeseries_SET_ramp.h5",
-                mintpy_dir / "timeseries_demErr.h5",
-                mintpy_dir / "timeseries_ramp.h5",
-                mintpy_dir / "timeseries.h5",
-                mintpy_dir / "timeseries_base.h5",
+                mintpy_dir / NO_BASELINE_TIMESERIES,
+                mintpy_dir / NO_BASELINE_SOURCE,
             )
-            if p.is_file()
+            if _h5_has_tropo_mode(p, "no")
         ),
         None,
     )
-    no_vel = mintpy_dir / "velocity.h5"
-    return no_ts, no_vel if no_vel.is_file() else None
+    if no_ts is None:
+        no_ts = next(
+            (
+                p
+                for p in (
+                    mintpy_dir / "timeseries_SET_ramp_demErr.h5",
+                    mintpy_dir / "timeseries_SET_ramp.h5",
+                    mintpy_dir / "timeseries_demErr.h5",
+                    mintpy_dir / "timeseries_ramp.h5",
+                    mintpy_dir / "timeseries.h5",
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+    if no_ts is None and _h5_has_tropo_mode(mintpy_dir / "timeseries_base.h5", "no"):
+        no_ts = mintpy_dir / "timeseries_base.h5"
+
+    generated_vel = mintpy_dir / NO_BASELINE_VELOCITY
+    if _h5_has_tropo_mode(generated_vel, "no"):
+        no_vel: Path | None = generated_vel
+    else:
+        legacy_vel = mintpy_dir / "velocity.h5"
+        no_vel = legacy_vel if legacy_vel.is_file() else None
+    return no_ts, no_vel
 
 
 def resolve_query_quality_modes(
@@ -1509,7 +1588,9 @@ def resolve_query_quality_modes(
 ) -> tuple[str, str, str | None]:
     marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
     marker_mode = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else ""
-    base_mode = marker_mode or "unknown"
+    # The comparison baseline is always the preserved pre-troposphere stack,
+    # never the pipeline's corrected timeseries_base.h5.
+    base_mode = "no" if marker_mode in MODE_QUALITY_MODES else "unknown"
     ts_mode = str(timeseries_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
     vel_mode = str(velocity_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
     is_derived_result = timeseries_path.name == "timeseries_corrected.h5" or velocity_path.name == "velocity_corrected.h5"
@@ -1528,6 +1609,98 @@ def resolve_query_quality_modes(
     if corrected_mode == "unknown":
         return base_mode, corrected_mode, "CORRECTED_MODE_PROVENANCE_MISSING"
     return base_mode, corrected_mode, None
+
+
+def _mode_quality_context_path(mintpy_dir: Path) -> Path:
+    return mintpy_dir / ".eostage" / MODE_QUALITY_CONTEXT_FILENAME
+
+
+def _quality_file_signature(path: Path) -> list[int] | None:
+    if not path.is_file():
+        return None
+    stat = path.stat()
+    return [int(stat.st_size), int(stat.st_mtime_ns)]
+
+
+def persist_mode_quality_context(
+    mintpy_dir: Path,
+    verdict: dict[str, Any],
+    temporal_coherence_threshold: float,
+    signal_mask: Path | None,
+) -> None:
+    inputs = verdict.get("inputs") or {}
+    signatures = {
+        key: _quality_file_signature(Path(value))
+        for key, value in inputs.items()
+        if isinstance(value, str) and value.strip()
+    }
+    context = {
+        "schema_version": 1,
+        "base_mode": verdict.get("base_mode"),
+        "corrected_mode": verdict.get("corrected_mode"),
+        "temporal_coherence_threshold": float(temporal_coherence_threshold),
+        "signal_mask": str(signal_mask) if signal_mask else None,
+        "thresholds": verdict.get("thresholds") or {},
+        "inputs": inputs,
+        "file_signatures": signatures,
+    }
+    target = _mode_quality_context_path(mintpy_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def load_mode_quality_context(mintpy_dir: Path) -> dict[str, Any] | None:
+    path = _mode_quality_context_path(mintpy_dir)
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return value if isinstance(value, dict) and value.get("schema_version") == 1 else None
+
+
+def reusable_mode_quality_verdict(
+    mintpy_dir: Path,
+    corrected_timeseries: Path,
+    corrected_velocity: Path,
+) -> dict[str, Any] | None:
+    """Return the canonical verdict only while its exact products are active."""
+    canonical_path = mintpy_dir / ".eostage" / "mode_quality.json"
+    if not canonical_path.is_file():
+        return None
+    try:
+        verdict = json.loads(canonical_path.read_text(encoding="utf-8"))
+        validate_mode_quality_verdict(verdict)
+    except Exception:
+        return None
+    inputs = verdict.get("inputs") or {}
+    if not inputs.get("corrected_timeseries") or not inputs.get("corrected_velocity"):
+        return None
+    try:
+        same_products = (
+            Path(inputs["corrected_timeseries"]).resolve() == corrected_timeseries.resolve()
+            and Path(inputs["corrected_velocity"]).resolve() == corrected_velocity.resolve()
+        )
+    except Exception:
+        same_products = False
+    if not same_products:
+        return None
+    context = load_mode_quality_context(mintpy_dir)
+    if context is None:
+        # Legacy canonical verdicts predate the context sidecar.  Reuse them
+        # rather than silently reevaluating with a different default threshold.
+        return verdict
+    expected_signatures = context.get("file_signatures") or {}
+    for key, expected in expected_signatures.items():
+        value = inputs.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        if _quality_file_signature(Path(value)) != expected:
+            return None
+    return verdict
 
 
 def production_mode_quality(
@@ -1571,6 +1744,7 @@ def production_mode_quality(
             }
         )
         persist_mode_quality_verdict(mintpy_dir, verdict)
+        persist_mode_quality_context(mintpy_dir, verdict, temporal_coherence_threshold, signal_mask)
         return verdict
     try:
         verdict = mode_quality(
@@ -1614,10 +1788,56 @@ def production_mode_quality(
             }
         )
     persist_mode_quality_verdict(mintpy_dir, verdict)
+    persist_mode_quality_context(mintpy_dir, verdict, temporal_coherence_threshold, signal_mask)
     return verdict
 
 
 def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Apply reversible processing and materialize a matching true-no baseline."""
+    import copy
+
+    mintpy_dir = Path(cfg["mintpy_dir"])
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    if not marker_path.is_file():
+        raise WorkerError(
+            "MINTPY_BASE_MODE_PROVENANCE_MISSING",
+            "应用校正前缺少 .eostage_pipeline_tropo 来源标记，禁止回退为 no。",
+        )
+    pipeline_tropo = _normalize_quality_mode(marker_path.read_text(encoding="utf-8").strip(), "base_mode")
+    requested_mode = _normalize_quality_mode(cfg.get("troposphere") or "no", "corrected_mode")
+
+    corrected_cfg = copy.deepcopy(cfg)
+    corrected_cfg["_skip_quality"] = True
+    report = _mode_apply_corrections_core(corrected_cfg)
+
+    baseline_cfg = copy.deepcopy(cfg)
+    baseline_cfg.update(
+        {
+            "_quality_baseline": True,
+            "_skip_quality": True,
+            "troposphere": "no",
+            "reference_lalo": f"{report['reference_lat']},{report['reference_lon']}",
+            "reference_date": report["reference_date"],
+        }
+    )
+    _mode_apply_corrections_core(baseline_cfg)
+
+    signal_mask = Path(cfg["signal_mask"]) if str(cfg.get("signal_mask") or "").strip() else None
+    mode_quality_verdict = production_mode_quality(
+        mintpy_dir,
+        Path(report["timeseries_h5_path"]),
+        Path(report["velocity_h5_path"]),
+        "no",
+        requested_mode,
+        float(cfg.get("temporal_coherence_threshold", 0.7)),
+        signal_mask,
+    )
+    report["mode_quality"] = mode_quality_verdict
+    report["pipeline_tropo"] = pipeline_tropo
+    return report
+
+
+def _mode_apply_corrections_core(cfg: dict[str, Any]) -> dict[str, Any]:
     import h5py
     import numpy as np
 
@@ -1629,35 +1849,47 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
             "应用校正前缺少 .eostage_pipeline_tropo 来源标记，禁止回退为 no。",
         )
     pipeline_tropo = _normalize_quality_mode(marker_path.read_text(encoding="utf-8").strip(), "base_mode")
-    tropo_mode = _normalize_quality_mode(cfg.get("troposphere") or "no", "corrected_mode")
-    base_path = mintpy_dir / "timeseries_base.h5"
-    if not base_path.is_file():
-        fallback = mintpy_dir / "timeseries.h5"
-        if fallback.is_file():
-            import shutil
-            tmp_base = mintpy_dir / ".timeseries_base.h5.tmp"
-            shutil.copy2(fallback, tmp_base)
-            os.replace(tmp_base, base_path)
-        else:
-            raise WorkerError("MINTPY_BASE_MISSING", "未找到 timeseries_base.h5，请先运行反演阶段 invert_network。")
+    quality_baseline = bool(cfg.get("_quality_baseline"))
+    tropo_mode = "no" if quality_baseline else _normalize_quality_mode(cfg.get("troposphere") or "no", "corrected_mode")
+    if quality_baseline:
+        base_path = mintpy_dir / NO_BASELINE_SOURCE
+        if not base_path.is_file():
+            base_path = mintpy_dir / "timeseries.h5"
+        output_dir = mintpy_dir / ".eostage"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ts_out_path = output_dir / "no_baseline_timeseries.h5"
+        vel_out_path = output_dir / "no_baseline_velocity.h5"
+        mask_out_path = output_dir / "no_baseline_mask.h5"
+    else:
+        base_path = mintpy_dir / "timeseries_base.h5"
+        if not base_path.is_file():
+            fallback = mintpy_dir / "timeseries.h5"
+            if fallback.is_file():
+                import shutil
 
-    derived_dir = mintpy_dir / "derived"
-    derived_dir.mkdir(parents=True, exist_ok=True)
-    ts_out_path = derived_dir / "timeseries_corrected.h5"
-    vel_out_path = derived_dir / "velocity_corrected.h5"
-    mask_out_path = derived_dir / "mask_temp_coh.h5"
-    tmp_ts_out = derived_dir / ".timeseries_corrected.h5.tmp"
-    tmp_vel_out = derived_dir / ".velocity_corrected.h5.tmp"
-    tmp_mask_out = derived_dir / ".mask_temp_coh.h5.tmp"
+                tmp_base = mintpy_dir / ".timeseries_base.h5.tmp"
+                shutil.copy2(fallback, tmp_base)
+                os.replace(tmp_base, base_path)
+                _stamp_h5_tropo(base_path, pipeline_tropo)
+            else:
+                raise WorkerError("MINTPY_BASE_MISSING", "未找到 timeseries_base.h5，请先运行反演阶段 invert_network。")
+        output_dir = mintpy_dir / "derived"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ts_out_path = output_dir / "timeseries_corrected.h5"
+        vel_out_path = output_dir / "velocity_corrected.h5"
+        mask_out_path = output_dir / "mask_temp_coh.h5"
+    tmp_ts_out = output_dir / f".{ts_out_path.name}.{os.getpid()}.tmp"
+    tmp_vel_out = output_dir / f".{vel_out_path.name}.{os.getpid()}.tmp"
+    tmp_mask_out = output_dir / f".{mask_out_path.name}.{os.getpid()}.tmp"
 
     deramp_mode = str(cfg.get("deramp") or "linear").lower()
-    if pipeline_tropo != tropo_mode and tropo_mode != "height_correlation":
+    if not quality_baseline and pipeline_tropo != tropo_mode and tropo_mode != "height_correlation":
         raise WorkerError(
             "INSAR_TROPO_MODE_MISMATCH",
             f"当前反演基底已应用 {pipeline_tropo} 对流层改正，不能直接切换为 {tropo_mode}；请重新运行 MintPy 反演。",
             {"pipeline_troposphere": pipeline_tropo, "requested_troposphere": tropo_mode},
         )
-    tropo_already_applied = pipeline_tropo == tropo_mode
+    tropo_already_applied = False if quality_baseline else pipeline_tropo == tropo_mode
     topo_res_enabled = bool(cfg.get("topographic_residual", True))
     temp_coh_thresh = float(cfg.get("temporal_coherence_threshold", 0.7))
     memory_budget_mb = float(cfg.get("memory_budget_mb", 3072.0))
@@ -1884,16 +2116,7 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
     os.replace(tmp_mask_out, mask_out_path)
 
     valid_vel_mm = vel_arr[valid_mask & np.isfinite(vel_arr)] * 1000.0
-    mode_quality_verdict = production_mode_quality(
-        mintpy_dir,
-        ts_out_path,
-        vel_out_path,
-        pipeline_tropo,
-        tropo_mode,
-        temp_coh_thresh,
-        signal_mask,
-    )
-    return {
+    report = {
         "ok": True,
         "streaming_mode": "row_block_streaming" if use_streaming else "in_memory",
         "row_block_size": int(row_block),
@@ -1918,9 +2141,19 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
         "velocity_h5_path": str(vel_out_path),
         "timeseries_h5_path": str(ts_out_path),
         "mask_h5_path": str(mask_out_path),
-        "mode_quality": mode_quality_verdict,
         "warnings": warnings,
     }
+    if not bool(cfg.get("_skip_quality")):
+        report["mode_quality"] = production_mode_quality(
+            mintpy_dir,
+            ts_out_path,
+            vel_out_path,
+            "no",
+            tropo_mode,
+            temp_coh_thresh,
+            signal_mask,
+        )
+    return report
 
 
 def resolve_active_result_files(mintpy_dir: Path) -> tuple[Path, Path, Path | None]:
@@ -2270,8 +2503,24 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         ts_attrs,
         attrs,
     )
-    signal_mask = Path(cfg["signal_mask"]) if str(cfg.get("signal_mask") or "").strip() else None
-    if mode_error is not None:
+    active_context = load_mode_quality_context(mintpy_dir)
+    if str(cfg.get("signal_mask") or "").strip():
+        signal_mask = Path(cfg["signal_mask"])
+    elif active_context and active_context.get("signal_mask"):
+        signal_mask = Path(active_context["signal_mask"])
+    else:
+        signal_mask = None
+    reusable_verdict = reusable_mode_quality_verdict(mintpy_dir, ts_path, vel_path)
+    requested_signal_mask = str(cfg.get("signal_mask") or "").strip()
+    canonical_signal_mask = str(
+        ((reusable_verdict or {}).get("inputs") or {}).get("signal_mask")
+        or (active_context or {}).get("signal_mask")
+        or ""
+    )
+    signal_mask_unchanged = not requested_signal_mask or requested_signal_mask == canonical_signal_mask
+    if reusable_verdict is not None and mode_error is None and signal_mask_unchanged:
+        mode_quality_verdict = reusable_verdict
+    elif mode_error is not None:
         mode_quality_verdict = _failed_mode_quality_verdict(
             base_mode,
             corrected_mode,
@@ -2281,13 +2530,15 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
     else:
         try:
+            active_threshold = float(active_context.get("temporal_coherence_threshold", 0.7)) if active_context else 0.7
             mode_quality_verdict = production_mode_quality(
                 mintpy_dir,
                 ts_path,
                 vel_path,
                 base_mode,
                 corrected_mode,
-                signal_mask=signal_mask,
+                active_threshold,
+                signal_mask,
             )
         except Exception as exc:
             severity = "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK"

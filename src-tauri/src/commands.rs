@@ -6443,7 +6443,11 @@ pub async fn insar_mintpy_query_result(
     tauri::async_runtime::spawn_blocking(move || {
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
-        crate::insar_mintpy::query_result(&data_dir, &request)
+        crate::insar_mintpy::query_result(
+            &app.state::<crate::insar_mintpy::InsarMintpyRuntimeState>(),
+            &data_dir,
+            &request,
+        )
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?

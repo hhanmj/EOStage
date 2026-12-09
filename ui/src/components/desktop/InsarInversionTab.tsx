@@ -24,6 +24,7 @@ import {
   type ExternalGisInspectReport,
 } from "@/lib/bridge";
 import { formatBytes } from "@/shell/api/rowProjection";
+import { selectCanonicalInsarModeQuality } from "@/lib/insarModeQuality";
 import {
   extractHyp3ErrorMessage,
   extractInsarErrorCode,
@@ -59,6 +60,7 @@ import {
   subscribeInsarPipelineEvents,
   type InsarErrorPrescription,
   type InsarPipelineRunStatus,
+  type InsarModeQualityVerdict,
   type InsarTransitWeatherReport,
 } from "@/shell/api/insarMintpy";
 import {
@@ -104,6 +106,9 @@ export interface InsarInversionRuntimeSummary {
   pairCount: number;
   currentStep: string | null;
   stageRecords: Array<{ step: string; status: string }>;
+  // Canonical Python/Rust verdict projected unchanged into the passive Agent
+  // context so the copilot cannot report a clean run that the UI marks RISK.
+  modeQuality?: InsarModeQualityVerdict | null;
 }
 
 const CANONICAL_MINTPY_STEPS = [
@@ -509,6 +514,11 @@ export function InsarInversionTab({
         step: stage.step,
         status: stage.status,
       })),
+      modeQuality: selectCanonicalInsarModeQuality(
+        overviewData?.mode_quality,
+        correctionsReport?.mode_quality,
+        pipelineStatus?.mode_quality,
+      ),
     });
   }, [
     activeCondaEnvInfo?.name,
@@ -517,12 +527,14 @@ export function InsarInversionTab({
     activeStackEpochCount,
     activeStackPairCount,
     activeStackReady,
+    correctionsReport?.mode_quality,
     hasMintpy,
     manifestError,
     manifestErrorCode,
     manifestStacks.length,
     onRuntimeStatusChange,
     overviewData,
+    overviewData?.mode_quality,
     pipelineError,
     pipelineErrorCode,
     pipelinePrescription?.code,
@@ -530,6 +542,7 @@ export function InsarInversionTab({
     pipelineStatus?.current_step,
     pipelineStatus?.stages,
     pipelineStatus?.state,
+    pipelineStatus?.mode_quality,
     probingEnv,
     resultMetaText,
     runningPipeline,

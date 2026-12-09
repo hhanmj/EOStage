@@ -1048,6 +1048,40 @@ mod tests {
     }
 
     #[test]
+    fn passive_agent_context_preserves_canonical_mode_quality_identity() {
+        let verdict_id = "b".repeat(64);
+        let summary = format!(
+            "mode_quality=RISK;base_mode=no;corrected_mode=height_correlation;verdict_id={verdict_id};reason_codes=STABLE_RMS_MEDIAN_WORSE,DEM_CORRELATION_INCREASE"
+        );
+        let context = sanitize_insar_context_value(
+            snapshot(json!({
+                "inversion": {
+                    "pipeline_status": "completed",
+                    "result_metrics": {"epochs": 24, "summary": summary, "note": "metrics-canary"}
+                }
+            })),
+            false,
+        )
+        .unwrap();
+        let block = passive_context_block(&context);
+        assert!(block.contains("mode_quality=RISK"), "{block}");
+        assert!(block.contains("base_mode=no"), "{block}");
+        assert!(
+            block.contains("corrected_mode=height_correlation"),
+            "{block}"
+        );
+        assert!(
+            block.contains(&format!("verdict_id={verdict_id}")),
+            "{block}"
+        );
+        assert!(
+            block.contains("reason_codes=STABLE_RMS_MEDIAN_WORSE,DEM_CORRELATION_INCREASE"),
+            "{block}"
+        );
+        assert!(!block.contains("metrics-canary"), "{block}");
+    }
+
+    #[test]
     fn a_local_path_with_spaces_is_masked_before_tokenization() {
         let value = snapshot(json!({
             "workflow": {

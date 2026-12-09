@@ -1830,24 +1830,22 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
         let base_observed = provenance
             .get("base_observed_modes")
             .and_then(|v| v.as_array());
-        if !matches!(base_observed, Some(values) if values.is_empty() || (values.len() == 1 && values[0].as_str() == Some("no")))
+        if !matches!(base_observed, Some(values) if values.len() == 1 && values[0].as_str() == Some("no"))
         {
             return Err(insar_err(
                 "INSAR_QUALITY_CONTRACT_INVALID",
                 "PASS verdict 的基线产物来源不是 no。",
             ));
         }
-        if !matches!(
-            provenance
-                .get("base_timeseries_mode")
-                .and_then(|v| v.as_str()),
-            None | Some("" | "no")
-        ) || !matches!(
-            provenance
+        if provenance
+            .get("base_timeseries_mode")
+            .and_then(|v| v.as_str())
+            != Some("no")
+            || provenance
                 .get("base_velocity_mode")
-                .and_then(|v| v.as_str()),
-            None | Some("" | "no")
-        ) {
+                .and_then(|v| v.as_str())
+                != Some("no")
+        {
             return Err(insar_err(
                 "INSAR_QUALITY_CONTRACT_INVALID",
                 "PASS verdict 的基线文件来源不是 no。",
@@ -1925,24 +1923,22 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
             let corrected_observed = provenance
                 .get("corrected_observed_modes")
                 .and_then(|v| v.as_array());
-            if !matches!(corrected_observed, Some(values) if values.is_empty() || (values.len() == 1 && values[0].as_str() == Some("no")))
+            if !matches!(corrected_observed, Some(values) if values.len() == 1 && values[0].as_str() == Some("no"))
             {
                 return Err(insar_err(
                     "INSAR_QUALITY_CONTRACT_INVALID",
                     "PASS verdict 的 no 校正产物带有其他来源。",
                 ));
             }
-            if !matches!(
-                provenance
-                    .get("corrected_timeseries_mode")
-                    .and_then(|v| v.as_str()),
-                None | Some("" | "no")
-            ) || !matches!(
-                provenance
+            if provenance
+                .get("corrected_timeseries_mode")
+                .and_then(|v| v.as_str())
+                != Some("no")
+                || provenance
                     .get("corrected_velocity_mode")
-                    .and_then(|v| v.as_str()),
-                None | Some("" | "no")
-            ) {
+                    .and_then(|v| v.as_str())
+                    != Some("no")
+            {
                 return Err(insar_err(
                     "INSAR_QUALITY_CONTRACT_INVALID",
                     "PASS verdict 的 no 校正文件带有其他来源。",
@@ -2189,6 +2185,18 @@ fn clear_canonical_mode_quality(mintpy_dir: &Path) -> Result<(), ShellError> {
         fs::remove_file(&path)
             .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("清理旧质量门禁真源失败: {e}")))?;
     }
+    for stale in [
+        "mode_quality_context.json",
+        "no_baseline_timeseries.h5",
+        "no_baseline_velocity.h5",
+        "no_baseline_mask.h5",
+    ] {
+        let path = mintpy_dir.join(EOSTAGE_META_DIR).join(stale);
+        if path.is_file() {
+            fs::remove_file(&path)
+                .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("清理旧质量基线失败: {e}")))?;
+        }
+    }
     let report_path = mintpy_dir
         .join(EOSTAGE_META_DIR)
         .join(CORRECTIONS_REPORT_FILENAME);
@@ -2209,13 +2217,24 @@ fn persist_mode_quality_verdict(
     mintpy_dir: &Path,
     verdict: &InsarModeQualityVerdict,
 ) -> Result<(), ShellError> {
+    persist_mode_quality_verdict_with_policy(mintpy_dir, verdict, false)
+}
+
+fn persist_mode_quality_verdict_with_policy(
+    mintpy_dir: &Path,
+    verdict: &InsarModeQualityVerdict,
+    replace_existing: bool,
+) -> Result<(), ShellError> {
     validate_mode_quality_verdict(verdict)?;
     if let Some(canonical) = read_canonical_mode_quality(mintpy_dir)? {
-        if &canonical != verdict {
+        if &canonical != verdict && !replace_existing {
             return Err(insar_err(
                 "INSAR_QUALITY_VERDICT_DRIFT",
                 "嵌入 verdict 与 mode_quality.json 真源不一致。",
             ));
+        }
+        if &canonical != verdict {
+            write_canonical_mode_quality(mintpy_dir, verdict)?;
         }
     } else {
         write_canonical_mode_quality(mintpy_dir, verdict)?;
@@ -2234,6 +2253,7 @@ fn persist_mode_quality_verdict(
 fn persist_mode_quality_value(
     mintpy_dir: &Path,
     value: &serde_json::Value,
+    replace_existing: bool,
 ) -> Result<InsarModeQualityVerdict, ShellError> {
     let verdict =
         serde_json::from_value::<InsarModeQualityVerdict>(value.clone()).map_err(|e| {
@@ -2242,16 +2262,17 @@ fn persist_mode_quality_value(
                 &format!("解析改正质量 verdict 失败: {e}"),
             )
         })?;
-    persist_mode_quality_verdict(mintpy_dir, &verdict)?;
+    persist_mode_quality_verdict_with_policy(mintpy_dir, &verdict, replace_existing)?;
     Ok(verdict)
 }
 
 fn canonicalize_result_mode_quality(
     mintpy_dir: &Path,
     result: &mut serde_json::Value,
+    replace_existing: bool,
 ) -> Result<(), ShellError> {
     if let Some(value) = result.get("mode_quality").cloned() {
-        let verdict = persist_mode_quality_value(mintpy_dir, &value)?;
+        let verdict = persist_mode_quality_value(mintpy_dir, &value, replace_existing)?;
         let canonical_value = serde_json::to_value(verdict)
             .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("序列化质量门禁真源失败: {e}")))?;
         if let Some(obj) = result.as_object_mut() {
@@ -2271,16 +2292,48 @@ fn validate_status_quality_consistency(
     mintpy_dir: &Path,
     status: &mut InsarPipelineRunStatus,
 ) -> Result<(), ShellError> {
+    // run_status.json is a projection of the canonical verdict.  A newer
+    // post-processing run may already have replaced the canonical file while
+    // an older status remains on disk or in memory; canonical always wins.
     if let Some(canonical) = read_canonical_mode_quality(mintpy_dir)? {
-        if let Some(projected) = &status.mode_quality {
-            if projected != &canonical {
-                return Err(insar_err(
-                    "INSAR_QUALITY_VERDICT_DRIFT",
-                    "运行状态中的质量门禁与 mode_quality.json 真源不一致。",
-                ));
-            }
+        if status.mode_quality.as_ref() != Some(&canonical) {
+            status.updated_at = Utc::now().to_rfc3339();
         }
         status.mode_quality = Some(canonical);
+    }
+    Ok(())
+}
+
+fn sync_runtime_mode_quality(
+    runtime: &InsarMintpyRuntimeState,
+    workspace_dir: &Path,
+    mintpy_dir: &Path,
+) -> Result<(), ShellError> {
+    let Some(mut status) = read_persisted_run_status(mintpy_dir) else {
+        return Ok(());
+    };
+    validate_status_quality_consistency(mintpy_dir, &mut status)?;
+    persist_run_status(mintpy_dir, &status);
+    runtime.record_status(&workspace_dir.to_string_lossy(), &status);
+    if let Some(verdict) = &status.mode_quality {
+        let report_path = mintpy_dir
+            .join(EOSTAGE_META_DIR)
+            .join(CORRECTIONS_REPORT_FILENAME);
+        if report_path.is_file() {
+            let text = fs::read_to_string(&report_path)
+                .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("读取改正台账失败: {e}")))?;
+            let mut report: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("解析改正台账失败: {e}")))?;
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert(
+                    "mode_quality".to_owned(),
+                    serde_json::to_value(verdict).map_err(|e| {
+                        insar_err("INSAR_SERDE_ERROR", &format!("序列化质量门禁失败: {e}"))
+                    })?,
+                );
+            }
+            write_atomic_json(&report_path, &report)?;
+        }
     }
     Ok(())
 }
@@ -2881,11 +2934,13 @@ pub fn get_run_status(
             {
                 let mut latest = latest;
                 validate_status_quality_consistency(&mintpy_dir, &mut latest)?;
+                runtime.record_status(&key, &latest);
                 return Ok(latest);
             }
         }
         let mut cached = cached;
         validate_status_quality_consistency(&mintpy_dir, &mut cached)?;
+        runtime.record_status(&key, &cached);
         return Ok(cached);
     }
     let persisted_path = ws
@@ -2903,6 +2958,7 @@ pub fn get_run_status(
     let mut status: InsarPipelineRunStatus = serde_json::from_str(&text)
         .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("解析运行状态失败: {e}")))?;
     validate_status_quality_consistency(&mintpy_dir, &mut status)?;
+    runtime.record_status(&key, &status);
     Ok(status)
 }
 
@@ -2953,15 +3009,17 @@ pub fn apply_corrections(
             obj.insert("peak_memory_bytes".to_owned(), serde_json::json!(m));
         }
     }
-    canonicalize_result_mode_quality(&mintpy_dir, &mut report)?;
+    canonicalize_result_mode_quality(&mintpy_dir, &mut report, true)?;
     let report_path = mintpy_dir
         .join(EOSTAGE_META_DIR)
         .join(CORRECTIONS_REPORT_FILENAME);
     write_atomic_json(&report_path, &report)?;
+    sync_runtime_mode_quality(runtime, &ws, &mintpy_dir)?;
     Ok(report)
 }
 
 pub fn query_result(
+    runtime: &InsarMintpyRuntimeState,
     app_data_dir: &Path,
     req: &InsarQueryResultRequest,
 ) -> Result<serde_json::Value, ShellError> {
@@ -2987,7 +3045,8 @@ pub fn query_result(
         &controller,
         None,
     )?;
-    canonicalize_result_mode_quality(&mintpy_dir, &mut val)?;
+    canonicalize_result_mode_quality(&mintpy_dir, &mut val, true)?;
+    sync_runtime_mode_quality(runtime, &ws, &mintpy_dir)?;
     let derived_dir_canon = fs::canonicalize(mintpy_dir.join("derived")).ok();
     for (path_key, url_key) in [
         ("preview_png_path", "preview_png_data_url"),
@@ -3765,10 +3824,27 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         let report_drift_err = build_deterministic_qc_brief(&ws).unwrap_err();
         assert_eq!(report_drift_err.code, "INSAR_QUALITY_VERDICT_DRIFT");
 
+        // A completed reversible post-processing run is allowed to supersede
+        // the previous canonical verdict; only stale projections fail closed.
+        persist_mode_quality_verdict_with_policy(&mintpy_dir, &drifted, true).unwrap();
+        assert_eq!(
+            read_canonical_mode_quality(&mintpy_dir).unwrap(),
+            Some(drifted.clone())
+        );
+
         let runtime = InsarMintpyRuntimeState::new();
-        runtime.record_status(&ws.to_string_lossy(), &status);
+        let mut stale_status = status.clone();
+        stale_status.mode_quality = Some(verdict.clone());
+        runtime.record_status(&ws.to_string_lossy(), &stale_status);
         let exposed = get_run_status(&runtime, &ws.to_string_lossy()).unwrap();
-        assert_eq!(exposed.mode_quality, Some(verdict.clone()));
+        assert_eq!(exposed.mode_quality, Some(drifted.clone()));
+        assert_eq!(
+            runtime
+                .cached_status(&ws.to_string_lossy())
+                .unwrap()
+                .mode_quality,
+            Some(drifted.clone())
+        );
         let serialized = serde_json::to_value(&exposed).unwrap();
         assert_eq!(serialized["mode_quality"]["status"], "RISK");
 
@@ -3800,6 +3876,20 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
             let err = validate_mode_quality_verdict(&tampered).unwrap_err();
             assert_eq!(err.code, "INSAR_QUALITY_CONTRACT_INVALID");
         }
+    }
+
+    #[test]
+    fn pass_verdict_requires_explicit_no_baseline_provenance() {
+        let mut verdict: InsarModeQualityVerdict = serde_json::from_str(include_str!(
+            "../tests/fixtures/insar_mode_quality_pass.json"
+        ))
+        .unwrap();
+        verdict.provenance["base_observed_modes"] = serde_json::json!([]);
+        verdict.provenance["base_timeseries_mode"] = serde_json::json!("");
+        verdict.provenance["base_velocity_mode"] = serde_json::json!("");
+        verdict.verdict_id = compute_mode_quality_verdict_id(&verdict).unwrap();
+        let err = validate_mode_quality_verdict(&verdict).unwrap_err();
+        assert_eq!(err.code, "INSAR_QUALITY_CONTRACT_INVALID");
     }
 
     #[test]
@@ -4353,6 +4443,7 @@ for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
         // Verify base timeseries_base.h5 stayed byte-identical to post-reref run
         // 7. Lazy overview & pixel time-series (center + out-of-bounds)
         let overview = query_result(
+            &runtime,
             &app_data,
             &InsarQueryResultRequest {
                 workspace_dir: ws.to_string_lossy().to_string(),

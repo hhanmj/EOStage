@@ -3,9 +3,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import numpy as np
@@ -82,6 +86,21 @@ class ModeQualityThresholdTests(unittest.TestCase):
         self.assertEqual(status, "FAIL")
         self.assertIn("INVALID_BASE_MODE", {r["code"] for r in reasons})
         self.assertIn("CORRECTED_MODE_NOT_DISTINCT", {r["code"] for r in reasons})
+
+    def test_query_mode_resolution_uses_true_no_baseline_for_corrected_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / ".eostage_pipeline_tropo").write_text("pyaps", encoding="utf-8")
+            self.assertEqual(
+                WORKER.resolve_query_quality_modes(
+                    root,
+                    root / "timeseries_corrected.h5",
+                    root / "velocity_corrected.h5",
+                    {"EOSTAGE_TROPO": "pyaps"},
+                    {"EOSTAGE_TROPO": "pyaps"},
+                ),
+                ("no", "pyaps", None),
+            )
 
     def test_query_mode_resolution_fails_closed_for_derived_missing_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -193,6 +212,16 @@ class ModeQualityThresholdTests(unittest.TestCase):
             tampered = WORKER._seal_mode_quality_verdict(tampered)
             with self.assertRaises(WORKER.WorkerError):
                 WORKER.validate_mode_quality_verdict(tampered)
+
+    def test_pass_validator_requires_explicit_no_baseline_provenance(self) -> None:
+        fixture = Path(__file__).parent / "fixtures" / "insar_mode_quality_pass.json"
+        verdict = json.loads(fixture.read_text(encoding="utf-8"))
+        verdict["provenance"]["base_observed_modes"] = []
+        verdict["provenance"]["base_timeseries_mode"] = ""
+        verdict["provenance"]["base_velocity_mode"] = ""
+        verdict = WORKER._seal_mode_quality_verdict(verdict)
+        with self.assertRaises(WORKER.WorkerError):
+            WORKER.validate_mode_quality_verdict(verdict)
 
     def test_dem_rise_and_severe_rms_rules(self) -> None:
         metrics = passing_metrics()
@@ -361,6 +390,114 @@ class ModeQualityHdf5Tests(unittest.TestCase):
         invalid_counts = WORKER._seal_mode_quality_verdict(invalid_counts)
         with self.assertRaises(WORKER.WorkerError):
             WORKER.validate_mode_quality_verdict(invalid_counts)
+
+    def test_resolve_no_quality_files_rejects_unverified_timeseries_base(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            base = root / "timeseries_base.h5"
+            self._write_h5(base, "timeseries", self.no_ts, dates=True, mode="pyaps")
+            self._write_h5(root / "velocity.h5", "velocity", self.no_velocity / 1000.0)
+            no_ts, _ = WORKER.resolve_no_quality_files(root)
+            self.assertIsNone(no_ts)
+            WORKER._stamp_h5_tropo(base, "no")
+            no_ts, _ = WORKER.resolve_no_quality_files(root)
+            self.assertEqual(no_ts, base)
+
+    def test_invert_network_preserves_and_stamps_true_no_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            cfg_path = root / "smallbaselineApp.cfg"
+            cfg_path.write_text("mintpy.troposphericDelay.method = pyaps\n", encoding="utf-8")
+            previous_cwd = Path.cwd()
+
+            def fake_main(args: list[str]) -> None:
+                step = args[args.index("--dostep") + 1]
+                if step == "invert_network":
+                    self._write_h5(root / "timeseries.h5", "timeseries", self.no_ts, dates=True)
+                elif step == "correct_troposphere":
+                    shutil.copy2(root / "timeseries.h5", root / "timeseries_ERA5.h5")
+
+            fake_cli = types.ModuleType("mintpy.cli")
+            fake_cli.smallbaselineApp = types.SimpleNamespace(main=fake_main)
+            fake_mintpy = types.ModuleType("mintpy")
+            fake_mintpy.cli = fake_cli
+            try:
+                with mock.patch.dict(sys.modules, {"mintpy": fake_mintpy, "mintpy.cli": fake_cli}):
+                    WORKER.mode_run_stage({"mintpy_dir": str(root), "cfg_path": str(cfg_path), "step": "invert_network"})
+            finally:
+                os.chdir(previous_cwd)
+            self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries.h5")["timeseries"], "no")
+            self.assertEqual(WORKER._read_quality_mode_attrs(root / WORKER.NO_BASELINE_SOURCE)["timeseries"], "no")
+            self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries_base.h5")["timeseries"], "pyaps")
+            self.assertEqual(WORKER._read_quality_mode_attrs(root / "timeseries_ERA5.h5")["timeseries"], "pyaps")
+
+    def test_apply_pyaps_materializes_matching_no_velocity_and_reuses_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "inputs").mkdir()
+            (root / "derived").mkdir()
+            (root / ".eostage_pipeline_tropo").write_text("pyaps", encoding="utf-8")
+            shutil.copy2(self.paths["no_timeseries"], root / "timeseries.h5")
+            shutil.copy2(self.paths["corrected_timeseries"], root / "timeseries_base.h5")
+            WORKER._stamp_h5_tropo(root / "timeseries.h5", "no")
+            WORKER._stamp_h5_tropo(root / "timeseries_base.h5", "pyaps")
+            shutil.copy2(self.paths["geometry"], root / "inputs" / "geometryGeo.h5")
+            shutil.copy2(self.paths["temporal_coherence"], root / "temporalCoherence.h5")
+            shutil.copy2(self.paths["mask"], root / "maskTempCoh.h5")
+            for name in ("timeseries.h5", "timeseries_base.h5"):
+                with h5py.File(root / name, "r+") as f:
+                    f.attrs.update({
+                        "X_FIRST": 500000.0,
+                        "Y_FIRST": 4000000.0,
+                        "X_STEP": 30.0,
+                        "Y_STEP": -30.0,
+                        "EPSG": 32611,
+                        "REF_Y": self.shape[0] // 2,
+                        "REF_X": self.shape[1] // 2,
+                        "REF_DATE": self.dates[0],
+                    })
+            report = WORKER.mode_apply_corrections({
+                "mintpy_dir": str(root),
+                "troposphere": "pyaps",
+                "deramp": "no",
+                "topographic_residual": False,
+                "temporal_coherence_threshold": 0.6,
+                "signal_mask": str(self.paths["signal_mask"]),
+            })
+            verdict = report["mode_quality"]
+            self.assertEqual(verdict["base_mode"], "no")
+            self.assertEqual(verdict["corrected_mode"], "pyaps")
+            self.assertNotIn("INVALID_BASE_MODE", {reason["code"] for reason in verdict["reasons"]})
+            self.assertNotIn("QUALITY_COMPARISON_INPUT_MISSING", {reason["code"] for reason in verdict["reasons"]})
+            self.assertTrue((root / WORKER.NO_BASELINE_VELOCITY).is_file())
+            self.assertEqual(WORKER._read_quality_mode_attrs(root / WORKER.NO_BASELINE_VELOCITY)["velocity"], "no")
+            with h5py.File(root / WORKER.NO_BASELINE_VELOCITY, "r") as baseline, h5py.File(report["velocity_h5_path"], "r") as corrected:
+                for key in ("REF_Y", "REF_X", "REF_DATE", "EOSTAGE_DERAMP", "EOSTAGE_TOPO_RES"):
+                    self.assertEqual(baseline.attrs[key], corrected.attrs[key], key)
+            context = WORKER.load_mode_quality_context(root)
+            self.assertEqual(context["temporal_coherence_threshold"], 0.6)
+            reused = WORKER.reusable_mode_quality_verdict(
+                root,
+                Path(report["timeseries_h5_path"]),
+                Path(report["velocity_h5_path"]),
+            )
+            self.assertEqual(reused, verdict)
+            fake_matplotlib = types.ModuleType("matplotlib")
+            fake_matplotlib.use = lambda _backend: None
+            fake_pyplot = types.ModuleType("matplotlib.pyplot")
+            fake_pyplot.imsave = lambda path, _rgba: Path(path).write_bytes(b"png")
+            fake_matplotlib.pyplot = fake_pyplot
+            with mock.patch.dict(sys.modules, {"matplotlib": fake_matplotlib, "matplotlib.pyplot": fake_pyplot}), mock.patch.object(
+                WORKER,
+                "render_velocity_rgba",
+                return_value=np.zeros((1, 1, 4), dtype=np.uint8),
+            ), mock.patch.object(WORKER, "build_web_mercator_overlay", return_value=None):
+                queried = WORKER.mode_query_result({
+                    "mintpy_dir": str(root),
+                    "preview_path": str(root / "derived" / "preview.png"),
+                })
+            self.assertEqual(queried["mode_quality"], verdict)
+            self.assertEqual(WORKER.load_mode_quality_context(root)["temporal_coherence_threshold"], 0.6)
 
     def test_apply_corrections_requires_base_mode_marker(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

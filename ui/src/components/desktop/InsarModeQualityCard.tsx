@@ -173,7 +173,7 @@ export function InsarModeQualityCard({ verdict }: { verdict: InsarModeQualityVer
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualitySignal")}</dt>
           <dd className="truncate font-mono text-sp-text">
-            {signal?.verification_status === "UNVERIFIED"
+            {signal?.verification_status !== "VERIFIED"
               ? t("panels.hyp3.inversionModeQualitySignalUnverified")
               : formatPercent(signal?.retention_ratio)}
           </dd>

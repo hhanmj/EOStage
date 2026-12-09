@@ -104,6 +104,30 @@ test("quality reasons are localized in English and Japanese", () => {
     assert.doesNotMatch(ja, /显著|产物|相关|质量/);
 });
 
+test("quality card localizes every non-verified signal state instead of an em dash", () => {
+  for (const verification_status of ["UNVERIFIED", "INSUFFICIENT_PAIRED_SAMPLE", "INSUFFICIENT_MASK_SAMPLE", "INCOMPLETE"]) {
+    const view = render(React.createElement(InsarModeQualityCard, {
+      verdict: {
+        ...RISK_VERDICT,
+        metrics: {
+          ...RISK_VERDICT.metrics,
+          high_signal_retention: {
+            ...RISK_VERDICT.metrics.high_signal_retention,
+            verification_status,
+            retention_ratio: null,
+          },
+        },
+      },
+    }));
+    try {
+      assert.match(view.getByTestId("insar-mode-quality-card").textContent ?? "", /未验证/);
+      assert.doesNotMatch(view.getByTestId("insar-mode-quality-card").textContent ?? "", /—/);
+    } finally {
+      view.unmount();
+    }
+  }
+});
+
 test("quality card preserves PASS and FAIL semantics and hides when not evaluated", () => {
   const pass = render(React.createElement(InsarModeQualityCard, {
     verdict: { ...RISK_VERDICT, status: "PASS", reasons: [] },
