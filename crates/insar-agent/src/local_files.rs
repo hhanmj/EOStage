@@ -1173,6 +1173,12 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
     Ok(buffer)
 }
 
+fn markdown_cell(cell: &str) -> String {
+    cell.replace("\r\n", "\n")
+        .replace(['\r', '\n'], "<br>")
+        .replace('|', "\\|")
+}
+
 /// Build every supported table payload as bytes.
 pub fn render_table(
     format: &str,
@@ -1257,7 +1263,14 @@ pub fn render_table(
         }
         "md" => {
             let mut out = String::new();
-            out.push_str(&format!("| {} |\r\n", columns.join(" | ")));
+            out.push_str(&format!(
+                "| {} |\r\n",
+                columns
+                    .iter()
+                    .map(|column| markdown_cell(column))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
             out.push_str(&format!(
                 "| {} |\r\n",
                 columns
@@ -1272,11 +1285,7 @@ pub fn render_table(
                     "| {} |\r\n",
                     cells
                         .iter()
-                        .map(|cell| {
-                            cell.replace("\r\n", "\n")
-                                .replace(['\r', '\n'], "<br>")
-                                .replace('|', "\\|")
-                        })
+                        .map(|cell| markdown_cell(cell))
                         .collect::<Vec<_>>()
                         .join(" | ")
                 ));
@@ -3484,6 +3493,21 @@ mod tests {
             value,
             json!([{"cloud_cover": 12.5, "selected": true, "note": null}])
         );
+    }
+
+    #[test]
+    fn markdown_headers_escape_pipes_and_line_breaks() {
+        let bytes = render_table(
+            "md",
+            &["scene|id".to_owned(), "date\nfield".to_owned()],
+            &[json!(["S1A", "2025-12-10"])],
+            None,
+        )
+        .unwrap();
+        let markdown = String::from_utf8(bytes).unwrap();
+        assert!(markdown.contains("scene\\|id"), "{markdown}");
+        assert!(markdown.contains("date<br>field"), "{markdown}");
+        assert_eq!(markdown.lines().count(), 3);
     }
 
     #[test]
