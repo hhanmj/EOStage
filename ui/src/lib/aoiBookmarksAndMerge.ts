@@ -525,21 +525,9 @@ function polygonsEquivalent(polyA: [number, number][][], polyB: [number, number]
 export function areAoiGeometriesEquivalent(
   geomA: Record<string, unknown> | null | undefined,
   geomB: Record<string, unknown> | null | undefined,
-  bboxA?: Bbox | null,
-  bboxB?: Bbox | null,
 ): boolean {
   if (geomA === geomB) return Boolean(geomA);
   if (!geomA || !geomB) return false;
-  if (
-    bboxA &&
-    bboxB &&
-    (Math.abs(bboxA.west - bboxB.west) > 1e-6 ||
-      Math.abs(bboxA.south - bboxB.south) > 1e-6 ||
-      Math.abs(bboxA.east - bboxB.east) > 1e-6 ||
-      Math.abs(bboxA.north - bboxB.north) > 1e-6)
-  ) {
-    return false;
-  }
 
   const polysA = extractPolygonCoordinateList(geomA)
     .map(sanitizePolygon)

@@ -779,18 +779,17 @@ test("2. 行政区境内外权威源判定、范围收藏夹与多区域一键�
       type: "Polygon",
       coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]],
     };
-    const sharedBbox = { west: 0, south: 0, east: 1, north: 1 };
     assert.equal(
-      areAoiGeometriesEquivalent(upperLeftTriangle, lowerRightTriangle, sharedBbox, sharedBbox),
+      areAoiGeometriesEquivalent(upperLeftTriangle, lowerRightTriangle),
       false,
     );
-    // Equivalent Polygon vs reversed-winding 1-polygon MultiPolygon returns true
+    // Equivalent Polygon vs reversed-winding 1-polygon MultiPolygon returns true regardless of caller bbox metadata
     const multiUpperLeftReversed = {
       type: "MultiPolygon",
       coordinates: [[[[0, 0], [1, 1], [0, 1], [0, 0]]]],
     };
     assert.equal(
-      areAoiGeometriesEquivalent(upperLeftTriangle, multiUpperLeftReversed, sharedBbox, sharedBbox),
+      areAoiGeometriesEquivalent(upperLeftTriangle, multiUpperLeftReversed),
       true,
     );
   });

@@ -478,7 +478,8 @@ test("preserves distinct polygons with same bbox and truncated label while dedup
     admin_level: "区县",
     provider: "osm",
     provider_object_id: "field-north-osm",
-    bbox: sharedBbox,
+    // Drifted Nominatim /search metadata bbox (>0.01 deg difference) with identical geometry
+    bbox: { west: -0.02, south: 0.0, east: 1.02, north: 1.01, crs: "EPSG:4326" },
     geometry: {
       type: "MultiPolygon",
       coordinates: [[[[0, 0], [1, 1], [0, 1], [0, 0]]]],

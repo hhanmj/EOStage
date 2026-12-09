@@ -320,7 +320,7 @@ export function AdminRegionSearch({
       prev.some(
         (x) =>
           x.id === item.id ||
-          areAoiGeometriesEquivalent(x.geometry, geometry, x.bbox, item.bbox),
+          areAoiGeometriesEquivalent(x.geometry, geometry),
       )
         ? prev
         : [...prev, { ...item, geometry }]
