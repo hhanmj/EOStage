@@ -1,0 +1,253 @@
+import "../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test, { afterEach } from "node:test";
+import React from "react";
+import { waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { ManualConditionsPanel, type ManualConditionsPanelProps } from "./ManualConditionsPanel";
+import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
+import { emitLocalDesktopHostEvent } from "../../lib/desktopHostEvents";
+import type { AoiPreviewOk } from "../../lib/bridge";
+import { importVectorPreview } from "../../lib/vectorDropImport";
+import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
+
+class TestFileReader {
+  result: string | ArrayBuffer | null = null;
+  error: DOMException | null = null;
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  readAsDataURL(file: File) {
+    void file.text().then((text) => {
+      this.result = `data:application/octet-stream;base64,${Buffer.from(text).toString("base64")}`;
+      this.onload?.();
+    });
+  }
+}
+Object.defineProperty(globalThis, "FileReader", { configurable: true, value: TestFileReader });
+afterEach(() => {
+  cleanup();
+  clearTestDesktopShellBridge();
+  Reflect.deleteProperty(window as unknown as Record<string, unknown>, "__insarDesktopCompatibility");
+});
+
+const geometry = { type: "Polygon", coordinates: [[[110,30],[111,30],[111,31],[110,31],[110,30]]] };
+const bbox = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" };
+
+function preview(count = 1): AoiPreviewOk {
+  return {
+    ok: true, path: "aoi.geojson", file_name: "aoi.geojson", source_kind: "content",
+    geojson: { type: "FeatureCollection", features: Array.from({ length: count }, (_, index) => ({
+      type: "Feature", id: `f${index}`, properties: { name: `Area ${index}` }, geometry,
+    })) },
+    total_features: count, fields: ["name"], display_field: "name",
+    features: Array.from({ length: count }, (_, index) => ({ id: `f${index}`, index: index + 1, name: `Area ${index}`, properties: { name: `Area ${index}` }, bbox })),
+  };
+}
+
+function installApi(handler: (method: string, args: unknown[]) => unknown) {
+  const api = new Proxy({}, { get: (_target, method: string) => (...args: unknown[]) => handler(String(method), args) });
+  (window as unknown as { __insarDesktopCompatibility?: unknown }).__insarDesktopCompatibility = { api };
+}
+
+function panelProps(overrides: Partial<ManualConditionsPanelProps> = {}): ManualConditionsPanelProps {
+  return {
+    focusCondition: { group: "aoi", requestId: "vector-test" },
+    scientificMode: "sar", onScientificModeChange: () => {}, onResetParams: () => {},
+    availableSources: [], activeResourceId: "science.sentinel-1.standard.v1", onSelectSource: () => {},
+    productType: "", onProductTypeChange: () => {}, workingAoi: bbox, workingGeometry: geometry,
+    aoiLabel: "test", onReplaceAoi: async () => {}, onPreviewAdminGeometry: () => {}, onImportVectorSuccess: () => {},
+    startDate: null, endDate: null, onStartDateChange: () => {}, onEndDateChange: () => {},
+    orbitDirection: "ascending", onOrbitDirectionChange: () => {}, relativeOrbit: null, onRelativeOrbitChange: () => {},
+    frame: null, onFrameChange: () => {}, searching: false, onTriggerSearch: () => {}, ...overrides,
+  };
+}
+
+test("click import reads bytes, offers every format and multi-feature picker", async () => {
+  const calls: Array<[string, unknown[]]> = [];
+  installApi((method, args) => { calls.push([method, args]); return preview(2); });
+  const view = render(<ManualConditionsPanel {...panelProps()} />);
+  const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+  assert.match(input.accept, /\.kmz/);
+  assert.match(input.accept, /\.zip/);
+  assert.match(input.accept, /\.dbf/);
+  assert.ok(input.multiple);
+  await waitFor(() => assert.ok(view.getByRole("button", { name: "导入矢量" })));
+  fireEvent.change(input, { target: { files: [new File(["{}"], "aoi.geojson", { type: "application/json" })] } });
+  await waitFor(() => assert.ok(view.getByTestId("vector-feature-picker-modal")));
+  assert.equal(calls[0][0], "preview_aoi_file_bytes");
+  const dialog = view.getByTestId("vector-feature-picker-modal");
+  assert.equal(within(dialog).getAllByTestId(/vector-feature-row-/).length, 2);
+});
+
+test("window native drop reaches the file importer when no map is mounted", async () => {
+  const calls: Array<[string, unknown[]]> = [];
+  installApi((method, args) => { calls.push([method, args]); return preview(1); });
+  const successes: unknown[] = [];
+  const view = render(<ManualConditionsPanel {...panelProps({ onImportVectorSuccess: (...args) => successes.push(args) })} />);
+  await waitFor(() => assert.ok(view.getByRole("button", { name: "导入矢量" })));
+  emitLocalDesktopHostEvent("workbench:file-drop", { kind: "drop", paths: ["/tmp/aoi.kml"] });
+  await waitFor(() => assert.ok(calls.some(([method]) => method === "preview_aoi_file")));
+  assert.equal(calls[0][0], "preview_aoi_file");
+  assert.equal(calls[0][1][0], "/tmp/aoi.kml");
+});
+
+test("HTML5 drop sends shapefile sidecars as one bundle and opens feature picker", async () => {
+  const calls: Array<[string, unknown[]]> = [];
+  installApi((method, args) => { calls.push([method, args]); return preview(2); });
+  const view = render(<ManualConditionsPanel {...panelProps()} />);
+  const group = view.container.querySelector('[data-condition-group="aoi"]') as HTMLElement;
+  fireEvent.drop(group, { dataTransfer: { files: [new File(["shp"], "aoi.shp"), new File(["prj"], "aoi.prj")] } });
+  await waitFor(() => assert.ok(view.getByTestId("vector-feature-picker-modal")));
+  assert.equal(calls[0][0], "preview_aoi_file_bundle");
+  assert.deepEqual((calls[0][1][0] as Array<{ name: string }>).map((file) => file.name), ["aoi.shp", "aoi.prj"]);
+});
+
+test("click and drop surface parser details instead of an opaque generic error", async () => {
+  installApi(() => ({ ok: false, error: "矢量文件预览失败", code: "AOI_GEOMETRY_INVALID", context: "KML Polygon ring 点数不足" }));
+  const view = render(<ManualConditionsPanel {...panelProps()} />);
+  const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [new File(["<kml/>"], "bad.kml")] } });
+  await waitFor(() => assert.match(view.container.textContent || "", /KML Polygon ring 点数不足/));
+  emitLocalDesktopHostEvent("workbench:file-drop", { kind: "drop", paths: ["/tmp/bad.kml"] });
+  await waitFor(() => assert.match(view.container.textContent || "", /KML Polygon ring 点数不足/));
+});
+
+test("confirming two disjoint polygons sends both identities and persists the real MultiPolygon", async () => {
+  const merged = {
+    type: "MultiPolygon",
+    coordinates: [
+      [[[110,30],[110.5,30],[110.5,30.5],[110,30.5],[110,30]]],
+      [[[111,30],[111.5,30],[111.5,30.5],[111,30.5],[111,30]]],
+    ],
+  };
+  const normalizeCalls: any[] = [];
+  const setCalls: any[] = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      aoiImport: async () => preview(2),
+      aoiNormalize: async (request: any) => {
+        normalizeCalls.push(request);
+        return { ok: true, geojson: preview(2).geojson, geometry: merged, bbox: [110,30,111.5,30.5] };
+      },
+      setWorkingAoi: async (request: any) => {
+        setCalls.push(request);
+        return { state: "working", source_kind: request.source_kind, geometry: request.geometry, bbox: request.bbox, crs: request.crs, display_name: request.display_name };
+      },
+    },
+  });
+  const successes: unknown[][] = [];
+  const view = render(<ManualConditionsPanel {...panelProps({ onImportVectorSuccess: (...args) => successes.push(args) })} />);
+  fireEvent.change(view.container.querySelector('input[type="file"]') as HTMLInputElement, { target: { files: [new File(["{}"], "aoi.geojson")] } });
+  await waitFor(() => assert.ok(view.getByTestId("vector-feature-picker-modal")));
+  fireEvent.click(view.getByTestId("vector-picker-confirm"));
+  await waitFor(() => assert.equal(successes.length, 1));
+  assert.deepEqual(normalizeCalls[0].feature_ids, ["f0", "f1"]);
+  assert.deepEqual(setCalls[0].geometry, merged);
+  assert.deepEqual(successes[0][0], merged);
+  assert.equal(view.queryByTestId("vector-feature-picker-modal"), null);
+});
+
+test("Manual import button uses the native Tauri multiple-file dialog and path importer", async () => {
+  const one = preview(1);
+  const geometry = (one.geojson as { features: Array<{ geometry: unknown }> }).features[0].geometry;
+  const dialogCalls: unknown[][] = [];
+  const importCalls: any[] = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    dialog: {
+      ...base.dialog,
+      pickOpenFiles: async (...args: unknown[]) => {
+        dialogCalls.push(args);
+        return { ok: true, path: "/tmp/aoi.geojson", paths: ["/tmp/aoi.geojson"] };
+      },
+    },
+    application: {
+      ...base.application,
+      aoiImport: async (request: any) => { importCalls.push(request); return one; },
+      aoiNormalize: async () => ({ ok: true, geometry, bbox: [110,30,111,31] }),
+      setWorkingAoi: async (request: any) => ({ state: "working", source_kind: request.source_kind, geometry: request.geometry, bbox: request.bbox, crs: request.crs, display_name: request.display_name }),
+    },
+  });
+  const successes: unknown[][] = [];
+  const view = render(<ManualConditionsPanel {...panelProps({ onImportVectorSuccess: (...args) => successes.push(args) })} />);
+  const originalClick = HTMLInputElement.prototype.click;
+  let hiddenInputClicks = 0;
+  HTMLInputElement.prototype.click = function () { hiddenInputClicks += 1; };
+  try {
+    fireEvent.click(view.getByRole("button", { name: "导入矢量" }));
+    await waitFor(() => assert.equal(successes.length, 1));
+    assert.equal(hiddenInputClicks, 0, "desktop click never depends on a hidden HTML input");
+    assert.equal(dialogCalls.length, 1);
+    assert.deepEqual(dialogCalls[0][1], ["矢量文件 (*.geojson;*.json;*.kml;*.kmz;*.shp;*.zip)"]);
+    assert.equal(importCalls[0].source, "path");
+    assert.equal(importCalls[0].path, "/tmp/aoi.geojson");
+  } finally {
+    HTMLInputElement.prototype.click = originalClick;
+  }
+});
+
+test("failed picker confirmation and cancel allow an immediate second native dialog and import", async () => {
+  let fail = true;
+  const base = createWorkbenchTestDesktopShellBridge();
+  let dialogCalls = 0;
+  const merged = { type: "MultiPolygon", coordinates: [
+    [[[110,30],[111,30],[111,31],[110,31],[110,30]]],
+    [[[112,30],[113,30],[113,31],[112,31],[112,30]]],
+  ] };
+  registerTestDesktopShellBridge({
+    ...base,
+    dialog: {
+      ...base.dialog,
+      pickOpenFiles: async () => {
+        dialogCalls += 1;
+        return { ok: true, path: "/tmp/aoi.geojson", paths: ["/tmp/aoi.geojson"] };
+      },
+    },
+    application: {
+      ...base.application,
+      aoiImport: async () => preview(2),
+      aoiNormalize: async () => fail
+        ? { ok: false, error: "AOI 要素归一化失败", context: "working AOI geometry must be a valid authoritative Polygon or MultiPolygon" }
+        : { ok: true, geometry: merged, bbox: [110,30,113,31] },
+      setWorkingAoi: async (request: any) => ({ state: "working", source_kind: request.source_kind, geometry: request.geometry, bbox: request.bbox, crs: request.crs, display_name: request.display_name }),
+    },
+  });
+  const successes: unknown[][] = [];
+  const view = render(<ManualConditionsPanel {...panelProps({ onImportVectorSuccess: (...args) => successes.push(args) })} />);
+  fireEvent.change(view.container.querySelector('input[type="file"]') as HTMLInputElement, { target: { files: [new File(["{}"], "first.geojson")] } });
+  await waitFor(() => assert.ok(view.getByTestId("vector-feature-picker-modal")));
+  fireEvent.click(view.getByTestId("vector-picker-confirm"));
+  await waitFor(() => assert.match(view.container.textContent || "", /working AOI geometry must be a valid authoritative Polygon or MultiPolygon/));
+  fireEvent.click(within(view.getByTestId("vector-feature-picker-modal")).getByRole("button", { name: "取消" }));
+  await waitFor(() => assert.equal(view.queryByTestId("vector-feature-picker-modal"), null));
+
+  fail = false;
+  fireEvent.click(view.getByRole("button", { name: "导入矢量" }));
+  await waitFor(() => assert.equal(dialogCalls, 1, "click after failure/cancel immediately opens the native chooser again"));
+  await waitFor(() => assert.ok(view.getByTestId("vector-feature-picker-modal")));
+  fireEvent.click(view.getByTestId("vector-picker-confirm"));
+  await waitFor(() => assert.equal(successes.length, 1));
+});
+
+test("selected multi-feature import normalizes only the chosen feature without persistence", async () => {
+  installApi(() => preview(2));
+  const result = await importVectorPreview(preview(2), "aoi.geojson", { persistWorkingAoi: false, featureIds: ["f1"] });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual((result.geometry as { features: Array<{ id: string }> }).features.map((feature) => feature.id), ["f1"]);
+  assert.deepEqual(result.bbox, bbox);
+});
+
+test("feature picker filters, selects a subset and reports the chosen identities", async () => {
+  let confirmed: { featureIds: string[] } | null = null;
+  const view = render(<VectorFeaturePickerModal open preview={preview(3)} onCancel={() => {}} onConfirm={(value) => { confirmed = value; }} />);
+  fireEvent.click(view.getByTestId("vector-feature-row-f1"));
+  fireEvent.click(view.getByTestId("vector-feature-row-f2"));
+  fireEvent.click(view.getByTestId("vector-picker-confirm"));
+  assert.deepEqual(confirmed?.featureIds, ["f0"]);
+});

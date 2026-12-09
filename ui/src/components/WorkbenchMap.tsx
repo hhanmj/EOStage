@@ -63,11 +63,14 @@ import {
   type LocalPmTilesInfo,
 } from "@/lib/desktopShellBridge";
 import {
-  importVectorFromHtml5Files,
-  importVectorFromNativePaths,
+  importVectorPreview,
+  previewVectorFromHtml5Files,
+  previewVectorFromNativePaths,
   useNativeVectorDropTarget,
+  vectorImportErrorMessage,
 } from "@/lib/vectorDropImport";
-import { openExternalUrl, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
+import { openExternalUrl, type AoiPreviewOk, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
+import { VectorFeaturePickerModal } from "@/components/desktop/VectorFeaturePickerModal";
 import {
   ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE,
   type PreviewRuntimeState,
@@ -3096,7 +3099,7 @@ function WorkbenchMapComponent({
   const inspectAndAttachLocalPmTilesRef = useRef<(filePath: string) => Promise<void>>(async () => {});
 
   const applyDroppedVectorResult = useCallback(
-    (res: Awaited<ReturnType<typeof importVectorFromNativePaths>>) => {
+    (res: Awaited<ReturnType<typeof importVectorPreview>>) => {
       if (!res.ok) {
         setVectorDropError(res.error);
         return;
@@ -3107,9 +3110,26 @@ function WorkbenchMapComponent({
     [onVectorAoiImported],
   );
 
+  const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
+  const [vectorFeatureBusy, setVectorFeatureBusy] = useState(false);
+
+  const importPreview = useCallback(async (preview: AoiPreviewOk, name: string, featureIds?: string[], displayName?: string) => {
+    const result = await importVectorPreview(preview, name, { persistWorkingAoi: true, featureIds, displayName });
+    applyDroppedVectorResult(result);
+    return result.ok;
+  }, [applyDroppedVectorResult]);
+
+  const beginVectorPreview = useCallback((preview: AoiPreviewOk, name: string) => {
+    if ((preview.features?.length ?? 0) > 1) {
+      setPendingVectorPreview(preview);
+      return;
+    }
+    void importPreview(preview, name);
+  }, [importPreview]);
+
   useNativeVectorDropTarget({
     enabled: Boolean(onVectorAoiImported || hasLocalPmTilesSupport),
-    priority: 10,
+    priority: onVectorAoiImported ? 10 : 1,
     onHoverChange: setNativeVectorDrag,
     onPathsDropped: (paths) => {
       const pmtPath = paths.find((p) => p.toLowerCase().endsWith(".pmtiles"));
@@ -3119,8 +3139,15 @@ function WorkbenchMapComponent({
       }
       if (!onVectorAoiImported) return;
       setVectorImportBusy(true);
-      void importVectorFromNativePaths(paths, { persistWorkingAoi: true })
-        .then(applyDroppedVectorResult)
+      void previewVectorFromNativePaths(paths)
+        .then((result) => {
+          if (!result.ok) {
+            setVectorDropError(result.error);
+            return;
+          }
+          beginVectorPreview(result.preview, result.primaryFile);
+        })
+        .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
         .finally(() => setVectorImportBusy(false));
     },
   });
@@ -4951,8 +4978,15 @@ function WorkbenchMapComponent({
         }
         if (!onVectorAoiImported) return;
         setVectorImportBusy(true);
-        void importVectorFromHtml5Files(files, { persistWorkingAoi: true })
-          .then(applyDroppedVectorResult)
+        void previewVectorFromHtml5Files(files)
+          .then((result) => {
+            if (!result.ok) {
+              setVectorDropError(result.error);
+              return;
+            }
+            beginVectorPreview(result.preview, result.primaryFile);
+          })
+          .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
           .finally(() => setVectorImportBusy(false));
       }}
     >
@@ -6781,6 +6815,22 @@ function WorkbenchMapComponent({
         </div>
       )}
 
+      <VectorFeaturePickerModal
+        open={Boolean(pendingVectorPreview)}
+        preview={pendingVectorPreview}
+        busy={vectorFeatureBusy}
+        onCancel={() => setPendingVectorPreview(null)}
+        onConfirm={async ({ featureIds, displayField, displayName }) => {
+          if (!pendingVectorPreview) return;
+          setVectorFeatureBusy(true);
+          try {
+            const imported = await importPreview(pendingVectorPreview, pendingVectorPreview.file_name, featureIds, displayName);
+            if (imported) setPendingVectorPreview(null);
+          } finally {
+            setVectorFeatureBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }

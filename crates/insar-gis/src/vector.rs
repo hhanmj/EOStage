@@ -337,11 +337,14 @@ fn validate_shapefile_crs(
             "Shapefile 坐标超出经纬度范围且缺少同名 .prj，无法安全转换",
         ));
     };
-    let prj_text = String::from_utf8_lossy(prj).to_ascii_lowercase();
-    let looks_wgs84 = prj_text.contains("wgs_1984")
-        || prj_text.contains("wgs 84")
-        || (prj_text.contains("epsg") && prj_text.contains("4326"));
-    if !looks_wgs84 {
+    let prj_text = String::from_utf8_lossy(prj);
+    // A projected WKT can contain `WGS_1984` in its name/geographic datum
+    // while its coordinates are still metres. Never use that substring as a
+    // reason to skip reprojection. Standard projections use the built-in
+    // dependency-free inverse formulas; uncommon CRSs fall back to native PROJ.
+    if !super::vector_projection::try_transform_geojson_with_wkt(value, &prj_text)
+        .map_err(|reason| error(NativeGisErrorCode::AoiGeometryInvalid, reason))?
+    {
         let Some(runtime) = runtime else {
             return Err(error(
                 NativeGisErrorCode::GisEngineUnavailable,
@@ -509,7 +512,19 @@ fn transform_coordinate_arrays(
             }
         }
         Value::Object(object) => {
-            if let Some(coordinates) = object.get_mut("coordinates") {
+            if let Some(features) = object.get_mut("features").and_then(Value::as_array_mut) {
+                for feature in features {
+                    transform_coordinate_arrays(feature, transform, trans)?;
+                }
+            } else if let Some(geometries) =
+                object.get_mut("geometries").and_then(Value::as_array_mut)
+            {
+                for geometry in geometries {
+                    transform_coordinate_arrays(geometry, transform, trans)?;
+                }
+            } else if let Some(geometry) = object.get_mut("geometry") {
+                transform_coordinate_arrays(geometry, transform, trans)?;
+            } else if let Some(coordinates) = object.get_mut("coordinates") {
                 transform_coordinate_arrays(coordinates, transform, trans)?;
             }
         }
@@ -523,10 +538,13 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
     let mut buffer = Vec::new();
     let mut polygon_depth = 0usize;
     let mut outer_depth = 0usize;
+    let mut inner_depth = 0usize;
     let mut placemark_depth = 0usize;
     let mut capture_name = false;
     let mut name_text = String::new();
     let mut placemark_name = None;
+    let mut polygon_rings: Vec<Vec<Value>> = Vec::new();
+    let mut polygon_properties = json!({});
     let mut coordinates = false;
     let mut text = String::new();
     let mut features = Vec::new();
@@ -543,7 +561,8 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
                 }
                 b"Polygon" => polygon_depth += 1,
                 b"outerBoundaryIs" if polygon_depth > 0 => outer_depth += 1,
-                b"coordinates" if polygon_depth > 0 && outer_depth > 0 => {
+                b"innerBoundaryIs" if polygon_depth > 0 => inner_depth += 1,
+                b"coordinates" if polygon_depth > 0 && (outer_depth > 0 || inner_depth > 0) => {
                     coordinates = true;
                     text.clear();
                 }
@@ -574,20 +593,27 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
                 }
                 b"coordinates" if coordinates => {
                     let ring = parse_kml_coordinates(&text)?;
-                    let properties = placemark_name
+                    polygon_properties = placemark_name
                         .as_ref()
                         .map(|name| json!({"name": name}))
                         .unwrap_or_else(|| json!({}));
-                    features.push(json!({
-                        "type": "Feature",
-                        "properties": properties,
-                        "geometry": {"type": "Polygon", "coordinates": [ring]}
-                    }));
+                    polygon_rings.push(ring);
                     coordinates = false;
                     text.clear();
                 }
                 b"outerBoundaryIs" if outer_depth > 0 => outer_depth -= 1,
-                b"Polygon" if polygon_depth > 0 => polygon_depth -= 1,
+                b"innerBoundaryIs" if inner_depth > 0 => inner_depth -= 1,
+                b"Polygon" if polygon_depth > 0 => {
+                    polygon_depth -= 1;
+                    if !polygon_rings.is_empty() {
+                        features.push(json!({
+                            "type": "Feature",
+                            "properties": polygon_properties,
+                            "geometry": {"type": "Polygon", "coordinates": std::mem::take(&mut polygon_rings).into_iter().map(Value::Array).collect::<Vec<_>>()}
+                        }));
+                    }
+                    polygon_properties = json!({});
+                }
                 b"Placemark" if placemark_depth > 0 => placemark_depth -= 1,
                 _ => {}
             },
@@ -734,6 +760,13 @@ fn read_zip_entries(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>,
                 format!("{label} 不是有效 ZIP"),
             )
         })?;
+    let comment_len = read_u16(bytes, eocd + 20).unwrap_or(0) as usize;
+    if eocd + 22 + comment_len != bytes.len() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            format!("{label} ZIP 结束记录不完整"),
+        ));
+    }
     let count = (read_u16(bytes, eocd + 10).unwrap_or(0) as usize).min(MAX_ZIP_ENTRIES);
     let central_size = read_u32(bytes, eocd + 12).unwrap_or(0) as usize;
     let central_offset = read_u32(bytes, eocd + 16).unwrap_or(0) as usize;
@@ -812,9 +845,20 @@ fn read_zip_entries(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>,
         let compressed = &bytes[data_start..data_end];
         let mut output = Vec::with_capacity(uncompressed_size);
         match method {
-            0 => output.extend_from_slice(compressed),
+            0 => {
+                if compressed.len() != uncompressed_size || compressed.len() > MAX_AOI_BYTES {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("{label} 条目实际大小与声明不符或超过上限"),
+                    ));
+                }
+                output.extend_from_slice(compressed);
+            }
             8 => {
+                // The central directory is untrusted input. Bound the actual
+                // decompressor output, not merely its declared size.
                 DeflateDecoder::new(compressed)
+                    .take(MAX_AOI_BYTES as u64 + 1)
                     .read_to_end(&mut output)
                     .map_err(|_| {
                         error(
@@ -822,6 +866,12 @@ fn read_zip_entries(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>,
                             format!("{label} 解压失败"),
                         )
                     })?;
+                if output.len() > MAX_AOI_BYTES || output.len() != uncompressed_size {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("{label} 条目实际解压大小与声明不符或超过上限"),
+                    ));
+                }
             }
             _ => {
                 return Err(error(
@@ -942,7 +992,7 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
             "Shapefile Polygon 坐标被截断",
         ));
     }
-    let mut rings = Vec::new();
+    let mut rings: Vec<Vec<Value>> = Vec::new();
     let mut starts = Vec::with_capacity(parts);
     for index in 0..parts {
         starts.push(read_i32_le(content, parts_start + index * 4).unwrap_or(-1));
@@ -990,17 +1040,99 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
         }
         rings.push(ring);
     }
-    let geometry_type = if rings.len() == 1 {
-        "Polygon"
+    // Shapefile stores all parts flat. Nesting depth across every containing
+    // ring distinguishes exteriors (even) from holes (odd), including islands
+    // inside holes. A hole belongs only to its immediate enclosing exterior.
+    let depths = rings
+        .iter()
+        .enumerate()
+        .map(|(index, ring)| {
+            let point = &ring[0];
+            rings
+                .iter()
+                .enumerate()
+                .filter(|(other_index, other)| {
+                    *other_index != index
+                        && point_in_ring(
+                            point[0].as_f64().unwrap_or(f64::NAN),
+                            point[1].as_f64().unwrap_or(f64::NAN),
+                            other,
+                        )
+                })
+                .count()
+        })
+        .collect::<Vec<_>>();
+    let mut polygons: Vec<(usize, Vec<Vec<Value>>)> = depths
+        .iter()
+        .enumerate()
+        .filter(|(_, depth)| *depth % 2 == 0)
+        .map(|(index, _)| (index, vec![rings[index].clone()]))
+        .collect();
+    for (index, ring) in rings.iter().enumerate() {
+        if depths[index] % 2 == 0 {
+            continue;
+        }
+        let point = &ring[0];
+        let parent = polygons
+            .iter()
+            .enumerate()
+            .filter(|(_, (outer, polygon))| {
+                depths[*outer] < depths[index]
+                    && point_in_ring(
+                        point[0].as_f64().unwrap_or(f64::NAN),
+                        point[1].as_f64().unwrap_or(f64::NAN),
+                        &polygon[0],
+                    )
+            })
+            .max_by(|(_, (left_outer, left)), (_, (right_outer, right))| {
+                depths[*left_outer]
+                    .cmp(&depths[*right_outer])
+                    .then_with(|| {
+                        signed_ring_area(&left[0])
+                            .abs()
+                            .total_cmp(&signed_ring_area(&right[0]).abs())
+                    })
+            })
+            .map(|(position, _)| position)
+            .expect("odd-depth ring has an enclosing exterior");
+        polygons[parent].1.push(ring.clone());
+    }
+    if polygons.len() == 1 {
+        Ok(json!({ "type": "Polygon", "coordinates": polygons[0].1 }))
     } else {
-        "MultiPolygon"
-    };
-    let coordinates = if geometry_type == "Polygon" {
-        json!(rings)
-    } else {
-        Value::Array(rings.into_iter().map(|ring| json!([ring])).collect())
-    };
-    Ok(json!({ "type": geometry_type, "coordinates": coordinates }))
+        Ok(
+            json!({ "type": "MultiPolygon", "coordinates": polygons.into_iter().map(|(_, polygon)| polygon).collect::<Vec<_>>() }),
+        )
+    }
+}
+
+fn signed_ring_area(ring: &[Value]) -> f64 {
+    let mut area = 0.0;
+    for (index, point) in ring.iter().enumerate() {
+        let next = &ring[(index + 1) % ring.len()];
+        area += point[0].as_f64().unwrap_or(0.0) * next[1].as_f64().unwrap_or(0.0)
+            - next[0].as_f64().unwrap_or(0.0) * point[1].as_f64().unwrap_or(0.0);
+    }
+    area / 2.0
+}
+
+fn point_in_ring(x: f64, y: f64, ring: &[Value]) -> bool {
+    let mut inside = false;
+    for (index, point) in ring.iter().enumerate() {
+        let next = &ring[(index + 1) % ring.len()];
+        let (x1, y1) = (
+            point[0].as_f64().unwrap_or(0.0),
+            point[1].as_f64().unwrap_or(0.0),
+        );
+        let (x2, y2) = (
+            next[0].as_f64().unwrap_or(0.0),
+            next[1].as_f64().unwrap_or(0.0),
+        );
+        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 fn parse_dbf(bytes: &[u8]) -> Result<Vec<Map<String, Value>>, NativeGisError> {

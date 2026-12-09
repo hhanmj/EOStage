@@ -21,6 +21,7 @@ import {
   Layers,
 } from "lucide-react";
 import { getAgentSkills, getEnabledAgentSkills, type AgentSkill } from "@/lib/agentSkills";
+import { isTauriDesktopHost } from "@/lib/desktopShellBridge";
 import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
 import {
   extractSelectedSkillsFromPrompt,
@@ -126,6 +127,8 @@ export interface AgentComposerProps {
   onDrawRect?: () => void;
   onOpenAdminRegion?: () => void;
   onVectorFile?: (file: File) => void;
+  onVectorFiles?: (files: File[]) => void;
+  onPickVectorFiles?: () => Promise<void> | void;
   onSelectWorkflow?: () => void;
   onSelectSkillsTools?: () => void;
   attachments?: readonly ComposerAttachment[];
@@ -205,6 +208,8 @@ export function AgentComposer({
   onDrawRect,
   onOpenAdminRegion,
   onVectorFile,
+  onVectorFiles,
+  onPickVectorFiles,
   attachments: controlledAttachments,
   sessionHasImages = false,
   onAddAttachments,
@@ -378,6 +383,7 @@ export function AgentComposer({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vectorInputRevision, setVectorInputRevision] = useState(0);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuardRef = useRef(createImeEnterGuardState());
@@ -665,6 +671,10 @@ export function AgentComposer({
     } else if (id === "admin-region") {
       onOpenAdminRegion?.();
     } else if (id === "vector-upload") {
+      if (isTauriDesktopHost()) {
+        void onPickVectorFiles?.();
+        return;
+      }
       fileInputRef.current?.click();
     } else if (id === "workflow") {
       if (onSelectWorkflow) {
@@ -684,11 +694,11 @@ export function AgentComposer({
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file && isAcceptedVectorFileName(file.name)) {
-      onVectorFile?.(file);
-    }
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 1 && isAcceptedVectorFileName(files[0].name)) onVectorFile?.(files[0]);
+    else if (files.length > 1) onVectorFiles?.(files);
     e.target.value = "";
+    setVectorInputRevision((revision) => revision + 1);
   };
 
   const handleAttachmentInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -717,13 +727,17 @@ export function AgentComposer({
     setIsDragOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
-    if (
-      onVectorFile &&
-      files.length === 1 &&
-      isAcceptedVectorFileName(files[0].name) &&
-      !files[0].name.toLowerCase().endsWith(".json")
-    ) {
-      onVectorFile(files[0]);
+    const vectorFiles = files.filter((file) => {
+      const lowerName = file.name.toLowerCase();
+      const isExplicitVector = isAcceptedVectorFileName(file.name) && !lowerName.endsWith(".json");
+      const isShapefileSidecar = [".dbf", ".shx", ".prj", ".cpg"].some((extension) => lowerName.endsWith(extension));
+      return isExplicitVector || isShapefileSidecar;
+    });
+    if (vectorFiles.length > 0 && (onVectorFiles || (onVectorFile && vectorFiles.length === 1 && isAcceptedVectorFileName(vectorFiles[0].name)))) {
+      const attachmentFiles = files.filter((file) => !vectorFiles.includes(file));
+      if (attachmentFiles.length > 0) void handleAddFiles(attachmentFiles);
+      if (onVectorFiles) onVectorFiles(vectorFiles);
+      else onVectorFile?.(vectorFiles[0]);
       return;
     }
     void handleAddFiles(files);
@@ -744,9 +758,11 @@ export function AgentComposer({
     >
       {/* Hidden vector file input */}
       <input
+        key={vectorInputRevision}
         ref={fileInputRef}
         type="file"
-        accept={AGENT_VECTOR_EXTENSIONS.join(",")}
+        accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
+        multiple
         aria-label={t("agent.composer.uploadVector")}
         className="hidden"
         onChange={handleFileInputChange}

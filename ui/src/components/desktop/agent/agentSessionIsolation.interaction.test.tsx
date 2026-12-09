@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { useState } from "react";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
-import { waitFor } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -164,7 +164,7 @@ const RESPONSES_CHANNEL: AgentChannelView = {
   is_default: false,
 };
 
-function installSessionIsolationBridge() {
+function installSessionIsolationBridge(aoiImport?: (request: any) => Promise<any>, pickOpenFiles?: () => Promise<any>) {
   const base = createWorkbenchTestDesktopShellBridge();
   const sessions = new Map<string, { session_id: string; title: string; created_at: string; updated_at: string; run_ids: string[] }>();
   const eventsBySession = new Map<string, any[]>();
@@ -286,6 +286,8 @@ function installSessionIsolationBridge() {
   registerTestDesktopShellBridge({
     ...base,
     agent,
+    application: aoiImport ? { ...base.application, aoiImport } : base.application,
+    dialog: pickOpenFiles ? { ...base.dialog, pickOpenFiles } : base.dialog,
   });
   return { sendCalls };
 }
@@ -871,6 +873,128 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
       assert.ok(wsGuardSnippet.includes("if (!targetSid)") && wsGuardSnippet.includes("return;"), "workbench:search-updated must unconditionally drop !targetSid events");
     }
   );
+
+  await suite.test("Agent vector import preserves normalized polygon holes and ignores Session A completion after switching to Session B", async () => {
+    const geometry = {
+      type: "Polygon",
+      coordinates: [
+        [[110,30],[112,30],[112,31],[111,31],[111,32],[110,32],[110,30]],
+        [[110.2,30.2],[110.4,30.2],[110.4,30.4],[110.2,30.4],[110.2,30.2]],
+      ],
+    };
+    const preview = {
+      ok: true,
+      path: "aoi.geojson",
+      file_name: "aoi.geojson",
+      source_kind: "content",
+      geojson: { type: "FeatureCollection", features: [{ type: "Feature", id: "f0", properties: { name: "AOI A" }, geometry }] },
+      total_features: 1,
+      fields: ["name"],
+      display_field: "name",
+      features: [{ id: "f0", index: 1, name: "AOI A", properties: { name: "AOI A" }, bbox: HEFEI_BBOX }],
+    };
+    class TestFileReader {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(file: File) {
+        void file.text().then((text) => {
+          this.result = `data:application/octet-stream;base64,${Buffer.from(text).toString("base64")}`;
+          this.onload?.();
+        });
+      }
+    }
+    const previousReader = Object.getOwnPropertyDescriptor(globalThis, "FileReader");
+    Object.defineProperty(globalThis, "FileReader", { configurable: true, value: TestFileReader });
+    try {
+      let releasePreview: ((value: unknown) => void) | null = null;
+      installSessionIsolationBridge(() => new Promise((resolve) => { releasePreview = resolve; }));
+      const updates: unknown[][] = [];
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-a" onUpdateWorkbenchAoi={(...args) => updates.push(args)} />);
+      const input = await view.findByLabelText("上传矢量文件");
+      fireEvent.change(input, { target: { files: [new File(["{}"], "aoi.geojson")] } });
+      await waitFor(() => assert.ok(releasePreview));
+      view.rerender(<DesktopAgentWorkbench openSessionId="sess-b" onUpdateWorkbenchAoi={(...args) => updates.push(args)} />);
+      await act(async () => { releasePreview?.(preview); });
+      assert.deepEqual(updates, [], "Session A completion must not write into Session B");
+      cleanup();
+
+      let releaseNewChatPreview: ((value: unknown) => void) | null = null;
+      installSessionIsolationBridge(() => new Promise((resolve) => { releaseNewChatPreview = resolve; }));
+      const newChatUpdates: unknown[][] = [];
+      const newChatView = render(<DesktopAgentWorkbench openSessionId="sess-a" newChatNonce={0} onUpdateWorkbenchAoi={(...args) => newChatUpdates.push(args)} />);
+      fireEvent.change(await newChatView.findByLabelText("上传矢量文件"), { target: { files: [new File(["{}"], "aoi.geojson")] } });
+      await waitFor(() => assert.ok(releaseNewChatPreview));
+      newChatView.rerender(<DesktopAgentWorkbench openSessionId={null} newChatNonce={1} onUpdateWorkbenchAoi={(...args) => newChatUpdates.push(args)} />);
+      await act(async () => { releaseNewChatPreview?.(preview); });
+      assert.deepEqual(newChatUpdates, [], "New Chat invalidates the preceding import");
+      cleanup();
+
+      installSessionIsolationBridge(async () => preview);
+      const registered = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+      registered.application.aoiNormalize = async () => ({ ok: true, geometry, bbox: [110,30,112,32] });
+      const successUpdates: unknown[][] = [];
+      const successView = render(<DesktopAgentWorkbench openSessionId="sess-a" onUpdateWorkbenchAoi={(...args) => successUpdates.push(args)} />);
+      fireEvent.change(await successView.findByLabelText("上传矢量文件"), { target: { files: [new File(["{}"], "aoi.geojson")] } });
+      await waitFor(() => assert.equal(successUpdates.length, 1));
+      assert.deepEqual(successUpdates[0][2], geometry, "real normalized geometry reaches the session AOI owner");
+      assert.equal(successUpdates[0][3], "sess-a", "originating session identity is explicit");
+      cleanup();
+
+      const pickerUpdates: unknown[][] = [];
+      installSessionIsolationBridge(async () => ({ ...preview, total_features: 2, features: [preview.features[0], { ...preview.features[0], id: "f1", name: "AOI A2" }] }));
+      const pickerView = render(<DesktopAgentWorkbench openSessionId="sess-a" onUpdateWorkbenchAoi={(...args) => pickerUpdates.push(args)} />);
+      fireEvent.change(await pickerView.findByLabelText("上传矢量文件"), { target: { files: [new File(["{}"], "multi.geojson")] } });
+      await waitFor(() => assert.ok(pickerView.getByTestId("vector-feature-picker-modal")));
+      pickerView.rerender(<DesktopAgentWorkbench openSessionId="sess-b" onUpdateWorkbenchAoi={(...args) => pickerUpdates.push(args)} />);
+      await waitFor(() => assert.equal(pickerView.queryByTestId("vector-feature-picker-modal"), null));
+      assert.deepEqual(pickerUpdates, []);
+      cleanup();
+
+      const merged = {
+        type: "MultiPolygon",
+        coordinates: [
+          [[[110,30],[111,30],[111,31],[110,31],[110,30]]],
+          [[[112,30],[113,30],[113,31],[112,31],[112,30]]],
+        ],
+      };
+      installSessionIsolationBridge(async () => ({
+        ...preview,
+        total_features: 2,
+        features: [preview.features[0], { ...preview.features[0], id: "f1", name: "AOI A2" }],
+      }));
+      const agentBridge = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+      agentBridge.application.aoiNormalize = async () => ({ ok: true, geometry: merged, bbox: [110,30,113,31] });
+      const agentPickerUpdates: unknown[][] = [];
+      const agentPickerView = render(<DesktopAgentWorkbench openSessionId="sess-a" onUpdateWorkbenchAoi={(...args) => agentPickerUpdates.push(args)} />);
+      fireEvent.change(await agentPickerView.findByLabelText("上传矢量文件"), { target: { files: [new File(["{}"], "multi.geojson")] } });
+      await waitFor(() => assert.ok(agentPickerView.getByTestId("vector-feature-picker-modal")));
+      fireEvent.click(agentPickerView.getByTestId("vector-picker-confirm"));
+      await waitFor(() => assert.equal(agentPickerUpdates.length, 1));
+      assert.deepEqual(agentPickerUpdates[0][2], merged, "Agent picker confirms the real MultiPolygon");
+      assert.equal(agentPickerView.queryByTestId("vector-feature-picker-modal"), null);
+      cleanup();
+
+      const dialogCalls: unknown[] = [];
+      installSessionIsolationBridge(async () => preview, async () => {
+        dialogCalls.push(true);
+        return { ok: true, path: "/tmp/aoi.geojson", paths: ["/tmp/aoi.geojson"] };
+      });
+      const nativeAgentBridge = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+      nativeAgentBridge.application.aoiNormalize = async () => ({ ok: true, geometry, bbox: [110,30,112,32] });
+      const nativeAgentUpdates: unknown[][] = [];
+      const nativeAgentView = render(<DesktopAgentWorkbench openSessionId="sess-a" onUpdateWorkbenchAoi={(...args) => nativeAgentUpdates.push(args)} />);
+      fireEvent.click(await nativeAgentView.findByRole("button", { name: "附加范围或文件" }));
+      fireEvent.click(nativeAgentView.getByTestId("attach-menu-item-vector-upload"));
+      await waitFor(() => assert.equal(nativeAgentUpdates.length, 1));
+      assert.equal(dialogCalls.length, 1, "Agent uses the native Tauri Open dialog");
+      assert.deepEqual(nativeAgentUpdates[0][2], geometry);
+    } finally {
+      if (previousReader) Object.defineProperty(globalThis, "FileReader", previousReader);
+      else Reflect.deleteProperty(globalThis, "FileReader");
+    }
+  });
+
 
   await test(
     "DesktopWorkbench decouples inactive-session hydration persistence from active-session UI state",

@@ -51,6 +51,7 @@ export type DesktopCommandResult =
 export type DesktopPickResult = {
   ok: boolean;
   path: string;
+  paths?: string[];
   error?: string;
   code?: string | null;
 };
@@ -2129,6 +2130,7 @@ export interface DesktopShellBridge {
   };
   readonly dialog: {
     pickOpenFile(title?: string, filters?: string[]): Promise<DesktopPickResult>;
+    pickOpenFiles(title?: string, filters?: string[]): Promise<DesktopPickResult>;
     pickDirectory(title?: string): Promise<DesktopPickResult>;
   };
 }
@@ -2306,6 +2308,13 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       pickOpenFile: async () => ({
         ok: false,
         path: "",
+        error: "Desktop shell bridge is unavailable",
+        code: "GUI003",
+      }),
+      pickOpenFiles: async () => ({
+        ok: false,
+        path: "",
+        paths: [],
         error: "Desktop shell bridge is unavailable",
         code: "GUI003",
       }),
