@@ -413,6 +413,7 @@ export interface DesktopAgentWorkbenchProps {
     | "message-dir-ref"
     | "plan-disclosure"
     | "conclusion"
+    | "exported-files"
     | "reasoning-refused"
     | "model-truncated"
     | "conversation-full"
@@ -2279,23 +2280,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const refreshSessions = useCallback(
     async (selectId?: string) => {
       const targetSelectId = selectId || openSessionId || null;
-      if (!bridge?.agent) {
-        if (isFixtureMode && fixtureSessionsFactory) {
-          const fixtureSessions = fixtureSessionsFactory();
-          setSessions(fixtureSessions);
-          if (targetSelectId) {
-            setActiveSessionId(targetSelectId);
-          } else if (forcedSubscene) {
-            setActiveSessionId(fixtureSessions[0]?.session_id || "");
-          } else {
-            setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
-          }
-          setLoadingSessions(false);
+      if (isFixtureMode && fixtureSessionsFactory) {
+        const fixtureSessions = fixtureSessionsFactory();
+        setSessions(fixtureSessions);
+        if (targetSelectId) {
+          setActiveSessionId(targetSelectId);
+        } else if (forcedSubscene) {
+          setActiveSessionId(fixtureSessions[0]?.session_id || "");
         } else {
-          setSessions([]);
           setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
-          setLoadingSessions(false);
         }
+        setLoadingSessions(false);
+        return;
+      }
+      if (!bridge?.agent) {
+        setSessions([]);
+        setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
+        setLoadingSessions(false);
         return;
       }
       const token = sessionGuard.capture();

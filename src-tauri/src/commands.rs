@@ -10420,6 +10420,39 @@ pub async fn application_export_spatial_vector(
 }
 
 #[tauri::command]
+pub async fn application_read_local_file_preview(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::read_local_file_preview(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_LOCAL_FILE_PREVIEW_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+        "content": preview.content,
+        "truncated": preview.truncated,
+        "size_bytes": preview.size_bytes,
+    }))
+}
+
+#[tauri::command]
 pub async fn application_open_local_file(
     window: tauri::WebviewWindow,
     path: String,

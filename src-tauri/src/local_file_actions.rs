@@ -2,15 +2,29 @@
 //! the operating system. Commands validate the target; only these helpers own
 //! the process spawn.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    io::Read as _,
+    path::{Component, Path, PathBuf},
+};
 
 /// Safe non-executable extensions produced or consumed by the export tools.
 /// HTML is deliberately excluded: opening it creates an active script context.
 const SAFE_OPEN_EXTENSIONS: &[&str] = &[
-    "csv", "xlsx", "json", "md", "txt", "geojson", "kml", "kmz", "shp", "shx", "dbf", "prj", "cpg",
-    "tif", "tiff", "png", "jpg", "jpeg", "gif", "bmp", "webp", "pdf", "zip", "nc", "h5", "hdf",
-    "gpkg", "xml",
+    "csv", "xlsx", "json", "md", "markdown", "txt", "geojson", "kml", "kmz", "shp", "shx", "dbf",
+    "prj", "cpg", "tif", "tiff", "png", "jpg", "jpeg", "gif", "bmp", "webp", "pdf", "zip", "nc",
+    "h5", "hdf", "gpkg", "xml",
 ];
+
+/// Text formats that can be inspected safely without executing or rendering
+/// active content. XLSX and archive/geospatial bundles deliberately use the
+/// external-open fallback instead of a pretend preview.
+const TEXT_PREVIEW_EXTENSIONS: &[&str] = &[
+    "csv", "json", "md", "markdown", "txt", "geojson", "kml", "xml",
+];
+
+/// Bound memory and IPC payloads while keeping the preview useful for large
+/// tables and reports. The UI states clearly when this cap is reached.
+pub const MAX_LOCAL_FILE_PREVIEW_BYTES: usize = 1024 * 1024;
 
 /// Canonicalization is the only comparison used for authorization. Both sides
 /// are canonicalized, which resolves macOS /var aliases and Windows verbatim
@@ -142,6 +156,56 @@ pub fn validate_local_file_action_target(
     Ok(resolved)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LocalFilePreview {
+    pub content: String,
+    pub truncated: bool,
+    pub size_bytes: u64,
+}
+
+/// Read a bounded UTF-8 preview from an already-authorized regular file.
+/// This helper never opens a process and never resolves paths itself; callers
+/// must pass the canonical path returned by
+/// `validate_local_file_action_target`.
+pub fn read_local_file_preview(path: &Path) -> Result<LocalFilePreview, String> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !TEXT_PREVIEW_EXTENSIONS.contains(&extension.as_str()) {
+        return Err("V3_LOCAL_FILE_PREVIEW_UNSUPPORTED".to_string());
+    }
+    let metadata = std::fs::metadata(path).map_err(|_| "V3_LOCAL_FILE_NOT_FOUND".to_string())?;
+    if !metadata.is_file() {
+        return Err("V3_LOCAL_FILE_NOT_FOUND".to_string());
+    }
+    let file = std::fs::File::open(path).map_err(|_| "V3_LOCAL_FILE_NOT_FOUND")?;
+    let mut bytes =
+        Vec::with_capacity(metadata.len().min(MAX_LOCAL_FILE_PREVIEW_BYTES as u64) as usize);
+    file.take(MAX_LOCAL_FILE_PREVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "V3_LOCAL_FILE_PREVIEW_READ_FAILED".to_string())?;
+    let truncated = bytes.len() > MAX_LOCAL_FILE_PREVIEW_BYTES;
+    let mut end = bytes.len().min(MAX_LOCAL_FILE_PREVIEW_BYTES);
+    // If the byte cap splits a UTF-8 sequence, backtrack to its leading byte.
+    // This is bounded by the UTF-8 continuation run and does not repeatedly
+    // validate the whole prefix for malformed text files.
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    bytes.truncate(end);
+    let mut content = String::from_utf8_lossy(&bytes).into_owned();
+    if let Some(stripped) = content.strip_prefix('\u{FEFF}') {
+        content = stripped.to_owned();
+    }
+    Ok(LocalFilePreview {
+        content,
+        truncated,
+        size_bytes: metadata.len(),
+    })
+}
+
 /// Hand an existing local file to the operating system's default app without
 /// a shell in between.
 pub fn open_local_file(path: &Path) -> Result<(), String> {
@@ -214,6 +278,44 @@ mod tests {
             assert!(sensitive_reason(Path::new(path)), "{path}");
         }
         assert!(!SAFE_OPEN_EXTENSIONS.contains(&"html"));
+    }
+
+    #[test]
+    fn text_preview_is_bounded_and_strips_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("eostage-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("preview.csv");
+        std::fs::write(&file, "\u{FEFF}id,name\n1,alpha\n").unwrap();
+        let preview = read_local_file_preview(&file).unwrap();
+        assert_eq!(preview.content, "id,name\n1,alpha\n");
+        assert!(!preview.truncated);
+        assert_eq!(
+            preview.size_bytes,
+            "\u{FEFF}id,name\n1,alpha\n".len() as u64
+        );
+
+        let large = dir.join("large.txt");
+        std::fs::write(&large, vec![b'a'; MAX_LOCAL_FILE_PREVIEW_BYTES + 32]).unwrap();
+        let preview = read_local_file_preview(&large).unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.content.len(), MAX_LOCAL_FILE_PREVIEW_BYTES);
+
+        let mut split_utf8 = vec![b'a'; MAX_LOCAL_FILE_PREVIEW_BYTES - 1];
+        split_utf8.extend_from_slice("é".as_bytes());
+        let multibyte = dir.join("multibyte.txt");
+        std::fs::write(&multibyte, split_utf8).unwrap();
+        let preview = read_local_file_preview(&multibyte).unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.content.len(), MAX_LOCAL_FILE_PREVIEW_BYTES - 1);
+
+        let spreadsheet = dir.join("preview.xlsx");
+        std::fs::write(&spreadsheet, b"not text").unwrap();
+        assert_eq!(
+            read_local_file_preview(&spreadsheet).unwrap_err(),
+            "V3_LOCAL_FILE_PREVIEW_UNSUPPORTED"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

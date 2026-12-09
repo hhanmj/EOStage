@@ -3271,6 +3271,33 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const readLocalFilePreview = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_read_local_file_preview", { path }),
+      );
+      if (
+        record?.ok !== true ||
+        typeof record.path !== "string" ||
+        typeof record.content !== "string" ||
+        typeof record.size_bytes !== "number" ||
+        !Number.isFinite(record.size_bytes) ||
+        record.size_bytes < 0
+      ) {
+        return applicationFailed();
+      }
+      return {
+        ok: true as const,
+        path: record.path,
+        content: record.content,
+        truncated: record.truncated === true,
+        size_bytes: record.size_bytes,
+      };
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
   const openLocalFile = async (path: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_open_local_file", { path }));
@@ -4271,6 +4298,7 @@ export function createTauriDesktopShellBridge(
       getSarDownloadPolicySettings,
       saveSarDownloadPolicySettings,
       openExternalUrl,
+      readLocalFilePreview,
       openLocalFile,
       revealLocalFile,
       standaloneDem,

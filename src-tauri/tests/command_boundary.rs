@@ -92,6 +92,7 @@ fn task_historical_context_commands_are_typed_and_registered() {
         "application_export_local_table",
         "application_write_local_document",
         "application_export_spatial_vector",
+        "application_read_local_file_preview",
         "application_open_local_file",
         "application_reveal_local_file",
     ] {
@@ -136,6 +137,7 @@ fn agent_local_file_tools_are_typed_and_registered() {
         "application_export_local_table",
         "application_write_local_document",
         "application_export_spatial_vector",
+        "application_read_local_file_preview",
         "application_open_local_file",
         "application_reveal_local_file",
     ] {
@@ -167,6 +169,7 @@ fn agent_local_file_tools_are_typed_and_registered() {
     // so the typed command adapters never own a process spawn.
     assert!(commands.contains("crate::local_file_actions::open_local_file"));
     assert!(commands.contains("crate::local_file_actions::reveal_local_file"));
+    assert!(commands.contains("crate::local_file_actions::read_local_file_preview"));
     assert!(shell.contains("mod local_file_actions;"));
 }
 

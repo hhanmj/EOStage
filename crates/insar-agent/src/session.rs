@@ -2256,8 +2256,8 @@ impl From<run::RunError> for PlanRefusal {
     }
 }
 
-/// File card facts for the export tools (path/filename/format/size), so the
-/// UI can render an Exported File Card with open/reveal actions.
+/// File facts for the export tools (path/filename/format/size), so the UI can
+/// render compact final-reply links and open an authorized read-only preview.
 fn export_card_payload(summary: Option<&Value>) -> Option<Value> {
     let summary = summary?;
     let exported = summary.get("export")?;

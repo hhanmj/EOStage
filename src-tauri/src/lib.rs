@@ -2380,6 +2380,7 @@ fn run_desktop_with_application_service(
             commands::application_export_local_table,
             commands::application_write_local_document,
             commands::application_export_spatial_vector,
+            commands::application_read_local_file_preview,
             commands::application_open_local_file,
             commands::application_reveal_local_file,
             commands::application_mapgis_inspect,

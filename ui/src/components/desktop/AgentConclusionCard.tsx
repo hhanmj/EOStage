@@ -184,7 +184,7 @@ export function AgentConclusionCard({
       {/* 结论 Markdown 正文 */}
       <AgentMarkdownRenderer content={conclusionBody} />
 
-      {/* 最终回复拥有导出文件结果与打开/揭示操作 */}
+      {/* 最终回复拥有紧凑文件链接与预览入口；工作步骤只记录文件活动 */}
       <AgentExportedFileResults files={exportedFiles} />
 
       {/* 折叠的重复 JSON 代码块 */}

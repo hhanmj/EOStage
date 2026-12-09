@@ -300,6 +300,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_export_local_table",
         "application_write_local_document",
         "application_export_spatial_vector",
+        "application_read_local_file_preview",
         "application_open_local_file",
         "application_reveal_local_file",
         "application_mapgis_inspect",

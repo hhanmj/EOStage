@@ -1860,6 +1860,7 @@ export type DesktopApplicationBridge = {
     settings: DesktopSarDownloadPolicySettings,
   ): Promise<DesktopSarDownloadPolicySettings | DesktopApplicationError>;
   openExternalUrl?(url: string): Promise<DesktopOpenExternalUrlResult>;
+  readLocalFilePreview?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   openLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   revealLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   standaloneDem?(

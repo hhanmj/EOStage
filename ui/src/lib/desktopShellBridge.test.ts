@@ -2902,3 +2902,46 @@ test("Issue #51: Tauri bridge creates standalone orbit tasks and preserves forma
     assert.match(demErr.error, /Native GIS Engine/);
   }
 });
+
+test("Tauri local file preview uses the authorized native command and validates its payload", async () => {
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  let payload: unknown = {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  };
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command, args) => {
+      calls.push([command, args]);
+      return payload;
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+
+  const result = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.deepEqual(result, {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  });
+  assert.deepEqual(calls, [[
+    "application_read_local_file_preview",
+    { path: "/Users/me/Downloads/scenes.csv" },
+  ]]);
+
+  payload = { ok: true, path: "/Users/me/Downloads/scenes.csv" };
+  const malformed = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.equal(malformed.ok, false);
+});

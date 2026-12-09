@@ -3,14 +3,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
-import { waitFor, within } from "@testing-library/react";
-import { I18nProvider, getCurrentLocale, setCurrentLocale } from "../../i18n";
-import { ExportedFileCard } from "./ExportedFileCard";
+import { setupUser } from "../../test-utils/render-harness";
+import { act, waitFor, within } from "@testing-library/react";
+import { I18nProvider, setCurrentLocale } from "../../i18n";
+import type { AgentExportCard } from "../../lib/generated/v3-contracts";
+import type { LocalFilePreviewResult } from "../../lib/bridge";
+import { AgentExportedFileResults } from "./ExportedFileCard";
 import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
 import type { StreamToolGroupItem } from "../../shell/api/agentStreamLogic";
 
-const CARD = {
+const CARD: AgentExportCard = {
   path: "/Users/me/Downloads/scenes_1.csv",
   filename: "scenes_1.csv",
   format: "csv",
@@ -20,82 +23,169 @@ const CARD = {
   renamed_from_existing: true,
 };
 
+const MARKDOWN: AgentExportCard = {
+  path: "/Users/me/Downloads/hefei_s1_summary.md",
+  filename: "hefei_s1_summary.md",
+  format: "md",
+  row_count: 12,
+  size_bytes: 512,
+};
+
+const XLSX: AgentExportCard = {
+  path: "/Users/me/Downloads/scenes_1.xlsx",
+  filename: "scenes_1.xlsx",
+  format: "xlsx",
+  row_count: 3,
+  size_bytes: 4096,
+};
+
+function textPreview(content: string): LocalFilePreviewResult {
+  return { ok: true, path: CARD.path, content, truncated: false, size_bytes: content.length };
+}
+
+function renderZh(ui: React.ReactElement) {
+  setCurrentLocale("zh-CN");
+  return render(<I18nProvider locale="zh-CN">{ui}</I18nProvider>);
+}
+
 test.afterEach(() => {
   cleanup();
   window.localStorage.removeItem("eostage.shell.locale");
   setCurrentLocale("zh-CN");
 });
 
-test("ExportedFileCard renders filename, format badge, size and localized actions", () => {
+test("final reply renders compact accessible file links without cards, paths, or dominant actions", () => {
+  const view = renderZh(
+    <AgentExportedFileResults files={[CARD, CARD, MARKDOWN]} />,
+  );
+
+  const links = view.getAllByTestId("exported-file-link");
+  assert.equal(links.length, 2, "duplicate export records must not duplicate file links");
+  assert.equal(view.getByRole("button", { name: "预览 scenes_1.csv" }), links[0]);
+  assert.equal(links[0].getAttribute("aria-haspopup"), "dialog");
+  assert.equal(links[0].getAttribute("aria-expanded"), "false");
+  assert.equal(view.queryByTestId("exported-file-card"), null);
+  assert.equal(view.queryByTestId("exported-file-path"), null);
+  assert.equal(view.queryByRole("button", { name: "在外部打开" }), null);
+  assert.equal(view.queryByRole("button", { name: "打开所在文件夹" }), null);
+  assert.ok(!view.container.textContent?.includes(CARD.path));
+  assert.ok(!view.container.innerHTML.includes(CARD.path));
+});
+
+test("clicking a file link opens the sidebar, loads a read-only text preview, closes, and restores focus", async () => {
+  const view = renderZh(
+    <AgentExportedFileResults
+      files={[CARD]}
+      onPreviewFile={async () => textPreview("id,name\n1,alpha\n2,beta\n")}
+    />,
+  );
+  const link = view.getByTestId("exported-file-link");
+  link.focus();
+  fireEvent.click(link);
+
+  const drawer = await view.findByRole("dialog", { name: "scenes_1.csv" });
+  assert.equal(drawer.getAttribute("aria-modal"), "false");
+  const preview = await within(drawer).findByTestId("file-preview-text");
+  assert.equal(preview.textContent, "id,name\n1,alpha\n2,beta\n");
+  assert.equal(preview.getAttribute("tabindex"), "0");
+  assert.ok(!drawer.textContent?.includes(CARD.path));
+  assert.ok(!drawer.innerHTML.includes(CARD.path));
+
+  fireEvent.click(within(drawer).getByTestId("agent-file-preview-drawer-close"));
+  await waitFor(() => assert.equal(view.queryByTestId("agent-file-preview-drawer"), null));
+  await waitFor(() => assert.equal(document.activeElement, link));
+});
+
+test("file links and drawer dismissal are keyboard accessible", async () => {
+  const user = setupUser();
+  const view = renderZh(
+    <AgentExportedFileResults files={[CARD]} onPreviewFile={async () => textPreview("id\n1\n")} />,
+  );
+  const link = view.getByTestId("exported-file-link");
+
+  await user.tab();
+  assert.equal(document.activeElement, link);
+  await user.keyboard("{Enter}");
+  const drawer = await view.findByRole("dialog", { name: "scenes_1.csv" });
+  await within(drawer).findByTestId("file-preview-text");
+  await waitFor(() => {
+    assert.equal(document.activeElement, within(drawer).getByTestId("agent-file-preview-drawer-close"));
+  });
+
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.equal(view.queryByTestId("agent-file-preview-drawer"), null));
+  await waitFor(() => assert.equal(document.activeElement, link));
+});
+
+test("unsupported XLSX shows honest metadata and an external-open fallback without loading a fake preview", async () => {
+  let previewCalls = 0;
+  let opened = "";
+  const view = renderZh(
+    <AgentExportedFileResults
+      files={[XLSX]}
+      onPreviewFile={async () => {
+        previewCalls += 1;
+        return textPreview("not a spreadsheet preview");
+      }}
+      onOpenFile={(path) => {
+        opened = path;
+      }}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("exported-file-link"));
+  const drawer = await view.findByRole("dialog", { name: "scenes_1.xlsx" });
+  assert.equal(previewCalls, 0);
+  assert.ok(within(drawer).getByTestId("file-preview-unsupported").textContent?.includes("暂不支持内联预览 XLSX"));
+  assert.ok(within(drawer).getByText("3", { selector: "dd" }));
+  assert.ok(within(drawer).getByText("4.0 KB", { selector: "dd" }));
+  assert.equal(within(drawer).queryByTestId("file-preview-content"), null);
+
+  await act(async () => {
+    fireEvent.click(within(drawer).getByTestId("file-preview-open-externally"));
+  });
+  assert.equal(opened, XLSX.path);
+});
+
+test("sidebar overflow keeps external open and reveal as secondary authorized actions", async () => {
   let opened = "";
   let revealed = "";
-  const { container, getByText } = render(
-    <I18nProvider locale="zh-CN">
-      <ExportedFileCard
-        card={CARD as never}
-        onOpenFile={(path) => {
-          opened = path;
-        }}
-        onRevealFile={(path) => {
-          revealed = path;
-        }}
-      />
-    </I18nProvider>,
+  const view = renderZh(
+    <AgentExportedFileResults
+      files={[CARD]}
+      onPreviewFile={async () => textPreview("id\n1\n")}
+      onOpenFile={(path) => {
+        opened = path;
+      }}
+      onRevealFile={(path) => {
+        revealed = path;
+      }}
+    />,
   );
-  assert.ok(container.querySelector('[data-testid="exported-file-card"]'));
-  assert.equal(getByText("scenes_1.csv").textContent, "scenes_1.csv");
-  assert.ok(container.querySelector('[data-testid="exported-file-format-badge"]'));
-  assert.ok(container.querySelector('[data-testid="exported-file-size"]'));
-  assert.ok(container.querySelector('[data-testid="exported-file-path"]'));
-  const open = container.querySelector('[data-testid="btn-export-card-open"]') as HTMLButtonElement;
-  const reveal = container.querySelector('[data-testid="btn-export-card-reveal"]') as HTMLButtonElement;
-  assert.ok(open);
-  assert.ok(reveal);
-  assert.equal(getByText("打开文件").textContent, "打开文件");
-  assert.equal(getByText("打开所在文件夹").textContent, "打开所在文件夹");
-  fireEvent.click(open);
-  fireEvent.click(reveal);
+
+  fireEvent.click(view.getByTestId("exported-file-link"));
+  const drawer = await view.findByRole("dialog", { name: "scenes_1.csv" });
+  await within(drawer).findByTestId("file-preview-text");
+
+  fireEvent.click(within(drawer).getByRole("button", { name: "更多文件操作" }));
+  let menu = document.querySelector('[role="menu"]') as HTMLElement | null;
+  assert.ok(menu);
+  assert.equal(menu?.getAttribute("aria-label"), "更多文件操作");
+  await act(async () => {
+    fireEvent.click(within(menu!).getByRole("menuitem", { name: "在外部打开" }));
+  });
   assert.equal(opened, CARD.path);
+
+  fireEvent.click(within(drawer).getByRole("button", { name: "更多文件操作" }));
+  menu = document.querySelector('[role="menu"]') as HTMLElement | null;
+  assert.ok(menu);
+  await act(async () => {
+    fireEvent.click(within(menu!).getByRole("menuitem", { name: "打开所在文件夹" }));
+  });
   assert.equal(revealed, CARD.path);
 });
 
-test("batch Markdown card shows the filtered scene count and opens the real path", () => {
-  let opened = "";
-  const path = "/Users/me/Downloads/hefei_s1_summary.md";
-  const { container, getByText } = render(
-    <I18nProvider locale="zh-CN">
-      <ExportedFileCard
-        card={{ ...CARD, path, filename: "hefei_s1_summary.md", format: "md", row_count: 12 } as never}
-        onOpenFile={(value) => {
-          opened = value;
-        }}
-      />
-    </I18nProvider>,
-  );
-  assert.equal(getByText("12 行").textContent, "12 行");
-  assert.equal(container.querySelector('[data-testid="exported-file-path"]')?.textContent, path);
-  fireEvent.click(container.querySelector('[data-testid="btn-export-card-open"]')!);
-  assert.equal(opened, path);
-});
-
-test("ExportedFileCard localizes English actions", () => {
-  setCurrentLocale("en");
-  try {
-    window.localStorage.setItem("eostage.shell.locale", "en");
-  } catch {
-    // storage unavailable in some harnesses
-  }
-  const { container, getByText } = render(
-    <I18nProvider locale="en">
-      <ExportedFileCard card={CARD as never} />
-    </I18nProvider>,
-  );
-  assert.equal(getByText("Reveal in folder").textContent, "Reveal in folder");
-  assert.ok(container.querySelector('[data-testid="exported-file-card"]'));
-});
-
-test("final reply owns the exported file card and actions while the work trace keeps only activity", () => {
-  setCurrentLocale("zh-CN");
+test("work trace keeps only compact file activity while the final reply owns links and preview actions", () => {
   const group = {
     kind: "tool_group" as const,
     run_id: "run-1",
@@ -111,8 +201,8 @@ test("final reply owns the exported file card and actions while the work trace k
     ],
     status: "done" as const,
   } as unknown as StreamToolGroupItem;
-  const view = render(
-    <I18nProvider locale="zh-CN">
+  const view = renderZh(
+    <>
       <AgentToolGroupCard item={group} defaultExpanded />
       <div data-testid="final-reply">
         <AgentConclusionCard
@@ -124,92 +214,92 @@ test("final reply owns the exported file card and actions while the work trace k
             claims: [],
             reasoning_off_refused: false,
           }}
-          exportedFiles={[CARD as never]}
+          exportedFiles={[CARD]}
           suppressThinkingHeader
         />
       </div>
-    </I18nProvider>,
+    </>,
   );
 
   const trace = view.getByTestId("agent-tool-group-card");
   assert.ok(trace.querySelector('[data-testid="agent-tool-file-activity"]')?.textContent?.includes("scenes_1.csv"));
-  assert.equal(trace.querySelector('[data-testid="exported-file-card"]'), null);
-  assert.equal(trace.querySelector('[data-testid="btn-export-card-open"]'), null);
-  assert.equal(trace.querySelector('[data-testid="btn-export-card-reveal"]'), null);
+  assert.equal(trace.querySelector('[data-testid="exported-file-link"]'), null);
+  assert.equal(trace.querySelector('[data-testid="agent-file-preview-drawer"]'), null);
 
   const finalReply = within(view.getByTestId("final-reply"));
-  assert.ok(finalReply.getByTestId("exported-file-card"));
-  assert.ok(finalReply.getByRole("button", { name: "打开文件" }));
-  assert.ok(finalReply.getByRole("button", { name: "打开所在文件夹" }));
+  assert.ok(finalReply.getByTestId("exported-file-link"));
+  assert.equal(finalReply.queryByRole("button", { name: "在外部打开" }), null);
+  assert.equal(finalReply.queryByRole("button", { name: "打开所在文件夹" }), null);
 });
 
-test("ExportedFileCard keeps a right-click Open and Reveal fallback after direct open is blocked", async () => {
-  setCurrentLocale("zh-CN");
-  let revealed = "";
+test("each final reply owns isolated preview state with no cross-turn leakage", async () => {
+  const second: AgentExportCard = {
+    path: "/Users/me/Downloads/second.txt",
+    filename: "second.txt",
+    format: "txt",
+    size_bytes: 10,
+  };
+  const view = renderZh(
+    <>
+      <div data-testid="reply-1">
+        <AgentExportedFileResults files={[CARD]} onPreviewFile={async () => textPreview("first turn")} />
+      </div>
+      <div data-testid="reply-2">
+        <AgentExportedFileResults
+          files={[second]}
+          onPreviewFile={async () => ({ ok: true, path: second.path, content: "second turn", truncated: false, size_bytes: 12 })}
+        />
+      </div>
+    </>,
+  );
+
+  fireEvent.click(within(view.getByTestId("reply-1")).getByTestId("exported-file-link"));
+  let drawer = await view.findByRole("dialog", { name: "scenes_1.csv" });
+  assert.equal((await within(drawer).findByTestId("file-preview-text")).textContent, "first turn");
+  assert.ok(!drawer.textContent?.includes("second.txt"));
+  fireEvent.click(within(drawer).getByTestId("agent-file-preview-drawer-close"));
+  await waitFor(() => assert.equal(view.queryByTestId("agent-file-preview-drawer"), null));
+
+  fireEvent.click(within(view.getByTestId("reply-2")).getByTestId("exported-file-link"));
+  drawer = await view.findByRole("dialog", { name: "second.txt" });
+  assert.equal((await within(drawer).findByTestId("file-preview-text")).textContent, "second turn");
+  assert.ok(!drawer.textContent?.includes("scenes_1.csv"));
+});
+
+test("preview failures stay in the sidebar and retry in place", async () => {
+  let calls = 0;
+  const view = renderZh(
+    <AgentExportedFileResults
+      files={[CARD]}
+      onPreviewFile={async () => {
+        calls += 1;
+        if (calls === 1) return { ok: false, error: "V3_LOCAL_FILE_ROOT_DENIED", code: "V3_LOCAL_FILE_ROOT_DENIED" };
+        return textPreview("id\n1\n");
+      }}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("exported-file-link"));
+  const drawer = await view.findByRole("dialog", { name: "scenes_1.csv" });
+  const error = await within(drawer).findByTestId("file-preview-error");
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.ok(error.textContent?.includes("V3_LOCAL_FILE_ROOT_DENIED"));
+  fireEvent.click(within(drawer).getByRole("button", { name: "重试" }));
+  assert.equal((await within(drawer).findByTestId("file-preview-text")).textContent, "id\n1\n");
+  assert.equal(calls, 2);
+});
+
+test("English file link and preview actions stay localized without exposing paths", async () => {
+  setCurrentLocale("en");
+  window.localStorage.setItem("eostage.shell.locale", "en");
   const view = render(
-    <I18nProvider locale="zh-CN">
-      <ExportedFileCard
-        card={CARD as never}
-        onOpenFile={async () => {
-          throw new Error("V3_LOCAL_FILE_ROOT_DENIED");
-        }}
-        onRevealFile={(path) => {
-          revealed = path;
-        }}
-      />
+    <I18nProvider locale="en">
+      <AgentExportedFileResults files={[CARD]} onPreviewFile={async () => textPreview("id\n1\n")} />
     </I18nProvider>,
   );
-  fireEvent.click(view.getByTestId("btn-export-card-open"));
-  await waitFor(() => assert.ok(view.getByTestId("exported-file-card-error")));
-
-  fireEvent.contextMenu(view.getByTestId("exported-file-card"), { clientX: 120, clientY: 80 });
-  const menu = document.querySelector('[data-testid="exported-file-context-menu"]') as HTMLElement | null;
-  assert.ok(menu, "right-click must open the fallback action menu");
-  assert.equal(menu?.getAttribute("role"), "menu");
-  assert.ok(within(menu!).getByRole("menuitem", { name: "打开文件" }));
-  fireEvent.click(within(menu!).getByRole("menuitem", { name: "打开所在文件夹" }));
-  assert.equal(revealed, CARD.path);
-});
-
-test("ExportedFileCard stacks an open failure below the actions", async () => {
-  const { container } = render(
-    <I18nProvider locale="zh-CN">
-      <ExportedFileCard
-        card={CARD as never}
-        onOpenFile={async () => {
-          throw new Error("V3_LOCAL_FILE_ROOT_DENIED");
-        }}
-      />
-    </I18nProvider>,
-  );
-  fireEvent.click(container.querySelector('[data-testid="btn-export-card-open"]')!);
-  await waitFor(() => {
-    assert.ok(container.querySelector('[data-testid="exported-file-card-error"]'));
-  });
-  const error = container.querySelector('[data-testid="exported-file-card-error"]');
-  assert.equal(error?.textContent, "V3_LOCAL_FILE_ROOT_DENIED");
-  assert.equal(error?.getAttribute("role"), "alert");
-  const card = container.querySelector('[data-testid="exported-file-card"]')!;
-  assert.ok(card.classList.contains("flex-col"));
-});
-
-test("AgentToolGroupCard renders no file card for read-only tool rows", () => {
-  const group = {
-    kind: "tool_group" as const,
-    run_id: "run-2",
-    rounds: [
-      {
-        call_id: "call-2",
-        tool_id: "scan_local_directory",
-        status: "done" as const,
-      },
-    ],
-    status: "done" as const,
-  } as unknown as StreamToolGroupItem;
-  const { container } = render(
-    <I18nProvider locale="zh-CN">
-      <AgentToolGroupCard item={group} defaultExpanded />
-    </I18nProvider>,
-  );
-  assert.ok(!container.querySelector('[data-testid="exported-file-card"]'));
+  fireEvent.click(view.getByRole("button", { name: "Preview scenes_1.csv" }));
+  const drawer = await view.findByRole("dialog", { name: "scenes_1.csv" });
+  await within(drawer).findByTestId("file-preview-text");
+  assert.ok(within(drawer).getByRole("button", { name: "More file actions" }));
+  assert.ok(!drawer.innerHTML.includes(CARD.path));
 });

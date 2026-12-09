@@ -109,6 +109,7 @@
   --sp-height-row: 36px;
   --sp-height-card-single: 148px;
   --sp-height-card-bundle: 220px;
+  --sp-width-inspector: 560px;
 
   /* index.css 旧十六进制提升为 --sp-* 变量 */
   --sp-scrollbar-thumb: #cbd5e1;
@@ -563,6 +564,7 @@
   --spacing-sp-row: var(--sp-height-row);
   --spacing-sp-card-single: var(--sp-height-card-single);
   --spacing-sp-card-bundle: var(--sp-height-card-bundle);
+  --spacing-sp-inspector: var(--sp-width-inspector);
 
   --radius-lg: var(--radius);
 
