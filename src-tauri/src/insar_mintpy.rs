@@ -1081,6 +1081,18 @@ pub fn diagnose_insar_error(code: &str, message: &str) -> InsarErrorPrescription
 
 pub fn list_operators(app_data_dir: &Path) -> Vec<InsarOperatorDescriptor> {
     let mintpy_installed = resolve_python_for_mintpy(app_data_dir, None).is_ok();
+    let burst2safe_installed = load_external_gis_prefs(app_data_dir)
+        .ok()
+        .map(|prefs| {
+            discover_conda_environments(&prefs, app_data_dir, false)
+                .iter()
+                .any(|env| {
+                    env.geo_packages
+                        .iter()
+                        .any(|package| package.eq_ignore_ascii_case("burst2safe"))
+                })
+        })
+        .unwrap_or(false);
     vec![
         InsarOperatorDescriptor {
             id: "hyp3_prepare_clip".to_owned(),
@@ -1136,6 +1148,17 @@ pub fn list_operators(app_data_dir: &Path) -> Vec<InsarOperatorDescriptor> {
             summary: "严格遵守许可证隔离边界：安装包内零捆绑 snaphu 二进制；如需调用，请用户在「运行组件」绑定本机已安装路径。".to_owned(),
             install_hint: Some("请由用户自行通过系统包管理器或官方渠道安装并绑定路径".to_owned()),
             stage_names: vec!["unwrap".to_owned()],
+        },
+        InsarOperatorDescriptor {
+            id: "burst2safe_local_export".to_owned(),
+            display_name: "本地 Burst → SAFE 导出与预检".to_owned(),
+            category: "preprocess".to_owned(),
+            source_kind: "external_conda_burst2safe".to_owned(),
+            installed: burst2safe_installed,
+            license_boundary: "BSD-3-Clause (ASFHyP3/burst2safe, external Conda, zero bundled deps)".to_owned(),
+            summary: "通过用户配置的外部 Conda burst2safe 无损重建 SAFE，并在纯 Rust 预检通过后保留源 Burst 文件。".to_owned(),
+            install_hint: Some("conda install -c conda-forge burst2safe".to_owned()),
+            stage_names: vec!["probe".to_owned(), "export".to_owned(), "validate".to_owned()],
         },
     ]
 }

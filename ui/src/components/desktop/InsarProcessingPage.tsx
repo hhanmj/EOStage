@@ -1768,6 +1768,7 @@ export function InsarProcessingPage({
             onSelectBatchName={setSelectedInversionBatch}
             onGoToJobs={() => setActiveModule("02")}
             onOpenRuntimeSettings={onOpenRuntimeSettings}
+            onOpenInsarHyp3={() => setActiveModule("01")}
             onOpenGacosRequest={onOpenGacosRequest}
             onPushToMap={onPushToMap}
             inspectExternalGisOverride={inspectExternalGisOverride}

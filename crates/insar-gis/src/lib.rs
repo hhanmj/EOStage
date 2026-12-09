@@ -20,6 +20,7 @@ pub mod optical_clip;
 pub mod process_tree;
 mod raster;
 mod runtime;
+pub mod safe_preflight;
 pub mod stream_ops;
 mod vector;
 pub mod vector_ops;

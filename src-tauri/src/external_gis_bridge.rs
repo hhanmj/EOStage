@@ -41,6 +41,7 @@ const GEO_CONDA_PACKAGES: &[&str] = &[
     "fiona",
     "rioxarray",
     "pygmtsar",
+    "burst2safe",
 ];
 
 /// Static isolated Conda/Python scientific runner executed via `python -I -c`
@@ -66,6 +67,7 @@ def probe_packages():
         ("scipy", "scipy"),
         ("numpy", "numpy"),
         ("fiona", "fiona"),
+        ("burst2safe", "burst2safe"),
     ]
     for label, mod_name in targets:
         try:

@@ -865,6 +865,7 @@ export const panels = {
     statusBarDiagZero: "诊断: 0",
     statusBarDiagCount: "诊断: {count}",
     secondaryScriptsTitle: "工作区与脚本导出",
+    localSafePreflightTitle: "本地 SAFE 导出与预检",
     jobsBatchSummary: "{succeeded}/{total} 完成 · {size}",
     workflowRailTitle: "InSAR 处理流程",
     workflowPhase1Label: "阶段一 · 云端干涉生成",
