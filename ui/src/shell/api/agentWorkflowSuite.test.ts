@@ -25,6 +25,7 @@ import {
   saveAoiBookmark,
   removeAoiBookmark,
   clearAoiBookmarks,
+  areAoiGeometriesEquivalent,
   buildMergeFeatureCollection,
   mergeAoiRegions,
 } from "../../lib/aoiBookmarksAndMerge.ts";
@@ -768,6 +769,30 @@ test("2. 行政区境内外权威源判定、范围收藏夹与多区域一键�
     const features = fc.features as Array<{ type: string; geometry: { type: string; coordinates: number[][][] } }>;
     assert.equal(features.length, 2);
     assert.deepEqual(features[0].geometry.coordinates[0][0], features[0].geometry.coordinates[0][4]);
+
+    // areAoiGeometriesEquivalent distinguishes distinct polygons with identical bbox
+    const upperLeftTriangle = {
+      type: "Polygon",
+      coordinates: [[[0, 0], [0, 1], [1, 1], [0, 0]]],
+    };
+    const lowerRightTriangle = {
+      type: "Polygon",
+      coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+    };
+    const sharedBbox = { west: 0, south: 0, east: 1, north: 1 };
+    assert.equal(
+      areAoiGeometriesEquivalent(upperLeftTriangle, lowerRightTriangle, sharedBbox, sharedBbox),
+      false,
+    );
+    // Equivalent Polygon vs reversed-winding 1-polygon MultiPolygon returns true
+    const multiUpperLeftReversed = {
+      type: "MultiPolygon",
+      coordinates: [[[[0, 0], [1, 1], [0, 1], [0, 0]]]],
+    };
+    assert.equal(
+      areAoiGeometriesEquivalent(upperLeftTriangle, multiUpperLeftReversed, sharedBbox, sharedBbox),
+      true,
+    );
   });
 });
 

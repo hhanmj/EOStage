@@ -444,3 +444,73 @@ test("merge-apply shows loading state and surfaces setWorkingAoi rejection under
   assert.equal(applyBtn.disabled, false);
   clearAoiSearchHistory();
 });
+
+test("preserves distinct polygons with same bbox and truncated label while deduplicating equivalent geometries across IDs", async () => {
+  clearAoiSearchHistory();
+  const upperLeftTriangle = {
+    type: "Polygon",
+    coordinates: [[[0, 0], [0, 1], [1, 1], [0, 0]]],
+  };
+  const lowerRightTriangle = {
+    type: "Polygon",
+    coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+  };
+  const sharedBbox: Bbox = { west: 0, south: 0, east: 1, north: 1, crs: "EPSG:4326" };
+  saveAoiSearchHistory({
+    label: "Field, north",
+    bbox: sharedBbox,
+    geometry: upperLeftTriangle,
+    authoritySource: "nominatim",
+  });
+
+  const fieldSouthCandidate: AdminBoundary = {
+    label: "Field, south",
+    display_name: "Field, south",
+    admin_level: "区县",
+    provider: "osm",
+    provider_object_id: "field-south",
+    bbox: sharedBbox,
+    geometry: lowerRightTriangle,
+  };
+  const fieldNorthDuplicateCandidate: AdminBoundary = {
+    label: "Field, north",
+    display_name: "Field, north",
+    admin_level: "区县",
+    provider: "osm",
+    provider_object_id: "field-north-osm",
+    bbox: sharedBbox,
+    geometry: {
+      type: "MultiPolygon",
+      coordinates: [[[[0, 0], [1, 1], [0, 1], [0, 0]]]],
+    },
+  };
+
+  const view = render(<Harness services={{
+    search: async () => ok([fieldSouthCandidate, fieldNorthDuplicateCandidate]),
+    resolve: async (value) => value,
+  }} />);
+
+  // Add Field, north from history
+  fireEvent.click(view.getByTestId("aoi-history-trigger"));
+  fireEvent.click(await view.findByRole("button", { name: "合并历史范围 Field, north" }));
+  assert.ok(view.getByTestId("aoi-merge-basket").textContent?.includes("多区域合并 (1)"));
+
+  // Search and add Field, south (different triangle, same bbox & prefix "Field") -> count MUST become 2!
+  const input = view.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "Field" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  const addSouthBtn = await view.findByRole("button", { name: /加入合并 Field · south/ });
+  fireEvent.click(addSouthBtn);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("aoi-merge-basket").textContent?.includes("多区域合并 (2)"));
+  });
+
+  // Adding equivalent Field, north from search results (different ID) MUST deduplicate -> count stays 2!
+  const addNorthDupBtn = view.getByRole("button", { name: /加入合并 Field · north/ });
+  fireEvent.click(addNorthDupBtn);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("aoi-merge-basket").textContent?.includes("多区域合并 (2)"));
+  });
+  clearAoiSearchHistory();
+});

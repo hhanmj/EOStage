@@ -453,6 +453,119 @@ function sanitizePolygon(rawPolygon: unknown): [number, number][][] | null {
   return result;
 }
 
+const GEOM_EQ_EPS = 1e-7;
+
+function coordsEqual(a: [number, number], b: [number, number]): boolean {
+  return Math.abs(a[0] - b[0]) <= GEOM_EQ_EPS && Math.abs(a[1] - b[1]) <= GEOM_EQ_EPS;
+}
+
+function ringsEquivalent(ringA: [number, number][], ringB: [number, number][]): boolean {
+  if (ringA.length !== ringB.length) return false;
+  const uniqueLen = ringA.length - 1;
+  if (uniqueLen < 3) return false;
+
+  // Fast path: identical vertex order
+  let directMatch = true;
+  for (let i = 0; i < uniqueLen; i += 1) {
+    if (!coordsEqual(ringA[i], ringB[i])) {
+      directMatch = false;
+      break;
+    }
+  }
+  if (directMatch) return true;
+
+  // Check cyclic forward or reversed alignment from ringA[0]
+  const anchor = ringA[0];
+  for (let offset = 0; offset < uniqueLen; offset += 1) {
+    if (!coordsEqual(anchor, ringB[offset])) continue;
+    let forward = true;
+    for (let i = 1; i < uniqueLen; i += 1) {
+      if (!coordsEqual(ringA[i], ringB[(offset + i) % uniqueLen])) {
+        forward = false;
+        break;
+      }
+    }
+    if (forward) return true;
+
+    let backward = true;
+    for (let i = 1; i < uniqueLen; i += 1) {
+      if (!coordsEqual(ringA[i], ringB[(offset - i + uniqueLen) % uniqueLen])) {
+        backward = false;
+        break;
+      }
+    }
+    if (backward) return true;
+  }
+  return false;
+}
+
+function polygonsEquivalent(polyA: [number, number][][], polyB: [number, number][][]): boolean {
+  if (polyA.length !== polyB.length) return false;
+  if (!ringsEquivalent(polyA[0], polyB[0])) return false;
+  if (polyA.length === 1) return true;
+  const used = new Array<boolean>(polyB.length).fill(false);
+  for (let i = 1; i < polyA.length; i += 1) {
+    let matched = false;
+    for (let j = 1; j < polyB.length; j += 1) {
+      if (!used[j] && ringsEquivalent(polyA[i], polyB[j])) {
+        used[j] = true;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+/**
+ * 严格比对两个 AOI 几何是否拓扑/坐标等价（兼容 Polygon 与单面 MultiPolygon、环闭合与起止点/绕向差异）。
+ * 绝不以截断名称或外接框近似替代几何相等性判断。
+ */
+export function areAoiGeometriesEquivalent(
+  geomA: Record<string, unknown> | null | undefined,
+  geomB: Record<string, unknown> | null | undefined,
+  bboxA?: Bbox | null,
+  bboxB?: Bbox | null,
+): boolean {
+  if (geomA === geomB) return Boolean(geomA);
+  if (!geomA || !geomB) return false;
+  if (
+    bboxA &&
+    bboxB &&
+    (Math.abs(bboxA.west - bboxB.west) > 1e-6 ||
+      Math.abs(bboxA.south - bboxB.south) > 1e-6 ||
+      Math.abs(bboxA.east - bboxB.east) > 1e-6 ||
+      Math.abs(bboxA.north - bboxB.north) > 1e-6)
+  ) {
+    return false;
+  }
+
+  const polysA = extractPolygonCoordinateList(geomA)
+    .map(sanitizePolygon)
+    .filter((p): p is [number, number][][] => p !== null);
+  const polysB = extractPolygonCoordinateList(geomB)
+    .map(sanitizePolygon)
+    .filter((p): p is [number, number][][] => p !== null);
+
+  if (polysA.length === 0 || polysA.length !== polysB.length) return false;
+  if (polysA.length === 1) return polygonsEquivalent(polysA[0], polysB[0]);
+
+  const used = new Array<boolean>(polysB.length).fill(false);
+  for (let i = 0; i < polysA.length; i += 1) {
+    let matched = false;
+    for (let j = 0; j < polysB.length; j += 1) {
+      if (!used[j] && polygonsEquivalent(polysA[i], polysB[j])) {
+        used[j] = true;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
 /**
  * 将多个区域封装为 FeatureCollection，供后端 application_aoi_normalize 进行权威拓扑归一化
  */

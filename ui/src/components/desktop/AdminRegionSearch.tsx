@@ -17,6 +17,7 @@ import {
   saveAoiSearchHistory,
   removeAoiSearchHistoryItem,
   clearAoiSearchHistory,
+  areAoiGeometriesEquivalent,
   buildMergeFeatureCollection,
   mergeAoiRegions,
   resolveAdminBoundaryAuthority,
@@ -42,12 +43,6 @@ const defaultBoundaryServices: BoundaryServices = {
   resolve: resolveAdminBoundary,
   normalize: normalizeMergedAoiGeometry,
 };
-
-function normalizeMergeRegionKey(label: string, bbox: Bbox | null | undefined): string {
-  const baseName = label.split(/[·,，]/)[0]?.trim().toLowerCase() || label.trim().toLowerCase();
-  if (!bbox) return baseName;
-  return `${baseName}|${bbox.west.toFixed(3)},${bbox.south.toFixed(3)},${bbox.east.toFixed(3)},${bbox.north.toFixed(3)}`;
-}
 
 function formatCandidateAdminLevel(levelRaw: string | null | undefined): string {
   const level = levelRaw?.trim() || "";
@@ -321,12 +316,11 @@ export function AdminRegionSearch({
 
   const addRegionToMergeBasket = useCallback((item: MergeableRegionItem) => {
     const geometry = canonicalAdministrativeAoiGeometry(item.geometry) ?? item.geometry;
-    const itemKey = normalizeMergeRegionKey(item.label, item.bbox);
     setMergeBasket((prev) =>
       prev.some(
         (x) =>
           x.id === item.id ||
-          normalizeMergeRegionKey(x.label, x.bbox) === itemKey,
+          areAoiGeometriesEquivalent(x.geometry, geometry, x.bbox, item.bbox),
       )
         ? prev
         : [...prev, { ...item, geometry }]
