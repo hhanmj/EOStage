@@ -282,19 +282,36 @@ export function BurstSafePreflightCard({
     return values ? formatLabel(value, values) : value;
   };
 
+  const cancelActiveRunBestEffort = () => {
+    const runKey = activeRunKeyRef.current;
+    if (!runKey || cancelRequestedRef.current === runKey) return;
+    cancelRequestedRef.current = runKey;
+    void Promise.resolve()
+      .then(() => apiRef.current.cancel(runKey))
+      .catch(() => {})
+      .finally(() => {
+        if (cancelRequestedRef.current === runKey) cancelRequestedRef.current = null;
+      });
+    activeRunKeyRef.current = null;
+  };
+
   useEffect(() => {
     return () => {
       requestGenRef.current += 1;
       validateAttemptRef.current += 1;
+      cancelActiveRunBestEffort();
       activeRunKeyRef.current = null;
       cancelRequestedRef.current = null;
       if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current);
     };
+    // Cancel only the active run owned by this mounted card.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     const gen = ++requestGenRef.current;
     validateAttemptRef.current += 1;
+    cancelActiveRunBestEffort();
     activeRunKeyRef.current = null;
     cancelRequestedRef.current = null;
     setSafeDirText(initialSafeDir ?? "");
@@ -325,7 +342,10 @@ export function BurstSafePreflightCard({
       });
 
     return () => {
-      if (requestGenRef.current === gen) requestGenRef.current += 1;
+      if (requestGenRef.current === gen) {
+        requestGenRef.current += 1;
+        cancelActiveRunBestEffort();
+      }
     };
     // The source identity is the async boundary; label overrides must not restart probes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -377,9 +397,9 @@ export function BurstSafePreflightCard({
       if (requestGenRef.current !== gen || cancelRequestedRef.current === runKey) return;
       setActionError(`${label("exportFailed")} ${getReadableError(error)}`);
     } finally {
-      if (requestGenRef.current === gen && cancelRequestedRef.current !== runKey) {
+      if (requestGenRef.current === gen) {
+        if (activeRunKeyRef.current === runKey) activeRunKeyRef.current = null;
         setExportBusy(false);
-        activeRunKeyRef.current = null;
       }
     }
   };
@@ -394,9 +414,18 @@ export function BurstSafePreflightCard({
     try {
       const response = await apiRef.current.cancel(runKey);
       if (requestGenRef.current !== gen) return;
+      if (activeRunKeyRef.current !== null && activeRunKeyRef.current !== runKey) return;
+      if (activeRunKeyRef.current !== runKey) {
+        if (!response.cancelled) {
+          setStatusMessage(null);
+          setActionError(label("cancelFailed"));
+        }
+        return;
+      }
       if (!response.cancelled) {
         cancelRequestedRef.current = null;
-        setStatusMessage(label("cancelFailed"));
+        setStatusMessage(null);
+        setActionError(label("cancelFailed"));
         return;
       }
       requestGenRef.current += 1;
@@ -406,7 +435,9 @@ export function BurstSafePreflightCard({
       setStatusMessage(label("cancelComplete"));
     } catch (error: unknown) {
       if (requestGenRef.current !== gen) return;
+      if (activeRunKeyRef.current !== null && activeRunKeyRef.current !== runKey) return;
       cancelRequestedRef.current = null;
+      setStatusMessage(null);
       setActionError(`${label("cancelFailed")} ${getReadableError(error)}`);
     } finally {
       if (requestGenRef.current === gen || requestGenRef.current === gen + 1) {
@@ -602,6 +633,7 @@ export function BurstSafePreflightCard({
                 data-testid="burst-safe-safe-dir-input"
                 value={safeDirText}
                 onChange={(event) => setSafeDirText(event.target.value)}
+                disabled={exportBusy || validateBusy}
                 placeholder="/data/s1/safe"
                 className="font-mono text-xs"
               />
@@ -777,8 +809,19 @@ export function BurstSafePreflightCard({
                               {label("patched")}
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-sp-text-secondary">
-                              <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1",
+                                swath.width_aligned
+                                  ? "text-sp-text-secondary"
+                                  : "text-sp-warning-text",
+                              )}
+                            >
+                              {swath.width_aligned ? (
+                                <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              ) : (
+                                <TriangleAlert className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              )}
                               {swath.width_aligned ? label("aligned") : label("notPatched")}
                             </span>
                           )}

@@ -78,6 +78,20 @@ function makeReport(
   };
 }
 
+function makeExportResponse(): Awaited<ReturnType<BurstSafeApi["export"]>> {
+  return {
+    safe_dir: "/data/safe/out.SAFE",
+    source_files_preserved: true,
+    preflight: makeReport("inspect_and_patch", {
+      isce2: "ready",
+      gamma: "ready",
+      gmtsar: "ready",
+      snap: "advisory_untested",
+    }),
+    elapsed_ms: 10,
+  };
+}
+
 function makeApi(overrides: Partial<BurstSafeApi> = {}): BurstSafeApi {
   return {
     probe: async () => makeProbe(),
@@ -306,7 +320,7 @@ test("switching burstInputDir discards a stale deferred probe response", async (
     await oldProbe.promise;
   });
 
-  assert.equal(view.queryByTestId("burst-safe-missing-burst2safe"), null);
+  assert.ok(view.queryByTestId("burst-safe-missing-burst2safe") === null);
   assert.match(view.getByTestId("burst-safe-probe-status").textContent ?? "", /new-version/);
 });
 
@@ -365,11 +379,11 @@ test("switching source directories discards a stale deferred validation response
     );
     await oldValidation.promise;
   });
-  assert.equal(view.queryByTestId("burst-safe-report"), null);
+  assert.ok(view.queryByTestId("burst-safe-report") === null);
 
   fireEvent.click(view.getByTestId("burst-safe-validate"));
   await view.findByTestId("burst-safe-swath-new-swath");
-  assert.equal(view.queryByTestId("burst-safe-swath-s1a-iw1-vv"), null);
+  assert.ok(view.queryByTestId("burst-safe-swath-s1a-iw1-vv") === null);
 });
 
 test("export cancellation uses the exact active run key and discards the late export response", async () => {
@@ -403,7 +417,7 @@ test("export cancellation uses the exact active run key and discards the late ex
 
   fireEvent.click(view.getByTestId("burst-safe-cancel-export"));
   await waitFor(() => assert.equal(cancelledRunKey, exportedRunKey));
-  await waitFor(() => assert.equal(view.queryByTestId("burst-safe-cancel-export"), null));
+  await waitFor(() => assert.ok(view.queryByTestId("burst-safe-cancel-export") === null));
 
   await act(async () => {
     exportDeferred.resolve({
@@ -419,5 +433,140 @@ test("export cancellation uses the exact active run key and discards the late ex
     });
     await exportDeferred.promise;
   });
-  assert.equal(view.queryByTestId("burst-safe-report"), null);
+  assert.ok(view.queryByTestId("burst-safe-report") === null);
+});
+
+test("export settling during a deferred cancel clears busy state and reports cancelled=false as an error", async () => {
+  const exportDeferred = deferred<Awaited<ReturnType<BurstSafeApi["export"]>>>();
+  const cancelDeferred = deferred<{ cancelled: boolean }>();
+  let cancelCalls = 0;
+  const api = makeApi({
+    export: async () => exportDeferred.promise,
+    cancel: async () => {
+      cancelCalls += 1;
+      return cancelDeferred.promise;
+    },
+  });
+
+  const view = render(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => {
+    assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false);
+  });
+  fireEvent.click(view.getByTestId("burst-safe-export"));
+  await view.findByTestId("burst-safe-cancel-export");
+  assert.equal((view.getByTestId("burst-safe-safe-dir-input") as HTMLInputElement).disabled, true);
+
+  fireEvent.click(view.getByTestId("burst-safe-cancel-export"));
+  await waitFor(() => assert.equal(cancelCalls, 1));
+  await act(async () => {
+    exportDeferred.resolve(makeExportResponse());
+    await exportDeferred.promise;
+  });
+  await act(async () => {
+    cancelDeferred.resolve({ cancelled: false });
+    await cancelDeferred.promise;
+  });
+
+  await waitFor(() => {
+    assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false);
+    assert.equal((view.getByTestId("burst-safe-validate") as HTMLButtonElement).disabled, false);
+  });
+  assert.ok(view.queryByTestId("burst-safe-cancel-export") === null);
+  assert.match(view.getByTestId("burst-safe-action-error").textContent ?? "", /取消未生效/);
+  assert.ok(view.queryByTestId("burst-safe-status-message") === null);
+});
+
+test("export settling during a rejected cancel clears busy state and reports the cancel error", async () => {
+  const exportDeferred = deferred<Awaited<ReturnType<BurstSafeApi["export"]>>>();
+  const cancelDeferred = deferred<{ cancelled: boolean }>();
+  let cancelCalls = 0;
+  const api = makeApi({
+    export: async () => exportDeferred.promise,
+    cancel: async () => {
+      cancelCalls += 1;
+      return cancelDeferred.promise;
+    },
+  });
+
+  const view = render(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => {
+    assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false);
+  });
+  fireEvent.click(view.getByTestId("burst-safe-export"));
+  await view.findByTestId("burst-safe-cancel-export");
+  fireEvent.click(view.getByTestId("burst-safe-cancel-export"));
+  await waitFor(() => assert.equal(cancelCalls, 1));
+
+  await act(async () => {
+    exportDeferred.resolve(makeExportResponse());
+    await exportDeferred.promise;
+  });
+  await act(async () => {
+    cancelDeferred.reject(new Error("cancel IPC failed"));
+    await cancelDeferred.promise.catch(() => {});
+  });
+
+  await waitFor(() => {
+    assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false);
+    assert.equal((view.getByTestId("burst-safe-validate") as HTMLButtonElement).disabled, false);
+  });
+  assert.ok(view.queryByTestId("burst-safe-cancel-export") === null);
+  assert.match(view.getByTestId("burst-safe-action-error").textContent ?? "", /cancel IPC failed/);
+  assert.ok(view.queryByTestId("burst-safe-status-message") === null);
+});
+
+test("switching source directories best-effort cancels the active export run", async () => {
+  const exportDeferred = deferred<Awaited<ReturnType<BurstSafeApi["export"]>>>();
+  let exportedRunKey: string | null | undefined;
+  let cancelledRunKey: string | undefined;
+  const api = makeApi({
+    export: async (request) => {
+      exportedRunKey = request.run_key;
+      return exportDeferred.promise;
+    },
+    cancel: async (runKey) => {
+      cancelledRunKey = runKey;
+      return { cancelled: true };
+    },
+  });
+
+  const view = render(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/old-bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => {
+    assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false);
+  });
+  fireEvent.click(view.getByTestId("burst-safe-export"));
+  await view.findByTestId("burst-safe-cancel-export");
+
+  view.rerender(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/new-bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => assert.equal(cancelledRunKey, exportedRunKey));
+
+  await act(async () => {
+    exportDeferred.resolve(makeExportResponse());
+    await exportDeferred.promise;
+  });
+  assert.ok(view.queryByTestId("burst-safe-report") === null);
 });
