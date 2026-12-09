@@ -3390,6 +3390,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const isTurnActive =
         (activeRunId !== null && turnRunIds.has(activeRunId)) ||
         runs.some((r) => r.status === "running" && turnRunIds.has(r.run_id));
+      const hasTerminalFailure = classifiedItems
+        .slice(range.start, range.end + 1)
+        .some((item) => item.kind === "error" || item.kind === "stop_all");
 
       // 完成态按事件顺序选择最后一条终态：混合 message/conclusion 终态可能分别到达。
       // 若固定优先 conclusion，后到正文会被误当作中间回复，导致终稿顺序颠倒、
@@ -3445,11 +3448,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
         if (finalReplyIdx >= 0) finalReplyIdxByItemIdx.set(i, finalReplyIdx);
       }
       // 渲染顺序以“完整过程 → 唯一终稿”为准，而不是事件到达顺序；迟到工具/结论不能
-      // 把过程挤到终稿之后。用户消息仍留在本轮起点，其他项目保持原有相对顺序。
-      for (let i = range.start; i <= range.end; i++) {
-        if (i !== finalReplyIdx) renderItemIndices.push(i);
+      // 把过程挤到终稿之后。失败/取消卡是回合的显示边界，此前正文不能重排到终止卡之后。
+      // 用户消息仍留在本轮起点，其他项目保持原有相对顺序。
+      if (hasTerminalFailure) {
+        for (let i = range.start; i <= range.end; i++) {
+          renderItemIndices.push(i);
+        }
+      } else {
+        for (let i = range.start; i <= range.end; i++) {
+          if (i !== finalReplyIdx) renderItemIndices.push(i);
+        }
+        if (finalReplyIdx >= 0) renderItemIndices.push(finalReplyIdx);
       }
-      if (finalReplyIdx >= 0) renderItemIndices.push(finalReplyIdx);
 
       const collapsibleIndices: number[] = [];
       // 工具调用前模型输出的过渡性正文（同轮、非最终回答）：先单独收集，
@@ -3536,7 +3546,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
         for (const conclusionIdx of intermediateConclusionIndices) {
           if (!collapsibleIndices.includes(conclusionIdx)) {
             collapsibleIndices.push(conclusionIdx);
-            suppressedConclusionIndices.add(conclusionIdx);
+            const conclusionItem = classifiedItems[conclusionIdx];
+            if (
+              conclusionItem.kind === "conclusion" &&
+              !(
+                typeof conclusionItem.thinking_text === "string" &&
+                conclusionItem.thinking_text.trim().length > 0
+              )
+            ) {
+              suppressedConclusionIndices.add(conclusionIdx);
+            }
           }
         }
       }

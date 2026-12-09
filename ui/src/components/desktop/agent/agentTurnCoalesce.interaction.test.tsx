@@ -1335,4 +1335,73 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       assert.ok(view.getByTestId("turn-citations-popover").textContent?.includes("备用目录批次"));
     }
   );
+
+  await suite.test(
+    "17. 失败或取消终态保持在先前回复之后作为显示边界",
+    async () => {
+      setWorkStepsPrefs({
+        stepDetailMode: "concise",
+        collapseTiming: "completion",
+        foldedReplies: "all",
+      });
+      for (const status of ["failed", "cancelled"] as const) {
+        const events: AgentStreamEvent[] = [
+          ...buildExportTurnEvents(["message"]),
+          {
+            seq: 7,
+            ts: "2026-11-11T00:00:08Z",
+            kind: "error",
+            payload: {
+              run_id: "run-1",
+              code: status === "failed" ? "AGENT_NETWORK_ERROR" : "cancelled",
+              status,
+              plan_id: null,
+              message_zh: status === "failed" ? "网络连接中断" : "已取消",
+            },
+          },
+        ];
+        installExportEvents(events);
+        const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+        const replyNode = await waitFor(() => view.getByText("我先导出结果表格。"));
+        const errorCard = await waitFor(() => view.getByTestId("agent-error-card"));
+        assert.ok(
+          replyNode.compareDocumentPosition(errorCard) & Node.DOCUMENT_POSITION_FOLLOWING,
+          `${status} 终态不能移动到先前回复之前`
+        );
+        cleanup();
+      }
+    }
+  );
+
+  await suite.test(
+    "18. 折入工作过程的中间结论仍保留自身思考内容",
+    async () => {
+      const thinkingText = "备用目录结论的独有推理。";
+      const events = buildExportTurnEvents(["conclusion", "message"]).map((event) =>
+        event.kind === "conclusion"
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                text: DISTINCT_CONCLUSION,
+                thinking_text: thinkingText,
+                thinking_ms: 450,
+              },
+            }
+          : event
+      );
+      installExportEvents(events);
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+
+      await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      fireEvent.click(view.getByTestId("agent-turn-process-toggle"));
+      const conclusionCard = await waitFor(() => view.getByTestId("eo-conclusion-card"));
+      const thinkingToggle = conclusionCard.querySelector("[data-testid='agent-thinking-toggle']");
+      assert.ok(thinkingToggle, "中间结论应保留思考组件");
+      fireEvent.click(thinkingToggle as HTMLElement);
+      await waitFor(() =>
+        assert.ok((conclusionCard.textContent || "").includes(thinkingText))
+      );
+    }
+  );
 });
