@@ -208,6 +208,7 @@ export const downloads: Messages["downloads"] = {
     issuesTitle: "Issues",
     noIssues: "No issues reported.",
     exportComplete: "SAFE export completed.",
+    multiSafeExportSummary: "Exported {count} SAFE products.",
     cancelComplete: "SAFE export cancellation requested.",
     cancelFailed: "The SAFE export has finished or cannot be cancelled.",
     clipboardUnavailable: "The clipboard is unavailable in this environment.",

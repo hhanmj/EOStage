@@ -44,8 +44,9 @@ export interface SafeSwathPreflightReport {
   tiff_rel_path: string;
   xml_rel_path: string;
   tiff_image_width: number;
-  xml_number_of_samples: number;
-  xml_samples_per_burst: number;
+  tiff_image_length?: number;
+  xml_number_of_samples: number | null;
+  xml_samples_per_burst: number | null;
   width_aligned: boolean;
   number_of_samples_patched: boolean;
   slice_list_self_closing_detected: boolean;
@@ -98,8 +99,10 @@ export interface BurstSafeExportRequest {
 
 export interface BurstSafeExportResponse {
   safe_dir: string;
+  safe_dirs?: string[];
   source_files_preserved: boolean;
   preflight: SafePreflightReport;
+  preflights?: SafePreflightReport[];
   elapsed_ms: number;
 }
 

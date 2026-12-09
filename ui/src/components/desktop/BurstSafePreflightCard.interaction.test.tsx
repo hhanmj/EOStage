@@ -158,6 +158,118 @@ test("missing burst2safe keeps pure-Rust SAFE verification available and exposes
   assert.equal(openedHyp3, true);
 });
 
+test("plain Tauri ShellError probe rejection renders its readable context", async () => {
+  const api = makeApi({
+    probe: async () => {
+      throw {
+        code: "BURST_ASSET_PAIR_INCOMPLETE",
+        message_key: "insar.burst_safe.error",
+        context: "缺少匹配的 .xml 侧车文件",
+      };
+    },
+  });
+
+  const view = render(<BurstSafePreflightCard apiOverride={api} burstInputDir="/data/bursts" />);
+
+  const alert = await view.findByRole("alert");
+  assert.equal(alert.textContent, "本地 Burst 组件检查失败。 缺少匹配的 .xml 侧车文件");
+  assert.doesNotMatch(alert.textContent ?? "", /Unknown error/);
+});
+
+test("plain Tauri ShellError validate rejection renders its readable context", async () => {
+  const api = makeApi({
+    validate: async () => {
+      throw {
+        code: "BURST_ASSET_PAIR_INCOMPLETE",
+        message_key: "insar.burst_safe.error",
+        context: "缺少匹配的 .xml 侧车文件",
+      };
+    },
+  });
+  const view = render(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false));
+
+  fireEvent.click(view.getByTestId("burst-safe-validate"));
+  const alert = await view.findByTestId("burst-safe-action-error");
+  assert.equal(alert.textContent, "SAFE 预检失败。 缺少匹配的 .xml 侧车文件");
+  assert.doesNotMatch(alert.textContent ?? "", /Unknown error/);
+});
+
+test("plain Tauri ShellError export rejection renders its readable context", async () => {
+  const api = makeApi({
+    export: async () => {
+      throw {
+        code: "BURST_ASSET_PAIR_INCOMPLETE",
+        message_key: "insar.burst_safe.error",
+        context: "缺少匹配的 .xml 侧车文件",
+      };
+    },
+  });
+  const view = render(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false));
+
+  fireEvent.click(view.getByTestId("burst-safe-export"));
+  const alert = await view.findByTestId("burst-safe-action-error");
+  assert.equal(alert.textContent, "本地 SAFE 导出失败。 缺少匹配的 .xml 侧车文件");
+  assert.doesNotMatch(alert.textContent ?? "", /Unknown error/);
+});
+
+test("nullable XML sample counts render an em dash", async () => {
+  const api = makeApi({
+    validate: async (request) =>
+      makeReport(
+        request.mode,
+        { isce2: "blocked", gamma: "blocked", gmtsar: "blocked", snap: "advisory_untested" },
+        { xml_number_of_samples: null, xml_samples_per_burst: null },
+      ),
+  });
+  const view = render(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false));
+  fireEvent.click(view.getByTestId("burst-safe-validate"));
+  const row = await view.findByTestId("burst-safe-swath-s1a-iw1-vv");
+  assert.equal((row.textContent?.match(/—/g) ?? []).length, 2);
+});
+
+test("multi-orbit export summarizes every returned SAFE product", async () => {
+  const response = makeExportResponse();
+  const api = makeApi({
+    export: async () => ({
+      ...response,
+      safe_dirs: [response.safe_dir, "/data/safe/second.SAFE"],
+      preflights: [response.preflight, { ...response.preflight, safe_dir: "/data/safe/second.SAFE" }],
+    }),
+  });
+  const view = render(
+    <BurstSafePreflightCard
+      apiOverride={api}
+      burstInputDir="/data/bursts"
+      initialSafeDir="/data/safe/out.SAFE"
+    />,
+  );
+  await waitFor(() => assert.equal((view.getByTestId("burst-safe-export") as HTMLButtonElement).disabled, false));
+  fireEvent.click(view.getByTestId("burst-safe-export"));
+  const status = await view.findByTestId("burst-safe-status-message");
+  assert.equal(status.textContent, "SAFE 导出完成。 已导出 2 个 SAFE 产品。 原始 Burst 文件已保留");
+});
+
 test("one-pixel numberOfSamples mismatch is patchable until auto-patch makes GAMMA and GMTSAR ready", async () => {
   const api = makeApi({
     validate: async (request) => {

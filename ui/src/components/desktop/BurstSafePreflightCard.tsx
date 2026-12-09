@@ -102,6 +102,7 @@ export interface BurstSafeLabels {
   issuesTitle: string;
   noIssues: string;
   exportComplete: string;
+  multiSafeExportSummary: string;
   cancelComplete: string;
   cancelFailed: string;
   clipboardUnavailable: string;
@@ -177,6 +178,7 @@ const DEFAULT_LABELS: BurstSafeLabels = {
   issuesTitle: "问题",
   noIssues: "未报告问题。",
   exportComplete: "SAFE 导出完成。",
+  multiSafeExportSummary: "已导出 {count} 个 SAFE 产品。",
   cancelComplete: "已请求取消 SAFE 导出。",
   cancelFailed: "取消未生效；导出可能仍在运行。",
   clipboardUnavailable: "当前运行时无法访问剪贴板，请手动复制安装命令。",
@@ -190,8 +192,20 @@ const DEFAULT_LABELS: BurstSafeLabels = {
 type LabelKey = keyof BurstSafeLabels;
 
 function getReadableError(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
   if (typeof error === "string" && error.trim()) return error.trim();
+  if (error && typeof error === "object") {
+    const record = error as Record<string, unknown>;
+    for (const key of ["context", "message_zh", "message", "error", "detail"] as const) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+      if (value && typeof value === "object" && value !== error) {
+        const nested = getReadableError(value);
+        if (nested !== "Unknown error") return nested;
+      }
+    }
+    if (typeof record.code === "string" && record.code.trim()) return record.code.trim();
+  }
   return "Unknown error";
 }
 
@@ -388,10 +402,14 @@ export function BurstSafePreflightCard({
       if (requestGenRef.current !== gen) return;
       setReport(response.preflight);
       setSafeDirText(response.safe_dir);
+      const safeDirCount = response.safe_dirs?.length || (response.safe_dir ? 1 : 0);
+      const multiOrbitSummary = safeDirCount > 1
+        ? ` ${label("multiSafeExportSummary", { count: safeDirCount })}`
+        : "";
       setStatusMessage(
-        response.source_files_preserved
-          ? `${label("exportComplete")} ${label("sourcePreserved")}`
-          : label("exportComplete"),
+        `${label("exportComplete")}${multiOrbitSummary}${
+          response.source_files_preserved ? ` ${label("sourcePreserved")}` : ""
+        }`,
       );
     } catch (error: unknown) {
       if (requestGenRef.current !== gen || cancelRequestedRef.current === runKey) return;
@@ -800,8 +818,8 @@ export function BurstSafePreflightCard({
                       <tr key={swath.swath_stem} data-testid={`burst-safe-swath-${swath.swath_stem}`}>
                         <td className="px-3 py-2 font-mono text-sp-text">{swath.swath_stem}</td>
                         <td className="px-3 py-2 tabular-nums text-sp-text">{swath.tiff_image_width}</td>
-                        <td className="px-3 py-2 tabular-nums text-sp-text">{swath.xml_number_of_samples}</td>
-                        <td className="px-3 py-2 tabular-nums text-sp-text">{swath.xml_samples_per_burst}</td>
+                        <td className="px-3 py-2 tabular-nums text-sp-text">{swath.xml_number_of_samples ?? "—"}</td>
+                        <td className="px-3 py-2 tabular-nums text-sp-text">{swath.xml_samples_per_burst ?? "—"}</td>
                         <td className="px-3 py-2">
                           {swath.number_of_samples_patched ? (
                             <span className="inline-flex items-center gap-1 font-medium text-sp-warning-text">

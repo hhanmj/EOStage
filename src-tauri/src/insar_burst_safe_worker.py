@@ -431,10 +431,17 @@ def export_job(job: dict[str, object]) -> dict[str, object]:
     snapshots = {path: (path.stat().st_size, sha256(path)) for path in source_paths}
     output_dir.mkdir(parents=True, exist_ok=True)
     if job.get("staging_dir"):
-        staging_dir = Path(str(job["staging_dir"])).expanduser().resolve()
+        raw_staging = Path(str(job["staging_dir"])).expanduser()
+        if raw_staging.is_symlink():
+            raise WorkerError("BURST_OUTPUT_DIR_INVALID", "staging_dir 不能是符号链接")
+        staging_dir = raw_staging.resolve()
         if output_dir not in staging_dir.parents or not staging_dir.name.startswith(".eostage-burst2safe-"):
             raise WorkerError("BURST_OUTPUT_DIR_INVALID", "staging_dir 必须位于输出目录内")
-        staging_dir.mkdir(parents=True, exist_ok=False)
+        if staging_dir.exists():
+            if not staging_dir.is_dir() or any(staging_dir.iterdir()):
+                raise WorkerError("BURST_OUTPUT_DIR_INVALID", "宿主预创建的 staging_dir 必须为空目录")
+        else:
+            staging_dir.mkdir(parents=False, exist_ok=False)
     else:
         staging_dir = Path(tempfile.mkdtemp(prefix=".eostage-burst2safe-", dir=output_dir))
     safe_dirs: list[str] = []

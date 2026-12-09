@@ -203,6 +203,7 @@ export const downloads = {
     issuesTitle: "问题",
     noIssues: "未报告问题。",
     exportComplete: "SAFE 导出完成。",
+    multiSafeExportSummary: "已导出 {count} 个 SAFE 产品。",
     cancelComplete: "已请求取消 SAFE 导出。",
     cancelFailed: "取消未生效；导出可能仍在运行。",
     clipboardUnavailable: "当前运行时无法访问剪贴板，请手动复制安装命令。",

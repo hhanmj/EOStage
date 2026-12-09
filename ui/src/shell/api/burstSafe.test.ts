@@ -82,11 +82,19 @@ test("insarBurstSafeExport preserves run coordination and optional export fields
     run_key: "burst-safe-test-1",
     timeout_secs: 900,
   };
-  invokeResult = { safe_dir: "/data/s1/safe/out.SAFE" };
+  const preflight = { safe_dir: "/data/s1/safe/out.SAFE", overall_ok: true };
+  invokeResult = {
+    safe_dir: "/data/s1/safe/out.SAFE",
+    safe_dirs: ["/data/s1/safe/out.SAFE", "/data/s1/safe/second.SAFE"],
+    preflight,
+    preflights: [preflight, { ...preflight, safe_dir: "/data/s1/safe/second.SAFE" }],
+  };
 
   const response = await insarBurstSafeExport(request);
 
   assert.equal(response.safe_dir, "/data/s1/safe/out.SAFE");
+  assert.deepEqual(response.safe_dirs, invokeResult.safe_dirs);
+  assert.deepEqual(response.preflights, invokeResult.preflights);
   assert.deepEqual(invokeCalls, [
     {
       command: "insar_burst_safe_export",

@@ -921,10 +921,25 @@ pub fn export_local_bursts_to_safe(
         key: run_key,
         controller: Arc::clone(&controller),
     };
-    let result = export_admitted(app_data_dir, &runtime, req, &output, &controller);
+    let result = export_admitted(app_data_dir, &runtime, req, &input, &output, &controller);
     result.map(|mut response| {
         response.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         response
+    })
+}
+
+fn build_export_job(
+    input_dir: &Path,
+    output_dir: &Path,
+    staging_dir: &Path,
+    all_anns: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "mode": "export",
+        "burst_input_dir": display_path(input_dir),
+        "output_dir": display_path(output_dir),
+        "staging_dir": display_path(staging_dir),
+        "all_anns": all_anns,
     })
 }
 
@@ -932,6 +947,7 @@ fn export_admitted(
     app_data_dir: &Path,
     runtime: &ResolvedRuntime,
     req: &BurstSafeExportRequest,
+    input_dir: &Path,
     output: &Path,
     controller: &ProcessTreeController,
 ) -> Result<BurstSafeExportResponse, ShellError> {
@@ -960,13 +976,12 @@ fn export_admitted(
     // Install cleanup before spawning so cancellation, timeout, crash and
     // malformed responses cannot strand partially reconstructed products.
     let cleanup = StagingCleanup(staging_dir.clone());
-    let job = serde_json::json!({
-        "mode": "export",
-        "burst_input_dir": display_path(Path::new(&req.burst_input_dir)),
-        "output_dir": display_path(output),
-        "staging_dir": display_path(&staging_dir),
-        "all_anns": req.all_anns.unwrap_or(false),
-    });
+    let job = build_export_job(
+        input_dir,
+        output,
+        &staging_dir,
+        req.all_anns.unwrap_or(false),
+    );
     let value = run_worker(app_data_dir, runtime, &job, timeout, controller)?;
     let payload: WorkerExportPayload = serde_json::from_value(value).map_err(|error| {
         burst_err(
@@ -1226,6 +1241,33 @@ mod tests {
         assert_eq!(report.swaths.len(), 1);
         assert_eq!(report.swaths[0].tiff_image_width, 21351);
         assert_eq!(before, fs::read(safe.join("annotation/iw1.xml")).unwrap());
+    }
+
+    #[test]
+    fn export_job_uses_canonical_input_and_host_owned_empty_staging() {
+        let scratch = Scratch::new();
+        let input = scratch.0.join("burst input");
+        fs::create_dir(&input).unwrap();
+        let raw_input = format!("  {}  ", input.display());
+        let canonical_input = validate_input_dir(&raw_input).unwrap();
+        assert_eq!(canonical_input, fs::canonicalize(&input).unwrap());
+
+        let output = scratch.0.join("safe output");
+        fs::create_dir(&output).unwrap();
+        let staging = output.join(".eostage-burst2safe-host-owned");
+        fs::create_dir(&staging).unwrap();
+
+        let job = build_export_job(&canonical_input, &output, &staging, true);
+        assert_eq!(job["burst_input_dir"], display_path(&canonical_input));
+        assert_eq!(job["output_dir"], display_path(&output));
+        assert_eq!(job["staging_dir"], display_path(&staging));
+        assert_eq!(job["all_anns"], true);
+        assert_eq!(staging.parent(), Some(output.as_path()));
+        assert!(staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".eostage-burst2safe-")));
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     }
 
     #[test]

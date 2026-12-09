@@ -205,6 +205,7 @@ export const downloads: Messages["downloads"] = {
     issuesTitle: "問題",
     noIssues: "問題は報告されていません。",
     exportComplete: "SAFE 出力が完了しました。",
+    multiSafeExportSummary: "{count} 件の SAFE プロダクトを出力しました。",
     cancelComplete: "SAFE 出力のキャンセルを要求しました。",
     cancelFailed: "SAFE 出力は終了しているか、キャンセルできません。",
     clipboardUnavailable: "この環境ではクリップボードを利用できません。",

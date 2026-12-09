@@ -242,6 +242,50 @@ class BurstSafeWorkerTests(unittest.TestCase):
         self.assertEqual({Path(path) for path in result["safe_dirs"]}, set(created))
         self.assertFalse((self.root / "out" / "fixture_product.SAFE").exists())
 
+    def test_precreated_empty_staging_dir_matches_rust_host_contract(self) -> None:
+        input_dir = self.root / "bursts"
+        make_burst(input_dir, "S1_078090_IW3_20261006T054934_VV_A25C-BURST", "D", 4019, "2026-10-06", "SL1__")
+        output_dir = self.root / "out"
+        output_dir.mkdir()
+        staging_dir = output_dir / ".eostage-burst2safe-host-owned"
+        staging_dir.mkdir()
+        calls = []
+        job = {
+            "mode": "export",
+            "burst_input_dir": str(input_dir),
+            "output_dir": str(output_dir),
+            "staging_dir": str(staging_dir),
+        }
+        with patch.dict(sys.modules, stub_local2safe(calls)):
+            result = worker.export_job(job)
+        self.assertEqual(Path(result["staging_dir"]), staging_dir.resolve())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][3].parent, staging_dir.resolve())
+        self.assertTrue(result["source_files_preserved"])
+
+    def test_non_empty_staging_dir_is_rejected_without_calling_local2safe(self) -> None:
+        input_dir = self.root / "bursts"
+        make_burst(input_dir, "S1_078090_IW3_20261006T054934_VV_A25C-BURST", "D", 4019, "2026-10-06", "SL1__")
+        output_dir = self.root / "out"
+        output_dir.mkdir()
+        staging_dir = output_dir / ".eostage-burst2safe-host-owned"
+        staging_dir.mkdir()
+        sentinel = staging_dir / "must-remain.txt"
+        sentinel.write_text("host-owned", encoding="utf-8")
+        calls = []
+        job = {
+            "mode": "export",
+            "burst_input_dir": str(input_dir),
+            "output_dir": str(output_dir),
+            "staging_dir": str(staging_dir),
+        }
+        with patch.dict(sys.modules, stub_local2safe(calls)):
+            with self.assertRaises(worker.WorkerError) as caught:
+                worker.export_job(job)
+        self.assertEqual(caught.exception.code, "BURST_OUTPUT_DIR_INVALID")
+        self.assertEqual(calls, [])
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "host-owned")
+
     def test_multi_burst_single_directory_preserves_every_stem_and_hash(self) -> None:
         input_dir = self.root / "bursts"
         folder = "S1_078090_IW3_20261006T054934_VV_A25C-BURST"
