@@ -33,6 +33,13 @@ const RAW_PROVIDER_IDS = ["asf", "asf.sentinel1", "G3210000001-ASF", "copernicus
 
 test("W5-8 R7 Agent 卡片与逻辑修复", async (suite) => {
   await suite.test("1. 任务总览签名区分 pause_reason 内容与 failure", () => {
+    const beforeNetwork = makeTask({ network_bytes_received: 100 });
+    const afterNetwork = makeTask({ network_bytes_received: 200 });
+    assert.ok(
+      taskSnapshotChanged([beforeNetwork], [afterNetwork]),
+      "仅网络字节数变化也必须改变任务总览签名"
+    );
+
     const pausedA = makeTask({
       status: "paused",
       pause_reason: { kind: "disk_low", free_bytes: 1_000, threshold_bytes: 5_000, drive: "D:" },

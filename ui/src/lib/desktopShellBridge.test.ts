@@ -2995,3 +2995,28 @@ test("Tauri Open and Reveal accept the host-validated canonical identity", async
     path: "/private/tmp/authorized/features.kml",
   });
 });
+
+test("Tauri raster probe availability uses the named native command", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async (command, args) => {
+      calls.push({ command, args });
+      return { ok: true, available: true, source_path: "fixture/dem.tif", reason_code: null, reason: null };
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  }, "tauri://localhost/", false);
+
+  const result = await bridge.application.gisRasterProbeSource!({ source: "fixture" });
+  assert.equal(result.available, true);
+  assert.deepEqual(calls, [{
+    command: "application_gis_raster_probe_source",
+    args: { request: { source: "fixture" } },
+  }]);
+});

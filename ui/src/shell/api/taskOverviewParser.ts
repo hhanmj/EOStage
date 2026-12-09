@@ -53,10 +53,54 @@ function expectNumber(v: unknown, field: string): number {
 
 function expectNullableNumber(v: unknown, field: string): number | null {
   if (v === undefined || v === null) return null;
-  if (typeof v !== "number" || Number.isNaN(v)) {
+  if (typeof v !== "number" || !Number.isFinite(v)) {
     throw new Error(`TASK_OVERVIEW_INVALID: ${field} must be number or null`);
   }
   return v;
+}
+
+function parseTaskOverviewBbox(raw: unknown): [number, number, number, number] | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw) || raw.length !== 4 || !raw.every((value) => typeof value === "number" && Number.isFinite(value))) {
+    throw new Error("TASK_OVERVIEW_INVALID: operation.bbox must contain four finite numbers");
+  }
+  const [west, south, east, north] = raw as [number, number, number, number];
+  if (west < -180 || west > 180 || east < -180 || east > 180 || south < -90 || south > 90 || north < -90 || north > 90 || south >= north || west >= east) {
+    throw new Error("TASK_OVERVIEW_INVALID: operation.bbox is out of range");
+  }
+  return [west, south, east, north];
+}
+
+function parseTaskOverviewOperation(raw: unknown): StoreTaskSummary["operation"] {
+  if (raw === undefined || raw === null) return null;
+  if (!isObject(raw)) {
+    throw new Error("TASK_OVERVIEW_INVALID: operation must be object or null");
+  }
+  return {
+    operation_id: expectString(raw.operation_id, "operation.operation_id"),
+    kind: expectString(raw.kind, "operation.kind"),
+    phase: expectString(raw.phase, "operation.phase"),
+    region_id: expectString(raw.region_id, "operation.region_id"),
+    approved_worker_operation: expectString(
+      raw.approved_worker_operation,
+      "operation.approved_worker_operation",
+    ),
+    source_provider: expectNullableString(raw.source_provider, "operation.source_provider"),
+    input_path: expectNullableString(raw.input_path, "operation.input_path"),
+    source_vertical_datum: expectNullableString(
+      raw.source_vertical_datum,
+      "operation.source_vertical_datum",
+    ),
+    convert:
+      raw.convert === undefined || raw.convert === null
+        ? null
+        : typeof raw.convert === "boolean"
+          ? raw.convert
+          : (() => {
+              throw new Error("TASK_OVERVIEW_INVALID: operation.convert must be boolean or null");
+            })(),
+    bbox: parseTaskOverviewBbox(raw.bbox),
+  };
 }
 
 export function parseTaskFailureSummary(raw: unknown): TaskFailureSummary | null {
@@ -151,6 +195,11 @@ export function parseStoreTaskSummary(raw: unknown): StoreTaskSummary {
     transferred_bytes: expectNumber(raw.transferred_bytes, "transferred_bytes"),
     total_bytes: expectNullableNumber(raw.total_bytes, "total_bytes"),
     source_total_bytes: expectNullableNumber(raw.source_total_bytes, "source_total_bytes"),
+    network_bytes_received: expectNullableNumber(
+      raw.network_bytes_received,
+      "network_bytes_received",
+    ),
+    operation: parseTaskOverviewOperation(raw.operation),
     bytes_per_second: expectNullableNumber(raw.bytes_per_second, "bytes_per_second") ?? undefined,
     transfer_active_millis: expectNullableNumber(raw.transfer_active_millis, "transfer_active_millis") ?? undefined,
     failure: parseTaskFailureSummary(raw.failure),

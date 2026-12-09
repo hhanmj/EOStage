@@ -3681,17 +3681,37 @@ export async function deleteDownloadArchiveItem(
   return { ok: true, items: mockDownloadArchive };
 }
 
+let lastKnownNetworkSettings: NetworkSettings | null = null;
+
+/** Last successful backend read/save, used for synchronous stale-while-revalidate hydration. */
+export function getLastKnownNetworkSettings(): NetworkSettings | null {
+  return lastKnownNetworkSettings;
+}
+
+/** Test isolation only; production cache lifetime follows the module/application lifetime. */
+export function clearLastKnownNetworkSettingsForTests(): void {
+  lastKnownNetworkSettings = null;
+}
+
+function rememberNetworkSettings(settings: NetworkSettings): NetworkSettings {
+  lastKnownNetworkSettings = settings;
+  return settings;
+}
+
 export async function getNetworkSettings(): Promise<NetworkSettings | ApiError> {
+  let settings: NetworkSettings | ApiError;
   if (isTauriDesktopHost()) {
     const route = getDesktopShellBridge().application.getNetworkSettings;
     if (!route) return demProtocolError("get_network_settings");
     const result = await route();
     if ("ok" in result && result.ok === false) return applicationError(result);
-    const settings = result as DesktopNetworkSettings;
-    return { ok: true, ...settings };
+    settings = { ok: true, ...(result as DesktopNetworkSettings) };
+  } else if (hasBridge()) {
+    settings = await api().get_network_settings();
+  } else {
+    settings = mockNetworkSettings;
   }
-  if (hasBridge()) return api().get_network_settings();
-  return mockNetworkSettings;
+  return settings.ok ? rememberNetworkSettings(settings) : settings;
 }
 
 let networkSettingsMutationQueue: Promise<unknown> = Promise.resolve();
@@ -3724,14 +3744,17 @@ export async function saveNetworkSettings(
     const result = await route(cleanSettings);
     if ("ok" in result && result.ok === false) return applicationError(result);
     const saved = result as DesktopNetworkSettings;
-    return { ok: true, ...saved };
+    return rememberNetworkSettings({ ok: true, ...cleanSettings, ...saved });
   }
-  if (hasBridge()) return api().save_network_settings(cleanSettings);
+  if (hasBridge()) {
+    const saved = await api().save_network_settings(cleanSettings);
+    return saved.ok ? rememberNetworkSettings(saved) : saved;
+  }
   mockNetworkSettings = {
     ok: true,
     ...cleanSettings,
   };
-  return mockNetworkSettings;
+  return rememberNetworkSettings(mockNetworkSettings);
 }
 
 export type ProviderConnectivityOutcome = {
@@ -11323,6 +11346,26 @@ export async function inspectGisRasterSource(source: string): Promise<Json | nul
     const bridge = getDesktopShellBridge();
     if (bridge?.application && typeof (bridge.application as any).gisRasterInspect === "function") {
       return await (bridge.application as any).gisRasterInspect({ source });
+    }
+  }
+  return null;
+}
+
+export interface RasterPixelProbeSourceAvailability {
+  ok: boolean;
+  available: boolean;
+  source_path: string | null;
+  reason_code: string | null;
+  reason: string | null;
+}
+
+export async function inspectGisRasterProbeSource(
+  source: string,
+): Promise<RasterPixelProbeSourceAvailability | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof bridge.application.gisRasterProbeSource === "function") {
+      return (await bridge.application.gisRasterProbeSource({ source })) as RasterPixelProbeSourceAvailability;
     }
   }
   return null;

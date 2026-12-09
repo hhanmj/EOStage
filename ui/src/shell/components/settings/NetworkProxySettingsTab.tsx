@@ -19,6 +19,7 @@ import {
 } from "../../api/networkSettingsLogic.ts";
 import {
   enqueueNetworkSettingsMutation,
+  getLastKnownNetworkSettings,
   getNetworkSettings,
   saveNetworkSettings,
   probeProviderConnectivity,
@@ -40,15 +41,34 @@ type SaveToast = {
   message: string;
 } | null;
 
+function manualFieldsFromSettings(settings: NetworkSettings | null): { host: string; port: string } {
+  if (settings?.proxy_enabled && settings.proxy_url.trim()) {
+    try {
+      const candidate = settings.proxy_url.startsWith("http://") || settings.proxy_url.startsWith("https://")
+        ? settings.proxy_url
+        : `http://${settings.proxy_url}`;
+      const url = new URL(candidate);
+      return { host: url.hostname || "127.0.0.1", port: url.port || "7890" };
+    } catch {
+      // Keep the existing local defaults when the cached value is invalid.
+    }
+  }
+  return { host: "127.0.0.1", port: "7890" };
+}
+
 export function NetworkProxySettingsTab() {
   const { locale } = useI18n();
-  const [globalMode, setGlobalMode] = useState<GlobalProxyMode>(DEFAULT_GLOBAL_PROXY_MODE);
-  const [manualHost, setManualHost] = useState("127.0.0.1");
-  const [manualPort, setManualPort] = useState("7890");
+  const cachedSettings = getLastKnownNetworkSettings();
+  const cachedManual = manualFieldsFromSettings(cachedSettings);
+  const [globalMode, setGlobalMode] = useState<GlobalProxyMode>(
+    cachedSettings ? projectProxyMode(cachedSettings) : DEFAULT_GLOBAL_PROXY_MODE,
+  );
+  const [manualHost, setManualHost] = useState(cachedManual.host);
+  const [manualPort, setManualPort] = useState(cachedManual.port);
 
   // 保存从后端实际读取到的完整网络配置对象，避免保存时冲掉其他非本页负责的持久化字段
-  const [loadedRawSettings, setLoadedRawSettings] = useState<NetworkSettings | null>(null);
-  const loadedRawSettingsRef = useRef<NetworkSettings | null>(null);
+  const [loadedRawSettings, setLoadedRawSettings] = useState<NetworkSettings | null>(cachedSettings);
+  const loadedRawSettingsRef = useRef<NetworkSettings | null>(cachedSettings);
   const lastSavedSignatureRef = useRef<string>("");
   const mountedRef = useRef<boolean>(true);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -341,6 +361,10 @@ export function NetworkProxySettingsTab() {
                 </div>
               </div>
             </div>
+
+            <p className="mt-2 text-xs leading-relaxed text-sp-text-muted">
+              {t("settings.network.autoSaveHint")}
+            </p>
 
             {/* 手动 HTTP 代理配置区 */}
             {globalMode === "manual" && (

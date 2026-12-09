@@ -329,7 +329,10 @@ export async function getAccountStatuses(): Promise<AccountStatus[]> {
  * 因此依 dataset_id 前缀推导类目：dataset_id 以 "dem." 开头为 dem_convert，否则为 scene_download。
  */
 export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary): ApplicationTask {
-  const isDem = typeof summary.dataset_id === "string" && summary.dataset_id.startsWith("dem.");
+  const isDem =
+    (typeof summary.dataset_id === "string" && summary.dataset_id.startsWith("dem."))
+    || summary.operation?.kind === "dem"
+    || summary.operation?.approved_worker_operation === "dem_download";
   const batchId = (summary.batch_id || "").trim();
   const isExpandedAssetBatch =
     batchId.startsWith("landsat-assets-batch-")
@@ -364,6 +367,13 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     done_bytes: summary.transferred_bytes,
     total_bytes: summary.total_bytes,
     source_total_bytes: summary.source_total_bytes ?? null,
+    network_bytes_received: summary.network_bytes_received ?? null,
+    ...(summary.operation
+      ? { data_channel: summary.operation.source_provider ?? "" }
+      : {}),
+    ...(summary.operation?.bbox?.length === 4
+      ? { bbox: summary.operation.bbox as [number, number, number, number] }
+      : {}),
     speed_formatted: summary.bytes_per_second ? `${formatBytes(summary.bytes_per_second)}/s` : undefined,
     items_count: summary.selected_count,
     ...(isExpandedAssetBatch ? { items_unit: "files" as const } : {}),
