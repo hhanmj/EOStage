@@ -582,6 +582,12 @@ impl AgentApplication {
                     if let Some(size_bytes) = item_size_bytes(&item) {
                         map.insert("size_bytes".to_owned(), json!(size_bytes));
                     }
+                    if let Some(relative_orbit) = item_meta_i64(
+                        &item,
+                        &["relative_orbit", "path", "path_number", "track_number"],
+                    ) {
+                        map.insert("relative_orbit".to_owned(), json!(relative_orbit));
+                    }
                     map.insert("item_id".to_owned(), json!(item.item_id));
                     map.insert("scene_id".to_owned(), json!(item.item_id));
                     map.insert("name".to_owned(), json!(item.display_name));
@@ -2069,7 +2075,8 @@ mod tests {
                     acquisition_datetime: None,
                     footprint_geojson: None,
                     metadata: serde_json::from_value(json!({
-                        "assets": [{"bytes": 20}, {"file_size": 22}]
+                        "assets": [{"bytes": 20}, {"file_size": 22}],
+                        "path": 116
                     }))
                     .unwrap(),
                     payload: serde_json::Map::new(),
@@ -2108,6 +2115,7 @@ mod tests {
         assert_eq!(loaded[0]["selected"], true);
         assert_eq!(loaded[0]["size_bytes"], 123);
         assert_eq!(loaded[1]["size_bytes"], 42);
+        assert_eq!(loaded[1]["relative_orbit"], 116);
         assert!(loaded[1].get("selected").is_none());
         // The loader also resolves the persisted checked set when a caller
         // cannot supply it, so selected_only cannot silently become empty.

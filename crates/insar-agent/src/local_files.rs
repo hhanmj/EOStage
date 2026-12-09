@@ -789,7 +789,11 @@ pub fn scan_local_directory(input: &ScanDirectoryInput) -> Result<ScanSummary, L
             Ok(read) => read,
             Err(_) => continue,
         };
-        let mut children: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+        let mut children: Vec<PathBuf> = read
+            .flatten()
+            .take(cap.saturating_sub(visited) + 1)
+            .map(|entry| entry.path())
+            .collect();
         children.sort();
         for path in children {
             visited += 1;
