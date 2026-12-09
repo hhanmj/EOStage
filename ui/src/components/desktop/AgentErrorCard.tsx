@@ -12,6 +12,7 @@ import { useI18n } from "@/i18n";
 import type { StreamErrorItem } from "@/shell/api/agentStreamLogic";
 import { errorCardHintZh, projectErrorCard } from "@/shell/api/approvalLogic";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
+import { AgentStatusIcon, resolveAgentStatusPresentation } from "./agent/agentStatusPresentation";
 
 export interface AlternateModelOption {
   channelId: string;
@@ -73,6 +74,8 @@ export function AgentErrorCard({
   const isCancelled =
     item.code === "cancelled" || item.status === "cancelled" || item.status === "interrupted";
   const isForbidden = item.code === "plan_refused_forbidden";
+  const errorStatus = isCancelled ? "cancelled" : isForbidden ? "rejected" : "failed";
+  const errorStatusLabel = t(resolveAgentStatusPresentation(errorStatus).labelKey);
   const needsSignIn =
     item.code === "login_required_for_paid_model" || item.code === "guest_rate_limited";
 
@@ -116,21 +119,15 @@ export function AgentErrorCard({
   return (
     <div
       data-testid="agent-error-card"
-      className="rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card px-4 py-3.5 shadow-card flex items-start gap-3 w-full select-text"
+      className="rounded-sp-lg border border-sp-line bg-sp-surface dark:bg-sp-card px-4 py-3.5 shadow-card flex items-start gap-3 w-full select-text"
     >
-      {/* Subtle monochrome-friendly muted error dot indicator */}
-      <span
-        aria-hidden="true"
-        data-testid="agent-error-indicator"
-        className="mt-1.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-sp-line bg-sp-surface-muted"
-      >
-        <span
-          className={cn(
-            "h-1.5 w-1.5 rounded-full",
-            isCancelled ? "bg-sp-text-muted" : "bg-rose-500/80 dark:bg-rose-400/80"
-          )}
-        />
-      </span>
+      <AgentStatusIcon
+        status={errorStatus}
+        label={errorStatusLabel}
+        className="mt-1.5"
+        iconClassName={isCancelled ? "text-sp-text-muted" : "text-sp-danger-text"}
+        testId="agent-error-indicator"
+      />
 
       <div className="flex-1 min-w-0 flex flex-col gap-2">
         <div className="flex flex-col gap-1 min-w-0">
@@ -164,7 +161,7 @@ export function AgentErrorCard({
         {activeDownloadCount > 0 && !isCancelled && (
           <div
             data-testid="agent-error-active-downloads-banner"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-sp-line/80 bg-sp-surface-muted px-3 py-1.5 text-xs text-sp-text-secondary"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-sp-md border border-sp-line/80 bg-sp-surface-muted px-3 py-1.5 text-xs text-sp-text-secondary"
           >
             <span className="inline-flex items-center gap-1.5 min-w-0">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sp-text-muted" aria-hidden="true" />
@@ -194,7 +191,7 @@ export function AgentErrorCard({
               type="button"
               data-testid="btn-error-retry"
               onClick={() => void onRetry(item.run_id)}
-              className="cds-btn-squish inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] bg-sp-accent-fill px-2.5 text-xs font-medium text-sp-accent-ink hover:opacity-90 cursor-pointer transition-opacity duration-fast ease-sp select-none"
+              className="cds-btn-squish inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sp-sm bg-sp-accent-fill px-2.5 text-xs font-medium text-sp-accent-ink hover:opacity-90 cursor-pointer transition-opacity duration-fast ease-sp select-none"
             >
               <RotateCcw className="h-3 w-3 shrink-0" />
               <span>{t("agent.actions.retryTurn")}</span>
@@ -205,7 +202,7 @@ export function AgentErrorCard({
               type="button"
               data-testid="btn-error-sign-in"
               onClick={onSignIn}
-              className="cds-btn-squish inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] bg-sp-accent-fill px-2.5 text-xs font-medium text-sp-accent-ink hover:opacity-90 cursor-pointer transition-opacity duration-fast ease-sp select-none"
+              className="cds-btn-squish inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sp-sm bg-sp-accent-fill px-2.5 text-xs font-medium text-sp-accent-ink hover:opacity-90 cursor-pointer transition-opacity duration-fast ease-sp select-none"
             >
               <LogIn className="h-3 w-3 shrink-0" />
               <span>{t("settings.channels.signInOfficial")}</span>
@@ -216,7 +213,7 @@ export function AgentErrorCard({
               type="button"
               data-testid="btn-error-open-model-settings"
               onClick={onOpenModelSettings}
-              className="cds-btn-squish inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] border border-sp-line bg-sp-surface dark:bg-sp-surface-muted px-2.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors duration-fast ease-sp select-none"
+              className="cds-btn-squish inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-surface dark:bg-sp-surface-muted px-2.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors duration-fast ease-sp select-none"
             >
               <Settings className="h-3 w-3 shrink-0" />
               <span>前往模型设置</span>
@@ -232,7 +229,7 @@ export function AgentErrorCard({
                   ? t("agent.conclusion.collapseDetails")
                   : t("agent.conclusion.expandDetails")
               }
-              className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[7px] px-2 text-xs text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors duration-fast ease-sp select-none"
+              className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-sp-sm px-2 text-xs text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors duration-fast ease-sp select-none"
             >
               <ChevronRight
                 className={cn(
@@ -252,7 +249,7 @@ export function AgentErrorCard({
         {proj.detailCode && detailOpen && (
           <div
             data-testid="agent-error-detail-box"
-            className="rounded-[8px] border border-sp-line/70 bg-sp-surface-muted px-2.5 py-1.5 text-xs font-mono text-sp-text-muted break-all select-text"
+            className="rounded-sp-md border border-sp-line/70 bg-sp-surface-muted px-2.5 py-1.5 text-xs font-mono text-sp-text-muted break-all select-text"
           >
             错误代码: {proj.detailCode}
           </div>

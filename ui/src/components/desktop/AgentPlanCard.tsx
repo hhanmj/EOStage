@@ -5,8 +5,9 @@
  */
 
 import React from "react";
-import { Globe, CheckCircle2 } from "lucide-react";
+import { Globe } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/i18n";
 import type { StreamPlanCardItem } from "../../shell/api/agentStreamLogic";
 import { projectApproval } from "../../shell/api/approvalLogic";
 import { disclosureLine } from "../../shell/api/planDisclosure";
@@ -15,6 +16,11 @@ import {
   planStepStatusLabelZh,
 } from "../../shell/api/agentConversationLogic";
 import { renderToolSemanticGlyph } from "./agent/agentToolSemantics";
+import {
+  AgentStatusIcon,
+  resolveAgentStatusPresentation,
+  resolvePlanHeaderStatus,
+} from "./agent/agentStatusPresentation";
 
 export interface AgentPlanCardProps {
   item: StreamPlanCardItem;
@@ -29,6 +35,7 @@ export function AgentPlanCard({
   progressStatus = null,
   progressCode = null,
 }: AgentPlanCardProps) {
+  const { t } = useI18n();
   const approvalProj = projectApproval(
     item.approval,
     item.auto_executed
@@ -39,6 +46,11 @@ export function AgentPlanCard({
     item.steps.some(
       (st) => projectPlanStepStatus(st.status, progressStatus, progressCode) === "running"
     );
+  const effectiveStepStatuses = item.steps.map((st) =>
+    projectPlanStepStatus(st.status, progressStatus, progressCode)
+  );
+  const headerStatus = resolvePlanHeaderStatus(effectiveStepStatuses);
+  const headerStatusLabel = t(resolveAgentStatusPresentation(headerStatus).labelKey);
 
   return (
     <div
@@ -52,12 +64,10 @@ export function AgentPlanCard({
     >
       {/* Concentric Top Eyebrow Header */}
       <div className="cds-decision-header flex items-center gap-2 px-3 py-1.5">
-        <span
-          aria-hidden="true"
-          className={cn(
-            "h-2 w-2 rounded-full shrink-0",
-            isRunning ? "bg-sp-accent" : "bg-sp-status-success"
-          )}
+        <AgentStatusIcon
+          status={headerStatus}
+          label={headerStatusLabel}
+          animated={false}
         />
         <span className="text-xs font-semibold text-sp-text tracking-tight">
           遥感检索与执行计划
@@ -120,17 +130,18 @@ export function AgentPlanCard({
               <span
                 className={cn(
                   "inline-flex items-center gap-1 text-xs shrink-0 whitespace-nowrap tabular-nums",
-                  effectiveStatus === "done"
+                  effectiveStatus === "done" || effectiveStatus === "approved"
                     ? "text-sp-success-text font-medium"
+                    : effectiveStatus === "failed" || effectiveStatus === "rejected"
+                    ? "text-sp-danger-text font-medium"
+                    : effectiveStatus === "expired" || effectiveStatus === "interrupted"
+                    ? "text-sp-warning-text font-medium"
                     : effectiveStatus === "running"
                     ? "text-sp-accent font-medium"
                     : "text-sp-text-muted"
                 )}
               >
-                {effectiveStatus === "done" && (
-                  <CheckCircle2 className="h-3.5 w-3.5 text-sp-status-success shrink-0" aria-hidden="true" />
-                )}
-                {effectiveStatus === "running" && (
+                {effectiveStatus === "running" ? (
                   <span
                     data-testid="plan-step-quiet-dots"
                     className="timeline-quiet-dots"
@@ -140,6 +151,8 @@ export function AgentPlanCard({
                     <span />
                     <span />
                   </span>
+                ) : (
+                  <AgentStatusIcon status={effectiveStatus} label={statusLabel} />
                 )}
                 <span>{statusLabel}</span>
               </span>

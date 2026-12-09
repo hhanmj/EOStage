@@ -137,6 +137,7 @@ export const agent: Messages["agent"] = {
   confirm: {
     aria: "確認カード",
     title: "ダウンロードキューへの追加を確認",
+    pending: "確認が必要",
     autoExecuted: "自動実行済み",
     approved: "承認済み",
     rejected: "拒否済み",
@@ -442,6 +443,8 @@ export const agent: Messages["agent"] = {
     collapseRailAria: "実行過程を折りたたむ",
     locateOnMap: "地図へ移動",
     viewOnMap: "地図で表示",
+    localControlledScope: "管理されたローカル実行",
+    failedCount: "{count} 件失敗",
   },
   sceneDrawer: {
     title: "選択シーン詳細",
@@ -540,6 +543,7 @@ export const agent: Messages["agent"] = {
     rejected: "拒否済み",
     expired: "期限切れ",
     failure: "失敗",
+    unknown: "状態不明",
   },
   gee: {
     timelineTick: "GEE クラウド計算",

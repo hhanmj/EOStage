@@ -664,6 +664,7 @@ export const shell: Messages["shell"] = {
     layoutContract: "A1 レイアウト仕様",
     standardScene: "標準の完全表示",
     conversationFull: "完全なチャット（検索・確認・タスクカード・証拠行）",
+    harnessToolStates: "ツールと権限の状態",
     planPending: "計画カード · 承認待ち",
     confirmPending: "確認カード · 確認待ち",
     confirmApproved: "確認カード · 承認済み",

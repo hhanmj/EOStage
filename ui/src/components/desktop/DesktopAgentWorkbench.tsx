@@ -168,6 +168,7 @@ import { AgentTaskCard } from "./AgentTaskCard";
 import { AgentErrorCard } from "./AgentErrorCard";
 import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
+import { AgentStatusBadge } from "./agent/agentStatusPresentation";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
   AgentThinkingCard,
@@ -440,6 +441,7 @@ export interface DesktopAgentWorkbenchProps {
     | "reasoning-refused"
     | "model-truncated"
     | "conversation-full"
+    | "harness-tool-states"
     | "no-channel"
     | null;
 }
@@ -6304,19 +6306,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                       {t("agent.workbench.search")}
                                     </span>
                                     {searchCard.status === "done" && (
-                                      <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-sp-success-bg text-sp-success-text">
-                                        {t("agent.workbench.done")}
-                                      </span>
+                                      <AgentStatusBadge
+                                        status="completed"
+                                        label={t("agent.workbench.done")}
+                                        testId="agent-search-status-badge"
+                                      />
                                     )}
                                     {searchCard.status === "failed" && (
-                                      <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-sp-danger-bg text-sp-danger-text">
-                                        {t("agent.workbench.failed")}
-                                      </span>
+                                      <AgentStatusBadge
+                                        status="failed"
+                                        label={t("agent.workbench.failed")}
+                                        testId="agent-search-status-badge"
+                                      />
                                     )}
                                     {searchCard.status === "running" && (
-                                      <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-sp-hover text-sp-accent-strong">
-                                        {t("agent.workbench.running")}
-                                      </span>
+                                      <AgentStatusBadge
+                                        status="running"
+                                        label={t("agent.workbench.running")}
+                                        testId="agent-search-status-badge"
+                                      />
                                     )}
                                   </div>
 

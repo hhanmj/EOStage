@@ -68,7 +68,7 @@ export function DesktopHarness({
   });
   const [scene, setScene] = useState<string>(() => {
     if (typeof window === "undefined") return "all";
-    const raw = window.location.hash.replace(/^#harness\??/, "");
+    const raw = window.location.hash.replace(/^#harness\??/, "") || window.location.search.replace(/^\?/, "");
     return new URLSearchParams(raw).get("scene") || "all";
   });
   const [taskCount, setTaskCount] = useState<number>(8);
@@ -90,15 +90,21 @@ export function DesktopHarness({
     | "model-truncated"
     | "no-channel"
     | "conversation-full"
+    | "harness-tool-states"
     | "card-dir-message"
     | "message-dir-ref"
     | null
-  >(null);
+  >(() => {
+    if (typeof window === "undefined") return null;
+    const raw = window.location.hash.replace(/^#harness\??/, "") || window.location.search.replace(/^\?/, "");
+    const pathSubscene = window.location.pathname.split("/").filter(Boolean).pop();
+    return ((new URLSearchParams(raw).get("agent") ?? new URLSearchParams(raw).get("subscene") ?? (pathSubscene !== "tauri.html" ? pathSubscene : null)) as any) ?? null;
+  });
 
   // 解析 URL 参数，支持仅靠 URL 直达任何场景与模式
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const raw = window.location.hash.replace(/^#harness\??/, "");
+    const raw = window.location.hash.replace(/^#harness\??/, "") || window.location.search.replace(/^\?/, "");
     const params = new URLSearchParams(raw);
 
     const themeParam = params.get("theme");
@@ -115,8 +121,9 @@ export function DesktopHarness({
     if (params.has("scene")) {
       setScene(params.get("scene")!);
     }
-    if (params.has("agent")) {
-      setAgentSubscene(params.get("agent") as any);
+    const pathSubscene = window.location.pathname.split("/").filter(Boolean).pop();
+    if (params.has("agent") || params.has("subscene") || (pathSubscene && pathSubscene !== "tauri.html")) {
+      setAgentSubscene((params.get("agent") ?? params.get("subscene") ?? pathSubscene) as any);
     }
     if (params.has("settings")) {
       setHarnessSettingsCategory((params.get("settings") as SettingsCategory) || "models");
@@ -894,6 +901,7 @@ export function DesktopHarness({
                 {[
                   { id: null, label: t("shell.harness.standardScene") },
                   { id: "conversation-full", label: t("shell.harness.conversationFull") },
+                  { id: "harness-tool-states", label: t("shell.harness.harnessToolStates") },
                   { id: "plan-pending", label: t("shell.harness.planPending") },
                   { id: "confirm-pending", label: t("shell.harness.confirmPending") },
                   { id: "confirm-approved", label: t("shell.harness.confirmApproved") },

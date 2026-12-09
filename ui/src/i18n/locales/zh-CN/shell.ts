@@ -662,6 +662,7 @@ export const shell = {
     layoutContract: "A1 布局规范",
     standardScene: "标准完整态",
     conversationFull: "完整对话（检索卡+确认卡+任务卡+证据行）",
+    harnessToolStates: "工具与权限状态",
     planPending: "计划卡·待批准",
     confirmPending: "确认卡·待确认",
     confirmApproved: "确认卡·已批准",

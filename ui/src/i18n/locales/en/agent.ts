@@ -137,6 +137,7 @@ export const agent: Messages["agent"] = {
   confirm: {
     aria: "Confirmation card",
     title: "Confirm adding to download queue",
+    pending: "Confirmation required",
     autoExecuted: "Ran automatically",
     approved: "Approved",
     rejected: "Rejected",
@@ -443,6 +444,8 @@ export const agent: Messages["agent"] = {
     collapseRailAria: "Collapse execution steps",
     locateOnMap: "Locate on map",
     viewOnMap: "View on map",
+    localControlledScope: "Controlled local execution",
+    failedCount: "{count} failed",
   },
   sceneDrawer: {
     title: "Selected Scene",
@@ -547,6 +550,7 @@ export const agent: Messages["agent"] = {
     rejected: "Rejected",
     expired: "Expired",
     failure: "Failed",
+    unknown: "Unknown status",
   },
   gee: {
     timelineTick: "GEE Cloud Compute",
