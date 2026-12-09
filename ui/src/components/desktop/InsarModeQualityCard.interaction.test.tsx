@@ -15,6 +15,14 @@ const RISK_VERDICT: InsarModeQualityVerdict = {
   comparison_scope: "no_vs_corrected_mintpy_products",
   status: "RISK",
   verdict_id: "a".repeat(64),
+  provenance: {
+    base_mode: "no",
+    corrected_mode: "height_correlation",
+    base_observed_modes: ["no"],
+    corrected_observed_modes: ["height_correlation"],
+    corrected_inputs_distinct: true,
+    signal_mask: "/tmp/fault.h5",
+  },
   reasons: [
     {
       code: "STABLE_RMS_MEDIAN_WORSE",

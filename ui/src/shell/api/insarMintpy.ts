@@ -357,6 +357,14 @@ export interface InsarModeQualityVerdict {
   comparison_scope: string;
   status: InsarModeQualityStatus;
   verdict_id: string;
+  provenance: {
+    base_mode: string;
+    corrected_mode: string;
+    base_observed_modes: string[];
+    corrected_observed_modes: string[];
+    corrected_inputs_distinct: boolean;
+    signal_mask?: string | null;
+  };
   reasons: InsarModeQualityReason[];
   metrics: {
     stable_rms?: {

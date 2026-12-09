@@ -780,6 +780,7 @@ export const panels = {
     inversionQualityReasonModeContract: "base/corrected 模式契约无效；禁止把基线冒充校正模式。",
     inversionQualityReasonInputMissing: "缺少必需的基线或辅助产物，无法比较质量。",
     inversionQualityReasonEvaluationFailed: "质量评估失败（{code}）。",
+    inversionQualityReasonCountMismatch: "temporalCoherence 与 velocity 样本数未与有限 paired 掩膜保持一致。",
     inversionDerampLabel: "轨道去斜坡",
     inversionTropoLockedHint: "该模式已在 MintPy 反演阶段应用；如需更换，请返回第 4 步重新运行。",
     inversionTropoLabel: "对流层大气改正",

@@ -785,6 +785,7 @@ export const panels: Messages["panels"] = {
     inversionQualityReasonModeContract: "The base/corrected mode contract is invalid; a baseline cannot be presented as a correction.",
     inversionQualityReasonInputMissing: "Required baseline or auxiliary products are missing, so quality could not be compared.",
     inversionQualityReasonEvaluationFailed: "Quality evaluation failed ({code}).",
+    inversionQualityReasonCountMismatch: "Temporal coherence and velocity sample counts do not match the finite paired mask.",
     inversionDerampLabel: "Deramp",
     inversionTropoLockedHint: "This mode was applied during the MintPy pipeline; return to step 4 and rerun to change it.",
     inversionTropoLabel: "Troposphere Correction",

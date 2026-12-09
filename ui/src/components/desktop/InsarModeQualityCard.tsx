@@ -43,6 +43,7 @@ function localizeReason(reason: InsarModeQualityReason, t: Translate): string {
         case "DEM_CORRELATION_CHANGE_UNAVAILABLE":
             return t("panels.hyp3.inversionQualityReasonDemUnavailable");
         case "VALID_PIXEL_RETENTION_UNAVAILABLE":
+        case "VALID_MASK_UNAVAILABLE":
             return t("panels.hyp3.inversionQualityReasonValidUnavailable");
         case "VALID_PIXEL_SIGNAL_SEVERE_CHANGE":
             return t("panels.hyp3.inversionQualityReasonValidSevere", { ratio: detailPercent(reason, "ratio") });
@@ -73,7 +74,11 @@ function localizeReason(reason: InsarModeQualityReason, t: Translate): string {
         case "CORRECTED_MODE_INPUT_MISMATCH":
         case "CORRECTED_MODE_PROVENANCE_MISMATCH":
         case "BASE_MODE_PROVENANCE_MISMATCH":
+        case "BASE_MODE_PROVENANCE_MISSING":
+        case "CORRECTED_MODE_PROVENANCE_MISSING":
             return t("panels.hyp3.inversionQualityReasonModeContract");
+        case "QUALITY_MASK_COUNT_MISMATCH":
+            return t("panels.hyp3.inversionQualityReasonCountMismatch");
         case "QUALITY_COMPARISON_INPUT_MISSING":
             return t("panels.hyp3.inversionQualityReasonInputMissing");
         default:

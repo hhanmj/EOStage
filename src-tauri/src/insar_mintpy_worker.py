@@ -779,6 +779,10 @@ def _seal_mode_quality_verdict(verdict: dict[str, Any]) -> dict[str, Any]:
     return sealed
 
 
+def _is_finite_quality_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
     if verdict.get("contract_version") != MODE_QUALITY_CONTRACT_VERSION or verdict.get("schema_version") != MODE_QUALITY_CONTRACT_VERSION:
         raise WorkerError("MINTPY_QUALITY_CONTRACT_UNSUPPORTED", "不支持的质量门禁契约版本。")
@@ -794,18 +798,123 @@ def validate_mode_quality_verdict(verdict: dict[str, Any]) -> None:
     canonical = json.dumps(unsealed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if hashlib.sha256(canonical.encode("utf-8")).hexdigest() != verdict_id:
         raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 verdict_id 内容校验失败。")
+    if verdict.get("mode") != verdict.get("corrected_mode") or verdict.get("comparison_scope") != "no_vs_corrected_mintpy_products":
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁 mode/comparison_scope 契约不完整。")
+    provenance = verdict.get("provenance")
+    if not isinstance(provenance, dict) or provenance.get("base_mode") != verdict.get("base_mode") or provenance.get("corrected_mode") != verdict.get("corrected_mode"):
+        raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "质量门禁缺少一致的 mode provenance。")
     if verdict.get("status") == "PASS":
         if verdict.get("base_mode") != "no" or verdict.get("reasons"):
             raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 必须使用 no 基线且无风险原因。")
-        signal = (verdict.get("metrics") or {}).get("high_signal_retention") or {}
-        if signal.get("verification_status") != "VERIFIED":
-            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 必须完成 fault/high-signal 保留验证。")
+        inputs = verdict.get("inputs") or {}
+        required_inputs = (
+            "no_timeseries",
+            "no_velocity",
+            "corrected_timeseries",
+            "corrected_velocity",
+            "geometry",
+            "temporal_coherence",
+            "mask",
+            "signal_mask",
+        )
+        if any(not str(inputs.get(key) or "").strip() for key in required_inputs):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 缺少完整输入或 signal_mask。")
+        if provenance.get("signal_mask") != inputs.get("signal_mask"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 signal_mask provenance 不一致。")
+        if provenance.get("base_observed_modes") not in ([], ["no"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的基线产物来源不是 no。")
         if verdict.get("corrected_mode") != "no":
-            inputs = verdict.get("inputs") or {}
-            if any(not inputs.get(k) for k in ("no_timeseries", "corrected_timeseries", "no_velocity", "corrected_velocity")):
-                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 缺少校正模式输入路径。")
+            if provenance.get("corrected_observed_modes") != [verdict.get("corrected_mode")]:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正产物来源与模式不一致。")
+            if provenance.get("corrected_inputs_distinct") is not True:
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正输入与基线相同。")
             if inputs["no_timeseries"] == inputs["corrected_timeseries"] or inputs["no_velocity"] == inputs["corrected_velocity"]:
                 raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的校正模式输入不能与基线相同。")
+        elif provenance.get("corrected_observed_modes") not in ([], ["no"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 no 校正产物带有其他来源。")
+
+        metrics = verdict.get("metrics") or {}
+        thresholds = verdict.get("thresholds") or {}
+        required_thresholds = (
+            "minimum_stable_pixels",
+            "stable_rms_warn_ratio",
+            "dem_correlation_min_magnitude_increase",
+            "dem_correlation_min_abs",
+            "retention_min",
+            "retention_max",
+            "high_signal_min_pixels",
+            "high_signal_field_correlation_min",
+        )
+        if any(not _is_finite_quality_number(thresholds.get(key)) for key in required_thresholds):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 缺少完整阈值契约。")
+
+        def number(value: Any) -> float:
+            if not _is_finite_quality_number(value):
+                raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 包含缺失或非有限指标。")
+            return float(value)
+
+        stable = metrics.get("stable_rms") or {}
+        if int(stable.get("pixel_count") or 0) < int(thresholds["minimum_stable_pixels"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的稳定区样本不足。")
+        if number(stable.get("median_ratio")) > float(thresholds["stable_rms_warn_ratio"]) or number(stable.get("p95_ratio")) > float(thresholds["stable_rms_warn_ratio"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的稳定区 RMS 指标超限。")
+
+        dem = metrics.get("dem_correlation") or {}
+        dem_no = number(dem.get("no"))
+        dem_corr = number(dem.get("corrected"))
+        dem_delta = number(dem.get("magnitude_delta"))
+        if abs(dem_no) > 1.0 or abs(dem_corr) > 1.0:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM 相关指标非法。")
+        if dem_delta >= float(thresholds["dem_correlation_min_magnitude_increase"]) and abs(dem_corr) >= float(thresholds["dem_correlation_min_abs"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 DEM 绝对相关风险超限。")
+
+        valid = metrics.get("valid_pixels") or {}
+        paired_count = int(valid.get("paired") or 0)
+        valid_ratio = number(valid.get("retention_ratio"))
+        if paired_count <= 0 or valid_ratio < float(thresholds["retention_min"]) or valid_ratio > float(thresholds["retention_max"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的有效像元保留指标超限。")
+
+        signal = metrics.get("high_signal_retention") or {}
+        if signal.get("verification_status") != "VERIFIED" or signal.get("method") != "provided_fault_or_high_signal_mask":
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 未完成 fault/high-signal 掩膜验证。")
+        if signal.get("mask_path") != inputs.get("signal_mask"):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号掩膜路径不一致。")
+        if int(signal.get("paired_pixel_count") or 0) < int(thresholds["high_signal_min_pixels"]) or int(signal.get("pixel_count") or 0) < int(thresholds["high_signal_min_pixels"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号实际样本不足。")
+        signal_ratio = number(signal.get("retention_ratio"))
+        field_corr = number(signal.get("field_correlation"))
+        if signal_ratio < float(thresholds["retention_min"]) or signal_ratio > float(thresholds["retention_max"]) or field_corr < float(thresholds["high_signal_field_correlation_min"]):
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的高速信号指标超限。")
+
+        temporal = metrics.get("temporal_coherence") or {}
+        velocity = metrics.get("velocity") or {}
+        if temporal.get("mask") != "shared_finite_paired_velocity_mask" or velocity.get("mask") != "shared_finite_paired_velocity_mask":
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 quantile mask 契约不正确。")
+        if int(temporal.get("count") or 0) != paired_count or int(temporal.get("pixel_count") or 0) != paired_count or int(velocity.get("pixel_count") or 0) != paired_count:
+            raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 temporalCoherence/velocity paired count 不一致。")
+        for side in ("no", "corrected"):
+            side_velocity = velocity.get(side) or {}
+            for quantile in ("signed_mm_yr", "abs_mm_yr"):
+                if int((side_velocity.get(quantile) or {}).get("count") or 0) != paired_count:
+                    raise WorkerError("MINTPY_QUALITY_CONTRACT_INVALID", "PASS verdict 的 velocity quantile count 不一致。")
+
+
+def _quality_provenance(
+    base_mode: str,
+    corrected_mode: str,
+    base_observed_modes: list[str] | None = None,
+    corrected_observed_modes: list[str] | None = None,
+    corrected_inputs_distinct: bool = False,
+    signal_mask: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "base_mode": base_mode,
+        "corrected_mode": corrected_mode,
+        "base_observed_modes": base_observed_modes or [],
+        "corrected_observed_modes": corrected_observed_modes or [],
+        "corrected_inputs_distinct": bool(corrected_inputs_distinct),
+        "signal_mask": signal_mask,
+    }
 
 
 def _failed_mode_quality_verdict(
@@ -824,6 +933,8 @@ def _failed_mode_quality_verdict(
             "mode": corrected_mode,
             "comparison_scope": "no_vs_corrected_mintpy_products",
             "status": "FAIL",
+            "verdict_id": "",
+            "provenance": _quality_provenance(base_mode, corrected_mode),
             "reasons": [_quality_reason(code, "FAIL", message, **details)],
             "metrics": {},
             "thresholds": MODE_QUALITY_THRESHOLDS,
@@ -1135,7 +1246,7 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
 
     valid_no = common_mask & np.isfinite(no_vel_mm)
     valid_corr = common_mask & np.isfinite(corr_vel_mm)
-    paired = valid_no & valid_corr
+    paired = valid_no & valid_corr & np.isfinite(tcoh)
     no_count = int(np.sum(valid_no))
     corr_count = int(np.sum(valid_corr))
 
@@ -1240,17 +1351,33 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
         "high_signal_retention": high_signal,
         "temporal_coherence": {
             **_quality_quantiles(tcoh[paired]),
-            "mask": "shared_paired_velocity_mask",
+            "mask": "shared_finite_paired_velocity_mask",
             "pixel_count": int(np.sum(paired)),
         },
         "velocity": {
-            "mask": "shared_paired_velocity_mask",
+            "mask": "shared_finite_paired_velocity_mask",
             "pixel_count": int(np.sum(paired)),
             "no": velocity_summary(no_vel_mm, paired),
             "corrected": velocity_summary(corr_vel_mm, paired),
         },
     }
+    paired_count = int(np.sum(paired))
+    temporal_count = int(metrics["temporal_coherence"].get("count") or 0)
+    velocity_count = int(metrics["velocity"].get("pixel_count") or 0)
+    if temporal_count != paired_count or velocity_count != paired_count:
+        return _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            "QUALITY_MASK_COUNT_MISMATCH",
+            "temporalCoherence/velocity 的实际有限样本数与 paired mask 不一致。",
+            paired_pixel_count=paired_count,
+            temporal_coherence_count=temporal_count,
+            velocity_count=velocity_count,
+        )
     status, reasons = classify_mode_quality(metrics, base_mode, corrected_mode, thresholds)
+    if status == "PASS" and not mask_path_raw:
+        status = "RISK"
+        reasons.append(_quality_reason("VALID_MASK_UNAVAILABLE", "RISK", "未提供显式有效像元掩膜，不能判定为 PASS。"))
     return _seal_mode_quality_verdict(
         {
             "contract_version": MODE_QUALITY_CONTRACT_VERSION,
@@ -1261,6 +1388,14 @@ def mode_quality(cfg: dict[str, Any]) -> dict[str, Any]:
             "comparison_scope": "no_vs_corrected_mintpy_products",
             "status": status,
             "reasons": reasons,
+            "provenance": _quality_provenance(
+                base_mode,
+                corrected_mode,
+                sorted(no_attr_modes),
+                sorted(corr_attr_modes),
+                not same_inputs,
+                signal_mask_raw or None,
+            ),
             "metrics": metrics,
             "thresholds": thresholds,
             "inputs": {
@@ -1306,6 +1441,26 @@ def resolve_no_quality_files(mintpy_dir: Path) -> tuple[Path | None, Path | None
     return no_ts, no_vel if no_vel.is_file() else None
 
 
+def resolve_query_quality_modes(
+    mintpy_dir: Path,
+    timeseries_path: Path,
+    velocity_path: Path,
+    timeseries_attrs: dict[str, Any],
+    velocity_attrs: dict[str, Any],
+) -> tuple[str, str, str | None]:
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    marker_mode = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else ""
+    base_mode = marker_mode or "unknown"
+    active_mode = str(timeseries_attrs.get("EOSTAGE_TROPO") or velocity_attrs.get("EOSTAGE_TROPO") or "").strip().lower()
+    is_derived_result = timeseries_path.name == "timeseries_corrected.h5" or velocity_path.name == "velocity_corrected.h5"
+    corrected_mode = active_mode or (marker_mode if marker_mode and not is_derived_result else "unknown")
+    if base_mode == "unknown":
+        return base_mode, corrected_mode, "BASE_MODE_PROVENANCE_MISSING"
+    if corrected_mode == "unknown":
+        return base_mode, corrected_mode, "CORRECTED_MODE_PROVENANCE_MISSING"
+    return base_mode, corrected_mode, None
+
+
 def production_mode_quality(
     mintpy_dir: Path,
     corrected_timeseries: Path,
@@ -1340,6 +1495,7 @@ def production_mode_quality(
                 "comparison_scope": "no_vs_corrected_mintpy_products",
                 "status": "RISK",
                 "reasons": [_quality_reason("QUALITY_COMPARISON_INPUT_MISSING", "RISK", "缺少未改正或辅助产物，无法完成质量比较。", missing=missing)],
+                "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
                 "metrics": {},
                 "thresholds": MODE_QUALITY_THRESHOLDS,
                 "inputs": {},
@@ -1382,6 +1538,7 @@ def production_mode_quality(
                         **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
                     )
                 ],
+                "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
                 "metrics": {},
                 "thresholds": MODE_QUALITY_THRESHOLDS,
                 "inputs": {},
@@ -2029,42 +2186,56 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         "active_velocity_file": vel_path.name,
         "timeseries_base_sha256": base_sha,
     }
-    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
-    base_mode = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else "no"
-    active_mode = str(provenance.get("troposphere") or "").strip().lower()
-    corrected_mode = active_mode or (base_mode if ts_path.name == "timeseries_corrected.h5" else "no")
+    base_mode, corrected_mode, mode_error = resolve_query_quality_modes(
+        mintpy_dir,
+        ts_path,
+        vel_path,
+        ts_attrs,
+        attrs,
+    )
     signal_mask = Path(cfg["signal_mask"]) if str(cfg.get("signal_mask") or "").strip() else None
-    try:
-        mode_quality_verdict = production_mode_quality(
-            mintpy_dir,
-            ts_path,
-            vel_path,
-            base_mode or "no",
-            corrected_mode or "no",
-            signal_mask=signal_mask,
-        )
-    except Exception as exc:
-        mode_quality_verdict = _seal_mode_quality_verdict(
-            {
-                "contract_version": MODE_QUALITY_CONTRACT_VERSION,
-                "schema_version": MODE_QUALITY_CONTRACT_VERSION,
-                "base_mode": base_mode or "unknown",
-                "corrected_mode": corrected_mode or "unknown",
-                "mode": corrected_mode or "unknown",
-                "comparison_scope": "no_vs_corrected_mintpy_products",
-                "status": "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK",
-                "reasons": [_quality_reason(
-                    exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
-                    "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK",
-                    exc.message if isinstance(exc, WorkerError) else str(exc),
-                    **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
-                )],
-                "metrics": {},
-                "thresholds": MODE_QUALITY_THRESHOLDS,
-                "inputs": {},
-            }
+    if mode_error is not None:
+        mode_quality_verdict = _failed_mode_quality_verdict(
+            base_mode,
+            corrected_mode,
+            mode_error,
+            "当前运行缺少 base mode 或 active corrected 产物来源标记，禁止回退为 no。",
         )
         persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
+    else:
+        try:
+            mode_quality_verdict = production_mode_quality(
+                mintpy_dir,
+                ts_path,
+                vel_path,
+                base_mode,
+                corrected_mode,
+                signal_mask=signal_mask,
+            )
+        except Exception as exc:
+            severity = "FAIL" if isinstance(exc, WorkerError) and exc.code.startswith("MINTPY_QUALITY_MODE") else "RISK"
+            mode_quality_verdict = _seal_mode_quality_verdict(
+                {
+                    "contract_version": MODE_QUALITY_CONTRACT_VERSION,
+                    "schema_version": MODE_QUALITY_CONTRACT_VERSION,
+                    "base_mode": base_mode,
+                    "corrected_mode": corrected_mode,
+                    "mode": corrected_mode,
+                    "comparison_scope": "no_vs_corrected_mintpy_products",
+                    "status": severity,
+                    "reasons": [_quality_reason(
+                        exc.code if isinstance(exc, WorkerError) else "QUALITY_EVALUATION_FAILED",
+                        severity,
+                        exc.message if isinstance(exc, WorkerError) else str(exc),
+                        **(exc.detail if isinstance(exc, WorkerError) and exc.detail else {}),
+                    )],
+                    "provenance": _quality_provenance(base_mode, corrected_mode, signal_mask=str(signal_mask) if signal_mask else None),
+                    "metrics": {},
+                    "thresholds": MODE_QUALITY_THRESHOLDS,
+                    "inputs": {},
+                }
+            )
+            persist_mode_quality_verdict(mintpy_dir, mode_quality_verdict)
 
     payload: dict[str, Any] = {
         "ok": True,

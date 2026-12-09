@@ -67,6 +67,21 @@ class ModeQualityThresholdTests(unittest.TestCase):
         self.assertIn("INVALID_BASE_MODE", {r["code"] for r in reasons})
         self.assertIn("CORRECTED_MODE_NOT_DISTINCT", {r["code"] for r in reasons})
 
+    def test_query_mode_resolution_fails_closed_for_derived_missing_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / ".eostage_pipeline_tropo").write_text("no", encoding="utf-8")
+            base_mode, corrected_mode, error = WORKER.resolve_query_quality_modes(
+                root,
+                root / "timeseries_corrected.h5",
+                root / "velocity_corrected.h5",
+                {},
+                {},
+            )
+            self.assertEqual(base_mode, "no")
+            self.assertEqual(corrected_mode, "unknown")
+            self.assertEqual(error, "CORRECTED_MODE_PROVENANCE_MISSING")
+
     def test_dem_sign_flip_is_risk_but_magnitude_reduction_is_not(self) -> None:
         metrics = passing_metrics()
         metrics["dem_correlation"] = {
@@ -224,6 +239,7 @@ class ModeQualityHdf5Tests(unittest.TestCase):
         self.assertEqual(verdict["base_mode"], "no")
         self.assertEqual(verdict["corrected_mode"], "no")
         self.assertEqual(len(verdict["verdict_id"]), 64)
+        WORKER.validate_mode_quality_verdict(verdict)
         self.assertGreater(verdict["metrics"]["stable_rms"]["pixel_count"], 16)
         self.assertEqual(
             verdict["metrics"]["temporal_coherence"]["pixel_count"],
@@ -243,6 +259,26 @@ class ModeQualityHdf5Tests(unittest.TestCase):
         verdict = WORKER.mode_quality(cfg)
         self.assertEqual(verdict["status"], "FAIL")
         self.assertIn("CORRECTED_MODE_PROVENANCE_MISMATCH", {r["code"] for r in verdict["reasons"]})
+
+    def test_pass_validator_rejects_unproven_signal_mask_and_count_mismatch(self) -> None:
+        cfg = self._cfg("no")
+        cfg["corrected_timeseries"] = cfg["no_timeseries"]
+        cfg["corrected_velocity"] = cfg["no_velocity"]
+        verdict = WORKER.mode_quality(cfg)
+        self.assertEqual(verdict["status"], "PASS")
+
+        tampered = json.loads(json.dumps(verdict))
+        tampered["inputs"]["signal_mask"] = None
+        tampered["metrics"]["high_signal_retention"]["pixel_count"] = 1
+        tampered = WORKER._seal_mode_quality_verdict(tampered)
+        with self.assertRaises(WORKER.WorkerError):
+            WORKER.validate_mode_quality_verdict(tampered)
+
+        mismatched = json.loads(json.dumps(verdict))
+        mismatched["metrics"]["temporal_coherence"]["count"] -= 1
+        mismatched = WORKER._seal_mode_quality_verdict(mismatched)
+        with self.assertRaises(WORKER.WorkerError):
+            WORKER.validate_mode_quality_verdict(mismatched)
 
     def test_degraded_stable_rms_and_dem_correlation_are_risk(self) -> None:
         verdict = WORKER.mode_quality(self._cfg())
@@ -271,14 +307,20 @@ class ModeQualityHdf5Tests(unittest.TestCase):
         self.assertEqual(verdict["status"], "RISK")
         self.assertIn("HIGH_SIGNAL_SAMPLE_INSUFFICIENT", {r["code"] for r in verdict["reasons"]})
 
-    def test_quantiles_use_the_same_paired_mask(self) -> None:
+    def test_quantiles_use_the_same_finite_paired_mask(self) -> None:
         with h5py.File(self.paths["corrected_velocity"], "r+") as f:
             values = f["velocity"][:]
             values[0, 0] = np.nan
             f["velocity"][:] = values
+        with h5py.File(self.paths["temporal_coherence"], "r+") as f:
+            values = f["temporalCoherence"][:]
+            values[1, 1] = np.nan
+            f["temporalCoherence"][:] = values
         verdict = WORKER.mode_quality(self._cfg())
         paired = verdict["metrics"]["valid_pixels"]["paired"]
+        self.assertEqual(paired, self.shape[0] * self.shape[1] - 2)
         self.assertEqual(verdict["metrics"]["temporal_coherence"]["pixel_count"], paired)
+        self.assertEqual(verdict["metrics"]["temporal_coherence"]["count"], paired)
         self.assertEqual(verdict["metrics"]["velocity"]["pixel_count"], paired)
         self.assertEqual(verdict["metrics"]["velocity"]["no"]["signed_mm_yr"]["count"], paired)
         self.assertEqual(verdict["metrics"]["velocity"]["corrected"]["signed_mm_yr"]["count"], paired)
@@ -351,10 +393,58 @@ class NotoRealProductRegressionTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "PASS")
         self.assertEqual(verdict["reasons"], [])
 
+    def test_production_query_fails_closed_when_derived_provenance_missing(self) -> None:
+        mintpy_dir = Path(self.temp.name) / "mintpy_missing_attr"
+        (mintpy_dir / "inputs").mkdir(parents=True)
+        (mintpy_dir / "derived").mkdir()
+        (mintpy_dir / ".eostage_pipeline_tropo").write_text("no", encoding="utf-8")
+        links = {
+            "timeseries_SET_ramp_demErr.h5": self.NO / "timeseries_SET_ramp_demErr.h5",
+            "velocity.h5": self.NO / "velocity.h5",
+            "temporalCoherence.h5": self.NO / "temporalCoherence.h5",
+            "maskTempCoh.h5": self.NO / "maskTempCoh.h5",
+            "inputs/geometryGeo.h5": self.NO / "inputs" / "geometryGeo.h5",
+            "fault_box_mask.h5": self.signal_mask,
+        }
+        for relative, source in links.items():
+            (mintpy_dir / relative).symlink_to(source)
+
+        def link_without_tropo_attr(source: Path, target: Path) -> None:
+            with h5py.File(source, "r") as src, h5py.File(target, "w") as dst:
+                for key in src.keys():
+                    dst[key] = h5py.ExternalLink(str(source), f"/{key}")
+                for key, value in src.attrs.items():
+                    if key != "EOSTAGE_TROPO":
+                        dst.attrs[key] = value
+
+        link_without_tropo_attr(
+            self.HEIGHT / "derived" / "timeseries_corrected.h5",
+            mintpy_dir / "derived" / "timeseries_corrected.h5",
+        )
+        link_without_tropo_attr(
+            self.HEIGHT / "derived" / "velocity_corrected.h5",
+            mintpy_dir / "derived" / "velocity_corrected.h5",
+        )
+        (mintpy_dir / "derived" / "mask_temp_coh.h5").symlink_to(
+            self.HEIGHT / "derived" / "mask_temp_coh.h5"
+        )
+        result = WORKER.mode_query_result({
+            "mintpy_dir": str(mintpy_dir),
+            "preview_path": str(Path(self.temp.name) / "missing_attr_preview.png"),
+            "signal_mask": str(mintpy_dir / "fault_box_mask.h5"),
+        })
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["mode_quality"]["status"], "FAIL")
+        self.assertIn(
+            "CORRECTED_MODE_PROVENANCE_MISSING",
+            {reason["code"] for reason in result["mode_quality"]["reasons"]},
+        )
+
     def test_production_query_result_exposes_and_persists_same_risk_verdict(self) -> None:
         mintpy_dir = Path(self.temp.name) / "mintpy"
         (mintpy_dir / "inputs").mkdir(parents=True)
         (mintpy_dir / "derived").mkdir()
+        (mintpy_dir / ".eostage_pipeline_tropo").write_text("no", encoding="utf-8")
         links = {
             "timeseries_SET_ramp_demErr.h5": self.NO / "timeseries_SET_ramp_demErr.h5",
             "velocity.h5": self.NO / "velocity.h5",

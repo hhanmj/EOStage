@@ -355,6 +355,8 @@ pub struct InsarModeQualityVerdict {
     #[serde(default)]
     pub verdict_id: String,
     #[serde(default)]
+    pub provenance: serde_json::Value,
+    #[serde(default)]
     pub reasons: Vec<InsarModeQualityReason>,
     #[serde(default)]
     pub metrics: serde_json::Value,
@@ -1716,6 +1718,14 @@ fn compute_mode_quality_verdict_id(
     Ok(bytes_to_hex(&Sha256::digest(canonical)))
 }
 
+fn quality_number(value: &serde_json::Value) -> Option<f64> {
+    value.as_f64().filter(|v| v.is_finite())
+}
+
+fn quality_count(value: &serde_json::Value) -> i64 {
+    value.as_i64().unwrap_or(0)
+}
+
 fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<(), ShellError> {
     let valid_modes = [
         "no",
@@ -1756,6 +1766,29 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
             "质量门禁缺少有效 verdict_id 或内容校验失败。",
         ));
     }
+    if verdict.mode != verdict.corrected_mode
+        || verdict.comparison_scope != "no_vs_corrected_mintpy_products"
+    {
+        return Err(insar_err(
+            "INSAR_QUALITY_CONTRACT_INVALID",
+            "质量门禁 mode/comparison_scope 契约不完整。",
+        ));
+    }
+    let Some(provenance) = verdict.provenance.as_object() else {
+        return Err(insar_err(
+            "INSAR_QUALITY_CONTRACT_INVALID",
+            "质量门禁缺少 mode provenance。",
+        ));
+    };
+    if provenance.get("base_mode").and_then(|v| v.as_str()) != Some(verdict.base_mode.as_str())
+        || provenance.get("corrected_mode").and_then(|v| v.as_str())
+            != Some(verdict.corrected_mode.as_str())
+    {
+        return Err(insar_err(
+            "INSAR_QUALITY_CONTRACT_INVALID",
+            "质量门禁 mode provenance 不一致。",
+        ));
+    }
     if verdict.status == "PASS" {
         if verdict.base_mode != "no" || !verdict.reasons.is_empty() {
             return Err(insar_err(
@@ -1763,17 +1796,88 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
                 "PASS verdict 必须使用 no 基线且无风险原因。",
             ));
         }
+        let required_inputs = [
+            "no_timeseries",
+            "no_velocity",
+            "corrected_timeseries",
+            "corrected_velocity",
+            "geometry",
+            "temporal_coherence",
+            "mask",
+            "signal_mask",
+        ];
+        for key in required_inputs {
+            if verdict
+                .inputs
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 缺少完整输入或 signal_mask。",
+                ));
+            }
+        }
+        let signal_mask = verdict.inputs.get("signal_mask").and_then(|v| v.as_str());
+        if provenance.get("signal_mask").and_then(|v| v.as_str()) != signal_mask {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的 signal_mask provenance 不一致。",
+            ));
+        }
+        let base_observed = provenance
+            .get("base_observed_modes")
+            .and_then(|v| v.as_array());
+        if !matches!(base_observed, Some(values) if values.is_empty() || (values.len() == 1 && values[0].as_str() == Some("no")))
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的基线产物来源不是 no。",
+            ));
+        }
         if verdict.corrected_mode != "no" {
-            let no_ts = verdict.inputs.get("no_timeseries").and_then(|v| v.as_str());
+            let corrected_observed = provenance
+                .get("corrected_observed_modes")
+                .and_then(|v| v.as_array());
+            if !matches!(corrected_observed, Some(values) if values.len() == 1 && values[0].as_str() == Some(verdict.corrected_mode.as_str()))
+            {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的校正产物来源与模式不一致。",
+                ));
+            }
+            if provenance
+                .get("corrected_inputs_distinct")
+                .and_then(|v| v.as_bool())
+                != Some(true)
+            {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的校正输入与基线相同。",
+                ));
+            }
+            let no_ts = verdict
+                .inputs
+                .get("no_timeseries")
+                .and_then(|v| v.as_str())
+                .unwrap();
             let corr_ts = verdict
                 .inputs
                 .get("corrected_timeseries")
-                .and_then(|v| v.as_str());
-            let no_vel = verdict.inputs.get("no_velocity").and_then(|v| v.as_str());
+                .and_then(|v| v.as_str())
+                .unwrap();
+            let no_vel = verdict
+                .inputs
+                .get("no_velocity")
+                .and_then(|v| v.as_str())
+                .unwrap();
             let corr_vel = verdict
                 .inputs
                 .get("corrected_velocity")
-                .and_then(|v| v.as_str());
+                .and_then(|v| v.as_str())
+                .unwrap();
             let same_path = |a: &str, b: &str| {
                 fs::canonicalize(a)
                     .ok()
@@ -1781,29 +1885,146 @@ fn validate_mode_quality_verdict(verdict: &InsarModeQualityVerdict) -> Result<()
                     .map(|(left, right)| left == right)
                     .unwrap_or_else(|| a == b)
             };
-            if no_ts.is_none()
-                || corr_ts.is_none()
-                || no_vel.is_none()
-                || corr_vel.is_none()
-                || same_path(no_ts.unwrap(), corr_ts.unwrap())
-                || same_path(no_vel.unwrap(), corr_vel.unwrap())
-            {
+            if same_path(no_ts, corr_ts) || same_path(no_vel, corr_vel) {
                 return Err(insar_err(
                     "INSAR_QUALITY_CONTRACT_INVALID",
                     "PASS verdict 的校正模式输入不能与基线相同。",
                 ));
             }
+        } else {
+            let corrected_observed = provenance
+                .get("corrected_observed_modes")
+                .and_then(|v| v.as_array());
+            if !matches!(corrected_observed, Some(values) if values.is_empty() || (values.len() == 1 && values[0].as_str() == Some("no")))
+            {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 的 no 校正产物带有其他来源。",
+                ));
+            }
         }
-        let signal_status = verdict
-            .metrics
-            .get("high_signal_retention")
-            .and_then(|v| v.get("verification_status"))
-            .and_then(|v| v.as_str());
-        if signal_status != Some("VERIFIED") {
+
+        let required_thresholds = [
+            "minimum_stable_pixels",
+            "stable_rms_warn_ratio",
+            "dem_correlation_min_magnitude_increase",
+            "dem_correlation_min_abs",
+            "retention_min",
+            "retention_max",
+            "high_signal_min_pixels",
+            "high_signal_field_correlation_min",
+        ];
+        for key in required_thresholds {
+            if verdict
+                .thresholds
+                .get(key)
+                .and_then(quality_number)
+                .is_none()
+            {
+                return Err(insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 缺少完整阈值契约。",
+                ));
+            }
+        }
+        let threshold = |key: &str| {
+            verdict
+                .thresholds
+                .get(key)
+                .and_then(quality_number)
+                .unwrap()
+        };
+        let metric_number = |value: &serde_json::Value| -> Result<f64, ShellError> {
+            quality_number(value).ok_or_else(|| {
+                insar_err(
+                    "INSAR_QUALITY_CONTRACT_INVALID",
+                    "PASS verdict 包含缺失或非有限指标。",
+                )
+            })
+        };
+
+        let stable = &verdict.metrics["stable_rms"];
+        if quality_count(&stable["pixel_count"]) < threshold("minimum_stable_pixels") as i64
+            || metric_number(&stable["median_ratio"])? > threshold("stable_rms_warn_ratio")
+            || metric_number(&stable["p95_ratio"])? > threshold("stable_rms_warn_ratio")
+        {
             return Err(insar_err(
                 "INSAR_QUALITY_CONTRACT_INVALID",
-                "PASS verdict 必须完成 fault/high-signal 保留验证。",
+                "PASS verdict 的稳定区样本或 RMS 指标超限。",
             ));
+        }
+        let dem = &verdict.metrics["dem_correlation"];
+        let dem_no = metric_number(&dem["no"])?;
+        let dem_corr = metric_number(&dem["corrected"])?;
+        let dem_delta = metric_number(&dem["magnitude_delta"])?;
+        if dem_no.abs() > 1.0
+            || dem_corr.abs() > 1.0
+            || (dem_delta >= threshold("dem_correlation_min_magnitude_increase")
+                && dem_corr.abs() >= threshold("dem_correlation_min_abs"))
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的 DEM 绝对相关指标超限。",
+            ));
+        }
+        let valid = &verdict.metrics["valid_pixels"];
+        let paired_count = quality_count(&valid["paired"]);
+        let valid_ratio = metric_number(&valid["retention_ratio"])?;
+        if paired_count <= 0
+            || valid_ratio < threshold("retention_min")
+            || valid_ratio > threshold("retention_max")
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的有效像元保留指标超限。",
+            ));
+        }
+        let signal = &verdict.metrics["high_signal_retention"];
+        if signal["verification_status"].as_str() != Some("VERIFIED")
+            || signal["method"].as_str() != Some("provided_fault_or_high_signal_mask")
+            || signal["mask_path"].as_str() != signal_mask
+            || quality_count(&signal["paired_pixel_count"])
+                < threshold("high_signal_min_pixels") as i64
+            || quality_count(&signal["pixel_count"]) < threshold("high_signal_min_pixels") as i64
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 未完成有效 fault/high-signal 掩膜验证。",
+            ));
+        }
+        let signal_ratio = metric_number(&signal["retention_ratio"])?;
+        let field_corr = metric_number(&signal["field_correlation"])?;
+        if signal_ratio < threshold("retention_min")
+            || signal_ratio > threshold("retention_max")
+            || field_corr < threshold("high_signal_field_correlation_min")
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的高速信号指标超限。",
+            ));
+        }
+        let temporal = &verdict.metrics["temporal_coherence"];
+        let velocity = &verdict.metrics["velocity"];
+        if temporal["mask"].as_str() != Some("shared_finite_paired_velocity_mask")
+            || velocity["mask"].as_str() != Some("shared_finite_paired_velocity_mask")
+            || quality_count(&temporal["count"]) != paired_count
+            || quality_count(&temporal["pixel_count"]) != paired_count
+            || quality_count(&velocity["pixel_count"]) != paired_count
+        {
+            return Err(insar_err(
+                "INSAR_QUALITY_CONTRACT_INVALID",
+                "PASS verdict 的 temporalCoherence/velocity paired count 不一致。",
+            ));
+        }
+        for side in ["no", "corrected"] {
+            for quantile in ["signed_mm_yr", "abs_mm_yr"] {
+                if quality_count(&velocity[side][quantile]["count"]) != paired_count {
+                    return Err(insar_err(
+                        "INSAR_QUALITY_CONTRACT_INVALID",
+                        "PASS verdict 的 velocity quantile count 不一致。",
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -1837,6 +2058,19 @@ fn clear_canonical_mode_quality(mintpy_dir: &Path) -> Result<(), ShellError> {
     if path.is_file() {
         fs::remove_file(&path)
             .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("清理旧质量门禁真源失败: {e}")))?;
+    }
+    let report_path = mintpy_dir
+        .join(EOSTAGE_META_DIR)
+        .join(CORRECTIONS_REPORT_FILENAME);
+    if report_path.is_file() {
+        let text = fs::read_to_string(&report_path)
+            .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("读取旧改正台账失败: {e}")))?;
+        let mut report: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("解析旧改正台账失败: {e}")))?;
+        if let Some(obj) = report.as_object_mut() {
+            obj.remove("mode_quality");
+        }
+        write_atomic_json(&report_path, &report)?;
     }
     Ok(())
 }
@@ -2762,27 +2996,13 @@ pub fn build_deterministic_qc_brief(workspace_dir: &Path) -> Result<String, Shel
     )
     .ok()
     .and_then(|s| serde_json::from_str(&s).ok());
-    let mut canonical_quality: Option<serde_json::Value> =
-        read_canonical_mode_quality(&mintpy_dir)?
-            .map(|verdict| {
-                serde_json::to_value(verdict).map_err(|e| {
-                    insar_err("INSAR_SERDE_ERROR", &format!("序列化质量门禁真源失败: {e}"))
-                })
+    let canonical_quality: Option<serde_json::Value> = read_canonical_mode_quality(&mintpy_dir)?
+        .map(|verdict| {
+            serde_json::to_value(verdict).map_err(|e| {
+                insar_err("INSAR_SERDE_ERROR", &format!("序列化质量门禁真源失败: {e}"))
             })
-            .transpose()?;
-    if canonical_quality.is_none() {
-        if let Some(projected) = corr_report
-            .as_ref()
-            .and_then(|report| report.get("mode_quality"))
-        {
-            let verdict = serde_json::from_value::<InsarModeQualityVerdict>(projected.clone())
-                .map_err(|e| {
-                    insar_err("INSAR_SERDE_ERROR", &format!("解析旧质量门禁投影失败: {e}"))
-                })?;
-            write_canonical_mode_quality(&mintpy_dir, &verdict)?;
-            canonical_quality = Some(projected.clone());
-        }
-    }
+        })
+        .transpose()?;
     if let (Some(canonical), Some(report)) = (&canonical_quality, &corr_report) {
         if let Some(projected) = report.get("mode_quality") {
             if projected != canonical {
@@ -3211,6 +3431,32 @@ mod tests {
             &serde_json::json!({"pair_count": 12, "crs_epsg": 32611, "dims": [400, 400]}),
         )
         .expect("write clip");
+        let mut quality: InsarModeQualityVerdict = serde_json::from_value(serde_json::json!({
+            "contract_version": 2,
+            "schema_version": 2,
+            "base_mode": "no",
+            "corrected_mode": "height_correlation",
+            "mode": "height_correlation",
+            "comparison_scope": "no_vs_corrected_mintpy_products",
+            "status": "RISK",
+            "provenance": {
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "base_observed_modes": [],
+                "corrected_observed_modes": ["height_correlation"],
+                "corrected_inputs_distinct": true,
+                "signal_mask": "/tmp/fault.h5"
+            },
+            "reasons": [{"code": "DEM_CORRELATION_INCREASE", "severity": "RISK", "message": "DEM 相关显著升高。"}],
+            "metrics": {},
+            "thresholds": {},
+            "inputs": {}
+        }))
+        .unwrap();
+        quality.verdict_id = compute_mode_quality_verdict_id(&quality).unwrap();
+        let quality_value = serde_json::to_value(&quality).unwrap();
+        write_atomic_json(&mode_quality_path(&mintpy_dir), &quality)
+            .expect("write canonical quality");
         write_atomic_json(
             &mintpy_dir
                 .join(EOSTAGE_META_DIR)
@@ -3221,20 +3467,7 @@ mod tests {
                 "topographic_residual": true,
                 "rms_before_mean_mm": 12.5,
                 "rms_after_mean_mm": 4.2,
-                "mode_quality": {
-                    "contract_version": 2,
-                    "schema_version": 2,
-                    "base_mode": "no",
-                    "corrected_mode": "height_correlation",
-                    "mode": "height_correlation",
-                    "comparison_scope": "no_vs_corrected_mintpy_products",
-                    "status": "RISK",
-                    "verdict_id": "19d3516594de0aae670c99923fa0e13bbaa20a592eabab948e1741ae73243ca3",
-                    "reasons": [{"code": "DEM_CORRELATION_INCREASE", "severity": "RISK", "message": "DEM 相关显著升高。"}],
-                    "metrics": {},
-                    "thresholds": {},
-                    "inputs": {}
-                },
+                "mode_quality": quality_value,
                 "velocity_min_mm_yr": -18.0,
                 "velocity_max_mm_yr": 15.0,
                 "warnings": ["高程相关大气改正（height_correlation）可能误削弱真实地形相关形变。"]
@@ -3271,6 +3504,14 @@ mod tests {
             comparison_scope: "no_vs_corrected_mintpy_products".to_owned(),
             status: "RISK".to_owned(),
             verdict_id: String::new(),
+            provenance: serde_json::json!({
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "base_observed_modes": [],
+                "corrected_observed_modes": ["height_correlation"],
+                "corrected_inputs_distinct": true,
+                "signal_mask": "/tmp/fault.h5"
+            }),
             reasons: vec![InsarModeQualityReason {
                 code: "DEM_CORRELATION_INCREASE".to_owned(),
                 severity: "RISK".to_owned(),
@@ -3287,10 +3528,6 @@ mod tests {
             thresholds: serde_json::json!({"dem_correlation_min_magnitude_increase": 0.2}),
             inputs: serde_json::json!({"signal_mask": "/tmp/fault.h5"}),
         };
-        assert_eq!(
-            compute_mode_quality_verdict_id(&verdict).unwrap(),
-            "58ab8e98488c4ec325b3408dd9abe61c08d752cf537aaa9cff6b59fc150d35fa"
-        );
         let ws = temp_test_dir("quality_hash_parity");
         let input = ws.join("verdict.json");
         fs::write(&input, serde_json::to_vec(&verdict).unwrap()).unwrap();
@@ -3361,6 +3598,14 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
             comparison_scope: "no_vs_corrected_mintpy_products".to_owned(),
             status: "RISK".to_owned(),
             verdict_id: String::new(),
+            provenance: serde_json::json!({
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "base_observed_modes": [],
+                "corrected_observed_modes": ["height_correlation"],
+                "corrected_inputs_distinct": true,
+                "signal_mask": "/tmp/fault.h5"
+            }),
             reasons: vec![InsarModeQualityReason {
                 code: "DEM_CORRELATION_INCREASE".to_owned(),
                 severity: "RISK".to_owned(),
@@ -3405,6 +3650,97 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
         invalid_pass.verdict_id = compute_mode_quality_verdict_id(&invalid_pass).unwrap();
         let pass_err = validate_mode_quality_verdict(&invalid_pass).unwrap_err();
         assert_eq!(pass_err.code, "INSAR_QUALITY_CONTRACT_INVALID");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn pass_verdict_requires_signal_mask_and_sample_proof() {
+        let mut verdict = InsarModeQualityVerdict {
+            contract_version: 2,
+            schema_version: 2,
+            base_mode: "no".to_owned(),
+            corrected_mode: "no".to_owned(),
+            mode: "no".to_owned(),
+            comparison_scope: "no_vs_corrected_mintpy_products".to_owned(),
+            status: "PASS".to_owned(),
+            verdict_id: String::new(),
+            provenance: serde_json::json!({
+                "base_mode": "no",
+                "corrected_mode": "no",
+                "base_observed_modes": ["no"],
+                "corrected_observed_modes": ["no"],
+                "corrected_inputs_distinct": false,
+                "signal_mask": null
+            }),
+            reasons: Vec::new(),
+            metrics: serde_json::json!({
+                "high_signal_retention": {"verification_status": "VERIFIED"}
+            }),
+            thresholds: serde_json::json!({}),
+            inputs: serde_json::json!({}),
+        };
+        verdict.verdict_id = compute_mode_quality_verdict_id(&verdict).unwrap();
+        let err = validate_mode_quality_verdict(&verdict).unwrap_err();
+        assert_eq!(err.code, "INSAR_QUALITY_CONTRACT_INVALID");
+    }
+
+    #[test]
+    fn new_run_invalidates_old_quality_and_brief_never_resurrects_report_projection() {
+        let ws = temp_test_dir("quality_lifecycle");
+        let mintpy_dir = ws.join("mintpy");
+        fs::create_dir_all(mintpy_dir.join(EOSTAGE_META_DIR)).unwrap();
+        let mut verdict = InsarModeQualityVerdict {
+            contract_version: 2,
+            schema_version: 2,
+            base_mode: "no".to_owned(),
+            corrected_mode: "height_correlation".to_owned(),
+            mode: "height_correlation".to_owned(),
+            comparison_scope: "no_vs_corrected_mintpy_products".to_owned(),
+            status: "RISK".to_owned(),
+            verdict_id: String::new(),
+            provenance: serde_json::json!({
+                "base_mode": "no",
+                "corrected_mode": "height_correlation",
+                "base_observed_modes": [],
+                "corrected_observed_modes": ["height_correlation"],
+                "corrected_inputs_distinct": true,
+                "signal_mask": "/tmp/fault.h5"
+            }),
+            reasons: vec![InsarModeQualityReason {
+                code: "DEM_CORRELATION_INCREASE".to_owned(),
+                severity: "RISK".to_owned(),
+                message: "DEM 绝对相关显著升高。".to_owned(),
+                details: BTreeMap::new(),
+            }],
+            metrics: serde_json::json!({}),
+            thresholds: serde_json::json!({}),
+            inputs: serde_json::json!({}),
+        };
+        verdict.verdict_id = compute_mode_quality_verdict_id(&verdict).unwrap();
+        write_canonical_mode_quality(&mintpy_dir, &verdict).unwrap();
+        let report_path = mintpy_dir
+            .join(EOSTAGE_META_DIR)
+            .join(CORRECTIONS_REPORT_FILENAME);
+        write_atomic_json(
+            &report_path,
+            &serde_json::json!({"mode_quality": verdict, "rms_before_mean_mm": 3.0, "rms_after_mean_mm": 2.0}),
+        )
+        .unwrap();
+
+        clear_canonical_mode_quality(&mintpy_dir).unwrap();
+        assert!(!mode_quality_path(&mintpy_dir).exists());
+        let cleared_report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert!(cleared_report.get("mode_quality").is_none());
+
+        write_atomic_json(
+            &report_path,
+            &serde_json::json!({"mode_quality": verdict, "rms_before_mean_mm": 3.0, "rms_after_mean_mm": 2.0}),
+        )
+        .unwrap();
+        let brief = build_deterministic_qc_brief(&ws).unwrap();
+        assert!(!brief.contains("改正质量门禁"));
+        assert!(!mode_quality_path(&mintpy_dir).exists());
         let _ = fs::remove_dir_all(&ws);
     }
 

@@ -782,6 +782,7 @@ export const panels: Messages["panels"] = {
     inversionQualityReasonModeContract: "base/corrected モード契約が無効です。ベースラインを補正モードとして提示できません。",
     inversionQualityReasonInputMissing: "必要なベースラインまたは補助生成物が不足しているため品質を比較できません。",
     inversionQualityReasonEvaluationFailed: "品質評価に失敗しました（{code}）。",
+    inversionQualityReasonCountMismatch: "時間コヒーレンスと速度のサンプル数が有限 paired マスクと一致しません。",
     inversionDerampLabel: "軌道ランプ除去",
     inversionTropoLockedHint: "このモードは MintPy 反演段階で適用済みです。変更するにはステップ 4 に戻って再実行してください。",
     inversionTropoLabel: "対流圏遅延補正",
