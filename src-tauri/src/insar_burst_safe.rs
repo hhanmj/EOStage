@@ -6,10 +6,11 @@
 //! staging; no staged product is promoted before every SAFE passes preflight.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +35,9 @@ const MIN_FREE_DISK_MIB: u64 = 512;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 1800;
 const MAX_RUN_TIMEOUT_SECS: u64 = 7200;
 const PROBE_TIMEOUT_SECS: u64 = 120;
-const INSTALL_HINT: &str = "Install burst2safe in an optional Conda environment: conda install -c conda-forge burst2safe. Alternatively, use the ASF HyP3 cloud burst-to-SAFE workflow; no Python runtime is bundled with EOStage.";
+const INSTALL_HINT: &str = "conda install -c conda-forge burst2safe";
+const RUNTIME_MISSING_MESSAGE: &str = "未发现可用的 burst2safe；请运行 conda install -c conda-forge burst2safe，或使用 ASF HyP3 云端 burst-to-SAFE 流程。EOStage 不内置 Python 运行时。";
+static FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BurstSafeProbeRequest {
@@ -176,15 +179,31 @@ impl InsarBurstSafeRuntimeState {
 }
 
 fn burst_err(code: &'static str, message: &str) -> ShellError {
-    ShellError::new(code, message)
+    ShellError {
+        code: code.to_owned(),
+        message_key: "insar.burst_safe.error".to_owned(),
+        context: Some(message.to_owned()),
+        diagnostic: None,
+    }
 }
 
 fn burst_err_context(code: &'static str, message: &str, context: String) -> ShellError {
     ShellError {
         code: code.to_owned(),
-        message_key: message.to_owned(),
+        message_key: "insar.burst_safe.error".to_owned(),
         context: Some(context),
         diagnostic: None,
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.into_owned()
     }
 }
 
@@ -252,7 +271,9 @@ struct BurstScan {
 }
 
 fn scan_burst_pairs(input_dir: &Path, reject_incomplete: bool) -> Result<BurstScan, ShellError> {
-    let mut pairs: BTreeMap<PathBuf, (bool, bool)> = BTreeMap::new();
+    let mut pairs: BTreeMap<(PathBuf, String), (bool, bool)> = BTreeMap::new();
+    let mut duplicate_stems: std::collections::BTreeSet<(PathBuf, String)> =
+        std::collections::BTreeSet::new();
     let mut pending = vec![input_dir.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = pending.pop() {
@@ -269,8 +290,6 @@ fn scan_burst_pairs(input_dir: &Path, reject_incomplete: bool) -> Result<BurstSc
                 &format!("读取 burst 目录失败 ({}): {error}", dir.display()),
             )
         })?;
-        let mut has_tiff = false;
-        let mut has_xml = false;
         for entry in entries {
             let entry = entry.map_err(|error| {
                 burst_err(
@@ -297,19 +316,39 @@ fn scan_burst_pairs(input_dir: &Path, reject_incomplete: bool) -> Result<BurstSc
                     .map(str::to_ascii_lowercase)
                     .as_deref()
                 {
-                    Some("tiff") => has_tiff = true,
-                    Some("xml") => has_xml = true,
+                    Some("tiff") | Some("xml") => {
+                        let suffix = path
+                            .extension()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let stem = path
+                            .file_stem()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let key = (dir.clone(), stem);
+                        let pair = pairs.entry(key.clone()).or_default();
+                        if suffix == "tiff" {
+                            if pair.0 {
+                                duplicate_stems.insert(key);
+                            }
+                            pair.0 = true;
+                        } else {
+                            if pair.1 {
+                                duplicate_stems.insert(key);
+                            }
+                            pair.1 = true;
+                        }
+                    }
                     _ => {}
                 }
             }
         }
-        if has_tiff || has_xml {
-            pairs.insert(dir, (has_tiff, has_xml));
-        }
     }
     let mut scan = BurstScan::default();
-    for (_, (has_tiff, has_xml)) in pairs {
-        if has_tiff && has_xml {
+    for (key, (has_tiff, has_xml)) in pairs {
+        if has_tiff && has_xml && !duplicate_stems.contains(&key) {
             scan.valid_pairs += 1;
         } else {
             scan.incomplete_dirs += 1;
@@ -319,7 +358,7 @@ fn scan_burst_pairs(input_dir: &Path, reject_incomplete: bool) -> Result<BurstSc
         return Err(burst_err(
             "BURST_ASSET_PAIR_INCOMPLETE",
             &format!(
-                "发现 {} 个 burst 目录缺少 .tiff 或 .xml 文件，拒绝导出。",
+                "发现 {} 个 burst 文件 stem 缺少配对或存在重复扩展名，拒绝导出。",
                 scan.incomplete_dirs
             ),
         ));
@@ -353,26 +392,60 @@ fn check_free_disk_space(target: &Path) -> Result<(), ShellError> {
 
 fn validate_output_parent(raw: &str, input_dir: &Path) -> Result<PathBuf, ShellError> {
     let output = absolute_path(raw, "output_dir")?;
-    if output.exists() {
-        if !output.is_dir() {
+    let resolved_output = match fs::symlink_metadata(&output) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(burst_err(
+                    "BURST_OUTPUT_DIR_INVALID",
+                    "output_dir 不能是符号链接、文件或其他非目录项。",
+                ));
+            }
+            fs::canonicalize(&output).map_err(|error| {
+                burst_err(
+                    "BURST_OUTPUT_DIR_INVALID",
+                    &format!("无法规范化输出目录: {error}"),
+                )
+            })?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = output
+                .parent()
+                .ok_or_else(|| burst_err("BURST_OUTPUT_DIR_INVALID", "输出路径缺少父目录"))?;
+            if !parent.is_dir() {
+                return Err(burst_err(
+                    "BURST_OUTPUT_DIR_INVALID",
+                    "输出目录的父目录不存在或不是目录。",
+                ));
+            }
+            let canonical_parent = fs::canonicalize(parent).map_err(|error| {
+                burst_err(
+                    "BURST_OUTPUT_DIR_INVALID",
+                    &format!("无法规范化输出目录父路径: {error}"),
+                )
+            })?;
+            let name = output
+                .file_name()
+                .ok_or_else(|| burst_err("BURST_OUTPUT_DIR_INVALID", "输出路径缺少目录名"))?;
+            canonical_parent.join(name)
+        }
+        Err(error) => {
             return Err(burst_err(
                 "BURST_OUTPUT_DIR_INVALID",
-                "output_dir 已存在且不是目录",
-            ));
+                &format!("无法检查输出目录: {error}"),
+            ))
         }
-        let canonical_output = fs::canonicalize(&output).map_err(|error| {
-            burst_err(
-                "BURST_OUTPUT_DIR_INVALID",
-                &format!("无法规范化输出目录: {error}"),
-            )
-        })?;
-        if canonical_output == input_dir || input_dir.starts_with(&canonical_output) {
-            return Err(burst_err(
-                "BURST_OUTPUT_DIR_INVALID",
-                "输出目录不能是 burst 输入目录本身或其祖先目录。",
-            ));
-        }
-        let entries = fs::read_dir(&output).map_err(|error| {
+    };
+    if resolved_output == input_dir
+        || input_dir.starts_with(&resolved_output)
+        || resolved_output.starts_with(input_dir)
+    {
+        return Err(burst_err(
+            "BURST_OUTPUT_DIR_INVALID",
+            "输出目录不能与 burst 输入目录相同或互相包含。",
+        ));
+    }
+    if resolved_output.exists() {
+        let entries = fs::read_dir(&resolved_output).map_err(|error| {
             burst_err(
                 "BURST_OUTPUT_DIR_INVALID",
                 &format!("无法读取输出目录: {error}"),
@@ -391,21 +464,13 @@ fn validate_output_parent(raw: &str, input_dir: &Path) -> Result<PathBuf, ShellE
                 ));
             }
         }
-        check_free_disk_space(&canonical_output)?;
-        return Ok(canonical_output);
-    } else {
-        let parent = output
-            .parent()
-            .ok_or_else(|| burst_err("BURST_OUTPUT_DIR_INVALID", "输出路径缺少父目录"))?;
-        if !parent.is_dir() {
-            return Err(burst_err(
-                "BURST_OUTPUT_DIR_INVALID",
-                "输出目录的父目录不存在或不是目录。",
-            ));
-        }
-        check_free_disk_space(parent)?;
     }
-    Ok(output)
+    check_free_disk_space(if resolved_output.exists() {
+        &resolved_output
+    } else {
+        resolved_output.parent().unwrap_or(&resolved_output)
+    })?;
+    Ok(resolved_output)
 }
 
 fn has_burst2safe_files(prefix: &Path) -> bool {
@@ -429,11 +494,13 @@ fn has_burst2safe_files(prefix: &Path) -> bool {
     #[cfg(not(windows))]
     let mut site_dirs = Vec::new();
     #[cfg(not(windows))]
-    if let Ok(entries) = fs::read_dir(prefix.join("lib")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("python") {
-                site_dirs.push(entry.path().join("site-packages"));
+    for lib_name in ["lib", "lib64"] {
+        if let Ok(entries) = fs::read_dir(prefix.join(lib_name)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("python") {
+                    site_dirs.push(entry.path().join("site-packages"));
+                }
             }
         }
     }
@@ -472,6 +539,7 @@ type ResolvedRuntime = (PathBuf, PathBuf);
 fn resolve_runtime(
     app_data_dir: &Path,
     explicit: Option<&str>,
+    verify_installed: bool,
 ) -> Result<Option<ResolvedRuntime>, ShellError> {
     if let Some(raw) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
         let (prefix, python) = resolve_conda_env_python(Path::new(raw)).map_err(|error| {
@@ -481,7 +549,7 @@ fn resolve_runtime(
                 error,
             )
         })?;
-        if !has_burst2safe_files(&prefix) {
+        if verify_installed && !has_burst2safe_files(&prefix) {
             return Ok(None);
         }
         return Ok(Some((prefix, python)));
@@ -521,13 +589,80 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     result
 }
 
+fn next_file_nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        ^ u128::from(FILE_NONCE.fetch_add(1, Ordering::Relaxed))
+}
+
+fn is_regular_nonsymlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn write_new_file(path: &Path, payload: &[u8]) -> Result<(), ShellError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            burst_err(
+                "BURST_IO_ERROR",
+                &format!("独占创建文件失败 ({}): {error}", path.display()),
+            )
+        })?;
+    if let Err(error) = file.write_all(payload).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(burst_err(
+            "BURST_IO_ERROR",
+            &format!("写入文件失败 ({}): {error}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+struct TemporaryFileGuard(PathBuf);
+
+impl Drop for TemporaryFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct JobFileGuard(PathBuf);
+
+impl Drop for JobFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn worker_cache_matches(target: &Path, digest: &str) -> bool {
+    if !is_regular_nonsymlink(target) {
+        return false;
+    }
+    fs::read(target)
+        .map(|bytes| bytes_to_hex(&Sha256::digest(&bytes)) == digest)
+        .unwrap_or(false)
+}
+
 fn materialize_worker_script(app_data_dir: &Path) -> Result<PathBuf, ShellError> {
     let digest = bytes_to_hex(&Sha256::digest(WORKER_PY.as_bytes()));
     let target = app_data_dir
         .join(WORKER_CACHE_DIR)
         .join(format!("insar_burst_safe_worker.{digest}.py"));
-    if target.is_file() {
+    if worker_cache_matches(&target, &digest) {
         return Ok(target);
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(burst_err(
+            "BURST_IO_ERROR",
+            "worker 缓存已存在但不是匹配的常规文件。",
+        ));
     }
     let parent = app_data_dir.join(WORKER_CACHE_DIR);
     fs::create_dir_all(&parent).map_err(|error| {
@@ -536,33 +671,24 @@ fn materialize_worker_script(app_data_dir: &Path) -> Result<PathBuf, ShellError>
             &format!("创建 worker 缓存目录失败: {error}"),
         )
     })?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
     let temporary = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        target.file_name().unwrap_or_default().to_string_lossy(),
+        ".insar_burst_safe_worker.{}.{}.tmp",
         std::process::id(),
-        nonce
+        next_file_nonce()
     ));
-    let write_result = (|| -> Result<(), ShellError> {
-        let mut file = File::create(&temporary).map_err(|error| {
-            burst_err("BURST_IO_ERROR", &format!("创建临时 worker 失败: {error}"))
-        })?;
-        file.write_all(WORKER_PY.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|error| burst_err("BURST_IO_ERROR", &format!("写入 worker 失败: {error}")))?;
-        drop(file);
-        fs::rename(&temporary, &target).map_err(|error| {
-            burst_err("BURST_IO_ERROR", &format!("原子发布 worker 失败: {error}"))
-        })?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    let guard = TemporaryFileGuard(temporary.clone());
+    write_new_file(&temporary, WORKER_PY.as_bytes())?;
+    match fs::rename(&temporary, &target) {
+        Ok(()) => {}
+        Err(_) if worker_cache_matches(&target, &digest) => {}
+        Err(error) => {
+            return Err(burst_err(
+                "BURST_IO_ERROR",
+                &format!("原子发布 worker 失败: {error}"),
+            ))
+        }
     }
-    write_result?;
+    drop(guard);
     Ok(target)
 }
 
@@ -574,22 +700,18 @@ fn write_job_json(app_data_dir: &Path, job: &serde_json::Value) -> Result<PathBu
             &format!("创建 worker job 目录失败: {error}"),
         )
     })?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let target = directory.join(format!("burst-safe-{}-{nonce}.json", std::process::id()));
+    let target = directory.join(format!(
+        "burst-safe-{}-{}.json",
+        std::process::id(),
+        next_file_nonce()
+    ));
     let payload = serde_json::to_vec_pretty(job).map_err(|error| {
         burst_err(
             "BURST_SERDE_ERROR",
             &format!("序列化 worker job 失败: {error}"),
         )
     })?;
-    let mut file = File::create(&target)
-        .map_err(|error| burst_err("BURST_IO_ERROR", &format!("创建 worker job 失败: {error}")))?;
-    file.write_all(&payload)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| burst_err("BURST_IO_ERROR", &format!("写入 worker job 失败: {error}")))?;
+    write_new_file(&target, &payload)?;
     Ok(target)
 }
 
@@ -617,12 +739,12 @@ fn run_worker(
     let (prefix, python) = runtime;
     let script = materialize_worker_script(app_data_dir)?;
     let job_path = write_job_json(app_data_dir, job)?;
+    let _job_guard = JobFileGuard(job_path.clone());
     let mut command = Command::new(python);
     configure_worker_command(&mut command, python, prefix, &script, &job_path);
     let outcome: ProcessTreeOutcome =
         run_command_in_process_tree(&mut command, controller, timeout, None)
             .map_err(|error| burst_err("BURST2SAFE_SPAWN_FAILED", &error))?;
-    let _ = fs::remove_file(&job_path);
     parse_worker_outcome(&outcome)
 }
 
@@ -673,7 +795,10 @@ fn parse_worker_outcome(outcome: &ProcessTreeOutcome) -> Result<serde_json::Valu
                 _ => "BURST_WORKER_ERROR",
             };
             if message.contains("No module named") && message.contains("burst2safe") {
-                return Err(burst_err("BURST2SAFE_RUNTIME_MISSING", INSTALL_HINT));
+                return Err(burst_err(
+                    "BURST2SAFE_RUNTIME_MISSING",
+                    RUNTIME_MISSING_MESSAGE,
+                ));
             }
             Err(burst_err(code, &message))
         }
@@ -717,15 +842,17 @@ pub fn probe_burst2safe_runtime(
         response.valid_burst_pairs = scan.valid_pairs;
         response.incomplete_burst_dirs = scan.incomplete_dirs;
     }
-    let Some(runtime) = resolve_runtime(app_data_dir, req.conda_env_path.as_deref())? else {
+    let Some(runtime) = resolve_runtime(app_data_dir, req.conda_env_path.as_deref(), false)? else {
         return Ok(response);
     };
     let (prefix, python) = runtime;
-    response.conda_env_path = Some(prefix.to_string_lossy().to_string());
-    response.python_executable = Some(python.to_string_lossy().to_string());
+    response.conda_env_path = Some(display_path(&prefix));
+    response.python_executable = Some(display_path(&python));
     response.burst2safe_version = burst2safe_version_hint(&prefix);
     let controller = ProcessTreeController::new();
-    let job = serde_json::json!({ "mode": "probe", "burst_input_dir": req.burst_input_dir });
+    // Rust already reports non-throwing pair counts; the Python probe only
+    // checks runtime imports and must not reject an incomplete selection.
+    let job = serde_json::json!({ "mode": "probe" });
     let value = run_worker(
         app_data_dir,
         &(prefix, python),
@@ -748,6 +875,19 @@ pub fn probe_burst2safe_runtime(
     Ok(response)
 }
 
+struct ActiveRunGuard<'a> {
+    state: &'a InsarBurstSafeRuntimeState,
+    key: String,
+    controller: Arc<ProcessTreeController>,
+}
+
+impl Drop for ActiveRunGuard<'_> {
+    fn drop(&mut self) {
+        self.controller.terminate_now();
+        self.state.unregister_run(&self.key);
+    }
+}
+
 struct StagingCleanup(PathBuf);
 
 impl Drop for StagingCleanup {
@@ -761,14 +901,14 @@ pub fn export_local_bursts_to_safe(
     app_data_dir: &Path,
     req: &BurstSafeExportRequest,
 ) -> Result<BurstSafeExportResponse, ShellError> {
-    let started = Instant::new();
+    let started = Instant::now();
     // All admission checks precede output directories, worker materialization,
     // job files, state registration and subprocess creation.
     let input = validate_input_dir(&req.burst_input_dir)?;
     scan_burst_pairs(&input, true)?;
     let output = validate_output_parent(&req.output_dir, &input)?;
-    let runtime = resolve_runtime(app_data_dir, req.conda_env_path.as_deref())?
-        .ok_or_else(|| burst_err("BURST2SAFE_RUNTIME_MISSING", INSTALL_HINT))?;
+    let runtime = resolve_runtime(app_data_dir, req.conda_env_path.as_deref(), true)?
+        .ok_or_else(|| burst_err("BURST2SAFE_RUNTIME_MISSING", RUNTIME_MISSING_MESSAGE))?;
     let run_key = req
         .run_key
         .as_deref()
@@ -776,8 +916,12 @@ pub fn export_local_bursts_to_safe(
         .unwrap_or_else(new_run_key);
     let controller = Arc::new(ProcessTreeController::new());
     state.register_run(&run_key, Arc::clone(&controller))?;
+    let _run_guard = ActiveRunGuard {
+        state,
+        key: run_key,
+        controller: Arc::clone(&controller),
+    };
     let result = export_admitted(app_data_dir, &runtime, req, &output, &controller);
-    state.unregister_run(&run_key);
     result.map(|mut response| {
         response.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         response
@@ -802,13 +946,10 @@ fn export_admitted(
             &format!("创建输出目录失败: {error}"),
         )
     })?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
     let staging_dir = output.join(format!(
-        ".eostage-burst2safe-{}-{nonce}",
-        std::process::id()
+        ".eostage-burst2safe-{}-{}",
+        std::process::id(),
+        next_file_nonce()
     ));
     fs::create_dir(&staging_dir).map_err(|error| {
         burst_err(
@@ -821,9 +962,9 @@ fn export_admitted(
     let cleanup = StagingCleanup(staging_dir.clone());
     let job = serde_json::json!({
         "mode": "export",
-        "burst_input_dir": req.burst_input_dir,
-        "output_dir": output,
-        "staging_dir": staging_dir,
+        "burst_input_dir": display_path(Path::new(&req.burst_input_dir)),
+        "output_dir": display_path(output),
+        "staging_dir": display_path(&staging_dir),
         "all_anns": req.all_anns.unwrap_or(false),
     });
     let value = run_worker(app_data_dir, runtime, &job, timeout, controller)?;
@@ -840,8 +981,20 @@ fn export_admitted(
         ));
     }
     let output_root = fs::canonicalize(output).unwrap_or_else(|_| output.to_path_buf());
-    let staging_root = PathBuf::from(&payload.staging_dir);
-    if !staging_root.starts_with(&output_root)
+    let staging_root = fs::canonicalize(PathBuf::from(&payload.staging_dir)).map_err(|error| {
+        burst_err(
+            "BURST_EXPORT_RESULT_INVALID",
+            &format!("无法规范化 worker staging 路径: {error}"),
+        )
+    })?;
+    let expected_staging = fs::canonicalize(&staging_dir).map_err(|error| {
+        burst_err(
+            "BURST_EXPORT_RESULT_INVALID",
+            &format!("无法规范化宿主 staging 路径: {error}"),
+        )
+    })?;
+    if staging_root != expected_staging
+        || !staging_root.starts_with(&output_root)
         || !staging_root
             .file_name()
             .and_then(|name| name.to_str())
@@ -855,7 +1008,12 @@ fn export_admitted(
     let mut staged = Vec::new();
     let mut seen_names = std::collections::BTreeSet::new();
     for raw in &payload.safe_dirs {
-        let path = PathBuf::from(raw);
+        let path = fs::canonicalize(PathBuf::from(raw)).map_err(|error| {
+            burst_err(
+                "BURST_EXPORT_RESULT_INVALID",
+                &format!("无法规范化 worker SAFE 路径: {error}"),
+            )
+        })?;
         if !path.starts_with(&staging_root)
             || path
                 .extension()
@@ -909,25 +1067,43 @@ fn export_admitted(
         }
         preflights.push(report);
     }
-    let mut safe_dirs = Vec::with_capacity(staged.len());
-    for (path, mut report) in staged.into_iter().zip(preflights.iter().cloned()) {
+    let mut promoted: Vec<PathBuf> = Vec::with_capacity(staged.len());
+    for (path, report) in staged.into_iter().zip(preflights.iter_mut()) {
         let name = path
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or_else(|| burst_err("BURST_EXPORT_RESULT_INVALID", "SAFE 文件名无效"))?;
         let destination = output.join(name);
         // Staging is a direct child of output, so rename stays on one filesystem.
-        // rename() does not replace an existing directory on supported targets.
-        fs::rename(&path, &destination).map_err(|error| {
-            burst_err(
-                "BURST_SAFE_PUBLISH_FAILED",
-                &format!("原子发布 SAFE 失败 ({}): {error}", destination.display()),
-            )
-        })?;
-        report.safe_dir = destination.to_string_lossy().to_string();
-        safe_dirs.push(destination.to_string_lossy().to_string());
+        if let Err(error) = fs::rename(&path, &destination) {
+            let mut rollback_errors = Vec::new();
+            for previous in promoted.iter().rev() {
+                let previous_name = previous.file_name().unwrap_or_default();
+                let restored = staging_root.join(previous_name);
+                if let Err(rollback_error) = fs::rename(previous, &restored) {
+                    if let Err(remove_error) = fs::remove_dir_all(previous) {
+                        rollback_errors.push(format!(
+                            "{}: {rollback_error}; {remove_error}",
+                            previous.display()
+                        ));
+                    }
+                }
+            }
+            let mut message = format!("原子发布 SAFE 失败 ({}): {error}", destination.display());
+            if !rollback_errors.is_empty() {
+                message.push_str("; 回滚失败: ");
+                message.push_str(&rollback_errors.join(" | "));
+            }
+            return Err(burst_err("BURST_SAFE_PUBLISH_FAILED", &message));
+        }
+        report.safe_dir = display_path(&destination);
+        promoted.push(destination);
     }
     drop(cleanup);
+    let safe_dirs = promoted
+        .iter()
+        .map(|path| display_path(path))
+        .collect::<Vec<_>>();
     let first = preflights
         .first()
         .cloned()

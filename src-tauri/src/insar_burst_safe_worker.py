@@ -2,9 +2,9 @@
 """Isolated optional Conda worker for lossless local burst-to-SAFE export.
 
 The Rust host owns admission, disk checks, cancellation and pure-Rust SAFE
-preflight.  This worker deliberately calls the Python API (never the upstream
-CLI) with keep_files=True, partitions bursts by absolute orbit, verifies source
-hashes, and leaves products in private staging for the host to inspect.
+preflight. This worker calls the Python API (never the upstream CLI) with
+keep_files=True, partitions bursts by absolute orbit, verifies source hashes,
+and leaves products in private staging for the host to inspect.
 """
 
 from __future__ import annotations
@@ -23,9 +23,16 @@ import traceback
 import xml.etree.ElementTree as ET
 
 RESULT_PREFIX = "EOSTAGE_JSON:"
-SLC_RE = re.compile(r"^(S1[A-D])_(IW|EW)_SLC__1S[A-Z]{1,2}_\d{8}T\d{6}_\d{8}T\d{6}_(\d{6})_([0-9A-F]{4})$")
-SWATH_RE = re.compile(r"^(IW|EW)[1-5]$")
-POL_RE = re.compile(r"^(VV|VH|HV|HH)$")
+SLC_RE = re.compile(
+    r"^(S1[A-D])_(IW|EW)_SLC__1S[A-Z]{1,2}_\d{8}T\d{6}_\d{8}T\d{6}_(\d{6})_([0-9A-F]{6})_([0-9A-F]{4})$"
+)
+SWATH_RE = re.compile(r"^(?:IW[1-3]|EW[1-5])$")
+POL_RE = re.compile(r"^(?:VV|VH|HV|HH)$")
+BURST_FOLDER_RE = re.compile(
+    r"^S1_(\d+)_(IW[1-3]|EW[1-5])_(\d{8}T\d{6})_(VV|VH|HV|HH)_([0-9A-F]{4})(?:-BURST)?$",
+    re.IGNORECASE,
+)
+POL_CODES = {"HH": "H", "VV": "V", "VH": "VH", "HV": "HV"}
 MAX_BURST_FILES = 200_000
 
 
@@ -47,21 +54,17 @@ def local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def children(element: ET.Element, name: str) -> list[ET.Element]:
-    return [child for child in element if local_name(child.tag) == name]
-
-
-def child(element: ET.Element, name: str) -> ET.Element | None:
-    return next((item for item in element if local_name(item.tag) == name), None)
-
-
-def descendants(element: ET.Element, name: str) -> list[ET.Element]:
+def descendants(element: ET.Element | None, name: str) -> list[ET.Element]:
+    if element is None:
+        return []
     return [item for item in element.iter() if local_name(item.tag) == name]
 
 
-def text_of(element: ET.Element | None, name: str) -> str:
-    node = child(element, name) if element is not None else None
-    return (node.text or "").strip() if node is not None else ""
+def first_text(root: ET.Element, names: set[str]) -> str:
+    for node in root.iter():
+        if local_name(node.tag).lower() in names and (node.text or "").strip():
+            return (node.text or "").strip()
+    return ""
 
 
 def required_int(value: str, label: str) -> int:
@@ -86,7 +89,7 @@ def read_manifest(path: Path) -> tuple[dict[str, ET.Element], ET.Element]:
 
 def orbit_metadata(objects: dict[str, ET.Element]) -> tuple[int, str]:
     orbit_ref = objects.get("measurementOrbitReference")
-    references = descendants(orbit_ref, "orbitReference") if orbit_ref is not None else []
+    references = descendants(orbit_ref, "orbitReference")
     if orbit_ref is not None and local_name(orbit_ref.tag) == "orbitReference":
         references.insert(0, orbit_ref)
     if not references:
@@ -96,7 +99,10 @@ def orbit_metadata(objects: dict[str, ET.Element]) -> tuple[int, str]:
     if not starts:
         raise WorkerError("BURST_METADATA_INVALID", "measurementOrbitReference 缺少 orbitNumber")
     start = required_int((starts[0].text or "").strip(), "absolute orbit")
-    if start <= 0 or (len(starts) > 1 and required_int((starts[1].text or "").strip(), "absolute orbit stop") != start):
+    if start <= 0 or (
+        len(starts) > 1
+        and required_int((starts[1].text or "").strip(), "absolute orbit stop") != start
+    ):
         raise WorkerError("BURST_METADATA_INVALID", "burst 的 absolute orbit 无效或跨越多个轨道")
     passes = [item.text or "" for item in descendants(reference, "pass")]
     direction = passes[-1].strip().upper() if passes else ""
@@ -104,68 +110,164 @@ def orbit_metadata(objects: dict[str, ET.Element]) -> tuple[int, str]:
 
 
 def canonical_slc_name(parts: tuple[str, ...]) -> str | None:
-    # Prefer the original SAFE granule (without .SAFE) when it is available.
-    for part in reversed(parts):
+    # `parts` is innermost-first. Never let an unrelated outer directory supply
+    # scientific identity for the burst being classified.
+    for part in parts:
         if SLC_RE.fullmatch(part.upper()):
             return part.upper()
     return None
 
 
-def reconstruct_slc_name(objects: dict[str, ET.Element], direction: str, orbit: int, parts: tuple[str, ...]) -> str:
-    canonical = canonical_slc_name(parts)
+def burst_folder_fields(parts: tuple[str, ...]) -> dict[str, str] | None:
+    for part in parts:
+        match = BURST_FOLDER_RE.fullmatch(part)
+        if match:
+            return {
+                "beam": match.group(2).upper()[:2],
+                "swath": match.group(2).upper(),
+                "polarization": match.group(4).upper(),
+                "crc": match.group(5).upper(),
+            }
+    return None
+
+
+def platform_from_manifest(root: ET.Element) -> str:
+    mission_ids = [
+        (node.text or "").strip().upper()
+        for node in root.iter()
+        if local_name(node.tag).lower() == "missionid"
+    ]
+    numbers = [
+        (node.text or "").strip().upper()
+        for node in descendants(root, "number")
+    ]
+    candidates: set[str] = set()
+    for value in mission_ids:
+        if re.fullmatch(r"S1[A-D]", value):
+            candidates.add(value)
+    for value in numbers:
+        if value in {"A", "B", "C", "D"}:
+            candidates.add(f"S1{value}")
+        elif re.fullmatch(r"S1[A-D]", value):
+            candidates.add(value)
+    if len(candidates) != 1:
+        raise WorkerError("BURST_METADATA_INVALID", f"manifest platform 无效或冲突: {sorted(candidates)}")
+    return candidates.pop()
+
+
+def mission_data_take(root: ET.Element) -> str:
+    raw = first_text(root, {"missiondatatakeid"})
+    if not raw:
+        raise WorkerError("BURST_METADATA_INVALID", "manifest 缺少 missionDataTakeID")
+    try:
+        # ESA emits decimal integers (which may themselves have six digits);
+        # an alphabetic A-F marker distinguishes an already-hex spelling.
+        if re.fullmatch(r"[0-9A-Fa-f]{6}", raw) and re.search(r"[A-Fa-f]", raw):
+            value = int(raw, 16)
+        else:
+            value = int(raw, 10)
+    except ValueError as exc:
+        raise WorkerError("BURST_METADATA_INVALID", f"missionDataTakeID 无效: {raw!r}") from exc
+    if not 0 <= value <= 0xFFFFFF:
+        raise WorkerError("BURST_METADATA_INVALID", f"missionDataTakeID 超出六位十六进制范围: {raw!r}")
+    return f"{value:06X}"
+
+
+def manifest_swath_polarization(root: ET.Element) -> tuple[str | None, str | None]:
+    swath = first_text(root, {"swath", "subswathname"}).upper() or None
+    polarization = first_text(root, {"polarisation", "polarization"}).upper() or None
+    if swath is not None and not SWATH_RE.fullmatch(swath):
+        raise WorkerError("BURST_METADATA_INVALID", f"manifest swath 无效: {swath!r}")
+    if polarization is not None and not POL_RE.fullmatch(polarization):
+        raise WorkerError("BURST_METADATA_INVALID", f"manifest polarization 无效: {polarization!r}")
+    return swath, polarization
+
+
+def manifest_beam(root: ET.Element) -> str | None:
+    beam = first_text(root, {"mode", "modetype"}).upper() or None
+    if beam not in {None, "IW", "EW"}:
+        raise WorkerError("BURST_METADATA_INVALID", f"manifest beam mode 无效: {beam!r}")
+    return beam
+
+
+def reconstruct_slc_name(
+    objects: dict[str, ET.Element],
+    root: ET.Element,
+    direction: str,
+    orbit: int,
+    parts: tuple[str, ...],
+) -> str:
+    folder = burst_folder_fields(parts)
+    if folder is None and parts[0].upper().startswith("S1_"):
+        raise WorkerError("BURST_METADATA_INVALID", f"无效 EOStage burst 文件夹: {parts[0]}")
+    # A real EOStage burst folder is the authoritative innermost identity; an
+    # outer canonical-looking directory must never override it.
+    canonical = canonical_slc_name(parts) if folder is None else None
     if canonical:
+        match = SLC_RE.fullmatch(canonical)
+        assert match is not None
+        if int(match.group(3)) != orbit:
+            raise WorkerError("BURST_METADATA_INVALID", "canonical SLC orbit 与 manifest absolute orbit 不一致")
         return canonical
-    platform = objects.get("platform")
-    numbers = descendants(platform, "number") if platform is not None else []
-    platform_name = (numbers[0].text or "").strip().upper() if numbers else ""
-    if platform_name not in {"S1A", "S1B", "S1C", "S1D"}:
-        raise WorkerError("BURST_METADATA_INVALID", f"manifest platform 无效: {platform_name!r}")
+    platform = platform_from_manifest(root)
     product_info = objects.get("generalProductInformation")
-    # Real ASF burst manifests retain SLC product information even though their
-    # resource URLs point at SL1__/SL2__ intermediate products.
     product_type = ""
     if product_info is not None:
         for node in product_info.iter():
-            if local_name(node.tag) in {"productType", "product", "processingLevel"}:
-                value = (node.text or "").strip().upper()
-                if "SLC" in value:
+            if local_name(node.tag).lower() in {"producttype", "product", "processinglevel"}:
+                if "SLC" in (node.text or "").strip().upper():
                     product_type = "SLC"
                     break
     if not product_type:
         raise WorkerError("BURST_METADATA_INVALID", "manifest 未声明 SLC productType")
     acquisition = objects.get("acquisitionPeriod")
-    if acquisition is None:
-        raise WorkerError("BURST_METADATA_INVALID", "manifest 缺少 acquisitionPeriod")
     starts = descendants(acquisition, "startTime")
     stops = descendants(acquisition, "stopTime")
     if not starts or not stops:
-        raise WorkerError("BURST_METADATA_INVALID", "acquisitionPeriod 缺少起止时间")
+        raise WorkerError("BURST_METADATA_INVALID", "manifest 缺少 acquisitionPeriod 起止时间")
     start = (starts[0].text or "").strip()
     stop = (stops[0].text or "").strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?", start) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?", stop
-    ):
+    time_pattern = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?"
+    if not re.fullmatch(time_pattern, start) or not re.fullmatch(time_pattern, stop):
         raise WorkerError("BURST_METADATA_INVALID", "acquisitionPeriod 时间格式无效")
-    pass_code = {"ASCENDING": "A", "DESCENDING": "D"}.get(direction)
-    if pass_code is None:
-        raise WorkerError("BURST_METADATA_INVALID", f"orbit pass 无效: {direction!r}")
-    # A burst folder commonly ends in the original four-hex-digit mission take
-    # CRC.  It is the mission_data_take field consumed by burst2safe's API.
-    crc = None
-    for part in reversed(parts):
-        match = re.search(r"(?:^|[_-])([0-9A-Fa-f]{4})$", part)
-        if match:
-            crc = match.group(1).upper()
-            break
-    if crc is None:
-        raise WorkerError("BURST_METADATA_INVALID", "无法从 burst 文件夹恢复四位十六进制 mission take CRC")
-    return f"{platform_name}_IW_SLC__1S{pass_code}_{start[:19].replace('-', '').replace(':', '')}_{stop[:19].replace('-', '').replace(':', '')}_{orbit:06d}_{crc}_0000"
+    swath, polarization = manifest_swath_polarization(root)
+    beam = manifest_beam(root)
+    if folder:
+        for key, manifest_value in (("swath", swath), ("polarization", polarization), ("beam", beam)):
+            if manifest_value is not None and manifest_value != folder[key]:
+                raise WorkerError("BURST_METADATA_INVALID", f"burst 文件夹与 manifest {key} 不一致")
+        swath = swath or folder["swath"]
+        polarization = polarization or folder["polarization"]
+        beam = beam or folder["beam"]
+        crc = folder["crc"]
+    else:
+        # Canonical SAFE-style local folders may carry swath/polarization in
+        # parent folders and the original CRC as their final underscore token.
+        if swath is None or polarization is None or beam is None:
+            raise WorkerError("BURST_METADATA_INVALID", "无法从真实 burst 文件夹确定 swath/polarization/beam")
+        crc = None
+        for part in parts:
+            match = re.search(r"(?:^|[_-])([0-9A-Fa-f]{4})$", part)
+            if match:
+                crc = match.group(1).upper()
+                break
+        if crc is None:
+            raise WorkerError("BURST_METADATA_INVALID", "无法从 burst 文件夹恢复四位十六进制 unique ID")
+    if beam not in {"IW", "EW"} or swath is None or polarization is None or not swath.startswith(beam):
+        raise WorkerError("BURST_METADATA_INVALID", "burst beam/swath/polarization 身份不完整")
+    start_compact = start[:19].replace("-", "").replace(":", "")
+    stop_compact = stop[:19].replace("-", "").replace(":", "")
+    return (
+        f"{platform}_{beam}_SLC__1S{POL_CODES[polarization]}_"
+        f"{start_compact}_{stop_compact}_{orbit:06d}_{mission_data_take(root)}_{crc}"
+    )
 
 
-def discover_burst_pairs_only(burst_input_dir: Path) -> list[dict[str, Path]]:
+def scan_burst_files(burst_input_dir: Path) -> tuple[dict[tuple[Path, str], dict[str, Path]], int]:
     if not burst_input_dir.is_dir():
         raise WorkerError("BURST_INPUT_DIR_INVALID", f"输入目录不存在或不是目录: {burst_input_dir}")
-    files: dict[Path, dict[str, Path]] = {}
+    files: dict[tuple[Path, str], dict[str, Path]] = {}
+    incomplete_keys: set[tuple[Path, str]] = set()
     total = 0
     for root, dirs, names in os.walk(burst_input_dir, followlinks=False):
         dirs[:] = sorted(name for name in dirs if not (Path(root) / name).is_symlink())
@@ -178,54 +280,80 @@ def discover_burst_pairs_only(burst_input_dir: Path) -> list[dict[str, Path]]:
                 raise WorkerError("BURST_ASSET_LIMIT_EXCEEDED", "burst 文件数量超过安全上限")
             suffix = path.suffix.lower()
             if suffix in {".tiff", ".xml"}:
-                files.setdefault(path.parent, {})[suffix] = path
+                key = (path.parent, path.stem.lower())
+                pair = files.setdefault(key, {})
+                if suffix in pair:
+                    # Case-colliding duplicate extensions are ambiguous and
+                    # must never silently overwrite an already discovered file.
+                    incomplete_keys.add(key)
+                pair[suffix] = path
+    incomplete_keys.update(key for key, pair in files.items() if set(pair) != {".tiff", ".xml"})
+    return files, len(incomplete_keys)
+
+
+def discover_burst_pairs_only(burst_input_dir: Path) -> list[dict[str, Path]]:
+    files, incomplete = scan_burst_files(burst_input_dir)
     if not files:
         raise WorkerError("BURST_ASSET_PAIR_MISSING", "未发现有效 .tiff + .xml burst 文件对")
-    incomplete = sorted(str(parent) for parent, pair in files.items() if len(pair) != 2)
     if incomplete:
-        raise WorkerError("BURST_ASSET_PAIR_INCOMPLETE", "burst 文件对不完整: " + ", ".join(incomplete[:8]))
-    return [files[parent] for parent in sorted(files, key=str)]
+        raise WorkerError("BURST_ASSET_PAIR_INCOMPLETE", f"有 {incomplete} 个 burst 文件 stem 缺少配对或存在重复扩展名")
+    return [files[key] for key in sorted(files, key=lambda key: (str(key[0]), key[1]))]
 
 
 def discover_bursts(burst_input_dir: Path) -> list[dict[str, object]]:
-    return [
-        classify_burst(pair[".tiff"], pair[".xml"])
-        for pair in discover_burst_pairs_only(burst_input_dir)
-    ]
+    bursts: list[dict[str, object]] = []
+    for pair in discover_burst_pairs_only(burst_input_dir):
+        tiff = pair[".tiff"]
+        parts = (tiff.parent.name, tiff.parent.parent.name, tiff.parent.parent.parent.name)
+        if burst_folder_fields(parts):
+            bursts.append(classify_burst(tiff, pair[".xml"]))
+        else:
+            # Canonical SAFE folders may require manifest swath/polarization;
+            # defer classification until build_orbit_trees reads 0.xml.
+            bursts.append({"tiff": tiff, "xml": pair[".xml"]})
+    return bursts
 
 
-def classify_burst(tiff: Path, xml: Path) -> dict[str, object]:
+def classify_burst(tiff: Path, xml: Path, root: ET.Element | None = None) -> dict[str, object]:
     parts = (tiff.parent.name, tiff.parent.parent.name, tiff.parent.parent.parent.name)
-    canonical = canonical_slc_name(parts)
-    match = SLC_RE.fullmatch(canonical or "")
-    if match:
-        beam = match.group(2)
-    else:
-        beams = {part.split("_")[1] for part in parts if re.match(r"^S1[A-D]_(IW|EW)_", part.upper())}
-        if len(beams) != 1:
-            raise WorkerError("BURST_METADATA_INVALID", f"无法从目录确定 IW/EW beam mode: {tiff.parent}")
-        beam = beams.pop()
-    stem = tiff.stem
-    # ASF's documented download names are numeric (6.tiff / 6.xml); their
-    # containing folders carry IW3 and VV.  Some local exports retain those
-    # fields in filenames instead, so accept both layouts deterministically.
-    ancestors = [part.upper() for part in (tiff.parent.name, tiff.parent.parent.name, tiff.parent.parent.parent.name)]
-    swath = next((part for part in ancestors if SWATH_RE.fullmatch(part)), None)
-    polarization = next((part for part in ancestors if POL_RE.fullmatch(part)), None)
+    folder = burst_folder_fields(parts)
+    canonical_match = SLC_RE.fullmatch(canonical_slc_name(parts) or "")
+    swath, polarization = manifest_swath_polarization(root) if root is not None else (None, None)
+    beam = manifest_beam(root) if root is not None else None
+    if folder:
+        swath = swath or folder["swath"]
+        polarization = polarization or folder["polarization"]
+        beam = beam or folder["beam"]
+    if canonical_match:
+        beam = beam or canonical_match.group(2)
     if swath is None:
-        match_swath = re.search(r"((IW|EW)[1-5])", stem.upper())
+        swath = next((part.upper() for part in parts if SWATH_RE.fullmatch(part.upper())), None)
+    if polarization is None:
+        polarization = next((part.upper() for part in parts if POL_RE.fullmatch(part.upper())), None)
+    if swath is None:
+        match_swath = re.search(r"((?:IW[1-3]|EW[1-5]))", tiff.stem.upper())
         swath = match_swath.group(1) if match_swath else None
     if polarization is None:
         match_pol = re.search(r"(VV|VH|HV|HH)", xml.stem.upper())
         polarization = match_pol.group(1) if match_pol else None
-    if swath is None:
-        raise WorkerError("BURST_METADATA_INVALID", f"无法确定 burst swath: {tiff}")
-    if polarization is None:
-        raise WorkerError("BURST_METADATA_INVALID", f"无法确定 burst polarization: {xml}")
+    if swath is None or not SWATH_RE.fullmatch(swath):
+        raise WorkerError("BURST_METADATA_INVALID", f"无法确定有效 burst swath: {tiff}")
+    if polarization is None or not POL_RE.fullmatch(polarization):
+        raise WorkerError("BURST_METADATA_INVALID", f"无法确定有效 burst polarization: {xml}")
+    beam = beam or swath[:2]
+    if beam not in {"IW", "EW"} or not swath.startswith(beam):
+        raise WorkerError("BURST_METADATA_INVALID", f"无效 beam/swath: {beam}/{swath}")
     burst_match = re.search(r"t?(\d+)(?=[_-]|$)", tiff.stem, flags=re.IGNORECASE)
     if not burst_match:
         raise WorkerError("BURST_METADATA_INVALID", f"TIFF 文件名缺少 burst index: {tiff.name}")
-    return {"tiff": tiff, "xml": xml, "swath": swath, "polarization": polarization, "burst_index": int(burst_match.group(1)), "beam": beam}
+    return {
+        "tiff": tiff,
+        "xml": xml,
+        "swath": swath,
+        "polarization": polarization,
+        "burst_index": int(burst_match.group(1)),
+        "beam": beam,
+    }
 
 
 def build_orbit_trees(bursts: list[dict[str, object]]) -> dict[int, dict[str, dict]]:
@@ -234,15 +362,17 @@ def build_orbit_trees(bursts: list[dict[str, object]]) -> dict[int, dict[str, di
         tiff = burst["tiff"]
         xml = burst["xml"]
         assert isinstance(tiff, Path) and isinstance(xml, Path)
-        objects, _ = read_manifest(xml)
+        objects, root = read_manifest(xml)
+        classified = classify_burst(tiff, xml, root)
         orbit, direction = orbit_metadata(objects)
-        slc_name = reconstruct_slc_name(objects, direction, orbit, (tiff.parent.name, tiff.parent.parent.name, tiff.parent.parent.parent.name))
+        parts = (tiff.parent.name, tiff.parent.parent.name, tiff.parent.parent.parent.name)
+        slc_name = reconstruct_slc_name(objects, root, direction, orbit, parts)
         tree = trees.setdefault(orbit, {}).setdefault(slc_name, {})
-        swath = str(burst["swath"])
-        pol = str(burst["polarization"])
+        swath = str(classified["swath"])
+        pol = str(classified["polarization"])
         if not SWATH_RE.fullmatch(swath) or not POL_RE.fullmatch(pol):
             raise WorkerError("BURST_METADATA_INVALID", f"无效 swath/polarization: {swath}/{pol}")
-        index = str(int(burst["burst_index"]))
+        index = str(int(classified["burst_index"]))
         leaves = tree.setdefault(swath, {}).setdefault(pol, {})
         if index in leaves:
             raise WorkerError("BURST_ASSET_DUPLICATE", f"重复 burst index: {slc_name}/{swath}/{pol}/{index}")
@@ -260,8 +390,8 @@ def check_safe_collisions(output_dir: Path) -> None:
 def export_job(job: dict[str, object]) -> dict[str, object]:
     output_dir = Path(str(job["output_dir"])).expanduser().resolve()
     burst_input_dir = Path(str(job["burst_input_dir"])).expanduser().resolve()
-    if output_dir == burst_input_dir or burst_input_dir in output_dir.parents:
-        raise WorkerError("BURST_OUTPUT_DIR_INVALID", "输出目录不能位于 burst 输入目录内")
+    if output_dir == burst_input_dir or burst_input_dir in output_dir.parents or output_dir in burst_input_dir.parents:
+        raise WorkerError("BURST_OUTPUT_DIR_INVALID", "输出目录不能与 burst 输入目录互相包含")
     bursts = discover_bursts(burst_input_dir)
     trees = build_orbit_trees(bursts)
     check_safe_collisions(output_dir)
@@ -282,8 +412,12 @@ def export_job(job: dict[str, object]) -> dict[str, object]:
         for orbit in sorted(trees):
             work_dir = staging_dir / f"orbit_{orbit:06d}"
             work_dir.mkdir()
-            orbit_tree = trees[orbit]
-            result = Path(local2safe(orbit_tree, all_anns=bool(job.get("all_anns", False)), keep_files=True, work_dir=work_dir))
+            result = Path(local2safe(
+                trees[orbit],
+                all_anns=bool(job.get("all_anns", False)),
+                keep_files=True,
+                work_dir=work_dir,
+            ))
             if not result.is_absolute():
                 result = work_dir / result
             result = result.resolve()
@@ -322,25 +456,29 @@ def probe_job(job: dict[str, object]) -> dict[str, object]:
         available = True
     except Exception:
         available = False
-    response = {
+    valid_pairs = 0
+    incomplete_pairs = 0
+    raw = job.get("burst_input_dir")
+    if raw:
+        try:
+            files, incomplete_pairs = scan_burst_files(Path(str(raw)).expanduser().resolve())
+            valid_pairs = max(0, len(files) - incomplete_pairs)
+        except WorkerError:
+            # Probe reports availability and diagnostic counts; only export is
+            # allowed to reject the user's burst selection.
+            valid_pairs = 0
+            incomplete_pairs = 0
+    return {
         "burst2safe_available": available,
         "burst2safe_version": version,
         "gdal_available": installed("osgeo.gdal"),
         "tifffile_available": installed("tifffile"),
+        "valid_burst_pairs": valid_pairs,
+        "incomplete_burst_dirs": incomplete_pairs,
     }
-    raw = job.get("burst_input_dir")
-    if raw:
-        bursts = discover_burst_pairs_only(Path(str(raw)).expanduser().resolve())
-        response["valid_burst_pairs"] = len(bursts)
-        response["incomplete_burst_dirs"] = 0
-    else:
-        response["valid_burst_pairs"] = 0
-        response["incomplete_burst_dirs"] = 0
-    return response
 
 
 def main(argv: list[str]) -> int:
-    job: dict[str, object] = {}
     try:
         if len(argv) != 2:
             raise WorkerError("BURST_WORKER_USAGE", "usage: python -I worker.py <job_json>")
