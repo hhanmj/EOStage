@@ -322,8 +322,12 @@ fn validate_tiff(path: &Path) -> Result<(u64, u64), SafePreflightError> {
         .map(|_| values(325, &mut array_budget))
         .transpose()?;
     match (strip_offsets, strip_counts, tile_offsets, tile_counts) {
-        (Some(offsets), Some(counts), None, None) => validate_chunks(offsets, counts, file_len)?,
-        (None, None, Some(offsets), Some(counts)) => validate_chunks(offsets, counts, file_len)?,
+        (Some(offsets), Some(counts), None, None) => {
+            validate_chunks(offsets, counts, file_len, header_len)?
+        }
+        (None, None, Some(offsets), Some(counts)) => {
+            validate_chunks(offsets, counts, file_len, header_len)?
+        }
         _ => {
             return Err(SafePreflightError::InvalidTiff(
                 "expected exactly one complete strip or tile layout".into(),
@@ -340,6 +344,11 @@ fn tiff_values(
     file_len: u64,
     entry: &TiffEntry,
 ) -> Result<Vec<u64>, SafePreflightError> {
+    if entry.kind == 16 && !big {
+        return Err(SafePreflightError::InvalidTiff(
+            "LONG8 is only valid in BigTIFF".into(),
+        ));
+    }
     let width = match entry.kind {
         3 => 2,
         4 => 4,
@@ -389,6 +398,7 @@ fn validate_chunks(
     offsets: Vec<u64>,
     counts: Vec<u64>,
     file_len: u64,
+    header_len: u64,
 ) -> Result<(), SafePreflightError> {
     if offsets.is_empty() || offsets.len() != counts.len() {
         return Err(SafePreflightError::InvalidTiff(
@@ -396,7 +406,10 @@ fn validate_chunks(
         ));
     }
     for (offset, count) in offsets.iter().zip(&counts) {
-        if *count == 0 || offset.checked_add(*count).is_none_or(|end| end > file_len) {
+        if *offset < header_len
+            || *count == 0
+            || offset.checked_add(*count).is_none_or(|end| end > file_len)
+        {
             return Err(SafePreflightError::InvalidTiff(
                 "TIFF raster data chunk extends past end of file or is empty".into(),
             ));
@@ -431,6 +444,7 @@ impl AsRef<[u8]> for XmlElement {
 #[derive(Default)]
 struct XmlFields {
     number_of_samples: Option<XmlTextValue>,
+    number_of_samples_seen: bool,
     samples_per_burst: Option<u64>,
     samples_per_burst_seen: bool,
     empty_slice_lists: Vec<ByteSpan>,
@@ -441,14 +455,21 @@ fn local_name(name: &[u8]) -> &[u8] {
 }
 
 fn parse_xml(bytes: &[u8]) -> Result<XmlFields, SafePreflightError> {
-    let mut reader = Reader::from_reader(bytes);
+    // quick-xml strips a UTF-8 BOM without counting it in buffer_position;
+    // parse past it and translate every recorded span back to the input bytes.
+    let bom_offset = if bytes.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let mut reader = Reader::from_reader(&bytes[bom_offset..]);
     let mut stack: Vec<XmlElement> = Vec::new();
     let mut fields = XmlFields::default();
     loop {
-        let start = reader.buffer_position() as usize;
+        let start = bom_offset + reader.buffer_position() as usize;
         match reader.read_event()? {
             Event::Start(event) => {
-                let content_start = reader.buffer_position() as usize;
+                let content_start = bom_offset + reader.buffer_position() as usize;
                 stack.push(XmlElement {
                     name: local_name(event.name().as_ref()).to_vec(),
                     content_start,
@@ -456,7 +477,7 @@ fn parse_xml(bytes: &[u8]) -> Result<XmlFields, SafePreflightError> {
                 });
             }
             Event::Empty(event) => {
-                let end = reader.buffer_position() as usize;
+                let end = bom_offset + reader.buffer_position() as usize;
                 inspect_empty(&event, &stack, start, end, &mut fields)?;
             }
             Event::Text(event) => {
@@ -469,6 +490,15 @@ fn parse_xml(bytes: &[u8]) -> Result<XmlFields, SafePreflightError> {
                     element.text.extend_from_slice(event.as_ref());
                 }
             }
+            Event::GeneralRef(_)
+                if stack.last().is_some_and(|element| {
+                    element.name == b"numberOfSamples" || element.name == b"samplesPerBurst"
+                }) =>
+            {
+                return Err(SafePreflightError::InvalidXml(
+                    "general references are not allowed in numeric XML elements".into(),
+                ));
+            }
             Event::End(event) => {
                 let element = stack.pop().ok_or_else(|| {
                     SafePreflightError::InvalidXml("unexpected XML closing tag".into())
@@ -480,11 +510,12 @@ fn parse_xml(bytes: &[u8]) -> Result<XmlFields, SafePreflightError> {
                 }
                 let path = path_is(&stack, b"product/imageAnnotation/imageInformation");
                 if path && element.name == b"numberOfSamples" {
-                    if fields.number_of_samples.is_some() {
+                    if fields.number_of_samples_seen {
                         return Err(SafePreflightError::InvalidXml(
                             "duplicate numberOfSamples".into(),
                         ));
                     }
+                    fields.number_of_samples_seen = true;
                     fields.number_of_samples = Some(XmlTextValue {
                         value: parse_xml_u64(&element.text)?,
                         content: ByteSpan {
@@ -529,15 +560,27 @@ fn inspect_empty(
 ) -> Result<(), SafePreflightError> {
     let event_name = event.name();
     let name = local_name(event_name.as_ref());
-    if path_is(stack, b"product/imageAnnotation/imageInformation")
-        && name == b"sliceList"
-        && event.attributes().any(|attribute| {
-            attribute.is_ok_and(|attribute| {
-                attribute.key.as_ref() == b"count" && attribute.value.as_ref() == b"0"
-            })
+    let attributes = event
+        .attributes()
+        .map(|attribute| {
+            attribute.map_err(|error| SafePreflightError::InvalidXml(error.to_string()))
         })
+        .collect::<Result<Vec<_>, _>>()?;
+    if path_is(stack, b"product/imageAnnotation/imageInformation")
+        && event_name.as_ref() == b"sliceList"
+        && attributes.len() == 1
+        && attributes[0].key.as_ref() == b"count"
+        && attributes[0].value.as_ref() == b"0"
     {
         fields.empty_slice_lists.push(ByteSpan { start, end });
+    }
+    if path_is(stack, b"product/imageAnnotation/imageInformation") && name == b"numberOfSamples" {
+        if fields.number_of_samples_seen {
+            return Err(SafePreflightError::InvalidXml(
+                "duplicate numberOfSamples".into(),
+            ));
+        }
+        fields.number_of_samples_seen = true;
     }
     if path_is(stack, b"product/swathTiming") && name == b"samplesPerBurst" {
         if fields.samples_per_burst_seen {
@@ -676,7 +719,15 @@ fn discover_swaths(
     for path in annotation_entries {
         let canonical = fs::canonicalize(&path)?;
         ensure_within(&canonical, &root)?;
-        if path.extension().and_then(|extension| extension.to_str()) != Some("xml") {
+        if !canonical.is_file() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if extension != "xml" {
             continue;
         }
         let stem = path
@@ -689,6 +740,13 @@ fn discover_swaths(
         if xmls.insert(stem.clone(), path).is_some() {
             return Err(SafePreflightError::InvalidLayout(format!(
                 "duplicate canonical annotation stem: {stem}"
+            )));
+        }
+    }
+    for stem in xmls.keys() {
+        if !tiffs.contains_key(stem) {
+            return Err(SafePreflightError::InvalidLayout(format!(
+                "orphan annotation XML without matching measurement TIFF: {stem}"
             )));
         }
     }
@@ -837,10 +895,15 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), SafePreflightError> {
     ))
 }
 
+struct StagedPatch {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
 fn preflight_swath(
     swath: &SwathInput,
     mode: SafePreflightMode,
-) -> Result<SafeSwathPreflightReport, SafePreflightError> {
+) -> Result<(SafeSwathPreflightReport, Option<StagedPatch>), SafePreflightError> {
     let bytes = read_bounded_xml(&swath.xml_path)?;
     let fields = parse_xml(&bytes)?;
     let samples_per_burst = fields.samples_per_burst;
@@ -887,6 +950,7 @@ fn preflight_swath(
     let patch = mode == SafePreflightMode::InspectAndPatch && samples_match;
     let number_patched = patch && width_mismatch;
     let slice_patched = patch && empty_slice;
+    let mut staged_patch = None;
     if patch && (width_mismatch || empty_slice) {
         let mut replacements = Vec::new();
         if width_mismatch {
@@ -924,26 +988,28 @@ fn preflight_swath(
                 "patched XML failed semantic re-parse".into(),
             ));
         }
-        atomic_replace(&swath.xml_path, &patched)?;
+        staged_patch = Some(StagedPatch {
+            path: swath.xml_path.clone(),
+            bytes: patched,
+        });
     }
-    Ok(SafeSwathPreflightReport {
-        swath_stem: swath.stem.clone(),
-        tiff_rel_path: swath.tiff_rel_path.clone(),
-        xml_rel_path: swath.xml_rel_path.clone(),
-        tiff_image_width: swath.width,
-        tiff_image_length: swath.height,
-        xml_number_of_samples: if number_patched {
-            Some(swath.width)
-        } else {
-            number
+    Ok((
+        SafeSwathPreflightReport {
+            swath_stem: swath.stem.clone(),
+            tiff_rel_path: swath.tiff_rel_path.clone(),
+            xml_rel_path: swath.xml_rel_path.clone(),
+            tiff_image_width: swath.width,
+            tiff_image_length: swath.height,
+            xml_number_of_samples: number,
+            xml_samples_per_burst: samples_per_burst,
+            width_aligned: number == Some(swath.width) || number_patched,
+            number_of_samples_patched: number_patched,
+            slice_list_self_closing_detected: empty_slice,
+            slice_list_patched: slice_patched,
+            issues,
         },
-        xml_samples_per_burst: samples_per_burst,
-        width_aligned: number == Some(swath.width) || number_patched,
-        number_of_samples_patched: number_patched,
-        slice_list_self_closing_detected: empty_slice,
-        slice_list_patched: slice_patched,
-        issues,
-    })
+        staged_patch,
+    ))
 }
 
 /// Validate a SAFE directory and optionally apply the two narrowly scoped XML
@@ -965,9 +1031,9 @@ pub fn validate_or_patch_safe_dir(
     let mut gamma = ProcessorStatus::Ready;
     let mut gmtsar = ProcessorStatus::Ready;
     let mut issues = Vec::new();
-    let mut patched_file_count = 0;
+    let mut staged_patches = Vec::new();
     for swath in swaths {
-        let report = preflight_swath(&swath, mode)?;
+        let (report, staged_patch) = preflight_swath(&swath, mode)?;
         let blocked = report
             .issues
             .iter()
@@ -992,13 +1058,33 @@ pub fn validate_or_patch_safe_dir(
                 gmtsar = worst(gmtsar, ProcessorStatus::Patchable);
             }
         }
-        if report.number_of_samples_patched || report.slice_list_patched {
-            patched_file_count += 1;
+        if let Some(staged_patch) = staged_patch {
+            staged_patches.push(staged_patch);
         }
         issues.extend(report.issues.iter().cloned());
         reports.push(report);
     }
     let overall_ok = issues.iter().all(|issue| issue.severity != "error");
+    let mut patched_file_count = 0;
+    if mode == SafePreflightMode::InspectAndPatch && overall_ok {
+        // Every swath and every candidate buffer has been validated above.
+        // A blocked product must never partially rewrite otherwise-good swaths.
+        for staged_patch in staged_patches {
+            atomic_replace(&staged_patch.path, &staged_patch.bytes)?;
+            patched_file_count += 1;
+        }
+        for report in &mut reports {
+            if report.number_of_samples_patched {
+                report.xml_number_of_samples = Some(report.tiff_image_width);
+            }
+        }
+    } else {
+        for report in &mut reports {
+            report.number_of_samples_patched = false;
+            report.slice_list_patched = false;
+            report.width_aligned = report.xml_number_of_samples == Some(report.tiff_image_width);
+        }
+    }
     Ok(SafePreflightReport {
         safe_dir: root.to_string_lossy().into_owned(),
         mode,

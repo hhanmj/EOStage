@@ -600,4 +600,196 @@ fn serialized_contract_uses_frozen_snake_case_mode_and_status_values() {
     assert_eq!(value["swaths"][0]["xml_rel_path"], "annotation/iw1.xml");
 }
 
+#[test]
+fn bom_preserved_with_byte_accurate_indented_slice_patch() {
+    let scratch = Scratch::new();
+    let safe = scratch.safe("bom-slice");
+    let original = xml("21351", "21351", "    <sliceList count=\"0\"/>");
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(&original);
+    add_swath(
+        &safe,
+        "iw1",
+        &tiff(TiffVariant::ClassicLe, 21351, 100),
+        &with_bom,
+    );
+    let report = validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch).unwrap();
+    assert_eq!(report.patched_file_count, 1);
+    assert!(report.swaths[0].slice_list_patched);
+    let expected = String::from_utf8(with_bom).unwrap().replace(
+        "    <sliceList count=\"0\"/>",
+        "    <sliceList count=\"0\"></sliceList>",
+    );
+    assert_eq!(
+        fs::read_to_string(safe.join("annotation/iw1.xml")).unwrap(),
+        expected
+    );
+    let second = validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch).unwrap();
+    assert_eq!(second.patched_file_count, 0);
+    assert!(!second.swaths[0].slice_list_self_closing_detected);
+}
+
+#[test]
+fn bom_preserved_with_byte_accurate_number_of_samples_patch() {
+    let scratch = Scratch::new();
+    let safe = scratch.safe("bom-number");
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(&xml("21350", "21351", ""));
+    add_swath(
+        &safe,
+        "iw1",
+        &tiff(TiffVariant::ClassicLe, 21351, 100),
+        &with_bom,
+    );
+    let report = validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch).unwrap();
+    assert_eq!(report.patched_file_count, 1);
+    let output = fs::read(safe.join("annotation/iw1.xml")).unwrap();
+    assert!(output.starts_with(b"\xEF\xBB\xBF<?xml"));
+    let expected = String::from_utf8(with_bom)
+        .unwrap()
+        .replacen(">21350<", ">21351<", 1);
+    assert_eq!(String::from_utf8(output).unwrap(), expected);
+    assert_eq!(
+        validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch)
+            .unwrap()
+            .patched_file_count,
+        0
+    );
+}
+
+#[test]
+fn orphan_annotation_xml_in_partial_three_swath_safe_is_rejected_without_writes() {
+    let scratch = Scratch::new();
+    let safe = scratch.safe("partial-three-swath");
+    let tiff_bytes = tiff(TiffVariant::ClassicLe, 21351, 100);
+    for stem in ["iw1", "iw2", "iw3"] {
+        fs::write(
+            safe.join("annotation").join(format!("{stem}.xml")),
+            xml("21350", "21351", ""),
+        )
+        .unwrap();
+    }
+    fs::write(safe.join("measurement/iw1.tiff"), &tiff_bytes).unwrap();
+    let before = snapshot(&safe);
+    let error = validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch).unwrap_err();
+    assert_eq!(error.code(), "SAFE_PREFLIGHT_INVALID_LAYOUT");
+    assert!(error.to_string().contains("orphan annotation XML"));
+    assert_eq!(snapshot(&safe), before);
+}
+
+#[test]
+fn uppercase_xml_extension_is_paired_and_xml_named_directories_are_ignored() {
+    let scratch = Scratch::new();
+    let safe = scratch.safe("uppercase-xml");
+    fs::write(
+        safe.join("measurement/iw1.TIFF"),
+        tiff(TiffVariant::ClassicLe, 21351, 100),
+    )
+    .unwrap();
+    fs::write(safe.join("annotation/iw1.XML"), xml("21350", "21351", "")).unwrap();
+    fs::create_dir(safe.join("annotation/not-a-file.XML")).unwrap();
+    let report = validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch).unwrap();
+    assert_eq!(report.patched_file_count, 1);
+    assert!(fs::read_to_string(safe.join("annotation/iw1.XML"))
+        .unwrap()
+        .contains("<numberOfSamples>21351</numberOfSamples>"));
+}
+
+#[test]
+fn blocked_later_swath_prevents_all_earlier_patch_writes() {
+    let scratch = Scratch::new();
+    let safe = scratch.safe("blocked-later-swath");
+    add_swath(
+        &safe,
+        "aaa-iw1",
+        &tiff(TiffVariant::ClassicLe, 21351, 100),
+        &xml("21350", "21351", ""),
+    );
+    add_swath(
+        &safe,
+        "zzz-iw2",
+        &tiff(TiffVariant::ClassicLe, 25000, 100),
+        &xml("24999", "24998", ""),
+    );
+    let before = snapshot(&safe);
+    let report = validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch).unwrap();
+    assert!(!report.overall_ok);
+    assert_eq!(report.patched_file_count, 0);
+    assert_eq!(report.processors.isce2, ProcessorStatus::Blocked);
+    assert_eq!(report.processors.gamma, ProcessorStatus::Blocked);
+    assert_eq!(report.processors.gmtsar, ProcessorStatus::Blocked);
+    assert!(!report.swaths[0].number_of_samples_patched);
+    assert!(!report.swaths[0].width_aligned);
+    assert_eq!(snapshot(&safe), before);
+}
+
+#[test]
+fn malformed_prefixed_or_repeated_numeric_xml_is_rejected_without_writes() {
+    let cases = [
+        String::from_utf8(xml(
+            "21351",
+            "21351",
+            "<sliceList count=\"0\" broken=\"x\"/>",
+        ))
+        .unwrap()
+        .replace("broken=\"x\"", "broken=\""),
+        String::from_utf8(xml(
+            "21351",
+            "21351",
+            "<s1:sliceList xmlns:s1=\"urn:test\" count=\"0\"/>",
+        ))
+        .unwrap(),
+        String::from_utf8(xml("21351", "21351", ""))
+            .unwrap()
+            .replace(
+                "<numberOfSamples>21351</numberOfSamples>",
+                "<numberOfSamples/><numberOfSamples>21351</numberOfSamples>",
+            ),
+        String::from_utf8(xml("&#50;1351", "21351", "")).unwrap(),
+        String::from_utf8(xml("21351", "&#50;1351", "")).unwrap(),
+    ];
+    for (index, annotation) in cases.into_iter().enumerate() {
+        let scratch = Scratch::new();
+        let safe = scratch.safe(&format!("bad-xml-{index}"));
+        add_swath(
+            &safe,
+            "iw1",
+            &tiff(TiffVariant::ClassicLe, 21351, 100),
+            annotation.as_bytes(),
+        );
+        let before = snapshot(&safe);
+        let result = validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch);
+        if index == 1 {
+            // Unknown to this patcher's frozen contract: preserve prefixed
+            // elements untouched rather than silently stripping the prefix.
+            let report = result.unwrap();
+            assert!(!report.swaths[0].slice_list_self_closing_detected);
+            assert_eq!(snapshot(&safe), before);
+        } else {
+            assert_eq!(result.unwrap_err().code(), "SAFE_PREFLIGHT_INVALID_XML");
+            assert_eq!(snapshot(&safe), before);
+        }
+    }
+}
+
+#[test]
+fn tiff_header_overlap_and_classic_long8_are_rejected() {
+    let mut overlap = tiff(TiffVariant::ClassicLe, 21351, 100);
+    let offset_position = 8 + 2 + 2 * 12 + 8;
+    overlap[offset_position..offset_position + 4].copy_from_slice(&0_u32.to_le_bytes());
+    let mut long8 = tiff(TiffVariant::ClassicLe, 21351, 100);
+    let width_type = 8 + 2 + 2;
+    long8[width_type..width_type + 2].copy_from_slice(&16_u16.to_le_bytes());
+    for bytes in [overlap, long8] {
+        let scratch = Scratch::new();
+        let safe = scratch.safe("bad-tiff-range-or-type");
+        add_swath(&safe, "iw1", &bytes, &xml("21350", "21351", ""));
+        let before = snapshot(&safe);
+        let error =
+            validate_or_patch_safe_dir(&safe, SafePreflightMode::InspectAndPatch).unwrap_err();
+        assert_eq!(error.code(), "SAFE_PREFLIGHT_INVALID_TIFF");
+        assert_eq!(snapshot(&safe), before);
+    }
+}
+
 use std::fs::OpenOptions;
