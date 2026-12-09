@@ -62,6 +62,7 @@ import type {
   SearchProgress,
   RowTaskState,
   RowAction,
+  AccountId,
   TypedError,
   ApplicationTask,
 } from "@/shell/api/types";
@@ -318,7 +319,7 @@ export interface ManualWorkbenchProps {
   inlineLoginError?: TypedError | null;
   onCloseInlineLogin?: () => void;
   onSuccessInlineLogin?: () => Promise<void>;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (accountId?: AccountId) => void;
   onOpenCatalog?: (opts?: { geeOnly?: boolean }) => void;
   companionState?: CompanionState;
   onCompanionStateChange?: (next: CompanionState) => void;
@@ -2849,6 +2850,9 @@ export function ManualWorkbench({
       {inlineLoginError && onCloseInlineLogin && onSuccessInlineLogin && onOpenSettings && (
         <InplaceLoginCard
           error={inlineLoginError}
+          fromCompanionDownload={Boolean(
+            (inlineLoginError as TypedError & { companion_setup?: boolean }).companion_setup
+          )}
           onClose={onCloseInlineLogin}
           onSuccess={onSuccessInlineLogin}
           onOpenSettings={onOpenSettings}

@@ -615,6 +615,8 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
           if (window.sessionStorage?.getItem("eostage:companion-credential-notice") === "1") {
             window.sessionStorage?.removeItem("eostage:companion-credential-notice");
             setCompanionNoticeVisible(true);
+          } else if (!companionSetupNotice) {
+            setCompanionNoticeVisible(false);
           }
         } catch {
           // ignore storage errors
@@ -950,7 +952,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       </div>
 
       {!wired && <p role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.statusUnavailable")}</p>}
-      {(companionSetupNotice || companionNoticeVisible || isGacosExpanded) && (
+      {(companionSetupNotice || companionNoticeVisible) && (
         <div
           role="note"
           data-testid="companion-credential-setup-notice"

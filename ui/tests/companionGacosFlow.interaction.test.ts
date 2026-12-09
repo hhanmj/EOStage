@@ -5,6 +5,7 @@ import {
   executeStandaloneGacosRequest,
   extractGacosDatesAndUtcFromScenes,
   mergeGacosDatesText,
+  resolveSelectedSentinel1ScenesForGacos,
 } from "../src/lib/companionGacosFlow";
 
 function makeScene(overrides: Partial<SceneRow> & { scene_id: string }): SceneRow {
@@ -101,4 +102,74 @@ test("executeStandaloneGacosRequest rejects empty dates and never fabricates fro
     studyAreaBbox: { west: 114, south: 30, east: 115, north: 31, crs: "EPSG:4326" },
   });
   assert.equal(resWithOmitted.ok, false);
+});
+
+test("extractGacosDatesAndUtcFromScenes converts non-Z ISO offsets to UTC and handles compact YYYYMMDD / YYYYMMDDTHHMMSS", () => {
+  const scenes: SceneRow[] = [
+    // 2024-05-02 01:30+08:00 -> 2024-05-01 17:30 UTC (crosses midnight!)
+    makeScene({
+      scene_id: "scene-plus8",
+      acquisition_datetime: "2024-05-02T01:30:00+08:00",
+    }),
+    // Space separator + -05:00 -> 2024-05-10 23:00-05:00 -> 2024-05-11 04:00 UTC
+    makeScene({
+      scene_id: "scene-minus5",
+      acquisition_datetime: "2024-05-10 23:00:00-05:00",
+    }),
+    // Compact YYYYMMDDTHHMMSS+0800 -> 20240520T021500+0800 -> 20240519 18:15 UTC
+    makeScene({
+      scene_id: "scene-compact-iso",
+      acquisition_datetime: "20240520T021500+0800",
+    }),
+    // Pure compact YYYYMMDD
+    makeScene({
+      scene_id: "scene-compact-date-only",
+      acquisition_datetime: "20240525",
+    }),
+  ];
+
+  const extracted = extractGacosDatesAndUtcFromScenes(scenes);
+  assert.deepEqual(extracted.dates, ["20240501", "20240511", "20240519", "20240525"]);
+  // Sorted minutes: 04:00 (240), 17:30 (1050), 18:15 (1095) -> median is 17:30 UTC
+  assert.equal(extracted.utcHour, 17);
+  assert.equal(extracted.utcMinute, 30);
+});
+
+test("resolveSelectedSentinel1ScenesForGacos includes off-page checked scenes and respects allMatchingSelected/excludedSceneIds", () => {
+  const page1: SceneRow[] = [
+    makeScene({ scene_id: "s1-p1-a", acquisition_datetime: "2024-05-01T10:00:00Z" }),
+    makeScene({ scene_id: "s1-p1-b", acquisition_datetime: "2024-05-13T10:00:00Z" }),
+  ];
+  const offPageChecked = new Map<string, SceneRow>([
+    ["s1-p2-c", makeScene({ scene_id: "s1-p2-c", acquisition_datetime: "2024-05-25T10:00:00Z" })],
+  ]);
+
+  // Checked across pages (p1-a + off-page p2-c)
+  const resolvedChecked = resolveSelectedSentinel1ScenesForGacos({
+    scenes: page1,
+    checkedScenesMap: offPageChecked,
+    checkedSceneIds: new Set(["s1-p1-a", "s1-p2-c"]),
+    allMatchingSelected: false,
+    excludedSceneIds: new Set(),
+  });
+  const extractedChecked = extractGacosDatesAndUtcFromScenes(
+    resolvedChecked.scenes,
+    resolvedChecked.checkedIds
+  );
+  assert.deepEqual(extractedChecked.dates, ["20240501", "20240525"]);
+  assert.equal(extractedChecked.usedCheckedOnly, true);
+
+  // allMatchingSelected with s1-p1-b excluded
+  const resolvedAll = resolveSelectedSentinel1ScenesForGacos({
+    scenes: page1,
+    checkedScenesMap: offPageChecked,
+    checkedSceneIds: new Set(),
+    allMatchingSelected: true,
+    excludedSceneIds: new Set(["s1-p1-b"]),
+  });
+  const extractedAll = extractGacosDatesAndUtcFromScenes(
+    resolvedAll.scenes,
+    resolvedAll.checkedIds
+  );
+  assert.deepEqual(extractedAll.dates, ["20240501", "20240525"]);
 });

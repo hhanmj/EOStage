@@ -247,6 +247,38 @@ export interface ExtractedGacosScenesInfo {
   sceneCount: number;
 }
 
+function applyUtcOffset(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  sign: string | undefined,
+  offHourStr: string | undefined,
+  offMinStr: string | undefined
+): { date: string; hour: number; minute: number } | null {
+  const offsetSign = sign === "-" ? -1 : 1;
+  const offsetMinutes =
+    sign && offHourStr
+      ? offsetSign * (Number(offHourStr) * 60 + Number(offMinStr || "0"))
+      : 0;
+  const utcMs =
+    Date.UTC(year, month - 1, day, hour, minute, second) - offsetMinutes * 60_000;
+  const dt = new Date(utcMs);
+  if (Number.isNaN(dt.getTime())) return null;
+  const utcCompact =
+    String(dt.getUTCFullYear()).padStart(4, "0") +
+    String(dt.getUTCMonth() + 1).padStart(2, "0") +
+    String(dt.getUTCDate()).padStart(2, "0");
+  if (!isValidCalendarYyyymmdd(utcCompact)) return null;
+  return {
+    date: utcCompact,
+    hour: dt.getUTCHours(),
+    minute: dt.getUTCMinutes(),
+  };
+}
+
 function parseUtcDateAndTimeFromScene(scene: SceneRow): {
   date: string | null;
   hour: number | null;
@@ -270,44 +302,60 @@ function parseUtcDateAndTimeFromScene(scene: SceneRow): {
     const trimmed = raw.trim();
     if (!trimmed) continue;
 
+    // 1. Compact ISO timestamp: YYYYMMDDTHHMMSS(Z|[+-]HH:?MM)?
+    const compactIsoMatch = trimmed.match(
+      /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):?(\d{2})?)?$/i
+    );
+    if (compactIsoMatch) {
+      const y = Number(compactIsoMatch[1]);
+      const mo = Number(compactIsoMatch[2]);
+      const da = Number(compactIsoMatch[3]);
+      const h = Number(compactIsoMatch[4]);
+      const mi = Number(compactIsoMatch[5]);
+      const se = Number(compactIsoMatch[6]);
+      if (isValidCalendarYyyymmdd(`${compactIsoMatch[1]}${compactIsoMatch[2]}${compactIsoMatch[3]}`) && h <= 23 && mi <= 59 && se <= 59) {
+        const resolved = applyUtcOffset(y, mo, da, h, mi, se, compactIsoMatch[7], compactIsoMatch[8], compactIsoMatch[9]);
+        if (resolved) {
+          date = resolved.date;
+          hour = resolved.hour;
+          minute = resolved.minute;
+          break;
+        }
+      }
+    }
+
+    // 2. Extended ISO timestamp: YYYY-MM-DD([T ]HH:MM(:SS(.sss)?)?(Z|[+-]HH(:?MM)?)?)?
     const isoTimeMatch = trimmed.match(
-      /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/i
+      /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|([+-])(\d{2}):?(\d{2})?)?)?$/i
     );
     if (isoTimeMatch) {
       const compact = `${isoTimeMatch[1]}${isoTimeMatch[2]}${isoTimeMatch[3]}`;
       if (isValidCalendarYyyymmdd(compact)) {
-        date = compact;
         if (isoTimeMatch[4] !== undefined && isoTimeMatch[5] !== undefined) {
-          // If there is an explicit timezone offset other than Z, normalize to UTC
-          if (/[+-]\d{2}:?\d{2}$/.test(trimmed)) {
-            const parsed = new Date(trimmed);
-            if (!Number.isNaN(parsed.getTime())) {
-              const utcY = String(parsed.getUTCFullYear()).padStart(4, "0");
-              const utcM = String(parsed.getUTCMonth() + 1).padStart(2, "0");
-              const utcD = String(parsed.getUTCDate()).padStart(2, "0");
-              const utcCompact = `${utcY}${utcM}${utcD}`;
-              if (isValidCalendarYyyymmdd(utcCompact)) {
-                date = utcCompact;
-                hour = parsed.getUTCHours();
-                minute = parsed.getUTCMinutes();
-              }
-            }
-          } else {
-            const h = Number(isoTimeMatch[4]);
-            const m = Number(isoTimeMatch[5]);
-            if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-              hour = h;
-              minute = m;
+          const y = Number(isoTimeMatch[1]);
+          const mo = Number(isoTimeMatch[2]);
+          const da = Number(isoTimeMatch[3]);
+          const h = Number(isoTimeMatch[4]);
+          const mi = Number(isoTimeMatch[5]);
+          const se = isoTimeMatch[6] !== undefined ? Number(isoTimeMatch[6]) : 0;
+          if (h <= 23 && mi <= 59 && se <= 59) {
+            const resolved = applyUtcOffset(y, mo, da, h, mi, se, isoTimeMatch[7], isoTimeMatch[8], isoTimeMatch[9]);
+            if (resolved) {
+              date = resolved.date;
+              hour = resolved.hour;
+              minute = resolved.minute;
+              break;
             }
           }
         }
+        date = compact;
         break;
       }
     }
 
-    const compactDateOnly = normalizeCompactGacosDate(trimmed.slice(0, 10));
-    if (compactDateOnly) {
-      date = compactDateOnly;
+    // 3. Pure 8-digit compact date: YYYYMMDD
+    if (/^\d{8}$/.test(trimmed) && isValidCalendarYyyymmdd(trimmed)) {
+      date = trimmed;
       break;
     }
   }
@@ -392,6 +440,56 @@ export function extractGacosDatesAndUtcFromScenes(
     utcMinute,
     usedCheckedOnly,
     sceneCount: targetScenes.length,
+  };
+}
+
+/**
+ * 结合当前页、跨页勾选缓存（checkedScenesMap）以及全选排除状态（allMatchingSelected / excludedSceneIds），
+ * 构造用于 GACOS 导入的真实候选景列表与优先勾选 ID 列表。
+ */
+export function resolveSelectedSentinel1ScenesForGacos(params: {
+  scenes: readonly SceneRow[];
+  checkedScenesMap?: ReadonlyMap<string, SceneRow> | null;
+  checkedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+  allMatchingSelected?: boolean;
+  excludedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+}): { scenes: SceneRow[]; checkedIds: string[] | null } {
+  const dedup = new Map<string, SceneRow>();
+  for (const s of params.scenes) {
+    dedup.set(s.scene_id, s);
+  }
+  if (params.checkedScenesMap) {
+    for (const s of params.checkedScenesMap.values()) {
+      if (!dedup.has(s.scene_id)) {
+        dedup.set(s.scene_id, s);
+      }
+    }
+  }
+  const allScenes = Array.from(dedup.values());
+
+  if (params.allMatchingSelected) {
+    const excludedSet =
+      params.excludedSceneIds instanceof Set
+        ? params.excludedSceneIds
+        : Array.isArray(params.excludedSceneIds)
+          ? new Set(params.excludedSceneIds)
+          : new Set<string>();
+    const activeMatching = allScenes.filter((s) => !excludedSet.has(s.scene_id));
+    return {
+      scenes: activeMatching,
+      checkedIds: null,
+    };
+  }
+
+  const checkedList =
+    params.checkedSceneIds instanceof Set
+      ? Array.from(params.checkedSceneIds)
+      : Array.isArray(params.checkedSceneIds)
+        ? [...params.checkedSceneIds]
+        : [];
+  return {
+    scenes: allScenes,
+    checkedIds: checkedList.length > 0 ? checkedList : null,
   };
 }
 

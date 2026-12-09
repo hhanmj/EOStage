@@ -314,3 +314,49 @@ for (const entry of expectedNotices) {
     assert.ok(settingsNotice.textContent?.includes(entry.snippet));
   });
 }
+
+test("5. Negative & one-shot scoping: normal non-companion login and normal Settings -> Accounts visits never show companion notice", () => {
+  // 1) Normal non-companion InplaceLoginCard (even for earthdata or gacos without companion flag)
+  const normalErr: TypedError = {
+    code: "AUTH_REQUIRED",
+    message_zh: "请先登录 Earthdata",
+    retryable: false,
+    needs_account: "earthdata",
+    needs_user_confirmation: false,
+  };
+  const openedSettingsFor: Array<string | undefined> = [];
+  const normalCard = renderInLocale(
+    "zh-CN",
+    <InplaceLoginCard
+      error={normalErr}
+      onClose={() => {}}
+      onOpenSettings={(acc) => openedSettingsFor.push(acc)}
+    />
+  );
+  assert.strictEqual(normalCard.queryByTestId("companion-credential-no-auto-download-notice"), null);
+  fireEvent.click(normalCard.getByRole("button", { name: "前往账号设置" }));
+  assert.deepEqual(openedSettingsFor, ["earthdata"]);
+  cleanup();
+
+  // 2) Normal Settings -> Accounts visit (even after expanding GACOS card) must NOT show companion notice
+  const fixture = createAccountSettingsFixture();
+  registerTestDesktopShellBridge(fixture.bridge);
+  const normalSettings = renderInLocale("zh-CN", <AccountsSettingsTab />);
+  assert.strictEqual(normalSettings.queryByTestId("companion-credential-setup-notice"), null);
+  const gacosCard = normalSettings.container.querySelector("#account-card-gacos") as HTMLElement;
+  assert.ok(gacosCard);
+  fireEvent.click(gacosCard.querySelector("button") as HTMLButtonElement);
+  assert.strictEqual(normalSettings.queryByTestId("companion-credential-setup-notice"), null);
+  cleanup();
+
+  // 3) One-shot sessionStorage flag shows notice once and clears on subsequent non-companion focus event
+  window.sessionStorage.setItem("eostage:companion-credential-notice", "1");
+  const companionSettings = renderInLocale("zh-CN", <AccountsSettingsTab />);
+  assert.ok(companionSettings.getByTestId("companion-credential-setup-notice"));
+  assert.strictEqual(window.sessionStorage.getItem("eostage:companion-credential-notice"), null);
+  fireEvent(
+    window,
+    new window.CustomEvent("eostage:focus-account-card", { detail: { accountId: "cdse" } })
+  );
+  assert.strictEqual(companionSettings.queryByTestId("companion-credential-setup-notice"), null);
+});

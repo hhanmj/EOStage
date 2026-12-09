@@ -17,6 +17,7 @@ export interface InplaceLoginCardProps {
   onClose: () => void;
   onSuccess?: () => Promise<void> | void;
   onOpenSettings?: (accountId?: AccountId) => void;
+  fromCompanionDownload?: boolean;
 }
 
 const ACCOUNT_DISPLAY_NAMES: Record<string, string> = {
@@ -34,6 +35,7 @@ export function InplaceLoginCard({
   onClose,
   onSuccess,
   onOpenSettings,
+  fromCompanionDownload,
 }: InplaceLoginCardProps) {
   const { t } = useI18n();
   const [loggingIn, setLoggingIn] = useState(false);
@@ -43,6 +45,9 @@ export function InplaceLoginCard({
   const accountId = error.needs_account || "earthdata";
   const accountName = ACCOUNT_DISPLAY_NAMES[accountId] || t("accounts.loginCard.fallbackAccount");
   const isFixture = isFixtureBackend();
+  const showCompanionNotice = Boolean(
+    fromCompanionDownload ?? (error as { companion_setup?: boolean }).companion_setup
+  );
 
   const handleSimulateOrDoLogin = async () => {
     // 生产环境未接入直接就地登录时，引导前往账号设置真实配置，绝不假装成功
@@ -121,9 +126,7 @@ export function InplaceLoginCard({
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
                 <span>{t(INPLACE_LOGIN_RETRYING_TEXT_KEY)}</span>
               </div>
-            ) : !isFixture ||
-              (error as { companion_setup?: boolean }).companion_setup === true ||
-              accountId === "gacos" ? (
+            ) : showCompanionNotice ? (
               <div
                 data-testid="companion-credential-no-auto-download-notice"
                 className="flex items-start gap-2 text-sp-text-secondary"

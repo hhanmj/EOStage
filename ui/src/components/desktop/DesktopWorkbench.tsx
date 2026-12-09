@@ -194,6 +194,7 @@ import {
   extractGacosDatesAndUtcFromScenes,
   mergeGacosDatesText,
   parseGacosManualDatesList,
+  resolveSelectedSentinel1ScenesForGacos,
   splitGacosDatesIntoBatches,
   type GacosBatchSubmitState,
 } from "@/lib/companionGacosFlow";
@@ -866,6 +867,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const handleCloseSettings = useCallback(() => {
+    try {
+      window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+    } catch {
+      // ignore storage errors
+    }
     setSettingsOpen(false);
     const fallback = lastNonSettingsRouteRef.current || "agent";
     navigate(fallback);
@@ -1807,16 +1813,45 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     checkedSceneIds: string[];
   } | null>(null);
 
+  const lastWorkingAoiKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (isSentinel1Resource(activeResourceId) && scenes.length > 0) {
+    const nextKey = workingAoi
+      ? `${workingAoi.west},${workingAoi.south},${workingAoi.east},${workingAoi.north}`
+      : "";
+    if (lastWorkingAoiKeyRef.current !== null && lastWorkingAoiKeyRef.current !== nextKey) {
+      setLastSentinel1Snapshot(null);
+    }
+    lastWorkingAoiKeyRef.current = nextKey;
+  }, [workingAoi]);
+
+  useEffect(() => {
+    if (!isSentinel1Resource(activeResourceId)) return;
+    if (scenes.length > 0) {
+      const resolved = resolveSelectedSentinel1ScenesForGacos({
+        scenes,
+        checkedScenesMap: checkedScenesRef.current,
+        checkedSceneIds,
+        allMatchingSelected,
+        excludedSceneIds,
+      });
       setLastSentinel1Snapshot({
         resourceId: activeResourceId,
         isBurst: activeResourceId === "science.sentinel-1.slc-burst.v1",
-        scenes,
-        checkedSceneIds: Array.from(checkedSceneIds),
+        scenes: resolved.scenes,
+        checkedSceneIds: resolved.checkedIds ?? [],
       });
+    } else if (!sourceViewLoading && (!searchProgress || searchProgress.terminal)) {
+      setLastSentinel1Snapshot(null);
     }
-  }, [activeResourceId, scenes, checkedSceneIds]);
+  }, [
+    activeResourceId,
+    scenes,
+    checkedSceneIds,
+    allMatchingSelected,
+    excludedSceneIds,
+    sourceViewLoading,
+    searchProgress,
+  ]);
 
   const gacosSentinel1Extracted = useMemo(() => {
     if (!lastSentinel1Snapshot || lastSentinel1Snapshot.scenes.length === 0) {
@@ -2425,6 +2460,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     }
     beginResultTransition(preserveDownloadConfirmation);
+    setLastSentinel1Snapshot(null);
     setSourceViewLoading(false);
     setCancellingSearch(false);
     sourceViewsRef.current = [];
@@ -7283,6 +7319,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             };
           }
         } else if (isCurrentRequest()) {
+          const isMissingGacosEmail =
+            gacosOutcome.error.includes("GACOS 接收邮箱") ||
+            gacosOutcome.error.includes("GACOS_EMAIL_NOT_CONFIGURED");
+          if (isMissingGacosEmail) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setInlineLoginError({
+              code: "GACOS_EMAIL_NOT_CONFIGURED",
+              message_zh: gacosOutcome.error,
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: "gacos",
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+          }
           setTaskWarning(`主影像下载已创建；GACOS 配套申请未完成：${gacosOutcome.error}`);
         }
       }
@@ -7374,7 +7428,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           && current?.batch_id === batchId && current.revision === revision) {
           setDownloadDrawerOpen(false);
           setPendingRetryAction({ batchId, revision, itemIds: [...itemIds], excludedItemIds: excludedItemIds ? [...excludedItemIds] : undefined, selectionDigest, admissibleCount, outputRoot, concurrency, layout, includePreciseOrbit, includeGacos, scope, generation });
-          setInlineLoginError(typedErr);
+          const isCompanionTriggered = Boolean(includePreciseOrbit || includeGacos);
+          if (isCompanionTriggered) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+          }
+          setInlineLoginError(
+            isCompanionTriggered
+              ? ({ ...typedErr, companion_setup: true } as TypedError & { companion_setup?: boolean })
+              : typedErr
+          );
         }
       } else {
         const resolvedObj =
@@ -11340,12 +11406,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           targetScenes.slice(0, 100),
           targetScenes.slice(0, 100).map((s) => s.scene_id),
           sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks
-        ).catch((e) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }));
+        ).catch((e) => ({
+          ok: false as const,
+          error: e instanceof Error ? e.message : (e as { message_zh?: string })?.message_zh || String(e),
+          code: (e as { code?: string })?.code ?? null,
+          needs_account: (e as { needs_account?: AccountId })?.needs_account,
+        }));
         if (orbitRes && orbitRes.ok) {
           notes.push(`精密轨道 (${targetScenes.length} 景)`);
         } else {
-          const orbitTypedErr = orbitRes as unknown as TypedError | undefined;
-          if (orbitTypedErr?.needs_account) {
+          const orbitErrObj = orbitRes as unknown as {
+            needs_account?: AccountId;
+            code?: string | null;
+            error?: string;
+          } | undefined;
+          const inferredAccount =
+            orbitErrObj?.needs_account ??
+            resolveAccountActionFromError(
+              { code: orbitErrObj?.code, message: orbitErrObj?.error },
+              currentResId
+            ).actionAccountId;
+          if (inferredAccount) {
             try {
               window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
             } catch {
@@ -11353,12 +11434,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             setDownloadDrawerOpen(false);
             setInlineLoginError({
-              ...orbitTypedErr,
+              code: orbitErrObj?.code || "AUTH_REQUIRED",
+              message_zh: orbitErrObj?.error || "请先配置数据服务账号凭据",
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: inferredAccount,
               companion_setup: true,
-            } as TypedError);
+            } as TypedError & { companion_setup?: boolean });
             return;
           }
-          errors.push(`精密轨道：${(orbitRes as any)?.error || "创建失败"}`);
+          errors.push(`精密轨道：${orbitErrObj?.error || "创建失败"}`);
         }
       }
       if (wantDem) {
@@ -12300,16 +12385,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
               onImportGacosFromSentinel1={handleImportGacosFromSentinel1}
               onJumpToGacos={() => {
-                const allKnownScenes = [
-                  ...scenesRef.current,
-                  ...Array.from(checkedScenesRef.current.values()),
-                ];
-                const dedupScenes = Array.from(
-                  new Map(allKnownScenes.map((s) => [s.scene_id, s])).values()
-                );
+                const resolved = resolveSelectedSentinel1ScenesForGacos({
+                  scenes: scenesRef.current,
+                  checkedScenesMap: checkedScenesRef.current,
+                  checkedSceneIds,
+                  allMatchingSelected,
+                  excludedSceneIds,
+                });
                 const extracted = extractGacosDatesAndUtcFromScenes(
-                  dedupScenes,
-                  checkedSceneIds
+                  resolved.scenes,
+                  resolved.checkedIds
                 );
                 if (extracted.dates.length > 0) {
                   const currentOpts = getWorkbenchToolOptions();
@@ -12364,10 +12449,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
               onCloseInlineLogin={() => {
+                try {
+                  window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                } catch {
+                  // ignore storage errors
+                }
                 setInlineLoginError(null);
                 setPendingRetryAction(null);
               }}
               onSuccessInlineLogin={async () => {
+                try {
+                  window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                } catch {
+                  // ignore storage errors
+                }
                 const retry = pendingRetryAction;
                 setPendingRetryAction(null);
                 setInlineLoginError(null);
@@ -12378,7 +12473,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   await executeDownloadTask(retry);
                 }
               }}
-              onOpenSettings={() => {
+              onOpenSettings={(accountId) => {
+                if (accountId) {
+                  dispatchPendingAccountCardFocus(accountId);
+                }
                 setInlineLoginError(null);
                 setPendingRetryAction(null);
                 setSettingsCategory("auth");
@@ -12633,10 +12731,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onOpenAccountSettings={(accountId) => {
             if (
               downloadConfirmationDraft?.acquisition.frozenParameters?.download_orbit === true ||
-              downloadConfirmationDraft?.acquisition.frozenParameters?.request_gacos === true ||
-              companionStateRef.current.dem ||
-              companionStateRef.current.gacos ||
-              companionStateRef.current.preciseOrbit
+              downloadConfirmationDraft?.acquisition.frozenParameters?.request_gacos === true
             ) {
               try {
                 window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
