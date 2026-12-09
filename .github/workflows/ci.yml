@@ -10,46 +10,70 @@ permissions:
   contents: read
   pull-requests: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
+      rust_needed: ${{ steps.filter.outputs.rust_needed }}
 
     steps:
-      - name: Detect docs-only pull request
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Detect docs-only and frontend-only pull requests
         id: filter
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "rust_needed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           FILES=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')
           if [ -z "$FILES" ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "rust_needed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           DOCS_ONLY=true
+          RUST_NEEDED=false
           while IFS= read -r file; do
             case "$file" in
               docs/fixtures/*|ui/public/skills/*)
                 DOCS_ONLY=false
-                break
+                RUST_NEEDED=true
+                continue
                 ;;
               docs/*|*.md|CITATION.cff|LICENSE|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md)
+                continue
+                ;;
+              ui/*)
+                DOCS_ONLY=false
+                # The distribution license audit reads the npm lockfile. Rust
+                # sources/tests also embed or assert a few TypeScript files.
+                if [ "$file" = "ui/package-lock.json" ] || \
+                   git grep -F -q -e "$file" -- crates src-tauri scripts contracts tests; then
+                  RUST_NEEDED=true
+                fi
                 ;;
               *)
                 DOCS_ONLY=false
-                break
+                RUST_NEEDED=true
                 ;;
             esac
           done <<< "$FILES"
 
           echo "docs_only=$DOCS_ONLY" >> "$GITHUB_OUTPUT"
+          echo "rust_needed=$RUST_NEEDED" >> "$GITHUB_OUTPUT"
 
   hygiene-and-frontend:
     needs: changes
@@ -98,13 +122,28 @@ jobs:
 
   rust-and-licenses:
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    # Keep the established docs-only convention: GitHub treats an if-skipped
+    # pull-request job as a successful required check, without allocating a VM.
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_needed == 'true'
     runs-on: windows-latest
     env:
       HDF5_PLUGIN_PRELOAD: "::"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-rust-ci"
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain*') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD"
+          cache-on-failure: true
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -134,11 +173,20 @@ jobs:
           . .\scripts\initialize_windows_native_build.ps1
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run Rust workspace tests (optional native GIS tests remain ignored without runtime/gis)
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run Rust workspace tests in isolated processes (optional native GIS tests remain ignored without runtime/gis)
         shell: powershell
         run: |
           . .\scripts\initialize_windows_native_build.ps1
-          cargo test --locked --workspace -- --test-threads=1
+          cargo nextest run --locked --workspace --no-fail-fast
+
+      - name: Run Rust documentation tests
+        shell: powershell
+        run: |
+          . .\scripts\initialize_windows_native_build.ps1
+          cargo test --locked --workspace --doc
 
       - name: Audit distribution dependency licenses
         run: python scripts/audit_tauri_host_licenses.py --mode distribution
