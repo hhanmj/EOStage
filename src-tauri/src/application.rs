@@ -424,11 +424,13 @@ fn native_dem_plan(payload: &serde_json::Value) -> Result<serde_json::Value, Str
         .and_then(serde_json::Value::as_str)
         .unwrap_or("EGM2008")
         .to_ascii_uppercase();
-    let target = payload
-        .get("target_vertical_datum")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("WGS84_ELLIPSOID")
-        .to_ascii_uppercase();
+    let options = insar_application_service::resolve_dem_export_options(
+        payload
+            .as_object()
+            .ok_or_else(|| "NATIVE_DEM_INVALID_PAYLOAD: DEM plan payload is invalid".to_owned())?,
+    )
+    .map_err(|reason| format!("NATIVE_DEM_INVALID_PAYLOAD: {reason}"))?;
+    let planned_outputs = insar_application_service::planned_outputs(options, &input, &output_root);
     Ok(serde_json::json!({
         "ok": true,
         "native": true,
@@ -438,7 +440,10 @@ fn native_dem_plan(payload: &serde_json::Value) -> Result<serde_json::Value, Str
             "input_path": input,
             "output_root": output_root,
             "source_vertical_datum": source,
-            "target_vertical_datum": target,
+            "target_vertical_datum": options.target_vertical_datum(&source),
+            "convert_to_wgs84_ellipsoid": options.convert_to_wgs84_ellipsoid,
+            "export_sarscape": options.export_sarscape,
+            "planned_outputs": planned_outputs,
             "execution_owner": "insar-gis",
             "runtime": "product-owned-native-gdal-proj",
         }
@@ -657,19 +662,20 @@ fn native_dem_download_with_progress(
             estimate.width, estimate.height
         ));
     }
-    if payload
-        .get("convert")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-        && payload
-            .get("window_count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1)
-            <= 1
-        && !engine.is_discovered()
-    {
+    let export_options =
+        insar_application_service::resolve_dem_export_options(payload.as_object().ok_or_else(
+            || "NATIVE_DEM_INVALID_PAYLOAD: DEM download payload is invalid".to_owned(),
+        )?)
+        .map_err(|reason| format!("NATIVE_DEM_INVALID_PAYLOAD: {reason}"))?;
+    let window_count = payload
+        .get("window_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    // Conversion or SARscape export needs the product-owned native GIS runtime;
+    // reject before any directory or file is created.
+    if export_options.requires_native_gis() && window_count <= 1 && !engine.is_discovered() {
         return Err(
-            "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或 SARscape 格式"
+            "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或导出 SARscape 格式"
                 .to_owned(),
         );
     }
@@ -915,19 +921,10 @@ fn native_dem_download_with_progress(
         "preparation": preparation,
         "inspection": final_inspection,
     });
-    if payload
-        .get("convert")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-        && payload
-            .get("window_count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1)
-            <= 1
-    {
+    if export_options.requires_native_gis() && window_count <= 1 {
         if !engine.is_discovered() {
             return Err(
-                "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或 SARscape 格式"
+                "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或导出 SARscape 格式"
                     .to_owned(),
             );
         }
@@ -938,11 +935,26 @@ fn native_dem_download_with_progress(
                 "input_path": input,
                 "output_root": output_root,
                 "source_vertical_datum": source_vertical_datum,
-                "output_mode": "sarscape",
+                "convert_to_wgs84_ellipsoid": export_options.convert_to_wgs84_ellipsoid,
+                "export_sarscape": export_options.export_sarscape,
             }),
         )?;
+        // Truthful deliverable list: every file actually written, with its
+        // real byte size (raw GeoTIFF, ellipsoid GeoTIFF and/or SARscape
+        // `_dem` + `.hdr` + `.sml`).
+        let deliverables = insar_application_service::deliverables_from_conversion_result(
+            &serde_json::json!({
+                "conversion": conversion,
+            }),
+            &input,
+        )
+        .map_err(|reason| format!("NATIVE_DEM_INVALID_RASTER: {reason}"))?;
         if let Some(object) = result.as_object_mut() {
             object.insert("conversion".to_owned(), conversion);
+            object.insert(
+                "deliverables".to_owned(),
+                serde_json::to_value(deliverables).expect("DEM deliverables serialize"),
+            );
         }
     }
     Ok(result)
@@ -2739,13 +2751,19 @@ fn native_dem_finalize_windows(
         .unwrap_or(false)
     {
         let source_vertical_datum = native_dem_source_vertical_datum(payload)?;
+        let export_options =
+            insar_application_service::resolve_dem_export_options(payload.as_object().ok_or_else(
+                || "NATIVE_DEM_INVALID_PAYLOAD: DEM finalization payload is invalid".to_owned(),
+            )?)
+            .map_err(|reason| format!("NATIVE_DEM_INVALID_PAYLOAD: {reason}"))?;
         match native_dem_convert(
             engine,
             &serde_json::json!({
                 "input_path": merged_input,
                 "output_root": output_root,
                 "source_vertical_datum": source_vertical_datum,
-                "output_mode": "sarscape",
+                "convert_to_wgs84_ellipsoid": export_options.convert_to_wgs84_ellipsoid,
+                "export_sarscape": export_options.export_sarscape,
             }),
         ) {
             Ok(value) => Some(value),
@@ -3269,48 +3287,52 @@ fn native_dem_convert(
         })?
         .trim()
         .to_ascii_uppercase();
-    let output_mode = payload
-        .get("output_mode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("sarscape")
-        .trim()
-        .to_ascii_lowercase();
-    let stem = native_dem_stem(&input);
-    let ellipsoid_output = output_root.join(format!("{stem}_ellipsoid.tif"));
-    let sarscape_output =
-        (output_mode != "ellipsoid").then(|| output_root.join(format!("{stem}_dem")));
-    prepare_native_task_output_path(&output_root, &ellipsoid_output)?;
-    if let Some(output) = &sarscape_output {
-        prepare_native_task_output_path(&output_root, output)?;
+    let options =
+        insar_application_service::resolve_dem_export_options(payload.as_object().ok_or_else(
+            || "NATIVE_DEM_INVALID_PAYLOAD: DEM conversion payload is invalid".to_owned(),
+        )?)
+        .map_err(|reason| format!("NATIVE_DEM_INVALID_PAYLOAD: {reason}"))?;
+    if !options.requires_native_gis() {
+        return Err(
+            "NATIVE_DEM_INVALID_PAYLOAD: DEM conversion requires an ellipsoid or SARscape output"
+                .to_owned(),
+        );
     }
+    // Validate before creating directories or writing files.
     if !input.is_absolute() || !input.is_file() {
         return Err("NATIVE_DEM_INVALID_PAYLOAD: DEM conversion input is invalid".to_owned());
     }
+    let stem = native_dem_stem(&input);
+    let ellipsoid_output = options
+        .convert_to_wgs84_ellipsoid
+        .then(|| output_root.join(format!("{stem}_ellipsoid.tif")));
+    let sarscape_output = options
+        .export_sarscape
+        .then(|| output_root.join(format!("{stem}_dem")));
+    if let Some(output) = ellipsoid_output.as_ref() {
+        prepare_native_task_output_path(&output_root, output)?;
+    }
+    if let Some(output) = sarscape_output.as_ref() {
+        prepare_native_task_output_path(&output_root, output)?;
+    }
+    let vertical_policy = if options.convert_to_wgs84_ellipsoid {
+        insar_gis::DemVerticalPolicy::GridTransform
+    } else {
+        insar_gis::DemVerticalPolicy::Identity
+    };
     engine
         .convert_dem(
             &input,
-            &ellipsoid_output,
+            ellipsoid_output.as_deref(),
             sarscape_output.as_deref(),
             &source,
+            vertical_policy,
         )
         .map_err(|error| format!("{}: {}", error.code().as_str(), error))
 }
 
 fn native_dem_stem(input: &Path) -> String {
-    let raw = input
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("local_dem");
-    let mut stem = raw
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
+    let mut stem = insar_application_service::dem_plan::dem_output_stem(input);
     for suffix in ["_ELLIPSOID", "_DEM"] {
         if stem.to_ascii_uppercase().ends_with(suffix) {
             stem.truncate(stem.len().saturating_sub(suffix.len()));
@@ -5735,6 +5757,284 @@ mod tests {
             state.begin_standalone_dem().is_some(),
             "the slot is free again"
         );
+    }
+    fn build_minimal_geotiff_le(samples_per_pixel: u16, truncate_strip: bool) -> Vec<u8> {
+        // 2x2 Int16 DEM with ModelPixelScaleTag (33550), ModelTiepointTag (33922),
+        // GeoKeyDirectoryTag (34735 -> EPSG:4326), StripOffsets (273), StripByteCounts (279).
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42_u16.to_le_bytes());
+        out.extend_from_slice(&8_u32.to_le_bytes());
+
+        let entry_count = 9_u16;
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        let ifd_end = 8_u32 + 2 + u32::from(entry_count) * 12 + 4;
+        let pixel_scale_off = ifd_end;
+        let tiepoint_off = pixel_scale_off + 24;
+        let geokey_off = tiepoint_off + 48;
+        let geokeys: [u16; 12] = [
+            1, 1, 0, 2, // version=1, rev=1, minor=0, num_keys=2
+            1024, 0, 1, 2, // GTModelTypeGeoKey = Geographic (2)
+            2048, 0, 1, 4326, // GeographicTypeGeoKey = EPSG:4326
+        ];
+        let bps_off = geokey_off + (geokeys.len() as u32) * 2;
+        let bps_extra_bytes = if samples_per_pixel > 2 {
+            u32::from(samples_per_pixel) * 2
+        } else {
+            0
+        };
+        let strip_off = bps_off + bps_extra_bytes;
+        let strip_bytes = 2_u32 * 2 * 2 * u32::from(samples_per_pixel);
+
+        let mut push_entry = |tag: u16, ftype: u16, cnt: u32, val_or_off: [u8; 4]| {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ftype.to_le_bytes());
+            out.extend_from_slice(&cnt.to_le_bytes());
+            out.extend_from_slice(&val_or_off);
+        };
+        let inline_short = |v: u16| -> [u8; 4] {
+            let b = v.to_le_bytes();
+            [b[0], b[1], 0, 0]
+        };
+        let inline_two_shorts = |a: u16, b: u16| -> [u8; 4] {
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            [ab[0], ab[1], bb[0], bb[1]]
+        };
+
+        push_entry(256, 4, 1, 2_u32.to_le_bytes()); // ImageWidth = 2
+        push_entry(257, 4, 1, 2_u32.to_le_bytes()); // ImageLength = 2
+        if samples_per_pixel == 1 {
+            push_entry(258, 3, 1, inline_short(16));
+        } else if samples_per_pixel == 2 {
+            push_entry(258, 3, 2, inline_two_shorts(16, 16));
+        } else {
+            push_entry(258, 3, u32::from(samples_per_pixel), bps_off.to_le_bytes());
+        }
+        push_entry(273, 4, 1, strip_off.to_le_bytes()); // StripOffsets
+        push_entry(277, 3, 1, inline_short(samples_per_pixel)); // SamplesPerPixel
+        push_entry(279, 4, 1, strip_bytes.to_le_bytes()); // StripByteCounts
+        push_entry(33550, 12, 3, pixel_scale_off.to_le_bytes()); // ModelPixelScaleTag
+        push_entry(33922, 12, 6, tiepoint_off.to_le_bytes()); // ModelTiepointTag
+        push_entry(34735, 3, geokeys.len() as u32, geokey_off.to_le_bytes()); // GeoKeyDirectoryTag
+        out.extend_from_slice(&0_u32.to_le_bytes()); // next IFD = 0
+
+        for val in [0.0003_f64, 0.0003, 0.0] {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        for val in [0.0_f64, 0.0, 0.0, 117.0, 32.0, 0.0] {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        for k in geokeys {
+            out.extend_from_slice(&k.to_le_bytes());
+        }
+        if samples_per_pixel > 2 {
+            for _ in 0..samples_per_pixel {
+                out.extend_from_slice(&16_u16.to_le_bytes());
+            }
+        }
+        let actual_strip_len = if truncate_strip {
+            (strip_bytes as usize).saturating_sub(2)
+        } else {
+            strip_bytes as usize
+        };
+        out.extend(std::iter::repeat_n(0x12_u8, actual_strip_len));
+        out
+    }
+
+    #[test]
+    fn native_dem_plan_reports_truthful_metadata_for_every_combination() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-tauri-dem-plan-{}",
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let input = root.join("COP30_EGM2008_plan.tif");
+        fs::write(&input, b"plan-fixture").unwrap();
+
+        for (convert, sarscape) in [(false, false), (true, false), (false, true), (true, true)] {
+            let plan = super::native_dem_plan(&serde_json::json!({
+                "input_path": input,
+                "output_root": root,
+                "source_vertical_datum": "EGM2008",
+                "convert_to_wgs84_ellipsoid": convert,
+                "export_sarscape": sarscape,
+            }))
+            .expect("offline DEM plan");
+            assert_eq!(plan["plan"]["source_vertical_datum"], "EGM2008");
+            assert_eq!(
+                plan["plan"]["target_vertical_datum"],
+                if convert {
+                    "WGS84_ELLIPSOID"
+                } else {
+                    "EGM2008"
+                },
+                "target datum truthfulness for ({convert}, {sarscape})"
+            );
+            assert_eq!(plan["plan"]["convert_to_wgs84_ellipsoid"], convert);
+            assert_eq!(plan["plan"]["export_sarscape"], sarscape);
+            let roles: Vec<&str> = plan["plan"]["planned_outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|output| output["role"].as_str().unwrap())
+                .collect();
+            let mut wanted = vec!["raw_dem"];
+            if convert {
+                wanted.push("ellipsoid_dem");
+            }
+            if sarscape {
+                wanted.push("sarscape_dem");
+                wanted.push("sarscape_hdr");
+                wanted.push("sarscape_sml");
+            }
+            assert_eq!(roles, wanted, "planned outputs for ({convert}, {sarscape})");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_dem_convert_rejects_before_writing_without_native_gis() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-tauri-dem-convert-nogis-{}",
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let input = root.join("COP30_EGM2008_convert.tif");
+        fs::write(&input, b"raw-dem-bytes").unwrap();
+
+        let engine = LazyNativeGisEngine::unavailable();
+        for (convert, sarscape) in [(true, false), (false, true), (true, true)] {
+            let err = super::native_dem_convert(
+                &engine,
+                &serde_json::json!({
+                    "input_path": input,
+                    "output_root": root,
+                    "source_vertical_datum": "EGM2008",
+                    "convert_to_wgs84_ellipsoid": convert,
+                    "export_sarscape": sarscape,
+                }),
+            )
+            .expect_err("conversion without native GIS must fail explicitly");
+            assert!(
+                err.starts_with("GIS_ENGINE_UNAVAILABLE:"),
+                "({convert}, {sarscape}) without native GIS must fail explicitly, got: {err}"
+            );
+        }
+        // Zero side effects before rejection: no deliverable file was written.
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "rejected conversion must not write any deliverable"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_only_download_without_gis_writes_exactly_one_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tiff = build_minimal_geotiff_le(1, false);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback HTTP server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    tiff.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&tiff);
+                let _ = stream.flush();
+            }
+        });
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "insar-tauri-dem-raw-only-{id}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let raw_path = root.join("gem15_dtm_raw.tif");
+
+        let engine = LazyNativeGisEngine::unavailable();
+        let result = super::native_dem_download_with_progress(
+            &engine,
+            None,
+            &serde_json::json!({
+                "output_root": root,
+                "input_path": raw_path,
+                "dataset": "GEM15_DTM",
+                "provider": "GEM15_PUBLIC",
+                "bbox": { "west": 117.25, "south": 31.82, "east": 117.26, "north": 31.83 },
+                "convert_to_wgs84_ellipsoid": false,
+                "export_sarscape": false,
+                "test_gem15_base_url": format!("http://{addr}"),
+            }),
+            &|| false,
+            &mut |_| {},
+        )
+        .expect("raw-only DEM download without native GIS must succeed");
+        handle.join().expect("join loopback server");
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(
+            result["raw_path"].as_str().unwrap(),
+            raw_path.to_str().unwrap(),
+            "raw deliverable path"
+        );
+        let deliverables =
+            insar_application_service::deliverables_from_conversion_result(&result, &raw_path)
+                .expect("raw-only deliverables");
+        assert_eq!(
+            deliverables,
+            vec![insar_application_service::DemDeliverable {
+                role: "raw_dem".to_owned(),
+                path: raw_path.to_string_lossy().to_string(),
+                size_bytes: fs::metadata(&raw_path).unwrap().len(),
+            }]
+        );
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "raw-only download must write exactly the raw GeoTIFF"
+        );
+
+        // A requested conversion is rejected before any directory or file is
+        // created (zero side effects before rejection).
+        let converting = super::native_dem_download_with_progress(
+            &engine,
+            None,
+            &serde_json::json!({
+                "output_root": root,
+                "input_path": root.join("gem15_dtm_converted.tif"),
+                "dataset": "GEM15_DTM",
+                "provider": "GEM15_PUBLIC",
+                "bbox": { "west": 117.25, "south": 31.82, "east": 117.26, "north": 31.83 },
+                "convert_to_wgs84_ellipsoid": true,
+                "export_sarscape": false,
+                "test_gem15_base_url": format!("http://{addr}"),
+            }),
+            &|| false,
+            &mut |_| {},
+        )
+        .expect_err("conversion without native GIS must fail explicitly");
+        assert!(
+            converting.starts_with("GIS_ENGINE_UNAVAILABLE:"),
+            "{converting}"
+        );
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "rejected download must not create any deliverable"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
@@ -15457,79 +15757,6 @@ mod extension_hub_and_component_install_tests {
 
     #[test]
     fn issue55_dem_without_native_gis_enables_online_dems_and_raw_geotiff_passthrough() {
-        let lazy = LazyNativeGisEngine::unavailable();
-        assert!(!lazy.is_discovered());
-        let obs = native_gis_capability_observations(&lazy);
-        let state_root = temp_test_root("issue55-no-gis-cap");
-        let db = state_root.join("tasks.sqlite3");
-        let service = insar_application_service::ApplicationService::new(
-            ApplicationServiceConfig::business_store(db).with_capability_runtime_observations(obs),
-        );
-        // Account-free online DEMs (e.g. COP30) must be Executable without GDAL.
-        for cap in [
-            "capability.dem.cop30.aws-download.v1",
-            "capability.dem.fabdem.download.v1",
-            "capability.dem.gem15-dtm.download.v1",
-        ] {
-            let eff = service
-                .effective_capability(cap)
-                .expect("capability lookup")
-                .expect(cap);
-            assert_eq!(
-                eff.projection.state,
-                insar_core::EffectiveCapabilityState::Executable,
-                "expected Executable for {cap}"
-            );
-        }
-        // Credential-gated online DEMs must pass build/runtime readiness (never BlockedRuntime/BlockedBuild).
-        for cap in [
-            "capability.dem.aster-gdem-v3.download.v1",
-            "capability.dem.aw3d30-ellipsoidal.download.v1",
-            "capability.dem.srtm-gl1-ellipsoidal.download.v1",
-        ] {
-            let eff = service
-                .effective_capability(cap)
-                .expect("capability lookup")
-                .expect(cap);
-            assert!(
-                matches!(
-                    eff.projection.state,
-                    insar_core::EffectiveCapabilityState::Executable
-                        | insar_core::EffectiveCapabilityState::BlockedCredential
-                ),
-                "expected Executable or BlockedCredential for {cap}, got {:?}",
-                eff.projection.state
-            );
-        }
-        // Local DEM import/convert remains BlockedRuntime when Native GIS is absent.
-        let local_eff = service
-            .effective_capability("capability.dem.user-local.convert.v1")
-            .expect("local capability lookup")
-            .expect("dem.user-local.v1");
-        assert!(matches!(
-            local_eff.projection.state,
-            insar_core::EffectiveCapabilityState::BlockedRuntime
-                | insar_core::EffectiveCapabilityState::BlockedBuild
-        ));
-        service.shutdown().unwrap();
-        let _ = std::fs::remove_dir_all(&state_root);
-
-        // Verify ASTER GDEM v3 URL and datum.
-        let aster_sources =
-            native_dem_download_sources("ASTER_GDEM_V3", "EARTHDATA", [110.2, 20.1, 110.5, 20.4])
-                .expect("ASTER GDEM v3 sources");
-        assert_eq!(aster_sources.len(), 1);
-        assert_eq!(aster_sources[0].id, "ASTGTMV003_N20E110_dem");
-        assert_eq!(
-            aster_sources[0].url,
-            "https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/ASTGTM.003/ASTGTMV003_N20E110_dem.tif"
-        );
-        assert_eq!(
-            native_dem_source_vertical_datum(&serde_json::json!({ "dataset": "ASTER_GDEM_V3" }))
-                .unwrap(),
-            "EGM96"
-        );
-
         fn build_minimal_geotiff_le(samples_per_pixel: u16, truncate_strip: bool) -> Vec<u8> {
             // 2x2 Int16 DEM with ModelPixelScaleTag (33550), ModelTiepointTag (33922),
             // GeoKeyDirectoryTag (34735 -> EPSG:4326), StripOffsets (273), StripByteCounts (279).
@@ -15613,6 +15840,79 @@ mod extension_hub_and_component_install_tests {
             out.extend(std::iter::repeat_n(0x12_u8, actual_strip_len));
             out
         }
+
+        let lazy = LazyNativeGisEngine::unavailable();
+        assert!(!lazy.is_discovered());
+        let obs = native_gis_capability_observations(&lazy);
+        let state_root = temp_test_root("issue55-no-gis-cap");
+        let db = state_root.join("tasks.sqlite3");
+        let service = insar_application_service::ApplicationService::new(
+            ApplicationServiceConfig::business_store(db).with_capability_runtime_observations(obs),
+        );
+        // Account-free online DEMs (e.g. COP30) must be Executable without GDAL.
+        for cap in [
+            "capability.dem.cop30.aws-download.v1",
+            "capability.dem.fabdem.download.v1",
+            "capability.dem.gem15-dtm.download.v1",
+        ] {
+            let eff = service
+                .effective_capability(cap)
+                .expect("capability lookup")
+                .expect(cap);
+            assert_eq!(
+                eff.projection.state,
+                insar_core::EffectiveCapabilityState::Executable,
+                "expected Executable for {cap}"
+            );
+        }
+        // Credential-gated online DEMs must pass build/runtime readiness (never BlockedRuntime/BlockedBuild).
+        for cap in [
+            "capability.dem.aster-gdem-v3.download.v1",
+            "capability.dem.aw3d30-ellipsoidal.download.v1",
+            "capability.dem.srtm-gl1-ellipsoidal.download.v1",
+        ] {
+            let eff = service
+                .effective_capability(cap)
+                .expect("capability lookup")
+                .expect(cap);
+            assert!(
+                matches!(
+                    eff.projection.state,
+                    insar_core::EffectiveCapabilityState::Executable
+                        | insar_core::EffectiveCapabilityState::BlockedCredential
+                ),
+                "expected Executable or BlockedCredential for {cap}, got {:?}",
+                eff.projection.state
+            );
+        }
+        // Local DEM import/convert remains BlockedRuntime when Native GIS is absent.
+        let local_eff = service
+            .effective_capability("capability.dem.user-local.convert.v1")
+            .expect("local capability lookup")
+            .expect("dem.user-local.v1");
+        assert!(matches!(
+            local_eff.projection.state,
+            insar_core::EffectiveCapabilityState::BlockedRuntime
+                | insar_core::EffectiveCapabilityState::BlockedBuild
+        ));
+        service.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&state_root);
+
+        // Verify ASTER GDEM v3 URL and datum.
+        let aster_sources =
+            native_dem_download_sources("ASTER_GDEM_V3", "EARTHDATA", [110.2, 20.1, 110.5, 20.4])
+                .expect("ASTER GDEM v3 sources");
+        assert_eq!(aster_sources.len(), 1);
+        assert_eq!(aster_sources[0].id, "ASTGTMV003_N20E110_dem");
+        assert_eq!(
+            aster_sources[0].url,
+            "https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/ASTGTM.003/ASTGTMV003_N20E110_dem.tif"
+        );
+        assert_eq!(
+            native_dem_source_vertical_datum(&serde_json::json!({ "dataset": "ASTER_GDEM_V3" }))
+                .unwrap(),
+            "EGM96"
+        );
 
         fn build_minimal_bigtiff_be() -> Vec<u8> {
             // Minimal valid 2x3 Float32 BigTIFF GeoTIFF in big-endian byte order (EPSG:32610).

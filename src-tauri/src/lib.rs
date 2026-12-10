@@ -1351,12 +1351,24 @@ pub fn native_gis_smoke_payload() -> Result<serde_json::Value, String> {
     let egm2008_output = output_root.join("packaged_egm2008_ellipsoid.tif");
     let egm96_started = std::time::Instant::now();
     let egm96 = engine
-        .convert_dem(&input, &egm96_output, None, "EGM96")
+        .convert_dem(
+            &input,
+            Some(&egm96_output),
+            None,
+            "EGM96",
+            insar_gis::DemVerticalPolicy::GridTransform,
+        )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let egm96_ms = egm96_started.elapsed().as_secs_f64() * 1_000.0;
     let egm2008_started = std::time::Instant::now();
     let egm2008 = engine
-        .convert_dem(&input, &egm2008_output, None, "EGM2008")
+        .convert_dem(
+            &input,
+            Some(&egm2008_output),
+            None,
+            "EGM2008",
+            insar_gis::DemVerticalPolicy::GridTransform,
+        )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let egm2008_ms = egm2008_started.elapsed().as_secs_f64() * 1_000.0;
     // Exercise the user's second conversion action through the same packaged native engine.
@@ -1365,9 +1377,10 @@ pub fn native_gis_smoke_payload() -> Result<serde_json::Value, String> {
     let sarscape = engine
         .convert_dem(
             &egm96_output,
-            &copied_ellipsoid,
+            Some(&copied_ellipsoid),
             Some(&sarscape_output),
             "WGS84_ELLIPSOID",
+            insar_gis::DemVerticalPolicy::GridTransform,
         )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let sarscape_inspection = engine

@@ -1,5 +1,5 @@
 use super::runtime::NativeGisRuntime;
-use super::{NativeGisError, NativeGisErrorCode};
+use super::{DemVerticalPolicy, NativeGisError, NativeGisErrorCode};
 use serde_json::json;
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -727,9 +727,10 @@ pub(crate) fn convert_dem(
     runtime: &NativeGisRuntime,
     grid_path: Option<&Path>,
     input: &Path,
-    ellipsoid_output: &Path,
+    ellipsoid_output: Option<&Path>,
     sarscape_output: Option<&Path>,
     source_model: &str,
+    vertical_policy: DemVerticalPolicy,
 ) -> Result<serde_json::Value, NativeGisError> {
     let metadata = fs::metadata(input)
         .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "DEM 文件不可读"))?;
@@ -739,19 +740,27 @@ pub(crate) fn convert_dem(
             "DEM 文件不可读",
         ));
     }
-    if ellipsoid_output == input || sarscape_output.is_some_and(|path| path == input) {
+    if ellipsoid_output.is_some_and(|path| path == input)
+        || sarscape_output.is_some_and(|path| path == input)
+    {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             "DEM 输出路径不能覆盖输入文件",
         ));
     }
-    if let Some(output) = sarscape_output {
-        if output == ellipsoid_output {
+    if let (Some(ellipsoid), Some(sarscape)) = (ellipsoid_output, sarscape_output) {
+        if ellipsoid == sarscape {
             return Err(error(
                 NativeGisErrorCode::DemInvalidRaster,
                 "DEM 输出路径不能相同",
             ));
         }
+    }
+    if ellipsoid_output.is_none() && sarscape_output.is_none() {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "DEM 转换没有任何输出路径",
+        ));
     }
     let input_c = c_path(
         input,
@@ -778,15 +787,17 @@ pub(crate) fn convert_dem(
         allowed_driver_names[1].as_ptr(),
         std::ptr::null(),
     ];
-    let ellipsoid_part = part_path(ellipsoid_output)?;
+    let ellipsoid_part = ellipsoid_output.map(part_path).transpose()?;
     let sarscape_part = sarscape_output.map(sarscape_part_path).transpose()?;
-    remove_stale_output(&ellipsoid_part)?;
+    if let Some(part) = ellipsoid_part.as_ref() {
+        remove_stale_output(part)?;
+    }
     if let Some(path) = sarscape_part.as_ref() {
         remove_stale_output(path)?;
         remove_stale_output(&sarscape_part_header_path(path)?)?;
         remove_stale_output(&sidecar_path(path, ".sml")?)?;
     }
-    if let Some(parent) = ellipsoid_part.parent() {
+    if let Some(parent) = ellipsoid_part.as_ref().and_then(|part| part.parent()) {
         fs::create_dir_all(parent).map_err(|_| {
             error(
                 NativeGisErrorCode::DemReprojectionFailed,
@@ -983,7 +994,9 @@ pub(crate) fn convert_dem(
             }
             Some((ProjOperationGuard::new(operation, destroy), transform))
         } else {
-            if source_model != "WGS84_ELLIPSOID" {
+            if vertical_policy == DemVerticalPolicy::GridTransform
+                && source_model != "WGS84_ELLIPSOID"
+            {
                 return Err(error(
                     NativeGisErrorCode::VerticalGridMissing,
                     "DEM 垂直基准没有对应的已审查网格",
@@ -1014,26 +1027,30 @@ pub(crate) fn convert_dem(
             // Stage metadata with the raster; never expose a final SML before its data is ready.
             write_sarscape_sml(part, width, height, &transform, nodata, &sml_projection)?;
         }
-        write_raster_output(RasterOutputRequest {
-            runtime,
-            input,
-            width,
-            height,
-            projection: &projection_c,
-            transform: &mut transform,
-            nodata,
-            area_or_point: source_area_or_point.as_deref(),
-            operation: operation.as_ref(),
-            output: &ellipsoid_part,
-            driver_name: "GTiff",
-        })?;
+        if let (Some(part), Some(_output)) = (ellipsoid_part.as_ref(), ellipsoid_output) {
+            write_raster_output(RasterOutputRequest {
+                runtime,
+                input,
+                width,
+                height,
+                projection: &projection_c,
+                transform: &mut transform,
+                nodata,
+                area_or_point: source_area_or_point.as_deref(),
+                operation: operation.as_ref(),
+                output: part,
+                driver_name: "GTiff",
+            })?;
+        }
     }
 
     // Validate the complete staged set before replacing any final output.
     if let Some(part) = sarscape_part.as_ref() {
         validate_sarscape_staged(part)?;
     }
-    finalize_output(&ellipsoid_part, ellipsoid_output)?;
+    if let (Some(part), Some(output)) = (ellipsoid_part.as_ref(), ellipsoid_output) {
+        finalize_output(part, output)?;
+    }
     if let (Some(part), Some(output)) = (sarscape_part.as_ref(), sarscape_output) {
         finalize_output(part, output)?;
         finalize_output(
@@ -1044,13 +1061,24 @@ pub(crate) fn convert_dem(
         // Commit SML last so a newly written sidecar never advertises missing data/header.
         finalize_output(&sidecar_path(part, ".sml")?, &sidecar_path(output, ".sml")?)?;
     }
-    let bytes_written = fs::metadata(ellipsoid_output)
+    let mut bytes_written: u64 = ellipsoid_output
+        .and_then(|path| fs::metadata(path).ok())
         .map(|metadata| metadata.len())
-        .unwrap_or(0)
-        + sarscape_output
-            .and_then(|path| fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        .unwrap_or(0);
+    if let Some(path) = sarscape_output {
+        let size_of = |candidate: &Path| {
+            fs::metadata(candidate)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        };
+        bytes_written = bytes_written.saturating_add(size_of(path));
+        if let Ok(header) = sidecar_path(path, ".hdr") {
+            bytes_written = bytes_written.saturating_add(size_of(&header));
+        }
+        if let Ok(sml) = sidecar_path(path, ".sml") {
+            bytes_written = bytes_written.saturating_add(size_of(&sml));
+        }
+    }
     Ok(json!({
         "ok": true,
         "executed": true,
@@ -4069,9 +4097,10 @@ mod tests {
             &runtime,
             Some(&grid_path),
             &warped,
-            &ellipsoid,
+            Some(&ellipsoid),
             Some(&sarscape),
             "EGM96",
+            DemVerticalPolicy::GridTransform,
         )
         .expect("convert warped GEM-15 EGM96 output to WGS84 ellipsoid and SARscape");
         assert_eq!(convert_meta["executed"], true);

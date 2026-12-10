@@ -253,6 +253,8 @@ fn dem_selection_is_store_owned_and_failed_set_does_not_replace_it() {
             target_vertical_datum: None,
             output_mode: None,
             created_at: "2026-08-11T00:00:02Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .expect("plan authoritative DEM task");
     service
@@ -315,6 +317,8 @@ fn dem_identity_timestamp_is_canonical_for_setter_and_atomic_formal_task() {
                 target_vertical_datum: None,
                 output_mode: None,
                 created_at: input.to_owned(),
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
             })
             .expect("formal DEM plan timestamp");
         let created = service
@@ -376,6 +380,8 @@ fn standalone_bbox_dem_task_does_not_require_workspace_context() {
             convert: true,
             concurrency: 2,
             created_at: "2026-08-11T00:00:00Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .expect("standalone DEM task creation without workspace");
     let task = snapshot
@@ -443,6 +449,8 @@ fn standalone_dem_download_persists_canonical_identity_timestamp() {
                 convert: true,
                 concurrency: 1,
                 created_at: input.to_owned(),
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
             })
             .expect("standalone DEM identity timestamp");
         assert_eq!(
@@ -472,6 +480,8 @@ fn dem_plan_task_completion_and_conversion_use_one_shared_lifecycle() {
             target_vertical_datum: None,
             output_mode: None,
             created_at: "2026-08-11T00:00:00Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .unwrap();
     assert_eq!(plan.task_id, "dem-task-rh1");
@@ -628,6 +638,8 @@ fn direct_handoff_rejects_a_completed_dem_task_with_the_wrong_operation() {
             target_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
             output_mode: Some("sarscape".to_owned()),
             created_at: "2026-08-11T00:00:00Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .unwrap();
     service
@@ -680,6 +692,8 @@ fn local_dem_conversion_is_a_registry_bound_formal_task() {
             target_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
             output_mode: Some("ellipsoid".to_owned()),
             created_at: "2026-08-11T00:03:00Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .unwrap();
     service
@@ -788,6 +802,8 @@ fn standalone_dem_creation_fails_closed_on_corrupt_network_settings() {
             convert: true,
             concurrency: 1,
             created_at: "2026-08-11T00:00:00Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .expect_err(
             "corrupt network-settings.json must fail closed rather than silently falling back",
@@ -813,6 +829,8 @@ fn standalone_dem_creation_fails_closed_on_corrupt_network_settings() {
             convert: true,
             concurrency: 1,
             created_at: "2026-08-11T00:00:00Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .expect_err("standalone DEM AOI creation must also fail closed on corrupt settings");
     assert_eq!(aoi_err.code(), "V3_APPLICATION_INVALID_REQUEST");

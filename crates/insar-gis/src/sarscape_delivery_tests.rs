@@ -15,9 +15,10 @@ fn product_runtime_reopens_sarscape_with_bounded_siblings() {
     engine
         .convert_dem(
             PathBuf::from(input),
-            fixture.0.join("ellipsoid.tif"),
+            Some(&fixture.0.join("ellipsoid.tif")),
             Some(&output),
             "WGS84_ELLIPSOID",
+            DemVerticalPolicy::GridTransform,
         )
         .unwrap();
     let reopened = engine
@@ -31,9 +32,10 @@ fn product_runtime_reopens_sarscape_with_bounded_siblings() {
     engine
         .convert_dem(
             &output,
-            fixture.0.join("roundtrip.tif"),
+            Some(&fixture.0.join("roundtrip.tif")),
             Some(&fixture.0.join("roundtrip_dem")),
             "WGS84_ELLIPSOID",
+            DemVerticalPolicy::GridTransform,
         )
         .unwrap();
     assert_eq!(

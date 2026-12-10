@@ -10,6 +10,7 @@ mod batch_page;
 mod batch_progress;
 mod cache_maintenance;
 mod core_restore;
+mod dem_deliverables;
 mod download;
 mod error;
 mod experiment_projects;
@@ -61,6 +62,7 @@ pub use core_restore::{
     DEFAULT_TASK_HISTORY_PAGE_SIZE, DEFAULT_WORKBENCH_PAGE_SIZE, MAX_TASK_HISTORY_PAGE_SIZE,
     MAX_WORKBENCH_PAGE_SIZE,
 };
+pub use dem_deliverables::{StoreTaskDemDeliverable, StoreTaskDemDeliverablesRequest};
 pub use error::{StoreError, TaskSnapshotRowEnvelopeIssue, V3SnapshotValidationIssue};
 pub use experiment_projects::{
     ExperimentProjectItemRecord, ExperimentProjectRecord, ExperimentProjectStore,

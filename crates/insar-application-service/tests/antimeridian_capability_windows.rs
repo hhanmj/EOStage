@@ -255,6 +255,8 @@ fn request(
         convert: false,
         concurrency: 2,
         created_at: "2026-08-19T00:00:00Z".to_owned(),
+        convert_to_wgs84_ellipsoid: None,
+        export_sarscape: None,
     }
 }
 
@@ -410,7 +412,9 @@ fn new_zealand_dem_is_one_task_with_two_bounded_items() {
         .unwrap()
         .ends_with("COP90_EGM2008_20260819_5eb2f326.tif"));
     assert_eq!(finalization["source_vertical_datum"], "EGM2008");
-    assert_eq!(finalization["target_vertical_datum"], "WGS84_ELLIPSOID");
+    // convert=false truthfully reports the source datum as the target: no
+    // WGS84 ellipsoid conversion was requested.
+    assert_eq!(finalization["target_vertical_datum"], "EGM2008");
     assert_eq!(finalization["convert"], false);
 }
 
