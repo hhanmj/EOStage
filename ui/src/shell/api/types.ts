@@ -281,6 +281,11 @@ export interface CreateTaskOptions {
    * 省略时按数据源策略：SLC / Burst 默认创建，GRD 默认不创建。
    */
   include_precise_orbit?: boolean;
+  /**
+   * 强制重新下载（"全部重新下载"）：标记任务项为 ReacquireRequested，
+   * 使 local_reuse 闸门重新下载已存在且完整的文件。
+   */
+  reacquire_requested?: boolean;
 }
 
 export type TaskCategory = "scene_download" | "dem_convert";
@@ -327,6 +332,7 @@ export interface BatchAllMatchCreateTaskRequest {
   layout?: DownloadLayout;
   concurrency?: number;
   include_precise_orbit?: boolean;
+  reacquire_requested?: boolean;
 }
 
 export interface BatchAllMatchTaskOutcome {
@@ -419,6 +425,7 @@ export interface ExistingDownloadCheckItem {
   scene_id: string;
   file_name: string;
   target_relpath?: string | null;
+  expected_bytes?: number | null;
 }
 
 export interface ExistingDownloadMatch {
@@ -426,6 +433,46 @@ export interface ExistingDownloadMatch {
   path: string;
   size_bytes: number;
   task_title?: string | null;
+}
+
+export type ExistingDownloadProblemCode =
+  | "truncated_zip"
+  | "invalid_geotiff"
+  | "invalid_hdf5"
+  | "invalid_eof"
+  | "size_mismatch"
+  | "zero_byte"
+  | "incomplete_part"
+  | "unsupported_format";
+
+export interface ExistingDownloadFileState {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+}
+
+export interface ExistingDownloadFileProblem {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+  reason_code: ExistingDownloadProblemCode;
+}
+
+export interface ExistingDownloadPrecheckOptions {
+  searchBatchId?: string | null;
+  selectedIds?: string[];
+  allMatching?: boolean;
+}
+
+export interface ExistingDownloadPrecheckResult {
+  existing_count: number;
+  existing_scenes: ExistingDownloadMatch[];
+  complete_existing: ExistingDownloadFileState[];
+  corrupted_or_incomplete: ExistingDownloadFileProblem[];
 }
 
 export * from "./agentTypes.ts";

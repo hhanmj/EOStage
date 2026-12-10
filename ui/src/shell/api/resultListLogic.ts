@@ -699,8 +699,15 @@ export function createTaskOutcomeNotice(
   }
 
   if (typeof resultOrError === "object" && "created" in (resultOrError as Record<string, unknown>)) {
-    const created = (resultOrError as { created: unknown }).created;
+    const rec = resultOrError as Record<string, unknown>;
+    const created = rec.created;
     if (created === false) {
+      if (rec.created_count === 0) {
+        return {
+          tone: "neutral",
+          text: t("mapWorkbench.results.allExistingSkipped"),
+        };
+      }
       return {
         tone: "neutral",
         text: t("mapWorkbench.results.existingTask"),

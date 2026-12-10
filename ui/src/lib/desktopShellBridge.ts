@@ -2097,7 +2097,11 @@ export type DesktopUnifiedBridge = {
   checkExistingDownloadedScenes?(
     items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
     targetDir?: string | null,
-  ): Promise<import("../shell/api/types.ts").ExistingDownloadMatch[]>;
+    options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
+  ): Promise<
+    | import("../shell/api/types.ts").ExistingDownloadPrecheckResult
+    | import("../shell/api/types.ts").ExistingDownloadMatch[]
+  >;
   taskOverview(): Promise<TaskOverview>;
   accountSessionStatuses(): Promise<AccountSessionStatus[]>;
   testNetworkConnection(): Promise<string>;

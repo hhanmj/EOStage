@@ -213,6 +213,7 @@ export const mapWorkbench = {
     failureReasonMissing: "失败原因未返回",
     multipleFailures: "{failed}/{total} 项失败：{reason}",
     existingTask: "已有相同的未完成任务，已沿用该任务",
+    allExistingSkipped: "全部文件已完整存在，已跳过重复下载",
     taskReceiptUnknown: "无法确认任务是否创建，请先在下载中心查看；已保留选择。",
     taskCreationFailed: "任务创建失败",
     opticalSource: "光学",
