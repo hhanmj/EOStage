@@ -1002,3 +1002,116 @@ fn structured_layouts_are_scanned_for_files_and_parts() {
         slc_dir.join("SCENE_B.zip.part")
     );
 }
+
+// ---------------------------------------------------------------- P1 multi-asset
+
+/// P1: a multi-asset scene (HLS bands frozen in `assets`) is complete
+/// ONLY when every asset exists intact; an intact band 1 with a missing
+/// band 2 leaves the scene downloadable so the per-file reuse gate can
+/// download exactly the missing band.
+#[test]
+fn a_multi_asset_scene_is_complete_only_when_every_asset_is_intact() {
+    let ws = TempWorkspace::new("multi-asset");
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+    let band1 = target.join("BAND_1.tif");
+    let band2 = target.join("BAND_2.tif");
+    fs::write(band1, minimal_tiff(b"band-one")).unwrap();
+    // band 2 missing on disk.
+
+    let candidates = vec![serde_json::json!({
+        "item_id": "hls-scene",
+        "provider_id": "asf.catalog",
+        "display_name": "HLS_scene",
+        "metadata": {
+            "assets": [
+                {"file_name": "BAND_1.tif", "size_bytes": minimal_tiff(b"band-one").len() as u64},
+                {"file_name": "BAND_2.tif", "size_bytes": minimal_tiff(b"band-two").len() as u64}
+            ]
+        },
+        "payload": {"download_url": "https://example.invalid/hls"}
+    })];
+    freeze_batch(&ws, "hls-batch", candidates);
+    let service = service_for(&ws);
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("hls-batch".to_owned()),
+            selected_ids: vec!["hls-scene".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(
+        result.existing_count, 0,
+        "a missing band must keep the scene downloadable, never complete"
+    );
+    assert!(result.complete_existing.is_empty());
+    assert!(result.corrupted_or_incomplete.is_empty());
+    assert_eq!(result.existing_scenes.len(), 0);
+
+    // Band 2 lands intact: now the whole scene is complete.
+    fs::write(band2, minimal_tiff(b"band-two")).unwrap();
+    let complete = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("hls-batch".to_owned()),
+            selected_ids: vec!["hls-scene".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(complete.existing_count, 1);
+    assert_eq!(
+        complete.complete_existing.len(),
+        2,
+        "both bands are reported"
+    );
+    assert!(complete.corrupted_or_incomplete.is_empty());
+}
+
+/// P1: an intact band 1 with a CORRUPT band 2 is reported as
+/// corrupted_or_incomplete, never complete_existing.
+#[test]
+fn a_corrupt_asset_never_marks_the_scene_complete() {
+    let ws = TempWorkspace::new("multi-asset-corrupt");
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("BAND_1.tif"), minimal_tiff(b"band-one")).unwrap();
+    fs::write(target.join("BAND_2.tif"), b"II*\0").unwrap(); // truncated TIFF
+
+    let candidates = vec![serde_json::json!({
+        "item_id": "hls-scene",
+        "provider_id": "asf.catalog",
+        "display_name": "HLS_scene",
+        "metadata": {
+            "assets": [
+                {"file_name": "BAND_1.tif", "size_bytes": minimal_tiff(b"band-one").len() as u64},
+                {"file_name": "BAND_2.tif", "size_bytes": minimal_tiff(b"band-two").len() as u64}
+            ]
+        },
+        "payload": {"download_url": "https://example.invalid/hls"}
+    })];
+    freeze_batch(&ws, "hls-corrupt-batch", candidates);
+    let service = service_for(&ws);
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("hls-corrupt-batch".to_owned()),
+            selected_ids: vec!["hls-scene".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(result.existing_count, 0);
+    assert!(result.complete_existing.is_empty());
+    assert_eq!(result.corrupted_or_incomplete.len(), 1);
+    assert_eq!(result.corrupted_or_incomplete[0].scene_id, "hls-scene");
+    assert_eq!(
+        result.corrupted_or_incomplete[0].reason_code,
+        ExistingDownloadProblemCode::InvalidGeotiff
+    );
+    assert_eq!(result.corrupted_or_incomplete[0].file_name, "BAND_2.tif");
+}

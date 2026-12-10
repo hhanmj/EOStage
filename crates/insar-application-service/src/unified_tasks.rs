@@ -603,6 +603,19 @@ struct PrecheckEntry {
     subdir: Option<PathBuf>,
 }
 
+/// The per-scene accumulation of a (possibly multi-asset) precheck scan.
+#[derive(Default)]
+struct SceneAccumulator {
+    /// How many assets the scene resolved to.
+    total: usize,
+    /// The assets that passed verification.
+    complete: Vec<ExistingDownloadFileState>,
+    /// The assets that failed verification (or have `.part` residuals).
+    problems: Vec<ExistingDownloadFileProblem>,
+    /// The scene-level match, taken from the first complete asset.
+    match_: Option<ExistingDownloadMatch>,
+}
+
 /// How a named search batch resolved: its frozen candidates, or "unknown"
 /// (a synthetic id like `geodata-direct-*` that was never persisted).
 enum BatchPrecheckResolution {
@@ -633,12 +646,15 @@ fn has_probe_extension(file_name: &str) -> bool {
         || lower.ends_with(".tar")
 }
 
-/// The frozen file name of one batch candidate. The frozen asset access
-/// name is authoritative for ALOS-2, NISAR, CDSE SAFE and MPC GRD COG
-/// deliveries; per-asset names (Sentinel-1 Burst, MPC Landsat bundles)
-/// live in the frozen assets manifest; otherwise the payload / metadata
-/// name, else a display name that already is an archive file name.
-fn snapshot_file_name(item: &SnapshotItem) -> Option<String> {
+/// One downloadable asset of a frozen batch candidate: its file name and
+/// the frozen expected size when the batch carries one.
+type SnapshotAsset = (String, Option<u64>);
+
+/// ALL downloadable asset names of one batch candidate (HLS scenes freeze
+/// several band assets, Burst and Landsat bundle per-asset files). A
+/// single-asset candidate yields exactly one entry, identical to the old
+/// single-name resolution.
+fn snapshot_assets(item: &SnapshotItem) -> Vec<SnapshotAsset> {
     if let Some(access) = item.asset_access.as_ref() {
         if let Some(name) = access
             .file_name
@@ -646,22 +662,38 @@ fn snapshot_file_name(item: &SnapshotItem) -> Option<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Some(name.to_owned());
+            return vec![(name.to_owned(), access.expected_size_bytes)];
         }
     }
     for assets in [item.metadata.get("assets"), item.payload.get("assets")] {
         if let Some(serde_json::Value::Array(entries)) = assets {
+            let mut names = Vec::new();
             for entry in entries {
-                if let Some(name) = entry.get("file_name").and_then(serde_json::Value::as_str) {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        return Some(name.to_owned());
+                if let Some(name) = entry
+                    .get("file_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let size = entry
+                        .get("size_bytes")
+                        .or_else(|| entry.get("bytes"))
+                        .or_else(|| entry.get("file_size"))
+                        .and_then(serde_json::Value::as_u64);
+                    if !names.iter().any(|(known, _)| known == name) {
+                        names.push((name.to_owned(), size));
                     }
                 }
             }
+            // A frozen assets manifest (one asset or several — HLS bands,
+            // Burst files, Landsat bundles) is authoritative.
+            if !names.is_empty() {
+                return names;
+            }
         }
     }
-    item.payload
+    let single = item
+        .payload
         .get("file_name")
         .and_then(serde_json::Value::as_str)
         .or_else(|| {
@@ -670,7 +702,11 @@ fn snapshot_file_name(item: &SnapshotItem) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
         })
         .map(|name| name.to_owned())
-        .or_else(|| has_probe_extension(&item.display_name).then(|| item.display_name.clone()))
+        .or_else(|| has_probe_extension(&item.display_name).then(|| item.display_name.clone()));
+    single
+        .into_iter()
+        .map(|name| (name, snapshot_expected_bytes(item)))
+        .collect()
 }
 
 /// The frozen expected size of one batch candidate. The asset access size
@@ -1600,12 +1636,21 @@ impl ApplicationService {
             }
         }
 
+        // A multi-asset scene (HLS bands, Burst files) is complete only
+        // when EVERY asset passed; accumulate per scene first, then emit.
         let mut scenes: Vec<ExistingDownloadMatch> = Vec::new();
         let mut complete: Vec<ExistingDownloadFileState> = Vec::new();
         let mut problems: Vec<ExistingDownloadFileProblem> = Vec::new();
+        let mut scene_order: Vec<String> = Vec::new();
+        let mut by_scene: HashMap<String, SceneAccumulator> = HashMap::new();
         for entry in entries {
             let scene_id = entry.scene_id.clone();
             let file_name = entry.file_name.clone();
+            let accumulator = by_scene.entry(scene_id.clone()).or_insert_with(|| {
+                scene_order.push(scene_id.clone());
+                SceneAccumulator::default()
+            });
+            accumulator.total += 1;
             if let Some((candidate, task_title)) = self.find_existing_precheck_candidate(
                 &entry,
                 &canonical_roots,
@@ -1616,22 +1661,22 @@ impl ApplicationService {
                 let path = candidate.to_string_lossy().into_owned();
                 match classify_existing_file(&candidate, entry.expected_bytes) {
                     Ok(None) => {
-                        scenes.push(ExistingDownloadMatch {
-                            scene_id: scene_id.clone(),
-                            path: path.clone(),
-                            size_bytes: actual_bytes,
-                            task_title,
-                        });
-                        complete.push(ExistingDownloadFileState {
+                        accumulator.complete.push(ExistingDownloadFileState {
                             scene_id: scene_id.clone(),
                             file_name: file_name.clone(),
-                            path,
+                            path: path.clone(),
                             actual_bytes,
                             expected_bytes: entry.expected_bytes,
                         });
+                        accumulator.match_.get_or_insert(ExistingDownloadMatch {
+                            scene_id: scene_id.clone(),
+                            path,
+                            size_bytes: actual_bytes,
+                            task_title,
+                        });
                     }
                     Ok(Some(reason)) => {
-                        problems.push(ExistingDownloadFileProblem {
+                        accumulator.problems.push(ExistingDownloadFileProblem {
                             scene_id: scene_id.clone(),
                             file_name: file_name.clone(),
                             path,
@@ -1643,7 +1688,7 @@ impl ApplicationService {
                     // A file that cannot even be opened read-only is never
                     // complete; it is re-downloaded instead of skipped.
                     Err(_) => {
-                        problems.push(ExistingDownloadFileProblem {
+                        accumulator.problems.push(ExistingDownloadFileProblem {
                             scene_id: scene_id.clone(),
                             file_name: file_name.clone(),
                             path,
@@ -1659,7 +1704,7 @@ impl ApplicationService {
                 // A `.part` sibling proves the target was never finalized:
                 // surface it as incomplete/resumable, never as complete.
                 let actual_bytes = insar_download::part_completed_bytes(&destination);
-                problems.push(ExistingDownloadFileProblem {
+                accumulator.problems.push(ExistingDownloadFileProblem {
                     scene_id: scene_id.clone(),
                     file_name: file_name.clone(),
                     path: part.to_string_lossy().into_owned(),
@@ -1667,6 +1712,22 @@ impl ApplicationService {
                     expected_bytes: entry.expected_bytes,
                     reason_code: ExistingDownloadProblemCode::IncompletePart,
                 });
+            }
+            // An asset with no candidate and no `.part` is simply missing:
+            // the scene stays downloadable so the per-file reuse gate
+            // re-downloads exactly the missing assets.
+        }
+        for scene_id in scene_order {
+            let accumulator = by_scene.remove(&scene_id).expect("scene order is exact");
+            if !accumulator.problems.is_empty() {
+                // Any failed asset keeps the whole scene out of
+                // complete_existing.
+                problems.extend(accumulator.problems);
+            } else if accumulator.total > 0 && accumulator.complete.len() == accumulator.total {
+                complete.extend(accumulator.complete);
+                if let Some(scene) = accumulator.match_ {
+                    scenes.push(scene);
+                }
             }
         }
 
@@ -1716,7 +1777,7 @@ impl ApplicationService {
             });
         }
         let explicit_scenes = entries.len();
-        let mut batch_by_scene: HashMap<String, PrecheckEntry> = HashMap::new();
+        let mut batch_by_scene: HashMap<String, Vec<PrecheckEntry>> = HashMap::new();
         let mut batch_resolution = BatchPrecheckResolution::Resolved(Vec::new());
         if let Some(batch_id) = request.search_batch_id.as_deref().map(str::trim) {
             if batch_id.is_empty() {
@@ -1743,27 +1804,34 @@ impl ApplicationService {
             // whole precheck.
         } else {
             for entry in batch_resolution.into_resolved() {
-                batch_by_scene.insert(entry.scene_id.clone(), entry);
+                batch_by_scene
+                    .entry(entry.scene_id.clone())
+                    .or_default()
+                    .push(entry);
             }
         }
-        for entry in entries.iter_mut() {
-            if let Some(authoritative) = batch_by_scene.remove(&entry.scene_id) {
-                *entry = authoritative;
+        // A batch scene's authoritative assets replace its single explicit
+        // scene entry; scenes only the batch knows keep all their assets.
+        let mut merged: Vec<PrecheckEntry> = Vec::new();
+        for entry in entries {
+            if let Some(assets) = batch_by_scene.remove(&entry.scene_id) {
+                merged.extend(assets);
+            } else {
+                merged.push(entry);
             }
         }
-        let mut entries: Vec<PrecheckEntry> = entries;
-        entries.extend(batch_by_scene.into_values());
+        merged.extend(batch_by_scene.into_values().flatten());
         if explicit_scenes > 500 {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "too many scenes to check in one request".to_owned(),
             });
         }
-        if entries.len() > MAX_ALL_MATCH_CANDIDATES {
+        if merged.len() > MAX_ALL_MATCH_CANDIDATES {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "too many scenes to check in one request".to_owned(),
             });
         }
-        Ok(entries)
+        Ok(merged)
     }
 
     /// The authoritative file names and expected sizes of a frozen batch's
@@ -1844,24 +1912,26 @@ impl ApplicationService {
             if scene_id.is_empty() {
                 continue;
             }
-            let Some(file_name) = snapshot_file_name(&item) else {
-                continue;
-            };
-            if !is_single_normal_filename(&file_name) {
-                return Err(ApplicationServiceError::InvalidRequest {
-                    reason: format!("invalid check file_name: {file_name}"),
+            // Every downloadable asset of the item (HLS bands, Burst
+            // files, Landsat bundles) is checked on its own; the scene
+            // is complete only when ALL of them are intact.
+            for (file_name, expected_bytes) in snapshot_assets(&item) {
+                if !is_single_normal_filename(&file_name) {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: format!("invalid check file_name: {file_name}"),
+                    });
+                }
+                let (dataset, processing_level, subdir) = snapshot_layout_hints(&item);
+                entries.push(PrecheckEntry {
+                    scene_id: scene_id.clone(),
+                    file_name,
+                    expected_bytes,
+                    target_relpath: None,
+                    dataset,
+                    processing_level,
+                    subdir,
                 });
             }
-            let (dataset, processing_level, subdir) = snapshot_layout_hints(&item);
-            entries.push(PrecheckEntry {
-                scene_id,
-                file_name,
-                expected_bytes: snapshot_expected_bytes(&item),
-                target_relpath: None,
-                dataset,
-                processing_level,
-                subdir,
-            });
         }
         Ok(BatchPrecheckResolution::Resolved(entries))
     }
