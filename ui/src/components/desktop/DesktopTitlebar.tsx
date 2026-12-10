@@ -45,7 +45,7 @@ import {
 import type { ShellRoute } from "@/shell/api/shellRoutes";
 import type { ApplicationTask } from "@/shell/api/types";
 import { effectiveGroupStatus, groupOrbitCompanionTasks } from "@/shell/api/orbitChildRows";
-import { isGacosWebformTask } from "@/shell/api/taskLogic";
+import { isGacosSubmissionConfirmed } from "@/shell/api/taskLogic";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { normalizeTaskDisplayName } from "./downloadFilterLogic";
 import { historyNavShortcut, isMacPlatform, modShortcut } from "@/lib/platformShortcuts";
@@ -863,10 +863,8 @@ export function DesktopTitlebar({
                   ) : (
                     previewTasks.map((group) => {
                       const task = group.task;
-                      const effectiveStatus = effectiveGroupStatus(group);
-                      const isGacosSubmitted =
-                        isGacosWebformTask(task) &&
-                        (task.status === "paused" || task.status === "queued" || task.status === "completed");
+                      const isGacosSubmitted = isGacosSubmissionConfirmed(task);
+                      const effectiveStatus = isGacosSubmitted ? "completed" : group.companions.length > 0 ? effectiveGroupStatus(group) : task.status;
                       const meta = taskStatusMeta(effectiveStatus, t, isGacosSubmitted);
                       const doneBytes = task.done_bytes ?? 0;
                       const totalBytes =

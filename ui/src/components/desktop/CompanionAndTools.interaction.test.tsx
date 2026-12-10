@@ -220,7 +220,7 @@ test("3. resolveAuxiliaryExtentGeojson and DownloadTaskRow GACOS submitted statu
     source_provider_id: "gacos.webform",
     dataset: "atmospheric.gacos.ztd.v1",
     items_count: 1,
-    completed_items_count: 0,
+    completed_items_count: 1,
     failed_items_count: 0,
     done_bytes: 0,
     total_bytes: 0,

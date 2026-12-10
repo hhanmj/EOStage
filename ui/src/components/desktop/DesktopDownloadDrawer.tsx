@@ -33,6 +33,7 @@ import type {
 } from "@/shell/api/types";
 import {
   getAvailableTaskActions,
+  isGacosSubmissionConfirmed,
   isGacosWebformTask,
   isTaskFallbackEligible,
   isTaskHistoryRow,
@@ -56,6 +57,7 @@ import {
 } from "@/lib/bridge";
 import { MAX_UI_TASK_PAGE_SIZE } from "@/lib/coreRestoreProjection";
 import { isReviewedPublicPreviewUrl } from "@/lib/catalogPreview";
+import { hasPendingNisarRecovery } from "@/lib/sourceOperationCoordination";
 import { FrozenProductPreview } from "@/components/FrozenProductPreview";
 import {
   classifyDetailTaskKind,
@@ -1954,12 +1956,9 @@ export function TaskDetailView({
       !gacosStatus.application_completed &&
       !gacosExplicitlyRejected
   );
-  const isGacosSubmitted =
-    isGacos &&
-    (gacosStatus
-      ? gacosStatus.application_completed === true
-      : task.status === "paused" || task.status === "queued" || task.status === "completed");
+  const isGacosSubmitted = isGacosSubmissionConfirmed(task, gacosStatus);
   const supportsSourceBatch = useMemo(() => hasSupportedCatalogSourceBatch(task), [task]);
+  const pendingNisarRecovery = hasPendingNisarRecovery(task.task_id);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
   const durationLabel = formatTaskDuration(task.created_at, task.updated_at);
@@ -3193,9 +3192,10 @@ export function TaskDetailView({
             )}
           </section>
 
-          {supportsSourceBatch && (
+          {(supportsSourceBatch || pendingNisarRecovery) && (
             <details
               data-testid="source-batch-details"
+              open={pendingNisarRecovery || undefined}
               className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line"
             >
               <summary className="cursor-pointer select-none text-xs font-semibold text-sp-text">

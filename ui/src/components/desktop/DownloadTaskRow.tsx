@@ -28,6 +28,7 @@ import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
   formatTaskTimestamp,
   getAvailableTaskActions,
+  isGacosSubmissionConfirmed,
   isGacosWebformTask,
   isTaskFallbackEligible,
   isTaskHistoryRow,
@@ -460,6 +461,7 @@ export function DownloadTaskRow({
     : (orbitTasks.length > 0 ? "downloads.row.expandScenesAndCompanions" : "downloads.row.expandScenes"));
 
   const isGacosWebform = isGacosWebformTask(task);
+  const isGacosSubmitted = isGacosSubmissionConfirmed(task);
   const isHistoryRow = isTaskHistoryRow(task);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
@@ -710,8 +712,7 @@ export function DownloadTaskRow({
 
           {/* 进度条：跨越主栏宽度 */}
           <div className="w-full h-1 rounded-full bg-sp-line overflow-hidden">
-            {task.status === "completed" ||
-            (isGacosWebform && (task.status === "paused" || task.status === "queued")) ? (
+            {task.status === "completed" || isGacosSubmitted ? (
               <div className="h-full w-full bg-sp-success-text rounded-full" />
             ) : hasTotalBytes && percent !== null ? (
               <div
@@ -863,8 +864,7 @@ export function DownloadTaskRow({
 
         {/* 右侧：状态徽章与 28px 图标操作按钮 */}
         <div className="flex items-center gap-1 shrink-0 ml-2">
-          {isGacosWebform &&
-          (task.status === "paused" || task.status === "queued" || task.status === "completed") ? (
+          {isGacosSubmitted ? (
             <span
               data-testid="gacos-submitted-badge"
               className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-success-bg px-2 text-xs font-medium text-sp-success-text"

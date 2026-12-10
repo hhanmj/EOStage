@@ -808,6 +808,7 @@ export function TaskSourceBatchPanel({
         </div>
       )}
 
+      {!(isNisar && !onOpenNisarWorkspace && hasPendingNisarRecovery(taskId)) && (
       <div className={historicalPreview && !compact ? "grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(280px,0.8fr)]" : ""}>
         <TaskSourceBatchResults
           page={sourcePage}
@@ -851,6 +852,7 @@ export function TaskSourceBatchPanel({
           </div>
         )}
       </div>
+      )}
 
       {successorConfirmation && (
         <DownloadDestinationConfirmation

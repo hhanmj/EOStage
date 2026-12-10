@@ -10,6 +10,8 @@ import { DesktopTitlebar } from "./DesktopTitlebar";
 import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
 import { DownloadTaskRow } from "./DownloadTaskRow";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
+import { NISAR_RECOVERY_STORAGE_PREFIX } from "@/lib/sourceOperationCoordination";
+import { taskProgressPercent, taskStatusLabel } from "../../shell/api/agentWork";
 import { registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
 import {
@@ -138,7 +140,7 @@ function makeDemTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask 
 test("Titlebar & Download Center unify grouped task count (3 instead of 4) and GACOS submitted status", () => {
   const sar = makeParentSarTask();
   const orbit = makeCompanionOrbitTask();
-  const gacos = makeGacosTask();
+  const gacos = makeGacosTask({ completed_items_count: 2 });
   const dem = makeDemTask();
   const rawTasks = [sar, orbit, gacos, dem]; // 4 raw rows -> 3 grouped tasks (orbit grouped under sar)
 
@@ -649,6 +651,109 @@ test("Major-5: hasPreviewableQuicklook supports NISAR routes[].locator, CDSE S2,
     }),
     false,
   );
+});
+
+test("P2-1: Unsent/partial/rejected paused GACOS tasks never show green 已提交申请 or 100%", () => {
+  const unsentGacos = makeGacosTask({ status: "paused", items_count: 2, completed_items_count: 0 });
+  const partialGacos = makeGacosTask({
+    task_id: "gacos-request-partial",
+    status: "paused",
+    items_count: 2,
+    completed_items_count: 1,
+  });
+  const confirmedGacos = makeGacosTask({
+    task_id: "gacos-request-ok",
+    status: "paused",
+    items_count: 2,
+    completed_items_count: 2,
+  });
+
+  // agentWork.ts
+  assert.notEqual(taskStatusLabel(unsentGacos), "已提交申请");
+  assert.notEqual(taskProgressPercent(unsentGacos), 100);
+  assert.notEqual(taskStatusLabel(partialGacos), "已提交申请");
+  assert.notEqual(taskProgressPercent(partialGacos), 100);
+  assert.equal(taskStatusLabel(confirmedGacos), "已提交申请");
+  assert.equal(taskProgressPercent(confirmedGacos), 100);
+
+  // DesktopTitlebar popover
+  const titlebarView = render(
+    <I18nProvider>
+      <DesktopTitlebar
+        activeDownloadCount={0}
+        downloadTasks={[unsentGacos]}
+        onOpenDownloadDrawer={() => {}}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(titlebarView.getByTestId("titlebar-download-trigger"));
+  const popover = titlebarView.getByTestId("titlebar-download-popover");
+  assert.ok(!popover.textContent?.includes("已提交申请"));
+  assert.ok(!popover.textContent?.includes("100%"));
+  cleanup();
+
+  // DownloadTaskRow
+  const rowView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={unsentGacos} onViewDetails={() => {}} />
+    </I18nProvider>,
+  );
+  assert.ok(rowView.queryByTestId("gacos-submitted-badge") === null);
+});
+
+test("P2-2: Pending NISAR recovery mounts TaskSourceBatchPanel without false red safety error", async () => {
+  const nisarTask = makeParentSarTask({
+    task_id: "nisar-pending-recovery-1",
+    dataset: "NISAR_L2",
+    task_type: "nisar_subset",
+  });
+  const normalNisar = makeParentSarTask({
+    task_id: "nisar-normal-1",
+    dataset: "NISAR_L2",
+    task_type: "nisar_subset",
+  });
+
+  // Normal NISAR without pending recovery does not mount source-batch-details
+  const normalDrawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[normalNisar]}
+        focusTaskRequest={{ taskId: normalNisar.task_id, nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(normalDrawer.getByTestId("detail-section-imagery") !== null);
+  });
+  assert.ok(normalDrawer.queryByTestId("source-batch-details") === null);
+  cleanup();
+
+  // Pending NISAR recovery mounts source-batch-details with recovery action and zero nisarSafetyRejected
+  window.localStorage.setItem(
+    `${NISAR_RECOVERY_STORAGE_PREFIX}${nisarTask.task_id}`,
+    JSON.stringify({ new_task_id: "nisar-successor-9" }),
+  );
+  try {
+    const recoveryDrawer = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer
+          open={true}
+          variant="page"
+          harnessData={[nisarTask]}
+          focusTaskRequest={{ taskId: nisarTask.task_id, nonce: 2 }}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(recoveryDrawer.getByTestId("source-batch-details") !== null);
+    });
+    assert.ok(recoveryDrawer.container.textContent?.includes("核对 NISAR 恢复请求"));
+    assert.ok(!recoveryDrawer.container.textContent?.includes("为保证数据安全已拒绝写操作"));
+  } finally {
+    window.localStorage.removeItem(`${NISAR_RECOVERY_STORAGE_PREFIX}${nisarTask.task_id}`);
+  }
 });
 
 test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM, em-dash, and 未知渠道", async () => {

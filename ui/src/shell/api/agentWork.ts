@@ -3,7 +3,7 @@
  * 任务状态只取自工作台已轮询的任务列表；列表里找不到的任务视为已清理，不猜测状态。
  */
 import { t } from "../../i18n/index.ts";
-import { isGacosWebformTask } from "./taskLogic.ts";
+import { isGacosSubmissionConfirmed } from "./taskLogic.ts";
 import type { AgentRunStatus, AgentWorkItem } from "../../lib/generated/v3-contracts.ts";
 import type { ApplicationTask } from "./types.ts";
 
@@ -106,12 +106,12 @@ export function workTitle(item: AgentWorkItem): string {
   return text ? text : t("shared.agentWork.unrecordedRequest");
 }
 
-export function taskStatusLabel(task: ApplicationTask | null): string {
+export function taskStatusLabel(
+  task: ApplicationTask | null,
+  gacosStatus?: { application_completed: boolean } | null,
+): string {
   if (!task) return t("shared.agentWork.taskCleaned");
-  if (
-    isGacosWebformTask(task) &&
-    (task.status === "paused" || task.status === "queued" || task.status === "completed")
-  ) {
+  if (isGacosSubmissionConfirmed(task, gacosStatus)) {
     return t("shell.titlebar.taskStatus.gacosSubmitted");
   }
   switch (task.status) {
@@ -127,12 +127,12 @@ export function taskStatusLabel(task: ApplicationTask | null): string {
 }
 
 /** 只有后端给出有意义的总量时才是确定进度；已完成为 100。 */
-export function taskProgressPercent(task: ApplicationTask | null): number | null {
+export function taskProgressPercent(
+  task: ApplicationTask | null,
+  gacosStatus?: { application_completed: boolean } | null,
+): number | null {
   if (!task) return null;
-  if (
-    task.status === "completed" ||
-    (isGacosWebformTask(task) && (task.status === "paused" || task.status === "queued"))
-  ) {
+  if (task.status === "completed" || isGacosSubmissionConfirmed(task, gacosStatus)) {
     return 100;
   }
   const total = task.total_bytes;
