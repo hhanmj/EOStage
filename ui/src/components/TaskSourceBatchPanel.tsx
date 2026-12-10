@@ -27,6 +27,7 @@ import {
 import { getPendingReacquireRecord, isStorageCorrupted as isReacquireStorageCorrupted,
   reacquireGateVersion, subscribeReacquireGate } from "@/lib/reacquireRequestGate";
 import { TaskSourceBatchResults } from "@/components/TaskSourceBatchResults";
+import { extractSnapshotItemQuicklookUrl } from "@/components/desktop/taskDetailLogic";
 import { SourceMutationStatusNotice } from "@/components/SourceMutationStatusNotice";
 import { NisarArchivedRecoveryConfirmation } from "@/components/NisarArchivedRecoveryConfirmation";
 import { useSourceMutationStatus } from "@/lib/useSourceMutationStatus";
@@ -825,6 +826,7 @@ export function TaskSourceBatchPanel({
             void loadSourcePage(pageIndex, historical.pageSize);
           }}
           onSubmit={(itemIds) => void submitHistoricalSelection(itemIds)}
+          canPreviewItem={(item) => extractSnapshotItemQuicklookUrl(item) !== null}
           onPreview={(item) => {
             if (sourcePage) {
               setHistoricalPreview({

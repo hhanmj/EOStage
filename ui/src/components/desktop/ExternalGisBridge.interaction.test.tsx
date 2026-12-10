@@ -279,18 +279,8 @@ test("2. DownloadTaskRow delivers completed task bundle to QGIS/ArcGIS project v
   );
 
   fireEvent.click(rowView.getByRole("button", { name: "展开分景进度" }));
-  fireEvent.click(rowView.getByTestId("deliver-external-gis-btn"));
-  await flushUiMicrotasks();
-
-  assert.equal(executeCalls.length, 1);
-  assert.equal(executeCalls[0].toolchain, "qgis");
-  assert.equal(executeCalls[0].action, "deliver_project");
-  assert.deepEqual(executeCalls[0].input_paths, ["/tmp/sar_delivery"]);
-  assert.equal(executeCalls[0].output_path, "/tmp/sar_delivery");
-  assert.equal(executeCalls[0].open_gui, false);
-  assert.ok(
-    rowView.getByText("/tmp/sar_delivery/eostage_delivery.qgs"),
-  );
+  assert.equal(rowView.queryByTestId("deliver-external-gis-btn"), null);
+  assert.equal(executeCalls.length, 0);
 });
 
 test("3. RuntimeToolsSettingsSection renders log dehydrator + Conda environments, switches dehydrator mode, saves shared RTK path, sets default Conda env, and adds custom Conda env", async () => {

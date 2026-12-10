@@ -194,7 +194,6 @@ import {
   type QueuedComposerMessage,
 } from "./agent/AgentComposerEyebrow";
 import { AgentWorkPanel } from "./AgentWorkPanel";
-import { TaskArtifactsVerificationPanel } from "./TaskArtifactsVerificationPanel";
 import { countSessionActiveDownloads } from "./agent/sessionDownloadScope";
 import {
   MAX_COMPOSER_ATTACHMENTS,
@@ -916,7 +915,6 @@ export function DesktopAgentWorkbench({
     }
     return "map";
   });
-  const [taskPanelSubview, setTaskPanelSubview] = useState<"progress" | "artifacts">("progress");
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
   const [hydratedBatchTotalCount, setHydratedBatchTotalCount] = useState<number | null>(null);
@@ -5487,58 +5485,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   </div>
                 </div>
               )}
-              <div className="shrink-0 border-b border-sp-divider px-3 py-2">
-                <div
-                  role="tablist"
-                  aria-label={t("agent.workbench.taskSubviewAria")}
-                  className="inline-flex items-center gap-0.5 rounded-sp-md bg-sp-hover p-0.5"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={taskPanelSubview === "progress"}
-                    data-testid="agent-task-subview-progress"
-                    onClick={() => setTaskPanelSubview("progress")}
-                    className={cn(
-                      "flex h-7 items-center rounded-sp-sm px-2.5 text-xs outline-none transition-colors duration-fast ease-sp cursor-pointer",
-                      taskPanelSubview === "progress"
-                        ? "bg-sp-surface font-medium text-sp-text shadow-card dark:bg-sp-card"
-                        : "text-sp-text-secondary hover:text-sp-text"
-                    )}
-                  >
-                    {t("downloads.drawer.tabProgress")}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={taskPanelSubview === "artifacts"}
-                    data-testid="agent-task-subview-artifacts"
-                    onClick={() => setTaskPanelSubview("artifacts")}
-                    className={cn(
-                      "flex h-7 items-center rounded-sp-sm px-2.5 text-xs outline-none transition-colors duration-fast ease-sp cursor-pointer",
-                      taskPanelSubview === "artifacts"
-                        ? "bg-sp-surface font-medium text-sp-text shadow-card dark:bg-sp-card"
-                        : "text-sp-text-secondary hover:text-sp-text"
-                    )}
-                  >
-                    {t("downloads.drawer.tabArtifacts")}
-                  </button>
-                </div>
-              </div>
-              {taskPanelSubview === "artifacts" ? (
-                <TaskArtifactsVerificationPanel
-                  tasks={agentTasks}
-                  onOpenFolder={openOutputDirectory}
-                  onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
-                  compact
-                />
-              ) : (
-                <AgentWorkPanel
-                  work={sessionWork}
-                  tasks={agentTasks}
-                  onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
-                />
-              )}
+              <AgentWorkPanel
+                work={sessionWork}
+                tasks={agentTasks}
+                onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
+              />
             </div>
           )}
         </div>

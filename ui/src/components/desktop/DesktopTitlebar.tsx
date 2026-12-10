@@ -44,6 +44,8 @@ import {
 } from "./SpringDropdownPrimitives";
 import type { ShellRoute } from "@/shell/api/shellRoutes";
 import type { ApplicationTask } from "@/shell/api/types";
+import { effectiveGroupStatus, groupOrbitCompanionTasks } from "@/shell/api/orbitChildRows";
+import { isGacosWebformTask } from "@/shell/api/taskLogic";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { normalizeTaskDisplayName } from "./downloadFilterLogic";
 import { historyNavShortcut, isMacPlatform, modShortcut } from "@/lib/platformShortcuts";
@@ -122,11 +124,19 @@ const ROUTE_META: Record<
 function taskStatusMeta(
   status: ApplicationTask["status"],
   t: (key: MessageKey) => string,
+  isGacosSubmitted = false,
 ): {
   label: string;
   dotClass: string;
   badgeClass: string;
 } {
+  if (isGacosSubmitted) {
+    return {
+      label: t("shell.titlebar.taskStatus.gacosSubmitted"),
+      dotClass: "bg-sp-success-text",
+      badgeClass: "bg-sp-success-bg text-sp-success-text",
+    };
+  }
   const neutralBadge =
     "border border-sp-line bg-sp-surface-muted text-sp-text-secondary";
   switch (status) {
@@ -320,16 +330,21 @@ export function DesktopTitlebar({
   const currentMeta = ROUTE_META[currentRouteKey] ?? ROUTE_META.agent;
   const CurrentRouteIcon = currentMeta.icon;
 
+  const groupedDownloadTasks = useMemo(
+    () => groupOrbitCompanionTasks(downloadTasks),
+    [downloadTasks]
+  );
+
   const previewTasks = useMemo(() => {
     const priority = (s: ApplicationTask["status"]) =>
       s === "running" ? 0 : s === "queued" ? 1 : s === "paused" ? 2 : s === "failed" ? 3 : 4;
-    return [...downloadTasks]
-      .sort((a, b) => priority(a.status) - priority(b.status))
+    return [...groupedDownloadTasks]
+      .sort((a, b) => priority(effectiveGroupStatus(a)) - priority(effectiveGroupStatus(b)))
       .slice(0, 5);
-  }, [downloadTasks]);
+  }, [groupedDownloadTasks]);
 
   const showDownloadTrigger = Boolean(
-    onOpenDownloadCenter || onOpenDownloadDrawer || activeDownloadCount > 0 || downloadTasks.length > 0
+    onOpenDownloadCenter || onOpenDownloadDrawer || activeDownloadCount > 0 || groupedDownloadTasks.length > 0
   );
 
   const lastTitlebarMaximizeAtRef = useRef<number>(0);
@@ -771,7 +786,7 @@ export function DesktopTitlebar({
               title={
                 activeDownloadCount > 0
                   ? t("shell.titlebar.downloadTriggerActiveTooltip", { active: activeDownloadCount })
-                  : t("shell.titlebar.downloadTriggerIdleTooltip", { total: downloadTasks.length })
+                  : t("shell.titlebar.downloadTriggerIdleTooltip", { total: groupedDownloadTasks.length })
               }
               className={cn(
                 "flex h-[23px] items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors cursor-pointer",
@@ -782,7 +797,7 @@ export function DesktopTitlebar({
             >
               <Download className={cn("h-3 w-3 shrink-0", activeDownloadCount > 0 && "animate-bounce")} />
               <span className="font-mono tabular-nums">
-                {activeDownloadCount > 0 ? activeDownloadCount : downloadTasks.length}
+                {activeDownloadCount > 0 ? activeDownloadCount : groupedDownloadTasks.length}
               </span>
             </button>
 
@@ -805,8 +820,8 @@ export function DesktopTitlebar({
                     <h3 className="text-xs font-semibold">{t("shell.titlebar.downloadPopoverTitle")}</h3>
                     <span className="rounded-full bg-[#f4f4f5] px-1.5 py-0.2 font-mono text-xs text-[#52525b] dark:bg-[#27272a] dark:text-[#a1a1aa]">
                       {activeDownloadCount > 0
-                        ? t("shell.titlebar.downloadPopoverActiveCount", { active: activeDownloadCount, total: downloadTasks.length })
-                        : t("shell.titlebar.downloadPopoverTotalCount", { total: downloadTasks.length })}
+                        ? t("shell.titlebar.downloadPopoverActiveCount", { active: activeDownloadCount, total: groupedDownloadTasks.length })
+                        : t("shell.titlebar.downloadPopoverTotalCount", { total: groupedDownloadTasks.length })}
                     </span>
                   </div>
                   <p className="text-xs text-[#71717a] mt-0.5 dark:text-[#a1a1aa]">
@@ -846,16 +861,23 @@ export function DesktopTitlebar({
                       <EmptyState kind="all-done" size="menu" title={t("shell.titlebar.downloadPopoverEmpty")} className="py-6" />
                     </div>
                   ) : (
-                    previewTasks.map((task) => {
-                      const meta = taskStatusMeta(task.status, t);
+                    previewTasks.map((group) => {
+                      const task = group.task;
+                      const effectiveStatus = effectiveGroupStatus(group);
+                      const isGacosSubmitted =
+                        isGacosWebformTask(task) &&
+                        (task.status === "paused" || task.status === "queued" || task.status === "completed");
+                      const meta = taskStatusMeta(effectiveStatus, t, isGacosSubmitted);
                       const doneBytes = task.done_bytes ?? 0;
                       const totalBytes =
                         typeof task.total_bytes === "number" && task.total_bytes > 0
                           ? task.total_bytes
                           : null;
-                      const pct = totalBytes
+                      const pct = isGacosSubmitted
+                        ? 100
+                        : totalBytes
                         ? Math.min(100, Math.round((doneBytes / totalBytes) * 100))
-                        : task.status === "completed"
+                        : effectiveStatus === "completed"
                         ? 100
                         : 0;
 
@@ -897,9 +919,9 @@ export function DesktopTitlebar({
                               <div
                                 className={cn(
                                   "h-full rounded-full transition-[width] duration-fast ease-sp",
-                                  task.status === "failed"
+                                  effectiveStatus === "failed"
                                     ? "bg-rose-500"
-                                    : task.status === "completed"
+                                    : isGacosSubmitted || effectiveStatus === "completed"
                                     ? "bg-[#10b981]"
                                     : "bg-[#2563eb]"
                                 )}
@@ -907,7 +929,9 @@ export function DesktopTitlebar({
                               />
                             </div>
                             <span className="shrink-0 font-mono text-xs tabular-nums text-[#71717a] dark:text-[#a1a1aa]">
-                              {totalBytes
+                              {isGacosSubmitted
+                                ? "100%"
+                                : totalBytes
                                 ? `${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}`
                                 : doneBytes > 0
                                 ? formatBytes(doneBytes)

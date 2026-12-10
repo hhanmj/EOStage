@@ -529,6 +529,7 @@ export const shell: Messages["shell"] = {
       cancelled: "キャンセル",
       interrupted: "中断",
       failed: "失敗",
+      gacosSubmitted: "申請済み",
     },
   },
   nav: {

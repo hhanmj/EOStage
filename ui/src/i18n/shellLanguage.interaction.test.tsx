@@ -138,9 +138,9 @@ test("Japanese mode localizes About modal, Sidebar tree, Admin boundary modal, D
     </I18nProvider>,
   );
 
-  // Verify Download drawer tabs in Japanese
-  assert.ok(mainView.getByRole("tab", { name: "タスク一覧" }));
-  assert.ok(mainView.getByRole("tab", { name: "成果・検証" }));
+  // Verify Download drawer header & filter bar in Japanese (duplicate artifacts tab removed)
+  assert.ok(mainView.getByRole("heading", { name: "ダウンロード・タスクセンター" }));
+  assert.ok(mainView.queryByRole("tab", { name: "成果・検証" }) === null);
 
   // Verify Guided tour skip button never wraps and Step 4 uses 公式原アーカイブ
   const skipBtn = mainView.getByTestId("guided-tour-skip-btn");
