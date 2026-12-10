@@ -1454,3 +1454,56 @@ export function resolveAgentSessionSourceLabel(opts: {
   }
   return fallbackSourceId ? (sourceNames?.[fallbackSourceId] ?? null) : null;
 }
+
+/**
+ * Computes the isolated scene count for the Agent titlebar "Map Panel" badge.
+ * Never reads Manual Workbench state: when an Agent session is active, it only
+ * reads the workspace matching `activeSessionId`; when in a draft, it only
+ * reads `draftWorkspace`.
+ */
+export function resolveAgentTitlebarSceneCount(opts: {
+  isIsolated: boolean;
+  activeSessionId: string | null;
+  sessionWorkspace: AgentSessionWorkspaceState | null;
+  draftWorkspace: {
+    workingAoi: Bbox | null;
+    scenes?: readonly SceneRow[];
+    batchTotalCount?: number;
+  };
+}): number {
+  const { isIsolated, activeSessionId, sessionWorkspace, draftWorkspace } = opts;
+  const workspaceForActiveSession =
+    isIsolated && activeSessionId !== null && sessionWorkspace?.sessionId === activeSessionId
+      ? sessionWorkspace
+      : null;
+  const effectiveAoi = isIsolated
+    ? (workspaceForActiveSession?.workingAoi ?? null)
+    : draftWorkspace.workingAoi;
+  const effectiveScenes = isIsolated
+    ? (workspaceForActiveSession?.scenes ?? [])
+    : (draftWorkspace.scenes ?? []);
+  const effectiveBatchTotalCount = isIsolated
+    ? (workspaceForActiveSession?.batchTotalCount ?? effectiveScenes.length)
+    : (draftWorkspace.batchTotalCount ?? effectiveScenes.length);
+
+  if (
+    isIsolated &&
+    workspaceForActiveSession?.batches &&
+    workspaceForActiveSession.batches.length > 0
+  ) {
+    const projected = projectAgentSessionBatchCollection(
+      workspaceForActiveSession.batches,
+      workspaceForActiveSession.activeBatchFilter ?? "all"
+    );
+    const filteredCollection = filterBatchCollectionByAoi(projected, effectiveAoi);
+    if (filteredCollection.batches.length > 0) {
+      return filteredCollection.totalCount;
+    }
+  }
+
+  const filtered = effectiveScenes.filter((s) => sceneIntersectsAoiBbox(s, effectiveAoi));
+  if (filtered.length !== effectiveScenes.length) {
+    return filtered.length;
+  }
+  return effectiveBatchTotalCount;
+}

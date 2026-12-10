@@ -146,8 +146,8 @@ import {
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
   resolveAgentSessionSourceLabel,
+  resolveAgentTitlebarSceneCount,
   setAgentSessionWorkspaceCacheState,
-  sceneIntersectsAoiBbox,
   setAgentSessionBatchFilter,
   setAgentSessionWorkspaceState,
   upsertAgentSessionBatch,
@@ -3605,7 +3605,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const currentSessionId = activeAgentSessionIdRef.current;
       if (!currentSessionId) return;
       try {
-        const prevViews = agentKnownSourceViewsRef.current;
+        const prevViews =
+          agentKnownSourceViewsRef.current.length > 0
+            ? agentKnownSourceViewsRef.current
+            : sourceViewsRef.current;
         const nextViews = await getSourceViews();
         agentKnownSourceViewsRef.current = nextViews;
         const picked =
@@ -10812,37 +10815,42 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return localizedSourceDisplayName(activeResourceId, locale) || agentSourceNames[activeResourceId] || canonicalSourceDisplayName(activeResourceId);
   }, [scientificMode, demSource, activeResourceId, agentSourceNames, locale]);
 
+  useEffect(() => {
+    if (newChatNonce > 0) {
+      setAgentSessionWorkspace(null);
+      setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+    }
+  }, [newChatNonce]);
+
   const agentProjectedBatchCollection = useMemo(() => {
     if (!agentIsIsolated) return null;
     const projected = projectAgentSessionBatchCollection(
-      agentSessionWorkspace?.batches ?? [],
-      agentSessionWorkspace?.activeBatchFilter ?? "all"
+      agentWorkspaceForActiveSession?.batches ?? [],
+      agentWorkspaceForActiveSession?.activeBatchFilter ?? "all"
     );
     return filterBatchCollectionByAoi(projected, agentEffectiveAoi);
   }, [
     agentIsIsolated,
-    agentSessionWorkspace?.batches,
-    agentSessionWorkspace?.activeBatchFilter,
+    agentWorkspaceForActiveSession?.batches,
+    agentWorkspaceForActiveSession?.activeBatchFilter,
     agentEffectiveAoi,
   ]);
 
-  const agentTitlebarSceneCount = useMemo(() => {
-    if (agentProjectedBatchCollection && agentProjectedBatchCollection.batches.length > 0) {
-      return agentProjectedBatchCollection.totalCount;
-    }
-    const filtered = agentEffectiveScenes.filter((s) =>
-      sceneIntersectsAoiBbox(s, agentEffectiveAoi)
-    );
-    if (filtered.length !== agentEffectiveScenes.length) {
-      return filtered.length;
-    }
-    return agentEffectiveBatchTotalCount;
-  }, [
-    agentProjectedBatchCollection,
-    agentEffectiveScenes,
-    agentEffectiveAoi,
-    agentEffectiveBatchTotalCount,
-  ]);
+  const agentTitlebarSceneCount = useMemo(
+    () =>
+      resolveAgentTitlebarSceneCount({
+        isIsolated: agentIsIsolated,
+        activeSessionId: activeAgentSessionId,
+        sessionWorkspace: agentSessionWorkspace,
+        draftWorkspace: agentDraftWorkspace,
+      }),
+    [
+      agentIsIsolated,
+      activeAgentSessionId,
+      agentSessionWorkspace,
+      agentDraftWorkspace,
+    ]
+  );
 
   const activeRailSourceLabel = useMemo(() => {
     if (effectivePageRoute !== "agent") {
