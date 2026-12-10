@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "@/i18n";
-import type { AccountId } from "@/shell/api/types";
+import type { AccountId, ExistingDownloadPrecheckResult } from "@/shell/api/types";
 
 import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
 import {
@@ -135,6 +135,8 @@ export function LandsatDownloadConfirmation({
   activeResourceId,
   selectedScenes,
   duplicateMatches,
+  precheckResult,
+  precheckLoading,
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
@@ -152,6 +154,8 @@ export function LandsatDownloadConfirmation({
   activeResourceId?: string | null;
   selectedScenes?: SceneRow[];
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
+  precheckResult?: ExistingDownloadPrecheckResult | null;
+  precheckLoading?: boolean;
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (policy: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
@@ -381,6 +385,8 @@ export function LandsatDownloadConfirmation({
         activeResourceId={activeResourceId ?? "science.landsat.c2-l2.v1"}
         selectedScenes={selectedScenes}
         duplicateMatches={duplicateMatches}
+        precheckResult={precheckResult}
+        precheckLoading={precheckLoading}
         duplicatePolicy={duplicatePolicy}
         onDuplicatePolicyChange={onDuplicatePolicyChange}
         onOutputRootChange={onOutputRootChange}

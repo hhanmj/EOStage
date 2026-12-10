@@ -16,7 +16,13 @@ import {
   type LandsatContentSelection,
 } from "@/lib/landsatAssetSelection";
 import { landsatAssetDisplayName, landsatAssetRoleLabel } from "@/lib/landsatAssetDetails";
-import type { AccountId } from "@/shell/api/types";
+import type {
+  AccountId,
+  ExistingDownloadFileProblem,
+  ExistingDownloadFileState,
+  ExistingDownloadPrecheckResult,
+} from "@/shell/api/types";
+import { truncateMiddle } from "@/shell/api/rowProjection";
 import type { DesktopLandsatAssetDetail } from "@/lib/desktopShellBridge";
 import {
   SENTINEL2_L1C_BANDS,
@@ -232,6 +238,8 @@ export interface DownloadDestinationConfirmationProps {
     outputDir: string;
   }) => Promise<void>;
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
+  precheckResult?: ExistingDownloadPrecheckResult | null;
+  precheckLoading?: boolean;
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (p: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
@@ -255,6 +263,8 @@ export function DownloadDestinationConfirmation({
   onConfirmOpticalDelivery,
   onConfirmSarCompanions,
   duplicateMatches,
+  precheckResult,
+  precheckLoading,
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
@@ -276,6 +286,27 @@ export function DownloadDestinationConfirmation({
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
+
+  const completeExisting: ExistingDownloadFileState[] = useMemo(() => {
+    if (precheckResult) {
+      return precheckResult.complete_existing;
+    }
+    if (duplicateMatches && duplicateMatches.length > 0) {
+      return duplicateMatches.map((m) => ({
+        scene_id: m.scene_id,
+        file_name: m.path.split(/[\\/]/).pop() || m.scene_id,
+        path: m.path,
+        actual_bytes: typeof m.size_bytes === "number" ? m.size_bytes : 0,
+        expected_bytes: null,
+      }));
+    }
+    return [];
+  }, [precheckResult, duplicateMatches]);
+
+  const corruptedOrIncomplete: ExistingDownloadFileProblem[] = useMemo(
+    () => precheckResult?.corrupted_or_incomplete ?? [],
+    [precheckResult],
+  );
 
   // Unified delivery sheet controls (Item 3)
   const datasetFamily = useMemo(
@@ -711,24 +742,36 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
-        {duplicateMatches && duplicateMatches.length > 0 && (
+        {precheckLoading && (
+          <div
+            data-testid="download-precheck-loading"
+            className="mt-4 flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 px-3 py-2 text-xs text-sp-text-secondary"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            <span>{t("panels.downloadDestination.precheckScanning")}</span>
+          </div>
+        )}
+
+        {completeExisting.length > 0 && (
           <div
             data-testid="download-duplicate-policy"
-            className="mt-4 space-y-2 rounded-sp-md border border-sp-warning-border/60 bg-sp-warning-bg/20 p-3 text-xs"
+            className="mt-4 space-y-2 rounded-sp-md border border-sp-status-success/40 bg-sp-success-bg/40 p-3 text-xs"
           >
             <div className="font-semibold text-sp-text">
-              {t("panels.downloadDestination.existingDuplicateTitle", {
-                count: duplicateMatches.length,
+              {t("panels.downloadDestination.existingCompleteTitle", {
+                count: completeExisting.length,
               })}
             </div>
-            <div className="max-h-24 space-y-1 overflow-y-auto text-sp-text-muted">
-              {duplicateMatches.map((dup) => (
-                <div key={`${dup.scene_id}:${dup.path}`} className="flex items-center justify-between gap-2 font-mono">
-                  <span className="truncate" title={dup.path}>
-                    {dup.scene_id} · {dup.path}
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-secondary">
+              {completeExisting.map((item) => (
+                <div key={`${item.scene_id}:${item.path}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate" title={item.path}>
+                    {truncateMiddle(item.file_name || item.scene_id, 22, 16)}
                   </span>
-                  {typeof dup.size_bytes === "number" && dup.size_bytes > 0 && (
-                    <span className="shrink-0 tabular-nums">{formatByteSize(dup.size_bytes)}</span>
+                  {item.actual_bytes > 0 && (
+                    <span className="shrink-0 tabular-nums text-sp-text-muted">
+                      {formatByteSize(item.actual_bytes)}
+                    </span>
                   )}
                 </div>
               ))}
@@ -743,7 +786,7 @@ export function DownloadDestinationConfirmation({
                   disabled={busy}
                   onChange={() => handleDuplicatePolicySelect("skip")}
                 />
-                <span>{t("panels.downloadDestination.existingDuplicateSkip")}</span>
+                <span>{t("panels.downloadDestination.existingCompleteSkip")}</span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer text-sp-text">
                 <input
@@ -756,6 +799,39 @@ export function DownloadDestinationConfirmation({
                 />
                 <span>{t("panels.downloadDestination.existingDuplicateOverwrite")}</span>
               </label>
+            </div>
+          </div>
+        )}
+
+        {corruptedOrIncomplete.length > 0 && (
+          <div
+            data-testid="download-corrupted-precheck"
+            className="mt-3 space-y-2 rounded-sp-md border border-sp-status-warning/50 bg-sp-warning-bg/45 p-3 text-xs"
+          >
+            <div className="font-semibold text-sp-warning-text">
+              {t("panels.downloadDestination.corruptedPrecheckTitle", {
+                count: corruptedOrIncomplete.length,
+              })}
+            </div>
+            <div className="text-sp-text-secondary">
+              {t("panels.downloadDestination.corruptedPrecheckNote")}
+            </div>
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-secondary">
+              {corruptedOrIncomplete.map((prob) => (
+                <div key={`${prob.scene_id}:${prob.path}:${prob.reason_code}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate text-sp-text" title={prob.path}>
+                    {truncateMiddle(prob.file_name || prob.scene_id, 22, 16)}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2 font-sans">
+                    <span className="rounded-sp-sm bg-sp-danger-bg px-1.5 py-0.5 font-medium text-sp-danger-text">
+                      {t(`panels.downloadDestination.problemReason.${prob.reason_code}` as MessageKey)}
+                    </span>
+                    <span className="font-mono tabular-nums text-sp-text-muted">
+                      {formatByteSize(prob.actual_bytes)}
+                    </span>
+                  </span>
+                </div>
+              ))}
             </div>
           </div>
         )}

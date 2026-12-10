@@ -806,3 +806,60 @@ test("XYZ Tianditu submission failure keeps modal open, displays error, and offe
   fireEvent.click(screen.getByTestId("confirm-open-tianditu-account-btn"));
   assert.deepEqual(accountTargets, ["tianditu"]);
 });
+
+test("precheck UI separates complete_existing (skippable) from corrupted_or_incomplete (re-download) with localized reasons", () => {
+  const completeExisting = Array.from({ length: 116 }, (_, idx) => ({
+    scene_id: `S1A_IW_SLC__1SDV_${String(idx + 1).padStart(3, "0")}`,
+    file_name: `S1A_IW_SLC__1SDV_20260101T000000_${String(idx + 1).padStart(3, "0")}.zip`,
+    path: `F:/downloads/default/S1A_IW_SLC__1SDV_20260101T000000_${String(idx + 1).padStart(3, "0")}.zip`,
+    actual_bytes: 4_200_000_000,
+    expected_bytes: 4_200_000_000,
+  }));
+
+  render(
+    <DownloadDestinationConfirmation
+      draft={draft()}
+      chooseDirectory={async () => null}
+      onCancel={() => undefined}
+      onConfirm={async () => undefined}
+      duplicatePolicy="skip"
+      precheckResult={{
+        existing_count: 116,
+        existing_scenes: completeExisting.map((item) => ({
+          scene_id: item.scene_id,
+          path: item.path,
+          size_bytes: item.actual_bytes,
+        })),
+        complete_existing: completeExisting,
+        corrupted_or_incomplete: [
+          {
+            scene_id: "S1A_CORRUPT_ZIP",
+            file_name: "S1A_IW_SLC__1SDV_20260102T000000_CORRUPT.zip",
+            path: "F:/downloads/default/S1A_IW_SLC__1SDV_20260102T000000_CORRUPT.zip",
+            actual_bytes: 512,
+            expected_bytes: 4_200_000_000,
+            reason_code: "truncated_zip",
+          },
+          {
+            scene_id: "S1A_PART_FILE",
+            file_name: "S1A_IW_SLC__1SDV_20260103T000000_PARTIAL.zip",
+            path: "F:/downloads/default/S1A_IW_SLC__1SDV_20260103T000000_PARTIAL.zip",
+            actual_bytes: 1024,
+            expected_bytes: 4_200_000_000,
+            reason_code: "incomplete_part",
+          },
+        ],
+      }}
+    />,
+  );
+
+  const completePanel = screen.getByTestId("download-duplicate-policy");
+  assert.match(completePanel.textContent ?? "", /完整已存在：116 景（默认跳过）/);
+  assert.match(completePanel.textContent ?? "", /跳过完整文件仅下载其余/);
+  assert.match(completePanel.textContent ?? "", /全部重新下载/);
+
+  const corruptedPanel = screen.getByTestId("download-corrupted-precheck");
+  assert.match(corruptedPanel.textContent ?? "", /损坏或不完整：2 景（将自动重新下载）/);
+  assert.match(corruptedPanel.textContent ?? "", /压缩包截断\/损坏/);
+  assert.match(corruptedPanel.textContent ?? "", /断点下载未完成 \(\.part\)/);
+});

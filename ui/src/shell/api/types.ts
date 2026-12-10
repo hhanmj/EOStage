@@ -419,6 +419,7 @@ export interface ExistingDownloadCheckItem {
   scene_id: string;
   file_name: string;
   target_relpath?: string | null;
+  expected_bytes?: number | null;
 }
 
 export interface ExistingDownloadMatch {
@@ -426,6 +427,46 @@ export interface ExistingDownloadMatch {
   path: string;
   size_bytes: number;
   task_title?: string | null;
+}
+
+export type ExistingDownloadProblemCode =
+  | "truncated_zip"
+  | "invalid_geotiff"
+  | "invalid_hdf5"
+  | "invalid_eof"
+  | "size_mismatch"
+  | "zero_byte"
+  | "incomplete_part"
+  | "unsupported_format";
+
+export interface ExistingDownloadFileState {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+}
+
+export interface ExistingDownloadFileProblem {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+  reason_code: ExistingDownloadProblemCode;
+}
+
+export interface ExistingDownloadPrecheckOptions {
+  searchBatchId?: string | null;
+  selectedIds?: string[];
+  allMatching?: boolean;
+}
+
+export interface ExistingDownloadPrecheckResult {
+  existing_count: number;
+  existing_scenes: ExistingDownloadMatch[];
+  complete_existing: ExistingDownloadFileState[];
+  corrupted_or_incomplete: ExistingDownloadFileProblem[];
 }
 
 export * from "./agentTypes.ts";
