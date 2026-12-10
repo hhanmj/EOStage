@@ -4917,6 +4917,13 @@ function WorkbenchMapComponent({
         images.push({ id: "catalog-preview", bbox: previewBbox, url: preview.url });
       }
     }
+    if (adminPreviewGeometry) {
+      externalVectors.push({
+        id: "admin-boundary-preview",
+        geojson: adminPreviewGeometry,
+        opacity: 0.9,
+      });
+    }
     const footprintsVisible = gisEffectiveVisible("workbench:scene-footprints");
     return buildGlobeLayers({
       aoiGeometry: gisEffectiveVisible("aoi:active") ? aoiGeometry : null,
@@ -4932,7 +4939,7 @@ function WorkbenchMapComponent({
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
-    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId]);
+    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId, adminPreviewGeometry]);
 
   return (
     <div
@@ -5637,7 +5644,15 @@ function WorkbenchMapComponent({
                       <Polygon
                         key={`admin-preview:${key}`}
                         positions={positions!}
-                        pathOptions={{ color: "#2563eb", weight: 2, dashArray: "6 5", fill: false, className: "admin-boundary-preview" }}
+                        pathOptions={{
+                          color: "#2563eb",
+                          weight: 2.5,
+                          dashArray: "6 5",
+                          fill: !hasActiveRasterOverlay,
+                          fillColor: "#2563eb",
+                          fillOpacity: 0.12,
+                          className: "admin-boundary-preview",
+                        }}
                         interactive={false}
                       />
                     )}

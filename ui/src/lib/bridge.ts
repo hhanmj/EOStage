@@ -9,6 +9,7 @@ import { ADMIN_BOUNDARY_INDEX, type AdminBoundaryLite } from "@/data/adminBounda
 import asfCapabilitiesFixture from "../../../contracts/v3/asf-capabilities.v1.json" with { type: "json" };
 import resourceRegistryFixture from "../../../contracts/v3/resource-registry.v1.json" with { type: "json" };
 import { formatBridgeErrorValue } from "./bridgeErrorFormat.ts";
+import { canonicalAdministrativeAoiGeometry } from "./administrativeAoiGeometry.ts";
 import { getTransferEnginePrefs } from "./transferEnginePrefs.ts";
 import {
   getDesktopShellBridge,
@@ -4543,6 +4544,77 @@ export async function setWorkingAoiGeojsonFeatures(
   }
 
   return setWorkingAoi(geojson, displayName, "uploaded_geometry");
+}
+
+export type NormalizedAoiGeometryResult =
+  | { ok: true; geometry: Record<string, unknown>; bbox: [number, number, number, number] | null }
+  | ApiError;
+
+function parseNormalizedBboxTuple(raw: unknown): [number, number, number, number] | null {
+  if (Array.isArray(raw) && raw.length >= 4) {
+    const nums = raw.slice(0, 4).map(Number);
+    if (nums.every(Number.isFinite)) {
+      return [nums[0], nums[1], nums[2], nums[3]];
+    }
+  }
+  const obj = recordValue(raw);
+  if (obj) {
+    const nums = [obj.west, obj.south, obj.east, obj.north].map(Number);
+    if (nums.every(Number.isFinite)) {
+      return [nums[0], nums[1], nums[2], nums[3]];
+    }
+  }
+  return null;
+}
+
+export async function normalizeMergedAoiGeometry(
+  geojson: Json,
+  fallbackGeometry?: Record<string, unknown> | null,
+): Promise<NormalizedAoiGeometryResult> {
+  if (isTauriDesktopHost()) {
+    const normalizer = getDesktopShellBridge().application.aoiNormalize;
+    if (typeof normalizer !== "function") {
+      return { ok: false, error: "当前桌面 API 未暴露 AOI 归一化接口", code: "GUI003" };
+    }
+    const record = recordValue(await normalizer({
+      geojson,
+      feature_ids: [],
+      name_field: "",
+      download_mode: "merge",
+    }));
+    if (!record) {
+      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+    }
+    if (record.ok !== true) {
+      return {
+        ok: false,
+        error: typeof record.context === "string" && record.context !== record.error
+          ? `${String(record.error ?? "AOI 要素归一化失败")}：${record.context}`
+          : String(record.error ?? "AOI 要素归一化失败"),
+        code: typeof record.code === "string" ? record.code : "AOI_NORMALIZE_INVALID",
+      };
+    }
+    const normalizedGeometry = canonicalAdministrativeAoiGeometry(record.geometry ?? record.aoi_geojson);
+    if (!normalizedGeometry) {
+      return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
+    }
+    const bbox = parseNormalizedBboxTuple(record.bbox) ?? (() => {
+      const b = bboxFromGeojson(normalizedGeometry as Json);
+      return [b.west, b.south, b.east, b.north] as [number, number, number, number];
+    })();
+    return { ok: true, geometry: normalizedGeometry, bbox };
+  }
+
+  const direct = canonicalAdministrativeAoiGeometry(fallbackGeometry ?? geojson);
+  if (!direct) {
+    return { ok: false, error: "AOI 合并几何无效，缺少有效 Polygon 或 MultiPolygon", code: "AOI_NORMALIZE_INVALID" };
+  }
+  const b = bboxFromGeojson(direct as Json);
+  return {
+    ok: true,
+    geometry: direct,
+    bbox: [b.west, b.south, b.east, b.north],
+  };
 }
 
 export async function setWorkingAoiFileFeatures(
