@@ -20,6 +20,7 @@ import {
   HardDrive,
   Copy,
   Maximize2,
+  Search,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -115,6 +116,7 @@ import {
   taskMatchesStatusFilter,
   type DownloadStatusFilter,
 } from "./downloadFilterLogic.ts";
+import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts";
 import { DownloadTaskRow } from "./DownloadTaskRow.tsx";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import type { DownloadLayout } from "@/lib/generated/v3-contracts";
@@ -1934,6 +1936,10 @@ export function TaskDetailView({
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
   const [gacosStatus, setGacosStatus] = useState<Extract<DesktopGacosSubmissionResult, { ok: true }> | null>(null);
   const [previewItem, setPreviewItem] = useState<{ itemId: string; title: string; url: string | null } | null>(null);
+  const [itemQuery, setItemQuery] = useState("");
+  const [itemStatusFilter, setItemStatusFilter] = useState<"all" | "completed" | "failed">("all");
+  const [listCopyCount, setListCopyCount] = useState<number | null>(null);
+  const [copiedItemKey, setCopiedItemKey] = useState<string | null>(null);
 
   const detailKind = useMemo(() => classifyDetailTaskKind(task), [task]);
   const isGacos = detailKind === "gacos";
@@ -2151,6 +2157,87 @@ export function TaskDetailView({
   }, [task.bbox, task.frozen_search_params, gacosStatus]);
   const bboxLabel = formatTaskBbox(effectiveBbox);
 
+  const domainLabel = t(classifyTaskDomain(task).labelKey);
+  const resolvedProviderLabel =
+    providerLabel ||
+    normalizeTaskProviderLabel(task.source_provider_id) ||
+    task.source_provider_id ||
+    t("downloads.detail.unknown");
+
+  const hasFailedPageItems = useMemo(
+    () => pageItems.some((e) => e.status === "failed"),
+    [pageItems],
+  );
+
+  const filteredPageItems = useMemo(() => {
+    const q = itemQuery.trim().toLowerCase();
+    return pageItems.filter((entry) => {
+      if (itemStatusFilter === "completed" && entry.status !== "completed") {
+        return false;
+      }
+      if (itemStatusFilter === "failed" && entry.status !== "failed") {
+        return false;
+      }
+      if (!q) return true;
+      const label = (extractPathBasename(entry.destination) ?? entry.item.display_name ?? entry.item.item_id).toLowerCase();
+      return label.includes(q) || entry.item.item_id.toLowerCase().includes(q);
+    });
+  }, [pageItems, itemQuery, itemStatusFilter]);
+
+  const handleCopyAllPaths = async () => {
+    const lines = filteredPageItems.map(
+      (entry) => entry.destination || entry.item.display_name || entry.item.item_id,
+    );
+    if (lines.length === 0) return;
+    try {
+      const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+      if (!clipboard || typeof clipboard.writeText !== "function") return;
+      await clipboard.writeText(lines.join("\n"));
+      setListCopyCount(lines.length);
+      window.setTimeout(() => setListCopyCount(null), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopySingleItem = async (key: string, value: string) => {
+    try {
+      const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+      if (!clipboard || typeof clipboard.writeText !== "function") return;
+      await clipboard.writeText(value);
+      setCopiedItemKey(key);
+      window.setTimeout(() => setCopiedItemKey((cur) => (cur === key ? null : cur)), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (filteredPageItems.length === 0 || typeof document === "undefined") return;
+    const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`;
+    const rows = [
+      ["filename", "status", "bytes", "acquisition_time", "path"].join(","),
+      ...filteredPageItems.map((entry) =>
+        [
+          escapeCsv(extractPathBasename(entry.destination) ?? entry.item.display_name ?? entry.item.item_id),
+          escapeCsv(entry.status),
+          String(entry.total_bytes ?? entry.bytes_completed ?? 0),
+          escapeCsv(entry.item.acquisition_datetime ?? ""),
+          escapeCsv(entry.destination ?? ""),
+        ].join(","),
+      ),
+    ];
+    const blob = new Blob([`\uFEFF${rows.join("\n")}`], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${task.task_id}-manifest.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   const taskTypeLabelKey =
     detailKind === "gacos"
       ? "downloads.detail.gacosTask"
@@ -2328,6 +2415,12 @@ export function TaskDetailView({
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-sp-divider">
           <div>
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.dataDomain")}</div>
+            <div className="text-xs font-semibold text-sp-text mt-1">
+              {domainLabel}
+            </div>
+          </div>
+          <div>
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.taskType")}</div>
             <div className="text-xs font-semibold text-sp-text mt-1">
               {t(taskTypeLabelKey)}
@@ -2336,7 +2429,7 @@ export function TaskDetailView({
           <div>
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.provider")}</div>
             <div className="text-xs font-semibold text-sp-text mt-1">
-              {providerLabel || task.source_provider_id || t("downloads.detail.unknown")}
+              {resolvedProviderLabel}
             </div>
           </div>
           <div>
@@ -2811,10 +2904,10 @@ export function TaskDetailView({
               </span>
             )}
           </div>
-          {task.dataset && (
+          {(task.dataset || task.source_provider_id) && (
             <div className="text-xs">
               <span className="text-sp-text-muted">{t("downloads.detail.demDataset")}: </span>
-              <span className="font-semibold text-sp-text">{taskDataTypeLabel(taskDataTypeKey(task))}</span>
+              <span className="font-semibold text-sp-text">{displayTitle}</span>
             </div>
           )}
           {pageLoading && pageItems.length === 0 ? (
@@ -2861,18 +2954,88 @@ export function TaskDetailView({
             data-testid="detail-section-imagery"
             className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-semibold text-sp-text">
-                {t("downloads.detail.imagerySectionTitle", {
-                  count: totalItemCount,
-                })}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="text-xs font-semibold text-sp-text">
+                  {t("downloads.detail.imagerySectionTitle", {
+                    count: totalItemCount,
+                  })}
+                </div>
+                {isPageTruncated && (
+                  <span className="text-xs text-sp-text-muted">
+                    {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
+                  </span>
+                )}
               </div>
-              {isPageTruncated && (
-                <span className="text-xs text-sp-text-muted">
-                  {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
-                </span>
+              {pageItems.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="imagery-copy-all-paths-btn"
+                    onClick={() => void handleCopyAllPaths()}
+                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>
+                      {listCopyCount !== null
+                        ? t("downloads.detail.copiedCount", { count: listCopyCount })
+                        : t("downloads.detail.copyAllPaths")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="imagery-export-csv-btn"
+                    onClick={handleExportCsv}
+                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>{t("downloads.detail.exportCsv")}</span>
+                  </button>
+                </div>
               )}
             </div>
+            {(pageItems.length > 1 || hasFailedPageItems) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {pageItems.length > 1 && (
+                  <div className="relative flex-1 min-w-[180px]">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted" />
+                    <input
+                      type="text"
+                      value={itemQuery}
+                      onChange={(e) => setItemQuery(e.target.value)}
+                      placeholder={t("downloads.detail.filterItemsPlaceholder")}
+                      data-testid="imagery-list-search-input"
+                      className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-canvas pl-8 pr-2 text-[13px] text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                    />
+                  </div>
+                )}
+                {hasFailedPageItems && (
+                  <div className="flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas p-1 text-xs">
+                    {(["all", "completed", "failed"] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setItemStatusFilter(st)}
+                        className={cn(
+                          "rounded-sp-sm px-2 py-1 text-[13px] font-semibold cursor-pointer",
+                          itemStatusFilter === st
+                            ? "bg-sp-surface text-sp-text shadow-xs"
+                            : "text-sp-text-muted hover:text-sp-text",
+                        )}
+                      >
+                        {t(
+                          st === "all"
+                            ? "downloads.detail.statusAll"
+                            : st === "completed"
+                              ? "downloads.detail.statusCompleted"
+                              : "downloads.detail.statusFailed",
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {previewItem && (
               task.batch_id ? (
                 <div className="h-[360px] min-w-0 overflow-hidden rounded-sp-sm border border-sp-line">
@@ -2910,56 +3073,95 @@ export function TaskDetailView({
             {pageLoading && pageItems.length === 0 ? (
               <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
             ) : pageItems.length > 0 ? (
-              <div className="space-y-2 max-h-72 overflow-y-auto">
-                {pageItems.map((entry) => {
-                  const canPreview = hasPreviewableQuicklook(entry.item);
-                  const quicklookUrl = extractSnapshotItemQuicklookUrl(entry.item);
-                  const fileLabel = extractPathBasename(entry.destination) ?? entry.item.display_name;
-                  return (
-                    <div
-                      key={entry.item.item_id}
-                      className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2 min-w-0">
-                        <span className="font-mono font-semibold text-sp-text truncate" title={entry.item.display_name}>
-                          {fileLabel}
-                        </span>
-                        <div className="flex items-center gap-2 shrink-0">
-                          {canPreview && (
+              filteredPageItems.length > 0 ? (
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {filteredPageItems.map((entry) => {
+                    const canPreview = hasPreviewableQuicklook(entry.item);
+                    const quicklookUrl = extractSnapshotItemQuicklookUrl(entry.item);
+                    const fileLabel = extractPathBasename(entry.destination) ?? entry.item.display_name;
+                    const metaBadges = extractItemMetadataBadges(entry.item);
+                    const itemCopyNameKey = `name:${entry.item.item_id}`;
+                    const itemCopyPathKey = `path:${entry.item.item_id}`;
+                    return (
+                      <div
+                        key={entry.item.item_id}
+                        className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <span className="font-mono font-semibold text-sp-text truncate" title={entry.destination ?? entry.item.display_name}>
+                            {fileLabel}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
                             <button
                               type="button"
-                              onClick={() =>
-                                setPreviewItem({
-                                  itemId: entry.item.item_id,
-                                  title: entry.item.display_name,
-                                  url: quicklookUrl,
-                                })
-                              }
-                              className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover cursor-pointer"
+                              onClick={() => void handleCopySingleItem(itemCopyNameKey, fileLabel)}
+                              title={t("downloads.detail.copyFilename")}
+                              className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
                             >
-                              {t("downloads.detail.previewQuicklook")}
+                              <Copy className="h-2.5 w-2.5" />
+                              <span>{copiedItemKey === itemCopyNameKey ? t("downloads.detail.copied") : t("downloads.detail.copyFilename")}</span>
                             </button>
-                          )}
-                          <span className="text-sp-text-muted">{localizedItemStatus(entry.status)}</span>
+                            {entry.destination && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopySingleItem(itemCopyPathKey, entry.destination!)}
+                                title={t("downloads.detail.copyPath")}
+                                className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+                              >
+                                <Copy className="h-2.5 w-2.5" />
+                                <span>{copiedItemKey === itemCopyPathKey ? t("downloads.detail.copied") : t("downloads.detail.copyPath")}</span>
+                              </button>
+                            )}
+                            {canPreview && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewItem({
+                                    itemId: entry.item.item_id,
+                                    title: entry.item.display_name,
+                                    url: quicklookUrl,
+                                  })
+                                }
+                                className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover cursor-pointer"
+                              >
+                                {t("downloads.detail.previewQuicklook")}
+                              </button>
+                            )}
+                            <span className="rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary">
+                              {localizedItemStatus(entry.status)}
+                            </span>
+                          </div>
                         </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="truncate font-mono">
+                              {entry.item.acquisition_datetime ?? entry.item.provider_id}
+                            </span>
+                            {metaBadges.map((badge) => (
+                              <span
+                                key={badge}
+                                className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono text-xs text-sp-text-secondary"
+                              >
+                                {badge}
+                              </span>
+                            ))}
+                          </div>
+                          <span className="font-mono tabular-nums shrink-0">
+                            {entry.total_bytes
+                              ? `${formatBytes(entry.bytes_completed)} / ${formatBytes(entry.total_bytes)}`
+                              : formatBytes(entry.bytes_completed)}
+                          </span>
+                        </div>
+                        {entry.failure?.reason_zh && (
+                          <div className="text-sp-danger-text">{entry.failure.reason_zh}</div>
+                        )}
                       </div>
-                      <div className="flex items-center justify-between gap-2 text-sp-text-muted">
-                        <span className="truncate font-mono">
-                          {entry.item.acquisition_datetime ?? entry.item.provider_id}
-                        </span>
-                        <span className="font-mono tabular-nums shrink-0">
-                          {entry.total_bytes
-                            ? `${formatBytes(entry.bytes_completed)} / ${formatBytes(entry.total_bytes)}`
-                            : formatBytes(entry.bytes_completed)}
-                        </span>
-                      </div>
-                      {entry.failure?.reason_zh && (
-                        <div className="text-sp-danger-text">{entry.failure.reason_zh}</div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-xs text-sp-text-muted">{t("downloads.detail.noMatchingItems")}</div>
+              )
             ) : task.scene_items && task.scene_items.length > 0 ? (
               <div className="space-y-2 max-h-72 overflow-y-auto">
                 {task.scene_items.map((item) => (

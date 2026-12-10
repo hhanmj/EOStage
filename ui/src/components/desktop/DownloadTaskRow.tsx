@@ -68,6 +68,7 @@ import {
   shouldHideRedundantDatasetToken,
   taskProductBadgeMeta,
 } from "./downloadFilterLogic.ts";
+import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
@@ -464,7 +465,10 @@ export function DownloadTaskRow({
   const providerLabel = normalizeTaskProviderLabel(task.provider);
   const dataChannelLabel = taskDataChannelLabel(task.data_channel);
   const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
-  const showDataChannel = task.data_channel !== undefined;
+  const showDataChannel =
+    typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
+  const domainEntry = classifyTaskDomain(task);
+  const domainLabel = t(domainEntry.labelKey);
   const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
   const dataType =
@@ -473,6 +477,7 @@ export function DownloadTaskRow({
       : isGacosWebform && badgeMeta.label === displayTitle
         ? t("downloads.row.gacosTypeBadge")
         : badgeMeta.label;
+  const showProductBadge = Boolean(dataType && dataType !== "—" && dataType !== displayTitle && dataType !== domainLabel);
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
   const singleSceneName =
@@ -644,23 +649,31 @@ export function DownloadTaskRow({
                 {displayTitle}
               </span>
               <span
-                className={cn(
-                  "inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight",
-                  badgeMeta.isSubset && "border border-sp-line text-sp-text-secondary"
-                )}
-                title={badgeMeta.isSubset ? t("downloads.row.subsetAoiDelivery", { label: dataType }) : dataType}
+                data-testid="task-domain-badge"
+                className="inline-flex items-center shrink-0 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 py-1 text-xs font-medium text-sp-text-secondary leading-tight"
               >
-                <span>{dataType}</span>
-                {badgeMeta.isSubset && (
-                  <span
-                    data-testid="subset-scissors-badge"
-                    className="inline-flex h-3.5 w-3.5 items-center justify-center bg-transparent text-sp-text-secondary"
-                    title={t("downloads.row.subsetAoiShort")}
-                  >
-                    <Scissors className="-rotate-45 h-3 w-3" />
-                  </span>
-                )}
+                {domainLabel}
               </span>
+              {showProductBadge && (
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight",
+                    badgeMeta.isSubset && "border border-sp-line text-sp-text-secondary"
+                  )}
+                  title={badgeMeta.isSubset ? t("downloads.row.subsetAoiDelivery", { label: dataType }) : dataType}
+                >
+                  <span>{dataType}</span>
+                  {badgeMeta.isSubset && (
+                    <span
+                      data-testid="subset-scissors-badge"
+                      className="inline-flex h-3.5 w-3.5 items-center justify-center bg-transparent text-sp-text-secondary"
+                      title={t("downloads.row.subsetAoiShort")}
+                    >
+                      <Scissors className="-rotate-45 h-3 w-3" />
+                    </span>
+                  )}
+                </span>
+              )}
               {showDataChannel && (
                 <span
                   data-testid="task-data-channel-badge"

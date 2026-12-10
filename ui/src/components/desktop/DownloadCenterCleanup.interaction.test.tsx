@@ -18,6 +18,14 @@ import {
   hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
 } from "./taskDetailLogic";
+import {
+  CATALOG_CATEGORY_TO_DOMAIN,
+  classifyTaskDomain,
+  extractItemMetadataBadges,
+} from "./taskTaxonomy";
+import catalogRegistryRaw from "../../lib/dataSourceCatalogRegistry.json" with { type: "json" };
+import { taskDataTypeKey } from "./downloadFilterLogic";
+import { humanTaskLabel } from "../../shell/api/taskCardNaming";
 
 test.afterEach(() => {
   cleanup();
@@ -641,4 +649,66 @@ test("Major-5: hasPreviewableQuicklook supports NISAR routes[].locator, CDSE S2,
     }),
     false,
   );
+});
+
+test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM, em-dash, and 未知渠道", async () => {
+  // 1. Internal classification taxonomy covers 4 canonical domains
+  assert.equal(classifyTaskDomain({ source_provider_id: "asf.catalog", task_type: "sentinel1_slc" }).domain, "sar_imagery");
+  assert.equal(classifyTaskDomain({ dataset: "optical.sentinel-2.l2a" }).domain, "optical_imagery");
+  assert.equal(classifyTaskDomain({ source_provider_id: "dem.cop30.v1" }).domain, "auxiliary_data");
+  assert.equal(classifyTaskDomain({ source_provider_id: "sentinel1.orbit" }).domain, "auxiliary_data");
+  assert.equal(classifyTaskDomain({ source_provider_id: "gacos.webform" }).domain, "atmospheric_correction");
+
+  // 2. DEM with null dataset_id is named Copernicus DEM 30m, never "SAR 影像"
+  const demLabel = humanTaskLabel({ provider_id: "dem.cop30.v1", dataset_id: null, selected_count: 1 });
+  assert.equal(demLabel.title, "Copernicus DEM 30m (GLO-30)");
+  assert.equal(demLabel.title.includes("SAR"), false);
+
+  // 3. taskDataTypeKey never returns "—"
+  assert.equal(
+    taskDataTypeKey({ source_provider_id: "asf.catalog", task_type: "sentinel1_slc", dataset: "—" }),
+    "Sentinel-1 SLC",
+  );
+  assert.equal(
+    taskDataTypeKey({ source_provider_id: "dem.cop30.v1", dataset: "—" }),
+    "builtin:dem_convert",
+  );
+
+  // 4. Empty data_channel does not render 未知渠道 badge
+  const gacos = makeGacosTask({ data_channel: "" });
+  const rowView = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer open variant="page" tasks={[gacos]} />
+    </I18nProvider>,
+  );
+  assert.ok(rowView.queryByText("未知渠道") === null);
+  assert.ok(rowView.getByText("大气校正数据"));
+
+  // 5. Delivered imagery list metadata badges and practical search/copy/export controls
+  assert.deepEqual(
+    extractItemMetadataBadges({
+      metadata: { path_number: 55, frame_number: 96, flight_direction: "ASCENDING" },
+      payload: {},
+    }),
+    ["Path 55 / Frame 96", "ASCENDING"],
+  );
+});
+
+test("Normative contract: every entry in dataSourceCatalogRegistry.json maps to an explicit scientific domain", () => {
+  const registry = catalogRegistryRaw as Record<string, { category?: string }>;
+  const entries = Object.entries(registry);
+  assert.ok(entries.length > 0);
+  for (const [resourceId, entry] of entries) {
+    assert.ok(
+      entry.category && CATALOG_CATEGORY_TO_DOMAIN[entry.category],
+      `Catalog category '${entry.category}' for '${resourceId}' must be mapped in CATALOG_CATEGORY_TO_DOMAIN`,
+    );
+    const classified = classifyTaskDomain({ source_provider_id: resourceId, dataset: resourceId });
+    assert.notEqual(
+      classified.domain,
+      "other",
+      `Catalog resource '${resourceId}' must not fall back to 'other'`,
+    );
+    assert.equal(classified.catalogResourceId, resourceId);
+  }
 });

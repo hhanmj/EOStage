@@ -363,7 +363,7 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     provider: subtitle,
     source_provider_id: summary.provider_id,
     task_type: summary.task_type,
-    dataset: summary.dataset_id ?? "—",
+    dataset: summary.dataset_id ?? "",
     status: summary.status,
     done_bytes: summary.transferred_bytes,
     total_bytes: summary.total_bytes,
