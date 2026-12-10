@@ -619,8 +619,8 @@ test("Major-5: hasPreviewableQuicklook supports NISAR routes[].locator, CDSE S2,
   );
   assert.equal(
     hasPreviewableQuicklook({
-      provider_id: "cdse.sentinel-2",
-      metadata: { dataset: "SENTINEL-2" },
+      provider_id: "copernicus.dataspace.odata",
+      metadata: { logical_dataset: "optical.sentinel-2.l2a" },
       payload: {},
     }),
     true,

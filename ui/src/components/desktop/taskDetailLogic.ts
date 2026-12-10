@@ -1,4 +1,9 @@
 import type { SnapshotItem } from "../../lib/generated/v3-contracts.ts";
+import {
+  SENTINEL2_L1C_LOGICAL_DATASET,
+  SENTINEL2_L2A_LOGICAL_DATASET,
+  SENTINEL2_L2A_PROVIDER_ID,
+} from "../../lib/sentinel2Catalog.ts";
 import type { ApplicationTask } from "../../shell/api/types.ts";
 import { isGacosWebformTask } from "../../shell/api/taskLogic.ts";
 
@@ -161,10 +166,11 @@ export function hasPreviewableQuicklook(
     return true;
   }
   const providerId = (item.provider_id ?? "").trim().toLowerCase();
-  const dataset = String(meta.dataset ?? "").trim().toUpperCase();
+  const logicalDataset = String(meta.logical_dataset ?? "").trim().toLowerCase();
   if (
-    providerId === "cdse.sentinel-2" ||
-    ((providerId === "cdse" || providerId.startsWith("cdse.")) && dataset.includes("SENTINEL-2"))
+    providerId === SENTINEL2_L2A_PROVIDER_ID ||
+    logicalDataset === SENTINEL2_L2A_LOGICAL_DATASET ||
+    logicalDataset === SENTINEL2_L1C_LOGICAL_DATASET
   ) {
     return true;
   }
