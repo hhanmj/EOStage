@@ -659,6 +659,59 @@ fn cooldown_does_not_rebuild_clients_on_every_poll() {
 }
 
 #[test]
+fn idle_watcher_rearms_for_an_immediate_transient_failure() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    let worker = Arc::new(FailureWorker(Mutex::new(HashMap::new())));
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    scheduler.set_network_policy(insar_core::ProxyPolicy::Direct);
+    // Let the coordinator complete its startup network-watch pass and go idle.
+    thread::sleep(Duration::from_secs(5));
+    seed(&mut store.lock().unwrap(), &dir.0.join("out"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !store
+        .lock()
+        .unwrap()
+        .load_network_paused_tasks()
+        .unwrap()
+        .contains_key("network-task")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "immediate failure did not re-arm network watching"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    scheduler.set_network_policy(insar_core::ProxyPolicy::Manual(
+        insar_core::ManualProxy::new("127.0.0.1", 9).unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while store
+        .lock()
+        .unwrap()
+        .load_task("network-task")
+        .unwrap()
+        .unwrap()
+        .runtime
+        .status
+        != insar_core::TaskLifecycleStatus::Completed
+    {
+        assert!(
+            Instant::now() < deadline,
+            "re-armed watcher did not auto-resume"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    scheduler.shutdown();
+}
+
+#[test]
 fn restart_with_unchanged_proxy_does_not_auto_resume_network_pause() {
     let dir = TempDir::new();
     let database = dir.0.join("store.sqlite3");

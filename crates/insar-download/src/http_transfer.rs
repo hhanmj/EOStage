@@ -8100,7 +8100,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let url = format!("http://{}/collapse.bin", listener.local_addr().unwrap());
-            let payload = (0..64 * 1024)
+            let payload = (0..4 * 1024 * 1024)
                 .map(|index| (index % 251) as u8)
                 .collect::<Vec<_>>();
             let expected = payload.clone();
@@ -8162,13 +8162,13 @@ mod tests {
                     };
                     write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"cooldown\"\r\n{content_range}Content-Length: {}\r\n\r\n", expected.len() - range_start).unwrap();
                     let mut position = range_start;
-                    let fast_end = (position + 16 * 1024).min(expected.len());
+                    let fast_end = (position + 512 * 1024).min(expected.len());
                     if stream.write_all(&expected[position..fast_end]).is_err() {
                         continue;
                     }
                     position = fast_end;
-                    for _ in 0..20 {
-                        thread::sleep(Duration::from_millis(20));
+                    for _ in 0..40 {
+                        thread::sleep(Duration::from_millis(50));
                         if stream.write_all(&expected[position..position + 1]).is_err() {
                             break;
                         }
@@ -8190,7 +8190,7 @@ mod tests {
             minimum_baseline_bps: 1024,
             collapse_ratio: 0.2,
             sustained_window: Duration::from_millis(200),
-            cooldown: Duration::from_secs(1),
+            cooldown: Duration::from_secs(60),
             max_reconnects: 2,
             minimum_remaining_bytes: 1024,
             rate_window: Duration::from_millis(100),

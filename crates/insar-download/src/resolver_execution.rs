@@ -244,6 +244,7 @@ pub struct ResolverExecutionRuntime {
     profiles: AsfCollectionProfileRegistry,
     policies: AssetExecutionPolicyRegistry,
     artifact_validators: ArtifactValidatorRegistry,
+    preserve_custom_registry: bool,
 }
 
 /// Loads the saved USGS M2M login material for one bounded transfer-side
@@ -334,21 +335,24 @@ impl ResolverExecutionRuntime {
         &mut self,
         policy: ProviderNetworkPolicy,
     ) -> Result<(), ResolveError> {
-        let mut registry = AssetResolverRegistry::with_standard_resolvers_for_network(policy)?;
-        if let Some(session) = self.usgs_session.as_ref() {
-            registry.register(Arc::new(LandsatM2mAssetResolver::legacy(Arc::clone(
-                session,
-            ))))?;
-            registry.register(Arc::new(LandsatM2mAssetResolver::new(Arc::clone(session))))?;
-        }
-        if let Some(session) = self.bhoonidhi_session.as_ref() {
-            let provider = Arc::new(
-                BhoonidhiSessionTokenProvider::new(Arc::clone(session)).with_desktop_login(),
-            );
-            registry.register(Arc::new(BhoonidhiAssetResolver::new(
-                provider,
-                Arc::new(ReqwestBhoonidhiDownloadProbe::new()),
-            )))?;
+        if !self.preserve_custom_registry {
+            let mut registry = AssetResolverRegistry::with_standard_resolvers_for_network(policy)?;
+            if let Some(session) = self.usgs_session.as_ref() {
+                registry.register(Arc::new(LandsatM2mAssetResolver::legacy(Arc::clone(
+                    session,
+                ))))?;
+                registry.register(Arc::new(LandsatM2mAssetResolver::new(Arc::clone(session))))?;
+            }
+            if let Some(session) = self.bhoonidhi_session.as_ref() {
+                let provider = Arc::new(
+                    BhoonidhiSessionTokenProvider::new(Arc::clone(session)).with_desktop_login(),
+                );
+                registry.register(Arc::new(BhoonidhiAssetResolver::new(
+                    provider,
+                    Arc::new(ReqwestBhoonidhiDownloadProbe::new()),
+                )))?;
+            }
+            self.resolver_registry = registry;
         }
         if let Some(session) = self.cdse_session.as_ref() {
             let _ = session.refresh_network_policy(policy);
@@ -365,7 +369,6 @@ impl ResolverExecutionRuntime {
             let _ = session.refresh_network_policy(bhoonidhi_policy);
             self.bhoonidhi_network_policy = Some(bhoonidhi_policy);
         }
-        self.resolver_registry = registry;
         self.network_policy = policy;
         Ok(())
     }
@@ -629,7 +632,7 @@ impl ResolverExecutionRuntime {
         clock: Arc<dyn Clock>,
         network_policy: ProviderNetworkPolicy,
     ) -> Self {
-        Self::with_dependencies_and_sessions(
+        let mut runtime = Self::with_dependencies_and_sessions(
             resolver_registry,
             credential_provider,
             clock,
@@ -637,7 +640,9 @@ impl ResolverExecutionRuntime {
             None,
             None,
             None,
-        )
+        );
+        runtime.preserve_custom_registry = true;
+        runtime
     }
 
     /// Controlled-endpoint composition seam. It retains the caller-owned
@@ -652,7 +657,7 @@ impl ResolverExecutionRuntime {
         bhoonidhi_session: Arc<BhoonidhiSession>,
     ) -> Self {
         let network_policy = bhoonidhi_session.network_policy();
-        Self::with_dependencies_and_sessions(
+        let mut runtime = Self::with_dependencies_and_sessions(
             resolver_registry,
             credential_provider,
             clock,
@@ -660,7 +665,9 @@ impl ResolverExecutionRuntime {
             None,
             None,
             Some(Arc::clone(&bhoonidhi_session)),
-        )
+        );
+        runtime.preserve_custom_registry = true;
+        runtime
     }
 
     fn with_dependencies_and_sessions(
@@ -687,6 +694,7 @@ impl ResolverExecutionRuntime {
             profiles: AsfCollectionProfileRegistry,
             policies: AssetExecutionPolicyRegistry,
             artifact_validators: ArtifactValidatorRegistry::standard(),
+            preserve_custom_registry: false,
         }
     }
 
@@ -711,6 +719,7 @@ impl ResolverExecutionRuntime {
             profiles: AsfCollectionProfileRegistry,
             policies: AssetExecutionPolicyRegistry,
             artifact_validators,
+            preserve_custom_registry: true,
         }
     }
 

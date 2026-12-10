@@ -1256,6 +1256,7 @@ pub type SharedTaskStore = Arc<Mutex<TaskStore>>;
 
 enum Message {
     Wake,
+    NetworkPolicyChanged,
     Progress(DownloadItemProgress),
     /// Downloader D3-2: a pre-scan job reports decisions and progress.
     LocalScanReport(Box<crate::local_scan::LocalScanReport>),
@@ -1865,15 +1866,23 @@ impl DownloadScheduler {
             .network_policy
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        let previous = slot.as_ref().copied();
         let generation = slot.map_or(1, |current| current.generation.saturating_add(1));
+        let changed = previous
+            .is_some_and(|current| current.policy != policy || current.fingerprint != fingerprint);
         *slot = Some(LiveNetworkPolicy {
             policy,
             fingerprint,
             generation,
         });
         drop(slot);
-        self.worker.set_network_policy(policy);
-        self.wake();
+        // Startup workers are already constructed with the saved policy. Only
+        // live changes rebuild clients, preserving controlled/custom resolver
+        // registries installed by embedders and loopback acceptance tests.
+        if changed {
+            self.worker.set_network_policy(policy);
+        }
+        let _ = self.sender.send(Message::NetworkPolicyChanged);
     }
 
     #[cfg(test)]
@@ -2409,6 +2418,7 @@ fn coordinate(
                                             .is_ok()
                                         {
                                             network_paused = true;
+                                            network_watch_active = true;
                                             let _ = reconcile_live_controls(&store, &mut running);
                                         }
                                     }
@@ -2470,7 +2480,12 @@ fn coordinate(
                 checkpoints.request(&result.task_id, true, Instant::now());
                 !scheduled_directly
             }
-            Ok(Message::Wake) | Err(RecvTimeoutError::Timeout) => true,
+            Ok(Message::Wake) => true,
+            Ok(Message::NetworkPolicyChanged) => {
+                network_watch_active = true;
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => true,
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // Volumes a scheduling pass asked about are measured here, outside
@@ -2576,6 +2591,7 @@ fn coordinate(
             // under active transfers. Wake/Finished/idle ticks remain the scheduling
             // authority for claiming new work.
             if run_schedule {
+                network_watch_active = true;
                 schedule(
                     &mut store,
                     &worker,

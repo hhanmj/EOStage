@@ -246,11 +246,11 @@ fn an_active_task_refuses_cleanup_until_it_pauses_or_finishes() {
         .unwrap();
     drop(store);
     let error = service.list_task_conflict_files("b15-queued").unwrap_err();
-    assert!(format!("{error:?}").contains("task is active"));
+    assert!(format!("{error:?}").contains("task is active"), "{error:?}");
     let error = service
         .delete_task_conflict_files("b15-queued", &[])
         .unwrap_err();
-    assert!(format!("{error:?}").contains("task is active"));
+    assert!(format!("{error:?}").contains("task is active"), "{error:?}");
 }
 
 #[test]
