@@ -591,6 +591,23 @@ export interface ImportedAgentWorkbenchBatch {
 type AgentWorkspaceInvoker = (command: string, args: Record<string, unknown>) => Promise<unknown>;
 
 const memoryWorkspaceBySession = new Map<string, AgentSessionWorkspaceState>();
+const clearGenerationBySession = new Map<string, number>();
+
+function isWorkspaceClearPatch(patch: AgentSessionWorkspacePatch): boolean {
+  return (
+    patch.batchId === null &&
+    Array.isArray(patch.batches) &&
+    patch.batches.length === 0 &&
+    Array.isArray(patch.scenes) &&
+    patch.scenes.length === 0
+  );
+}
+
+function bumpClearGeneration(sid: string): number {
+  const next = (clearGenerationBySession.get(sid) ?? 0) + 1;
+  clearGenerationBySession.set(sid, next);
+  return next;
+}
 
 function isTauriRuntime(): boolean {
   if (typeof window === "undefined") return false;
@@ -844,18 +861,22 @@ export async function getAgentSessionWorkspaceState(
 ): Promise<AgentSessionWorkspaceState | null> {
   const sid = sessionId.trim();
   if (!sid) return null;
-  const cached = memoryWorkspaceBySession.get(sid);
+  const startGen = clearGenerationBySession.get(sid) ?? 0;
   const remote = await invokeTauri<unknown>("agent_session_workspace_state", {
     sessionId: sid,
   });
+  if ((clearGenerationBySession.get(sid) ?? 0) !== startGen) {
+    return memoryWorkspaceBySession.get(sid) ?? null;
+  }
+  const latestCached = memoryWorkspaceBySession.get(sid);
   if (remote !== null) {
-    const normalized = normalizeRemoteState(sid, remote, cached);
+    const normalized = normalizeRemoteState(sid, remote, latestCached);
     if (normalized) {
       memoryWorkspaceBySession.set(sid, normalized);
       return normalized;
     }
   }
-  return cached ?? null;
+  return latestCached ?? null;
 }
 
 /**
@@ -896,6 +917,9 @@ export function setAgentSessionWorkspaceCacheState(
     clearedEventSeq:
       patch.clearedEventSeq !== undefined ? patch.clearedEventSeq : prev.clearedEventSeq,
   };
+  if (isWorkspaceClearPatch(patch)) {
+    bumpClearGeneration(sid);
+  }
   memoryWorkspaceBySession.set(sid, next);
   return next;
 }
@@ -1129,6 +1153,9 @@ export function setAgentSessionBatchFilter(
     batchTotalCount: projected.totalCount,
     activeBatchFilter: projected.activeFilter,
   };
+  if (isWorkspaceClearPatch(patch)) {
+    bumpClearGeneration(sid);
+  }
   memoryWorkspaceBySession.set(sid, next);
   return next;
 }
@@ -1397,6 +1424,7 @@ export function peekAgentSessionWorkspaceState(
 /** Clears test/fixture cache (primarily for unit tests). */
 export function clearAgentSessionWorkspaceCache(): void {
   memoryWorkspaceBySession.clear();
+  clearGenerationBySession.clear();
 }
 
 export function resolveAgentSessionSourceLabel(opts: {

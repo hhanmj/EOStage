@@ -830,6 +830,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAgentOpenSessionId(sessionId);
       agentSessionMemory.remember(sessionId);
       setHasActiveAgentSession(true);
+      activeAgentSessionIdRef.current = sessionId;
+      setActiveAgentSessionId(sessionId);
+      setAgentSessionWorkspace(peekAgentSessionWorkspaceState(sessionId));
       if (import.meta.env.DEV && isFixtureBackend()) {
         setAgentPanelOpen(true);
       }
@@ -1343,6 +1346,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
   const agentKnownSourceViewsRef = useRef<SourceView[]>([]);
+  const agentKnownSourceViewsInitializedRef = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    void getSourceViews()
+      .then((views) => {
+        if (!cancelled && !agentKnownSourceViewsInitializedRef.current) {
+          agentKnownSourceViewsRef.current = views;
+          agentKnownSourceViewsInitializedRef.current = true;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const clearedSourceBatchesRef = useRef<Map<string, string>>(new Map());
   const filterVisibleSourceViews = useCallback((views: SourceView[]): SourceView[] => {
     const cleared = clearedSourceBatchesRef.current;
@@ -2109,6 +2127,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (newChatNonce > 0) {
       handoffOrchestrator.newChat();
       setScopedPendingHandoff(null);
+      setAgentSessionWorkspace(null);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
     }
   }, [handoffOrchestrator, newChatNonce]);
@@ -2883,14 +2902,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               applyFirstBatchPage(page);
             };
             if (p.stage === "done") {
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
               await settleShownBatch(views);
             } else if (p.stage === "cancelled") {
               // #22 B slice 5: rows kept by the cancel stay, marked possibly incomplete.
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
@@ -2916,7 +2941,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   );
                 }
               }
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
@@ -3466,9 +3494,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       const cached = peekAgentSessionWorkspaceState(sessionId);
       setAgentSessionWorkspace(cached);
+      const clearGen = agentSessionClearGenerationsRef.current.current(sessionId);
       void getAgentSessionWorkspaceState(sessionId)
         .then(async (remote) => {
-          if (activeAgentSessionIdRef.current !== sessionId || !remote) return;
+          if (
+            activeAgentSessionIdRef.current !== sessionId ||
+            agentSessionClearGenerationsRef.current.current(sessionId) !== clearGen ||
+            !remote
+          ) {
+            return;
+          }
           setAgentSessionWorkspace(remote);
           if (remote.batchId && (!remote.scenes || remote.scenes.length === 0)) {
             await hydrateAgentSessionBatch(sessionId, remote.batchId, 0, remote.resourceId);
@@ -3605,17 +3640,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const currentSessionId = activeAgentSessionIdRef.current;
       if (!currentSessionId) return;
       try {
-        const prevViews =
-          agentKnownSourceViewsRef.current.length > 0
-            ? agentKnownSourceViewsRef.current
-            : sourceViewsRef.current;
+        if (!agentKnownSourceViewsInitializedRef.current) {
+          const baselineViews = await getSourceViews();
+          agentKnownSourceViewsRef.current = baselineViews;
+          agentKnownSourceViewsInitializedRef.current = true;
+          return;
+        }
+        const prevViews = agentKnownSourceViewsRef.current;
         const nextViews = await getSourceViews();
         agentKnownSourceViewsRef.current = nextViews;
-        const picked =
-          pickAgentSearchedView(prevViews, nextViews, resourceId) ??
-          (resourceId
-            ? nextViews.find((v) => v.resource_id === resourceId && Boolean(v.batch_id?.trim())) ?? null
-            : null);
+        const picked = pickAgentSearchedView(prevViews, nextViews, resourceId);
 
         // Inside an existing Agent session: update ONLY that session's isolated results!
         if (picked?.batch_id) {
@@ -3649,25 +3683,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       try {
         const nextViews = await getSourceViews();
         agentKnownSourceViewsRef.current = nextViews;
-        const targetView = info.batchId
-          ? nextViews.find((v) => v.batch_id === info.batchId) ?? null
-          : info.resourceId
-            ? nextViews.find((v) => v.resource_id === info.resourceId && Boolean(v.batch_id?.trim())) ?? null
-            : null;
-        const resolvedBatchId = info.batchId ?? targetView?.batch_id ?? null;
-        const resolvedResourceId = info.resourceId ?? targetView?.resource_id ?? null;
-        const resolvedRevision = typeof targetView?.revision === "number" ? targetView.revision : 0;
-        if (currentSessionId && resolvedBatchId) {
-          await hydrateAgentSessionBatch(
-            currentSessionId,
-            resolvedBatchId,
-            resolvedRevision,
-            resolvedResourceId,
-            info.totalCount,
-            info.selectThisBatch
-          );
+        agentKnownSourceViewsInitializedRef.current = true;
+        const resolvedBatchId = info.batchId ?? null;
+        if (!currentSessionId || !resolvedBatchId) {
           return;
         }
+        const targetView = nextViews.find((v) => v.batch_id === resolvedBatchId) ?? null;
+        const resolvedResourceId = info.resourceId ?? targetView?.resource_id ?? null;
+        const resolvedRevision = typeof targetView?.revision === "number" ? targetView.revision : 0;
+        await hydrateAgentSessionBatch(
+          currentSessionId,
+          resolvedBatchId,
+          resolvedRevision,
+          resolvedResourceId,
+          info.totalCount,
+          info.selectThisBatch
+        );
       } catch (err) {
         console.warn("Sync agent session batch error:", err);
       }
@@ -3721,8 +3752,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAgentSyncWorkingAoi = useCallback(async () => {
     const sid = activeAgentSessionIdRef.current;
     if (sid) {
+      const clearGen = agentSessionClearGenerationsRef.current.current(sid);
       const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
-      if (activeAgentSessionIdRef.current === sid && remote) {
+      if (
+        activeAgentSessionIdRef.current === sid &&
+        agentSessionClearGenerationsRef.current.current(sid) === clearGen &&
+        remote
+      ) {
         setAgentSessionWorkspace(remote);
       }
     }
@@ -3798,9 +3834,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? payload.session_id.trim()
             : null;
         if (targetSid) {
+          const clearGen = agentSessionClearGenerationsRef.current.current(targetSid);
           void getAgentSessionWorkspaceState(targetSid)
             .then((remote) => {
-              if (activeAgentSessionIdRef.current === targetSid && remote) {
+              if (
+                activeAgentSessionIdRef.current === targetSid &&
+                agentSessionClearGenerationsRef.current.current(targetSid) === clearGen &&
+                remote
+              ) {
                 setAgentSessionWorkspace(remote);
               }
             })
@@ -10814,13 +10855,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
     return localizedSourceDisplayName(activeResourceId, locale) || agentSourceNames[activeResourceId] || canonicalSourceDisplayName(activeResourceId);
   }, [scientificMode, demSource, activeResourceId, agentSourceNames, locale]);
-
-  useEffect(() => {
-    if (newChatNonce > 0) {
-      setAgentSessionWorkspace(null);
-      setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
-    }
-  }, [newChatNonce]);
 
   const agentProjectedBatchCollection = useMemo(() => {
     if (!agentIsIsolated) return null;
