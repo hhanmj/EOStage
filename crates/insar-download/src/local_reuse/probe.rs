@@ -4,8 +4,9 @@
 //! strip or tile ranges, TAR member headers, the closing element of a precise
 //! orbit file. It never decompresses or reads the payload.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 /// The formats a local reuse decision can check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +28,13 @@ impl ProbeFormat {
         let lower = file_name.to_ascii_lowercase();
         if lower.ends_with(".zip") {
             Self::Zip
-        } else if lower.ends_with(".h5") || lower.ends_with(".hdf5") || lower.ends_with(".he5") {
+        } else if lower.ends_with(".h5")
+            || lower.ends_with(".hdf5")
+            || lower.ends_with(".he5")
+            || lower.ends_with(".nc")
+        {
+            // NetCDF4 is HDF5; a classic NetCDF3 file simply fails the
+            // superblock check and is re-downloaded (never silently skipped).
             Self::Hdf5
         } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
             Self::Tiff
@@ -69,6 +76,67 @@ const ORBIT_HEAD: u64 = 64 * KIB;
 const ORBIT_TAIL: u64 = 4 * KIB;
 const TAR_MEMBERS: usize = 10_000;
 const TIFF_IFDS: usize = 64;
+
+/// The public verdict of one read-only structural check (precheck D3).
+/// The downloader's local-reuse gate maps this onto its own decision; the
+/// application-service precheck maps it onto reason codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuralIntegrity {
+    /// The structures that prove completeness were read and are consistent.
+    Intact,
+    /// The file is truncated, garbled or of another format.
+    CorruptOrTruncated,
+    /// No check exists for this format.
+    UnsupportedFormat,
+    /// The check would read more than its budget (a huge ZIP directory).
+    OverBudget,
+}
+
+/// Read-only structural probe of one existing file, chosen by its file name.
+/// This is the single canonical source of truth for "is this file really
+/// intact": a precheck never decides existence from `meta.len() > 0` alone.
+/// It never writes, never decompresses and never reads a payload.
+///
+/// `file` must already be open read-only; `size` is its length in bytes and
+/// `file_name` the planned destination name (extension drives the format).
+pub fn probe_existing_file(
+    file: &File,
+    size: u64,
+    file_name: &str,
+) -> io::Result<StructuralIntegrity> {
+    if size == 0 {
+        return Ok(StructuralIntegrity::CorruptOrTruncated);
+    }
+    let format = ProbeFormat::for_file_name(file_name);
+    let product = match format {
+        // A Sentinel-1 SAFE ZIP must hold its manifest; probe_zip applies
+        // that requirement only when the stem looks like a Sentinel-1 name.
+        ProbeFormat::Zip => Some(file_name.strip_suffix(".zip").unwrap_or(file_name)),
+        _ => None,
+    };
+    match probe_file(file, size, format, product)? {
+        ProbeOutcome::Readable => Ok(StructuralIntegrity::Intact),
+        ProbeOutcome::Unreadable => Ok(StructuralIntegrity::CorruptOrTruncated),
+        ProbeOutcome::Unsupported => Ok(StructuralIntegrity::UnsupportedFormat),
+        ProbeOutcome::OverBudget => Ok(StructuralIntegrity::OverBudget),
+    }
+}
+
+/// Convenience wrapper: open `path` read-only and probe it. A path that
+/// cannot be opened read-only is reported as corrupt rather than silently
+/// treated as missing (the caller distinguishes NotFound itself).
+pub fn probe_existing_path(path: &Path) -> io::Result<StructuralIntegrity> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(StructuralIntegrity::CorruptOrTruncated);
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let file = File::open(path)?;
+    probe_existing_file(&file, metadata.len(), file_name)
+}
 
 /// Checks `file` (of `size` bytes) as `format`. `product` is the planned
 /// product name without extension; a Sentinel-1 SAFE ZIP must contain its

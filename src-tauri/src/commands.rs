@@ -3250,12 +3250,23 @@ pub async fn check_existing_downloaded_scenes(
     window: tauri::WebviewWindow,
     items: Vec<insar_application_service::ExistingDownloadCheckItem>,
     target_dir: Option<String>,
-) -> Result<Vec<insar_application_service::ExistingDownloadMatch>, ShellError> {
+    search_batch_id: Option<String>,
+    selected_ids: Option<Vec<String>>,
+    all_matching: Option<bool>,
+) -> Result<insar_application_service::ExistingDownloadPrecheckResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ApplicationServiceState>()
-            .check_existing_downloaded_scenes(items, target_dir)
+            .check_existing_downloaded_scenes_precheck(
+                insar_application_service::ExistingDownloadPrecheckRequest {
+                    scenes: items,
+                    target_dir,
+                    search_batch_id,
+                    selected_ids: selected_ids.unwrap_or_default(),
+                    all_matching: all_matching.unwrap_or(false),
+                },
+            )
             .map_err(application_error)
     })
     .await
@@ -8748,10 +8759,21 @@ pub fn dispatch_macos_cdp_command(
             let arg_items: Vec<insar_application_service::ExistingDownloadCheckItem> =
                 extract_cdp_arg(args, "items", "items")?;
             let arg_target_dir: Option<String> = extract_cdp_arg(args, "target_dir", "targetDir")?;
+            let arg_search_batch_id: Option<String> =
+                extract_cdp_arg(args, "search_batch_id", "searchBatchId")?;
+            let arg_selected_ids: Vec<String> =
+                extract_cdp_arg::<Option<Vec<String>>>(args, "selected_ids", "selectedIds")?
+                    .unwrap_or_default();
+            let arg_all_matching: bool =
+                extract_cdp_arg::<Option<bool>>(args, "all_matching", "allMatching")?
+                    .unwrap_or(false);
             match tauri::async_runtime::block_on(check_existing_downloaded_scenes(
                 window.clone(),
                 arg_items,
                 arg_target_dir,
+                arg_search_batch_id,
+                Some(arg_selected_ids),
+                Some(arg_all_matching),
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

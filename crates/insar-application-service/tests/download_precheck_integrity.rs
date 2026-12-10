@@ -1,0 +1,559 @@
+//! Download precheck integrity (Item 51): the precheck must resolve
+//! authoritative file names across all frozen-batch pages and must verify
+//! real binary structure — never `meta.len() > 0` — so a 1-byte or
+//! truncated file is never silently skipped.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use insar_application_service::{
+    ApplicationService, ApplicationServiceConfig, ExistingDownloadCheckItem,
+    ExistingDownloadPrecheckRequest, ExistingDownloadProblemCode,
+};
+use insar_core::{FrozenSearchBatch, SearchWorkbenchState, StoreSearchBatchRequest};
+use insar_store::TaskStore;
+
+struct TempWorkspace(PathBuf);
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("insar-precheck-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.0.join("store.sqlite3")
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn service_for(ws: &TempWorkspace) -> ApplicationService {
+    ApplicationService::new(ApplicationServiceConfig::business_store(ws.db_path()))
+}
+
+fn freeze_batch(ws: &TempWorkspace, batch_id: &str, candidates: Vec<serde_json::Value>) {
+    let batch: FrozenSearchBatch = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "batch_id": batch_id,
+        "provider_id": "asf.catalog",
+        "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "aoi_name": "Precheck AOI",
+        "aoi_geojson":serde_json::json!({"type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,1],[0,0]]]}),
+        "query": {"custom_only": true},
+        "search_stats": null,
+        "candidates": candidates
+    }))
+    .unwrap();
+    TaskStore::open(ws.db_path())
+        .unwrap()
+        .save_search_batch(&StoreSearchBatchRequest {
+            workbench: SearchWorkbenchState {
+                batch_id: batch_id.to_owned(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            batch,
+            activate_workbench: false,
+        })
+        .unwrap();
+}
+
+/// The Owner scenario: 116 scenes across multiple search pages, all 116
+/// `.zip` files landed in the same folder. The frozen batch is the
+/// authoritative cross-page source — the request carries only ids, so the
+/// precheck can never miss a file because a page was not loaded.
+#[test]
+fn a_frozen_batch_precheck_reports_every_landed_scene_across_pages() {
+    let ws = TempWorkspace::new("batch-116");
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+
+    let count = 116;
+    let mut candidates = Vec::new();
+    let mut landed = Vec::new();
+    for index in 0..count {
+        let scene_id = format!("scene-{index:03}");
+        let file_name = format!("{scene_id}.zip");
+        let payload = minimal_zip(b"scene-bytes");
+        let size = payload.len() as u64;
+        landed.push((scene_id.clone(), file_name.clone(), payload));
+        candidates.push(serde_json::json!({
+            "item_id": scene_id,
+            "provider_id": "asf.catalog",
+            "display_name": file_name.clone(),
+            "acquisition_datetime": null,
+            "footprint_geojson": null,
+            "metadata": {"file_name": file_name.clone()},
+            "payload": {
+                "download_url": format!("https://example.invalid/{scene_id}"),
+                "file_name": file_name,
+                "file_size_remote": size,
+            }
+        }));
+    }
+    let selected_ids: Vec<String> = landed.iter().map(|(id, _, _)| id.clone()).collect();
+    freeze_batch(&ws, "batch-116", candidates);
+    let service = service_for(&ws);
+    // Day one: only the first six scenes have landed; the precheck must
+    // report exactly those six.
+    for (_, file_name, payload) in landed.iter().take(6) {
+        fs::write(target.join(file_name), payload).unwrap();
+    }
+    let early = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("batch-116".to_owned()),
+            selected_ids: landed.iter().take(6).map(|(id, _, _)| id.clone()).collect(),
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(
+        early.existing_count, 6,
+        "day one must report only the six landed scenes"
+    );
+
+    // Day two: the remaining 110 scenes land in the same folder; without
+    // re-searching, the precheck must now report all 116.
+    for (_, file_name, payload) in landed.iter().skip(6) {
+        fs::write(target.join(file_name), payload).unwrap();
+    }
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("batch-116".to_owned()),
+            selected_ids,
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(
+        result.existing_count, count,
+        "all 116 landed scenes must be reported, not only the loaded page"
+    );
+    assert_eq!(result.complete_existing.len(), count);
+    assert!(result.corrupted_or_incomplete.is_empty());
+    for state in &result.complete_existing {
+        assert_eq!(
+            state.expected_bytes,
+            Some(minimal_zip(b"scene-bytes").len() as u64)
+        );
+    }
+    // `all_matching` resolves the whole frozen array without any ids.
+    let all = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("batch-116".to_owned()),
+            selected_ids: Vec::new(),
+            all_matching: true,
+        })
+        .unwrap();
+    assert_eq!(all.existing_count, count);
+}
+
+/// The original bug's frontend half: bare `scene_id` without extension.
+/// The canonical `<scene_id>.zip` fallback still finds every landed file,
+/// without any false cross-asset collision.
+#[test]
+fn bare_scene_ids_still_match_their_canonical_archive_names() {
+    let ws = TempWorkspace::new("bare-ids");
+    let service = service_for(&ws);
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+
+    let count = 8;
+    for index in 0..count {
+        let scene_id = format!("scene-{index:03}");
+        fs::write(target.join(format!("{scene_id}.zip")), minimal_zip(b"x")).unwrap();
+    }
+    let scenes: Vec<ExistingDownloadCheckItem> = (0..count)
+        .map(|index| ExistingDownloadCheckItem {
+            scene_id: format!("scene-{index:03}"),
+            // The unloaded page sent the bare id as the file name.
+            file_name: format!("scene-{index:03}"),
+            target_relpath: None,
+            expected_bytes: None,
+        })
+        .collect();
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes,
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(result.existing_count, count);
+    assert!(result.corrupted_or_incomplete.is_empty());
+}
+
+/// A cross-asset collision guard: another scene's canonical name must not
+/// satisfy a different scene's check.
+#[test]
+fn canonical_fallback_never_crosses_assets() {
+    let ws = TempWorkspace::new("cross-asset");
+    let service = service_for(&ws);
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("scene-000.zip"), minimal_zip(b"x")).unwrap();
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: vec![ExistingDownloadCheckItem {
+                scene_id: "scene-999".to_owned(),
+                file_name: "scene-999".to_owned(),
+                target_relpath: None,
+                expected_bytes: None,
+            }],
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(result.existing_count, 0);
+    assert!(result.complete_existing.is_empty());
+}
+
+/// Every corrupted shape must land in `corrupted_or_incomplete`, never in
+/// `complete_existing`.
+#[test]
+fn corrupted_files_are_never_reported_as_complete() {
+    let ws = TempWorkspace::new("corrupt");
+    let service = service_for(&ws);
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+
+    let complete_zip = minimal_zip(b"scene-bytes");
+    // 1-byte fake zip.
+    fs::write(target.join("one-byte.zip"), &complete_zip[..1]).unwrap();
+    // Valid PK local header, truncated body, no end record.
+    fs::write(target.join("truncated.zip"), &complete_zip[..12]).unwrap();
+    // Truncated TIFF header.
+    fs::write(target.join("broken.tif"), b"II*\0").unwrap();
+    // HDF5 signature followed by garbage.
+    let mut garbage = minimal_hdf5(64);
+    garbage[8] = 9;
+    fs::write(target.join("broken.h5"), &garbage).unwrap();
+    // Orbit XML without its closing root tag.
+    let eof = minimal_eof();
+    fs::write(target.join("truncated.eof"), &eof[..eof.len() - 20]).unwrap();
+    // Zero-byte file.
+    fs::write(target.join("zero.zip"), b"").unwrap();
+    // `.part` residual only: never finalized, never complete.
+    fs::write(target.join("partial.zip.part"), b"still downloading").unwrap();
+
+    let scenes = [
+        ("scene-one-byte", "one-byte.zip"),
+        ("scene-truncated", "truncated.zip"),
+        ("scene-broken-tif", "broken.tif"),
+        ("scene-broken-h5", "broken.h5"),
+        ("scene-truncated-eof", "truncated.eof"),
+        ("scene-zero", "zero.zip"),
+        ("scene-partial", "partial.zip"),
+    ];
+    let items: Vec<ExistingDownloadCheckItem> = scenes
+        .iter()
+        .map(|(scene_id, file_name)| ExistingDownloadCheckItem {
+            scene_id: (*scene_id).to_owned(),
+            file_name: (*file_name).to_owned(),
+            target_relpath: None,
+            expected_bytes: None,
+        })
+        .collect();
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: items,
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+
+    assert_eq!(
+        result.existing_count, 0,
+        "no corrupted file may be complete"
+    );
+    assert!(result.complete_existing.is_empty());
+    assert_eq!(result.corrupted_or_incomplete.len(), 7);
+    let by_scene = |scene_id: &str| {
+        result
+            .corrupted_or_incomplete
+            .iter()
+            .find(|problem| problem.scene_id == scene_id)
+            .unwrap_or_else(|| panic!("missing problem for {scene_id}"))
+    };
+    assert_eq!(
+        by_scene("scene-one-byte").reason_code,
+        ExistingDownloadProblemCode::TruncatedZip
+    );
+    assert_eq!(
+        by_scene("scene-truncated").reason_code,
+        ExistingDownloadProblemCode::TruncatedZip
+    );
+    assert_eq!(
+        by_scene("scene-broken-tif").reason_code,
+        ExistingDownloadProblemCode::InvalidGeotiff
+    );
+    assert_eq!(
+        by_scene("scene-broken-h5").reason_code,
+        ExistingDownloadProblemCode::InvalidHdf5
+    );
+    assert_eq!(
+        by_scene("scene-truncated-eof").reason_code,
+        ExistingDownloadProblemCode::InvalidEof
+    );
+    assert_eq!(
+        by_scene("scene-zero").reason_code,
+        ExistingDownloadProblemCode::ZeroByte
+    );
+    assert_eq!(
+        by_scene("scene-partial").reason_code,
+        ExistingDownloadProblemCode::IncompletePart
+    );
+    assert_eq!(
+        by_scene("scene-partial").path,
+        target.join("partial.zip.part").to_string_lossy()
+    );
+}
+
+/// Real intact ZIP / TIFF / orbit / HDF5 files are complete, and a frozen
+/// expected size that no longer matches is a size mismatch — not a skip.
+#[test]
+fn intact_files_are_complete_and_a_wrong_size_is_not() {
+    let ws = TempWorkspace::new("intact");
+    let service = service_for(&ws);
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+
+    let zip = minimal_zip(b"scene-bytes");
+    fs::write(target.join("good.zip"), &zip).unwrap();
+    fs::write(target.join("good.tif"), minimal_tiff(b"raster-strip")).unwrap();
+    fs::write(target.join("good.eof"), minimal_eof()).unwrap();
+    fs::write(target.join("good.h5"), minimal_hdf5(64)).unwrap();
+    fs::write(target.join("wrong-size.zip"), &zip).unwrap();
+
+    let items = vec![
+        ExistingDownloadCheckItem {
+            scene_id: "scene-zip".to_owned(),
+            file_name: "good.zip".to_owned(),
+            target_relpath: None,
+            expected_bytes: Some(zip.len() as u64),
+        },
+        ExistingDownloadCheckItem {
+            scene_id: "scene-tif".to_owned(),
+            file_name: "good.tif".to_owned(),
+            target_relpath: None,
+            expected_bytes: None,
+        },
+        ExistingDownloadCheckItem {
+            scene_id: "scene-eof".to_owned(),
+            file_name: "good.eof".to_owned(),
+            target_relpath: None,
+            expected_bytes: None,
+        },
+        ExistingDownloadCheckItem {
+            scene_id: "scene-h5".to_owned(),
+            file_name: "good.h5".to_owned(),
+            target_relpath: None,
+            expected_bytes: None,
+        },
+        ExistingDownloadCheckItem {
+            scene_id: "scene-wrong".to_owned(),
+            file_name: "wrong-size.zip".to_owned(),
+            target_relpath: None,
+            expected_bytes: Some(zip.len() as u64 + 10),
+        },
+    ];
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: items,
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+
+    assert_eq!(result.existing_count, 4);
+    assert_eq!(result.complete_existing.len(), 4);
+    assert_eq!(result.corrupted_or_incomplete.len(), 1);
+    assert_eq!(
+        result.corrupted_or_incomplete[0].reason_code,
+        ExistingDownloadProblemCode::SizeMismatch
+    );
+    assert_eq!(result.corrupted_or_incomplete[0].scene_id, "scene-wrong");
+}
+
+/// The precheck is read-only: a non-existent output directory stays
+/// non-existent, and nothing is created anywhere.
+#[test]
+fn precheck_on_a_missing_output_dir_creates_nothing() {
+    let ws = TempWorkspace::new("zero-side-effects");
+    let service = service_for(&ws);
+    let missing = ws.0.join("never-created");
+
+    // Warm-up call so the service's own startup (which creates its Store
+    // files) is part of the baseline; the precheck itself must add nothing.
+    let warm = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: vec![ExistingDownloadCheckItem {
+                scene_id: "scene-missing".to_owned(),
+                file_name: "MISSING.zip".to_owned(),
+                target_relpath: None,
+                expected_bytes: Some(1024),
+            }],
+            target_dir: Some(missing.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(warm.existing_count, 0);
+    let snapshot = walk(&ws.0);
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: vec![ExistingDownloadCheckItem {
+                scene_id: "scene-missing".to_owned(),
+                file_name: "MISSING.zip".to_owned(),
+                target_relpath: None,
+                expected_bytes: Some(1024),
+            }],
+            target_dir: Some(missing.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(result.existing_count, 0);
+    assert!(result.corrupted_or_incomplete.is_empty());
+    assert!(
+        !missing.exists(),
+        "the precheck must never create the output dir"
+    );
+    assert_eq!(
+        walk(&ws.0),
+        snapshot,
+        "the precheck must never write anything"
+    );
+}
+
+/// A stored (uncompressed) ZIP with one entry.
+fn minimal_zip(data: &[u8]) -> Vec<u8> {
+    let name = b"payload.bin";
+    let mut out = Vec::new();
+    let offset = 0_u32;
+    out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+    let mut central = Vec::new();
+    central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+    central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    central.extend_from_slice(&0_u32.to_le_bytes());
+    central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    central.extend_from_slice(&offset.to_le_bytes());
+    central.extend_from_slice(name);
+    let directory_offset = out.len() as u64;
+    let directory_size = central.len() as u64;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&(1_u16).to_le_bytes());
+    out.extend_from_slice(&(1_u16).to_le_bytes());
+    out.extend_from_slice(&(directory_size as u32).to_le_bytes());
+    out.extend_from_slice(&(directory_offset as u32).to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
+/// A little-endian TIFF with one strip at the end of the file.
+fn minimal_tiff(strip: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42_u16.to_le_bytes());
+    out.extend_from_slice(&8_u32.to_le_bytes());
+    let entries: [(u16, u16, u32, u32); 4] = [
+        (256, 3, 1, 4),
+        (257, 3, 1, 4),
+        (273, 4, 1, 8 + 2 + 4 * 12 + 4),
+        (279, 4, 1, strip.len() as u32),
+    ];
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, kind, count, value) in entries {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(strip);
+    out
+}
+
+/// An HDF5 file whose superblock satisfies the structural probe.
+fn minimal_hdf5(len: usize) -> Vec<u8> {
+    let mut out = vec![0x89, b'H', b'D', b'F', b'\r', b'\n', 0x1a, b'\n'];
+    out.resize(48, 0);
+    out[8] = 0;
+    out[12] = 8;
+    out[13] = 8;
+    out[14] = 8;
+    out[24..32].copy_from_slice(&0_u64.to_le_bytes());
+    out[40..48].copy_from_slice(&(len as u64).to_le_bytes());
+    out.resize(len.max(48), 0);
+    out
+}
+
+/// A complete precise-orbit XML file.
+fn minimal_eof() -> Vec<u8> {
+    b"<?xml version=\"1.0\"?>\n<Earth_Explorer_File>\n<Earth_Explorer_Header><Fixed_Header><File_Type>AUX_POORB</File_Type><Validity_Period><Validity_Start>UTC=2026-01-01T22:59:42</Validity_Start><Validity_Stop>UTC=2026-01-03T00:59:42</Validity_Stop></Validity_Period></Fixed_Header></Earth_Explorer_Header>\n<Data_Block/>\n</Earth_Explorer_File>\n".to_vec()
+}
+
+fn walk(root: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out
+}

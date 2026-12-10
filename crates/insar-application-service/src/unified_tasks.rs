@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
@@ -497,6 +497,144 @@ pub struct ExistingDownloadCheckItem {
     pub file_name: String,
     #[serde(default)]
     pub target_relpath: Option<String>,
+    /// The authoritative size the provider froze for this file, when known.
+    /// Optional: a precheck without it still verifies real structure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+}
+
+/// Why an existing file failed the precheck (never silently skipped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingDownloadProblemCode {
+    /// A ZIP without a consistent end record / central directory.
+    TruncatedZip,
+    /// A TIFF/BigTIFF with broken headers, IFDs or data ranges.
+    InvalidGeotiff,
+    /// An HDF5/NetCDF4 without a consistent superblock.
+    InvalidHdf5,
+    /// A precise-orbit file without a complete XML structure.
+    InvalidEof,
+    /// The size the provider froze does not match the bytes on disk.
+    SizeMismatch,
+    /// A zero-byte file.
+    ZeroByte,
+    /// A `.part` sibling proves the target was never finalized.
+    IncompletePart,
+    /// No structural check exists for this format; never auto-skipped.
+    UnsupportedFormat,
+}
+
+/// One verified intact file that can safely be skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadFileState {
+    pub scene_id: String,
+    pub file_name: String,
+    pub path: String,
+    pub actual_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+}
+
+/// One existing file that failed the precheck and must be re-downloaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadFileProblem {
+    pub scene_id: String,
+    pub file_name: String,
+    pub path: String,
+    pub actual_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+    pub reason_code: ExistingDownloadProblemCode,
+}
+
+/// The structured precheck response. `existing_count` / `existing_scenes`
+/// reflect ONLY verified intact files, so a corrupted file is never
+/// silently skipped; `corrupted_or_incomplete` names what failed and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadPrecheckResult {
+    pub existing_count: usize,
+    pub existing_scenes: Vec<ExistingDownloadMatch>,
+    pub complete_existing: Vec<ExistingDownloadFileState>,
+    pub corrupted_or_incomplete: Vec<ExistingDownloadFileProblem>,
+}
+
+/// The precheck request. The legacy `scenes` payload stays intact; the
+/// optional frozen search batch resolves the authoritative file name and
+/// expected size for ALL selected scenes across ALL pages, never relying
+/// on unloaded frontend pages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingDownloadPrecheckRequest {
+    #[serde(default)]
+    pub scenes: Vec<ExistingDownloadCheckItem>,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_batch_id: Option<String>,
+    #[serde(default)]
+    pub selected_ids: Vec<String>,
+    #[serde(default)]
+    pub all_matching: bool,
+}
+
+/// One resolved precheck entry: the canonical identity of one scene.
+#[derive(Clone, Debug)]
+struct PrecheckEntry {
+    scene_id: String,
+    file_name: String,
+    expected_bytes: Option<u64>,
+    target_relpath: Option<PathBuf>,
+}
+
+/// The binary extensions the structural probe understands.
+fn has_probe_extension(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".tif")
+        || lower.ends_with(".tiff")
+        || lower.ends_with(".h5")
+        || lower.ends_with(".hdf5")
+        || lower.ends_with(".he5")
+        || lower.ends_with(".nc")
+        || lower.ends_with(".eof")
+        || lower.ends_with(".tar")
+}
+
+/// The frozen file name of one batch candidate: the explicit frozen name,
+/// else a display name that already is an archive file name.
+fn snapshot_file_name(item: &SnapshotItem) -> Option<String> {
+    item.payload
+        .get("file_name")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            item.metadata
+                .get("file_name")
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(|name| name.to_owned())
+        .or_else(|| has_probe_extension(&item.display_name).then(|| item.display_name.clone()))
+}
+
+/// The frozen expected size of one batch candidate, when the batch carries
+/// one (provider-reported `file_size_remote` or asset `size_bytes`).
+fn snapshot_expected_bytes(item: &SnapshotItem) -> Option<u64> {
+    for map in [&item.payload, &item.metadata] {
+        for key in [
+            "file_size_remote",
+            "size_bytes",
+            "file_size",
+            "expected_size_bytes",
+        ] {
+            if let Some(size) = map.get(key).and_then(serde_json::Value::as_u64) {
+                return Some(size);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,6 +704,73 @@ fn validated_relpath(raw: &str) -> Result<PathBuf, ApplicationServiceError> {
         }
     }
     Ok(rel)
+}
+
+/// The format-specific reason code for a file whose structural probe failed
+/// (or could not verify within budget — never silently skipped).
+fn structural_problem_code(file_name: &str) -> ExistingDownloadProblemCode {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        ExistingDownloadProblemCode::TruncatedZip
+    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        ExistingDownloadProblemCode::InvalidGeotiff
+    } else if lower.ends_with(".h5")
+        || lower.ends_with(".hdf5")
+        || lower.ends_with(".he5")
+        || lower.ends_with(".nc")
+    {
+        ExistingDownloadProblemCode::InvalidHdf5
+    } else if lower.ends_with(".eof") {
+        ExistingDownloadProblemCode::InvalidEof
+    } else {
+        ExistingDownloadProblemCode::UnsupportedFormat
+    }
+}
+
+/// The real structural verdict of one existing file: `None` when it is
+/// intact and can safely be skipped, `Some(reason)` when it must be
+/// re-downloaded. The file name that drives the format check is the
+/// matched file's own name (a bare scene id may have matched a
+/// canonical `<scene_id>.zip`). Reads only the structures that prove
+/// completeness (local-reuse probe, the single source of truth) plus the
+/// frozen expected size when the caller knows one.
+fn classify_existing_file(
+    candidate: &Path,
+    expected_bytes: Option<u64>,
+) -> std::io::Result<Option<ExistingDownloadProblemCode>> {
+    let metadata = fs::symlink_metadata(candidate)?;
+    if !metadata.is_file() {
+        return Ok(Some(ExistingDownloadProblemCode::UnsupportedFormat));
+    }
+    let actual_bytes = metadata.len();
+    if actual_bytes == 0 {
+        return Ok(Some(ExistingDownloadProblemCode::ZeroByte));
+    }
+    let file_name = candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let file = fs::File::open(candidate)?;
+    match insar_download::probe_existing_file(&file, actual_bytes, file_name)? {
+        insar_download::StructuralIntegrity::Intact => {
+            if let Some(expected) = expected_bytes {
+                if actual_bytes != expected {
+                    return Ok(Some(ExistingDownloadProblemCode::SizeMismatch));
+                }
+            }
+            Ok(None)
+        }
+        // Corrupt, truncated, or unverifiable within budget: the exact
+        // format code names what failed; a file we could not verify is
+        // never complete.
+        insar_download::StructuralIntegrity::CorruptOrTruncated
+        | insar_download::StructuralIntegrity::OverBudget => {
+            Ok(Some(structural_problem_code(file_name)))
+        }
+        insar_download::StructuralIntegrity::UnsupportedFormat => {
+            Ok(Some(ExistingDownloadProblemCode::UnsupportedFormat))
+        }
+    }
 }
 
 impl ApplicationService {
@@ -1163,18 +1368,50 @@ impl ApplicationService {
             .map_err(ApplicationServiceError::from)
     }
 
+    /// Legacy seam (kept for in-process callers): the verified intact files
+    /// only, in request order. Corrupted files are never returned here; they
+    /// are reported by `check_existing_downloaded_scenes_precheck`.
     pub fn check_existing_downloaded_scenes(
         &self,
         items: Vec<ExistingDownloadCheckItem>,
         target_dir: Option<String>,
     ) -> Result<Vec<ExistingDownloadMatch>, ApplicationServiceError> {
-        if items.len() > 500 {
-            return Err(ApplicationServiceError::InvalidRequest {
-                reason: "too many scenes to check in one request".to_owned(),
+        let result =
+            self.check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: items,
+                target_dir,
+                search_batch_id: None,
+                selected_ids: Vec::new(),
+                all_matching: false,
+            })?;
+        Ok(result.existing_scenes)
+    }
+
+    /// The download precheck (Owner real-world bug, Item 51): existence is
+    /// never decided from `meta.len() > 0` — every existing file passes the
+    /// real structural probe (ZIP end record + central directory, TIFF/BigTIFF
+    /// IFDs and data ranges, HDF5 superblock, precise-orbit XML), and a file
+    /// whose frozen search batch carries an expected size is also size-checked.
+    /// When `search_batch_id` is named, the authoritative file name and
+    /// expected size of every selected scene are resolved from the frozen
+    /// batch snapshot itself, across ALL pages, so unloaded frontend pages
+    /// can never miss a landed `.zip`.
+    ///
+    /// The check is 100% read-only: it never creates directories, temp
+    /// files, or DB writes, and never mutates a file (redline: zero side
+    /// effects before/while classifying).
+    pub fn check_existing_downloaded_scenes_precheck(
+        &self,
+        request: ExistingDownloadPrecheckRequest,
+    ) -> Result<ExistingDownloadPrecheckResult, ApplicationServiceError> {
+        let entries = self.resolve_precheck_entries(&request)?;
+        if entries.is_empty() {
+            return Ok(ExistingDownloadPrecheckResult {
+                existing_count: 0,
+                existing_scenes: Vec::new(),
+                complete_existing: Vec::new(),
+                corrupted_or_incomplete: Vec::new(),
             });
-        }
-        if items.is_empty() {
-            return Ok(Vec::new());
         }
         self.startup()?;
 
@@ -1187,7 +1424,8 @@ impl ApplicationService {
         };
 
         let mut search_roots: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = target_dir
+        if let Some(dir) = request
+            .target_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1227,97 +1465,339 @@ impl ApplicationService {
             }
         }
 
-        let mut matches = Vec::new();
-        for item in items {
-            let scene_id = item.scene_id.trim();
-            let file_name = item.file_name.trim();
+        let mut scenes: Vec<ExistingDownloadMatch> = Vec::new();
+        let mut complete: Vec<ExistingDownloadFileState> = Vec::new();
+        let mut problems: Vec<ExistingDownloadFileProblem> = Vec::new();
+        for entry in entries {
+            let scene_id = entry.scene_id.clone();
+            let file_name = entry.file_name.clone();
+            if let Some((candidate, task_title)) = self.find_existing_precheck_candidate(
+                &entry,
+                &canonical_roots,
+                &completed_records,
+                &store_title_by_canon_path,
+            ) {
+                let actual_bytes = fs::metadata(&candidate).map(|meta| meta.len()).unwrap_or(0);
+                let path = candidate.to_string_lossy().into_owned();
+                match classify_existing_file(&candidate, entry.expected_bytes) {
+                    Ok(None) => {
+                        scenes.push(ExistingDownloadMatch {
+                            scene_id: scene_id.clone(),
+                            path: path.clone(),
+                            size_bytes: actual_bytes,
+                            task_title,
+                        });
+                        complete.push(ExistingDownloadFileState {
+                            scene_id: scene_id.clone(),
+                            file_name: file_name.clone(),
+                            path,
+                            actual_bytes,
+                            expected_bytes: entry.expected_bytes,
+                        });
+                    }
+                    Ok(Some(reason)) => {
+                        problems.push(ExistingDownloadFileProblem {
+                            scene_id: scene_id.clone(),
+                            file_name: file_name.clone(),
+                            path,
+                            actual_bytes,
+                            expected_bytes: entry.expected_bytes,
+                            reason_code: reason,
+                        });
+                    }
+                    // A file that cannot even be opened read-only is never
+                    // complete; it is re-downloaded instead of skipped.
+                    Err(_) => {
+                        problems.push(ExistingDownloadFileProblem {
+                            scene_id: scene_id.clone(),
+                            file_name: file_name.clone(),
+                            path,
+                            actual_bytes,
+                            expected_bytes: entry.expected_bytes,
+                            reason_code: ExistingDownloadProblemCode::UnsupportedFormat,
+                        });
+                    }
+                }
+            } else if let Some(part) = self.precheck_part_sibling(&entry, &canonical_roots) {
+                // A `.part` sibling proves the target was never finalized:
+                // surface it as incomplete/resumable, never as complete.
+                let actual_bytes = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+                problems.push(ExistingDownloadFileProblem {
+                    scene_id: scene_id.clone(),
+                    file_name: file_name.clone(),
+                    path: part.to_string_lossy().into_owned(),
+                    actual_bytes,
+                    expected_bytes: entry.expected_bytes,
+                    reason_code: ExistingDownloadProblemCode::IncompletePart,
+                });
+            }
+        }
+
+        Ok(ExistingDownloadPrecheckResult {
+            existing_count: scenes.len(),
+            existing_scenes: scenes,
+            complete_existing: complete,
+            corrupted_or_incomplete: problems,
+        })
+    }
+
+    /// Resolve every precheck entry: the explicit legacy scenes merged with
+    /// the authoritative frozen-batch snapshot (which overrides the file
+    /// name and expected size of any scene it knows).
+    fn resolve_precheck_entries(
+        &self,
+        request: &ExistingDownloadPrecheckRequest,
+    ) -> Result<Vec<PrecheckEntry>, ApplicationServiceError> {
+        let mut entries: Vec<PrecheckEntry> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for item in &request.scenes {
+            let scene_id = item.scene_id.trim().to_owned();
+            let file_name = item.file_name.trim().to_owned();
             if scene_id.is_empty() || file_name.is_empty() {
                 continue;
             }
-            if !is_single_normal_filename(file_name) {
+            if !is_single_normal_filename(&file_name) {
                 return Err(ApplicationServiceError::InvalidRequest {
                     reason: format!("invalid check file_name: {file_name}"),
                 });
             }
-            let relpath = match item.target_relpath.as_deref().map(str::trim) {
+            if !seen.insert(scene_id.clone()) {
+                continue;
+            }
+            let target_relpath = match item.target_relpath.as_deref().map(str::trim) {
                 Some(raw) if !raw.is_empty() => Some(validated_relpath(raw)?),
                 _ => None,
             };
+            entries.push(PrecheckEntry {
+                scene_id,
+                file_name,
+                expected_bytes: item.expected_bytes,
+                target_relpath,
+            });
+        }
+        let mut batch_by_scene: HashMap<String, PrecheckEntry> = HashMap::new();
+        if let Some(batch_id) = request.search_batch_id.as_deref().map(str::trim) {
+            if batch_id.is_empty() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "invalid search_batch_id".to_owned(),
+                });
+            }
+            for entry in self.resolve_batch_precheck_entries(
+                batch_id,
+                &request.selected_ids,
+                request.all_matching,
+            )? {
+                batch_by_scene.insert(entry.scene_id.clone(), entry);
+            }
+        }
+        for entry in entries.iter_mut() {
+            if let Some(authoritative) = batch_by_scene.remove(&entry.scene_id) {
+                *entry = authoritative;
+            }
+        }
+        let mut entries: Vec<PrecheckEntry> = entries;
+        entries.extend(batch_by_scene.into_values());
+        if entries.len() > 500 {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "too many scenes to check in one request".to_owned(),
+            });
+        }
+        Ok(entries)
+    }
 
-            let mut matched: Option<ExistingDownloadMatch> = None;
-
-            // 1. Check files physically present under target_dir / default_output_root.
-            'roots: for (root, canon_root) in &canonical_roots {
-                let mut candidates = Vec::new();
-                if let Some(rel) = relpath.as_ref() {
-                    if rel.file_name() == Some(OsStr::new(file_name)) {
-                        candidates.push(root.join(rel));
-                    } else {
-                        candidates.push(root.join(rel).join(file_name));
+    /// The authoritative file names and expected sizes of a frozen batch's
+    /// selected (or, with `all_matching`, every) candidate, read directly
+    /// from the Store snapshot — never from unloaded frontend pages.
+    fn resolve_batch_precheck_entries(
+        &self,
+        batch_id: &str,
+        selected_ids: &[String],
+        all_matching: bool,
+    ) -> Result<Vec<PrecheckEntry>, ApplicationServiceError> {
+        let items = {
+            let store_handle = self
+                .store_handle()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let store = store_handle
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            if all_matching {
+                // Page through the whole frozen candidate array so a
+                // multi-page selection is checked completely.
+                let mut items = Vec::new();
+                let mut page = 0_u64;
+                loop {
+                    let batch_page = store
+                        .load_batch_candidate_page(
+                            batch_id,
+                            page,
+                            insar_store::MAX_WORKBENCH_PAGE_SIZE,
+                        )
+                        .map_err(ApplicationServiceError::from)?;
+                    let last_page = batch_page.items.is_empty()
+                        || items.len() as u64 + batch_page.items.len() as u64
+                            >= batch_page.total_count;
+                    items.extend(batch_page.items);
+                    if last_page {
+                        break;
+                    }
+                    page += 1;
+                    if items.len() > MAX_ALL_MATCH_CANDIDATES {
+                        return Err(ApplicationServiceError::InvalidRequest {
+                            reason: "too many matching scenes to check in one request".to_owned(),
+                        });
                     }
                 }
-                if let Ok(direct) =
-                    insar_download::plan_download_target(root, &DownloadLayout::Direct, file_name)
+                items
+            } else {
+                let ids = selected_ids
+                    .iter()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .collect::<Vec<_>>();
+                if ids.is_empty() {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: "batch precheck needs selected_ids or all_matching".to_owned(),
+                    });
+                }
+                match store
+                    .load_batch_candidate_items(batch_id, &ids)
+                    .map_err(ApplicationServiceError::from)?
                 {
-                    candidates.push(direct);
+                    Some(items) => items,
+                    None => {
+                        return Err(ApplicationServiceError::InvalidRequest {
+                            reason: "冻结检索批次不存在，请刷新后重试".to_owned(),
+                        })
+                    }
+                }
+            }
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            let scene_id = item.item_id.trim().to_owned();
+            if scene_id.is_empty() {
+                continue;
+            }
+            let Some(file_name) = snapshot_file_name(&item) else {
+                continue;
+            };
+            if !is_single_normal_filename(&file_name) {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: format!("invalid check file_name: {file_name}"),
+                });
+            }
+            entries.push(PrecheckEntry {
+                scene_id,
+                file_name,
+                expected_bytes: snapshot_expected_bytes(&item),
+                target_relpath: None,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// The first existing candidate file of one entry: physically under a
+    /// search root (relpath / Direct / Sentinel1Slc layout, plus the
+    /// canonical `<scene_id>.zip` style names for bare ids), else a Store
+    /// completed destination on disk.
+    fn find_existing_precheck_candidate(
+        &self,
+        entry: &PrecheckEntry,
+        canonical_roots: &[(PathBuf, PathBuf)],
+        completed_records: &[CompletedDownloadDestination],
+        store_title_by_canon_path: &BTreeMap<PathBuf, String>,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let scene_id = entry.scene_id.as_str();
+        let file_name = entry.file_name.as_str();
+        for (root, canon_root) in canonical_roots {
+            let mut candidates = Vec::new();
+            if let Some(rel) = entry.target_relpath.as_ref() {
+                if rel.file_name() == Some(OsStr::new(file_name)) {
+                    candidates.push(root.join(rel));
                 } else {
-                    candidates.push(root.join(file_name));
+                    candidates.push(root.join(rel).join(file_name));
                 }
-                if let Ok(subdir) = insar_download::plan_download_target(
-                    root,
-                    &DownloadLayout::Sentinel1Slc,
-                    file_name,
-                ) {
-                    candidates.push(subdir);
+            }
+            if let Ok(direct) =
+                insar_download::plan_download_target(root, &DownloadLayout::Direct, file_name)
+            {
+                candidates.push(direct);
+            } else {
+                candidates.push(root.join(file_name));
+            }
+            if let Ok(subdir) =
+                insar_download::plan_download_target(root, &DownloadLayout::Sentinel1Slc, file_name)
+            {
+                candidates.push(subdir);
+            }
+            // Robust fallback for callers that pass a bare scene_id
+            // without extension: match the canonical archive name — exact
+            // names only, so no cross-asset collisions.
+            if !has_probe_extension(file_name) {
+                for extension in [".zip", ".tif", ".h5", ".nc", ".eof"] {
+                    let canonical = format!("{scene_id}{extension}");
+                    if canonical != file_name {
+                        candidates.push(root.join(canonical));
+                    }
                 }
-                for candidate in candidates {
-                    if let Ok(canon) = fs::canonicalize(&candidate) {
-                        if canon.starts_with(canon_root) {
-                            if let Ok(meta) = fs::metadata(&canon) {
-                                if meta.is_file() && meta.len() > 0 {
-                                    let task_title = store_title_by_canon_path.get(&canon).cloned();
-                                    matched = Some(ExistingDownloadMatch {
-                                        scene_id: scene_id.to_owned(),
-                                        path: candidate.to_string_lossy().into_owned(),
-                                        size_bytes: meta.len(),
-                                        task_title,
-                                    });
-                                    break 'roots;
-                                }
+            }
+            for candidate in candidates {
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    if canon.starts_with(canon_root) {
+                        if let Ok(meta) = fs::metadata(&canon) {
+                            if meta.is_file() {
+                                let task_title = store_title_by_canon_path.get(&canon).cloned();
+                                return Some((candidate, task_title));
                             }
                         }
                     }
                 }
             }
-
-            // 2. Fall back to Store history completed destinations on disk (e.g. saved in another folder).
-            if matched.is_none() {
-                for rec in &completed_records {
-                    let rec_name = rec.destination.file_name().and_then(|s| s.to_str());
-                    let id_match = rec.item_id == scene_id || rec_name == Some(file_name);
-                    if !id_match {
-                        continue;
-                    }
-                    if let Ok(meta) = fs::metadata(&rec.destination) {
-                        if meta.is_file() && meta.len() > 0 {
-                            matched = Some(ExistingDownloadMatch {
-                                scene_id: scene_id.to_owned(),
-                                path: rec.destination.to_string_lossy().into_owned(),
-                                size_bytes: meta.len(),
-                                task_title: rec.task_title.clone(),
-                            });
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if let Some(hit) = matched {
-                matches.push(hit);
-            }
         }
 
-        Ok(matches)
+        // Fall back to Store history completed destinations on disk
+        // (e.g. saved in another folder).
+        for rec in completed_records {
+            let rec_name = rec.destination.file_name().and_then(|s| s.to_str());
+            let id_match = rec.item_id == entry.scene_id || rec_name == Some(file_name);
+            if !id_match {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&rec.destination) {
+                if meta.is_file() {
+                    return Some((rec.destination.clone(), rec.task_title.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// The `.part` sibling of a missing target, when one proves the
+    /// download was never finalized.
+    fn precheck_part_sibling(
+        &self,
+        entry: &PrecheckEntry,
+        canonical_roots: &[(PathBuf, PathBuf)],
+    ) -> Option<PathBuf> {
+        for (root, _) in canonical_roots {
+            let direct = insar_download::plan_download_target(
+                root,
+                &DownloadLayout::Direct,
+                &entry.file_name,
+            )
+            .unwrap_or_else(|_| root.join(&entry.file_name));
+            if fs::symlink_metadata(insar_download::part_path(&direct)).is_ok() {
+                return Some(insar_download::part_path(&direct));
+            }
+            if let Some(rel) = entry.target_relpath.as_ref() {
+                let rel_target = root.join(rel);
+                if fs::symlink_metadata(insar_download::part_path(&rel_target)).is_ok() {
+                    return Some(insar_download::part_path(&rel_target));
+                }
+            }
+        }
+        None
     }
 
     /// A retry queues the task's failed and cancelled files again; with none
