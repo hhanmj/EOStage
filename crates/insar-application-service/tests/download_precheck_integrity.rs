@@ -879,14 +879,50 @@ fn reacquire_requested_marks_items_for_redownload() {
         insar_store::StoreLocalReuseDisposition::ReacquireRequested
     );
 
-    // Without the flag the scheduler keeps its reuse-skip behaviour.
-    let plain = service
+    // Without the flag the scheduler keeps its reuse-skip behaviour. Isolated
+    // onto its own workspace/batch so the two calls can never collide on
+    // the active-task lookup regardless of background scheduler timing.
+    let plain_ws = TempWorkspace::new("reacquire-plain");
+    let plain_batch: insar_core::FrozenSearchBatch = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "batch_id": "reacquire-plain-batch",
+        "provider_id": "asf.catalog",
+        "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "aoi_name": "AOI",
+        "aoi_geojson": serde_json::json!({"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}),
+        "query": {"custom_only": true},
+        "search_stats": null,
+        "candidates": [{
+            "item_id": "scene-a",
+            "provider_id": "asf.catalog",
+            "display_name": "SCENE_A.zip",
+            "metadata": {},
+            "payload": {"download_url": "https://example.invalid/a"}
+        }]
+    }))
+    .unwrap();
+    insar_store::TaskStore::open(plain_ws.db_path())
+        .unwrap()
+        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: "reacquire-plain-batch".to_owned(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            batch: plain_batch,
+            activate_workbench: false,
+        })
+        .unwrap();
+    let plain_service = service_for(&plain_ws);
+    let plain = plain_service
         .create_task_with_preflight(
-            "reacquire-batch".to_owned(),
+            "reacquire-plain-batch".to_owned(),
             0,
             vec!["scene-a".to_owned()],
             insar_application_service::UnifiedCreateTaskOptions {
-                output_root: ws.0.join("downloads"),
+                output_root: plain_ws.0.join("downloads"),
                 layout: insar_core::DownloadLayout::Direct,
                 concurrency: 1,
                 include_precise_orbit: None,
@@ -895,10 +931,10 @@ fn reacquire_requested_marks_items_for_redownload() {
             &NoopPreflight,
         )
         .unwrap();
-    let store = insar_store::TaskStore::open(ws.db_path()).unwrap();
-    let reused_task_id = plain.task_id.clone();
+    assert!(plain.created, "the isolated plain call must create a task");
+    let store = insar_store::TaskStore::open(plain_ws.db_path()).unwrap();
     assert!(store
-        .task_item_local_reuse(&reused_task_id, "scene-a")
+        .task_item_local_reuse(&plain.task_id, "scene-a")
         .unwrap()
         .is_none());
 }

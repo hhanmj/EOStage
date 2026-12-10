@@ -2805,7 +2805,7 @@ impl ApplicationService {
         }
         let canonical_predicate = normalize_selection_predicate(predicate)?;
         if exclusions.len() > MAX_ALL_MATCH_EXCLUSIONS {
-            return Err(invalid("全选排除项超出 250 景上限"));
+            return Err(invalid("全选排除项超出 10000 景上限"));
         }
         let mut exclusion_set = BTreeSet::new();
         for id in exclusions {
