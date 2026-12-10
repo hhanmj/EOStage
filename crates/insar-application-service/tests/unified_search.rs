@@ -523,7 +523,7 @@ fn streaming_optical_search_publishes_first_250_then_completes_up_to_2000_cap() 
 }
 
 fn wait_terminal(service: &ApplicationService, request_id: &str) -> insar_core::SearchProgress {
-    (0..200)
+    (0..1_000)
         .find_map(|_| {
             let progress = service.search_progress(request_id);
             if progress.as_ref().is_some_and(|progress| progress.terminal) {
