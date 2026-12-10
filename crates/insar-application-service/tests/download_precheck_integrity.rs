@@ -13,6 +13,18 @@ use insar_application_service::{
 use insar_core::{FrozenSearchBatch, SearchWorkbenchState, StoreSearchBatchRequest};
 use insar_store::TaskStore;
 
+struct NoopPreflight;
+impl insar_application_service::TaskAdmissionPreflight for NoopPreflight {
+    fn check(
+        &self,
+        _batch: &insar_core::FrozenSearchBatch,
+        _selected_items: &[insar_core::SnapshotItem],
+        _item_ids: &[String],
+    ) -> Result<(), insar_core::TypedError> {
+        Ok(())
+    }
+}
+
 struct TempWorkspace(PathBuf);
 
 impl TempWorkspace {
@@ -556,4 +568,401 @@ fn walk(root: &Path) -> Vec<(String, u64)> {
     }
     out.sort();
     out
+}
+
+// ---------------------------------------------------------------- Round-2 fixes
+
+/// Blocker-2: an explicit, brand-new EMPTY target_dir must never match files
+/// from sibling folders (there is no configured default root here, and the
+/// historical completed destinations are skipped entirely).
+#[test]
+fn an_explicit_empty_target_dir_never_matches_other_folders() {
+    let ws = TempWorkspace::new("explicit-target");
+    let service = service_for(&ws);
+    let target = ws.0.join("fresh-empty");
+    let sibling = ws.0.join("sibling");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(
+        sibling.join("SCENE_A.zip"),
+        minimal_zip(b"other-folder-bytes"),
+    )
+    .unwrap();
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: vec![ExistingDownloadCheckItem {
+                scene_id: "scene-a".to_owned(),
+                file_name: "SCENE_A.zip".to_owned(),
+                target_relpath: None,
+                expected_bytes: None,
+            }],
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(
+        result.existing_count, 0,
+        "a fresh empty target dir must skip"
+    );
+    assert!(result.complete_existing.is_empty());
+    assert!(
+        !target.exists(),
+        "the precheck must never create the target dir"
+    );
+}
+
+/// Blocker-3: ALOS-2 / NISAR / CDSE SAFE / Burst / Landsat freeze their
+/// authoritative file name (and size) in asset_access / assets, not in a
+/// payload file_name — the precheck must resolve it from there.
+#[test]
+fn batch_candidate_names_come_from_asset_access_and_assets() {
+    let ws = TempWorkspace::new("asset-names");
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+
+    let alos = minimal_zip(b"alos");
+    let nisar = minimal_hdf5(64);
+    fs::write(target.join("ALOS2_001_001_D.zip"), &alos).unwrap();
+    fs::write(target.join("NISAR_L1_SLC_BH_001.h5"), &nisar).unwrap();
+
+    let asset_access = |file_name: &str, size: u64| {
+        serde_json::json!({
+            "reference": {
+                "provider_id": "asf.catalog",
+                "collection_id": "c",
+                "provider_product_id": "p",
+                "provider_product_key": "k",
+                "asset_key": "a",
+                "stable_asset_key": "s"
+            },
+            "descriptor": {
+                "resolver_id": "asf",
+                "scheme": "public_https",
+                "resolver_parameters": {}
+            },
+            "role": "primary",
+            "file_name": file_name,
+            "expected_size_bytes": size
+        })
+    };
+    let candidates = vec![
+        serde_json::json!({
+            "item_id": "alos-scene",
+            "provider_id": "asf.catalog",
+            "display_name": "ALOS2_001_001_D",
+            "metadata": {},
+            "payload": {},
+            "asset_access": asset_access("ALOS2_001_001_D.zip", alos.len() as u64),
+        }),
+        serde_json::json!({
+            "item_id": "nisar-scene",
+            "provider_id": "asf.catalog",
+            "display_name": "NISAR_L1_SLC_BH_001",
+            "metadata": {},
+            "payload": {},
+            "asset_access": asset_access("NISAR_L1_SLC_BH_001.h5", nisar.len() as u64),
+        }),
+        // Burst: per-asset names inside metadata["assets"], advisory
+        // burst size that must NOT become expected_bytes.
+        serde_json::json!({
+            "item_id": "burst-scene",
+            "provider_id": "asf.catalog",
+            "display_name": "S1A_Burst",
+            "metadata": {
+                "dataset": "SLC-BURST",
+                "assets": [
+                    {"file_name": "BURST_GRD.tif", "size_bytes": 999_999_999}
+                ]
+            },
+            "payload": {"file_size_remote": 16},
+        }),
+    ];
+    freeze_batch(&ws, "asset-batch", candidates);
+    let service = service_for(&ws);
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("asset-batch".to_owned()),
+            selected_ids: vec![
+                "alos-scene".to_owned(),
+                "nisar-scene".to_owned(),
+                "burst-scene".to_owned(),
+            ],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(result.existing_count, 2, "asset_access names must resolve");
+    let alos_state = result
+        .complete_existing
+        .iter()
+        .find(|state| state.scene_id == "alos-scene")
+        .expect("the ALOS-2 scene must be complete");
+    assert_eq!(alos_state.file_name, "ALOS2_001_001_D.zip");
+    assert_eq!(alos_state.expected_bytes, Some(alos.len() as u64));
+    // The burst item has no landed file; its advisory size never matched.
+    assert!(result
+        .corrupted_or_incomplete
+        .iter()
+        .all(|problem| problem.scene_id != "burst-scene"));
+}
+
+/// Blocker-3: a synthetic / non-persisted batch id (`geodata-direct-*`)
+/// must fall back to the caller's scenes instead of aborting the precheck.
+#[test]
+fn a_synthetic_batch_id_falls_back_to_scenes() {
+    let ws = TempWorkspace::new("synthetic-batch");
+    let service = service_for(&ws);
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("POEORB_AUX_EOF.xml"), minimal_eof()).unwrap();
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: vec![ExistingDownloadCheckItem {
+                scene_id: "orbit-scene".to_owned(),
+                file_name: "POEORB_AUX_EOF.xml".to_owned(),
+                target_relpath: None,
+                expected_bytes: None,
+            }],
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("geodata-direct-orbit".to_owned()),
+            selected_ids: vec!["orbit-scene".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(result.existing_count, 1, "synthetic batch must fall back");
+    assert_eq!(result.complete_existing[0].scene_id, "orbit-scene");
+
+    // A genuinely unknown batch with no scenes still fails closed.
+    let err = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("geodata-direct-unknown".to_owned()),
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .expect_err("unknown batch without scenes must fail closed");
+    assert!(err.code().contains("INVALID"));
+}
+
+/// Blocker-1: growing the exclusion set after the preview (the skip
+/// policy) must not read as a changed selection, and exclusions are no
+/// longer capped at 250 — 260 intact scenes can all be skipped.
+#[test]
+fn all_matching_skip_exclusions_never_change_the_digest() {
+    let ws = TempWorkspace::new("all-match-skip");
+    let count = 260;
+    let mut candidates = Vec::new();
+    for index in 0..count {
+        let scene_id = format!("scene-{index:03}");
+        candidates.push(serde_json::json!({
+            "item_id": scene_id,
+            "provider_id": "asf.catalog",
+            "display_name": format!("{scene_id}.zip"),
+            "metadata": {},
+            "payload": {
+                "download_url": format!("https://example.invalid/{scene_id}"),
+                "file_name": format!("{scene_id}.zip"),
+            }
+        }));
+    }
+    freeze_batch(&ws, "batch-260", candidates);
+    let service = service_for(&ws);
+    let preview = service
+        .preview_all_match_task(insar_application_service::BatchAllMatchPreviewRequest {
+            batch_id: "batch-260".to_owned(),
+            revision: 0,
+            predicate_version: insar_application_service::ALL_MATCH_PREDICATE_VERSION_V1,
+            predicate: Default::default(),
+            exclusions: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(preview.matched_count, count);
+
+    // All 260 intact scenes are excluded at create time: no digest
+    // mismatch, no 250 cap, and a clean no-op outcome instead of an error.
+    let excluded: Vec<String> = (0..count)
+        .map(|index| format!("scene-{index:03}"))
+        .collect();
+    let outcome = service
+        .create_all_match_task(insar_application_service::BatchAllMatchCreateTaskRequest {
+            batch_id: "batch-260".to_owned(),
+            revision: 0,
+            predicate_version: insar_application_service::ALL_MATCH_PREDICATE_VERSION_V1,
+            predicate: Default::default(),
+            exclusions: excluded,
+            expected_membership_digest: preview.membership_digest.clone(),
+            options: insar_application_service::UnifiedCreateTaskOptions {
+                output_root: ws.0.join("downloads"),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                include_precise_orbit: None,
+                reacquire_requested: false,
+            },
+        })
+        .unwrap();
+    assert_eq!(outcome.created_count, 0, "nothing to download");
+    assert_eq!(outcome.pending_count, 0);
+    // Every matched scene was excluded by the skip policy.
+    assert_eq!(outcome.matched_count, 0);
+    assert!(!outcome.task.created, "no task is created for a no-op");
+    assert!(outcome.task.warning.is_some());
+}
+
+/// Major-1: `reacquire_requested` marks the created task's items
+/// `ReacquireRequested`, so the scheduler re-downloads intact files.
+#[test]
+fn reacquire_requested_marks_items_for_redownload() {
+    let ws = TempWorkspace::new("reacquire");
+    let batch: insar_core::FrozenSearchBatch = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "batch_id": "reacquire-batch",
+        "provider_id": "asf.catalog",
+        "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "aoi_name": "AOI",
+        "aoi_geojson": serde_json::json!({"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}),
+        "query": {"custom_only": true},
+        "search_stats": null,
+        "candidates": [{
+            "item_id": "scene-a",
+            "provider_id": "asf.catalog",
+            "display_name": "SCENE_A.zip",
+            "metadata": {},
+            "payload": {"download_url": "https://example.invalid/a"}
+        }]
+    }))
+    .unwrap();
+    insar_store::TaskStore::open(ws.db_path())
+        .unwrap()
+        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: "reacquire-batch".to_owned(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            batch,
+            activate_workbench: false,
+        })
+        .unwrap();
+
+    let service = service_for(&ws);
+    let task = service
+        .create_task_with_preflight(
+            "reacquire-batch".to_owned(),
+            0,
+            vec!["scene-a".to_owned()],
+            insar_application_service::UnifiedCreateTaskOptions {
+                output_root: ws.0.join("downloads"),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                include_precise_orbit: None,
+                reacquire_requested: true,
+            },
+            &NoopPreflight,
+        )
+        .unwrap();
+    assert!(task.created);
+    let decision = insar_store::TaskStore::open(ws.db_path())
+        .unwrap()
+        .task_item_local_reuse(&task.task_id, "scene-a")
+        .unwrap()
+        .expect("the item must carry a reacquire disposition");
+    assert_eq!(
+        decision.disposition,
+        insar_store::StoreLocalReuseDisposition::ReacquireRequested
+    );
+
+    // Without the flag the scheduler keeps its reuse-skip behaviour.
+    let plain = service
+        .create_task_with_preflight(
+            "reacquire-batch".to_owned(),
+            0,
+            vec!["scene-a".to_owned()],
+            insar_application_service::UnifiedCreateTaskOptions {
+                output_root: ws.0.join("downloads"),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                include_precise_orbit: None,
+                reacquire_requested: false,
+            },
+            &NoopPreflight,
+        )
+        .unwrap();
+    let store = insar_store::TaskStore::open(ws.db_path()).unwrap();
+    let reused_task_id = plain.task_id.clone();
+    assert!(store
+        .task_item_local_reuse(&reused_task_id, "scene-a")
+        .unwrap()
+        .is_none());
+}
+
+/// Major-3: structured layouts (SarDatasetProcessing subdirectories) are
+/// scanned for intact files and `.part` residuals.
+#[test]
+fn structured_layouts_are_scanned_for_files_and_parts() {
+    let ws = TempWorkspace::new("structured-layout");
+    let target = ws.0.join("downloads");
+    let slc_dir = target.join("SENTINEL-1").join("SLC");
+    fs::create_dir_all(&slc_dir).unwrap();
+    fs::write(slc_dir.join("SCENE_A.zip"), minimal_zip(b"intact")).unwrap();
+    fs::write(slc_dir.join("SCENE_B.zip.part"), b"half").unwrap();
+
+    let candidates = vec![serde_json::json!({
+        "item_id": "scene-a",
+        "provider_id": "asf.catalog",
+        "display_name": "SCENE_A.zip",
+        "metadata": {
+            "dataset": "SENTINEL-1",
+            "processing_level": "SLC"
+        },
+        "payload": {"download_url": "https://example.invalid/a"}
+    })];
+    freeze_batch(&ws, "layout-batch", candidates);
+    let service = service_for(&ws);
+
+    let intact = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("layout-batch".to_owned()),
+            selected_ids: vec!["scene-a".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(intact.existing_count, 1, "structured layout must match");
+    assert_eq!(
+        intact.complete_existing[0].path,
+        slc_dir.join("SCENE_A.zip")
+    );
+
+    let partial = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: vec![ExistingDownloadCheckItem {
+                scene_id: "scene-b".to_owned(),
+                file_name: "SCENE_B.zip".to_owned(),
+                target_relpath: Some("SENTINEL-1/SLC/SCENE_B.zip".to_owned()),
+                expected_bytes: None,
+            }],
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: None,
+            selected_ids: Vec::new(),
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(partial.corrupted_or_incomplete.len(), 1);
+    assert_eq!(
+        partial.corrupted_or_incomplete[0].reason_code,
+        ExistingDownloadProblemCode::IncompletePart
+    );
+    assert_eq!(
+        partial.corrupted_or_incomplete[0].path,
+        slc_dir.join("SCENE_B.zip.part")
+    );
 }

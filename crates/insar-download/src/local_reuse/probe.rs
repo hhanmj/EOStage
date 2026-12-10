@@ -92,6 +92,29 @@ pub enum StructuralIntegrity {
     OverBudget,
 }
 
+/// The ZIP stem of a file name, case-insensitively (Minor-1): an
+/// uppercase `....ZIP` keeps a valid manifest lookup.
+fn zip_stem(file_name: &str) -> &str {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        &file_name[..file_name.len() - ".zip".len()]
+    } else {
+        file_name
+    }
+}
+
+/// Strips one trailing `.SAFE` (case-insensitive) segment: a CDSE-style
+/// `S2A_....SAFE.zip` names its manifest under the stem without the
+/// redundant segment (Minor-1).
+fn strip_safe_suffix(product: &str) -> &str {
+    let lower = product.to_ascii_lowercase();
+    if lower.ends_with(".safe") {
+        &product[..product.len() - ".SAFE".len()]
+    } else {
+        product
+    }
+}
+
 /// Read-only structural probe of one existing file, chosen by its file name.
 /// This is the single canonical source of truth for "is this file really
 /// intact": a precheck never decides existence from `meta.len() > 0` alone.
@@ -111,7 +134,8 @@ pub fn probe_existing_file(
     let product = match format {
         // A Sentinel-1 SAFE ZIP must hold its manifest; probe_zip applies
         // that requirement only when the stem looks like a Sentinel-1 name.
-        ProbeFormat::Zip => Some(file_name.strip_suffix(".zip").unwrap_or(file_name)),
+        // The stem strip is case-insensitive like the local-reuse gate's.
+        ProbeFormat::Zip => Some(zip_stem(file_name)),
         _ => None,
     };
     match probe_file(file, size, format, product)? {
@@ -254,7 +278,7 @@ fn probe_zip(reader: &mut File, size: u64, product: Option<&str>) -> io::Result<
         let upper = product.to_ascii_uppercase();
         upper
             .starts_with("S1")
-            .then(|| format!("{product}.SAFE/manifest.safe"))
+            .then(|| format!("{}.SAFE/manifest.safe", strip_safe_suffix(product)))
     });
     let mut manifest_found = manifest.is_none();
     let mut first_local_header = None;

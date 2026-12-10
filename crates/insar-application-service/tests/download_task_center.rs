@@ -809,6 +809,9 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
     let alt_dir = ws.0.join("alt-target");
     fs::create_dir_all(&alt_dir).unwrap();
     fs::write(alt_dir.join("LOCAL_ONLY.tif"), minimal_tiff(b"raster")).unwrap();
+    // An explicit target_dir is scanned exclusively (Blocker-2): the
+    // completed task's file must physically be in alt_dir too.
+    fs::write(alt_dir.join("SCENE_A.zip"), minimal_zip(b"hello-scene!")).unwrap();
 
     let matches = service
         .check_existing_downloaded_scenes(

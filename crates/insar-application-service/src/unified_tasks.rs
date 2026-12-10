@@ -18,8 +18,8 @@ use insar_download::disk_guard::{
     default_free_space_probe, disk_low_resume_reason, FreeSpaceProbe,
 };
 use insar_store::{
-    CompletedDownloadDestination, StoreBatchSelection, StoreTaskHistoryPage,
-    StoreTaskHistoryPageRequest, StoreTaskSummary,
+    CompletedDownloadDestination, StoreBatchSelection, StoreLocalReuseDisposition,
+    StoreTaskHistoryPage, StoreTaskHistoryPageRequest, StoreTaskItemLocalReuse, StoreTaskSummary,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,9 @@ use crate::{hls_catalogue, ApplicationService, ApplicationServiceError};
 
 pub const ALL_MATCH_PREDICATE_VERSION_V1: u32 = 1;
 pub const MAX_ALL_MATCH_CANDIDATES: usize = 10_000;
-pub const MAX_ALL_MATCH_EXCLUSIONS: usize = 250;
+/// Exclusions may legitimately hold every precheck-skipped intact scene
+/// (the download-skip policy), so the cap matches the candidate ceiling.
+pub const MAX_ALL_MATCH_EXCLUSIONS: usize = MAX_ALL_MATCH_CANDIDATES;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +121,12 @@ pub struct UnifiedCreateTaskOptions {
     /// Burst default to on, GRD defaults to off.
     #[serde(default)]
     pub include_precise_orbit: Option<bool>,
+    /// Force-redownload policy: when the user chose "re-download all"
+    /// over intact files, every selected item is marked
+    /// `ReacquireRequested` so the local-reuse gate re-downloads instead
+    /// of silently skipping the verified files.
+    #[serde(default)]
+    pub reacquire_requested: bool,
 }
 
 /// The seam W1 fills: `create_task` installs
@@ -588,6 +596,27 @@ struct PrecheckEntry {
     file_name: String,
     expected_bytes: Option<u64>,
     target_relpath: Option<PathBuf>,
+    /// Structured-layout hints frozen with the item (SarDatasetProcessing
+    /// dataset / processing level, Landsat product folder).
+    dataset: Option<String>,
+    processing_level: Option<String>,
+    subdir: Option<PathBuf>,
+}
+
+/// How a named search batch resolved: its frozen candidates, or "unknown"
+/// (a synthetic id like `geodata-direct-*` that was never persisted).
+enum BatchPrecheckResolution {
+    Resolved(Vec<PrecheckEntry>),
+    UnknownBatch,
+}
+
+impl BatchPrecheckResolution {
+    fn into_resolved(self) -> Vec<PrecheckEntry> {
+        match self {
+            Self::Resolved(entries) => entries,
+            Self::UnknownBatch => Vec::new(),
+        }
+    }
 }
 
 /// The binary extensions the structural probe understands.
@@ -604,9 +633,34 @@ fn has_probe_extension(file_name: &str) -> bool {
         || lower.ends_with(".tar")
 }
 
-/// The frozen file name of one batch candidate: the explicit frozen name,
-/// else a display name that already is an archive file name.
+/// The frozen file name of one batch candidate. The frozen asset access
+/// name is authoritative for ALOS-2, NISAR, CDSE SAFE and MPC GRD COG
+/// deliveries; per-asset names (Sentinel-1 Burst, MPC Landsat bundles)
+/// live in the frozen assets manifest; otherwise the payload / metadata
+/// name, else a display name that already is an archive file name.
 fn snapshot_file_name(item: &SnapshotItem) -> Option<String> {
+    if let Some(access) = item.asset_access.as_ref() {
+        if let Some(name) = access
+            .file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    for assets in [item.metadata.get("assets"), item.payload.get("assets")] {
+        if let Some(serde_json::Value::Array(entries)) = assets {
+            for entry in entries {
+                if let Some(name) = entry.get("file_name").and_then(serde_json::Value::as_str) {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        return Some(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
     item.payload
         .get("file_name")
         .and_then(serde_json::Value::as_str)
@@ -619,22 +673,64 @@ fn snapshot_file_name(item: &SnapshotItem) -> Option<String> {
         .or_else(|| has_probe_extension(&item.display_name).then(|| item.display_name.clone()))
 }
 
-/// The frozen expected size of one batch candidate, when the batch carries
-/// one (provider-reported `file_size_remote` or asset `size_bytes`).
+/// The frozen expected size of one batch candidate. The asset access size
+/// is authoritative; the payload `file_size_remote` is advisory for
+/// Sentinel-1 Burst (raw burst bytes, not the delivered GeoTIFF size), so
+/// it is never size-checked for burst items.
 fn snapshot_expected_bytes(item: &SnapshotItem) -> Option<u64> {
-    for map in [&item.payload, &item.metadata] {
-        for key in [
-            "file_size_remote",
-            "size_bytes",
-            "file_size",
-            "expected_size_bytes",
-        ] {
-            if let Some(size) = map.get(key).and_then(serde_json::Value::as_u64) {
-                return Some(size);
+    if let Some(size) = item
+        .asset_access
+        .as_ref()
+        .and_then(|access| access.expected_size_bytes)
+    {
+        return Some(size);
+    }
+    let is_burst = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"));
+    if !is_burst {
+        for map in [&item.payload, &item.metadata] {
+            for key in [
+                "file_size_remote",
+                "size_bytes",
+                "file_size",
+                "expected_size_bytes",
+            ] {
+                if let Some(size) = map.get(key).and_then(serde_json::Value::as_u64) {
+                    return Some(size);
+                }
             }
         }
     }
     None
+}
+
+/// The structured-layout hints frozen with one batch candidate.
+fn snapshot_layout_hints(item: &SnapshotItem) -> (Option<String>, Option<String>, Option<PathBuf>) {
+    let dataset = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.to_owned());
+    let processing_level = item
+        .metadata
+        .get("processing_level")
+        .or_else(|| item.payload.get("processing_level"))
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.to_owned());
+    let subdir = item
+        .metadata
+        .get("product_folder_name")
+        .or_else(|| item.payload.get("product_folder_name"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|folder| !folder.trim().is_empty())
+        .map(validated_relpath)
+        .transpose()
+        .ok()
+        .flatten();
+    (dataset, processing_level, subdir)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -725,6 +821,32 @@ fn structural_problem_code(file_name: &str) -> ExistingDownloadProblemCode {
     } else {
         ExistingDownloadProblemCode::UnsupportedFormat
     }
+}
+
+/// Major-1: mark every selected item of a freshly created task as
+/// `ReacquireRequested`, so the local-reuse gate re-downloads intact
+/// files instead of silently skipping them ("全部重新下载").
+fn seed_reacquire_requested(
+    store: &mut insar_store::TaskStore,
+    task_id: &str,
+    item_ids: &[String],
+) -> Result<(), ApplicationServiceError> {
+    if item_ids.is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for item_id in item_ids {
+        store
+            .record_task_item_local_reuse(&StoreTaskItemLocalReuse {
+                task_id: task_id.to_owned(),
+                item_id: item_id.clone(),
+                disposition: StoreLocalReuseDisposition::ReacquireRequested,
+                size_bytes: None,
+                decided_at: now.clone(),
+            })
+            .map_err(ApplicationServiceError::from)?;
+    }
+    Ok(())
 }
 
 /// The real structural verdict of one existing file: `None` when it is
@@ -1415,7 +1537,18 @@ impl ApplicationService {
         }
         self.startup()?;
 
-        let completed_records: Vec<CompletedDownloadDestination> = {
+        // An explicit target_dir is the only scan root: never fall back to
+        // the configured default output root or to historical completed
+        // destinations from other folders (Blocker-2).
+        let explicit_target = request
+            .target_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let completed_records: Vec<CompletedDownloadDestination> = if explicit_target {
+            Vec::new()
+        } else {
             let store = self.store_handle()?;
             let store = store
                 .lock()
@@ -1432,12 +1565,14 @@ impl ApplicationService {
         {
             search_roots.push(PathBuf::from(dir));
         }
-        if let Ok(settings) = self.get_sar_download_policy_settings() {
-            let configured = settings.default_output_root.trim();
-            if !configured.is_empty() {
-                let path = PathBuf::from(configured);
-                if !search_roots.iter().any(|existing| existing == &path) {
-                    search_roots.push(path);
+        if !explicit_target {
+            if let Ok(settings) = self.get_sar_download_policy_settings() {
+                let configured = settings.default_output_root.trim();
+                if !configured.is_empty() {
+                    let path = PathBuf::from(configured);
+                    if !search_roots.iter().any(|existing| existing == &path) {
+                        search_roots.push(path);
+                    }
                 }
             }
         }
@@ -1518,10 +1653,12 @@ impl ApplicationService {
                         });
                     }
                 }
-            } else if let Some(part) = self.precheck_part_sibling(&entry, &canonical_roots) {
+            } else if let Some((part, destination)) =
+                self.precheck_part_sibling(&entry, &canonical_roots)
+            {
                 // A `.part` sibling proves the target was never finalized:
                 // surface it as incomplete/resumable, never as complete.
-                let actual_bytes = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+                let actual_bytes = insar_download::part_completed_bytes(&destination);
                 problems.push(ExistingDownloadFileProblem {
                     scene_id: scene_id.clone(),
                     file_name: file_name.clone(),
@@ -1556,9 +1693,9 @@ impl ApplicationService {
             if scene_id.is_empty() || file_name.is_empty() {
                 continue;
             }
-            if !is_single_normal_filename(&file_name) {
+            if !is_single_normal_filename(&file_name) || !is_single_normal_filename(&scene_id) {
                 return Err(ApplicationServiceError::InvalidRequest {
-                    reason: format!("invalid check file_name: {file_name}"),
+                    reason: format!("invalid check scene_id/file_name: {scene_id}/{file_name}"),
                 });
             }
             if !seen.insert(scene_id.clone()) {
@@ -1573,20 +1710,39 @@ impl ApplicationService {
                 file_name,
                 expected_bytes: item.expected_bytes,
                 target_relpath,
+                dataset: None,
+                processing_level: None,
+                subdir: None,
             });
         }
+        let explicit_scenes = entries.len();
         let mut batch_by_scene: HashMap<String, PrecheckEntry> = HashMap::new();
+        let mut batch_resolution = BatchPrecheckResolution::Resolved(Vec::new());
         if let Some(batch_id) = request.search_batch_id.as_deref().map(str::trim) {
             if batch_id.is_empty() {
                 return Err(ApplicationServiceError::InvalidRequest {
                     reason: "invalid search_batch_id".to_owned(),
                 });
             }
-            for entry in self.resolve_batch_precheck_entries(
+            batch_resolution = self.resolve_batch_precheck_entries(
                 batch_id,
                 &request.selected_ids,
                 request.all_matching,
-            )? {
+            )?;
+        }
+        if let BatchPrecheckResolution::UnknownBatch = batch_resolution {
+            if entries.is_empty() {
+                // No scenes to fall back to: the named batch is genuinely
+                // unknown and nothing else was supplied.
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "冻结检索批次不存在，请刷新后重试".to_owned(),
+                });
+            }
+            // A synthetic / non-persisted batch id (e.g. `geodata-direct-*`):
+            // fall back to the caller's scenes instead of aborting the
+            // whole precheck.
+        } else {
+            for entry in batch_resolution.into_resolved() {
                 batch_by_scene.insert(entry.scene_id.clone(), entry);
             }
         }
@@ -1597,7 +1753,12 @@ impl ApplicationService {
         }
         let mut entries: Vec<PrecheckEntry> = entries;
         entries.extend(batch_by_scene.into_values());
-        if entries.len() > 500 {
+        if explicit_scenes > 500 {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "too many scenes to check in one request".to_owned(),
+            });
+        }
+        if entries.len() > MAX_ALL_MATCH_CANDIDATES {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "too many scenes to check in one request".to_owned(),
             });
@@ -1608,12 +1769,14 @@ impl ApplicationService {
     /// The authoritative file names and expected sizes of a frozen batch's
     /// selected (or, with `all_matching`, every) candidate, read directly
     /// from the Store snapshot — never from unloaded frontend pages.
+    /// `UnknownBatch` covers a batch id that is not persisted (synthetic
+    /// `geodata-direct-*` ids): the caller falls back to its scenes.
     fn resolve_batch_precheck_entries(
         &self,
         batch_id: &str,
         selected_ids: &[String],
         all_matching: bool,
-    ) -> Result<Vec<PrecheckEntry>, ApplicationServiceError> {
+    ) -> Result<BatchPrecheckResolution, ApplicationServiceError> {
         let items = {
             let store_handle = self
                 .store_handle()
@@ -1627,13 +1790,19 @@ impl ApplicationService {
                 let mut items = Vec::new();
                 let mut page = 0_u64;
                 loop {
-                    let batch_page = store
-                        .load_batch_candidate_page(
-                            batch_id,
-                            page,
-                            insar_store::MAX_WORKBENCH_PAGE_SIZE,
-                        )
-                        .map_err(ApplicationServiceError::from)?;
+                    let batch_page = match store.load_batch_candidate_page(
+                        batch_id,
+                        page,
+                        insar_store::MAX_WORKBENCH_PAGE_SIZE,
+                    ) {
+                        Ok(page) => page,
+                        // An unknown batch (or a page beyond it) is the
+                        // synthetic-id case, not a failure.
+                        Err(insar_store::StoreError::NotFound) => {
+                            return Ok(BatchPrecheckResolution::UnknownBatch)
+                        }
+                        Err(other) => return Err(ApplicationServiceError::from(other)),
+                    };
                     let last_page = batch_page.items.is_empty()
                         || items.len() as u64 + batch_page.items.len() as u64
                             >= batch_page.total_count;
@@ -1665,11 +1834,7 @@ impl ApplicationService {
                     .map_err(ApplicationServiceError::from)?
                 {
                     Some(items) => items,
-                    None => {
-                        return Err(ApplicationServiceError::InvalidRequest {
-                            reason: "冻结检索批次不存在，请刷新后重试".to_owned(),
-                        })
-                    }
+                    None => return Ok(BatchPrecheckResolution::UnknownBatch),
                 }
             }
         };
@@ -1687,14 +1852,18 @@ impl ApplicationService {
                     reason: format!("invalid check file_name: {file_name}"),
                 });
             }
+            let (dataset, processing_level, subdir) = snapshot_layout_hints(&item);
             entries.push(PrecheckEntry {
                 scene_id,
                 file_name,
                 expected_bytes: snapshot_expected_bytes(&item),
                 target_relpath: None,
+                dataset,
+                processing_level,
+                subdir,
             });
         }
-        Ok(entries)
+        Ok(BatchPrecheckResolution::Resolved(entries))
     }
 
     /// The first existing candidate file of one entry: physically under a
@@ -1719,6 +1888,9 @@ impl ApplicationService {
                     candidates.push(root.join(rel).join(file_name));
                 }
             }
+            if let Some(subdir) = entry.subdir.as_ref() {
+                candidates.push(root.join(subdir).join(file_name));
+            }
             if let Ok(direct) =
                 insar_download::plan_download_target(root, &DownloadLayout::Direct, file_name)
             {
@@ -1731,11 +1903,29 @@ impl ApplicationService {
             {
                 candidates.push(subdir);
             }
+            if let Ok(orbit) = insar_download::plan_download_target(
+                root,
+                &DownloadLayout::SentinelOrbitAuxPoeorb,
+                file_name,
+            ) {
+                candidates.push(orbit);
+            }
+            // Structured "organize by product type" layout: the frozen
+            // dataset / processing level decide the subdirectory.
+            if let (Some(dataset), Some(level)) =
+                (entry.dataset.as_deref(), entry.processing_level.as_deref())
+            {
+                if let Ok(sar) =
+                    insar_download::plan_sar_catalog_target(root, dataset, level, file_name)
+                {
+                    candidates.push(sar);
+                }
+            }
             // Robust fallback for callers that pass a bare scene_id
             // without extension: match the canonical archive name — exact
             // names only, so no cross-asset collisions.
             if !has_probe_extension(file_name) {
-                for extension in [".zip", ".tif", ".h5", ".nc", ".eof"] {
+                for extension in [".zip", ".tif", ".h5", ".nc", ".eof", ".tar"] {
                     let canonical = format!("{scene_id}{extension}");
                     if canonical != file_name {
                         candidates.push(root.join(canonical));
@@ -1757,7 +1947,8 @@ impl ApplicationService {
         }
 
         // Fall back to Store history completed destinations on disk
-        // (e.g. saved in another folder).
+        // (e.g. saved in another folder) — only when no explicit
+        // target_dir narrowed the scan.
         for rec in completed_records {
             let rec_name = rec.destination.file_name().and_then(|s| s.to_str());
             let id_match = rec.item_id == entry.scene_id || rec_name == Some(file_name);
@@ -1774,26 +1965,56 @@ impl ApplicationService {
     }
 
     /// The `.part` sibling of a missing target, when one proves the
-    /// download was never finalized.
+    /// download was never finalized. Returns the part path and its
+    /// final target (for the verified completed byte count).
     fn precheck_part_sibling(
         &self,
         entry: &PrecheckEntry,
         canonical_roots: &[(PathBuf, PathBuf)],
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, PathBuf)> {
         for (root, _) in canonical_roots {
-            let direct = insar_download::plan_download_target(
-                root,
-                &DownloadLayout::Direct,
-                &entry.file_name,
-            )
-            .unwrap_or_else(|_| root.join(&entry.file_name));
-            if fs::symlink_metadata(insar_download::part_path(&direct)).is_ok() {
-                return Some(insar_download::part_path(&direct));
-            }
+            let mut destinations = Vec::new();
             if let Some(rel) = entry.target_relpath.as_ref() {
-                let rel_target = root.join(rel);
-                if fs::symlink_metadata(insar_download::part_path(&rel_target)).is_ok() {
-                    return Some(insar_download::part_path(&rel_target));
+                destinations.push(root.join(rel));
+            }
+            if let Some(subdir) = entry.subdir.as_ref() {
+                destinations.push(root.join(subdir).join(&entry.file_name));
+            }
+            destinations.push(
+                insar_download::plan_download_target(
+                    root,
+                    &DownloadLayout::Direct,
+                    &entry.file_name,
+                )
+                .unwrap_or_else(|_| root.join(&entry.file_name)),
+            );
+            if let Ok(slc) = insar_download::plan_download_target(
+                root,
+                &DownloadLayout::Sentinel1Slc,
+                &entry.file_name,
+            ) {
+                destinations.push(slc);
+            }
+            if let Ok(orbit) = insar_download::plan_download_target(
+                root,
+                &DownloadLayout::SentinelOrbitAuxPoeorb,
+                &entry.file_name,
+            ) {
+                destinations.push(orbit);
+            }
+            if let (Some(dataset), Some(level)) =
+                (entry.dataset.as_deref(), entry.processing_level.as_deref())
+            {
+                if let Ok(sar) =
+                    insar_download::plan_sar_catalog_target(root, dataset, level, &entry.file_name)
+                {
+                    destinations.push(sar);
+                }
+            }
+            for destination in destinations {
+                let part = insar_download::part_path(&destination);
+                if fs::symlink_metadata(&part).is_ok() {
+                    return Some((part, destination));
                 }
             }
         }
@@ -2143,6 +2364,13 @@ impl ApplicationService {
                         .create_task_from_loading_admission(&batch_id, admission, &request, None)?,
                     (None, None) => store.create_task(&request)?,
                 };
+                if options.reacquire_requested {
+                    seed_reacquire_requested(
+                        &mut store,
+                        &task.snapshot.task_id,
+                        &request.selected_item_ids,
+                    )?;
+                }
                 drop(store);
                 runtime
                     .scheduler
@@ -2267,6 +2495,34 @@ impl ApplicationService {
 
         let options = request.options;
         let batch_id = evaluation.preview.batch_id.clone();
+
+        // Every matched item was excluded by the skip policy (e.g. all
+        // files already intact in the target dir): nothing to download.
+        // Return a clean no-op outcome instead of an error so the UI
+        // never shows a red "selection invalid" failure for the
+        // all-intact next-day scenario (Blocker-1).
+        if evaluation.admissible_items.is_empty() && evaluation.skipped_active_items.is_empty() {
+            return Ok(BatchAllMatchTaskOutcome {
+                task: TaskRef {
+                    task_id: format!("noop-all-match:{batch_id}"),
+                    revision: evaluation.preview.revision,
+                    status: TaskLifecycleStatus::Completed,
+                    created: false,
+                    warning: Some(
+                        "所选影像已全部存在于目标目录，已按「跳过已有文件」策略略过，未创建下载任务"
+                            .to_owned(),
+                    ),
+                },
+                batch_id,
+                revision: evaluation.preview.revision,
+                membership_digest: evaluation.preview.membership_digest,
+                matched_count: evaluation.preview.matched_count,
+                created_count: 0,
+                pending_count: 0,
+                skipped_count: evaluation.preview.matched_count,
+                rejected_count: evaluation.preview.rejected_count,
+            });
+        }
 
         // Case 1: Every downloadable matched item is already covered by at least
         // one active task (`admissible_count == 0` and `skipped_active_count > 0`).
@@ -2443,6 +2699,13 @@ impl ApplicationService {
                 } else {
                     store.create_task(&create_request)?
                 };
+                if options.reacquire_requested {
+                    seed_reacquire_requested(
+                        &mut store,
+                        &task.snapshot.task_id,
+                        &create_request.selected_item_ids,
+                    )?;
+                }
                 drop(store);
                 runtime
                     .scheduler
@@ -2632,42 +2895,66 @@ impl ApplicationService {
             }
         }
 
-        let mut matched_ids = Vec::new();
-        let mut admissible_items = Vec::new();
-        let mut skipped_active_items = Vec::new();
-        let mut rejected_ids = Vec::new();
+        // Classify every predicate-matched item BEFORE exclusions: the
+        // membership digest freezes the batch + predicate selection, while
+        // exclusions are a per-request skip policy (intact files the
+        // precheck verified, or items the user removed). Growing the
+        // exclusion set after the preview must therefore never read as
+        // "the selection changed" (Blocker-1).
+        let mut batch_matched_ids = Vec::new();
+        let mut batch_admissible_items = Vec::new();
+        let mut batch_skipped_active_items = Vec::new();
+        let mut batch_rejected_ids = Vec::new();
         let mut orbit_directions = BTreeSet::new();
 
         for item in items {
-            if exclusion_set.contains(item.item_id.as_str()) {
-                continue;
-            }
             if !matches_selection_predicate(&item, &canonical_predicate) {
                 continue;
             }
-            matched_ids.push(item.item_id.clone());
+            batch_matched_ids.push(item.item_id.clone());
             if let Some(dir) = extract_item_orbit_direction(&item) {
                 orbit_directions.insert(dir);
             }
             if !is_candidate_downloadable(&item) {
-                rejected_ids.push(item.item_id);
+                batch_rejected_ids.push(item.item_id.clone());
             } else if active_covered.contains(item.item_id.as_str()) {
-                skipped_active_items.push(item);
+                batch_skipped_active_items.push(item);
             } else {
-                admissible_items.push(item);
+                batch_admissible_items.push(item);
             }
         }
+
+        // The request's exclusions only narrow the final selection.
+        let matched_ids: Vec<String> = batch_matched_ids
+            .iter()
+            .filter(|id| !exclusion_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let admissible_items: Vec<SnapshotItem> = batch_admissible_items
+            .iter()
+            .filter(|item| !exclusion_set.contains(item.item_id.as_str()))
+            .cloned()
+            .collect();
+        let skipped_active_items: Vec<SnapshotItem> = batch_skipped_active_items
+            .iter()
+            .filter(|item| !exclusion_set.contains(item.item_id.as_str()))
+            .cloned()
+            .collect();
 
         let matched_count = matched_ids.len();
         let admissible_count = admissible_items.len();
         let skipped_active_count = skipped_active_items.len();
-        let rejected_count = rejected_ids.len();
-        debug_assert_eq!(
-            admissible_count + skipped_active_count + rejected_count,
-            matched_count
-        );
+        let rejected_count = batch_rejected_ids.len();
 
-        if matched_count == 0 || (admissible_count == 0 && skipped_active_count == 0) {
+        // Nothing to download only when the batch matched nothing at all,
+        // or matched nothing downloadable AND the user excluded nothing:
+        // exclusions legitimately removing the whole selection is the
+        // "all intact files skipped" outcome, not an error.
+        if batch_matched_ids.is_empty()
+            || (batch_admissible_items.is_empty()
+                && batch_skipped_active_items.is_empty()
+                && exclusions.is_empty())
+        {
             return Err(TypedError {
                 code: "V3_TASK_SELECTION_INVALID".to_owned(),
                 message_zh: "没有符合条件的可下载产品".to_owned(),
@@ -2677,10 +2964,10 @@ impl ApplicationService {
             });
         }
 
-        let size_reference_items = if !admissible_items.is_empty() {
-            &admissible_items
+        let size_reference_items = if !batch_admissible_items.is_empty() {
+            &batch_admissible_items
         } else {
-            &skipped_active_items
+            &batch_skipped_active_items
         };
         let mut known_bytes = 0_u64;
         let mut unknown_size_count = 0_usize;
@@ -2695,24 +2982,21 @@ impl ApplicationService {
             }
         }
 
-        let admissible_ids: Vec<&str> = admissible_items
-            .iter()
-            .map(|item| item.item_id.as_str())
-            .collect();
-        let skipped_active_ids: Vec<&str> = skipped_active_items
-            .iter()
-            .map(|item| item.item_id.as_str())
-            .collect();
         let digest_payload = serde_json::json!({
             "batch_id": batch_id,
             "revision": revision,
             "predicate_version": predicate_version,
             "predicate": &canonical_predicate,
-            "exclusions": &exclusion_set,
-            "matched_ids": &matched_ids,
-            "admissible_ids": &admissible_ids,
-            "skipped_active_ids": &skipped_active_ids,
-            "rejected_ids": &rejected_ids,
+            "matched_ids": &batch_matched_ids,
+            "admissible_ids": &batch_admissible_items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            "skipped_active_ids": &batch_skipped_active_items
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            "rejected_ids": &batch_rejected_ids,
         });
         let digest_bytes =
             Sha256::digest(serde_json::to_vec(&digest_payload).expect("canonical JSON serializes"));
@@ -3531,8 +3815,11 @@ mod all_match_tests {
         );
         assert_eq!(preview.orbit_directions, vec!["ascending".to_owned()]);
         // In 5..310 (305 items), multiples of 10 are 10, 20, ..., 300 -> 30 items have None size; 275 items have 1_000_000 bytes.
+        // known_bytes now sums the FULL matched selection (before exclusions),
+        // so the excluded product-4 (index 4, no size) does not shift it, while
+        // the two skipped-active items do count.
         assert_eq!(preview.unknown_size_count, 30);
-        assert_eq!(preview.known_bytes, 275 * 1_000_000);
+        assert_eq!(preview.known_bytes, 276 * 1_000_000);
 
         let outcome = app
             .create_all_match_task_with_preflight(
@@ -3544,6 +3831,7 @@ mod all_match_tests {
                     exclusions,
                     expected_membership_digest: preview.membership_digest.clone(),
                     options: UnifiedCreateTaskOptions {
+                        reacquire_requested: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -3682,6 +3970,7 @@ mod all_match_tests {
                     exclusions: Vec::new(),
                     expected_membership_digest: "stale-digest".to_owned(),
                     options: UnifiedCreateTaskOptions {
+                        reacquire_requested: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -3790,6 +4079,7 @@ mod all_match_tests {
                     exclusions: Vec::new(),
                     expected_membership_digest: preview.membership_digest,
                     options: UnifiedCreateTaskOptions {
+                        reacquire_requested: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
