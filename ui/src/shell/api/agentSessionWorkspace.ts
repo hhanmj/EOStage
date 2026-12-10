@@ -1153,9 +1153,6 @@ export function setAgentSessionBatchFilter(
     batchTotalCount: projected.totalCount,
     activeBatchFilter: projected.activeFilter,
   };
-  if (isWorkspaceClearPatch(patch)) {
-    bumpClearGeneration(sid);
-  }
   memoryWorkspaceBySession.set(sid, next);
   return next;
 }
