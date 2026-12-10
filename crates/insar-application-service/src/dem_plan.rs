@@ -60,13 +60,14 @@ pub struct DemDeliverable {
 
 /// Resolve the DEM export options of one operation payload.
 ///
-/// A payload that carries either new-style flag is planned explicitly; a
-/// payload that only carries the legacy `convert` flag reproduces the historic
-/// coupled behavior (conversion + SARscape export together).
+/// Precedence: explicit new-style flags win; a legacy `convert` flag keeps
+/// the historic coupled behavior (conversion + SARscape export together);
+/// a payload that only carries the legacy `output_mode` / `target_vertical_datum`
+/// pair (e.g. `application_handoff_dem_conversion`) resolves each side
+/// independently so the handoff never fails with NATIVE_DEM_INVALID_PAYLOAD.
 pub fn resolve_dem_export_options(
     payload: &Map<String, Value>,
 ) -> Result<DemExportOptions, String> {
-    let legacy_convert = payload_bool(payload, "convert")?.unwrap_or(false);
     if payload.contains_key("export_sarscape") || payload.contains_key("convert_to_wgs84_ellipsoid")
     {
         Ok(DemExportOptions {
@@ -74,10 +75,31 @@ pub fn resolve_dem_export_options(
                 .unwrap_or(false),
             export_sarscape: payload_bool(payload, "export_sarscape")?.unwrap_or(false),
         })
-    } else {
+    } else if payload.contains_key("convert") {
+        let legacy_convert = payload_bool(payload, "convert")?.unwrap_or(false);
         Ok(DemExportOptions {
             convert_to_wgs84_ellipsoid: legacy_convert,
             export_sarscape: legacy_convert,
+        })
+    } else {
+        let legacy_ellipsoid = payload
+            .get("target_vertical_datum")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            .unwrap_or(false)
+            || payload
+                .get("output_mode")
+                .and_then(Value::as_str)
+                .map(|value| value.trim().eq_ignore_ascii_case("ellipsoid"))
+                .unwrap_or(false);
+        let legacy_sarscape = payload
+            .get("output_mode")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().eq_ignore_ascii_case("sarscape"))
+            .unwrap_or(false);
+        Ok(DemExportOptions {
+            convert_to_wgs84_ellipsoid: legacy_ellipsoid,
+            export_sarscape: legacy_sarscape,
         })
     }
 }
@@ -170,6 +192,27 @@ pub fn deliverables_from_conversion_result(
             path: raw_path.to_string_lossy().to_string(),
             size_bytes: raw_bytes,
         });
+    }
+    // Major-4: a multi-tile raw-only download without native GIS persists one
+    // GeoTIFF per source tile; record every actually-written tile file, not
+    // only the promoted primary raster.
+    if let Some(tiles) = result.get("tile_paths").and_then(Value::as_array) {
+        for tile in tiles {
+            let Some(path) = tile.as_str() else {
+                continue;
+            };
+            let tile_path = Path::new(path);
+            if deliverables.iter().any(|delivered| delivered.path == path) {
+                continue;
+            }
+            if let Some(bytes) = file_size(tile_path) {
+                deliverables.push(DemDeliverable {
+                    role: DEM_ROLE_RAW_DEM.to_owned(),
+                    path: path.to_owned(),
+                    size_bytes: bytes,
+                });
+            }
+        }
     }
     let Some(conversion) = result.get("conversion") else {
         return Ok(deliverables);
@@ -297,6 +340,71 @@ mod tests {
         );
         assert_eq!(
             resolve_dem_export_options(&Map::new()).unwrap(),
+            DemExportOptions {
+                convert_to_wgs84_ellipsoid: false,
+                export_sarscape: false,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_output_mode_resolves_each_side_independently() {
+        // Blocker-4: application_handoff_dem_conversion freezes legacy
+        // output_mode / target_vertical_datum payloads; resolve_dem_export_options
+        // must honor them instead of failing with NATIVE_DEM_INVALID_PAYLOAD.
+        let mut sarscape_only = Map::new();
+        sarscape_only.insert(
+            "output_mode".to_owned(),
+            Value::String("sarscape".to_owned()),
+        );
+        assert_eq!(
+            resolve_dem_export_options(&sarscape_only).unwrap(),
+            DemExportOptions {
+                convert_to_wgs84_ellipsoid: false,
+                export_sarscape: true,
+            }
+        );
+
+        let mut ellipsoid_only = Map::new();
+        ellipsoid_only.insert(
+            "output_mode".to_owned(),
+            Value::String("ellipsoid".to_owned()),
+        );
+        assert_eq!(
+            resolve_dem_export_options(&ellipsoid_only).unwrap(),
+            DemExportOptions {
+                convert_to_wgs84_ellipsoid: true,
+                export_sarscape: false,
+            }
+        );
+
+        let mut target_datum = Map::new();
+        target_datum.insert(
+            "target_vertical_datum".to_owned(),
+            Value::String("WGS84_ELLIPSOID".to_owned()),
+        );
+        assert_eq!(
+            resolve_dem_export_options(&target_datum).unwrap(),
+            DemExportOptions {
+                convert_to_wgs84_ellipsoid: true,
+                export_sarscape: false,
+            }
+        );
+
+        let mut both = Map::new();
+        both.insert(
+            "output_mode".to_owned(),
+            Value::String("ellipsoid".to_owned()),
+        );
+        both.insert(
+            "target_vertical_datum".to_owned(),
+            Value::String("WGS84_ELLIPSOID".to_owned()),
+        );
+        both.insert("convert".to_owned(), Value::Bool(false));
+        // The explicit convert flag keeps the coupled behavior and wins over
+        // the legacy pair.
+        assert_eq!(
+            resolve_dem_export_options(&both).unwrap(),
             DemExportOptions {
                 convert_to_wgs84_ellipsoid: false,
                 export_sarscape: false,
@@ -519,6 +627,37 @@ mod tests {
             "conversion": { "ellipsoid_path": ellipsoid, "sarscape_path": sarscape }
         });
         assert!(deliverables_from_conversion_result(&broken, &raw).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multitile_raw_only_download_records_every_written_tile() {
+        // Major-4: a multi-tile raw-only download without native GIS persists
+        // one GeoTIFF per source tile; every actually-written tile file is
+        // recorded, not only the promoted primary raster.
+        let root = std::env::temp_dir().join(format!("insar-dem-multitile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let primary = raw_path(&root, "COP30_EGM2008_2026");
+        std::fs::write(&primary, b"primary-bytes").unwrap();
+        let west = root.join("COP30_EGM2008_2026__Copernicus_DSM_COG_10_N47_00_E117_00_DEM.tif");
+        std::fs::write(&west, b"west-bytes").unwrap();
+        let east = root.join("COP30_EGM2008_2026__Copernicus_DSM_COG_10_N47_00_E118_00_DEM.tif");
+        std::fs::write(&east, b"east-bytes").unwrap();
+
+        let result = serde_json::json!({
+            "ok": true,
+            "raw_path": primary,
+            "tile_paths": [primary, west, east],
+        });
+        let deliverables = deliverables_from_conversion_result(&result, &primary).unwrap();
+        assert_eq!(deliverables.len(), 3);
+        assert_eq!(deliverables[0].role, DEM_ROLE_RAW_DEM);
+        assert_eq!(deliverables[0].size_bytes, 13);
+        assert_eq!(deliverables[1].path, west.to_string_lossy().to_string());
+        assert_eq!(deliverables[1].size_bytes, 10);
+        assert_eq!(deliverables[2].path, east.to_string_lossy().to_string());
+        assert_eq!(deliverables[2].size_bytes, 10);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

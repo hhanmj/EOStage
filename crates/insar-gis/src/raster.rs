@@ -762,6 +762,8 @@ pub(crate) fn convert_dem(
             "DEM 转换没有任何输出路径",
         ));
     }
+    let target_vertical_datum = effective_target_vertical_datum(vertical_policy, source_model);
+
     let input_c = c_path(
         input,
         NativeGisErrorCode::DemInvalidRaster,
@@ -1008,6 +1010,11 @@ pub(crate) fn convert_dem(
         // Reopen the bounded source only after each output dataset exists;
         // this also keeps input and output handles independently scoped.
         drop(input_dataset);
+        // Truthful vertical datum of the written pixels: a GridTransform
+        // conversion produces WGS84 ellipsoid heights, while an Identity
+        // export keeps the source datum (EGM2008/EGM96 orthometric heights
+        // stay orthometric, and an already-ellipsoidal source stays
+        // ellipsoidal).
 
         if let (Some(_), Some(part)) = (sarscape_output, sarscape_part.as_ref()) {
             write_raster_output(RasterOutputRequest {
@@ -1025,8 +1032,21 @@ pub(crate) fn convert_dem(
             })?;
             let sml_projection = sarscape_wkt(runtime, &projection)?;
             // Stage metadata with the raster; never expose a final SML before its data is ready.
-            write_sarscape_sml(part, width, height, &transform, nodata, &sml_projection)?;
+            // DataUnits must truthfully describe the vertical datum of the written
+            // pixels: an Identity export of an orthometric (EGM2008/EGM96)
+            // raster keeps orthometric heights, so the SML says DEM, not
+            // ELLIPSOIDAL DEM.
+            write_sarscape_sml(
+                part,
+                width,
+                height,
+                &transform,
+                nodata,
+                &sml_projection,
+                sarscape_data_units(&target_vertical_datum),
+            )?;
         }
+
         if let (Some(part), Some(_output)) = (ellipsoid_part.as_ref(), ellipsoid_output) {
             write_raster_output(RasterOutputRequest {
                 runtime,
@@ -1084,7 +1104,7 @@ pub(crate) fn convert_dem(
         "executed": true,
         "outcome": "success",
         "source_vertical_datum": source_model,
-        "target_vertical_datum": "WGS84_ELLIPSOID",
+        "target_vertical_datum": target_vertical_datum,
         "ellipsoid_path": ellipsoid_output,
         "sarscape_path": sarscape_output,
         "bytes_written": bytes_written,
@@ -3447,6 +3467,43 @@ fn sarscape_wkt(runtime: &NativeGisRuntime, projection: &str) -> Result<String, 
     }
 }
 
+/// Effective vertical datum of the pixels written by one DEM conversion.
+///
+/// A GridTransform conversion produces WGS84 ellipsoid heights; an Identity
+/// export keeps the source datum, so an orthometric EGM2008/EGM96 raster
+/// stays orthometric and only an already-ellipsoidal source stays
+/// ellipsoidal.  This is the datum stamped into the SARscape SML and the
+/// conversion result, and it must never claim WGS84_ELLIPSOID for
+/// untransformed orthometric heights.
+pub(crate) fn effective_target_vertical_datum(
+    vertical_policy: DemVerticalPolicy,
+    source_model: &str,
+) -> String {
+    match vertical_policy {
+        DemVerticalPolicy::GridTransform => "WGS84_ELLIPSOID".to_owned(),
+        DemVerticalPolicy::Identity => {
+            if source_model.eq_ignore_ascii_case("WGS84_ELLIPSOID") {
+                "WGS84_ELLIPSOID".to_owned()
+            } else {
+                source_model.trim().to_ascii_uppercase()
+            }
+        }
+    }
+}
+
+/// SARscape `<DataUnits>` of one written DEM raster.
+///
+/// Ellipsoidal heights are only claimed when the pixels really are WGS84
+/// ellipsoid heights; an orthometric (EGM2008/EGM96) raster keeps the
+/// generic `DEM` unit so SARscape does not misinterpret the heights.
+pub(crate) fn sarscape_data_units(target_vertical_datum: &str) -> &'static str {
+    if target_vertical_datum.eq_ignore_ascii_case("WGS84_ELLIPSOID") {
+        "ELLIPSOIDAL DEM"
+    } else {
+        "DEM"
+    }
+}
+
 fn write_sarscape_sml(
     output: &Path,
     width: c_int,
@@ -3454,6 +3511,7 @@ fn write_sarscape_sml(
     transform: &[f64; 6],
     nodata: Option<f64>,
     projection: &str,
+    data_units: &str,
 ) -> Result<(), NativeGisError> {
     let west = transform[0];
     let north = transform[3];
@@ -3469,7 +3527,7 @@ fn write_sarscape_sml(
         }
     };
     let text = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<HEADER_INFO xmlns=\"http://www.sarmap.ch/xml/SARscapeHeaderSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://www.sarmap.ch/xml/SARscapeHeaderSchema http://www.sarmap.ch/xml/SARscapeHeaderSchema/SARscapeHeaderSchema_version_2.0.2.xsd\">\n  <RasterInfo>\n    <HeaderOffset>0</HeaderOffset>\n    <RowPrefix>0</RowPrefix>\n    <RowSuffix>0</RowSuffix>\n    <CellType>FLOAT</CellType>\n    <DataUnits>ELLIPSOIDAL DEM</DataUnits>\n    <NullCellValue>{}</NullCellValue>\n    <NrOfChannels>1</NrOfChannels>\n    <NrOfPixelsPerLine>{width}</NrOfPixelsPerLine>\n    <NrOfLinesPerImage>{height}</NrOfLinesPerImage>\n    <GeocodedImage>OK</GeocodedImage>\n    <Interleave>LAYOUT_BSQ</Interleave>\n    <SmlVersion>2.0.2</SmlVersion>\n    <BytesOrder>LSBF</BytesOrder>\n    <OtherInfo>\n      <MatrixString NumberOfRows=\"2\" NumberOfColumns=\"2\">\n        <MatrixRowString ID=\"0\"><ValueString ID=\"0\">SOFTWARE</ValueString><ValueString ID=\"1\">EOStage</ValueString></MatrixRowString>\n        <MatrixRowString ID=\"1\"><ValueString ID=\"0\">SML VERSION</ValueString><ValueString ID=\"1\">2.0.2</ValueString></MatrixRowString>\n      </MatrixString>\n    </OtherInfo>\n  </RasterInfo>\n  <CartographicSystem><cartographic_system_specification>{}</cartographic_system_specification></CartographicSystem>\n  <RegistrationCoordinates>\n    <LatNorthing>{}</LatNorthing><LonEasting>{}</LonEasting>\n    <PixelSpacingLatNorth>{}</PixelSpacingLatNorth><PixelSpacingLonEast>{}</PixelSpacingLonEast>\n  </RegistrationCoordinates>\n  <DEMCoordinates>\n    <EastingCoordinateBegin>{}</EastingCoordinateBegin><EastingCoordinateEnd>{}</EastingCoordinateEnd>\n    <EastingGridSize>{}</EastingGridSize><NorthingCoordinateBegin>{}</NorthingCoordinateBegin>\n    <NorthingCoordinateEnd>{}</NorthingCoordinateEnd><NorthingGridSize>{}</NorthingGridSize>\n  </DEMCoordinates>\n</HEADER_INFO>\n",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<HEADER_INFO xmlns=\"http://www.sarmap.ch/xml/SARscapeHeaderSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://www.sarmap.ch/xml/SARscapeHeaderSchema http://www.sarmap.ch/xml/SARscapeHeaderSchema/SARscapeHeaderSchema_version_2.0.2.xsd\">\n  <RasterInfo>\n    <HeaderOffset>0</HeaderOffset>\n    <RowPrefix>0</RowPrefix>\n    <RowSuffix>0</RowSuffix>\n    <CellType>FLOAT</CellType>\n    <DataUnits>{data_units}</DataUnits>\n    <NullCellValue>{}</NullCellValue>\n    <NrOfChannels>1</NrOfChannels>\n    <NrOfPixelsPerLine>{width}</NrOfPixelsPerLine>\n    <NrOfLinesPerImage>{height}</NrOfLinesPerImage>\n    <GeocodedImage>OK</GeocodedImage>\n    <Interleave>LAYOUT_BSQ</Interleave>\n    <SmlVersion>2.0.2</SmlVersion>\n    <BytesOrder>LSBF</BytesOrder>\n    <OtherInfo>\n      <MatrixString NumberOfRows=\"2\" NumberOfColumns=\"2\">\n        <MatrixRowString ID=\"0\"><ValueString ID=\"0\">SOFTWARE</ValueString><ValueString ID=\"1\">EOStage</ValueString></MatrixRowString>\n        <MatrixRowString ID=\"1\"><ValueString ID=\"0\">SML VERSION</ValueString><ValueString ID=\"1\">2.0.2</ValueString></MatrixRowString>\n      </MatrixString>\n    </OtherInfo>\n  </RasterInfo>\n  <CartographicSystem><cartographic_system_specification>{}</cartographic_system_specification></CartographicSystem>\n  <RegistrationCoordinates>\n    <LatNorthing>{}</LatNorthing><LonEasting>{}</LonEasting>\n    <PixelSpacingLatNorth>{}</PixelSpacingLatNorth><PixelSpacingLonEast>{}</PixelSpacingLonEast>\n  </RegistrationCoordinates>\n  <DEMCoordinates>\n    <EastingCoordinateBegin>{}</EastingCoordinateBegin><EastingCoordinateEnd>{}</EastingCoordinateEnd>\n    <EastingGridSize>{}</EastingGridSize><NorthingCoordinateBegin>{}</NorthingCoordinateBegin>\n    <NorthingCoordinateEnd>{}</NorthingCoordinateEnd><NorthingGridSize>{}</NorthingGridSize>\n  </DEMCoordinates>\n</HEADER_INFO>\n",
         nodata.map(number).unwrap_or_else(|| "NaN".to_owned()),
         xml_escape(projection),
         number(north),
@@ -3537,6 +3595,64 @@ fn error(code: NativeGisErrorCode, reason: impl Into<String>) -> NativeGisError 
 mod tests {
     use super::*;
     use crate::runtime::{NativeGisRuntime, NativeGisRuntimeIdentity};
+
+    #[test]
+    fn sarscape_data_units_truthfully_describes_the_written_datum() {
+        // Blocker-3: an Identity export of an orthometric raster must never
+        // claim ELLIPSOIDAL DEM.
+        assert_eq!(
+            sarscape_data_units(&effective_target_vertical_datum(
+                DemVerticalPolicy::Identity,
+                "EGM2008"
+            )),
+            "DEM"
+        );
+        assert_eq!(
+            sarscape_data_units(&effective_target_vertical_datum(
+                DemVerticalPolicy::Identity,
+                "EGM96"
+            )),
+            "DEM"
+        );
+        // A GridTransform conversion really produces ellipsoid heights.
+        assert_eq!(
+            sarscape_data_units(&effective_target_vertical_datum(
+                DemVerticalPolicy::GridTransform,
+                "EGM2008"
+            )),
+            "ELLIPSOIDAL DEM"
+        );
+        // An already-ellipsoidal source stays ellipsoidal under Identity.
+        assert_eq!(
+            sarscape_data_units(&effective_target_vertical_datum(
+                DemVerticalPolicy::Identity,
+                "WGS84_ELLIPSOID"
+            )),
+            "ELLIPSOIDAL DEM"
+        );
+    }
+
+    #[test]
+    fn identity_export_keeps_the_source_datum_truthfully() {
+        // Blocker-3: (convert_to_wgs84_ellipsoid=false, export_sarscape=true)
+        // leaves EGM2008 orthometric heights untouched.
+        assert_eq!(
+            effective_target_vertical_datum(DemVerticalPolicy::Identity, "egm2008"),
+            "EGM2008"
+        );
+        assert_eq!(
+            effective_target_vertical_datum(DemVerticalPolicy::Identity, "EGM96"),
+            "EGM96"
+        );
+        assert_eq!(
+            effective_target_vertical_datum(DemVerticalPolicy::GridTransform, "EGM2008"),
+            "WGS84_ELLIPSOID"
+        );
+        assert_eq!(
+            effective_target_vertical_datum(DemVerticalPolicy::Identity, "WGS84_ELLIPSOID"),
+            "WGS84_ELLIPSOID"
+        );
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_NATIVE_TEST_ID: AtomicU64 = AtomicU64::new(0);

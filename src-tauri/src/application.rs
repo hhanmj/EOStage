@@ -671,9 +671,11 @@ fn native_dem_download_with_progress(
         .get("window_count")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(1);
-    // Conversion or SARscape export needs the product-owned native GIS runtime;
-    // reject before any directory or file is created.
-    if export_options.requires_native_gis() && window_count <= 1 && !engine.is_discovered() {
+    // Conversion or SARscape export needs the product-owned native GIS runtime,
+    // and an antimeridian task (window_count > 1) always needs it for the
+    // merge step; reject before any directory, file or network request is
+    // created.
+    if (export_options.requires_native_gis() || window_count > 1) && !engine.is_discovered() {
         return Err(
             "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或导出 SARscape 格式"
                 .to_owned(),
@@ -2745,17 +2747,13 @@ fn native_dem_finalize_windows(
     let merge = engine
         .merge_antimeridian_dem(&inputs[0], &inputs[1], &merged_input)
         .map_err(|error| format!("{}: {}", error.code().as_str(), error))?;
-    let conversion = if payload
-        .get("convert")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
+    let export_options =
+        insar_application_service::resolve_dem_export_options(payload.as_object().ok_or_else(
+            || "NATIVE_DEM_INVALID_PAYLOAD: DEM finalization payload is invalid".to_owned(),
+        )?)
+        .map_err(|reason| format!("NATIVE_DEM_INVALID_PAYLOAD: {reason}"))?;
+    let conversion = if export_options.requires_native_gis() {
         let source_vertical_datum = native_dem_source_vertical_datum(payload)?;
-        let export_options =
-            insar_application_service::resolve_dem_export_options(payload.as_object().ok_or_else(
-                || "NATIVE_DEM_INVALID_PAYLOAD: DEM finalization payload is invalid".to_owned(),
-            )?)
-            .map_err(|reason| format!("NATIVE_DEM_INVALID_PAYLOAD: {reason}"))?;
         match native_dem_convert(
             engine,
             &serde_json::json!({
@@ -3295,6 +3293,14 @@ fn native_dem_convert(
     if !options.requires_native_gis() {
         return Err(
             "NATIVE_DEM_INVALID_PAYLOAD: DEM conversion requires an ellipsoid or SARscape output"
+                .to_owned(),
+        );
+    }
+    // Zero side effects before rejection: the native GIS runtime must be
+    // discovered before any output directory is created.
+    if !engine.is_discovered() {
+        return Err(
+            "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或导出 SARscape 格式"
                 .to_owned(),
         );
     }
@@ -5928,6 +5934,84 @@ mod tests {
             fs::read_dir(&root).unwrap().count(),
             1,
             "rejected conversion must not write any deliverable"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_dem_convert_creates_no_directory_when_gis_missing() {
+        // Major-5: a rejected conversion must not create output_root when it
+        // did not exist before (zero side effects before rejection).
+        let root = std::env::temp_dir().join(format!(
+            "insar-tauri-dem-convert-nodir-{}",
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let input_root = root.with_file_name(format!(
+            "{}-input",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&input_root);
+        fs::create_dir_all(&input_root).unwrap();
+        let input = input_root.join("COP30_EGM2008_convert.tif");
+        fs::write(&input, b"raw-dem-bytes").unwrap();
+
+        let engine = LazyNativeGisEngine::unavailable();
+        let err = super::native_dem_convert(
+            &engine,
+            &serde_json::json!({
+                "input_path": input,
+                "output_root": root,
+                "source_vertical_datum": "EGM2008",
+                "convert_to_wgs84_ellipsoid": true,
+                "export_sarscape": false,
+            }),
+        )
+        .expect_err("conversion without native GIS must fail explicitly");
+        assert!(err.starts_with("GIS_ENGINE_UNAVAILABLE:"), "got: {err}");
+        assert!(
+            !root.exists(),
+            "rejected conversion must not create the output directory"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antimeridian_download_without_gis_is_rejected_before_any_side_effect() {
+        // Major-5: an antimeridian task (window_count == 2) always needs the
+        // native GIS runtime for the merge; the missing-GIS preflight must
+        // reject before any staging directory, file or network request is
+        // created.
+        let root = std::env::temp_dir().join(format!(
+            "insar-tauri-dem-antimeridian-nogis-{}",
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let engine = LazyNativeGisEngine::unavailable();
+        let err = super::native_dem_download_with_progress(
+            &engine,
+            None,
+            &serde_json::json!({
+                "output_root": root,
+                "input_path": root.join("merged.tif"),
+                "dataset": "COP90",
+                "provider": "COPERNICUS_AWS",
+                "bbox": { "west": 166.0, "south": -47.0, "east": 180.0, "north": -34.0 },
+                "convert_to_wgs84_ellipsoid": false,
+                "export_sarscape": false,
+                "window_count": 2,
+            }),
+            &|| false,
+            &mut |_| {},
+        )
+        .expect_err("antimeridian download without native GIS must fail explicitly");
+        assert!(err.starts_with("GIS_ENGINE_UNAVAILABLE:"), "got: {err}");
+        // Zero side effects: no staging directory was created.
+        assert!(
+            !root.join(".eostage").exists(),
+            "rejected antimeridian download must not create staging directories"
         );
         let _ = fs::remove_dir_all(&root);
     }

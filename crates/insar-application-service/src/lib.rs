@@ -1225,6 +1225,14 @@ pub struct DemConversionRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `output_mode` / `target_vertical_datum` request shape.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `output_mode` request shape.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub created_at: String,
     pub concurrency: u64,
 }
@@ -2879,7 +2887,8 @@ struct DemWindowCompletion {
 impl NativeDemDownloadWorker {
     fn record_dem_deliverables(
         &self,
-        work: &DownloadWork,
+        task_id: &str,
+        item_id: &str,
         result: &Value,
         raw_path: &str,
     ) -> Result<(), String> {
@@ -2907,8 +2916,8 @@ impl NativeDemDownloadWorker {
             .map_err(|_| "DEM Store completion state is unavailable".to_owned())?;
         store
             .record_task_dem_deliverables(&insar_store::StoreTaskDemDeliverablesRequest {
-                task_id: work.task.task_id.clone(),
-                item_id: work.item.item_id.clone(),
+                task_id: task_id.to_owned(),
+                item_id: item_id.to_owned(),
                 deliverables,
                 occurred_at,
             })
@@ -3020,7 +3029,17 @@ impl NativeDemDownloadWorker {
             tasks.remove(&work.task.task_id);
             if let Ok(value) = &result {
                 if let Some(merged_input) = value.get("merged_input_path").and_then(Value::as_str) {
-                    self.record_dem_deliverables(work, value, merged_input)?;
+                    // Major-4: every window item of the merged task records the
+                    // same truthful deliverable set, so no item ever falls back
+                    // to a deleted staging file as its raw_dem.
+                    for candidate in &work.task.candidates {
+                        self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &candidate.item_id,
+                            value,
+                            merged_input,
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -3293,8 +3312,12 @@ impl DownloadWorker for NativeDemDownloadWorker {
                         // Single-window DEM download: record every file this item
                         // actually wrote (raw GeoTIFF and any conversion outputs).
                         let raw_path = &raw_input_path;
-                        if let Err(reason) = self.record_dem_deliverables(&work, &result, raw_path)
-                        {
+                        if let Err(reason) = self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &work.item.item_id,
+                            &result,
+                            raw_path,
+                        ) {
                             return DownloadItemResult {
                                 task_id,
                                 item_id,
@@ -6504,6 +6527,36 @@ impl ApplicationService {
         if let Some(output_mode) = request.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(output_mode.clone()));
         }
+        // Thread the decoupled export options into the frozen task payload so
+        // native_dem_convert never fails with NATIVE_DEM_INVALID_PAYLOAD: an
+        // explicit flag wins, and a legacy output_mode / target_vertical_datum
+        // request resolves each side independently.
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
         if aoi.bbox.len() < 4 {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "formal DEM conversion requires a four-coordinate AOI bbox".to_owned(),

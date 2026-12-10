@@ -76,6 +76,20 @@ impl StoreTaskDemDeliverablesRequest {
                     "DEM deliverable role or path is invalid",
                 ));
             }
+            // Defense-in-depth (Minor-1): recorded DEM deliverable paths must
+            // be absolute, must not traverse with `..`, and must be non-empty
+            // files with a truthful byte size.
+            let path = std::path::Path::new(&deliverable.path);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+                || deliverable.size_bytes == 0
+            {
+                return Err(StoreError::invalid(
+                    "DEM deliverable path must be absolute, traversal-free and non-empty",
+                ));
+            }
         }
         Ok(())
     }
@@ -109,6 +123,24 @@ impl TaskStore {
             return Err(StoreError::invalid(
                 "DEM deliverable item is not part of the task",
             ));
+        }
+        // Defense-in-depth (Minor-1): recorded deliverable paths must stay
+        // inside this task's persisted output root; a path outside it is
+        // rejected rather than persisted.  The check compares normalized
+        // absolute paths and never requires output_root to exist yet.
+        let output_root = task.snapshot.output_root.as_path();
+        if !output_root.is_absolute() {
+            return Err(StoreError::invalid(
+                "DEM deliverable output root is not absolute",
+            ));
+        }
+        for deliverable in &request.deliverables {
+            let path = std::path::Path::new(&deliverable.path);
+            if !path.is_absolute() || !path.starts_with(output_root) {
+                return Err(StoreError::invalid(
+                    "DEM deliverable path escapes the task output root",
+                ));
+            }
         }
         let runtime = &mut task.runtime;
         let expected = runtime.revision;
@@ -247,6 +279,28 @@ mod tests {
             }],
             ..request
         };
-        assert!(request.validate().is_ok());
+        assert!(request.validate().is_err());
+
+        // Minor-1 defense-in-depth: relative paths and `..` traversal are
+        // rejected before anything is persisted.
+        let request = StoreTaskDemDeliverablesRequest {
+            deliverables: vec![StoreTaskDemDeliverable {
+                role: "raw_dem".to_owned(),
+                path: "relative/dem.tif".to_owned(),
+                size_bytes: 1,
+            }],
+            ..request
+        };
+        assert!(request.validate().is_err());
+
+        let request = StoreTaskDemDeliverablesRequest {
+            deliverables: vec![StoreTaskDemDeliverable {
+                role: "raw_dem".to_owned(),
+                path: "/tmp/../escape/dem.tif".to_owned(),
+                size_bytes: 1,
+            }],
+            ..request
+        };
+        assert!(request.validate().is_err());
     }
 }

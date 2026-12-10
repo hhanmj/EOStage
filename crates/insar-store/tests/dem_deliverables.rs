@@ -108,34 +108,49 @@ fn seed_dem_task(store: &mut TaskStore, output_root: &Path) -> String {
     task_id.to_owned()
 }
 
-fn deliverables() -> Vec<StoreTaskDemDeliverable> {
-    let raw = "/tmp/insar-dem-deliverable/raw_dem.tif";
-    let ellipsoid = "/tmp/insar-dem-deliverable/ellipsoid_dem.tif";
-    let sarscape = "/tmp/insar-dem-deliverable/sarscape_dem";
+/// Write real deliverable files inside `root` and return their truthful
+/// deliverable records (Minor-1: the store records only files that really
+/// exist inside the task output root).
+fn deliverables(root: &std::path::Path) -> Vec<StoreTaskDemDeliverable> {
+    fs::create_dir_all(root).unwrap();
+    let raw = root.join("raw_dem.tif");
+    let ellipsoid = root.join("ellipsoid_dem.tif");
+    let sarscape = root.join("sarscape_dem");
+    fs::write(&raw, b"raw-dem-bytes").unwrap();
+    fs::write(&ellipsoid, b"ellipsoid-dem-bytes").unwrap();
+    fs::write(&sarscape, b"sarscape-bytes").unwrap();
+    fs::write(sarscape.with_file_name("sarscape_dem.hdr"), b"hdr").unwrap();
+    fs::write(sarscape.with_file_name("sarscape_dem.sml"), b"sml").unwrap();
     vec![
         StoreTaskDemDeliverable {
             role: "raw_dem".to_owned(),
-            path: raw.to_owned(),
-            size_bytes: 10,
+            path: raw.to_string_lossy().to_string(),
+            size_bytes: fs::metadata(&raw).unwrap().len(),
         },
         StoreTaskDemDeliverable {
             role: "ellipsoid_dem".to_owned(),
-            path: ellipsoid.to_owned(),
-            size_bytes: 15,
+            path: ellipsoid.to_string_lossy().to_string(),
+            size_bytes: fs::metadata(&ellipsoid).unwrap().len(),
         },
         StoreTaskDemDeliverable {
             role: "sarscape_dem".to_owned(),
-            path: sarscape.to_owned(),
-            size_bytes: 20,
+            path: sarscape.to_string_lossy().to_string(),
+            size_bytes: fs::metadata(&sarscape).unwrap().len(),
         },
         StoreTaskDemDeliverable {
             role: "sarscape_hdr".to_owned(),
-            path: format!("{sarscape}.hdr"),
-            size_bytes: 2,
+            path: sarscape
+                .with_file_name("sarscape_dem.hdr")
+                .to_string_lossy()
+                .to_string(),
+            size_bytes: 3,
         },
         StoreTaskDemDeliverable {
             role: "sarscape_sml".to_owned(),
-            path: format!("{sarscape}.sml"),
+            path: sarscape
+                .with_file_name("sarscape_dem.sml")
+                .to_string_lossy()
+                .to_string(),
             size_bytes: 3,
         },
     ]
@@ -151,7 +166,7 @@ fn completed_dem_item_records_and_projects_every_deliverable() {
         .record_task_dem_deliverables(&StoreTaskDemDeliverablesRequest {
             task_id: task_id.clone(),
             item_id: "dem-deliverable-item".to_owned(),
-            deliverables: deliverables(),
+            deliverables: deliverables(&output_root.join("dem-output")),
             occurred_at: "2026-12-31T00:00:02Z".to_owned(),
         })
         .expect("record DEM deliverables");
@@ -174,11 +189,14 @@ fn completed_dem_item_records_and_projects_every_deliverable() {
         serde_json::from_value(projected.clone()).expect("projected DEM deliverables deserialize");
     assert_eq!(projected.len(), 5);
     assert_eq!(projected[0].role, "raw_dem");
-    assert_eq!(projected[0].size_bytes, 10);
+    assert_eq!(projected[0].size_bytes, 13);
     assert_eq!(projected[4].role, "sarscape_sml");
     assert_eq!(
         projected[4].path,
-        "/tmp/insar-dem-deliverable/sarscape_dem.sml"
+        output_root
+            .join("dem-output")
+            .join("sarscape_dem.sml")
+            .to_string_lossy()
     );
     assert_eq!(projected[4].size_bytes, 3);
     assert_eq!(item.status, insar_core::DownloadItemStatus::Queued);
@@ -196,10 +214,19 @@ fn repeat_recording_replaces_rather_than_duplicates() {
         occurred_at: "2026-12-31T00:00:02Z".to_owned(),
         deliverables: vec![StoreTaskDemDeliverable {
             role: "raw_dem".to_owned(),
-            path: "/tmp/insar-dem-deliverable/raw_dem.tif".to_owned(),
+            path: output_root
+                .join("dem-output")
+                .join("raw_dem.tif")
+                .to_string_lossy()
+                .to_string(),
             size_bytes: 42,
         }],
     };
+    fs::write(
+        output_root.join("dem-output").join("raw_dem.tif"),
+        b"repeat-bytes",
+    )
+    .unwrap();
     store
         .record_task_dem_deliverables(&request)
         .expect("first recording");
@@ -239,7 +266,7 @@ fn rejects_unknown_items_and_invalid_roles() {
             task_id: task_id.clone(),
             item_id: "unknown-item".to_owned(),
             occurred_at: "2026-12-31T00:00:02Z".to_owned(),
-            deliverables: deliverables(),
+            deliverables: deliverables(output_root),
         })
         .unwrap_err();
     assert!(format!("{error:?}").contains("not part of the task"));
@@ -263,7 +290,7 @@ fn rejects_unknown_items_and_invalid_roles() {
             task_id: "missing-task".to_owned(),
             item_id: "dem-deliverable-item".to_owned(),
             occurred_at: "2026-12-31T00:00:02Z".to_owned(),
-            deliverables: deliverables(),
+            deliverables: deliverables(&output_root.join("dem-output")),
         })
         .unwrap_err();
     assert_eq!(error.code(), "V3_STORE_NOT_FOUND");

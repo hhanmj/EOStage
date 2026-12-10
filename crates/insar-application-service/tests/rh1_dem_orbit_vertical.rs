@@ -14,7 +14,7 @@ use insar_application_service::{
 use insar_core::{
     AsfRemoteSearchRequest, AsfRemoteSearchResponse, BuildCapabilityState, ContractError,
     DownloadItemProgress, DownloadItemResult, DownloadOutcome, ProviderResult,
-    RuntimeReadinessState, StoreArchiveTaskRequest,
+    RuntimeReadinessState, StoreArchiveTaskRequest, StoreTaskPageRequest,
 };
 use insar_download::{DownloadWork, DownloadWorker, WorkerControl};
 use insar_service::LiveAsfSearch;
@@ -196,6 +196,31 @@ fn wait_for_completion(service: &ApplicationService, task_id: &str) -> u64 {
         assert!(Instant::now() < deadline, "task {task_id} did not complete");
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Frozen operation payload of one task, read through the task page.
+fn task_payload(service: &ApplicationService, task_id: &str) -> Map<String, Value> {
+    let revision = service
+        .core_restore(false)
+        .unwrap()
+        .core
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .unwrap()
+        .revision;
+    service
+        .task_page(&StoreTaskPageRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: revision,
+            page_index: 0,
+            page_size: 50,
+        })
+        .unwrap()
+        .items[0]
+        .item
+        .payload
+        .clone()
 }
 
 #[test]
@@ -564,6 +589,8 @@ fn dem_plan_task_completion_and_conversion_use_one_shared_lifecycle() {
         source_vertical_datum: None,
         target_vertical_datum: None,
         output_mode: None,
+        convert_to_wgs84_ellipsoid: None,
+        export_sarscape: None,
         created_at: "2026-08-11T00:01:00Z".to_owned(),
         concurrency: 1,
     };
@@ -665,6 +692,8 @@ fn direct_handoff_rejects_a_completed_dem_task_with_the_wrong_operation() {
             source_vertical_datum: Some("EGM96".to_owned()),
             target_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
             output_mode: Some("sarscape".to_owned()),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
             created_at: "2026-08-11T00:01:00Z".to_owned(),
             concurrency: 1,
         })
@@ -1071,5 +1100,115 @@ fn standalone_orbit_download_strips_canonical_provider_item_prefix_including_s1d
         stored.initial_selected_item_ids,
         vec!["S1D_IW_SLC__1SDV_20260825T101857_20260825T101925_004281_007E0D_FB72"]
     );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn handoff_threads_decoupled_flags_and_legacy_output_mode() {
+    let temp = TempStore::new("handoff-flags");
+    let (service, _port, region_id) = service(&temp);
+    let plan = service
+        .plan_dem_task(&DemTaskPlanRequest {
+            request_id: "handoff-plan".to_owned(),
+            task_id: "handoff-source".to_owned(),
+            region_id: region_id.clone(),
+            resource_id: "dem.cop30.v1".to_owned(),
+            capability_id: "capability.dem.cop30.aws-download.v1".to_owned(),
+            dataset: "COP30".to_owned(),
+            provider: "COPERNICUS_AWS".to_owned(),
+            operation: DemTaskOperation::PrepareSarscape,
+            input_path: temp.root.join("source-dem.tif"),
+            output_root: temp.root.join("dem-output"),
+            source_vertical_datum: None,
+            target_vertical_datum: None,
+            output_mode: None,
+            created_at: "2026-08-11T00:00:00Z".to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
+        })
+        .unwrap();
+    service
+        .create_dem_task(&DemTaskRequest {
+            plan,
+            concurrency: 1,
+        })
+        .unwrap();
+    wait_for_completion(&service, "handoff-source");
+
+    let source_revision = service
+        .core_restore(false)
+        .unwrap()
+        .core
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "handoff-source")
+        .unwrap()
+        .revision;
+    service
+        .archive_download_task(&StoreArchiveTaskRequest {
+            task_id: "handoff-source".to_owned(),
+            expected_revision: source_revision,
+            archived_at: "2026-08-11T00:00:03Z".to_owned(),
+        })
+        .unwrap();
+
+    let base = DemConversionRequest {
+        request_id: "handoff-legacy".to_owned(),
+        output_mode: None,
+        convert_to_wgs84_ellipsoid: None,
+        export_sarscape: None,
+        source_task_id: "handoff-source".to_owned(),
+        conversion_task_id: "handoff-legacy-conversion".to_owned(),
+        region_id: region_id.clone(),
+        resource_id: "dem.cop30.v1".to_owned(),
+        capability_id: "capability.dem.cop30.aws-download.v1".to_owned(),
+        dataset: "COP30".to_owned(),
+        provider: "COPERNICUS_AWS".to_owned(),
+        input_path: temp.root.join("source-dem.tif"),
+        output_root: temp.root.join("dem-output"),
+        source_vertical_datum: Some("EGM2008".to_owned()),
+        target_vertical_datum: Some("EGM2008".to_owned()),
+        created_at: "2026-08-11T00:01:00Z".to_owned(),
+        concurrency: 1,
+    };
+
+    // Blocker-4: a legacy output_mode handoff must resolve into the decoupled
+    // flags instead of failing with NATIVE_DEM_INVALID_PAYLOAD.
+    let legacy_sarscape = DemConversionRequest {
+        output_mode: Some("sarscape".to_owned()),
+        ..base.clone()
+    };
+    service.handoff_dem_conversion(&legacy_sarscape).unwrap();
+    let payload = task_payload(&service, "handoff-legacy-conversion");
+    assert_eq!(payload["export_sarscape"], json!(true));
+    assert_eq!(payload["convert_to_wgs84_ellipsoid"], json!(false));
+    assert_eq!(payload["target_vertical_datum"], json!("EGM2008"));
+
+    // Legacy output_mode "ellipsoid" converts only.
+    let legacy_ellipsoid = DemConversionRequest {
+        conversion_task_id: "handoff-ellipsoid-conversion".to_owned(),
+        request_id: "handoff-ellipsoid".to_owned(),
+        output_mode: Some("ellipsoid".to_owned()),
+        ..base.clone()
+    };
+    service.handoff_dem_conversion(&legacy_ellipsoid).unwrap();
+    let payload = task_payload(&service, "handoff-ellipsoid-conversion");
+    assert_eq!(payload["convert_to_wgs84_ellipsoid"], json!(true));
+    assert_eq!(payload["export_sarscape"], json!(false));
+
+    // Explicit decoupled flags win over the legacy mode.
+    let explicit = DemConversionRequest {
+        conversion_task_id: "handoff-explicit-conversion".to_owned(),
+        request_id: "handoff-explicit".to_owned(),
+        output_mode: Some("ellipsoid".to_owned()),
+        convert_to_wgs84_ellipsoid: Some(false),
+        export_sarscape: Some(true),
+        ..base.clone()
+    };
+    service.handoff_dem_conversion(&explicit).unwrap();
+    let payload = task_payload(&service, "handoff-explicit-conversion");
+    assert_eq!(payload["convert_to_wgs84_ellipsoid"], json!(false));
+    assert_eq!(payload["export_sarscape"], json!(true));
+
     service.shutdown().unwrap();
 }

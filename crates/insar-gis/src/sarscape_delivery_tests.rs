@@ -90,6 +90,7 @@ impl Fixture {
             &transform,
             Some(-9999.0),
             "GEOGCS[\"GCS_WGS_1984\"]",
+            sarscape_data_units("WGS84_ELLIPSOID"),
         )
         .unwrap();
         part
@@ -163,7 +164,16 @@ fn sarscape_metadata_roundtrips_arcsecond_and_subpixel_precision() {
         let part = fixture.0.join("precision_dem.part.bin");
         let header = sarscape_part_header_path(&part).unwrap();
         write_envi_header(&header, 36, 36, &transform, Some(-9999.0), "WGS84").unwrap();
-        write_sarscape_sml(&part, 36, 36, &transform, Some(-9999.0), "WGS84").unwrap();
+        write_sarscape_sml(
+            &part,
+            36,
+            36,
+            &transform,
+            Some(-9999.0),
+            "WGS84",
+            sarscape_data_units("WGS84_ELLIPSOID"),
+        )
+        .unwrap();
         let hdr = fs::read_to_string(header).unwrap();
         let info = hdr
             .lines()
