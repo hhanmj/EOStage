@@ -1,0 +1,18 @@
+export const geeExport = {
+  title: "Export GEE Code & Selection Manifest",
+  subtitle: "Zero-quota reproducible export for current AOI, date range, and selected scenes",
+  formatPython: "GEE Python",
+  formatJavaScript: "GEE JS",
+  formatCsv: "CSV Manifest",
+  formatJson: "JSON Manifest",
+  datasetLabel: "Dataset",
+  dateRangeLabel: "Date range",
+  sceneCountLabel: "{count} selected scenes",
+  conditionOnlyLabel: "Condition-based export",
+  copyBtn: "Copy",
+  copiedBtn: "Copied",
+  downloadBtn: "Download",
+  sendToInspectBtn: "Send to Script Inspect",
+  closeBtn: "Close",
+  errorPrefix: "Failed to build export: {message}",
+};
