@@ -195,8 +195,19 @@ pub fn deliverables_from_conversion_result(
     }
     // Major-4: a multi-tile raw-only download without native GIS persists one
     // GeoTIFF per source tile; record every actually-written tile file, not
-    // only the promoted primary raster.
-    if let Some(tiles) = result.get("tile_paths").and_then(Value::as_array) {
+    // only the promoted primary raster.  The native download executor nests
+    // tile_paths under `preparation` (and the no-native-GIS path keeps a
+    // top-level fallback), so both shapes are accepted.
+    let tile_paths = result
+        .get("tile_paths")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            result
+                .get("preparation")
+                .and_then(|preparation| preparation.get("tile_paths"))
+                .and_then(Value::as_array)
+        });
+    if let Some(tiles) = tile_paths {
         for tile in tiles {
             let Some(path) = tile.as_str() else {
                 continue;
@@ -654,6 +665,41 @@ mod tests {
         assert_eq!(deliverables.len(), 3);
         assert_eq!(deliverables[0].role, DEM_ROLE_RAW_DEM);
         assert_eq!(deliverables[0].size_bytes, 13);
+        assert_eq!(deliverables[1].path, west.to_string_lossy().to_string());
+        assert_eq!(deliverables[1].size_bytes, 10);
+        assert_eq!(deliverables[2].path, east.to_string_lossy().to_string());
+        assert_eq!(deliverables[2].size_bytes, 10);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nested_preparation_tile_paths_are_recorded() {
+        // Major-4b-R2: the native download executor nests tile_paths under
+        // `preparation` (`result["preparation"]["tile_paths"]`); every
+        // actually-written tile file of that shape must be recorded too.
+        let root =
+            std::env::temp_dir().join(format!("insar-dem-nested-tiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let primary = raw_path(&root, "COP30_EGM2008_2026");
+        std::fs::write(&primary, b"primary-bytes").unwrap();
+        let west = root.join("COP30_EGM2008_2026__tile_west.tif");
+        std::fs::write(&west, b"west-bytes").unwrap();
+        let east = root.join("COP30_EGM2008_2026__tile_east.tif");
+        std::fs::write(&east, b"east-bytes").unwrap();
+
+        let result = serde_json::json!({
+            "ok": true,
+            "raw_path": primary,
+            "preparation": {
+                "operation": "raw_geotiff_multitile_no_native_gis",
+                "tile_paths": [primary, west, east],
+            },
+        });
+        let deliverables = deliverables_from_conversion_result(&result, &primary).unwrap();
+        assert_eq!(deliverables.len(), 3);
+        assert_eq!(deliverables[0].role, DEM_ROLE_RAW_DEM);
+        assert_eq!(deliverables[0].path, primary.to_string_lossy().to_string());
         assert_eq!(deliverables[1].path, west.to_string_lossy().to_string());
         assert_eq!(deliverables[1].size_bytes, 10);
         assert_eq!(deliverables[2].path, east.to_string_lossy().to_string());
