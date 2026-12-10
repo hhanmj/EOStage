@@ -541,6 +541,78 @@ impl AgentApplication {
         Ok(operation(&mut guard))
     }
 
+    /// Load the frozen items of one search batch as plain JSON values for the
+    /// Agent batch export tools (zero LLM copying). The caller must have
+    /// verified session ownership first; this only reads the frozen batch.
+    pub fn load_agent_batch_items(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ApplicationServiceError> {
+        let trimmed = batch_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let store = self.0.store_handle()?;
+        let guard = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let loaded = guard
+            .load_search_batch(trimmed)
+            .map_err(ApplicationServiceError::from)?;
+        let workbench = guard
+            .load_workbench()
+            .map_err(ApplicationServiceError::from)?;
+        let workbench = workbench.filter(|workbench| workbench.state.batch_id == trimmed);
+        let checked: std::collections::HashSet<String> = checked_item_ids
+            .iter()
+            .cloned()
+            .chain(
+                workbench
+                    .iter()
+                    .flat_map(|workbench| workbench.state.checked_item_ids.iter().cloned()),
+            )
+            .collect();
+        Ok(loaded.map(|frozen| {
+            frozen
+                .candidates
+                .into_iter()
+                .map(|item| {
+                    let mut map = Map::new();
+                    if let Some(size_bytes) = item_size_bytes(&item) {
+                        map.insert("size_bytes".to_owned(), json!(size_bytes));
+                    }
+                    if let Some(relative_orbit) = item_meta_i64(
+                        &item,
+                        &["relative_orbit", "path", "path_number", "track_number"],
+                    ) {
+                        map.insert("relative_orbit".to_owned(), json!(relative_orbit));
+                    }
+                    map.insert("item_id".to_owned(), json!(item.item_id));
+                    map.insert("scene_id".to_owned(), json!(item.item_id));
+                    map.insert("name".to_owned(), json!(item.display_name));
+                    if let Some(acquired) = item.acquisition_datetime {
+                        map.insert("acquisition_datetime".to_owned(), json!(acquired));
+                    }
+                    for (key, value) in &item.metadata {
+                        if !map.contains_key(key) {
+                            map.insert(key.clone(), value.clone());
+                        }
+                    }
+                    if let Some(footprint) = &item.footprint_geojson {
+                        map.insert("footprint".to_owned(), Value::Object(footprint.clone()));
+                    }
+                    // Wire actual checked scene IDs so selected_only filters
+                    // by the real workbench selection, not a missing flag.
+                    if checked.contains(&item.item_id) {
+                        map.insert("selected".to_owned(), json!(true));
+                    }
+                    Value::Object(map)
+                })
+                .collect()
+        }))
+    }
+
     fn task_revision(&self, task_id: &str) -> Result<u64, ErrorClass> {
         self.with_task_store(|store| store.load_task_record(task_id))
             .map_err(service_error)?
@@ -1432,6 +1504,27 @@ impl UnifiedApplication for AgentApplication {
     fn application_search_batch(&self, request_id: &str) -> Result<Option<String>, ErrorClass> {
         Ok(self.0.search_batch_id(request_id))
     }
+    fn application_agent_checked_item_ids(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        let workbench = self
+            .with_task_store(|store| store.load_workbench())
+            .map_err(service_error)?
+            .map_err(|_| ErrorClass::Unsupported)?;
+        Ok(workbench
+            .filter(|workbench| workbench.state.batch_id == batch_id)
+            .map(|workbench| workbench.state.checked_item_ids)
+            .unwrap_or_default())
+    }
+    fn application_load_agent_batch(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        self.load_agent_batch_items(batch_id, checked_item_ids)
+            .map_err(|_| ErrorClass::Unsupported)
+    }
     fn application_selection_accounts_ready(
         &self,
         batch_id: &str,
@@ -1933,6 +2026,103 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", store_path.display(), suffix));
         }
+    }
+    // ---- Major 7: Production batch loader wires real checked scene IDs ----
+
+    #[test]
+    fn load_agent_batch_items_wires_checked_item_ids() {
+        use insar_core::{
+            FrozenSearchBatch, SearchWorkbenchState, SnapshotItem, StoreSearchBatchRequest,
+        };
+        use insar_store::TaskStore;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-batch-loader-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-1".to_owned(),
+            provider_id: "asf".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            aoi_name: "test".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            search_stats: None,
+            candidates: vec![
+                SnapshotItem {
+                    item_id: "S1A".to_owned(),
+                    provider_id: "asf".to_owned(),
+                    display_name: "Scene A".to_owned(),
+                    acquisition_datetime: Some("2026-01-01T00:00:00Z".to_owned()),
+                    footprint_geojson: None,
+                    metadata: serde_json::Map::new(),
+                    payload: serde_json::from_value(json!({"file_size_remote": 123})).unwrap(),
+                    asset_access: None,
+                    execution_policy: None,
+                },
+                SnapshotItem {
+                    item_id: "S1B".to_owned(),
+                    provider_id: "asf".to_owned(),
+                    display_name: "Scene B".to_owned(),
+                    acquisition_datetime: None,
+                    footprint_geojson: None,
+                    metadata: serde_json::from_value(json!({
+                        "assets": [{"bytes": 20}, {"file_size": 22}],
+                        "path": 116
+                    }))
+                    .unwrap(),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                },
+            ],
+        };
+        let mut store = TaskStore::open(&db_path).unwrap();
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: batch.clone(),
+                workbench: SearchWorkbenchState {
+                    batch_id: batch.batch_id.clone(),
+                    checked_item_ids: vec!["S1A".to_owned()],
+                    page_index: 0,
+                    page_size: 24,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .unwrap();
+        drop(store);
+
+        // Exercise the production application loader and its Store workbench read.
+        let app = AgentApplication(Arc::new(ApplicationService::new(
+            crate::ApplicationServiceConfig::store(&db_path),
+        )));
+        let checked = app.application_agent_checked_item_ids("batch-1").unwrap();
+        assert_eq!(checked, vec!["S1A"]);
+        let loaded = app
+            .load_agent_batch_items("batch-1", &checked)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0]["selected"], true);
+        assert_eq!(loaded[0]["size_bytes"], 123);
+        assert_eq!(loaded[1]["size_bytes"], 42);
+        assert_eq!(loaded[1]["relative_orbit"], 116);
+        assert!(loaded[1].get("selected").is_none());
+        // The loader also resolves the persisted checked set when a caller
+        // cannot supply it, so selected_only cannot silently become empty.
+        let reloaded = app.load_agent_batch_items("batch-1", &[]).unwrap().unwrap();
+        assert_eq!(reloaded[0]["selected"], true);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// P2 (budget guarantee): the advertised batch_page cap must hold even when

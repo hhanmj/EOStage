@@ -1126,6 +1126,9 @@ pub struct AgentHost<S, M> {
     max_steps: AtomicUsize,
     /// Optional real-time push callback registered by the Tauri shell.
     notifier: Mutex<Option<AgentHostNotifier>>,
+    /// Canonical paths successfully written by approved Agent export steps.
+    /// These exact files may be previewed/opened even outside default roots.
+    exported_files: Mutex<Vec<PathBuf>>,
     /// Trace event kinds whose next write fails (fault injection for tests
     /// of the run-record failure paths; empty in the desktop).
     trace_faults: Mutex<Vec<&'static str>>,
@@ -1410,7 +1413,7 @@ Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW
 当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
-用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；没有时省略，由默认下载目录或用户在确认卡上选择，不要自己写出任何路径。\
+用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；scan_local_directory 的 directory 或本地导出工具的 output_dir 也可填 [local-reference:message_dir]，由主机还原成本机目录；导出时省略 output_dir 则使用默认导出目录。不要自己写出任何路径。\
 用户消息、以前各轮摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，回复中不要复述这些标记，改用「你提供的本机文件」或本地工作目录等自然中文指代。\
 propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。\
 工具结果的 error 为 plan_refused 时，是主机按 reason 拒绝了这个计划，不是用户拒绝，也没有显示确认卡：\
@@ -1420,6 +1423,7 @@ propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input �
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
 面对长周期或跨阶段复合目标（2–6 个阶段目标）时，应使用 goal_manifest（先 define 初始化，再到 bind 严格区分状态：找到候选数据标 candidates_ready 并绑 batch_id、已建任务未验证落盘标 task_created 并绑 task_id、确认任务完成/文件落盘标 delivered 并绑 task_id，最后 check 核对）；零散单次只读查询或简单单步问答不要创建 goal_manifest；仅 task_created 不代表已交付，未完成项必须如实逐项说明。\
+当用户要求查看本地目录内容（审计、去重、盘点下载景）时，直接调用 scan_local_directory（只读目录审计）；当用户要求把整理好的表格、报告、矢量成果落成文件时，使用 propose_plan 提交 export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）步骤，经写权限确认后再执行；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -1497,7 +1501,7 @@ fn is_pure_casual_greeting(text: &str) -> bool {
 /// A read tool's input as the model is shown it: the fields, bounds and
 /// required set of the type `host::input_problem` checks (L4 r7: a schema
 /// without `required` let the model send `{}` to workbench_page).
-fn input_schema(tool_id: &str) -> Value {
+pub(crate) fn input_schema(tool_id: &str) -> Value {
     if tool_id == "goal_manifest" {
         return goal_manifest::schema();
     }
@@ -1561,6 +1565,82 @@ fn input_schema(tool_id: &str) -> Value {
                     "maximum": 1000,
                     "description": "用户声明的米制精度；跨 CRS 转换只接受满足该精度的非 ballpark PROJ 操作"
                 }
+            }),
+        ),
+        "scan_local_directory" => (
+            json!(["directory"]),
+            json!({
+                "directory": {"type": "string", "minLength": 1, "maxLength": 1024,
+                    "description": "要审计的绝对目录路径，例如下载景所在的文件夹；用户消息目录占位符可填 [local-reference:message_dir]，由主机还原"},
+                "recursive": {"type": "boolean", "description": "是否递归列出子目录中的文件"},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 500,
+                    "description": "最多列出的文件数，默认 200，上限 500"},
+                "extensions": {"type": "array", "items": {"type": "string"},
+                    "description": "只要这些扩展名的文件（小写），省略则列出全部"},
+            }),
+        ),
+        "export_local_table" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 scenes_summary；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["csv", "xlsx", "json", "md"],
+                    "description": "导出格式：csv（带 UTF-8 BOM，Excel 直接打开不乱码）、xlsx、json 或 md"},
+                "columns": {"type": "array", "minItems": 1, "maxItems": 64,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "description": "表头列名"},
+                "rows": {"type": "array", "maxItems": 10000,
+                    "items": {"anyOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "object"},
+                    ]},
+                    "description": "数据行：字符串数组（与 columns 顺序一致）或按列名键控的对象"},
+                "sheet_name": {"type": "string", "maxLength": 31,
+                    "description": "可选；xlsx 的工作表名，默认 Sheet1"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次的全部景并导出（零手工复制，避免长文件名截断）；给出时不得同时给 rows 或 columns"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+                "fields": {"type": "array", "items": {"type": "string"},
+                    "description": "可选；batch_id 表格导出时只取这些列（scene_id、name、acquisition_datetime、flight_direction、relative_orbit、polarization、beam_mode、processing_level、platform、size_bytes）"},
+            }),
+        ),
+        "write_local_document" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 insar_report；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["md", "txt"], "description": "文档格式：md 或 txt"},
+                "content": {"type": "string", "maxLength": 2000000,
+                    "description": "文档正文（Markdown 或纯文本），UTF-8"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次的全部景并生成 Markdown 清单（零手工复制）；给出时不得同时给 content"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+            }),
+        ),
+        "export_spatial_vector" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 footprints；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["geojson", "kml", "kmz", "shp"],
+                    "description": "矢量格式：geojson（RFC 7946）、kml（OGC 2.2）、kmz（zip 包内 doc.kml）或 shp（Shapefile 组合）"},
+                "features": {"anyOf": [
+                    {"type": "object", "description": "GeoJSON FeatureCollection"},
+                    {"type": "array", "items": {"type": "object"}, "description": "要素数组"},
+                ],
+                    "description": "WGS84 要素：geometry 支持 Point/LineString/Polygon，properties 可带 scene_id、date、orbit、cloud_cover、label"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次中带真实足迹的景并导出（零手工复制）；给出时不得同时给 features"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
             }),
         ),
         "admin_boundary_search" => (
@@ -2281,6 +2361,22 @@ impl From<run::RunError> for PlanRefusal {
     }
 }
 
+/// File facts for the export tools (path/filename/format/size), so the UI can
+/// render compact final-reply links and open an authorized read-only preview.
+fn export_card_payload(summary: Option<&Value>) -> Option<Value> {
+    let summary = summary?;
+    let exported = summary.get("export")?;
+    Some(json!({
+        "path": exported.get("path").cloned().unwrap_or(Value::Null),
+        "filename": exported.get("filename").cloned().unwrap_or(Value::Null),
+        "format": exported.get("format").cloned().unwrap_or(Value::Null),
+        "row_count": exported.get("row_count").cloned().unwrap_or(Value::Null),
+        "feature_count": exported.get("feature_count").cloned().unwrap_or(Value::Null),
+        "size_bytes": exported.get("size_bytes").cloned().unwrap_or(Value::Null),
+        "renamed_from_existing": exported.get("renamed_from_existing").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// Why a tool call the model made was not carried out (L4 r7 P1-2): a read
 /// tool called directly, or an approved plan step. Like `PlanRefusal`, the
 /// model gets the reason and what to fix, and the run record a `tool_denied`
@@ -2350,6 +2446,11 @@ impl ToolDenial {
             }
             ExecutionError::Stalled => {
                 Self::new(HostError::Invalid.code(), "repeated_result", tool_id)
+            }
+            ExecutionError::Run(_) | ExecutionError::Io(_) if is_local_file_tool(tool_id) => {
+                // The write may already have landed before its audit record
+                // failed. Never report a confirmed success or invite replay.
+                Self::new(RECORD_FAILED, "result_unknown", tool_id)
             }
             ExecutionError::Run(_) | ExecutionError::Io(_) => {
                 Self::new(RECORD_FAILED, "record_failed", tool_id)
@@ -2826,6 +2927,29 @@ fn card_snapshot(
                 "selected_items_preview": [],
             });
             Ok((snapshot, task.snapshot.provider_id, task.snapshot.query))
+        }
+        Some("export_local_table" | "write_local_document" | "export_spatial_vector") => {
+            let snapshot = json!({
+                "source": "local_files",
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": format!("{} ({})", field("filename"), field("format")),
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": input.get("output_dir"),
+                "result_count": input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
+                    input.get("rows").and_then(Value::as_array).map(|rows| json!(rows.len()))
+                        .or_else(|| input.get("features").map(|features| {
+                            features.as_array().map(|items| json!(items.len())).unwrap_or(Value::Null)
+                        })).unwrap_or(Value::Null)
+                }),
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, "local_files".to_owned(), serde_json::Map::new()))
         }
         Some(
             tool @ ("gis_local_process"
@@ -3457,6 +3581,65 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             } else {
                 String::new()
             }
+        }
+        "scan_local_directory" => {
+            let total = safe.get("total_files").and_then(Value::as_u64).unwrap_or(0);
+            let eo = safe
+                .get("eo_file_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let zero = safe
+                .get("zero_byte_files")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let dup_names = safe
+                .get("duplicate_basenames")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let dup_dates = safe
+                .get("duplicate_acquisition_dates")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("目录审计：共 {total} 个文件（EO 遥感文件 {eo} 个），零字节 {zero} 个，重名 {dup_names} 组，重复成像日期 {dup_dates} 组")
+        }
+        "export_local_table" | "write_local_document" | "export_spatial_vector" => {
+            let exported = &safe["export"];
+            let filename = exported
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let size = exported
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let renamed = exported
+                .get("renamed_from_existing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let count = exported
+                .get("row_count")
+                .and_then(Value::as_u64)
+                .or_else(|| exported.get("feature_count").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let unit = if safe
+                .get("export")
+                .and_then(|e| e.get("format"))
+                .and_then(Value::as_str)
+                == Some("shp")
+            {
+                "个要素"
+            } else {
+                "行"
+            };
+            let suffix = if renamed {
+                "（同名文件已存在，另存为带 _1 后缀的新文件）"
+            } else {
+                ""
+            };
+            format!("已导出 {filename}（{count}{unit}，{size} 字节）{suffix}")
         }
         "task_overview" => {
             let queue_len = safe.get("queue").and_then(Value::as_array).map(Vec::len);
@@ -6238,6 +6421,195 @@ where
         self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
+    /// Export one frozen session batch straight to a local file (zero LLM
+    /// copying). `Err(result)` carries the user-facing denial result when the
+    /// batch is not owned by this session or cannot be loaded.
+    fn export_frozen_batch(&self, call: &ToolCall) -> Result<Value, Value> {
+        let mut resolved_arguments = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut resolved_arguments,
+            self.local.message_dir.as_deref(),
+        );
+        let arguments = &resolved_arguments;
+        let batch_id = arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        // Session ownership first: a batch from another session (or an unknown
+        // id) is never readable, so no Store read happens before this check.
+        if !self
+            .host
+            .session_owned_batches(&self.session_id, Some(&self.run_id))
+            .contains(&batch_id)
+        {
+            return Err(json!({
+                "ok": false,
+                "error": "tool_denied",
+                "code": "AGENT_BATCH_NOT_OWNED",
+                "tool_id": call.name,
+                "message_zh": "这个批次不属于当前对话会话，已拒绝读取与导出；请先在本会话重新检索，或导出当前会话已有的冻结批次。",
+                "hint_zh": "batch_id 只能使用本会话检索冻结的批次编号；换一个会话不会带入其他会话的批次。",
+            }));
+        }
+        // Collect checked item IDs from the session workbench state so
+        // selected_only filters by the real checked set.
+        let checked_item_ids = self
+            .host
+            .service()
+            .application_agent_checked_item_ids(&batch_id)
+            .map_err(|error| {
+                json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_UNAVAILABLE",
+                    "tool_id": call.name,
+                    "message_zh": "本机数据库暂时不可用，无法读取批次勾选状态；稍后再试。",
+                    "hint_zh": "重试一次；若持续失败请联系桌面端服务状态。",
+                    "reason": format!("{error:?}"),
+                })
+            })?;
+        let items = match self
+            .host
+            .service
+            .application_load_agent_batch(&batch_id, &checked_item_ids)
+        {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                return Err(json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_NOT_FOUND",
+                    "tool_id": call.name,
+                    "message_zh": "找不到这个冻结批次，可能已被清理或编号不对；请先确认批次仍在本会话中。",
+                    "hint_zh": "batch_id 以 workbench_page 或 batch_page 返回的 search_batch_id 为准。",
+                }));
+            }
+            Err(_) => {
+                return Err(json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_UNAVAILABLE",
+                    "tool_id": call.name,
+                    "message_zh": "本机数据库暂时不可用，无法读取冻结批次；稍后再试。",
+                    "hint_zh": "重试一次；若持续失败请联系桌面端服务状态。",
+                }));
+            }
+        };
+        let default_root = self
+            .host
+            .service
+            .application_default_output_root()
+            .ok()
+            .flatten()
+            .map(|path| path.to_string());
+        let selected_only = arguments
+            .get("selected_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let output_dir = arguments
+            .get("output_dir")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let result = match call.name.as_str() {
+            "export_local_table" => {
+                let request: crate::local_files::ExportTableInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::export_local_table_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.sheet_name.as_deref(),
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    request.fields.as_deref(),
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+            "write_local_document" => {
+                let request: crate::local_files::WriteDocumentInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::write_local_document_from_batch(
+                    &request.filename,
+                    &request.format,
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+            _ => {
+                let request: crate::local_files::ExportVectorInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::export_spatial_vector_from_batch(
+                    &request.filename,
+                    &request.format,
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+        };
+        Ok(result)
+    }
+
     fn handle(&self, call: &ToolCall, round_started: &AtomicBool) -> Result<Value, ModelError> {
         if self.truncated.load(Ordering::Acquire) {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
@@ -6402,6 +6774,7 @@ where
                 "target_label": target_label,
                 "input_summary": input_summary,
                 "output_summary": output_summary,
+                "export_card": export_card_payload(summary),
             });
             if ended {
                 if let Some(preview) = summary.and_then(|s| extract_boundary_preview(&call.name, s))
@@ -6429,6 +6802,12 @@ where
             );
         };
         round("running", false, None);
+        let mut local_file_args = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut local_file_args,
+            self.local.message_dir.as_deref(),
+        );
         let mut ext_args = call.arguments.clone();
         if ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null) {
             let session_aoi = self
@@ -7223,6 +7602,79 @@ where
             };
         }
         let mut writer = lock(&self.writer);
+        if matches!(
+            call.name.as_str(),
+            "export_local_table" | "write_local_document" | "export_spatial_vector"
+        ) && call
+            .arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            // Filesystem exports are reviewed writes, never direct reads.
+            // Approved exports execute in the plan path below.
+            if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                self.note_failure();
+                let result = denial.result(&call.arguments);
+                self.host
+                    .record_denial(&mut writer, &denial.event(&result, None));
+                round("failed", true, Some(&result));
+                return Ok(result);
+            }
+            match self.export_frozen_batch(call) {
+                Ok(summary) => {
+                    let safe = crate::run::safe_value(&host::sanitize(&summary))
+                        .unwrap_or_else(|_| json!({"ok": summary.get("ok").cloned().unwrap_or(Value::Null), "note": "result_redacted"}));
+                    let fp = format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&safe).unwrap_or_default())
+                    );
+                    self.host.trace(
+                        &mut writer,
+                        "tool_call",
+                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.host
+                        .trace(
+                            &mut writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": safe,
+                                "sha256": fp,
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.reset_failures();
+                    round("done", true, Some(&summary));
+                    return Ok(summary);
+                }
+                Err(denied) => {
+                    self.note_failure();
+                    self.host.trace(
+                        &mut writer,
+                        "tool_call",
+                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.host
+                        .trace(
+                            &mut writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": host::sanitize(&denied),
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    round("failed", true, Some(&denied));
+                    return Ok(denied);
+                }
+            }
+        }
         if call.name == "working_aoi_get" {
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
@@ -7396,19 +7848,24 @@ where
                 return Ok(result);
             }
         }
-        let outcome = match ToolDenial::before_read(&call.name, &call.arguments) {
+        let read_args = if is_local_file_tool(&call.name) {
+            &local_file_args
+        } else {
+            &call.arguments
+        };
+        let outcome = match ToolDenial::before_read(&call.name, read_args) {
             Some(denial) => Err(denial),
             None => {
                 let read_context = crate::executor::ReadContext {
                     message_file: self.local.message_file.clone(),
                 };
-                match lock(&self.executor).call_read_with_context(
+                match lock(&self.executor).call_read_outcome_with_context(
                     &call.name,
-                    &call.arguments,
+                    read_args,
                     &mut writer,
                     &read_context,
                 ) {
-                    Ok(summary) => Ok(summary),
+                    Ok(outcome) => Ok(outcome),
                     Err(ExecutionError::Stalled) => {
                         let stall_summary = json!({
                             "ok": false,
@@ -7428,21 +7885,22 @@ where
             }
         };
         match outcome {
-            Ok(mut summary) => {
+            Ok(mut outcome) => {
                 if self.truncated.load(Ordering::Acquire) {
                     return Err(ModelError::new(ErrorKind::Cancelled, None));
                 }
                 self.reset_failures();
+                let summary = &mut outcome.summary;
                 if let Some(key) = read_cache_key {
                     lock(&self.read_call_cache).insert(key, summary.clone());
                 }
-                self.record_verified_admin_codes(&call.name, &summary);
+                self.record_verified_admin_codes(&call.name, summary);
                 if call.name == "search_progress" {
                     self.host.record_search_batch(
                         &self.session_id,
                         &self.run_id,
                         (self.run_epoch, &self.truncated, self.workspace_generation),
-                        &summary,
+                        summary,
                         &mut writer,
                     );
                     let observed_req_id = summary
@@ -7451,11 +7909,12 @@ where
                         .or_else(|| call.arguments.get("request_id").and_then(Value::as_str))
                         .map(str::to_owned);
                     if let Some(req_id) = observed_req_id {
-                        lock(&self.circuit_breaker).observe_search_progress(&req_id, &mut summary);
+                        lock(&self.circuit_breaker).observe_search_progress(&req_id, summary);
                     }
                 }
-                round("done", true, Some(&summary));
-                Ok(summary)
+                let card_summary = outcome.local_summary.as_ref().unwrap_or(summary);
+                round("done", true, Some(card_summary));
+                Ok(outcome.summary)
             }
             Err(denial) => {
                 self.note_failure();
@@ -7465,6 +7924,45 @@ where
                 round("failed", true, Some(&result));
                 Ok(result)
             }
+        }
+    }
+}
+
+fn is_local_file_tool(tool_id: &str) -> bool {
+    matches!(
+        tool_id,
+        "scan_local_directory"
+            | "export_local_table"
+            | "write_local_document"
+            | "export_spatial_vector"
+    )
+}
+
+/// The model sees local paths as placeholders. Resolve only the host-owned
+/// message-directory reference for local file tools; arbitrary placeholder
+/// text remains invalid and is rejected by the normal path sandbox.
+fn resolve_local_file_message_dir(tool_id: &str, args: &mut Value, message_dir: Option<&str>) {
+    if !is_local_file_tool(tool_id) {
+        return;
+    }
+    let Some(message_dir) = message_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let Some(object) = args.as_object_mut() else {
+        return;
+    };
+    for field in ["directory", "output_dir"] {
+        let is_reference = object
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| {
+                matches!(
+                    value.trim(),
+                    "[local-reference:message_dir]" | "[local-reference]" | "[local]"
+                )
+            });
+        if is_reference {
+            object.insert(field.to_owned(), Value::String(message_dir.to_owned()));
         }
     }
 }
@@ -7836,10 +8334,41 @@ where
             activity: Mutex::new(None),
             max_steps: AtomicUsize::new(8),
             notifier: Mutex::new(None),
+            exported_files: Mutex::new(Vec::new()),
             trace_faults: Mutex::new(Vec::new()),
             workspace_publication: Mutex::new(()),
         });
         Ok(host)
+    }
+
+    pub fn service(&self) -> &S {
+        &self.service
+    }
+
+    pub(crate) fn note_exported_file(&self, path: &str) {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return;
+        };
+        let mut files = lock(&self.exported_files);
+        if !files.contains(&path) {
+            files.push(path);
+        }
+        const MAX_EXPORTED_FILES: usize = 512;
+        if files.len() > MAX_EXPORTED_FILES {
+            files.remove(0);
+        }
+    }
+
+    /// `path` must already be canonical; only exact successful export targets
+    /// are admitted, never their parent directories or arbitrary aliases.
+    pub fn is_exported_file(&self, path: &Path) -> bool {
+        self.exported_files()
+            .iter()
+            .any(|candidate| candidate == path)
+    }
+
+    pub fn exported_files(&self) -> Vec<PathBuf> {
+        lock(&self.exported_files).clone()
     }
 
     pub fn max_steps(&self) -> usize {
@@ -9162,6 +9691,56 @@ where
             .flatten()
             .filter(|state| state.initialized)
             .map(|state| state.working_aoi)
+    }
+
+    /// Load frozen rows only after the current session/run ownership fence.
+    /// The returned values are host-only and are passed to an already-approved
+    /// exporter; they are never accepted from model arguments.
+    fn load_frozen_batch_items(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        arguments: &Value,
+    ) -> Result<Vec<Value>, ExecutionError> {
+        let batch_id = arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !self
+            .session_owned_batches(session_id, Some(run_id))
+            .contains(batch_id)
+        {
+            return Err(ExecutionError::Service(executor::ErrorClass::Permission));
+        }
+        let selected = self.session_batch_selected_item_ids(session_id, batch_id);
+        let checked_item_ids = match selected {
+            Some(item_ids) => item_ids,
+            None => self
+                .service
+                .application_agent_checked_item_ids(batch_id)
+                .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?,
+        };
+        self.service
+            .application_load_agent_batch(batch_id, &checked_item_ids)
+            .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?
+            .ok_or_else(|| ExecutionError::Service(executor::ErrorClass::Business))
+    }
+
+    fn session_batch_selected_item_ids(
+        &self,
+        session_id: &str,
+        batch_id: &str,
+    ) -> Option<Vec<String>> {
+        let _files = lock(&self.files);
+        let state = self
+            .read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()?;
+        if state.selected_item_batch_id.as_deref() != Some(batch_id) {
+            return None;
+        }
+        Some(state.selected_item_ids)
     }
 
     fn session_selected_item_ids(&self, session_id: &str) -> Vec<String> {
@@ -12058,7 +12637,19 @@ where
                     .map_err(|_| refuse("input_invalid").detail("extension input digest error"))?;
                 step_input_sha256 = Some(sha);
             } else if tool_id != "search_start" && tool_id != "working_aoi_set" {
-                if let Some(problem) = host::input_problem(tool_id, &input) {
+                let mut validation_input = input.clone();
+                if is_local_file_tool(tool_id) {
+                    resolve_local_file_message_dir(
+                        tool_id,
+                        &mut input,
+                        local.message_dir.as_deref(),
+                    );
+                    validation_input = input.clone();
+                    if let Some(object) = validation_input.as_object_mut() {
+                        object.remove("event_id");
+                    }
+                }
+                if let Some(problem) = host::input_problem(tool_id, &validation_input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
             }
@@ -13417,12 +14008,39 @@ where
                     executor::authorize_step(store, &plan_id, current, &at, tool_id, &input)
                 });
                 match authorized {
-                    Ok(Ok(tool)) => parked.state.executor.dispatch_authorized(
-                        &tool,
-                        &input,
-                        &mut parked.state.writer,
-                        &at,
-                    ),
+                    Ok(Ok(tool)) => {
+                        let batch_items = if is_local_file_tool(tool_id)
+                            && input
+                                .get("batch_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| !id.trim().is_empty())
+                        {
+                            self.load_frozen_batch_items(&session_id, &run_id, &input)
+                                .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        match batch_items {
+                            Ok(batch_items) => {
+                                let Parked { state, .. } = &mut parked;
+                                let RunState {
+                                    executor: executor_state,
+                                    writer,
+                                    ..
+                                } = state;
+                                executor_state.dispatch_authorized_with_context_and_tracer(
+                                    &tool,
+                                    &input,
+                                    &at,
+                                    &executor::SubmitContext {
+                                        batch_items: batch_items.as_deref(),
+                                    },
+                                    |kind, payload| self.trace(writer, kind, payload),
+                                )
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     Ok(Err(error)) => Err(error),
                     Err(_) => Err(ExecutionError::ToolDenied),
                 }
@@ -13472,6 +14090,8 @@ where
             };
             match outcome {
                 Ok(mut summary) => {
+                    let local_summary = parked.state.executor.take_local_summary();
+                    let progress_summary = local_summary.as_ref().unwrap_or(&summary);
                     let created = if tool_id == "create_task"
                         && summary.get("created") == Some(&json!(true))
                     {
@@ -13484,6 +14104,29 @@ where
                         vec![]
                     };
                     progress(index, tool_id, "done", created);
+                    if is_local_file_tool(tool_id) {
+                        if let Some(path) =
+                            export_card_payload(Some(progress_summary)).and_then(|card| {
+                                card.get("path").and_then(Value::as_str).map(str::to_owned)
+                            })
+                        {
+                            self.note_exported_file(&path);
+                        }
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "tool_round",
+                            json!({
+                                "run_id": run_id,
+                                "call_id": format!("{plan_id}-{index}"),
+                                "tool_id": tool_id,
+                                "status": "done",
+                                "summary_zh": summary_zh(tool_id, &summary),
+                                "export_card": export_card_payload(Some(progress_summary)),
+                            }),
+                        );
+                    }
                     if tool_id == "working_aoi_set"
                         && !self.is_run_stale(&session_id, session_epoch, &truncated)
                     {
@@ -15788,5 +16431,29 @@ mod tests {
                 "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
             );
         }
+    }
+
+    #[test]
+    fn local_file_message_dir_references_resolve_only_for_local_tools() {
+        for placeholder in [
+            "[local-reference:message_dir]",
+            "[local-reference]",
+            "[local]",
+        ] {
+            let mut args = json!({"directory": placeholder, "output_dir": placeholder});
+            resolve_local_file_message_dir(
+                "scan_local_directory",
+                &mut args,
+                Some("/tmp/home/Downloads"),
+            );
+            assert_eq!(args["directory"], "/tmp/home/Downloads");
+            assert_eq!(args["output_dir"], "/tmp/home/Downloads");
+        }
+        let mut args = json!({"directory": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("scan_local_directory", &mut args, None);
+        assert_eq!(args["directory"], "[local-reference:message_dir]");
+        let mut args = json!({"output_dir": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("create_task", &mut args, Some("/tmp/home/Downloads"));
+        assert_eq!(args["output_dir"], "[local-reference:message_dir]");
     }
 }

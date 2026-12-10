@@ -29,6 +29,7 @@ import type {
   AgentQuestionAnswer,
   AgentQuestionStatus,
   AgentWorkspaceSyncAction,
+  AgentExportCard,
 } from "../../lib/generated/v3-contracts.ts";
 import { t } from "../../i18n/index.ts";
 import { normalizeCardApproval } from "./approvalLogic.ts";
@@ -232,6 +233,20 @@ export function formatBytes(bytes: number): string {
  * - 连续同 run 的 tool_round 归并为一组折叠组（同 call_id 更新最新状态，不同追加；包含 running 组为 running，否则任一 failed 为 failed，全部 done 为 done）
  * - plan_card / confirm_card / progress_card / conclusion / error 各自成卡
  */
+/** Append a poll page once by stream sequence, including duplicates within the page. */
+export function appendUniqueStreamEvents(
+  previous: AgentStreamEvent[],
+  incoming: AgentStreamEvent[],
+): AgentStreamEvent[] {
+  const seen = new Set(previous.map((event) => event.seq));
+  const fresh = incoming.filter((event) => {
+    if (seen.has(event.seq)) return false;
+    seen.add(event.seq);
+    return true;
+  });
+  return fresh.length > 0 ? [...previous, ...fresh] : previous;
+}
+
 export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
   if (!Array.isArray(events)) return [];
 
@@ -338,6 +353,15 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           payload.preview_display_name.trim().length > 0
             ? payload.preview_display_name.trim()
             : undefined;
+        const candidate = payload.export_card;
+        const export_card: AgentExportCard | null =
+          candidate &&
+          typeof candidate === "object" &&
+          typeof (candidate as Record<string, unknown>).path === "string" &&
+          typeof (candidate as Record<string, unknown>).filename === "string" &&
+          typeof (candidate as Record<string, unknown>).format === "string"
+            ? (candidate as AgentExportCard)
+            : null;
 
         const roundPayload: AgentToolRoundPayload = {
           run_id: runId,
@@ -355,6 +379,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           ...(preview_admin_code !== undefined ? { preview_admin_code } : {}),
           ...(preview_provider !== undefined ? { preview_provider } : {}),
           ...(preview_display_name !== undefined ? { preview_display_name } : {}),
+          ...(export_card ? { export_card } : {}),
         };
 
         const recomputeGroupStatus = (group: StreamToolGroupItem) => {
@@ -417,6 +442,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
               ...(roundPayload.preview_display_name === undefined && prevRound.preview_display_name
                 ? { preview_display_name: prevRound.preview_display_name }
                 : {}),
+              ...(roundPayload.export_card ? { export_card: roundPayload.export_card } : {}),
             };
           }
           recomputeGroupStatus(existingGroupForCall);

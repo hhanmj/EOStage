@@ -110,6 +110,10 @@ fn task_historical_context_commands_are_typed_and_registered() {
         "application_create_burst_asset_task",
         "application_append_burst_asset_task",
         "application_create_historical_burst_asset_task",
+        "application_scan_local_directory",
+        "application_read_local_file_preview",
+        "application_open_local_file",
+        "application_reveal_local_file",
     ] {
         assert!(
             commands.contains(&format!("pub fn {command}"))
@@ -141,6 +145,62 @@ fn sar_download_policy_commands_are_typed_and_registered() {
         assert!(shell.contains(&format!("commands::{command}")));
     }
     assert!(commands.contains("settings: SarDownloadPolicySettings"));
+}
+
+#[test]
+fn agent_local_file_tools_are_typed_and_exports_have_no_direct_registration() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    for command in [
+        "application_scan_local_directory",
+        "application_read_local_file_preview",
+        "application_open_local_file",
+        "application_reveal_local_file",
+    ] {
+        assert!(
+            commands.contains(&format!("pub async fn {command}")),
+            "{command} must expose a typed Tauri boundary"
+        );
+        assert!(
+            shell.contains(&format!("commands::{command}")),
+            "{command} must be registered in the one Tauri host"
+        );
+    }
+    for command in [
+        "application_export_local_table",
+        "application_write_local_document",
+        "application_export_spatial_vector",
+    ] {
+        assert!(
+            commands.contains(&format!("pub async fn {command}")),
+            "{command} must retain its typed implementation"
+        );
+        assert!(
+            !shell.contains(&format!("commands::{command}")),
+            "{command} must only execute through the Agent approved-plan/session boundary"
+        );
+    }
+    // The sandboxed writers never touch a shell or an interpreter.
+    for forbidden in [
+        "std::process::Command",
+        "Command::new(\"sh\")",
+        "Command::new(\"python",
+    ] {
+        let scan = commands
+            .find("pub async fn application_scan_local_directory")
+            .and_then(|start| commands.get(start..start + 900));
+        assert!(
+            !scan.is_some_and(|body| body.contains(forbidden)),
+            "scan_local_directory must stay pure std::fs: {forbidden}"
+        );
+    }
+    assert!(commands.contains("validate_local_file_action_target"));
+    // The OS open/reveal helpers live in their own module (like external_url),
+    // so the typed command adapters never own a process spawn.
+    assert!(commands.contains("crate::local_file_actions::open_local_file"));
+    assert!(commands.contains("crate::local_file_actions::reveal_local_file"));
+    assert!(commands.contains("crate::local_file_actions::read_local_file_preview"));
+    assert!(shell.contains("mod local_file_actions;"));
 }
 
 #[test]

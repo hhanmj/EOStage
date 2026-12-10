@@ -2336,12 +2336,14 @@ dependencies = [
  "base64 0.22.1",
  "insar-agent-model",
  "insar-core",
+ "insar-gis",
  "insar-store",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+ "zip",
 ]
 
 [[package]]

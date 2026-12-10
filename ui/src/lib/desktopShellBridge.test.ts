@@ -2925,6 +2925,77 @@ test("Issue #51: Tauri bridge creates standalone orbit tasks and preserves forma
   }
 });
 
+test("Tauri local file preview uses the authorized native command and validates its payload", async () => {
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  let payload: unknown = {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  };
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command, args) => {
+      calls.push([command, args]);
+      return payload;
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+
+  const result = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.deepEqual(result, {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  });
+  assert.deepEqual(calls, [[
+    "application_read_local_file_preview",
+    { path: "/Users/me/Downloads/scenes.csv" },
+  ]]);
+
+  payload = { ok: true, path: "/Users/me/Downloads/scenes.csv" };
+  const malformed = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.equal(malformed.ok, false);
+});
+
+test("Tauri Open and Reveal accept the host-validated canonical identity", async () => {
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command) => ({
+      ok: true,
+      path: command === "application_open_local_file"
+        ? "/private/tmp/authorized/scenes.csv"
+        : "/private/tmp/authorized/features.kml",
+    }),
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+  assert.deepEqual(await bridge.application.openLocalFile!("/tmp/authorized/scenes.csv"), {
+    ok: true,
+    path: "/private/tmp/authorized/scenes.csv",
+  });
+  assert.deepEqual(await bridge.application.revealLocalFile!("/tmp/authorized/features.kml"), {
+    ok: true,
+    path: "/private/tmp/authorized/features.kml",
+  });
+});
+
 test("Tauri raster probe availability uses the named native command", async () => {
   const calls: Array<{ command: string; args: unknown }> = [];
   const bridge = createTauriDesktopShellBridge({

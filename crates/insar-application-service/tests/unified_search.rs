@@ -523,17 +523,18 @@ fn streaming_optical_search_publishes_first_250_then_completes_up_to_2000_cap() 
 }
 
 fn wait_terminal(service: &ApplicationService, request_id: &str) -> insar_core::SearchProgress {
-    (0..1_000)
-        .find_map(|_| {
-            let progress = service.search_progress(request_id);
-            if progress.as_ref().is_some_and(|progress| progress.terminal) {
-                progress
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                None
-            }
-        })
-        .expect("search must terminate")
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for _ in 0..1_000 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let progress = service.search_progress(request_id);
+        if progress.as_ref().is_some_and(|progress| progress.terminal) {
+            return progress.expect("terminal progress was just observed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("search must terminate")
 }
 
 #[test]

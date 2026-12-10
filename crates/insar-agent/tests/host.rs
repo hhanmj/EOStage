@@ -250,6 +250,36 @@ fn host_read_does_not_export_unbounded_provider_payload_as_agent_summary() {
 }
 
 #[test]
+fn spatial_vector_input_accepts_exactly_one_of_batch_or_features() {
+    let batch = json!({"batch_id": "batch-1", "filename": "scenes", "format": "kml"});
+    assert_eq!(
+        insar_agent::host::input_problem("export_spatial_vector", &batch),
+        None
+    );
+
+    let features = json!({
+        "filename": "scenes", "format": "kml",
+        "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]
+    });
+    assert_eq!(
+        insar_agent::host::input_problem("export_spatial_vector", &features),
+        None
+    );
+
+    let mut both = features.clone();
+    both["batch_id"] = json!("batch-1");
+    assert_eq!(
+        insar_agent::host::input_problem("export_spatial_vector", &both).as_deref(),
+        Some(
+            "batch_id and features cannot be given together; use batch_id alone or features alone"
+        )
+    );
+
+    let neither = json!({"filename": "scenes", "format": "kml"});
+    assert!(insar_agent::host::input_problem("export_spatial_vector", &neither).is_some());
+}
+
+#[test]
 fn host_refuses_read_arguments_that_executor_would_have_rejected() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut port = HostPort::new(FakeService(Arc::clone(&calls)));
@@ -397,6 +427,14 @@ fn frozen_sample(tool_id: &str) -> Value {
             "command": {"kind": "pause_task", "item_ids": []}, "event_id": "plan-1-0",
             "occurred_at": "2026-10-27T00:00:00Z"}),
         "working_aoi_set" => json!({"admin_code": "510000"}),
+        "export_local_table" => json!({"filename": "scenes", "format": "csv", "columns": ["scene"],
+            "rows": [["S1A"]], "event_id": "plan-1-0"}),
+        "write_local_document" => {
+            json!({"filename": "report", "format": "md", "content": "# Report",
+            "event_id": "plan-1-0"})
+        }
+        "export_spatial_vector" => json!({"filename": "footprints", "format": "geojson",
+            "features": {"type": "FeatureCollection", "features": []}, "event_id": "plan-1-0"}),
         other => panic!("no sample for {other}"),
     }
 }
@@ -428,14 +466,27 @@ fn each_plan_input_schema_matches_its_contract_input_type() {
             without_def.push(tool.input_ref.clone());
             continue;
         };
-        assert_eq!(offered, keys(&def["properties"]), "{}", tool.tool_id);
+        let contract_keys = keys(&def["properties"]);
+        offered.retain(|field| contract_keys.contains(field));
+        for field in insar_agent::host::host_filled(&tool.tool_id) {
+            if contract_keys.contains(*field) {
+                offered.insert((*field).to_owned());
+            }
+        }
+        assert_eq!(offered, contract_keys, "{}", tool.tool_id);
     }
-    // These two input types are Rust-only (host.rs); when the contract gains
-    // them this list shrinks and the loop above compares them too.
+    // These input types are Rust-only (host.rs / local_files.rs); when the
+    // contract gains them this list shrinks and the loop above compares them.
     without_def.sort();
     assert_eq!(
         without_def,
-        ["AgentCreateTaskInput", "AgentTaskActionInput"]
+        [
+            "AgentCreateTaskInput",
+            "AgentExportTableInput",
+            "AgentExportVectorInput",
+            "AgentTaskActionInput",
+            "AgentWriteDocumentInput",
+        ]
     );
     let update = insar_agent::host::plan_input_schema("update_download_task").unwrap();
     let command = &update["properties"]["command"];

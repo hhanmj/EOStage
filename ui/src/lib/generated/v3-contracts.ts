@@ -1665,6 +1665,16 @@ export type AgentWorkspaceSyncPayload = {
   total_count?: number | null;
 };
 
+export type AgentExportCard = {
+  path: string;
+  filename: string;
+  format: string;
+  row_count?: number | null;
+  feature_count?: number | null;
+  size_bytes?: number | null;
+  renamed_from_existing?: boolean | null;
+};
+
 export type AgentToolRoundStatus = "running" | "done" | "failed";
 
 export type AgentToolRoundPayload = {
@@ -1683,6 +1693,7 @@ export type AgentToolRoundPayload = {
   preview_admin_code?: string | null;
   preview_provider?: string | null;
   preview_display_name?: string | null;
+  export_card?: AgentExportCard | null;
 };
 
 export type AgentStepStatus = "pending" | "running" | "done" | "failed" | "expired" | "approved" | "rejected";

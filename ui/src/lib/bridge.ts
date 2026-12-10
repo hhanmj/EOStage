@@ -1032,6 +1032,15 @@ export type AsfSearchParams = {
   max_results?: string | number | null;
 };
 export type SimpleOk = { ok: true; [key: string]: unknown } | ApiError;
+export type LocalFilePreviewResult =
+  | {
+      ok: true;
+      path: string;
+      content: string;
+      truncated: boolean;
+      size_bytes: number;
+    }
+  | ApiError;
 export type PublicPreviewSaveResult =
   | {
       ok: true;
@@ -3877,6 +3886,61 @@ export async function openPath(path: string): Promise<SimpleOk> {
   if (isTauriDesktopHost()) return tauriLegacyUnavailable("open_path");
   if (hasBridge()) return api().open_path(path);
   return { ok: true, path };
+}
+
+/** Read a bounded, read-only preview of an authorized exported text file. */
+export async function previewLocalFile(path: string): Promise<LocalFilePreviewResult> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.readLocalFilePreview;
+    if (!route) return demProtocolError("read_local_file_preview");
+    const result = await route(trimmed);
+    const record = recordValue(result);
+    if (
+      record?.ok === true &&
+      typeof record.path === "string" &&
+      typeof record.content === "string" &&
+      typeof record.truncated === "boolean" &&
+      typeof record.size_bytes === "number" &&
+      Number.isFinite(record.size_bytes) &&
+      record.size_bytes >= 0
+    ) {
+      return {
+        ok: true,
+        path: record.path,
+        content: record.content,
+        truncated: record.truncated,
+        size_bytes: record.size_bytes,
+      };
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "仅桌面端支持预览本机文件", code: "GUI003" };
+}
+
+/** Open an exported local file with the operating system default app. */
+export async function openLocalFile(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.openLocalFile;
+    if (!route) return demProtocolError("open_local_file");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持打开本机文件", code: "GUI003" };
+}
+
+/** Reveal an exported local file in Finder / Explorer. */
+export async function revealLocalFile(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "文件路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.revealLocalFile;
+    if (!route) return demProtocolError("reveal_local_file");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持在本机文件夹中显示文件", code: "GUI003" };
 }
 
 export async function minimizeNativeWindow(): Promise<SimpleOk> {

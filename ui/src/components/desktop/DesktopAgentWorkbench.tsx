@@ -102,6 +102,7 @@ import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
   classifyStreamEvents,
+  appendUniqueStreamEvents,
   confirmSnapshotOf,
   buildSendContext,
   errorCancelledWording,
@@ -125,6 +126,7 @@ import {
   projectSearchCard,
   findTerminalProgressForPlan,
   progressStatusLineZh,
+  exportedFilesByFinalReply,
 } from "@/shell/api/agentConversationLogic";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import {
@@ -168,6 +170,7 @@ import { AgentTaskCard } from "./AgentTaskCard";
 import { AgentErrorCard } from "./AgentErrorCard";
 import { AgentConclusionCard } from "./AgentConclusionCard";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
+import { AgentExportedFileResults } from "./ExportedFileCard";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import {
   AgentThinkingCard,
@@ -437,6 +440,7 @@ export interface DesktopAgentWorkbenchProps {
     | "message-dir-ref"
     | "plan-disclosure"
     | "conclusion"
+    | "exported-files"
     | "reasoning-refused"
     | "model-truncated"
     | "conversation-full"
@@ -2400,23 +2404,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const refreshSessions = useCallback(
     async (selectId?: string) => {
       const targetSelectId = selectId || openSessionId || null;
-      if (!bridge?.agent) {
-        if (isFixtureMode && fixtureSessionsFactory) {
-          const fixtureSessions = fixtureSessionsFactory();
-          setSessions(fixtureSessions);
-          if (targetSelectId) {
-            setActiveSessionId(targetSelectId);
-          } else if (forcedSubscene) {
-            setActiveSessionId(fixtureSessions[0]?.session_id || "");
-          } else {
-            setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
-          }
-          setLoadingSessions(false);
+      if (isFixtureMode && fixtureSessionsFactory) {
+        const fixtureSessions = fixtureSessionsFactory();
+        setSessions(fixtureSessions);
+        if (targetSelectId) {
+          setActiveSessionId(targetSelectId);
+        } else if (forcedSubscene) {
+          setActiveSessionId(fixtureSessions[0]?.session_id || "");
         } else {
-          setSessions([]);
           setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
-          setLoadingSessions(false);
         }
+        setLoadingSessions(false);
+        return;
+      }
+      if (!bridge?.agent) {
+        setSessions([]);
+        setActiveSessionId((prev) => (openSessionId || prev ? (openSessionId || prev) : ""));
+        setLoadingSessions(false);
         return;
       }
       const token = sessionGuard.capture();
@@ -2920,11 +2924,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => {
-            const existingSeqs = new Set(prev.map((e) => e.seq));
-            const newOnes = page.events.filter((e) => !existingSeqs.has(e.seq));
-            return [...prev, ...newOnes];
-          });
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
 
           // 若本批事件已固化 message 或 conclusion，清空对应的临时增量缓冲
           if (
@@ -3119,6 +3119,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const classifiedItems: StreamItem[] = useMemo(() => {
     return classifyStreamEvents(events);
   }, [events]);
+
+  const exportedFilesByReplyIndex = useMemo(
+    () => exportedFilesByFinalReply(classifiedItems),
+    [classifiedItems],
+  );
 
   // 记录所有已被 confirm_card 或 plan_card 消费的 plan_id，防止 progress_card 产生冗余「状态：执行中/已完成」行
   const allConfirmPlanIds = useMemo(() => {
@@ -4127,11 +4132,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (!isSendStillCurrent()) return;
       if (page.events.length > 0) {
         cursorRef.current = page.cursor;
-        setEvents((prev) => {
-          const existingSeqs = new Set(prev.map((e) => e.seq));
-          const newOnes = page.events.filter((e) => !existingSeqs.has(e.seq));
-          return [...prev, ...newOnes];
-        });
+        setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
       }
 
       const updatedRuns = await agent.runsList(targetSessionId);
@@ -4719,7 +4720,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => [...prev, ...page.events]);
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
         }
       }
     } catch (err: any) {
@@ -4742,7 +4743,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const page = await bridge.agent.streamPoll(activeSessionId, cursorRef.current);
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
-          setEvents((prev) => [...prev, ...page.events]);
+          setEvents((prev) => appendUniqueStreamEvents(prev, page.events));
         }
       }
     } catch (err: any) {
@@ -6226,6 +6227,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   }
                                 />
                                 <AgentMarkdownRenderer content={item.text} />
+                                <AgentExportedFileResults files={exportedFilesByReplyIndex.get(idx) ?? []} />
                                 {isFinalReply && (
                                   <AgentMessageActionBar
                                     role="assistant"
@@ -6451,6 +6453,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full flex flex-col gap-2 select-text">
                               <AgentConclusionCard
                                 item={item}
+                                exportedFiles={exportedFilesByReplyIndex.get(idx) ?? []}
                                 agentTasks={agentTasks}
                                 isEvidenceExpanded={expandedEvidences[item.run_id] || false}
                                 onToggleEvidenceExpand={toggleEvidenceExpand}

@@ -19,6 +19,8 @@ export interface ModalOverlayProps {
    * MUST leave this `false` so accidental clicks never discard user input.
    */
   closeOnBackdropClick?: boolean;
+  /** Let the top-most overlay handle Escape, including when focus is outside it. */
+  closeOnEscape?: boolean;
   /** Render a transparent click-shield backdrop on the base layer instead of dark dimming. */
   transparentBackdrop?: boolean;
   onClose?: () => void;
@@ -39,6 +41,7 @@ export interface ModalOverlayProps {
 export function ModalOverlay({
   children,
   closeOnBackdropClick = false,
+  closeOnEscape = false,
   transparentBackdrop = false,
   onClose,
   className,
@@ -58,6 +61,25 @@ export function ModalOverlay({
   const [, forceUpdate] = React.useReducer((count: number) => count + 1, 0);
   const openedAtRef = React.useRef<number>(Date.now());
   const pointerDownInsideRef = React.useRef<boolean>(false);
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+
+  React.useEffect(() => {
+    if (!closeOnEscape) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        activeOverlayStack.at(-1) !== instanceId
+      ) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onCloseRef.current?.();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [closeOnEscape, instanceId]);
 
   React.useLayoutEffect(() => {
     const found = anchorRef.current?.closest?.(".sp-modern") ?? null;

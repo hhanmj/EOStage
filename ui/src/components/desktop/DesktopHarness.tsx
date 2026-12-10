@@ -86,6 +86,7 @@ export function DesktopHarness({
     | "confirm-approved"
     | "confirm-expired"
     | "conclusion"
+    | "exported-files"
     | "reasoning-refused"
     | "model-truncated"
     | "no-channel"

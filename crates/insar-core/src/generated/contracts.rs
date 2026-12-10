@@ -7435,6 +7435,43 @@ impl AgentWorkspaceSyncPayload {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExportCard {
+    pub path: String,
+    pub filename: String,
+    pub format: String,
+    #[serde(default)]
+    pub row_count: Option<u64>,
+    #[serde(default)]
+    pub feature_count: Option<u64>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub renamed_from_existing: Option<bool>,
+}
+
+impl AgentExportCard {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.row_count {
+            if *value < 0 as _ {
+                return Err("row_count must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.feature_count {
+            if *value < 0 as _ {
+                return Err("feature_count must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.size_bytes {
+            if *value < 0 as _ {
+                return Err("size_bytes must be >= 0".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum AgentToolRoundStatus {
     #[serde(rename = "running")]
@@ -7474,6 +7511,8 @@ pub struct AgentToolRoundPayload {
     pub preview_provider: Option<String>,
     #[serde(default)]
     pub preview_display_name: Option<String>,
+    #[serde(default)]
+    pub export_card: Option<AgentExportCard>,
 }
 
 impl AgentToolRoundPayload {
@@ -7501,6 +7540,11 @@ impl AgentToolRoundPayload {
             if value.len() > 4 {
                 return Err("preview_bbox must contain at most 4 items".to_string());
             }
+        }
+        if let Some(value) = &self.export_card {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "export_card", error))?;
         }
         Ok(())
     }
