@@ -1835,6 +1835,17 @@ function parseDemTaskPlan(value: unknown): DesktopDemTaskPlan | null {
   ) {
     return null;
   }
+  const plannedOutputs = Array.isArray(record.planned_outputs)
+    ? record.planned_outputs
+        .map((entry) => {
+          const item = asRecord(entry);
+          if (!item || typeof item.role !== "string" || typeof item.path !== "string") {
+            return null;
+          }
+          return { role: item.role, path: item.path };
+        })
+        .filter((entry): entry is { role: string; path: string } => entry !== null)
+    : undefined;
   return {
     request_id: record.request_id,
     task_id: record.task_id,
@@ -1851,6 +1862,13 @@ function parseDemTaskPlan(value: unknown): DesktopDemTaskPlan | null {
     target_vertical_datum:
       typeof record.target_vertical_datum === "string" ? record.target_vertical_datum : null,
     output_mode: typeof record.output_mode === "string" ? record.output_mode : null,
+    ...(typeof record.convert_to_wgs84_ellipsoid === "boolean"
+      ? { convert_to_wgs84_ellipsoid: record.convert_to_wgs84_ellipsoid }
+      : {}),
+    ...(typeof record.export_sarscape === "boolean"
+      ? { export_sarscape: record.export_sarscape }
+      : {}),
+    ...(plannedOutputs ? { planned_outputs: plannedOutputs } : {}),
     created_at: record.created_at,
   };
 }

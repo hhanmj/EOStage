@@ -7,6 +7,79 @@ import {
 import type { ApplicationTask } from "../../shell/api/types.ts";
 import { isGacosWebformTask } from "../../shell/api/taskLogic.ts";
 
+export interface DemDeliverableEntry {
+  role: string;
+  path: string;
+  size_bytes: number;
+}
+
+export function demDeliverableRoleI18nKey(role: string): string | null {
+  switch (role) {
+    case "raw_dem":
+      return "downloads.detail.demRoleRaw";
+    case "ellipsoid_dem":
+      return "downloads.detail.demRoleEllipsoid";
+    case "sarscape_dem":
+      return "downloads.detail.demRoleSarscapeDem";
+    case "sarscape_hdr":
+      return "downloads.detail.demRoleSarscapeHdr";
+    case "sarscape_sml":
+      return "downloads.detail.demRoleSarscapeSml";
+    default:
+      return null;
+  }
+}
+
+export function extractDemDeliverables(
+  item: {
+    metadata?: Record<string, unknown> | null;
+    destination?: string | null;
+    bytes_completed?: number | null;
+    done_bytes?: number | null;
+    dem_deliverables?: DemDeliverableEntry[] | null;
+  } | null | undefined,
+): DemDeliverableEntry[] {
+  if (!item) return [];
+  if (Array.isArray(item.dem_deliverables) && item.dem_deliverables.length > 0) {
+    return item.dem_deliverables.filter(
+      (entry): entry is DemDeliverableEntry =>
+        Boolean(entry && typeof entry.role === "string" && typeof entry.path === "string"),
+    );
+  }
+  const metaRaw = item.metadata?.dem_deliverables;
+  if (Array.isArray(metaRaw) && metaRaw.length > 0) {
+    const parsed: DemDeliverableEntry[] = [];
+    for (const entry of metaRaw) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      if (typeof rec.role !== "string" || typeof rec.path !== "string") continue;
+      parsed.push({
+        role: rec.role,
+        path: rec.path,
+        size_bytes: typeof rec.size_bytes === "number" && Number.isFinite(rec.size_bytes) ? rec.size_bytes : 0,
+      });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+  if (typeof item.destination === "string" && item.destination.trim().length > 0) {
+    const size =
+      typeof item.bytes_completed === "number"
+        ? item.bytes_completed
+        : typeof item.done_bytes === "number"
+          ? item.done_bytes
+          : 0;
+    return [{ role: "raw_dem", path: item.destination, size_bytes: size }];
+  }
+  return [];
+}
+
+export function middleTruncateFilename(name: string, maxLen = 40): string {
+  if (name.length <= maxLen || maxLen < 12) return name;
+  const keepStart = Math.ceil((maxLen - 1) * 0.55);
+  const keepEnd = Math.floor((maxLen - 1) * 0.45);
+  return `${name.slice(0, keepStart)}…${name.slice(name.length - keepEnd)}`;
+}
+
 export type DetailTaskKind = "gacos" | "orbit" | "dem" | "imagery";
 
 /**

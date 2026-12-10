@@ -82,7 +82,13 @@ export function humanTaskLabel(params: {
     datasetLabel = "Sentinel-2 L1C";
   } else if (rawLower === "optical.landsat.c2.l2" || rawLower.includes("landsat")) {
     datasetLabel = "Landsat C2 L2";
-  } else if (rawDataset.startsWith("dem.") || providerLower.startsWith("dem.")) {
+  } else if (
+    rawDataset.startsWith("dem.") ||
+    providerLower.startsWith("dem.") ||
+    /^(cop30|cop90|fabdem|nasadem|srtmgl1|srtm_gl1|srtm_gl1_ellipsoidal|srtmgl3|srtm_gl3|aw3d30|aw3d30_ellipsoidal|aster_gdem|aster_gdem_v3|astgtm|gem15|gem15_dtm|gem15_dsm|nisar_dem|rema|arcticdem|etopo|noaa_etopo_2022|gebco|gebco_2026)$/i.test(
+      rawDataset.trim(),
+    )
+  ) {
     const demKey = (rawDataset || providerLower).toLowerCase();
     if (demKey.includes("cop30")) {
       datasetLabel = "Copernicus DEM 30m (GLO-30)";

@@ -229,6 +229,8 @@ export interface DownloadDestinationConfirmationProps {
     includeOrbit: boolean;
     includeGacos: boolean;
     includeDem: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     outputDir: string;
   }) => Promise<void>;
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
@@ -301,6 +303,12 @@ export function DownloadDestinationConfirmation({
   );
   const [sarIncludeDem, setSarIncludeDem] = useState(
     draft.acquisition.frozenParameters?.request_dem === true,
+  );
+  const [demConvertToWgs84, setDemConvertToWgs84] = useState(
+    draft.acquisition.frozenParameters?.dem_convert_to_wgs84_ellipsoid !== false,
+  );
+  const [demExportSarscape, setDemExportSarscape] = useState(
+    draft.acquisition.frozenParameters?.dem_export_sarscape !== false,
   );
   const [liveNisarPreflightStatus, setLiveNisarPreflightStatus] = useState<{
     checked: boolean;
@@ -504,6 +512,8 @@ export function DownloadDestinationConfirmation({
               includeOrbit,
               includeGacos,
               includeDem: sarIncludeDem,
+              demConvertToWgs84Ellipsoid: demConvertToWgs84,
+              demExportSarscape,
               outputDir: submitting.confirmedDraft.outputRoot,
             });
           }
@@ -518,6 +528,8 @@ export function DownloadDestinationConfirmation({
               includeOrbit,
               includeGacos,
               includeDem: sarIncludeDem,
+              demConvertToWgs84Ellipsoid: demConvertToWgs84,
+              demExportSarscape,
               outputDir: submitting.confirmedDraft.outputRoot,
             });
           }
@@ -940,19 +952,55 @@ export function DownloadDestinationConfirmation({
         {onConfirmSarCompanions && showSentinel1Companions && (
           <div
             data-testid="confirm-sar-companion-section"
-            className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3"
+            className="mt-3 space-y-2 text-sm border-t border-sp-line pt-3"
           >
-            <div className="text-xs font-semibold text-sp-text">Sentinel-1 伴随辅助数据</div>
-            <label className="flex items-center gap-2 cursor-pointer">
+            <div className="text-xs font-semibold text-sp-text">
+              {t("panels.downloadDestination.companionSectionTitle")}
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover transition-colors">
               <input
                 type="checkbox"
                 data-testid="confirm-checkbox-dem"
                 checked={sarIncludeDem}
                 disabled={busy}
                 onChange={(event) => setSarIncludeDem(event.target.checked)}
+                className="h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
               />
-              <span>30m 参考 DEM</span>
+              <span className="text-sp-text">{t("panels.downloadDestination.companionDemOption")}</span>
             </label>
+            {sarIncludeDem && (
+              <div
+                data-testid="confirm-dem-subtoggles"
+                className="ml-6 flex flex-col gap-1 border-l border-sp-line pl-3 text-xs"
+              >
+                <label className="flex items-center gap-2 cursor-pointer rounded-sp-sm px-2 py-1 hover:bg-sp-hover transition-colors">
+                  <input
+                    type="checkbox"
+                    data-testid="confirm-checkbox-dem-wgs84"
+                    checked={demConvertToWgs84}
+                    disabled={busy}
+                    onChange={(event) => setDemConvertToWgs84(event.target.checked)}
+                    className="h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemWgs84")}
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer rounded-sp-sm px-2 py-1 hover:bg-sp-hover transition-colors">
+                  <input
+                    type="checkbox"
+                    data-testid="confirm-checkbox-dem-sarscape"
+                    checked={demExportSarscape}
+                    disabled={busy}
+                    onChange={(event) => setDemExportSarscape(event.target.checked)}
+                    className="h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemSarscape")}
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
         )}
 

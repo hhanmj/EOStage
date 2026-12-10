@@ -342,6 +342,12 @@ export interface BatchAllMatchTaskOutcome {
   rejected_count: number;
 }
 
+export interface DemDeliverable {
+  role: string;
+  path: string;
+  size_bytes: number;
+}
+
 /**
  * 分景任务进度详情（可选，后端未下发时前端退回至 scene_ids 列表）
  */
@@ -355,6 +361,7 @@ export interface TaskSceneItem {
   resolved_orbit_type?: "POEORB" | "RESORB" | null;
   orbit_recheck?: OrbitRecheckInfo | null;
   failure?: DownloadFailure | null;
+  dem_deliverables?: DemDeliverable[] | null;
 }
 
 export interface ApplicationTask {

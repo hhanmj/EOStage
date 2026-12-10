@@ -1411,6 +1411,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   // 模式专属扩展状态 (A3: 仅保留真实命令使用的状态)
   const [demSource, setDemSource] = useState<string>("COP30");
   const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(true);
+  const [exportSarscape, setExportSarscape] = useState<boolean>(true);
   const [orbitSourceType, setOrbitSourceType] = useState<"current" | "local">("current");
   const [localSlcPath, setLocalSlcPath] = useState<string>("");
   const [localDemPath, setLocalDemPath] = useState<string>("");
@@ -1628,6 +1629,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     demProvider: string;
     demSource: string;
     autoConvertEllipsoid: boolean;
+    exportSarscape?: boolean;
     workingAoi: Bbox;
     endDate: string;
     planMsg?: string;
@@ -1678,6 +1680,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideOutputDir?: string;
     bypassCache?: boolean;
     overrideAutoConvertEllipsoid?: boolean;
+    overrideExportSarscape?: boolean;
     explicitWaybackPeriods?: WaybackPeriodSelection[];
     frozenGeodataSnapshot?: FrozenGeodataSnapshot;
     frozenXyzSnapshot?: FrozenXyzSnapshot;
@@ -3919,6 +3922,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const overrideAutoConvertEllipsoid =
       execOpts && typeof execOpts === "object" && "overrideAutoConvertEllipsoid" in execOpts
         ? execOpts.overrideAutoConvertEllipsoid
+        : undefined;
+    const overrideExportSarscape =
+      execOpts && typeof execOpts === "object" && "overrideExportSarscape" in execOpts
+        ? execOpts.overrideExportSarscape
         : undefined;
     const explicitTargetItemId =
       execOpts && typeof execOpts === "object" && "targetItemId" in execOpts
@@ -6184,8 +6191,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             : frozenDem
               ? frozenDem.autoConvertEllipsoid
               : autoConvertEllipsoid;
+        const effectiveExportSarscape =
+          typeof overrideExportSarscape === "boolean"
+            ? overrideExportSarscape
+            : frozenDem && typeof frozenDem.exportSarscape === "boolean"
+              ? frozenDem.exportSarscape
+              : exportSarscape;
+        const effectiveAnyGisWork = effectiveAutoConvert || effectiveExportSarscape;
         const isAntimeridianDem = demAoi.west > demAoi.east;
-        if (effectiveAutoConvert || isAntimeridianDem) {
+        if (effectiveAnyGisWork || isAntimeridianDem) {
           const needed = requiredComponentsForDemConversion(
             effectiveAutoConvert ? effectiveDemSource : "WGS84_ELLIPSOID",
           );
@@ -6199,9 +6213,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFallbackAction: !isAntimeridianDem
                 ? () => {
                     setAutoConvertEllipsoid(false);
+                    setExportSarscape(false);
                     void handleTriggerSearch({
                       ...(execOpts || {}),
                       overrideAutoConvertEllipsoid: false,
+                      overrideExportSarscape: false,
                     });
                   }
                 : undefined,
@@ -6226,7 +6242,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             targetDemDir,
             effectiveDemSource,
             "auto",
-            effectiveAutoConvert,
+            effectiveAnyGisWork,
+            "auto",
+            {
+              convertToWgs84Ellipsoid: effectiveAutoConvert,
+              exportSarscape: effectiveExportSarscape,
+            },
           );
           if (!isCurrentSearch()) {
             finishSearchBusy();
@@ -6237,7 +6258,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               targetDemDir,
               effectiveDemSource,
               "auto",
-              effectiveAutoConvert,
+              effectiveAnyGisWork,
+              "auto",
+              {
+                convertToWgs84Ellipsoid: effectiveAutoConvert,
+                exportSarscape: effectiveExportSarscape,
+              },
             );
           }
           const activeDemCtx = isCurrentSearch() && isCurrentResultContext();
@@ -6268,9 +6294,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFallbackAction: !isAntimeridianDem
                 ? () => {
                     setAutoConvertEllipsoid(false);
+                    setExportSarscape(false);
                     void handleTriggerSearch({
                       ...(execOpts || {}),
                       overrideAutoConvertEllipsoid: false,
+                      overrideExportSarscape: false,
                     });
                   }
                 : undefined,
@@ -6288,7 +6316,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           demAoi.south,
           demAoi.north,
           targetDemDir,
-          effectiveDemSource
+          effectiveDemSource,
+          "auto",
+          {
+            convertToWgs84Ellipsoid: effectiveAutoConvert,
+            exportSarscape: effectiveExportSarscape,
+          },
         );
         if (!isCurrentSearch()) {
           finishSearchBusy();
@@ -6300,22 +6333,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const latSpan = Math.max(1, Math.floor(demAoi.north) - Math.floor(demAoi.south) + 1);
           const tileCount = typeof p.tile_count === "number" ? p.tile_count : lonSpan * latSpan;
           const planMsg = toolResultLine("dem", { ...(plan as Record<string, unknown>), tile_count: tileCount });
+          const resolvedSourceDatum = String(
+            p.source_vertical_datum ||
+              (effectiveDemSource.startsWith("COP") || effectiveDemSource === "FABDEM"
+                ? "EGM2008"
+                : effectiveDemSource === "NISAR_DEM" || effectiveDemSource.endsWith("_ELLIPSOIDAL")
+                  ? "WGS84_ELLIPSOID"
+                  : "EGM96"),
+          );
+          const resolvedTargetDatum =
+            typeof p.target_vertical_datum === "string" && p.target_vertical_datum.trim()
+              ? p.target_vertical_datum
+              : effectiveAutoConvert
+                ? "WGS84_ELLIPSOID"
+                : resolvedSourceDatum;
           updateWorkbenchToolOptions({
             lastDemPlanSummary: {
               ok: true,
               dataset: String(p.dataset || effectiveDemSource),
               tileCount,
-              sourceDatum: String(
-                p.source_vertical_datum ||
-                  (effectiveDemSource.startsWith("COP") || effectiveDemSource === "FABDEM"
-                    ? "EGM2008"
-                    : effectiveDemSource === "NISAR_DEM" || effectiveDemSource.endsWith("_ELLIPSOIDAL")
-                      ? "WGS84_ELLIPSOID"
-                      : "EGM96"),
-              ),
-              targetDatum: effectiveAutoConvert ? "WGS84_ELLIPSOID" : String(p.source_vertical_datum || "EGM2008"),
+              sourceDatum: resolvedSourceDatum,
+              targetDatum: resolvedTargetDatum,
+              convertToWgs84Ellipsoid: effectiveAutoConvert,
+              exportSarscape: effectiveExportSarscape,
+              plannedOutputs: Array.isArray(p.planned_outputs)
+                ? (p.planned_outputs as Array<{ role: string; path: string }>)
+                : undefined,
               rawDemPath: String(p.raw_dem_path || ""),
-              sarscapeDemPath: effectiveAutoConvert ? String(p.sarscape_ready_dem_path || "") : "",
+              ellipsoidDemPath: effectiveAutoConvert ? String(p.ellipsoid_dem_path || "") : "",
+              sarscapeDemPath: effectiveExportSarscape ? String(p.sarscape_ready_dem_path || "") : "",
               outputDir: targetDemDir,
             },
           });
@@ -6340,6 +6386,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     demProvider: "standard",
                     demSource: effectiveDemSource,
                     autoConvertEllipsoid: effectiveAutoConvert,
+                    exportSarscape: effectiveExportSarscape,
                     workingAoi: { ...demAoi },
                     endDate: effectiveEndDate || "",
                     planMsg,
@@ -6347,6 +6394,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   dem_provider: "standard",
                   dem_source: effectiveDemSource,
                   auto_convert_ellipsoid: effectiveAutoConvert,
+                  export_sarscape: effectiveExportSarscape,
                   plan_msg: planMsg,
                   dataset_label: `${effectiveDemSource} DEM (${tileCount} 块)`,
                   resource_id: effectiveResourceId,
@@ -6371,7 +6419,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               targetDemDir,
               effectiveDemSource,
               "auto",
-              effectiveAutoConvert
+              effectiveAnyGisWork,
+              "auto",
+              {
+                convertToWgs84Ellipsoid: effectiveAutoConvert,
+                exportSarscape: effectiveExportSarscape,
+              },
             );
             if (!isCurrentSearch()) {
               finishSearchBusy();
@@ -6382,7 +6435,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 targetDemDir,
                 effectiveDemSource,
                 "auto",
-                effectiveAutoConvert
+                effectiveAnyGisWork,
+                "auto",
+                {
+                  convertToWgs84Ellipsoid: effectiveAutoConvert,
+                  exportSarscape: effectiveExportSarscape,
+                },
               );
             }
             if (startRes && startRes.ok) {
@@ -6405,9 +6463,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   onFallbackAction: !isAntimeridianDem
                     ? () => {
                         setAutoConvertEllipsoid(false);
+                        setExportSarscape(false);
                         void handleTriggerSearch({
                           ...(execOpts || {}),
                           overrideAutoConvertEllipsoid: false,
+                          overrideExportSarscape: false,
                         });
                       }
                     : undefined,
@@ -6807,6 +6867,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDrafts,
     demSource,
     autoConvertEllipsoid,
+    exportSarscape,
     orbitSourceType,
     localSlcPath,
     localDemPath,
@@ -7011,7 +7072,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       bbox: Bbox,
       outputDir: string,
       onPostCreated?: () => void | Promise<void>,
+      demOptions?: {
+        convertToWgs84Ellipsoid?: boolean;
+        exportSarscape?: boolean;
+      },
     ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
+      const wantWgs84 = demOptions?.convertToWgs84Ellipsoid ?? true;
+      const wantSarscape = demOptions?.exportSarscape ?? true;
       const handleCop30Outcome = async (res: {
         ok: boolean;
         prompted?: boolean;
@@ -7030,7 +7097,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
       const promptForMissing = (
         missing: RequiredRuntimeComponentId[],
-        startCop30Fn: (convert: boolean) => Promise<{ ok: boolean; prompted?: boolean; error?: string }>,
+        startCop30Fn: (opts: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean }) => Promise<{ ok: boolean; prompted?: boolean; error?: string }>,
       ) => {
         setRuntimeComponentPrompt({
           open: true,
@@ -7038,18 +7105,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           reason: "dem_download_convert",
           fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
           onFallbackAction: () => {
-            void startCop30Fn(false).then(handleCop30Outcome);
+            void startCop30Fn({ convertToWgs84Ellipsoid: false, exportSarscape: false }).then(handleCop30Outcome);
           },
           onInstalledContinue: async () => {
-            const res = await startCop30Fn(true);
+            const res = await startCop30Fn({ convertToWgs84Ellipsoid: wantWgs84, exportSarscape: wantSarscape });
             await handleCop30Outcome(res);
           },
         });
       };
 
       const startCop30 = async (
-        convert: boolean,
+        opts: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
       ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
+        const anyGisWork = opts.convertToWgs84Ellipsoid || opts.exportSarscape;
         try {
           const res = await startDemDownloadBbox(
             bbox.west,
@@ -7059,7 +7127,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             outputDir,
             "COP30",
             "auto",
-            convert,
+            anyGisWork,
+            "auto",
+            opts,
           );
           if (res && res.ok) {
             return { ok: true };
@@ -7080,22 +7150,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
       };
 
-      const ready = await ensureRuntimeComponentsReady(
-        ["native-gis-runtime", "vertical-grid-egm2008"],
-        "dem_download_convert",
-        {
-          fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
-          onFallbackAction: () => {
-            void startCop30(false).then(handleCop30Outcome);
+      if (wantWgs84 || wantSarscape) {
+        const needed = requiredComponentsForDemConversion(
+          wantWgs84 ? "COP30" : "WGS84_ELLIPSOID",
+        );
+        const ready = await ensureRuntimeComponentsReady(
+          needed,
+          "dem_download_convert",
+          {
+            fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
+            onFallbackAction: () => {
+              void startCop30({ convertToWgs84Ellipsoid: false, exportSarscape: false }).then(handleCop30Outcome);
+            },
+            onInstalledContinue: async () => {
+              const res = await startCop30({ convertToWgs84Ellipsoid: wantWgs84, exportSarscape: wantSarscape });
+              await handleCop30Outcome(res);
+            },
           },
-          onInstalledContinue: async () => {
-            const res = await startCop30(true);
-            await handleCop30Outcome(res);
-          },
-        },
-      );
-      if (!ready) return { ok: false, prompted: true };
-      return startCop30(true);
+        );
+        if (!ready) return { ok: false, prompted: true };
+      }
+      return startCop30({ convertToWgs84Ellipsoid: wantWgs84, exportSarscape: wantSarscape });
     },
     [ensureRuntimeComponentsReady, taskOverviewSource, translate],
   );
@@ -12423,6 +12498,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               }}
               autoConvertEllipsoid={autoConvertEllipsoid}
               onToggleAutoConvertEllipsoid={() => setAutoConvertEllipsoid(!autoConvertEllipsoid)}
+              exportSarscape={exportSarscape}
+              onToggleExportSarscape={() => setExportSarscape(!exportSarscape)}
               orbitSourceType={orbitSourceType}
               onOrbitSourceTypeChange={setOrbitSourceType}
               localSlcPath={localSlcPath}
@@ -12902,7 +12979,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             setSettingsCategory("auth");
             navigate("settings");
           }}
-          onConfirmSarCompanions={async ({ includeDem, outputDir }) => {
+          onConfirmSarCompanions={async ({ includeDem, demConvertToWgs84Ellipsoid, demExportSarscape, outputDir }) => {
             const targetResId =
               downloadConfirmationDraft?.frozenResourceId || activeResourceIdRef.current;
             setSavedCompanionDemPreference(targetResId, includeDem);
@@ -12924,12 +13001,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               allKnownScenes
             );
             if (demBbox) {
-              await runCompanionCop30DemWithPrompt(demBbox, outputDir, () => {
-                setTaskOutcomeNotice({
-                  tone: "neutral",
-                  text: "已同步创建 30m 参考 DEM 下载任务",
-                });
-              });
+              await runCompanionCop30DemWithPrompt(
+                demBbox,
+                outputDir,
+                () => {
+                  setTaskOutcomeNotice({
+                    tone: "neutral",
+                    text: "已同步创建 30m 参考 DEM 下载任务",
+                  });
+                },
+                {
+                  convertToWgs84Ellipsoid: demConvertToWgs84Ellipsoid ?? true,
+                  exportSarscape: demExportSarscape ?? true,
+                },
+              );
               void taskOverviewSource.refreshNow().catch(() => {});
             }
           }}
@@ -13038,6 +13123,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     overrideAutoConvertEllipsoid:
                       typeof frozen?.auto_convert_ellipsoid === "boolean"
                         ? frozen.auto_convert_ellipsoid
+                        : undefined,
+                    overrideExportSarscape:
+                      typeof frozen?.export_sarscape === "boolean"
+                        ? frozen.export_sarscape
                         : undefined,
                     frozenDemSnapshot:
                       dedicatedAction === "dem_download"
