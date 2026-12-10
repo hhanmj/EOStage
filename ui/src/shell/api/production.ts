@@ -357,6 +357,7 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
   return {
     task_id: summary.task_id,
     revision: summary.revision,
+    ...(batchId ? { batch_id: batchId } : {}),
     category: isDem ? "dem_convert" : "scene_download",
     name: title,
     provider: subtitle,

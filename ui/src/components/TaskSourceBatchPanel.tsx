@@ -27,7 +27,7 @@ import {
 import { getPendingReacquireRecord, isStorageCorrupted as isReacquireStorageCorrupted,
   reacquireGateVersion, subscribeReacquireGate } from "@/lib/reacquireRequestGate";
 import { TaskSourceBatchResults } from "@/components/TaskSourceBatchResults";
-import { extractSnapshotItemQuicklookUrl } from "@/components/desktop/taskDetailLogic";
+import { hasPreviewableQuicklook } from "@/components/desktop/taskDetailLogic";
 import { SourceMutationStatusNotice } from "@/components/SourceMutationStatusNotice";
 import { NisarArchivedRecoveryConfirmation } from "@/components/NisarArchivedRecoveryConfirmation";
 import { useSourceMutationStatus } from "@/lib/useSourceMutationStatus";
@@ -255,9 +255,16 @@ export function TaskSourceBatchPanel({
   const isBurst = dataset === "SLC-BURST";
   const isNisar = checkIsNisar(taskType, datasetLabel, sourcePage);
   const action = taskHistoricalAction(sourcePage?.task_status ?? taskStatus);
+  const normalizedTaskType = taskType?.trim().toLowerCase() ?? null;
+  const isSupportedSentinel1TaskType =
+    normalizedTaskType === null ||
+    normalizedTaskType === "sentinel1_slc" ||
+    normalizedTaskType === "sentinel1_grd" ||
+    normalizedTaskType === "sentinel1_raw" ||
+    normalizedTaskType === "sentinel1_ocn";
   // The overview supplies a raw provider ID and task type. Unknown or
   // explicitly derived task kinds must not enter the generic task path.
-  const isSupported = taskCategory === "scene_download" && taskType === null
+  const isSupported = taskCategory === "scene_download" && isSupportedSentinel1TaskType
     && sourceProviderId === "asf.catalog" && (dataset === "SENTINEL-1" || isBurst)
     && Boolean(sourcePage) && sourcePage?.task_id === taskId
     && sourcePage.items.every((entry) => entry.item.provider_id === "asf.catalog"
@@ -826,7 +833,7 @@ export function TaskSourceBatchPanel({
             void loadSourcePage(pageIndex, historical.pageSize);
           }}
           onSubmit={(itemIds) => void submitHistoricalSelection(itemIds)}
-          canPreviewItem={(item) => extractSnapshotItemQuicklookUrl(item) !== null}
+          canPreviewItem={(item) => hasPreviewableQuicklook(item)}
           onPreview={(item) => {
             if (sourcePage) {
               setHistoricalPreview({

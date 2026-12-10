@@ -9,9 +9,13 @@ import type { ApplicationTask } from "../../shell/api/types";
 import { DesktopTitlebar } from "./DesktopTitlebar";
 import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
 import { DownloadTaskRow } from "./DownloadTaskRow";
+import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
+import { registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
+import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
 import {
   classifyDetailTaskKind,
   extractSnapshotItemQuicklookUrl,
+  hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
 } from "./taskDetailLogic";
 
@@ -338,5 +342,303 @@ test("taskDetailLogic classifies types, source-batch support, and genuine quickl
       payload: {},
     }),
     "https://example.com/ql.png",
+  );
+});
+
+test("Major-1: Sentinel-1 sentinel1_slc/grd tasks are supported in TaskSourceBatchPanel without false unknownTypeSafetyRejected", async () => {
+  const sarSlc = makeParentSarTask({ task_type: "sentinel1_slc" });
+  const sarGrd = makeParentSarTask({ task_id: "sar-grd-1", task_type: "sentinel1_grd" });
+  const nisar = makeParentSarTask({ task_id: "nisar-1", dataset: "NISAR_L2", task_type: "nisar_subset" });
+
+  assert.equal(hasSupportedCatalogSourceBatch(sarSlc), true);
+  assert.equal(hasSupportedCatalogSourceBatch(sarGrd), true);
+  assert.equal(hasSupportedCatalogSourceBatch(nisar), false);
+
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskSourceBatchPage: async () => ({
+        ok: true,
+        page: {
+          task_id: "sar-slc-panel",
+          source_batch_id: "batch-1",
+          task_revision: 1,
+          task_status: "completed",
+          page_index: 0,
+          page_size: 24,
+          total_count: 1,
+          items: [
+            {
+              ordinal: 0,
+              belongs_to_task: true,
+              task_status: "completed",
+              checked: true,
+              bytes_completed: 100,
+              total_bytes: 100,
+              bytes_per_second: 0,
+              failure: null,
+              item: {
+                item_id: "s1-item-1",
+                provider_id: "asf.catalog",
+                display_name: "S1A_IW_SLC_1",
+                acquisition_datetime: "2026-12-01T00:00:00Z",
+                footprint_geojson: null,
+                metadata: { dataset: "SENTINEL-1" },
+                payload: {},
+              },
+            },
+          ],
+        },
+      }),
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <TaskSourceBatchPanel
+        taskId="sar-slc-panel"
+        taskTitle="Sentinel-1 SLC"
+        taskStatus="completed"
+        taskCategory="scene_download"
+        datasetLabel="SENTINEL-1"
+        sourceProviderId="asf.catalog"
+        taskType="sentinel1_slc"
+        newTaskPolicyReady={true}
+        newTaskConcurrency={2}
+        newTaskDownloadLayout="direct"
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByText("S1A_IW_SLC_1") !== null);
+  });
+  assert.ok(!view.container.textContent?.includes("任务类型未知或不可靠"));
+});
+
+test("Major-2: Completed parent SAR + queued companion POEORB stays grouped in queue (3 rows, no filter blackhole)", () => {
+  const sarCompleted = makeParentSarTask({ status: "completed", task_type: "sentinel1_slc" });
+  const orbitQueued = makeCompanionOrbitTask({ status: "queued", source_task_id: "sar-parent-1" });
+  const gacos = makeGacosTask();
+  const dem = makeDemTask();
+
+  const drawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[sarCompleted, orbitQueued, gacos, dem]}
+      />
+    </I18nProvider>,
+  );
+
+  // Header shows 3 grouped tasks, queue has 1 (the SAR+POEORB group), history has 2 (GACOS + DEM)
+  assert.ok(drawer.getByText("3 项") !== null);
+  assert.ok(drawer.getByText("执行队列") !== null);
+  assert.equal(drawer.container.querySelectorAll('[data-task-id]').length, 3);
+
+  // Clicking "进行中" + "Sentinel-1 SLC" still shows the grouped row (no 0-row blackhole)
+  fireEvent.click(drawer.getByTestId("download-status-filter-active"));
+  fireEvent.click(drawer.getByRole("button", { name: /Sentinel-1 SLC/ }));
+  assert.equal(drawer.container.querySelectorAll('[data-task-id]').length, 1);
+  assert.ok(drawer.container.querySelector('[data-task-id="sar-parent-1"]') !== null);
+});
+
+test("Major-3: gacos.local-result and gacos.manual-result classify as local tasks, and sentinel1.orbit classifies as orbit", async () => {
+  const gacosManual = makeParentSarTask({
+    task_id: "gacos-result-1",
+    source_provider_id: "gacos.manual-result",
+    provider: "GACOS",
+    dataset: "GACOS",
+    output_dir: "E:/EOStage/gacos-result-1",
+    status: "paused",
+  });
+  const gacosLocal = makeParentSarTask({
+    task_id: "gacos-import-1",
+    source_provider_id: "gacos.local-result",
+    provider: "GACOS",
+    dataset: "GACOS",
+  });
+  const formalOrbit = makeParentSarTask({
+    task_id: "task-123-orbit",
+    source_provider_id: "sentinel1.orbit",
+    dataset: "SENTINEL-1",
+    auxiliary_kind: null,
+  });
+
+  assert.equal(classifyDetailTaskKind(gacosManual), "imagery");
+  assert.equal(classifyDetailTaskKind(gacosLocal), "imagery");
+  assert.equal(classifyDetailTaskKind(formalOrbit), "orbit");
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[gacosManual]}
+        focusTaskRequest={{ taskId: gacosManual.task_id, nonce: 1 }}
+        onOpenFolder={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("detail-section-imagery") !== null);
+  });
+  assert.ok(view.queryByTestId("gacos-email-delivery-card") === null);
+  assert.ok(view.container.textContent?.includes("E:/EOStage/gacos-result-1"));
+});
+
+test("Major-4: GACOS detail reads payload.output_format/dates and avoids false green badge when rejected", async () => {
+  const gacos = makeGacosTask();
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async () => ({
+        ok: true,
+        page: {
+          task_id: gacos.task_id,
+          revision: gacos.revision,
+          page_index: 0,
+          page_size: 100,
+          total_count: 1,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "paused",
+              bytes_completed: 0,
+              total_bytes: null,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "gacos-item-1",
+                provider_id: "gacos.webform",
+                display_name: "GACOS 请求 1",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {},
+                payload: {
+                  output_format: "binary",
+                  dates: ["2026-11-01", "2026-11-13"],
+                  hour: 6,
+                  minute: 0,
+                },
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+      gacosRequestStatus: async () => ({
+        ok: true,
+        task_id: gacos.task_id,
+        task_status: "paused",
+        submitted_count: 0,
+        application_completed: false,
+        manual_action_required: false,
+        automatic_retry_allowed: false,
+        message: "申请被明确拒绝",
+        request_groups: [
+          {
+            item_id: "gacos-item-1",
+            dates: ["2026-11-01", "2026-11-13"],
+            hour: 6,
+            minute: 0,
+            bbox: [103.5, 30.2, 104.5, 31.2],
+          },
+        ],
+        records: [
+          {
+            attempt_id: "att-1",
+            task_id: gacos.task_id,
+            item_id: "gacos-item-1",
+            attempt_number: 0,
+            state: "rejected",
+            reason_code: "HTTP_500",
+            http_status: 500,
+            automatic_retry_allowed: false,
+            created_at: "2026-12-01T08:00:05Z",
+            updated_at: "2026-12-01T08:00:06Z",
+          },
+        ],
+      }),
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[gacos]}
+        focusTaskRequest={{ taskId: gacos.task_id, nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByText("Binary (.ztd)") !== null);
+  });
+  assert.ok(view.getByText("06:00 UTC") !== null);
+  assert.ok(view.getByText("2026-11-01") !== null);
+  assert.ok(view.queryByTestId("gacos-submitted-badge") === null);
+  assert.ok(view.getByTestId("gacos-rejected-badge") !== null);
+  assert.ok(view.container.textContent?.includes("申请被明确拒绝"));
+});
+
+test("Major-5: hasPreviewableQuicklook supports NISAR routes[].locator, CDSE S2, and Landsat browse_available", () => {
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "asf.nisar",
+      metadata: {
+        assets: [
+          {
+            role: "browse",
+            routes: [{ scheme: "https", locator: "https://datapool.asf.alaska.edu/BROWSE/NISAR/ql.png" }],
+          },
+        ],
+      },
+      payload: {},
+    }),
+    true,
+  );
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "cdse.sentinel-2",
+      metadata: { dataset: "SENTINEL-2" },
+      payload: {},
+    }),
+    true,
+  );
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "usgs.landsat",
+      metadata: { properties: { browse_available: true } },
+      payload: {},
+    }),
+    true,
+  );
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "asf.catalog",
+      metadata: {},
+      payload: {},
+    }),
+    false,
   );
 });

@@ -163,6 +163,11 @@ export const downloads: Messages["downloads"] = {
     eventLogTitle: "実行イベントログ ({count})",
     eventLogEmpty: "実行イベントの記録はありません",
     loadingDetails: "タスク明細を読み込み中…",
+    gacosRejected: "申請が拒否されました",
+    gacosUncertain: "申請状態要確認",
+    gacosPending: "送信待ち",
+    showingFirstNOfTotal: "最初の {shown} 件を表示（全 {total} 件）",
+    previewRequiresDesktop: "このプレビューはデスクトッププロキシ経由で読み込みます。",
   },
   row: {
     failed: "失敗",

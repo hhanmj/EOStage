@@ -31,7 +31,6 @@ import type {
   UnifiedTaskItemAction,
 } from "@/shell/api/types";
 import {
-  partitionTasks,
   getAvailableTaskActions,
   isGacosWebformTask,
   isTaskFallbackEligible,
@@ -55,12 +54,15 @@ import {
   type TaskEventProjection,
 } from "@/lib/bridge";
 import { MAX_UI_TASK_PAGE_SIZE } from "@/lib/coreRestoreProjection";
+import { isReviewedPublicPreviewUrl } from "@/lib/catalogPreview";
+import { FrozenProductPreview } from "@/components/FrozenProductPreview";
 import {
   classifyDetailTaskKind,
   extractPathBasename,
   extractSnapshotItemQuicklookUrl,
   formatTaskBbox,
   formatTaskDuration,
+  hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
 } from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
@@ -101,6 +103,7 @@ import {
   effectiveGroupStatus,
   groupOrbitCompanionTasks,
   isOrbitCompanion,
+  type OrbitTaskGroup,
 } from "@/shell/api/orbitChildRows";
 import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
@@ -498,10 +501,22 @@ export function DesktopDownloadDrawer({
     }
   }, [open, allTasks, openFallback]);
 
-  // 纯函数分区：队列 vs 历史
+  // 先按伴随精轨归组，再按组代表状态分区为队列 vs 历史（与顶栏、筛选栏计数严格一致）
+  const groupedAllTasks = useMemo(() => groupOrbitCompanionTasks(allTasks), [allTasks]);
+
   const { queue, history } = useMemo(() => {
-    return partitionTasks(allTasks);
-  }, [allTasks]);
+    const queueGroups: OrbitTaskGroup[] = [];
+    const historyGroups: OrbitTaskGroup[] = [];
+    for (const group of groupedAllTasks) {
+      const groupStatus = effectiveGroupStatus(group);
+      if (isTaskHistoryRow({ ...group.task, status: groupStatus })) {
+        historyGroups.push(group);
+      } else {
+        queueGroups.push(group);
+      }
+    }
+    return { queue: queueGroups, history: historyGroups };
+  }, [groupedAllTasks]);
 
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<DownloadStatusFilter>("all");
@@ -613,11 +628,9 @@ export function DesktopDownloadDrawer({
     };
   }, [open, failedTaskIdsKey]);
 
-  const groupedAllTasks = useMemo(() => groupOrbitCompanionTasks(allTasks), [allTasks]);
-
   const filterAndSortTaskGroups = useCallback(
-    (source: ApplicationTask[]) => {
-      const grouped = groupOrbitCompanionTasks(source).filter(
+    (source: OrbitTaskGroup[]) => {
+      const grouped = source.filter(
         (group) =>
           (typeFilter === "all" || taskDataTypeKey(group.task) === typeFilter) &&
           taskMatchesStatusFilter(effectiveGroupStatus(group), statusFilter)
@@ -873,7 +886,14 @@ export function DesktopDownloadDrawer({
   const handleConfirmClearHistory = async () => {
     try {
       await clearTaskHistory();
-      if (selectedTaskDetail && history.some((t) => t.task_id === selectedTaskDetail.task_id)) {
+      if (
+        selectedTaskDetail &&
+        history.some(
+          (g) =>
+            g.task.task_id === selectedTaskDetail.task_id ||
+            g.companions.some((c) => c.task_id === selectedTaskDetail.task_id)
+        )
+      ) {
         setSelectedTaskDetail(null);
       }
       await reloadTasks();
@@ -1913,13 +1933,26 @@ export function TaskDetailView({
   const [pageLoading, setPageLoading] = useState(false);
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
   const [gacosStatus, setGacosStatus] = useState<Extract<DesktopGacosSubmissionResult, { ok: true }> | null>(null);
-  const [previewItem, setPreviewItem] = useState<{ title: string; url: string } | null>(null);
+  const [previewItem, setPreviewItem] = useState<{ itemId: string; title: string; url: string | null } | null>(null);
 
   const detailKind = useMemo(() => classifyDetailTaskKind(task), [task]);
   const isGacos = detailKind === "gacos";
+  const gacosLatestRecord = gacosStatus?.records?.[gacosStatus.records.length - 1] ?? null;
+  const gacosExplicitlyRejected = Boolean(
+    gacosStatus &&
+      !gacosStatus.application_completed &&
+      (gacosLatestRecord?.state === "rejected" || gacosStatus.task_status === "failed")
+  );
+  const gacosUncertain = Boolean(
+    gacosStatus &&
+      !gacosStatus.application_completed &&
+      !gacosExplicitlyRejected
+  );
   const isGacosSubmitted =
     isGacos &&
-    (task.status === "paused" || task.status === "queued" || task.status === "completed");
+    (gacosStatus
+      ? gacosStatus.application_completed === true
+      : task.status === "paused" || task.status === "queued" || task.status === "completed");
   const supportsSourceBatch = useMemo(() => hasSupportedCatalogSourceBatch(task), [task]);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
@@ -1999,10 +2032,15 @@ export function TaskDetailView({
         // Ignore unavailable event page.
       }
 
-      if (detailKind === "gacos" && isTauriDesktopHost()) {
+      if (detailKind === "gacos") {
         try {
-          const statusRes = await getGacosRequestStatus(task.task_id);
-          if (!cancelled && statusRes.ok) {
+          const bridgeApp = getOptionalApplicationBridge();
+          const statusRes = bridgeApp?.gacosRequestStatus
+            ? await bridgeApp.gacosRequestStatus(task.task_id)
+            : isTauriDesktopHost()
+              ? await getGacosRequestStatus(task.task_id)
+              : null;
+          if (!cancelled && statusRes && statusRes.ok) {
             setGacosStatus(statusRes as Extract<DesktopGacosSubmissionResult, { ok: true }>);
           }
         } catch {
@@ -2038,8 +2076,26 @@ export function TaskDetailView({
   };
 
   const pageItems = taskPage?.items ?? [];
+  const totalItemCount = taskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
+  const isPageTruncated = Boolean(taskPage && taskPage.total_count > pageItems.length);
+
   const itemCounts = useMemo(() => {
-    if (pageItems.length > 0) {
+    if (isGacos) {
+      if (gacosStatus) {
+        const total = Math.max(gacosStatus.request_groups.length, totalItemCount);
+        const completed = gacosStatus.submitted_count;
+        const failed = gacosStatus.records.filter((r) => r.state === "rejected").length;
+        return { completed, failed, skipped: 0, total };
+      }
+      const total = totalItemCount;
+      return {
+        completed: isGacosSubmitted ? total : (task.completed_items_count ?? 0),
+        failed: task.failed_items_count ?? 0,
+        skipped: 0,
+        total,
+      };
+    }
+    if (pageItems.length > 0 && !isPageTruncated) {
       let completed = 0;
       let failed = 0;
       let skipped = 0;
@@ -2052,14 +2108,13 @@ export function TaskDetailView({
         completed,
         failed,
         skipped,
-        total: taskPage?.total_count ?? pageItems.length,
+        total: totalItemCount,
       };
     }
-    const total = task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? 0;
-    const completed = task.completed_items_count ?? (task.status === "completed" ? total : 0);
+    const completed = task.completed_items_count ?? (task.status === "completed" ? totalItemCount : 0);
     const failed = task.failed_items_count ?? 0;
-    return { completed, failed, skipped: 0, total };
-  }, [pageItems, taskPage?.total_count, task]);
+    return { completed, failed, skipped: 0, total: totalItemCount };
+  }, [isGacos, gacosStatus, isGacosSubmitted, pageItems, isPageTruncated, totalItemCount, task]);
 
   const totalDeliveredBytes = useMemo(() => {
     if (task.bytes_reported !== false && task.done_bytes > 0) {
@@ -2113,26 +2168,91 @@ export function TaskDetailView({
     const utcFromGroup =
       firstGroup && typeof firstGroup.hour === "number" && typeof firstGroup.minute === "number"
         ? `${String(firstGroup.hour).padStart(2, "0")}:${String(firstGroup.minute).padStart(2, "0")} UTC`
-        : null;
+        : typeof payload.hour === "number" && typeof payload.minute === "number"
+          ? `${String(payload.hour).padStart(2, "0")}:${String(payload.minute).padStart(2, "0")} UTC`
+          : null;
     const utcRaw = utcFromGroup ?? (typeof meta.utc === "string" ? meta.utc : typeof payload.utc === "string" ? payload.utc : null);
+    const rawOutputFormat =
+      typeof payload.output_format === "string"
+        ? payload.output_format
+        : typeof meta.format === "string"
+          ? meta.format
+          : typeof payload.format === "string"
+            ? payload.format
+            : typeof meta.product_format === "string"
+              ? meta.product_format
+              : firstItem || gacosStatus
+                ? "GeoTIFF"
+                : null;
     const formatRaw =
-      typeof meta.format === "string"
-        ? meta.format
-        : typeof payload.format === "string"
-          ? payload.format
-          : typeof meta.product_format === "string"
-            ? meta.product_format
-            : null;
-    const datesFromGroups = (gacosStatus?.request_groups ?? []).flatMap((g) => g.dates);
-    const datesFromItems = pageItems.map((entry) => entry.item.display_name).filter(Boolean);
+      rawOutputFormat === "binary"
+        ? "Binary (.ztd)"
+        : rawOutputFormat === "geotiff"
+          ? "GeoTIFF"
+          : rawOutputFormat;
+    const groups = gacosStatus?.request_groups ?? [];
+    const payloadDates = pageItems.flatMap((entry) => {
+      const p = (entry.item.payload ?? {}) as Record<string, unknown>;
+      return Array.isArray(p.dates)
+        ? p.dates.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        : [];
+    });
     const dates: string[] =
-      datesFromGroups.length > 0
-        ? datesFromGroups
-        : datesFromItems.length > 0
-          ? datesFromItems
-          : task.scene_ids ?? [];
-    return { utc: utcRaw, format: formatRaw, dates };
+      groups.length > 0
+        ? Array.from(new Set(groups.flatMap((g) => g.dates)))
+        : payloadDates.length > 0
+          ? Array.from(new Set(payloadDates))
+          : (task.scene_ids ?? []).filter((id) => !/^GACOS\s*请求\s*\d+$/i.test(id));
+    return { utc: utcRaw, format: formatRaw, dates, groups };
   }, [pageItems, gacosStatus, task.scene_ids]);
+
+  const localizedItemStatus = (rawStatus: string): string => {
+    switch (rawStatus.trim().toLowerCase()) {
+      case "completed":
+      case "succeeded":
+        return t("downloads.status.completed");
+      case "active":
+      case "running":
+      case "downloading":
+        return t("downloads.status.downloading");
+      case "paused":
+        return t("downloads.status.paused");
+      case "failed":
+      case "error":
+        return t("downloads.status.failed");
+      case "queued":
+      case "waiting":
+      case "pending":
+        return t("downloads.status.queued");
+      case "cancelled":
+        return t("downloads.status.cancelled");
+      case "interrupted":
+        return t("downloads.status.interrupted");
+      default:
+        return rawStatus;
+    }
+  };
+
+  const localizedEventKind = (kind: string): string => {
+    switch (kind) {
+      case "started":
+      case "resumed":
+      case "running":
+        return t("downloads.status.downloading");
+      case "paused":
+        return t("downloads.status.paused");
+      case "completed":
+        return t("downloads.status.completed");
+      case "failed":
+        return t("downloads.status.failed");
+      case "cancelled":
+        return t("downloads.status.cancelled");
+      case "queued":
+        return t("downloads.status.queued");
+      default:
+        return kind;
+    }
+  };
 
   return (
     <div className="space-y-4" data-testid="task-detail-view" data-detail-kind={detailKind}>
@@ -2149,13 +2269,31 @@ export function TaskDetailView({
         ) : (
           <div />
         )}
-        {isGacosSubmitted ? (
-          <span
-            data-testid="gacos-submitted-badge"
-            className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-success-bg px-2 text-xs font-semibold text-sp-success-text"
-          >
-            {t("shell.titlebar.taskStatus.gacosSubmitted")}
-          </span>
+        {isGacos ? (
+          gacosExplicitlyRejected ? (
+            <span
+              data-testid="gacos-rejected-badge"
+              className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-danger-bg px-2 text-xs font-semibold text-sp-danger-text"
+            >
+              {t("downloads.detail.gacosRejected")}
+            </span>
+          ) : gacosUncertain ? (
+            <span
+              data-testid="gacos-uncertain-badge"
+              className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-warning-bg px-2 text-xs font-semibold text-sp-warning-text"
+            >
+              {t("downloads.detail.gacosUncertain")}
+            </span>
+          ) : isGacosSubmitted ? (
+            <span
+              data-testid="gacos-submitted-badge"
+              className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-success-bg px-2 text-xs font-semibold text-sp-success-text"
+            >
+              {t("shell.titlebar.taskStatus.gacosSubmitted")}
+            </span>
+          ) : (
+            <StatusBadge status={task.status} category={task.category} />
+          )
         ) : (
           <StatusBadge status={task.status} category={task.category} />
         )}
@@ -2269,10 +2407,23 @@ export function TaskDetailView({
             data-testid="gacos-email-delivery-card"
             className="pt-2 border-t border-sp-divider space-y-1"
           >
-            <div className="text-xs font-semibold text-sp-text">{t("downloads.detail.emailDeliveryTitle")}</div>
-            <p className="text-xs text-sp-text-secondary leading-relaxed">
-              {t("downloads.detail.emailDeliveryDesc")}
-            </p>
+            {gacosExplicitlyRejected || gacosUncertain ? (
+              <>
+                <div className={cn("text-xs font-semibold", gacosExplicitlyRejected ? "text-sp-danger-text" : "text-sp-warning-text")}>
+                  {gacosExplicitlyRejected ? t("downloads.detail.gacosRejected") : t("downloads.detail.gacosUncertain")}
+                </div>
+                <p className="text-xs text-sp-text-secondary leading-relaxed">
+                  {gacosStatus?.message || gacosLatestRecord?.reason_code || ""}
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="text-xs font-semibold text-sp-text">{t("downloads.detail.emailDeliveryTitle")}</div>
+                <p className="text-xs text-sp-text-secondary leading-relaxed">
+                  {t("downloads.detail.emailDeliveryDesc")}
+                </p>
+              </>
+            )}
           </div>
         ) : (
           outputDir !== null && (
@@ -2449,7 +2600,28 @@ export function TaskDetailView({
               )}
             </div>
           )}
-          {gacosMeta.dates.length > 0 && (
+          {gacosMeta.groups.length > 1 ? (
+            <div className="space-y-2">
+              {gacosMeta.groups.map((group) => (
+                <div key={group.item_id} className="rounded-sp-sm border border-sp-line bg-sp-canvas p-2 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sp-text-muted font-mono">
+                    <span>{String(group.hour).padStart(2, "0")}:{String(group.minute).padStart(2, "0")} UTC</span>
+                    <span>{formatTaskBbox(group.bbox)}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {group.dates.map((d, idx) => (
+                      <span
+                        key={`${group.item_id}-${d}-${idx}`}
+                        className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono text-xs text-sp-text-secondary"
+                      >
+                        {d}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : gacosMeta.dates.length > 0 && (
             <div>
               <div className="text-xs text-sp-text-muted mb-2">
                 {t("downloads.detail.gacosDates", { count: gacosMeta.dates.length })}
@@ -2472,18 +2644,31 @@ export function TaskDetailView({
                 {t("downloads.detail.gacosAttempts", { count: gacosStatus.records.length })}
               </div>
               <div className="space-y-2">
-                {gacosStatus.records.map((rec) => (
-                  <div
-                    key={rec.attempt_id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
-                  >
-                    <span className="font-mono text-sp-text">#{rec.attempt_number + 1} · {rec.state}</span>
-                    <span className="font-mono text-sp-text-muted tabular-nums">
-                      {rec.http_status ? `HTTP ${rec.http_status} · ` : ""}
-                      {formatTaskTimestamp(rec.updated_at) ?? rec.updated_at}
-                    </span>
-                  </div>
-                ))}
+                {gacosStatus.records.map((rec) => {
+                  const stateLabel =
+                    rec.state === "submitted"
+                      ? t("shell.titlebar.taskStatus.gacosSubmitted")
+                      : rec.state === "rejected"
+                        ? t("downloads.detail.gacosRejected")
+                        : rec.state === "submission_uncertain" || rec.state === "manual_verification_required"
+                          ? t("downloads.detail.gacosUncertain")
+                          : t("downloads.detail.gacosPending");
+                  return (
+                    <div
+                      key={rec.attempt_id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
+                    >
+                      <span className="font-mono text-sp-text">
+                        #{rec.attempt_number + 1} · {stateLabel}
+                        {rec.reason_code ? ` (${rec.reason_code})` : ""}
+                      </span>
+                      <span className="font-mono text-sp-text-muted tabular-nums">
+                        {rec.http_status ? `HTTP ${rec.http_status} · ` : ""}
+                        {formatTaskTimestamp(rec.updated_at) ?? rec.updated_at}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -2498,9 +2683,14 @@ export function TaskDetailView({
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs font-semibold text-sp-text">
               {t("downloads.detail.orbitSectionTitle", {
-                count: pageItems.length || task.scene_items?.length || task.scene_ids?.length || task.items_count || 0,
+                count: totalItemCount,
               })}
             </div>
+            {isPageTruncated && (
+              <span className="text-xs text-sp-text-muted">
+                {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
+              </span>
+            )}
           </div>
           {(parentTask || task.source_task_id) && (
             <div className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs">
@@ -2541,7 +2731,7 @@ export function TaskDetailView({
                             {orbitType}
                           </span>
                         )}
-                        <span className="text-sp-text-muted">{entry.status}</span>
+                        <span className="text-sp-text-muted">{localizedItemStatus(entry.status)}</span>
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
@@ -2586,7 +2776,7 @@ export function TaskDetailView({
                 <div key={row.key} className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1">
                   <div className="flex items-center justify-between gap-2 min-w-0">
                     <span className="font-mono font-semibold text-sp-text truncate">{row.name}</span>
-                    <span className="text-sp-text-muted shrink-0">{row.status}</span>
+                    <span className="text-sp-text-muted shrink-0">{localizedItemStatus(row.status)}</span>
                   </div>
                   <div className="flex items-center justify-between gap-2 text-sp-text-muted">
                     <span className="truncate font-mono">{row.scene}</span>
@@ -2611,13 +2801,20 @@ export function TaskDetailView({
           data-testid="detail-section-dem"
           className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
         >
-          <div className="text-xs font-semibold text-sp-text">
-            {t("downloads.detail.demSectionTitle", { count: pageItems.length || task.scene_ids?.length || 0 })}
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-sp-text">
+              {t("downloads.detail.demSectionTitle", { count: totalItemCount })}
+            </div>
+            {isPageTruncated && (
+              <span className="text-xs text-sp-text-muted">
+                {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
+              </span>
+            )}
           </div>
           {task.dataset && (
             <div className="text-xs">
               <span className="text-sp-text-muted">{t("downloads.detail.demDataset")}: </span>
-              <span className="font-semibold text-sp-text">{task.dataset}</span>
+              <span className="font-semibold text-sp-text">{taskDataTypeLabel(taskDataTypeKey(task))}</span>
             </div>
           )}
           {pageLoading && pageItems.length === 0 ? (
@@ -2664,35 +2861,58 @@ export function TaskDetailView({
             data-testid="detail-section-imagery"
             className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
           >
-            <div className="text-xs font-semibold text-sp-text">
-              {t("downloads.detail.imagerySectionTitle", {
-                count: pageItems.length || task.scene_items?.length || task.scene_ids?.length || task.items_count || 0,
-              })}
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-sp-text">
+                {t("downloads.detail.imagerySectionTitle", {
+                  count: totalItemCount,
+                })}
+              </div>
+              {isPageTruncated && (
+                <span className="text-xs text-sp-text-muted">
+                  {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
+                </span>
+              )}
             </div>
             {previewItem && (
-              <div className="rounded-sp-sm border border-sp-line bg-sp-canvas p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-sp-text truncate">{previewItem.title}</span>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewItem(null)}
-                    className="text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
-                  >
-                    {t("downloads.detail.closePreview")}
-                  </button>
+              task.batch_id ? (
+                <div className="h-[360px] min-w-0 overflow-hidden rounded-sp-sm border border-sp-line">
+                  <FrozenProductPreview
+                    batchId={task.batch_id}
+                    itemId={previewItem.itemId}
+                    productLabel={previewItem.title}
+                    onClose={() => setPreviewItem(null)}
+                  />
                 </div>
-                <img
-                  src={previewItem.url}
-                  alt={previewItem.title}
-                  className="max-h-64 w-full rounded-sp-sm object-contain bg-sp-surface-muted"
-                />
-              </div>
+              ) : (
+                <div className="rounded-sp-sm border border-sp-line bg-sp-canvas p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-sp-text truncate">{previewItem.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItem(null)}
+                      className="text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
+                    >
+                      {t("downloads.detail.closePreview")}
+                    </button>
+                  </div>
+                  {previewItem.url && isReviewedPublicPreviewUrl(previewItem.url) ? (
+                    <img
+                      src={previewItem.url}
+                      alt={previewItem.title}
+                      className="max-h-64 w-full rounded-sp-sm object-contain bg-sp-surface-muted"
+                    />
+                  ) : (
+                    <div className="text-xs text-sp-text-muted">{t("downloads.detail.previewRequiresDesktop")}</div>
+                  )}
+                </div>
+              )
             )}
             {pageLoading && pageItems.length === 0 ? (
               <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
             ) : pageItems.length > 0 ? (
               <div className="space-y-2 max-h-72 overflow-y-auto">
                 {pageItems.map((entry) => {
+                  const canPreview = hasPreviewableQuicklook(entry.item);
                   const quicklookUrl = extractSnapshotItemQuicklookUrl(entry.item);
                   const fileLabel = extractPathBasename(entry.destination) ?? entry.item.display_name;
                   return (
@@ -2705,16 +2925,22 @@ export function TaskDetailView({
                           {fileLabel}
                         </span>
                         <div className="flex items-center gap-2 shrink-0">
-                          {quicklookUrl && (
+                          {canPreview && (
                             <button
                               type="button"
-                              onClick={() => setPreviewItem({ title: entry.item.display_name, url: quicklookUrl })}
+                              onClick={() =>
+                                setPreviewItem({
+                                  itemId: entry.item.item_id,
+                                  title: entry.item.display_name,
+                                  url: quicklookUrl,
+                                })
+                              }
                               className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover cursor-pointer"
                             >
                               {t("downloads.detail.previewQuicklook")}
                             </button>
                           )}
-                          <span className="text-sp-text-muted">{entry.status}</span>
+                          <span className="text-sp-text-muted">{localizedItemStatus(entry.status)}</span>
                         </div>
                       </div>
                       <div className="flex items-center justify-between gap-2 text-sp-text-muted">
@@ -2743,7 +2969,7 @@ export function TaskDetailView({
                   >
                     <div className="flex items-center justify-between gap-2 min-w-0">
                       <span className="font-mono font-semibold text-sp-text truncate">{item.scene_id}</span>
-                      <span className="text-sp-text-muted shrink-0">{item.status}</span>
+                      <span className="text-sp-text-muted shrink-0">{localizedItemStatus(item.status)}</span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-sp-text-muted font-mono tabular-nums">
                       <span>{item.total_bytes ? `${formatBytes(item.done_bytes)} / ${formatBytes(item.total_bytes)}` : formatBytes(item.done_bytes)}</span>
@@ -2814,7 +3040,7 @@ export function TaskDetailView({
                   className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
                 >
                   <div className="flex items-center justify-between gap-2 text-sp-text-muted">
-                    <span className="font-mono">#{ev.sequence} · {ev.event_kind}</span>
+                    <span className="font-mono">#{ev.sequence} · {localizedEventKind(ev.event_kind)}</span>
                     <span className="font-mono tabular-nums">{formatTaskTimestamp(ev.occurred_at) ?? ev.occurred_at}</span>
                   </div>
                   <div className="text-sp-text">

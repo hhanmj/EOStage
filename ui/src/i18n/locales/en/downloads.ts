@@ -166,6 +166,11 @@ export const downloads: Messages["downloads"] = {
     eventLogTitle: "Execution event log ({count})",
     eventLogEmpty: "No execution events recorded",
     loadingDetails: "Loading task details…",
+    gacosRejected: "Request rejected",
+    gacosUncertain: "Submission uncertain",
+    gacosPending: "Pending submission",
+    showingFirstNOfTotal: "Showing first {shown} of {total} items",
+    previewRequiresDesktop: "Preview requires the desktop proxy channel.",
   },
   row: {
     failed: "Failed",

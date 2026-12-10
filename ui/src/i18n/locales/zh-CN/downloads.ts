@@ -161,6 +161,11 @@ export const downloads = {
     eventLogTitle: "执行事件日志 ({count})",
     eventLogEmpty: "暂无执行事件记录",
     loadingDetails: "正在加载任务明细…",
+    gacosRejected: "申请被拒绝",
+    gacosUncertain: "申请状态待确认",
+    gacosPending: "待提交申请",
+    showingFirstNOfTotal: "仅显示前 {shown} 项，共 {total} 项",
+    previewRequiresDesktop: "该影像预览需通过桌面代理通道加载。",
   },
   row: {
     failed: "失败",

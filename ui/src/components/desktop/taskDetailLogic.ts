@@ -16,7 +16,6 @@ export function classifyDetailTaskKind(
 ): DetailTaskKind {
   if (
     isGacosWebformTask(task) ||
-    task.source_provider_id?.startsWith("gacos.") ||
     task.task_type === "GACOS request"
   ) {
     return "gacos";
@@ -24,9 +23,12 @@ export function classifyDetailTaskKind(
   if (
     task.auxiliary_kind === "AUX_POEORB" ||
     task.source_provider_id === "orbit.sentinel-1.poeorb.v1" ||
+    task.source_provider_id === "sentinel1.orbit" ||
+    task.source_provider_id === "esa.sentinel1_orbit" ||
     task.dataset?.toUpperCase().includes("POEORB") ||
     task.dataset?.toUpperCase().includes("RESORB") ||
-    task.task_id.startsWith("orbit-")
+    task.task_id.startsWith("orbit-") ||
+    task.task_id.endsWith("-orbit")
   ) {
     return "orbit";
   }
@@ -53,10 +55,15 @@ export function hasSupportedCatalogSourceBatch(
   if (classifyDetailTaskKind(task) !== "imagery") return false;
   if (task.category !== "scene_download") return false;
   const datasetUpper = task.dataset?.trim().toUpperCase() ?? "";
-  if (task.task_type?.trim().toLowerCase() === "nisar_subset" || datasetUpper.includes("NISAR")) {
-    return true;
-  }
+  const normalizedTaskType = task.task_type?.trim().toLowerCase() ?? null;
+  const isSupportedS1Type =
+    normalizedTaskType === null ||
+    normalizedTaskType === "sentinel1_slc" ||
+    normalizedTaskType === "sentinel1_grd" ||
+    normalizedTaskType === "sentinel1_raw" ||
+    normalizedTaskType === "sentinel1_ocn";
   return (
+    isSupportedS1Type &&
     task.source_provider_id === "asf.catalog" &&
     (datasetUpper === "SENTINEL-1" || datasetUpper === "SLC-BURST")
   );
@@ -100,12 +107,18 @@ export function extractSnapshotItemQuicklookUrl(
     if (Array.isArray(assets)) {
       for (const asset of assets) {
         if (!asset || typeof asset !== "object") continue;
-        const role = String((asset as Record<string, unknown>).role ?? "").toLowerCase();
+        const assetRecord = asset as Record<string, unknown>;
+        const role = String(assetRecord.role ?? "").toLowerCase();
         if (role === "thumbnail" || role === "preview" || role === "browse" || role === "quicklook") {
-          const candidate =
-            safeHttpUrl((asset as Record<string, unknown>).url) ??
-            safeHttpUrl((asset as Record<string, unknown>).href);
-          if (candidate) return candidate;
+          const direct = safeHttpUrl(assetRecord.url) ?? safeHttpUrl(assetRecord.href);
+          if (direct) return direct;
+          if (Array.isArray(assetRecord.routes)) {
+            for (const route of assetRecord.routes) {
+              if (!route || typeof route !== "object") continue;
+              const locator = safeHttpUrl((route as Record<string, unknown>).locator);
+              if (locator) return locator;
+            }
+          }
         }
       }
     }
@@ -126,6 +139,37 @@ type FrozenAssetAccessLike = {
   role?: string;
   reference?: Record<string, unknown>;
 };
+
+/**
+ * Determine whether a frozen SnapshotItem supports previewing, covering direct
+ * quicklook URLs, NISAR asset routes[].locator, and lazy desktop preview plans
+ * (CDSE Sentinel-2 / Landsat C2 L2).
+ */
+export function hasPreviewableQuicklook(
+  item: {
+    provider_id?: string | null;
+    metadata?: Record<string, unknown> | null;
+    payload?: Record<string, unknown> | null;
+    asset_access?: Record<string, unknown> | FrozenAssetAccessLike | null;
+  } | null | undefined,
+): boolean {
+  if (!item) return false;
+  if (extractSnapshotItemQuicklookUrl(item) !== null) return true;
+  const meta = (item.metadata ?? {}) as Record<string, unknown>;
+  const props = (meta.properties ?? {}) as Record<string, unknown>;
+  if (props.browse_available === true || props.quicklook_available === true) {
+    return true;
+  }
+  const providerId = (item.provider_id ?? "").trim().toLowerCase();
+  const dataset = String(meta.dataset ?? "").trim().toUpperCase();
+  if (
+    providerId === "cdse.sentinel-2" ||
+    ((providerId === "cdse" || providerId.startsWith("cdse.")) && dataset.includes("SENTINEL-2"))
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function formatTaskDuration(createdAt?: string | null, updatedAt?: string | null): string | null {
   if (!createdAt || !updatedAt) return null;

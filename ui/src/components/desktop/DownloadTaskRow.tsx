@@ -856,7 +856,7 @@ export function DownloadTaskRow({
               data-testid="gacos-submitted-badge"
               className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-success-bg px-2 text-xs font-medium text-sp-success-text"
             >
-              已提交申请
+              {t("shell.titlebar.taskStatus.gacosSubmitted")}
             </span>
           ) : (
             <StatusBadge status={task.status} category={task.category} />
