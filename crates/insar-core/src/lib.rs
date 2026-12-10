@@ -75,8 +75,9 @@ pub use path_plan::{
 };
 pub use polygonal_topology::{
     canonicalized_authoritative_polygonal_geojson, polygonal_geojson_map,
-    validated_authoritative_polygonal_bbox, validated_authoritative_polygonal_geojson,
-    validated_polygonal_bbox, validated_polygonal_geojson, ValidatedAuthoritativePolygonalGeometry,
+    unioned_authoritative_polygonal_geojson, validated_authoritative_polygonal_bbox,
+    validated_authoritative_polygonal_geojson, validated_polygonal_bbox,
+    validated_polygonal_geojson, ValidatedAuthoritativePolygonalGeometry,
 };
 pub use product_identity::canonical_product_key;
 pub use provider::{CatalogProvider, DataProvider, ProviderResult};
