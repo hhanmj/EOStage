@@ -650,10 +650,17 @@ fn has_probe_extension(file_name: &str) -> bool {
 /// the frozen expected size when the batch carries one.
 type SnapshotAsset = (String, Option<u64>);
 
-/// ALL downloadable asset names of one batch candidate (HLS scenes freeze
-/// several band assets, Burst and Landsat bundle per-asset files). A
-/// single-asset candidate yields exactly one entry, identical to the old
-/// single-name resolution.
+/// ALL downloadable assets of one batch candidate, mirroring the production
+/// download preparation mappers:
+/// 1. a frozen `asset_access` name (HLS per-band items, ALOS-2, NISAR, CDSE
+///    SAFE, MPC GRD COG) is a single downloadable asset;
+/// 2. a payload / metadata `file_name` (ASF Sentinel-1 SLC/GRD `.zip`,
+///    SEASAT `.h5`, single-archive deliveries) is authoritative — those items
+///    freeze only Preview/Browse/Thumbnail browse images in
+///    `metadata["assets"]`, which are never downloaded;
+/// 3. otherwise the frozen assets manifest with non-downloadable roles
+///    (preview / browse / thumbnail) excluded — Burst GeoTIFF + XML, Landsat
+///    bundles, HLS scenes (filtered to the supported bands).
 fn snapshot_assets(item: &SnapshotItem) -> Vec<SnapshotAsset> {
     if let Some(access) = item.asset_access.as_ref() {
         if let Some(name) = access
@@ -665,45 +672,95 @@ fn snapshot_assets(item: &SnapshotItem) -> Vec<SnapshotAsset> {
             return vec![(name.to_owned(), access.expected_size_bytes)];
         }
     }
+    // Single-archive delivery: the frozen archive name wins over the
+    // browse/preview assets manifest.
+    for map in [&item.payload, &item.metadata] {
+        if let Some(name) = map
+            .get("file_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return vec![(name.to_owned(), snapshot_expected_bytes(item))];
+        }
+    }
+    let logical_dataset = item
+        .metadata
+        .get("logical_dataset")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let is_hls = matches!(logical_dataset, "optical.hls.l30.v2" | "optical.hls.s30.v2");
+    let is_burst = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"));
+    let supported_bands: &[&str] = match logical_dataset {
+        "optical.hls.l30.v2" => crate::hls_catalogue::HLS_L30_SUPPORTED_BANDS,
+        "optical.hls.s30.v2" => crate::hls_catalogue::HLS_S30_SUPPORTED_BANDS,
+        _ => &[],
+    };
     for assets in [item.metadata.get("assets"), item.payload.get("assets")] {
         if let Some(serde_json::Value::Array(entries)) = assets {
             let mut names = Vec::new();
             for entry in entries {
-                if let Some(name) = entry
+                let role = entry
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                // Preview / browse / thumbnail assets are never downloaded.
+                if role == "preview" || role == "browse" || role == "thumbnail" {
+                    continue;
+                }
+                let name = match entry
                     .get("file_name")
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let size = entry
+                    Some(name) => name,
+                    None => continue,
+                };
+                if is_hls {
+                    // Unsupported bands (SAA/SZA/VAA/VZA) and the thumbnail
+                    // are never downloaded for HLS scenes.
+                    let key = entry
+                        .get("asset_key")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let band = key.split(':').next().unwrap_or(key);
+                    if !supported_bands.contains(&band) {
+                        continue;
+                    }
+                }
+                // Burst advisory sizes are raw radar byte slices, never the
+                // delivered GeoTIFF size: never size-check them.
+                let size = if is_burst {
+                    None
+                } else {
+                    entry
                         .get("size_bytes")
                         .or_else(|| entry.get("bytes"))
                         .or_else(|| entry.get("file_size"))
-                        .and_then(serde_json::Value::as_u64);
-                    if !names.iter().any(|(known, _)| known == name) {
-                        names.push((name.to_owned(), size));
-                    }
+                        .and_then(serde_json::Value::as_u64)
+                };
+                if !names.iter().any(|(known, _)| known == name) {
+                    names.push((name.to_owned(), size));
                 }
             }
-            // A frozen assets manifest (one asset or several — HLS bands,
-            // Burst files, Landsat bundles) is authoritative.
+            // A frozen assets manifest (one or several downloadable assets)
+            // is authoritative.
             if !names.is_empty() {
                 return names;
             }
         }
     }
-    let single = item
-        .payload
-        .get("file_name")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            item.metadata
-                .get("file_name")
-                .and_then(serde_json::Value::as_str)
-        })
-        .map(|name| name.to_owned())
-        .or_else(|| has_probe_extension(&item.display_name).then(|| item.display_name.clone()));
-    single
+    // HLS scenes whose frozen manifest resolves no supported band deliver no
+    // precheck entry: the scene stays downloadable (the per-file reuse gate
+    // at download time still finds every intact band).
+    has_probe_extension(&item.display_name)
+        .then(|| item.display_name.clone())
         .into_iter()
         .map(|name| (name, snapshot_expected_bytes(item)))
         .collect()
@@ -756,11 +813,39 @@ fn snapshot_layout_hints(item: &SnapshotItem) -> (Option<String>, Option<String>
         .or_else(|| item.payload.get("processing_level"))
         .and_then(serde_json::Value::as_str)
         .map(|name| name.to_owned());
+    let burst_dir = item
+        .metadata
+        .get("product_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| {
+            value.len() <= 128
+                && value.ends_with("-BURST")
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+        .map(str::to_owned);
+    let hls_folder = {
+        let logical_dataset = item
+            .metadata
+            .get("logical_dataset")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        matches!(logical_dataset, "optical.hls.l30.v2" | "optical.hls.s30.v2")
+            .then(|| item.display_name.trim())
+            .filter(|name| !name.is_empty())
+    };
     let subdir = item
         .metadata
         .get("product_folder_name")
-        .or_else(|| item.payload.get("product_folder_name"))
+        .or(item.payload.get("product_folder_name"))
         .and_then(serde_json::Value::as_str)
+        .or(item
+            .metadata
+            .get("delivery_product_directory")
+            .and_then(serde_json::Value::as_str))
+        .or(burst_dir.as_deref())
+        .or(hls_folder)
         .filter(|folder| !folder.trim().is_empty())
         .map(validated_relpath)
         .transpose()
@@ -1724,7 +1809,11 @@ impl ApplicationService {
                 // complete_existing.
                 problems.extend(accumulator.problems);
             } else if accumulator.total > 0 && accumulator.complete.len() == accumulator.total {
-                complete.extend(accumulator.complete);
+                // One entry per verified complete scene: the UI counts
+                // scenes ("{count} 景"), never per-band files.
+                if let Some(state) = accumulator.complete.first() {
+                    complete.push(state.clone());
+                }
                 if let Some(scene) = accumulator.match_ {
                     scenes.push(scene);
                 }
@@ -1826,7 +1915,14 @@ impl ApplicationService {
                 reason: "too many scenes to check in one request".to_owned(),
             });
         }
-        if merged.len() > MAX_ALL_MATCH_CANDIDATES {
+        // The ceiling counts unique scenes, not expanded per-asset
+        // entries: a multi-asset scene expands to several entries.
+        let unique_scenes = merged
+            .iter()
+            .map(|entry| entry.scene_id.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        if unique_scenes > MAX_ALL_MATCH_CANDIDATES {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "too many scenes to check in one request".to_owned(),
             });
@@ -2018,10 +2114,16 @@ impl ApplicationService {
 
         // Fall back to Store history completed destinations on disk
         // (e.g. saved in another folder) — only when no explicit
-        // target_dir narrowed the scan.
+        // target_dir narrowed the scan. A probe-extension name must match
+        // the exact file name: a scene id must never satisfy a different
+        // asset of the same scene.
         for rec in completed_records {
             let rec_name = rec.destination.file_name().and_then(|s| s.to_str());
-            let id_match = rec.item_id == entry.scene_id || rec_name == Some(file_name);
+            let id_match = if has_probe_extension(file_name) {
+                rec_name == Some(file_name)
+            } else {
+                rec.item_id == entry.scene_id || rec_name == Some(file_name)
+            };
             if !id_match {
                 continue;
             }

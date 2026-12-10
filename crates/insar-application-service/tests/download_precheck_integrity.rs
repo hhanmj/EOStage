@@ -464,6 +464,50 @@ fn precheck_on_a_missing_output_dir_creates_nothing() {
     );
 }
 
+/// A Sentinel-1 SAFE ZIP: the manifest under <product>.SAFE/manifest.safe
+/// plus one payload entry (what probe_zip requires for S1-named zips).
+fn safe_zip(product: &str, data: &[u8]) -> Vec<u8> {
+    let manifest = format!("{product}.SAFE/manifest.safe");
+    let names = vec![
+        (manifest.as_str(), b"<xfdu/>".as_slice()),
+        ("payload.bin", data),
+    ];
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, payload) in &names {
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(payload);
+        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        central.extend_from_slice(&0_u32.to_le_bytes());
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let directory_offset = out.len() as u64;
+    let directory_size = central.len() as u64;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(names.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(directory_size as u32).to_le_bytes());
+    out.extend_from_slice(&(directory_offset as u32).to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
 /// A stored (uncompressed) ZIP with one entry.
 fn minimal_zip(data: &[u8]) -> Vec<u8> {
     let name = b"payload.bin";
@@ -1063,11 +1107,14 @@ fn a_multi_asset_scene_is_complete_only_when_every_asset_is_intact() {
         })
         .unwrap();
     assert_eq!(complete.existing_count, 1);
+    // One complete_existing entry per verified complete scene (the UI
+    // counts scenes, never per-band files).
     assert_eq!(
         complete.complete_existing.len(),
-        2,
-        "both bands are reported"
+        1,
+        "one entry per complete scene"
     );
+    assert_eq!(complete.complete_existing[0].scene_id, "hls-scene");
     assert!(complete.corrupted_or_incomplete.is_empty());
 }
 
@@ -1114,4 +1161,176 @@ fn a_corrupt_asset_never_marks_the_scene_complete() {
         ExistingDownloadProblemCode::InvalidGeotiff
     );
     assert_eq!(result.corrupted_or_incomplete[0].file_name, "BAND_2.tif");
+}
+
+// ---------------------------------------------------------------- Carbon round-3
+
+/// Blocker-1: a real ASF Sentinel-1 SLC item freezes the downloadable
+/// `.zip` in payload["file_name"] and ONLY Preview/Browse/Thumbnail
+/// `.jpg` browse assets in metadata["assets"] — the precheck must use
+/// the payload name, never the browse image.
+#[test]
+fn an_asf_sentinel1_scene_uses_its_payload_zip_not_the_browse_jpg() {
+    let ws = TempWorkspace::new("asf-s1-payload");
+    let target = ws.0.join("downloads");
+    fs::create_dir_all(&target).unwrap();
+
+    let zip = safe_zip("S1A_IW_SLC__1SDV", b"safe-archive");
+    fs::write(target.join("S1A_IW_SLC__1SDV.zip"), &zip).unwrap();
+
+    let candidates = vec![serde_json::json!({
+        "item_id": "S1A_IW_SLC__1SDV",
+        "provider_id": "asf.catalog",
+        "display_name": "S1A_IW_SLC__1SDV.zip",
+        // map_sar_product freezes ONLY preview/browse/thumbnail assets
+        // into metadata["assets"] for non-burst ASF products.
+        "metadata": {
+            "dataset": "SENTINEL-1",
+            "product_id": "S1A_IW_SLC__1SDV",
+            "file_name": "S1A_IW_SLC__1SDV.zip",
+            "assets": [
+                {"role": "preview", "file_name": "S1A_IW_SLC__1SDV.jpg", "media_type": "image/jpeg"},
+                {"role": "thumbnail", "file_name": "S1A_IW_SLC__1SDV_thumb.jpg"}
+            ]
+        },
+        "payload": {
+            "download_url": "https://datapool.asf.alaska.edu/SA/S1A_IW_SLC__1SDV.zip",
+            "file_name": "S1A_IW_SLC__1SDV.zip",
+            "file_size_remote": zip.len() as u64
+        }
+    })];
+    freeze_batch(&ws, "asf-s1-batch", candidates);
+    let service = service_for(&ws);
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(target.to_string_lossy().into_owned()),
+            search_batch_id: Some("asf-s1-batch".to_owned()),
+            selected_ids: vec!["S1A_IW_SLC__1SDV".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(
+        result.existing_count, 1,
+        "the payload .zip must be found, never the browse .jpg"
+    );
+    assert_eq!(
+        result.complete_existing[0].file_name,
+        "S1A_IW_SLC__1SDV.zip"
+    );
+    assert!(result.corrupted_or_incomplete.is_empty());
+}
+
+/// Blocker-1 / Major-1: a real HLS scene freezes every STAC asset
+/// (thumbnail, solar/view angles, all bands) into metadata["assets"]
+/// and delivers the bands under output_root/<display_name>/<file_name>:
+/// only the supported bands are checked, under the display-name folder.
+#[test]
+fn a_real_hls_scene_checks_supported_bands_under_its_folder() {
+    let ws = TempWorkspace::new("hls-real");
+    let scene_dir =
+        ws.0.join("downloads")
+            .join("HLS.L30_20200607_20200614_01_020_001");
+    fs::create_dir_all(&scene_dir).unwrap();
+    fs::write(scene_dir.join("B02.tif"), minimal_tiff(b"blue")).unwrap();
+    fs::write(scene_dir.join("B03.tif"), minimal_tiff(b"green")).unwrap();
+    fs::write(scene_dir.join("B04.tif"), minimal_tiff(b"red")).unwrap();
+    // The thumbnail and the solar/view angles are never downloaded.
+    fs::write(scene_dir.join("thumbnail.jpg"), b"not-a-band").unwrap();
+
+    let candidates = vec![serde_json::json!({
+        "item_id": "hls-scene",
+        "provider_id": "asf.catalog",
+        "display_name": "HLS.L30_20200607_20200614_01_020_001",
+        "metadata": {
+            "logical_dataset": "optical.hls.l30.v2",
+            "assets": [
+                {"asset_key": "thumbnail", "role": "thumbnail", "file_name": "thumbnail.jpg"},
+                {"asset_key": "SAA", "role": "primary", "file_name": "SAA.tif"},
+                {"asset_key": "SZA", "role": "primary", "file_name": "SZA.tif"},
+                {"asset_key": "B02", "role": "primary", "file_name": "B02.tif"},
+                {"asset_key": "B03", "role": "primary", "file_name": "B03.tif"},
+                {"asset_key": "B04", "role": "primary", "file_name": "B04.tif"}
+            ]
+        },
+        "payload": {"download_url": "https://example.invalid/hls"}
+    })];
+    freeze_batch(&ws, "hls-real-batch", candidates);
+    let service = service_for(&ws);
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(ws.0.join("downloads").to_string_lossy().into_owned()),
+            search_batch_id: Some("hls-real-batch".to_owned()),
+            selected_ids: vec!["hls-scene".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    eprintln!(
+        "DEBUG hls files: {} {} {}",
+        scene_dir.join("B02.tif").exists(),
+        scene_dir.join("B03.tif").exists(),
+        scene_dir.join("B04.tif").exists()
+    );
+    assert_eq!(
+        result.existing_count, 1,
+        "the three supported bands make the scene complete"
+    );
+    assert_eq!(result.complete_existing.len(), 1);
+    assert!(result.corrupted_or_incomplete.is_empty());
+    // B02/B03/B04 exist, SAA/SZA/thumbnail were never checked.
+    assert_eq!(result.complete_existing[0].file_name, "B02.tif");
+}
+
+/// Major-1: a real SLC-BURST item freezes its GeoTIFF + XML assets with an
+/// advisory burst size, delivered under output_root/<product_id>/: both
+/// files are found there, and the advisory size never causes a false
+/// SizeMismatch.
+#[test]
+fn a_real_burst_scene_is_found_under_its_product_folder() {
+    let ws = TempWorkspace::new("burst-real");
+    let product_id = "S1_136231_IW2_20200604T022251_VV_7C85-BURST";
+    let burst_dir = ws.0.join("downloads").join(product_id);
+    fs::create_dir_all(&burst_dir).unwrap();
+    fs::write(burst_dir.join("0.tiff"), minimal_tiff(b"burst-raster")).unwrap();
+    fs::write(burst_dir.join("0.xml"), b"<burst/>").unwrap();
+
+    let candidates = vec![serde_json::json!({
+        "item_id": "burst-scene",
+        "provider_id": "asf.catalog",
+        "display_name": "0.tiff",
+        "metadata": {
+            "dataset": "SLC-BURST",
+            "product_id": product_id,
+            "assets": [
+                {"role": "primary", "file_name": "0.tiff", "size_bytes": 1000},
+                {"role": "metadata", "file_name": "0.xml"}
+            ]
+        },
+        "payload": {"download_url": "https://example.invalid/burst"}
+    })];
+    freeze_batch(&ws, "burst-real-batch", candidates);
+    let service = service_for(&ws);
+
+    let result = service
+        .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+            scenes: Vec::new(),
+            target_dir: Some(ws.0.join("downloads").to_string_lossy().into_owned()),
+            search_batch_id: Some("burst-real-batch".to_owned()),
+            selected_ids: vec!["burst-scene".to_owned()],
+            all_matching: false,
+        })
+        .unwrap();
+    assert_eq!(
+        result.existing_count, 1,
+        "both burst files under <product_id>/ must verify"
+    );
+    assert_eq!(result.complete_existing.len(), 1);
+    assert_eq!(result.complete_existing[0].file_name, "0.tiff");
+    assert!(
+        result.corrupted_or_incomplete.is_empty(),
+        "the advisory burst size must never cause a size mismatch"
+    );
 }
