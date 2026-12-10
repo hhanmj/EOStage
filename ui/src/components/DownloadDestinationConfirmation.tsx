@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react";
 import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
@@ -247,6 +248,8 @@ export interface DownloadDestinationConfirmationProps {
 }
 
 const NISAR_POL_OPTIONS = ["HH", "HV", "VV", "VH"] as const;
+const RADIO_INPUT_CLASS =
+  "h-4 w-4 shrink-0 appearance-none rounded-full border border-sp-line bg-sp-surface checked:border-[5px] checked:border-sp-accent-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer";
 
 export function DownloadDestinationConfirmation({
   draft,
@@ -777,22 +780,24 @@ export function DownloadDestinationConfirmation({
               ))}
             </div>
             <div className="flex flex-wrap items-center gap-4 pt-1">
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-sp-text">
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
                 <input
                   type="radio"
                   name="download-duplicate-policy"
                   value="skip"
+                  className={RADIO_INPUT_CLASS}
                   checked={resolvedDuplicatePolicy === "skip"}
                   disabled={busy}
                   onChange={() => handleDuplicatePolicySelect("skip")}
                 />
                 <span>{t("panels.downloadDestination.existingCompleteSkip")}</span>
               </label>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-sp-text">
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
                 <input
                   type="radio"
                   name="download-duplicate-policy"
                   value="overwrite"
+                  className={RADIO_INPUT_CLASS}
                   checked={resolvedDuplicatePolicy === "overwrite"}
                   disabled={busy}
                   onChange={() => handleDuplicatePolicySelect("overwrite")}
@@ -845,6 +850,7 @@ export function DownloadDestinationConfirmation({
                   type="radio"
                   name="unified-delivery-mode"
                   value="aoi_subset"
+                  className={RADIO_INPUT_CLASS}
                   checked={unifiedDeliveryChoice === "aoi_subset"}
                   disabled={busy}
                   onChange={() => setUnifiedDeliveryChoice("aoi_subset")}
@@ -863,6 +869,7 @@ export function DownloadDestinationConfirmation({
                   type="radio"
                   name="unified-delivery-mode"
                   value="full_archive"
+                  className={RADIO_INPUT_CLASS}
                   checked={unifiedDeliveryChoice === "full_archive"}
                   disabled={busy}
                   onChange={() => setUnifiedDeliveryChoice("full_archive")}
@@ -888,6 +895,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="nisar-frequency"
                         value={freq}
+                        className={RADIO_INPUT_CLASS}
                         checked={nisarFrequency === freq}
                         disabled={busy}
                         onChange={() => setNisarFrequency(freq)}
@@ -901,9 +909,8 @@ export function DownloadDestinationConfirmation({
                   {NISAR_POL_OPTIONS.map((pol) => {
                     const checked = nisarPolarizations.includes(pol);
                     return (
-                      <label key={pol} className="inline-flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
+                      <label key={pol} className="group inline-flex items-center gap-2 cursor-pointer py-0.5">
+                        <Checkbox
                           checked={checked}
                           disabled={busy}
                           onChange={() => {
@@ -955,9 +962,8 @@ export function DownloadDestinationConfirmation({
 
         {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_orbit === true && (
           <div className="mt-4 space-y-1.5 text-sm">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 checked={state.draft.acquisition.frozenParameters.download_orbit === true}
                 disabled={busy}
                 onChange={(event) => {
@@ -972,7 +978,7 @@ export function DownloadDestinationConfirmation({
                   }
                 }}
               />
-              {t("panels.downloadDestination.companionOrbitOption")}
+              <span>{t("panels.downloadDestination.companionOrbitOption")}</span>
             </label>
             {state.draft.acquisition.frozenParameters.download_orbit === true && (
               <span className="inline-block rounded-full bg-sp-surface-muted text-sp-accent px-2 py-0.5 text-xs font-medium">
@@ -988,9 +994,8 @@ export function DownloadDestinationConfirmation({
 
         {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_gacos === true && (
           <div className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 data-testid="confirm-checkbox-gacos"
                 checked={state.draft.acquisition.frozenParameters.request_gacos === true}
                 disabled={busy}
@@ -1019,9 +1024,8 @@ export function DownloadDestinationConfirmation({
             className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3"
           >
             <div className="text-xs font-semibold text-sp-text">Sentinel-1 伴随辅助数据</div>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 data-testid="confirm-checkbox-dem"
                 checked={sarIncludeDem}
                 disabled={busy}
@@ -1042,6 +1046,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="sentinel2-delivery-form"
                     value="safe_archive"
+                    className={RADIO_INPUT_CLASS}
                     checked={sentinel2Delivery === "safe_archive"}
                     disabled={busy || sentinel2Parameters.safe_archive_available !== true}
                     onChange={() => dispatch({ type: "sentinel2_delivery_changed", deliveryForm: "safe_archive" })}
@@ -1058,6 +1063,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="sentinel2-delivery-form"
                     value="analysis_bands"
+                    className={RADIO_INPUT_CLASS}
                     checked={sentinel2Delivery === "analysis_bands"}
                     disabled={busy || sentinel2Parameters.analysis_bands_available !== true}
                     onChange={() => dispatch({ type: "sentinel2_delivery_changed", deliveryForm: "analysis_bands" })}
@@ -1112,6 +1118,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="sentinel2-band-preset"
                         value={preset}
+                        className={RADIO_INPUT_CLASS}
                         checked={sentinel2BandPreset === preset}
                         disabled={busy}
                         onChange={() => dispatch({ type: "sentinel2_band_preset_changed", preset })}
@@ -1129,9 +1136,9 @@ export function DownloadDestinationConfirmation({
                   {sentinel2BandPreset === "custom" && (
                     <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                       {sentinel2BandCatalog.map((band) => (
-                        <label key={band.key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                          <input
-                            type="checkbox"
+                        <label key={band.key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                          <Checkbox
+                            className="mt-0.5"
                             checked={sentinel2SelectedBandSet.has(band.key)}
                             disabled={busy}
                             onChange={() => dispatch({ type: "sentinel2_band_toggled", bandKey: band.key })}
@@ -1176,6 +1183,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="hls-band-preset"
                     value={preset}
+                    className={RADIO_INPUT_CLASS}
                     checked={hlsBandPreset === preset}
                     disabled={busy}
                     onChange={() => dispatch({ type: "hls_band_preset_changed", preset })}
@@ -1195,9 +1203,9 @@ export function DownloadDestinationConfirmation({
               {hlsBandPreset === "custom" && (
                 <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                   {hlsBandCatalog.map((band) => (
-                    <label key={band.key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                      <input
-                        type="checkbox"
+                    <label key={band.key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                      <Checkbox
+                        className="mt-0.5"
                         checked={hlsSelectedBandSet.has(band.key)}
                         disabled={busy}
                         onChange={() => dispatch({ type: "hls_band_toggled", bandKey: band.key })}
@@ -1238,6 +1246,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="landsat-content-selection"
                         value={selection}
+                        className={RADIO_INPUT_CLASS}
                         checked={landsatContentSelection === selection}
                         disabled={disabled}
                         onChange={() => dispatch({ type: "landsat_content_changed", selection })}
@@ -1258,9 +1267,9 @@ export function DownloadDestinationConfirmation({
                 {landsatContentSelection === "custom" && landsatAssets.length > 0 && (
                   <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                     {landsatAssets.map((asset) => (
-                      <label key={asset.asset_key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                        <input
-                          type="checkbox"
+                      <label key={asset.asset_key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                        <Checkbox
+                          className="mt-0.5"
                           checked={landsatSelectedAssetSet.has(asset.asset_key)}
                           disabled={busy}
                           onChange={() => dispatch({ type: "landsat_asset_toggled", assetKey: asset.asset_key })}
@@ -1298,6 +1307,7 @@ export function DownloadDestinationConfirmation({
                       type="radio"
                       name="landsat-delivery-form"
                       value="official_archive"
+                      className={RADIO_INPUT_CLASS}
                       checked={landsatDelivery === "official_archive"}
                       disabled={busy || landsatParameters.official_archive_available !== true}
                       onChange={() => dispatch({ type: "landsat_delivery_changed", deliveryForm: "official_archive" })}
@@ -1312,6 +1322,7 @@ export function DownloadDestinationConfirmation({
                       type="radio"
                       name="landsat-delivery-form"
                       value="complete_asset_set"
+                      className={RADIO_INPUT_CLASS}
                       checked={landsatDelivery === "complete_asset_set"}
                       disabled={busy || landsatParameters.complete_asset_set_available !== true}
                       onChange={() => dispatch({ type: "landsat_delivery_changed", deliveryForm: "complete_asset_set" })}
