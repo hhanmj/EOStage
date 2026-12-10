@@ -231,15 +231,18 @@ pub enum CdseRefreshOutcome {
 /// tests use this port to stay completely offline.
 pub trait CdseTokenEndpoint: Send + Sync {
     fn network_policy(&self) -> ProviderNetworkPolicy;
+    fn refresh_network_policy(&self, _policy: ProviderNetworkPolicy) -> Result<(), CdseAuthError> {
+        Ok(())
+    }
     fn password_grant(&self, material: &CdseLoginMaterial)
         -> Result<CdseTokenGrant, CdseAuthError>;
     fn refresh_grant(&self, refresh_token: &str) -> Result<CdseTokenGrant, CdseAuthError>;
 }
 
 pub struct ReqwestCdseTokenEndpoint {
-    client: Client,
+    client: std::sync::RwLock<Client>,
     endpoint: Url,
-    network_policy: ProviderNetworkPolicy,
+    network_policy: std::sync::RwLock<ProviderNetworkPolicy>,
 }
 
 impl ReqwestCdseTokenEndpoint {
@@ -261,19 +264,24 @@ impl ReqwestCdseTokenEndpoint {
         .build()
         .map_err(|_| CdseAuthError::Configuration)?;
         Ok(Self {
-            client,
+            client: std::sync::RwLock::new(client),
             endpoint,
-            network_policy,
+            network_policy: std::sync::RwLock::new(network_policy),
         })
     }
 
-    pub const fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+    pub fn network_policy(&self) -> ProviderNetworkPolicy {
+        *self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn exchange(&self, fields: &[(&str, &str)]) -> Result<CdseTokenGrant, CdseAuthError> {
         let response = self
             .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .post(self.endpoint.clone())
             .form(fields)
             .send()
@@ -287,7 +295,18 @@ impl ReqwestCdseTokenEndpoint {
 
 impl CdseTokenEndpoint for ReqwestCdseTokenEndpoint {
     fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+        ReqwestCdseTokenEndpoint::network_policy(self)
+    }
+
+    fn refresh_network_policy(&self, policy: ProviderNetworkPolicy) -> Result<(), CdseAuthError> {
+        let replacement = ReqwestCdseTokenEndpoint::new(policy)?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) =
+            std::sync::RwLock::into_inner(replacement.client).unwrap_or_else(|e| e.into_inner());
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        Ok(())
     }
 
     fn password_grant(
@@ -455,7 +474,7 @@ struct SessionState {
 /// Runtime-only CDSE OAuth session. It never owns durable credential storage;
 /// callers explicitly supply login material and may explicitly logout.
 pub struct CdseOAuthSession {
-    network_policy: ProviderNetworkPolicy,
+    network_policy: std::sync::RwLock<ProviderNetworkPolicy>,
     endpoint: Arc<dyn CdseTokenEndpoint>,
     clock: Arc<dyn Clock>,
     state: Mutex<SessionState>,
@@ -472,7 +491,7 @@ impl CdseOAuthSession {
             return Err(CdseAuthError::Configuration);
         }
         Ok(Self {
-            network_policy,
+            network_policy: std::sync::RwLock::new(network_policy),
             endpoint,
             clock,
             state: Mutex::new(SessionState::default()),
@@ -480,8 +499,23 @@ impl CdseOAuthSession {
         })
     }
 
-    pub const fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+    pub fn network_policy(&self) -> ProviderNetworkPolicy {
+        *self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn refresh_network_policy(
+        &self,
+        policy: ProviderNetworkPolicy,
+    ) -> Result<(), CdseAuthError> {
+        self.endpoint.refresh_network_policy(policy)?;
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        Ok(())
     }
 
     pub fn login(&self, material: CdseLoginMaterial) -> Result<CdseTokenSnapshot, CdseAuthError> {
@@ -718,6 +752,22 @@ fn snapshot(state: &SessionState, clock: &dyn Clock) -> CdseTokenSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refreshing_network_policy_rebuilds_the_native_endpoint_client() {
+        let endpoint =
+            Arc::new(ReqwestCdseTokenEndpoint::new(ProviderNetworkPolicy::direct()).unwrap());
+        let session = CdseOAuthSession::new(
+            ProviderNetworkPolicy::direct(),
+            endpoint,
+            Arc::new(crate::SystemClock),
+        )
+        .unwrap();
+        let manual =
+            ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap());
+        session.refresh_network_policy(manual).unwrap();
+        assert_eq!(session.network_policy(), manual);
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::thread;

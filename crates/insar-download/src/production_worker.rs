@@ -513,8 +513,8 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
 type NisarSubsetV2ScienceRetryBackoff = Arc<dyn Fn(u32, Option<u16>) -> Duration + Send + Sync>;
 
 pub struct ProductionDownloadWorker {
-    asf: AsfHttpClient,
-    orbit: OrbitHttpClient,
+    asf: std::sync::RwLock<AsfHttpClient>,
+    orbit: std::sync::RwLock<OrbitHttpClient>,
     /// Existing ASF/Orbit system-route transfer. It remains unchanged when a
     /// CDSE session is attached with an explicit diagnostic route.
     transfer: Arc<HttpTransfer>,
@@ -528,7 +528,9 @@ pub struct ProductionDownloadWorker {
     transfer_options: TransferOptions,
     burst_session_ready: Mutex<bool>,
     shadow: Option<Arc<ResolverShadowRuntime>>,
-    resolver_runtime: ResolverExecutionRuntime,
+    resolver_runtime: std::sync::RwLock<ResolverExecutionRuntime>,
+    pending_resolver_policy: Mutex<Option<ProviderNetworkPolicy>>,
+    zero_speed_bodies: Mutex<std::collections::HashSet<(String, String, u32)>>,
     transfer_backends: TransferBackendSelector,
     admission: Arc<TransferAdmissionController>,
     bhoonidhi_admission: Arc<TransferAdmissionController>,
@@ -744,8 +746,12 @@ impl ProductionDownloadWorker {
         );
         let native_backend: Arc<dyn TransferBackend> = transfer.clone();
         Ok(Self {
-            asf: AsfHttpClient::production().map_err(|_| ProductionWorkerError::AsfClient)?,
-            orbit: OrbitHttpClient::production().map_err(|_| ProductionWorkerError::OrbitClient)?,
+            asf: std::sync::RwLock::new(
+                AsfHttpClient::production().map_err(|_| ProductionWorkerError::AsfClient)?,
+            ),
+            orbit: std::sync::RwLock::new(
+                OrbitHttpClient::production().map_err(|_| ProductionWorkerError::OrbitClient)?,
+            ),
             transfer,
             cdse_transfer,
             bhoonidhi_transfer: None,
@@ -754,7 +760,9 @@ impl ProductionDownloadWorker {
             transfer_options: options,
             burst_session_ready: Mutex::new(false),
             shadow: None,
-            resolver_runtime,
+            resolver_runtime: std::sync::RwLock::new(resolver_runtime),
+            pending_resolver_policy: Mutex::new(None),
+            zero_speed_bodies: Mutex::new(std::collections::HashSet::new()),
             transfer_backends: TransferBackendSelector::native(native_backend),
             admission: TransferAdmissionController::compatibility(),
             bhoonidhi_admission: TransferAdmissionController::compatibility(),
@@ -795,21 +803,16 @@ impl ProductionDownloadWorker {
         network_policy: ProviderNetworkPolicy,
     ) -> Result<(), ProductionWorkerError> {
         let policy = network_policy.route();
-        let transfer = Arc::new(
-            HttpTransfer::new_with_proxy_policy(self.transfer_options, policy)
-                .map_err(|_| ProductionWorkerError::TransferClient)?,
-        );
-        let backend: Arc<dyn TransferBackend> = transfer.clone();
-        self.transfer = transfer;
-        self.transfer_backends = TransferBackendSelector::native(backend);
-        self.mpc_transfer = Arc::new(
-            HttpTransfer::new_with_proxy_policy(self.transfer_options, policy)
-                .map_err(|_| ProductionWorkerError::TransferClient)?,
-        );
-        self.asf = AsfHttpClient::production_with_network_policy(network_policy)
-            .map_err(|_| ProductionWorkerError::AsfClient)?;
-        self.orbit = OrbitHttpClient::production_with_network_policy(network_policy)
-            .map_err(|_| ProductionWorkerError::OrbitClient)?;
+        // Mutate the shared transfer in place: workers already executing hold
+        // this Arc and must see the new route on their next Range request.
+        self.transfer.set_proxy_policy(policy);
+        self.mpc_transfer.set_proxy_policy(policy);
+        *self.asf.write().unwrap_or_else(|e| e.into_inner()) =
+            AsfHttpClient::production_with_network_policy(network_policy)
+                .map_err(|_| ProductionWorkerError::AsfClient)?;
+        *self.orbit.write().unwrap_or_else(|e| e.into_inner()) =
+            OrbitHttpClient::production_with_network_policy(network_policy)
+                .map_err(|_| ProductionWorkerError::OrbitClient)?;
         Ok(())
     }
 
@@ -834,26 +837,50 @@ impl ProductionDownloadWorker {
             HttpTransfer::new_with_proxy_policy(self.transfer_options, route)
                 .map_err(|_| ProductionWorkerError::TransferClient)?,
         );
-        self.resolver_runtime = self
-            .resolver_runtime
-            .with_usgs_session(session)
+        self.resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .install_usgs_session(session)
             .map_err(|_| ProductionWorkerError::ResolverRuntime)?;
         self.usgs_transfer = Some(usgs_transfer);
         Ok(self)
     }
 
+    fn apply_pending_resolver_policy(&self) {
+        let mut pending = self
+            .pending_resolver_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(policy) = pending.take() else {
+            return;
+        };
+        if let Ok(mut runtime) = self.resolver_runtime.try_write() {
+            let _ = runtime.refresh_network_policy(policy);
+        } else {
+            *pending = Some(policy);
+        }
+    }
+
+    fn resolver_runtime_for_use(&self) -> std::sync::RwLockReadGuard<'_, ResolverExecutionRuntime> {
+        self.apply_pending_resolver_policy();
+        self.resolver_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn resolver_runtime_ready(&self) -> bool {
-        self.resolver_runtime.is_ready()
+        self.resolver_runtime_for_use().is_ready()
     }
 
     #[doc(hidden)]
     pub fn shares_usgs_session(&self, session: &Arc<UsgsM2mSession>) -> bool {
-        self.resolver_runtime.shares_usgs_session(session)
+        self.resolver_runtime_for_use().shares_usgs_session(session)
     }
 
     #[doc(hidden)]
     pub fn shares_bhoonidhi_session(&self, session: &Arc<BhoonidhiSession>) -> bool {
-        self.resolver_runtime.shares_bhoonidhi_session(session)
+        self.resolver_runtime_for_use()
+            .shares_bhoonidhi_session(session)
     }
 
     #[doc(hidden)]
@@ -875,7 +902,10 @@ impl ProductionDownloadWorker {
         runtime: ResolverExecutionRuntime,
         transfer: Arc<dyn TransferBackend>,
     ) -> Self {
-        self.resolver_runtime = runtime;
+        *self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = runtime;
         self.cdse_transfer = None;
         self.transfer_backends =
             TransferBackendSelector::with_preferred_for_test(self.transfer.clone(), transfer);
@@ -889,7 +919,10 @@ impl ProductionDownloadWorker {
         native: Arc<dyn TransferBackend>,
         preferred: Arc<dyn TransferBackend>,
     ) -> Self {
-        self.resolver_runtime = runtime;
+        *self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = runtime;
         self.cdse_transfer = None;
         self.transfer_backends =
             TransferBackendSelector::with_preferred_for_test(native, preferred);
@@ -1303,7 +1336,7 @@ impl ProductionDownloadWorker {
         }
         control.complete_nisar_budget_migration();
         let asset = match self
-            .resolver_runtime
+            .resolver_runtime_for_use()
             .resolve_for_nisar_remote_subset(&work.item, &|| {
                 control.is_cancelled() || control.is_paused()
             }) {
@@ -1644,7 +1677,7 @@ impl ProductionDownloadWorker {
         {
             let mut auth_refresh =
                 |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
-                    self.resolver_runtime
+                    self.resolver_runtime_for_use()
                         .refresh_bhoonidhi_nisar_remote_subset(&work.item, rejected_asset, &|| {
                             refresh_control.is_cancelled() || refresh_control.is_paused()
                         })
@@ -1887,6 +1920,44 @@ impl EarthdataSessionOwner for ProductionDownloadWorker {
 }
 
 impl DownloadWorker for ProductionDownloadWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        self.transfer.set_proxy_policy(policy);
+        self.mpc_transfer.set_proxy_policy(policy);
+        if let Some(transfer) = self.cdse_transfer.as_ref() {
+            transfer.set_proxy_policy(policy);
+        }
+        if let Some(transfer) = self.usgs_transfer.as_ref() {
+            transfer.set_proxy_policy(policy);
+        }
+        // Preserve the existing Bhoonidhi contract: Direct mode keeps its
+        // system route, while Manual/Auto follow the effective ordinary route.
+        let bhoonidhi_policy = if policy == insar_core::ProxyPolicy::Direct {
+            insar_core::ProxyPolicy::System
+        } else {
+            policy
+        };
+        if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
+            transfer.set_proxy_policy(bhoonidhi_policy);
+        }
+        let network_policy = insar_core::ProviderNetworkPolicy::from(policy);
+        let mut pending = self
+            .pending_resolver_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut runtime) = self.resolver_runtime.try_write() {
+            let _ = pending.take();
+            let _ = runtime.refresh_network_policy(network_policy);
+        } else {
+            *pending = Some(network_policy);
+        }
+        if let Ok(client) = AsfHttpClient::production_with_network_policy(network_policy) {
+            *self.asf.write().unwrap_or_else(|e| e.into_inner()) = client;
+        }
+        if let Ok(client) = OrbitHttpClient::production_with_network_policy(network_policy) {
+            *self.orbit.write().unwrap_or_else(|e| e.into_inner()) = client;
+        }
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         let resolver_state = if self.resolver_runtime_ready() {
             insar_core::RuntimeReadinessState::Ready
@@ -2049,7 +2120,7 @@ impl DownloadWorker for ProductionDownloadWorker {
         {
             return Verdict::Release;
         }
-        let execution = self.resolver_runtime.classify(&work.item);
+        let execution = self.resolver_runtime_for_use().classify(&work.item);
         let (file_name, size, checksum, needs_validation) = match &execution {
             crate::FrozenExecution::ResolverAuthoritative(eligible) => {
                 let Some(file_name) = eligible.frozen_access.file_name.clone() else {
@@ -2139,7 +2210,7 @@ impl ProductionDownloadWorker {
             );
         }
         let burst_asset = is_burst_asset(&work);
-        let execution = self.resolver_runtime.classify(&work.item);
+        let execution = self.resolver_runtime_for_use().classify(&work.item);
         if burst_asset && !matches!(&execution, crate::FrozenExecution::ResolverAuthoritative(_)) {
             return failure_result(
                 &work,
@@ -2792,7 +2863,7 @@ impl ProductionDownloadWorker {
                 false,
             ))?;
         let mut asset = self
-            .resolver_runtime
+            .resolver_runtime_for_use()
             .resolve_for_nisar_remote_subset(&work.item, &cancelled)
             .map_err(|error| {
                 if error.code() == "DL004" {
@@ -3248,6 +3319,31 @@ fn map_nisar_range_error(error: Hdf5RangeTransferError) -> (&'static str, &'stat
 }
 
 impl ProductionDownloadWorker {
+    fn publish_zero_transfer_speed(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        attempt: u32,
+        control: &WorkerControl,
+        bytes_completed: u64,
+        progress: &mut dyn FnMut(DownloadItemProgress),
+    ) {
+        progress(DownloadItemProgress {
+            task_id: task_id.to_owned(),
+            item_id: item_id.to_owned(),
+            status: if control.is_paused() {
+                DownloadItemStatus::Paused
+            } else {
+                DownloadItemStatus::Active
+            },
+            bytes_completed,
+            total_bytes: None,
+            bytes_per_second: 0.0,
+            attempt: u64::from(attempt),
+            updated_at: timestamp_now(),
+        });
+    }
+
     fn publish_transfer_update(
         &self,
         task_id: &str,
@@ -3269,6 +3365,19 @@ impl ProductionDownloadWorker {
                     bytes_completed,
                     now,
                 );
+                // A resumed body starts at zero throughput. Initial body
+                // start remains silent so clean one-shot transfers keep their
+                // existing progress callback contract.
+                if bytes_completed > 0 {
+                    self.publish_zero_transfer_speed(
+                        task_id,
+                        item_id,
+                        attempt,
+                        control,
+                        bytes_completed,
+                        progress,
+                    );
+                }
             }
             TransferUpdate::Progress(value) => {
                 let _ = self.transfer_activity.observe_bytes(
@@ -3278,10 +3387,14 @@ impl ProductionDownloadWorker {
                     value.bytes_completed,
                     now,
                 );
-                let bytes_per_second = self
-                    .transfer_activity
-                    .member_bytes_per_second(task_id, item_id, value.attempt)
-                    .unwrap_or(0.0);
+                let completed = value.total_bytes == Some(value.bytes_completed);
+                let bytes_per_second = if completed {
+                    0.0
+                } else {
+                    self.transfer_activity
+                        .member_bytes_per_second(task_id, item_id, value.attempt)
+                        .unwrap_or(0.0)
+                };
                 progress(DownloadItemProgress {
                     task_id: task_id.to_owned(),
                     item_id: item_id.to_owned(),
@@ -3298,12 +3411,62 @@ impl ProductionDownloadWorker {
                 });
             }
             TransferUpdate::BodyStopped { attempt } => {
+                let bytes_completed = self
+                    .transfer_activity
+                    .member_bytes_completed(task_id, item_id, attempt);
                 let _ = self
                     .transfer_activity
                     .body_stopped(task_id, item_id, attempt, now);
+                let stalled = self
+                    .zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(task_id.to_owned(), item_id.to_owned(), attempt));
+                if stalled || control.is_paused() || control.is_cancelled() {
+                    self.publish_zero_transfer_speed(
+                        task_id,
+                        item_id,
+                        attempt,
+                        control,
+                        bytes_completed,
+                        progress,
+                    );
+                }
             }
-            TransferUpdate::StallReconnect { .. } => {
+            TransferUpdate::StallReconnect { attempt } => {
+                let bytes_completed = self
+                    .transfer_activity
+                    .member_bytes_completed(task_id, item_id, attempt);
                 let _ = self.transfer_activity.record_stall_reconnect(task_id, now);
+                self.zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((task_id.to_owned(), item_id.to_owned(), attempt));
+                self.publish_zero_transfer_speed(
+                    task_id,
+                    item_id,
+                    attempt,
+                    control,
+                    bytes_completed,
+                    progress,
+                );
+            }
+            TransferUpdate::ThroughputStalled {
+                attempt,
+                bytes_completed,
+            } => {
+                self.zero_speed_bodies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((task_id.to_owned(), item_id.to_owned(), attempt));
+                self.publish_zero_transfer_speed(
+                    task_id,
+                    item_id,
+                    attempt,
+                    control,
+                    bytes_completed,
+                    progress,
+                );
             }
         }
     }
@@ -3402,12 +3565,15 @@ impl ProductionDownloadWorker {
                     Some("RESORB") => insar_core::OrbitProductType::RESORB,
                     _ => insar_core::OrbitProductType::POEORB,
                 };
-                self.orbit.resolve_with_orbit_type(
-                    &work.item.item_id,
-                    work.item.acquisition_datetime.as_deref(),
-                    requested_orbit_type,
-                    &|| control.is_cancelled(),
-                )
+                self.orbit
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolve_with_orbit_type(
+                        &work.item.item_id,
+                        work.item.acquisition_datetime.as_deref(),
+                        requested_orbit_type,
+                        &|| control.is_cancelled(),
+                    )
             }
             DownloadProviderKind::AsfSentinel1 => match sentinel_resolution_plan(&work) {
                 Ok(SentinelResolutionPlan::Frozen {
@@ -3419,7 +3585,7 @@ impl ProductionDownloadWorker {
                     file_name,
                     product_type,
                 }) => resolve_asf_download(
-                    &self.asf,
+                    &*self.asf.read().unwrap_or_else(|e| e.into_inner()),
                     &work.item.item_id,
                     &file_name,
                     &product_type,
@@ -3599,18 +3765,20 @@ impl ProductionDownloadWorker {
             Arc::clone(&self.admission)
         };
         let admitted = AdmittedTransferBackend::new(transfer, admission);
-        let result = self.resolver_runtime.execute_resolver_authoritative(
-            &admitted,
-            eligible,
-            &task_id,
-            &item_id,
-            destination.clone(),
-            &|| control.is_cancelled(),
-            &|| control.is_paused(),
-            &mut |update| {
-                self.publish_transfer_update(&task_id, &item_id, &control, update, progress);
-            },
-        );
+        let result = self
+            .resolver_runtime_for_use()
+            .execute_resolver_authoritative(
+                &admitted,
+                eligible,
+                &task_id,
+                &item_id,
+                destination.clone(),
+                &|| control.is_cancelled(),
+                &|| control.is_paused(),
+                &mut |update| {
+                    self.publish_transfer_update(&task_id, &item_id, &control, update, progress);
+                },
+            );
         match result {
             Ok(result) => {
                 let outcome =
@@ -7347,9 +7515,16 @@ mod tests {
         )
         .expect("both independently routed sessions should share one worker");
         assert!(worker.shares_bhoonidhi_session(&bhoonidhi));
-        assert_eq!(worker.resolver_runtime.network_policy(), direct);
         assert_eq!(
-            worker.resolver_runtime.bhoonidhi_network_policy(),
+            worker.resolver_runtime.read().unwrap().network_policy(),
+            direct
+        );
+        assert_eq!(
+            worker
+                .resolver_runtime
+                .read()
+                .unwrap()
+                .bhoonidhi_network_policy(),
             Some(system)
         );
         assert_eq!(
@@ -7561,6 +7736,59 @@ mod tests {
     }
 
     #[test]
+    fn live_policy_update_waits_for_active_resolver_read_then_applies() {
+        let worker = ProductionDownloadWorker::new(TransferOptions::default()).unwrap();
+        let manual =
+            ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap());
+        let active_read = worker.resolver_runtime.read().unwrap();
+        worker.set_network_policy(manual.route());
+        drop(active_read);
+        assert_eq!(worker.resolver_runtime_for_use().network_policy(), manual);
+    }
+
+    #[test]
+    fn bhoonidhi_manual_to_direct_keeps_the_system_route_live() {
+        let system = ProviderNetworkPolicy::system();
+        let cdse = Arc::new(CdseNetworkFoundation::new(system).oauth_session().unwrap());
+        let endpoint = Arc::new(crate::ReqwestBhoonidhiTokenEndpoint::new(system).unwrap());
+        let bhoonidhi = Arc::new(
+            crate::BhoonidhiSession::new(system, endpoint, Arc::new(SystemClock)).unwrap(),
+        );
+        let worker = ProductionDownloadWorker::new_with_cdse_and_bhoonidhi_sessions(
+            TransferOptions::default(),
+            cdse,
+            system,
+            Arc::clone(&bhoonidhi),
+            Duration::from_secs(45),
+            TransferAdmissionController::compatibility(),
+        )
+        .unwrap();
+        let manual = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap(),
+        );
+        worker.set_network_policy(manual);
+        assert_eq!(
+            worker.bhoonidhi_transfer.as_ref().unwrap().proxy_policy(),
+            manual
+        );
+        assert_eq!(bhoonidhi.network_policy().route(), manual);
+        worker.set_network_policy(insar_core::ProxyPolicy::Direct);
+        assert_eq!(
+            worker.bhoonidhi_transfer.as_ref().unwrap().proxy_policy(),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(bhoonidhi.network_policy(), ProviderNetworkPolicy::system());
+        assert_eq!(
+            worker
+                .resolver_runtime
+                .read()
+                .unwrap()
+                .bhoonidhi_network_policy(),
+            Some(ProviderNetworkPolicy::system())
+        );
+    }
+
+    #[test]
     fn cdse_worker_uses_the_selected_route_without_changing_asf_transfer_routing() {
         for policy in [
             ProviderNetworkPolicy::system(),
@@ -7587,7 +7815,10 @@ mod tests {
                     .proxy_policy(),
                 policy.route()
             );
-            assert_eq!(worker.resolver_runtime.network_policy(), policy);
+            assert_eq!(
+                worker.resolver_runtime.read().unwrap().network_policy(),
+                policy
+            );
         }
     }
 

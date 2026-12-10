@@ -172,6 +172,128 @@ fn engine_pause_is_the_user_transition_plus_a_persisted_reason() {
 }
 
 #[test]
+fn network_pause_survives_restart_but_a_later_manual_pause_clears_eligibility() {
+    let database = TempDatabase::new("network-pause");
+    let mut store = TaskStore::open(&database.0).unwrap();
+    seed_task(&mut store, "network-task");
+    let request = command(
+        &store,
+        "network-task",
+        TaskStateCommandKind::PauseTask,
+        "network-pause",
+    );
+    store
+        .pause_task_for_network(
+            &request,
+            "connect",
+            "network-task-item-0",
+            &["network-task-item-0".to_owned()],
+            123,
+        )
+        .unwrap();
+    assert!(store
+        .pause_task_for_network(
+            &request,
+            "auth",
+            "network-task-item-0",
+            &["network-task-item-0".to_owned()],
+            123,
+        )
+        .is_err());
+    store
+        .append_network_pause_item("network-task", "network-task-item-1")
+        .unwrap();
+    assert_eq!(
+        store
+            .load_network_paused_tasks()
+            .unwrap()
+            .get("network-task")
+            .unwrap()
+            .item_ids
+            .len(),
+        2
+    );
+    drop(store);
+    let mut store = TaskStore::open(&database.0).unwrap();
+    assert_eq!(
+        store
+            .load_network_paused_tasks()
+            .unwrap()
+            .get("network-task")
+            .map(|pause| pause.cause.as_str()),
+        Some("connect")
+    );
+    let manual = command(
+        &store,
+        "network-task",
+        TaskStateCommandKind::PauseTask,
+        "manual-pause",
+    );
+    store.update_task(&manual).unwrap();
+    assert!(store.load_network_paused_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn network_resume_exhaustion_persists_and_surfaces_a_clear_event_warning() {
+    let database = TempDatabase::new("network-exhausted");
+    let mut store = TaskStore::open(&database.0).unwrap();
+    seed_task(&mut store, "network-task");
+    let request = command(
+        &store,
+        "network-task",
+        TaskStateCommandKind::PauseTask,
+        "network-pause",
+    );
+    let paused = store
+        .pause_task_for_network(
+            &request,
+            "connect",
+            "network-task-item-0",
+            &["network-task-item-0".to_owned()],
+            123,
+        )
+        .unwrap();
+    let page = store
+        .load_task_event_page(&StoreTaskEventPageRequest {
+            task_id: "network-task".to_owned(),
+            expected_revision: paused.runtime.revision,
+            before_sequence: None,
+            page_size: 10,
+        })
+        .unwrap();
+    assert_eq!(page.items[0].level, "warning");
+    assert_eq!(
+        page.items[0].message_zh,
+        "网络连接中断，任务已自动暂停；网络或代理切换后将自动尝试恢复"
+    );
+    store.mark_network_resume_exhausted("network-task").unwrap();
+    assert!(store.load_network_paused_tasks().unwrap().is_empty());
+    let event = store
+        .list_task_events("network-task")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(event.payload["network_resume_exhausted"], true);
+    assert_eq!(
+        event.payload["network_pause_diagnostic"],
+        "网络自动恢复已达上限（3 次），请检查网络或代理设置后手动继续"
+    );
+    let page = store
+        .load_task_event_page(&StoreTaskEventPageRequest {
+            task_id: "network-task".to_owned(),
+            expected_revision: paused.runtime.revision,
+            before_sequence: None,
+            page_size: 10,
+        })
+        .unwrap();
+    assert_eq!(page.items[0].level, "warning");
+    assert_eq!(
+        page.items[0].message_zh,
+        "网络自动恢复已达上限（3 次），请检查网络或代理设置后手动继续"
+    );
+}
+
+#[test]
 fn resume_or_a_later_user_pause_clears_the_reason() {
     let database = TempDatabase::new("clears");
     let mut store = TaskStore::open(&database.0).expect("open store");

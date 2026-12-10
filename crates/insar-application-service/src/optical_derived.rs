@@ -2011,7 +2011,7 @@ pub(crate) fn execute_optical_derived_item(
     transfer_activity: &insar_download::TaskTransferActivityRegistry,
     cdse_session: Option<&(
         std::sync::Arc<insar_download::CdseOAuthSession>,
-        ProviderNetworkPolicy,
+        std::sync::RwLock<ProviderNetworkPolicy>,
     )>,
     work: insar_download::DownloadWork,
     control: insar_download::WorkerControl,
@@ -2166,7 +2166,7 @@ pub(crate) fn execute_optical_derived_item(
             };
         };
         let client = match crate::sentinel2_band_delivery::build_optical_http_client(
-            *network_policy,
+            *network_policy.read().unwrap_or_else(|e| e.into_inner()),
             "EOStage/OpticalDerivedCdseStage",
             Duration::from_secs(300),
         ) {

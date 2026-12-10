@@ -84,6 +84,9 @@ impl UsgsM2mEndpoint {
 
 pub(crate) trait UsgsM2mSessionEndpoint: Send + Sync {
     fn network_policy(&self) -> ProviderNetworkPolicy;
+    fn refresh_network_policy(&self, _policy: ProviderNetworkPolicy) -> Result<(), UsgsM2mError> {
+        Ok(())
+    }
 
     fn login_token(
         &self,
@@ -176,10 +179,11 @@ pub(crate) trait UsgsM2mSessionEndpoint: Send + Sync {
 }
 
 pub(crate) struct ReqwestUsgsM2mEndpoint {
-    client: Client,
+    client: std::sync::RwLock<Client>,
     origin: Url,
-    network_policy: ProviderNetworkPolicy,
+    network_policy: std::sync::RwLock<ProviderNetworkPolicy>,
     origin_policy: OriginPolicy,
+    timeout: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -223,10 +227,11 @@ impl ReqwestUsgsM2mEndpoint {
                     )
                 })?;
         Ok(Self {
-            client,
+            client: std::sync::RwLock::new(client),
             origin,
-            network_policy,
+            network_policy: std::sync::RwLock::new(network_policy),
             origin_policy: OriginPolicy::Production,
+            timeout,
         })
     }
 
@@ -255,10 +260,11 @@ impl ReqwestUsgsM2mEndpoint {
                 )
             })?;
         Ok(Self {
-            client,
+            client: std::sync::RwLock::new(client),
             origin,
-            network_policy: ProviderNetworkPolicy::direct(),
+            network_policy: std::sync::RwLock::new(ProviderNetworkPolicy::direct()),
             origin_policy: OriginPolicy::Loopback,
+            timeout,
         })
     }
 
@@ -302,6 +308,8 @@ impl ReqwestUsgsM2mEndpoint {
         let body = Body::sized(ZeroizingReader::new(bytes), body_length);
         let mut request = self
             .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .post(self.endpoint_url(endpoint)?)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
@@ -386,7 +394,24 @@ impl ReqwestUsgsM2mEndpoint {
 
 impl UsgsM2mSessionEndpoint for ReqwestUsgsM2mEndpoint {
     fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+        *self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn refresh_network_policy(&self, policy: ProviderNetworkPolicy) -> Result<(), UsgsM2mError> {
+        if !matches!(self.origin_policy, OriginPolicy::Production) {
+            return Ok(());
+        }
+        let replacement = ReqwestUsgsM2mEndpoint::new(policy, self.timeout)?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) =
+            std::sync::RwLock::into_inner(replacement.client).unwrap_or_else(|e| e.into_inner());
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        Ok(())
     }
 
     fn login_token(

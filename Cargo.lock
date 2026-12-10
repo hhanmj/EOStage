@@ -2477,10 +2477,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "system-configuration",
  "thiserror 1.0.69",
  "tokio",
  "url",
  "uuid",
+ "windows-registry",
  "zeroize",
 ]
 

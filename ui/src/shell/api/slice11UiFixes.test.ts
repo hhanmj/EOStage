@@ -123,6 +123,20 @@ test("W4 Slice 11 - UI Fixes Test Suite (Error Codes, Channel Copy, Run ID, Task
     };
     const taskWithoutSourceTotal = mapStoreTaskSummaryToApplicationTask(summaryWithoutSourceTotal);
     assert.equal(taskWithoutSourceTotal.source_total_bytes, null, "source_total_bytes must be null when backend sends null");
+
+    const taskWithPositiveSpeed = mapStoreTaskSummaryToApplicationTask({
+      ...baseSummary,
+      bytes_per_second: 200294,
+    });
+    assert.equal(taskWithPositiveSpeed.bytes_per_second, 200294);
+    assert.ok(taskWithPositiveSpeed.speed_formatted?.endsWith("/s"));
+
+    const taskWithZeroSpeed = mapStoreTaskSummaryToApplicationTask({
+      ...baseSummary,
+      bytes_per_second: 0,
+    });
+    assert.equal(taskWithZeroSpeed.bytes_per_second, 0);
+    assert.equal(taskWithZeroSpeed.speed_formatted, undefined);
   });
 
   // --------------------------------------------------------------------------
