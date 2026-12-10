@@ -55,7 +55,9 @@ import {
   middleTruncateFilename,
 } from "./taskDetailLogic.ts";
 import {
+  isTauriDesktopHost,
   loadApplicationTaskPage,
+  revealLocalFile,
 } from "../../lib/bridge.ts";
 import {
   detectMissingComponentsFromError,
@@ -283,7 +285,9 @@ export function DownloadTaskRow({
   }, [task.status, task.revision, task.updated_at]);
 
   const hasCachedSingleScene =
-    scenePage?.taskId === task.task_id && scenePage.items.length > 0;
+    scenePage?.taskId === task.task_id &&
+    scenePage.revision === task.revision &&
+    scenePage.items.length > 0;
   const needSingleSceneAutoLoad =
     task.category === "scene_download" &&
     task.items_count === 1 &&
@@ -1207,7 +1211,15 @@ export function DownloadTaskRow({
                                     {onOpenFolder && (
                                       <button
                                         type="button"
-                                        onClick={() => void openFolder(onOpenFolder)}
+                                        onClick={() => {
+                                          void (async () => {
+                                            if (isTauriDesktopHost()) {
+                                              const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                              if (res.ok) return;
+                                            }
+                                            await openFolder(onOpenFolder);
+                                          })();
+                                        }}
                                         aria-label={t("downloads.detail.locateFile")}
                                         title={deliverable.path}
                                         className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"

@@ -11,6 +11,8 @@ export type AuxiliaryExtentMode = "study_area" | "scene_coverage" | "redraw_on_m
 export interface CompanionState {
   preciseOrbit: boolean;
   dem: boolean;
+  demConvertToWgs84Ellipsoid?: boolean;
+  demExportSarscape?: boolean;
   gacos: boolean;
   extentMode: AuxiliaryExtentMode;
 }
@@ -126,6 +128,46 @@ export function setSavedCompanionDemPreference(resourceId: string, enabled: bool
     if (!storage) return;
     const key = `${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem`;
     storage.setItem(key, String(enabled));
+  } catch {
+    // Fail-closed safely
+  }
+}
+
+export function getSavedCompanionDemExportOptions(resourceId: string): {
+  convertToWgs84Ellipsoid: boolean;
+  exportSarscape: boolean;
+} {
+  const defaults = { convertToWgs84Ellipsoid: true, exportSarscape: true };
+  if (!isSarCompanionResource(resourceId)) return defaults;
+  try {
+    const storage = getStorage();
+    if (!storage) return defaults;
+    const wgs84Raw = storage.getItem(`${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_wgs84`);
+    const sarscapeRaw = storage.getItem(`${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_sarscape`);
+    return {
+      convertToWgs84Ellipsoid: wgs84Raw === null ? true : wgs84Raw === "true",
+      exportSarscape: sarscapeRaw === null ? true : sarscapeRaw === "true",
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function setSavedCompanionDemExportOptions(
+  resourceId: string,
+  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+): void {
+  try {
+    const storage = getStorage();
+    if (!storage) return;
+    storage.setItem(
+      `${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_wgs84`,
+      String(options.convertToWgs84Ellipsoid),
+    );
+    storage.setItem(
+      `${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_sarscape`,
+      String(options.exportSarscape),
+    );
   } catch {
     // Fail-closed safely
   }

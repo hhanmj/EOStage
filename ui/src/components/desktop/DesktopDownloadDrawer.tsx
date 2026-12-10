@@ -22,7 +22,7 @@ import {
   Maximize2,
   Search,
 } from "lucide-react";
-import { useI18n } from "@/i18n";
+import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type {
   AccountId,
@@ -52,6 +52,7 @@ import {
   isTauriDesktopHost,
   loadApplicationTaskEventPage,
   loadApplicationTaskPage,
+  revealLocalFile,
   updateApplicationDownloadTask,
   type TaskEventProjection,
 } from "@/lib/bridge";
@@ -2962,7 +2963,15 @@ export function TaskDetailView({
                               {onOpenFolder && (
                                 <button
                                   type="button"
-                                  onClick={() => void handleOpenFolder()}
+                                  onClick={() => {
+                                    void (async () => {
+                                      if (isTauriDesktopHost()) {
+                                        const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                        if (res.ok) return;
+                                      }
+                                      await handleOpenFolderClick();
+                                    })();
+                                  }}
                                   aria-label={t("downloads.detail.locateFile")}
                                   title={deliverable.path}
                                   className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"

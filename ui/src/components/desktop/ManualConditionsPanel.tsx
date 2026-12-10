@@ -114,7 +114,6 @@ import {
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
 import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
-import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
 import {
   sarFilterProfile,
   resolveEffectiveNumericBounds,
@@ -1299,11 +1298,31 @@ export function ManualConditionsPanel({
     return outputs;
   };
 
+  const demPlanRequestGenRef = useRef(0);
+  const latestDemPreviewParamsRef = useRef({
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  });
+  latestDemPreviewParamsRef.current = {
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  };
+
+  const expectedSourceDatumForDem = (source: string): string => {
+    if (source.startsWith("COP") || source === "FABDEM") return "EGM2008";
+    if (source === "NISAR_DEM" || source.endsWith("_ELLIPSOIDAL")) return "WGS84_ELLIPSOID";
+    return "EGM96";
+  };
+
   const handlePreviewDemPlan = async (overrides?: {
     convertToWgs84Ellipsoid?: boolean;
     exportSarscape?: boolean;
   }) => {
-    if (!workingAoi || toolPreviewBusy) return;
+    if (!workingAoi) return;
+    const reqGen = ++demPlanRequestGenRef.current;
+    const reqDataset = demSource;
     const nextWgs84 = overrides?.convertToWgs84Ellipsoid ?? autoConvertEllipsoid;
     const nextSarscape = overrides?.exportSarscape ?? exportSarscape;
     setToolPreviewBusy(true);
@@ -1315,17 +1334,25 @@ export function ManualConditionsPanel({
         workingAoi.south,
         workingAoi.north,
         targetOut,
-        demSource,
+        reqDataset,
         "auto",
         {
           convertToWgs84Ellipsoid: nextWgs84,
           exportSarscape: nextSarscape,
         },
       );
+      if (
+        reqGen !== demPlanRequestGenRef.current ||
+        reqDataset !== latestDemPreviewParamsRef.current.demSource ||
+        nextWgs84 !== latestDemPreviewParamsRef.current.autoConvertEllipsoid ||
+        nextSarscape !== latestDemPreviewParamsRef.current.exportSarscape
+      ) {
+        return;
+      }
       if (plan && plan.ok) {
         const p = (plan.plan || {}) as Record<string, unknown>;
         const resolvedSourceDatum = String(
-          p.source_vertical_datum || (demSource.startsWith("COP") ? "EGM2008" : "EGM96"),
+          p.source_vertical_datum || expectedSourceDatumForDem(reqDataset),
         );
         const resolvedTargetDatum =
           typeof p.target_vertical_datum === "string" && p.target_vertical_datum.trim()
@@ -1341,14 +1368,14 @@ export function ManualConditionsPanel({
           : buildProjectedDemOutputs(
               resolvedRawPath,
               targetOut,
-              String(p.dataset || demSource),
+              String(p.dataset || reqDataset),
               nextWgs84,
               nextSarscape,
             );
         updateWorkbenchToolOptions({
           lastDemPlanSummary: {
             ok: true,
-            dataset: String(p.dataset || demSource),
+            dataset: String(p.dataset || reqDataset),
             tileCount: typeof p.tile_count === "number" ? p.tile_count : estimatedDemTileCount,
             sourceDatum: resolvedSourceDatum,
             targetDatum: resolvedTargetDatum,
@@ -1364,7 +1391,9 @@ export function ManualConditionsPanel({
       }
     } catch {
     } finally {
-      setToolPreviewBusy(false);
+      if (reqGen === demPlanRequestGenRef.current) {
+        setToolPreviewBusy(false);
+      }
     }
   };
 
@@ -1378,29 +1407,37 @@ export function ManualConditionsPanel({
     ) {
       return;
     }
-    const nextTargetDatum = autoConvertEllipsoid ? "WGS84_ELLIPSOID" : summary.sourceDatum;
+    const datasetChanged = summary.dataset !== demSource;
+    const nextSourceDatum = datasetChanged
+      ? expectedSourceDatumForDem(demSource)
+      : summary.sourceDatum;
+    const nextRawPath = datasetChanged ? "" : summary.rawDemPath;
+    const nextTargetDatum = autoConvertEllipsoid ? "WGS84_ELLIPSOID" : nextSourceDatum;
     const nextOutputs = buildProjectedDemOutputs(
-      summary.rawDemPath,
+      nextRawPath,
       summary.outputDir,
       demSource,
       autoConvertEllipsoid,
       exportSarscape,
     );
+    const rawEntry = nextOutputs.find((o) => o.role === "raw_dem");
     const ellipsoidEntry = nextOutputs.find((o) => o.role === "ellipsoid_dem");
     const sarscapeEntry = nextOutputs.find((o) => o.role === "sarscape_dem");
     updateWorkbenchToolOptions({
       lastDemPlanSummary: {
         ...summary,
         dataset: demSource,
+        sourceDatum: nextSourceDatum,
         targetDatum: nextTargetDatum,
         convertToWgs84Ellipsoid: autoConvertEllipsoid,
         exportSarscape,
         plannedOutputs: nextOutputs,
+        rawDemPath: rawEntry?.path ?? nextRawPath,
         ellipsoidDemPath: ellipsoidEntry?.path ?? "",
         sarscapeDemPath: sarscapeEntry?.path ?? "",
       },
     });
-    if (workingAoi && scientificMode === "dem" && !toolPreviewBusy) {
+    if (workingAoi && scientificMode === "dem") {
       void handlePreviewDemPlan({
         convertToWgs84Ellipsoid: autoConvertEllipsoid,
         exportSarscape,

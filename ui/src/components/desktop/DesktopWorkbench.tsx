@@ -183,6 +183,8 @@ import {
   setSavedCompanionOrbitPreference,
   getSavedCompanionDemPreference,
   setSavedCompanionDemPreference,
+  getSavedCompanionDemExportOptions,
+  setSavedCompanionDemExportOptions,
   getSavedCompanionGacosPreference,
   setSavedCompanionGacosPreference,
   getSavedCompanionExtentMode,
@@ -1794,17 +1796,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     layout: DownloadAcquisitionDraft["layout"];
     includePreciseOrbit?: boolean;
     includeDem?: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     includeGacos?: boolean;
     opticalDelivery?: OpticalConfirmationDelivery;
   } | null>(null);
-  const [companionState, setCompanionState] = useState<CompanionState>(() => ({
-    preciseOrbit:
-      getSavedCompanionOrbitPreference("science.sentinel-1.standard.v1")
-      ?? getDefaultPreciseOrbit("science.sentinel-1.standard.v1"),
-    dem: getSavedCompanionDemPreference("science.sentinel-1.standard.v1"),
-    gacos: getSavedCompanionGacosPreference("science.sentinel-1.standard.v1"),
-    extentMode: getSavedCompanionExtentMode("science.sentinel-1.standard.v1"),
-  }));
+  const [companionState, setCompanionState] = useState<CompanionState>(() => {
+    const demExport = getSavedCompanionDemExportOptions("science.sentinel-1.standard.v1");
+    return {
+      preciseOrbit:
+        getSavedCompanionOrbitPreference("science.sentinel-1.standard.v1")
+        ?? getDefaultPreciseOrbit("science.sentinel-1.standard.v1"),
+      dem: getSavedCompanionDemPreference("science.sentinel-1.standard.v1"),
+      demConvertToWgs84Ellipsoid: demExport.convertToWgs84Ellipsoid,
+      demExportSarscape: demExport.exportSarscape,
+      gacos: getSavedCompanionGacosPreference("science.sentinel-1.standard.v1"),
+      extentMode: getSavedCompanionExtentMode("science.sentinel-1.standard.v1"),
+    };
+  });
   const [standaloneCompanionBusy, setStandaloneCompanionBusy] = useState(false);
   const companionStateRef = useRef(companionState);
   companionStateRef.current = companionState;
@@ -2062,12 +2071,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   useEffect(() => {
     const savedOrbit = getSavedCompanionOrbitPreference(activeResourceId);
     const savedDem = getSavedCompanionDemPreference(activeResourceId);
+    const savedDemExport = getSavedCompanionDemExportOptions(activeResourceId);
     const savedGacos = getSavedCompanionGacosPreference(activeResourceId);
     const savedExtent = getSavedCompanionExtentMode(activeResourceId);
     setCompanionState((prev) => ({
       ...prev,
       preciseOrbit: savedOrbit ?? getDefaultPreciseOrbit(activeResourceId),
       dem: savedDem,
+      demConvertToWgs84Ellipsoid: savedDemExport.convertToWgs84Ellipsoid,
+      demExportSarscape: savedDemExport.exportSarscape,
       gacos: savedGacos,
       extentMode: savedExtent,
     }));
@@ -7119,7 +7131,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
         const anyGisWork = opts.convertToWgs84Ellipsoid || opts.exportSarscape;
         try {
-          const res = await startDemDownloadBbox(
+          let res = await startDemDownloadBbox(
             bbox.west,
             bbox.east,
             bbox.south,
@@ -7131,6 +7143,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             "auto",
             opts,
           );
+          if (res && !res.ok && (res as { code?: string }).code === "DEM_AOI_BBOX_STALE") {
+            res = await startDemDownload(
+              outputDir,
+              "COP30",
+              "auto",
+              anyGisWork,
+              "auto",
+              opts,
+            );
+          }
           if (res && res.ok) {
             return { ok: true };
           }
@@ -7184,6 +7206,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     layout,
     includePreciseOrbit,
     includeDem,
+    demConvertToWgs84Ellipsoid,
+    demExportSarscape,
     includeGacos,
     scope,
     excludedItemIds,
@@ -7200,6 +7224,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     layout: DownloadAcquisitionDraft["layout"];
     includePreciseOrbit?: boolean;
     includeDem?: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     includeGacos?: boolean;
     scope: "row" | "checked" | "all_matching";
     excludedItemIds?: string[];
@@ -7582,12 +7608,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           demScenes
         );
         if (demBbox) {
-          const demRes = await runCompanionCop30DemWithPrompt(demBbox, outputRoot, () => {
-            setTaskOutcomeNotice({
-              tone: "neutral",
-              text: "已同步创建 30m 参考 DEM 下载任务",
-            });
-          });
+          const demRes = await runCompanionCop30DemWithPrompt(
+            demBbox,
+            outputRoot,
+            () => {
+              setTaskOutcomeNotice({
+                tone: "neutral",
+                text: "已同步创建 30m 参考 DEM 下载任务",
+              });
+            },
+            {
+              convertToWgs84Ellipsoid:
+                demConvertToWgs84Ellipsoid ??
+                companionStateRef.current.demConvertToWgs84Ellipsoid ??
+                true,
+              exportSarscape:
+                demExportSarscape ??
+                companionStateRef.current.demExportSarscape ??
+                true,
+            },
+          );
           if (demRes.ok && notice) {
             notice = {
               ...notice,
@@ -8973,7 +9013,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       request_gacos: gacosPreference,
                     }
                   : {}),
-              ...(sarCompanionApplicable ? { request_dem: demPreference } : {}),
+              ...(sarCompanionApplicable
+                ? {
+                    request_dem: demPreference,
+                    dem_convert_to_wgs84_ellipsoid:
+                      companionStateRef.current.demConvertToWgs84Ellipsoid ?? true,
+                    dem_export_sarscape:
+                      companionStateRef.current.demExportSarscape ?? true,
+                  }
+                : {}),
             },
           },
           destinationPrefill: outputRoot,
@@ -8993,6 +9041,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         layout,
         includePreciseOrbit: batchSettings.includePreciseOrbit ?? (orbitApplicable ? orbitPreference : undefined),
         includeDem: batchSettings.includeDem ?? (sarCompanionApplicable ? demPreference : undefined),
+        demConvertToWgs84Ellipsoid:
+          batchSettings.demConvertToWgs84Ellipsoid ??
+          companionStateRef.current.demConvertToWgs84Ellipsoid ??
+          true,
+        demExportSarscape:
+          batchSettings.demExportSarscape ??
+          companionStateRef.current.demExportSarscape ??
+          true,
         includeGacos: batchSettings.includeGacos ?? (sarCompanionApplicable ? gacosPreference : undefined),
         scope: "row",
         overrideResourceId: targetResourceId,
@@ -9159,7 +9215,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                         request_gacos: gacosPreference,
                       }
                     : {}),
-                ...(sarCompanionApplicable ? { request_dem: demPreference } : {}),
+                ...(sarCompanionApplicable
+                  ? {
+                      request_dem: demPreference,
+                      dem_convert_to_wgs84_ellipsoid:
+                        companionStateRef.current.demConvertToWgs84Ellipsoid ?? true,
+                      dem_export_sarscape:
+                        companionStateRef.current.demExportSarscape ?? true,
+                    }
+                  : {}),
               },
             },
             destinationPrefill: outputRoot,
@@ -9726,7 +9790,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   request_gacos: batchSettings?.includeGacos ?? gacosPreference,
                 }
               : {}),
-          ...(sarCompanionApplicable ? { request_dem: batchSettings?.includeDem ?? demPreference } : {}),
+          ...(sarCompanionApplicable
+            ? {
+                request_dem: batchSettings?.includeDem ?? demPreference,
+                dem_convert_to_wgs84_ellipsoid:
+                  batchSettings?.demConvertToWgs84Ellipsoid ??
+                  companionStateRef.current.demConvertToWgs84Ellipsoid ??
+                  true,
+                dem_export_sarscape:
+                  batchSettings?.demExportSarscape ??
+                  companionStateRef.current.demExportSarscape ??
+                  true,
+              }
+            : {}),
         },
       },
       destinationPrefill: batchSettings?.outputRoot ?? outputRoot,
@@ -11679,11 +11755,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (wantDem) {
         const demBbox = resolveAuxiliaryExtent(curCompanion.extentMode, workingAoi, targetScenes);
         if (demBbox) {
-          const demRes = await runCompanionCop30DemWithPrompt(demBbox, targetOutput, () => {
-            const msg = "已单独创建配套下载：30m 参考 DEM";
-            setTaskOutcomeNotice({ tone: "neutral", text: msg });
-            emitTopToast({ text: msg, tone: "success" });
-          });
+          const demRes = await runCompanionCop30DemWithPrompt(
+            demBbox,
+            targetOutput,
+            () => {
+              const msg = "已单独创建配套下载：30m 参考 DEM";
+              setTaskOutcomeNotice({ tone: "neutral", text: msg });
+              emitTopToast({ text: msg, tone: "success" });
+            },
+            {
+              convertToWgs84Ellipsoid: curCompanion.demConvertToWgs84Ellipsoid ?? true,
+              exportSarscape: curCompanion.demExportSarscape ?? true,
+            },
+          );
           if (demRes.ok) {
             notes.push("30m 参考 DEM");
           } else if (!demRes.prompted) {
@@ -12982,8 +13066,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onConfirmSarCompanions={async ({ includeDem, demConvertToWgs84Ellipsoid, demExportSarscape, outputDir }) => {
             const targetResId =
               downloadConfirmationDraft?.frozenResourceId || activeResourceIdRef.current;
+            const resolvedWgs84 = demConvertToWgs84Ellipsoid ?? companionStateRef.current.demConvertToWgs84Ellipsoid ?? true;
+            const resolvedSarscape = demExportSarscape ?? companionStateRef.current.demExportSarscape ?? true;
             setSavedCompanionDemPreference(targetResId, includeDem);
-            setCompanionState((prev) => ({ ...prev, dem: includeDem }));
+            setSavedCompanionDemExportOptions(targetResId, {
+              convertToWgs84Ellipsoid: resolvedWgs84,
+              exportSarscape: resolvedSarscape,
+            });
+            companionStateRef.current = {
+              ...companionStateRef.current,
+              dem: includeDem,
+              demConvertToWgs84Ellipsoid: resolvedWgs84,
+              demExportSarscape: resolvedSarscape,
+            };
+            setCompanionState((prev) => ({
+              ...prev,
+              dem: includeDem,
+              demConvertToWgs84Ellipsoid: resolvedWgs84,
+              demExportSarscape: resolvedSarscape,
+            }));
+            setConfirmedDownloadSettings((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    includeDem,
+                    demConvertToWgs84Ellipsoid: resolvedWgs84,
+                    demExportSarscape: resolvedSarscape,
+                  }
+                : prev,
+            );
             if (!includeDem) return;
             const allKnownScenes = downloadConfirmationDraft?.frozenSelectedScenes
               ? [...downloadConfirmationDraft.frozenSelectedScenes]
@@ -13011,8 +13122,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   });
                 },
                 {
-                  convertToWgs84Ellipsoid: demConvertToWgs84Ellipsoid ?? true,
-                  exportSarscape: demExportSarscape ?? true,
+                  convertToWgs84Ellipsoid: resolvedWgs84,
+                  exportSarscape: resolvedSarscape,
                 },
               );
               void taskOverviewSource.refreshNow().catch(() => {});
@@ -13343,6 +13454,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 confirmed.outputRoot.trim(),
               );
             }
+            const confirmedIncludeDem =
+              typeof confirmed.acquisition.frozenParameters?.request_dem === "boolean"
+                ? confirmed.acquisition.frozenParameters.request_dem
+                : companionStateRef.current.dem;
+            const confirmedDemWgs84 =
+              typeof confirmed.acquisition.frozenParameters?.dem_convert_to_wgs84_ellipsoid === "boolean"
+                ? confirmed.acquisition.frozenParameters.dem_convert_to_wgs84_ellipsoid
+                : companionStateRef.current.demConvertToWgs84Ellipsoid ?? true;
+            const confirmedDemSarscape =
+              typeof confirmed.acquisition.frozenParameters?.dem_export_sarscape === "boolean"
+                ? confirmed.acquisition.frozenParameters.dem_export_sarscape
+                : companionStateRef.current.demExportSarscape ?? true;
             setConfirmedDownloadSettings({
               batchId: confirmed.sourceBatchId,
               outputRoot: confirmed.outputRoot,
@@ -13350,8 +13473,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               layout: confirmed.layout,
               ...(includePreciseOrbit !== undefined ? { includePreciseOrbit } : {}),
               ...(includeGacos !== undefined ? { includeGacos } : {}),
-              ...(typeof companionStateRef.current.dem === "boolean"
-                ? { includeDem: companionStateRef.current.dem }
+              ...(typeof confirmedIncludeDem === "boolean"
+                ? {
+                    includeDem: confirmedIncludeDem,
+                    demConvertToWgs84Ellipsoid: confirmedDemWgs84,
+                    demExportSarscape: confirmedDemSarscape,
+                  }
                 : {}),
               ...(opticalDelivery ? { opticalDelivery } : {}),
             });

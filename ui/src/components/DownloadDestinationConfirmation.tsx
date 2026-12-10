@@ -507,33 +507,29 @@ export function DownloadDestinationConfirmation({
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              demConvertToWgs84Ellipsoid: demConvertToWgs84,
-              demExportSarscape,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
       } else {
-        await onConfirm(submitting.confirmedDraft);
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              demConvertToWgs84Ellipsoid: demConvertToWgs84,
-              demExportSarscape,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
+        await onConfirm(submitting.confirmedDraft);
       }
       dispatch({ type: "submission_succeeded" });
     } catch (cause) {

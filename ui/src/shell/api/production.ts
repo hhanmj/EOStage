@@ -40,7 +40,7 @@ import { defaultUnifiedClient } from "./unifiedClient.ts";
 import { projectSnapshotItemToSceneRow, formatBytes } from "./rowProjection.ts";
 import { projectFrozenItemToScene } from "../../lib/applicationServiceProjection.ts";
 import { isTauriDesktopHost, getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
-import { humanTaskLabel } from "./taskCardNaming.ts";
+import { humanTaskLabel, isDemTaskSummary } from "./taskCardNaming.ts";
 import { isTaskHistoryRow } from "./taskLogic.ts";
 
 export const isFixtureBackend = (): boolean => false;
@@ -329,10 +329,7 @@ export async function getAccountStatuses(): Promise<AccountStatus[]> {
  * 因此依 dataset_id 前缀推导类目：dataset_id 以 "dem." 开头为 dem_convert，否则为 scene_download。
  */
 export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary): ApplicationTask {
-  const isDem =
-    (typeof summary.dataset_id === "string" && summary.dataset_id.startsWith("dem."))
-    || summary.operation?.kind === "dem"
-    || summary.operation?.approved_worker_operation === "dem_download";
+  const isDem = isDemTaskSummary(summary);
   const batchId = (summary.batch_id || "").trim();
   const isExpandedAssetBatch =
     batchId.startsWith("landsat-assets-batch-")

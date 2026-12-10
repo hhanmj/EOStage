@@ -11,6 +11,11 @@ import {
 } from "../../components/desktop/downloadFilterLogic.ts";
 import { humanTaskLabel } from "./taskCardNaming.ts";
 import { taskPageToSceneItems } from "./sceneProgress.ts";
+import { classifyDetailTaskKind } from "../../components/desktop/taskDetailLogic.ts";
+import {
+  mapCoreTaskSummaryToStoreTaskSummary,
+  projectHistoryTaskSummaryToApplicationTask,
+} from "../../lib/desktopHistoryPageProjection.ts";
 
 test("extractDemDeliverables reads all 5 roles from metadata and falls back to legacy destination", () => {
   const full = extractDemDeliverables({
@@ -105,4 +110,71 @@ test("DEM tasks never fall back to SAR 影像 in card naming or type classificat
   });
   assert.notEqual(label.title, "SAR 影像");
   assert.ok(label.title.includes("Copernicus DEM 30m"));
+});
+
+test("Major-1: history projection preserves operation and classifies compat.dem / NISAR_DEM / FABDEM as DEM", () => {
+  const baseCoreSummary = {
+    task_id: "dem-hist-1",
+    batch_id: "",
+    provider_id: "compat.dem",
+    dataset_id: "FABDEM",
+    concurrency: 1,
+    task_type: null,
+    created_at: "2026-12-01T10:00:00Z",
+    status: "completed" as const,
+    revision: 3,
+    updated_at: "2026-12-01T10:05:00Z",
+    selected_count: 1,
+    delivery_requested_count: 1,
+    delivery_rejected_count: 0,
+    checked_count: 1,
+    active_count: 0,
+    paused_count: 0,
+    queued_count: 0,
+    completed_count: 1,
+    failed_count: 0,
+    skipped_count: 0,
+    cancelled_count: 0,
+    terminal_bytes: 1024,
+    active_bytes: 0,
+    other_bytes: 0,
+    transferred_bytes: 1024,
+    total_bytes: 1024,
+    source_total_bytes: null,
+    bytes_per_second: 0,
+    transfer_active_millis: 1000,
+    active_item: null,
+    output_root: "/tmp/dem",
+    layout: "direct" as const,
+    operation: {
+      kind: "dem",
+      approved_worker_operation: "dem_download",
+    },
+    source_task_id: null,
+    auxiliary_kind: null,
+    actionable: false,
+  };
+
+  const storeSummary = mapCoreTaskSummaryToStoreTaskSummary(baseCoreSummary as never);
+  assert.equal(storeSummary.operation?.kind, "dem");
+  assert.equal(storeSummary.operation?.approved_worker_operation, "dem_download");
+
+  const appTask = projectHistoryTaskSummaryToApplicationTask(baseCoreSummary as never);
+  assert.equal(appTask.category, "dem_convert");
+  assert.equal(appTask.name, "FABDEM 30m 去林冠地面高程");
+  assert.equal(classifyDetailTaskKind(appTask), "dem");
+
+  const nisarDem = humanTaskLabel({
+    task_id: "dem-nisar-1",
+    dataset_id: "NISAR_DEM",
+    provider_id: "compat.dem",
+  });
+  assert.equal(nisarDem.title, "NISAR Copernicus DEM");
+
+  const nullDatasetCompatDem = humanTaskLabel({
+    task_id: "dem-compat-null",
+    dataset_id: null,
+    provider_id: "compat.dem",
+  });
+  assert.notEqual(nullDatasetCompatDem.title, "SAR 影像");
 });

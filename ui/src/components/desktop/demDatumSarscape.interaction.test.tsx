@@ -180,7 +180,7 @@ test("3. Companion 30m DEM in DownloadDestinationConfirmation exposes both indep
         request_dem: false,
       },
     },
-    destinationPrefill: "/Users/test/s1-out",
+    destinationPrefill: "E:/EOStage/s1-out",
     layout: "direct",
     taskPolicy: "default",
     concurrency: 2,
@@ -190,7 +190,7 @@ test("3. Companion 30m DEM in DownloadDestinationConfirmation exposes both indep
     <I18nProvider>
       <DownloadDestinationConfirmation
         draft={draft}
-        chooseDirectory={async () => "/Users/test/s1-out"}
+        chooseDirectory={async () => "E:/EOStage/s1-out"}
         onCancel={() => {}}
         onConfirm={async () => {}}
         onConfirmSarCompanions={async (opts) => {
@@ -386,6 +386,14 @@ test("4. DownloadTaskRow and TaskDetailView render all 5 dem_deliverables with r
   assert.ok(detailView.getByTestId("detail-dem-deliverable-sarscape_hdr"));
   assert.ok(detailView.getByTestId("detail-dem-deliverable-sarscape_sml"));
   assert.ok(detailView.getByText("已生成 5 个交付文件"));
+
+  // Blocker-1: clicking locate button inside TaskDetailView must not throw ReferenceError.
+  const detailLocateButtons = detailView.getAllByRole("button", { name: "定位文件" });
+  assert.equal(detailLocateButtons.length, 5);
+  fireEvent.click(detailLocateButtons[0]);
+  await waitFor(() => {
+    assert.equal(openedCount, 2);
+  });
 });
 
 test("5. bridge sends both convert_to_wgs84_ellipsoid and export_sarscape explicitly for all 4 combinations", async () => {
@@ -399,7 +407,7 @@ test("5. bridge sends both convert_to_wgs84_ellipsoid and export_sarscape explic
     readiness: { schema_version: 11, ready: true },
     workspace_context: {
       workspace_id: "workspace-dem",
-      workspace_root: "/Users/test/ws",
+      workspace_root: "/tmp/eostage-test/ws",
       workspace_name: "Workspace",
       project_id: "project-dem",
       project_name: "Project",
@@ -499,7 +507,7 @@ test("5. bridge sends both convert_to_wgs84_ellipsoid and export_sarscape explic
         117.2,
         31.8,
         32.0,
-        "/Users/test/dem-out",
+        "/tmp/eostage-test/dem-out",
         "COP30",
         "auto",
         { convertToWgs84Ellipsoid: convertWgs84, exportSarscape },
@@ -520,7 +528,7 @@ test("5. bridge sends both convert_to_wgs84_ellipsoid and export_sarscape explic
         117.2,
         31.8,
         32.0,
-        "/Users/test/dem-out",
+        "/tmp/eostage-test/dem-out",
         "COP30",
         "auto",
         convertWgs84 || exportSarscape,
@@ -543,4 +551,256 @@ test("5. bridge sends both convert_to_wgs84_ellipsoid and export_sarscape explic
     delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   }
+});
+
+test("6. Major-2: unchecking 30m DEM alone still calls onConfirmSarCompanions with includeDem=false", async () => {
+  const companionPayloads: Array<{ includeDem: boolean }> = [];
+  const confirmedFrozenParams: Array<Record<string, unknown>> = [];
+
+  const draft = createDownloadAcquisitionDraft({
+    sourceBatchId: "batch-s1-uncheck",
+    sourceBatchRevision: 1,
+    selectionScope: "checked",
+    selectedProductIds: ["S1A_IW_SLC__1"],
+    frozenResourceId: "asf.sentinel-1.slc.v1",
+    acquisition: {
+      kind: "generic_sar",
+      frozenParameters: {
+        dataset: "SENTINEL-1",
+        product_type: "SLC",
+        allow_companion_orbit: true,
+        download_orbit: false,
+        request_dem: true,
+        dem_convert_to_wgs84_ellipsoid: true,
+        dem_export_sarscape: false,
+      },
+    },
+    destinationPrefill: "E:/EOStage/s1-out",
+    layout: "direct",
+    taskPolicy: "default",
+    concurrency: 2,
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadDestinationConfirmation
+        draft={draft}
+        chooseDirectory={async () => "E:/EOStage/s1-out"}
+        onCancel={() => {}}
+        onConfirm={async (confirmed) => {
+          confirmedFrozenParams.push(confirmed.acquisition.frozenParameters ?? {});
+        }}
+        onConfirmSarCompanions={async (opts) => {
+          companionPayloads.push({ includeDem: opts.includeDem });
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  // Uncheck 30m DEM while orbit & gacos remain false.
+  const demCheckbox = view.getByTestId("confirm-checkbox-dem") as HTMLInputElement;
+  assert.equal(demCheckbox.checked, true);
+  fireEvent.click(demCheckbox);
+  assert.equal(demCheckbox.checked, false);
+
+  fireEvent.click(view.getByRole("button", { name: /创建下载任务/ }));
+
+  await waitFor(() => {
+    assert.equal(companionPayloads.length, 1);
+    assert.equal(confirmedFrozenParams.length, 1);
+  });
+  assert.equal(companionPayloads[0].includeDem, false);
+});
+
+test("7. Major-3: switching DEM source clears stale sourceDatum/rawDemPath and ignores stale async plan responses", async () => {
+  updateWorkbenchToolOptions({
+    lastDemPlanSummary: {
+      ok: true,
+      dataset: "COP30",
+      tileCount: 1,
+      sourceDatum: "EGM2008",
+      targetDatum: "EGM2008",
+      convertToWgs84Ellipsoid: false,
+      exportSarscape: false,
+      rawDemPath: "/tmp/dem/cop30.tif",
+      ellipsoidDemPath: "",
+      sarscapeDemPath: "",
+      outputDir: "/tmp/dem",
+    },
+  });
+
+  let resolveCop30Plan: ((v: unknown) => void) | null = null;
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      standaloneDem: (req: { dataset: string }) =>
+        new Promise((resolve) => {
+          if (req.dataset === "COP30") {
+            resolveCop30Plan = resolve;
+          } else {
+            resolve({
+              ok: true,
+              result: {
+                ok: true,
+                plan: {
+                  source_vertical_datum: "EGM96",
+                  target_vertical_datum: "EGM96",
+                  convert_to_wgs84_ellipsoid: false,
+                  export_sarscape: false,
+                  raw_dem_path: "/tmp/dem/nasadem.tif",
+                  planned_outputs: [{ role: "raw_dem", path: "/tmp/dem/nasadem.tif" }],
+                },
+              },
+            });
+          }
+        }),
+    } as never,
+  });
+
+  function SwitchHarness({ source }: { source: string }) {
+    return (
+      <I18nProvider>
+        <ManualConditionsPanel
+          {...basePanelProps()}
+          demSource={source}
+          autoConvertEllipsoid={false}
+          exportSarscape={false}
+        />
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<SwitchHarness source="COP30" />);
+  // Trigger in-flight COP30 preview
+  fireEvent.click(view.getByTestId("dem-preview-plan-btn"));
+  // Switch to NASADEM (EGM96) before COP30 resolves
+  view.rerender(<SwitchHarness source="NASADEM" />);
+
+  await waitFor(() => {
+    const summary = view.getByTestId("dem-preview-plan-summary");
+    assert.ok(summary.textContent?.includes("EGM96 → EGM96"));
+    assert.ok(!summary.textContent?.includes("cop30.tif"));
+  });
+
+  // Resolve stale COP30 response late; it must NOT overwrite NASADEM's EGM96 preview
+  if (resolveCop30Plan) {
+    (resolveCop30Plan as (v: unknown) => void)({
+      ok: true,
+      result: {
+        ok: true,
+        plan: {
+          source_vertical_datum: "EGM2008",
+          target_vertical_datum: "EGM2008",
+          raw_dem_path: "/tmp/dem/cop30.tif",
+        },
+      },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  const summaryAfter = view.getByTestId("dem-preview-plan-summary");
+  assert.ok(summaryAfter.textContent?.includes("EGM96 → EGM96"));
+  assert.ok(!summaryAfter.textContent?.includes("cop30.tif"));
+});
+
+test("8. Major-4: DownloadTaskRow refreshes taskPage when revision advances from running to completed", async () => {
+  const deliverables = [
+    { role: "raw_dem", path: "/tmp/dem/cop30_merged.tif", size_bytes: 1024 },
+    { role: "ellipsoid_dem", path: "/tmp/dem/cop30_merged_ellipsoid.tif", size_bytes: 2048 },
+  ];
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { expected_revision: number }) => ({
+        ok: true,
+        page: {
+          task_id: "dem-rev-1",
+          revision: req.expected_revision,
+          page_index: 0,
+          page_size: 100,
+          total_count: 1,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: req.expected_revision === 1 ? ("active" as const) : ("completed" as const),
+              bytes_completed: req.expected_revision === 1 ? 512 : 3072,
+              total_bytes: 3072,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: "/tmp/dem/cop30_merged.tif",
+              failure: null,
+              finished_at: req.expected_revision === 1 ? null : "2026-12-01T10:05:00Z",
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "dem-item-rev",
+                provider_id: "compat.dem",
+                display_name: "COP30",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: req.expected_revision === 1 ? {} : { dem_deliverables: deliverables },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  const runningTask: ApplicationTask = {
+    task_id: "dem-rev-1",
+    revision: 1,
+    category: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "COPERNICUS_AWS",
+    source_provider_id: "compat.dem",
+    dataset: "COP30",
+    status: "running",
+    done_bytes: 512,
+    total_bytes: 3072,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "/tmp/dem",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={runningTask} />
+    </I18nProvider>,
+  );
+
+  // Expand while running (caches revision 1 without dem_deliverables), then collapse
+  const expandBtn = view.getByRole("button", { name: /展开/ });
+  fireEvent.click(expandBtn);
+  await waitFor(() => {
+    assert.ok(view.getByText("COP30"));
+  });
+  fireEvent.click(view.getByRole("button", { name: /收起/ }));
+
+  // Advance to revision 3 completed: auto-load must NOT be blocked by rev-1 cache!
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...runningTask, revision: 3, status: "completed", completed_items_count: 1, done_bytes: 3072 }} />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("dem-deliverables-list"));
+    assert.ok(view.getByTestId("dem-deliverable-row-ellipsoid_dem"));
+  });
 });

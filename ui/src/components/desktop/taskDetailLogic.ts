@@ -6,6 +6,7 @@ import {
 } from "../../lib/sentinel2Catalog.ts";
 import type { ApplicationTask } from "../../shell/api/types.ts";
 import { isGacosWebformTask } from "../../shell/api/taskLogic.ts";
+import { isCanonicalDemDatasetId } from "../../shell/api/taskCardNaming.ts";
 
 export interface DemDeliverableEntry {
   role: string;
@@ -112,7 +113,9 @@ export function classifyDetailTaskKind(
   }
   if (
     task.category === "dem_convert" ||
+    task.source_provider_id === "compat.dem" ||
     task.source_provider_id?.startsWith("dem.") ||
+    isCanonicalDemDatasetId(task.dataset) ||
     task.dataset?.toUpperCase().includes("DEM")
   ) {
     return "dem";
