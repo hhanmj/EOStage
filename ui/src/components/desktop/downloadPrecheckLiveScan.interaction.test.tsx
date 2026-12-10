@@ -59,6 +59,8 @@ function PrecheckHarness({
   const {
     precheckResult,
     precheckLoading,
+    duplicatePolicy,
+    setDuplicatePolicy,
     targetOutputDir,
     setTargetOutputDir,
     resolveDownloadIdsAfterDuplicatePolicy,
@@ -79,6 +81,7 @@ function PrecheckHarness({
     <div>
       <div data-testid="loading">{String(precheckLoading)}</div>
       <div data-testid="dir">{targetOutputDir}</div>
+      <div data-testid="policy">{duplicatePolicy}</div>
       <div data-testid="complete-count">{precheckResult?.complete_existing.length ?? 0}</div>
       <div data-testid="corrupted-count">{precheckResult?.corrupted_or_incomplete.length ?? 0}</div>
       <div data-testid="resolved">{resolvedText}</div>
@@ -88,6 +91,20 @@ function PrecheckHarness({
         onClick={() => setTargetOutputDir("F:/downloads/dir-b")}
       >
         Switch Dir B
+      </button>
+      <button
+        type="button"
+        data-testid="clear-dir"
+        onClick={() => setTargetOutputDir("")}
+      >
+        Clear Dir
+      </button>
+      <button
+        type="button"
+        data-testid="set-overwrite"
+        onClick={() => setDuplicatePolicy("overwrite")}
+      >
+        Overwrite
       </button>
       <button
         type="button"
@@ -218,6 +235,7 @@ test("stale async precheck response from previous directory is discarded when sw
   fireEvent.click(screen.getByTestId("switch-dir-b"));
   await waitFor(() => {
     assert.equal(screen.getByTestId("dir").textContent, "F:/downloads/dir-b");
+    assert.ok(resolveDirB);
   });
 
   // Resolve dir-b first with 1 complete file
@@ -269,4 +287,57 @@ test("stale async precheck response from previous directory is discarded when sw
   });
 
   assert.equal(screen.getByTestId("complete-count").textContent, "1");
+});
+
+test("clearing targetOutputDir clears stale matches without scanning prefill, and overwrite keeps all items", async () => {
+  const scannedDirs: Array<string | null> = [];
+  const checkExisting: CheckExistingDownloadedScenesFn = async (_items, targetDir) => {
+    scannedDirs.push(targetDir);
+    return {
+      existing_count: 1,
+      existing_scenes: [{ scene_id: "S1A_001", path: `${targetDir}/S1A_001.zip`, size_bytes: 2048 }],
+      complete_existing: [
+        {
+          scene_id: "S1A_001",
+          file_name: "S1A_001.zip",
+          path: `${targetDir}/S1A_001.zip`,
+          actual_bytes: 2048,
+        },
+      ],
+      corrupted_or_incomplete: [],
+    };
+  };
+
+  render(
+    <PrecheckHarness
+      initialIds={["S1A_001", "S1A_002"]}
+      initialPrefill="F:/downloads/prefill"
+      batchId="batch-clear"
+      checkExisting={checkExisting}
+    />,
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId("complete-count").textContent, "1");
+  });
+  assert.deepEqual(scannedDirs, ["F:/downloads/prefill"]);
+
+  // Clearing the input must clear complete-count to 0 and NOT re-scan prefill
+  fireEvent.click(screen.getByTestId("clear-dir"));
+  await waitFor(() => {
+    assert.equal(screen.getByTestId("dir").textContent, "");
+    assert.equal(screen.getByTestId("complete-count").textContent, "0");
+  });
+  assert.deepEqual(scannedDirs, ["F:/downloads/prefill"]);
+
+  // Switching to overwrite keeps all items without skipping
+  fireEvent.click(screen.getByTestId("switch-dir-b"));
+  await waitFor(() => {
+    assert.equal(screen.getByTestId("complete-count").textContent, "1");
+  });
+  fireEvent.click(screen.getByTestId("set-overwrite"));
+  fireEvent.click(screen.getByTestId("resolve-skip"));
+  await waitFor(() => {
+    assert.equal(screen.getByTestId("resolved").textContent, "download=2;skip=0");
+  });
 });

@@ -7119,6 +7119,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     admissibleCount,
     overrideResourceId,
     opticalDelivery,
+    reacquireRequested,
   }: {
     batchId: string;
     revision: number;
@@ -7135,6 +7136,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     admissibleCount?: number;
     overrideResourceId?: string | null;
     opticalDelivery?: OpticalConfirmationDelivery;
+    reacquireRequested?: boolean;
   }) => {
     const generation = sourceSwitchGenerationRef.current;
     const originAgentSessionId =
@@ -7409,12 +7411,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               concurrency,
               layout,
               ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
+              ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
             })
           : await createTask(batchId, revision, itemIds, {
           output_root: outputRoot,
           concurrency,
           layout,
           ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
+          ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
         });
       }
       if (!hasTaskReceipt(taskRef)) {
@@ -13256,6 +13260,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               admissibleCount: confirmed.allMatchPreview?.admissible_count,
               overrideResourceId: agentConfirmBatchMatch?.resourceId,
               opticalDelivery,
+              reacquireRequested: downloadDuplicatePolicy === "overwrite",
             });
           }}
         />
@@ -13288,6 +13293,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             duplicatePolicy={downloadDuplicatePolicy}
             onDuplicatePolicyChange={setDownloadDuplicatePolicy}
             onOutputRootChange={setDownloadTargetOutputDir}
+            resolveDuplicateIds={resolveDownloadIdsAfterDuplicatePolicy}
+            onAllExistingSkipped={() => {
+              setTaskOutcomeNotice({
+                tone: "neutral",
+                text: translate("mapWorkbench.results.allExistingSkipped"),
+              });
+            }}
             onOpenAccountSettings={(accountId) => {
               dispatchPendingAccountCardFocus(accountId);
               setLandsatDownloadRequest(null);

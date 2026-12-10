@@ -42,6 +42,7 @@ export function useDownloadPrecheck({
 
   const genRef = useRef(0);
   const lastCheckedTargetDirRef = useRef<string>("");
+  const lastTriggerRef = useRef<unknown>(activeConfirmTrigger);
   const activeConfirmIdsRef = useRef(activeConfirmIds);
   activeConfirmIdsRef.current = activeConfirmIds;
 
@@ -65,38 +66,60 @@ export function useDownloadPrecheck({
   }, [activeConfirmTrigger, activeConfirmPrefill]);
 
   useEffect(() => {
+    const triggerChanged = lastTriggerRef.current !== activeConfirmTrigger;
+    lastTriggerRef.current = activeConfirmTrigger;
     if (!activeConfirmIds || isFixtureMode) return;
     let cancelled = false;
     const gen = ++genRef.current;
-    const effectiveDir = (targetOutputDir || activeConfirmPrefill || "").trim();
-    lastCheckedTargetDirRef.current = effectiveDir;
+    // Do NOT fall back to activeConfirmPrefill when the user clears targetOutputDir.
+    const effectiveDir = targetOutputDir.trim();
+    if (!effectiveDir) {
+      lastCheckedTargetDirRef.current = "";
+      setPrecheckResult(null);
+      setPrecheckLoading(false);
+      return;
+    }
     const checkItems = buildCheckItems(activeConfirmIds);
     if (!activeConfirmBatchId && !activeConfirmAllMatching && checkItems.length === 0) {
+      lastCheckedTargetDirRef.current = effectiveDir;
       setPrecheckResult(null);
       setPrecheckLoading(false);
       return;
     }
     setPrecheckResult(null);
     setPrecheckLoading(true);
-    checkExisting(checkItems, effectiveDir || null, {
-      searchBatchId: activeConfirmBatchId,
-      selectedIds: [...activeConfirmIds],
-      allMatching: activeConfirmAllMatching,
-    })
-      .then((result) => {
-        if (!cancelled && gen === genRef.current) {
-          setPrecheckResult(result);
-          setPrecheckLoading(false);
-        }
+    const runScan = () => {
+      if (cancelled || gen !== genRef.current) return;
+      lastCheckedTargetDirRef.current = effectiveDir;
+      checkExisting(checkItems, effectiveDir, {
+        searchBatchId: activeConfirmBatchId,
+        selectedIds: [...activeConfirmIds],
+        allMatching: activeConfirmAllMatching,
       })
-      .catch(() => {
-        if (!cancelled && gen === genRef.current) {
-          setPrecheckResult(null);
-          setPrecheckLoading(false);
-        }
-      });
+        .then((result) => {
+          if (!cancelled && gen === genRef.current) {
+            setPrecheckResult(result);
+            setPrecheckLoading(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled && gen === genRef.current) {
+            setPrecheckResult(null);
+            setPrecheckLoading(false);
+          }
+        });
+    };
+    const isInitialPrefillScan = triggerChanged || effectiveDir === activeConfirmPrefill.trim();
+    if (isInitialPrefillScan) {
+      runScan();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = setTimeout(runScan, 160);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [
     activeConfirmTrigger,
@@ -115,19 +138,21 @@ export function useDownloadPrecheck({
       if (duplicatePolicy !== "skip") {
         return { itemIds: candidateIds, skipIds: [] };
       }
-      // Only verified intact files (`complete_existing` / `existing_scenes`) may be skipped.
-      // `corrupted_or_incomplete` files are never in `matchedIds` and are always re-downloaded.
-      let matchedIds = new Set(
-        (precheckResult?.complete_existing ?? precheckResult?.existing_scenes ?? []).map(
-          (m) => m.scene_id,
-        ),
-      );
       const trimmedTarget = targetDir.trim();
       const needsFreshScan =
         Boolean(trimmedTarget) &&
         (trimmedTarget !== lastCheckedTargetDirRef.current || !precheckResult) &&
         (candidateIds.length > 0 || Boolean(activeConfirmBatchId) || activeConfirmAllMatching) &&
         !isFixtureMode;
+      // Only verified intact files (`complete_existing` / `existing_scenes`) may be skipped.
+      // `corrupted_or_incomplete` files are never in `matchedIds` and are always re-downloaded.
+      let matchedIds = new Set<string>(
+        trimmedTarget === lastCheckedTargetDirRef.current && precheckResult
+          ? (precheckResult.complete_existing ?? precheckResult.existing_scenes ?? []).map(
+              (m) => m.scene_id,
+            )
+          : [],
+      );
       if (needsFreshScan) {
         try {
           const recheckItems = buildCheckItems(candidateIds);
@@ -142,7 +167,8 @@ export function useDownloadPrecheck({
             ),
           );
         } catch {
-          // fall back to latest checked complete matches
+          // Never fall back to a previous folder's matches if scanning the new targetDir fails.
+          matchedIds = new Set();
         }
       }
       if (matchedIds.size === 0) {

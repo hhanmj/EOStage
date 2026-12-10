@@ -215,6 +215,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     failureReasonMissing: "失敗理由が返されませんでした",
     multipleFailures: "{failed}/{total} 件が失敗: {reason}",
     existingTask: "同じ未完了タスクが既にあるため、そのタスクを使用します",
+    allExistingSkipped: "すべてのファイルが完全な状態で既に存在するため、重複ダウンロードをスキップしました",
     taskReceiptUnknown: "タスクの結果を確認できませんでした。ダウンロードセンターを確認してください。選択は保持されています。",
     taskCreationFailed: "タスクの作成に失敗しました",
     opticalSource: "光学",

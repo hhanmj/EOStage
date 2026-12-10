@@ -281,6 +281,11 @@ export interface CreateTaskOptions {
    * 省略时按数据源策略：SLC / Burst 默认创建，GRD 默认不创建。
    */
   include_precise_orbit?: boolean;
+  /**
+   * 强制重新下载（"全部重新下载"）：标记任务项为 ReacquireRequested，
+   * 使 local_reuse 闸门重新下载已存在且完整的文件。
+   */
+  reacquire_requested?: boolean;
 }
 
 export type TaskCategory = "scene_download" | "dem_convert";
@@ -327,6 +332,7 @@ export interface BatchAllMatchCreateTaskRequest {
   layout?: DownloadLayout;
   concurrency?: number;
   include_precise_orbit?: boolean;
+  reacquire_requested?: boolean;
 }
 
 export interface BatchAllMatchTaskOutcome {

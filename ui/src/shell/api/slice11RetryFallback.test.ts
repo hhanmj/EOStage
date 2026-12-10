@@ -388,4 +388,50 @@ test("W4 Slice 11 - Task Retry Fallback & Two-Step Confirmation Test Suite", asy
       allMatching: true,
     });
   });
+
+  await t.test("createTask 与 createAllMatchTask 在全部重新下载时透传 reacquire_requested: true", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const client = new UnifiedClient({
+      invoke: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd === "application_create_task") {
+          return { task_id: "task-reacq-1", revision: 1, status: "queued", created: true };
+        }
+        return {
+          task_id: "task-reacq-all",
+          revision: 1,
+          status: "queued",
+          created: true,
+          matched_count: 116,
+          created_count: 116,
+          pending_count: 116,
+          skipped_count: 0,
+          rejected_count: 0,
+        };
+      },
+    });
+
+    await client.createTask("batch-1", 1, ["S1A_001"], {
+      output_root: "/downloads",
+      layout: "direct",
+      concurrency: 2,
+      reacquire_requested: true,
+    });
+
+    await client.createAllMatchTask({
+      batch_id: "batch-1",
+      expected_revision: 1,
+      predicate: { version: 1 },
+      excluded_item_ids: [],
+      expected_selection_digest: "digest-1",
+      expected_admissible_count: 116,
+      output_root: "/downloads",
+      layout: "direct",
+      concurrency: 2,
+      reacquire_requested: true,
+    });
+
+    assert.equal((calls[0].args?.options as Record<string, unknown>)?.reacquire_requested, true);
+    assert.equal((calls[1].args?.request as Record<string, unknown>)?.reacquire_requested, true);
+  });
 });

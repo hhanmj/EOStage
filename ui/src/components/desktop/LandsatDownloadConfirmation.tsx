@@ -140,6 +140,8 @@ export function LandsatDownloadConfirmation({
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
+  resolveDuplicateIds,
+  onAllExistingSkipped,
   onOpenAccountSettings,
 }: {
   request: LandsatDownloadRequest;
@@ -159,6 +161,8 @@ export function LandsatDownloadConfirmation({
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (policy: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
+  resolveDuplicateIds?: (candidateIds: string[], targetDir: string) => Promise<{ itemIds: string[]; skipIds: string[] }>;
+  onAllExistingSkipped?: () => void;
   onOpenAccountSettings?: (accountId?: AccountId) => void;
 }) {
   const { t } = useI18n();
@@ -398,17 +402,51 @@ export function LandsatDownloadConfirmation({
         }}
         onCancel={onClose}
         onConfirm={async (confirmed) => {
+          let effectiveConfirmed = confirmed;
+          if (resolveDuplicateIds) {
+            const { itemIds } = await resolveDuplicateIds(
+              [...confirmed.selectedProductIds],
+              confirmed.outputRoot,
+            );
+            if (itemIds.length === 0) {
+              onAllExistingSkipped?.();
+              onClose();
+              return;
+            }
+            effectiveConfirmed = {
+              ...confirmed,
+              selectedProductIds: itemIds,
+              selectedProductCount: itemIds.length,
+            };
+          } else if (duplicatePolicy === "skip") {
+            const matchedIds = new Set(
+              (precheckResult?.complete_existing ?? duplicateMatches ?? []).map((m) => m.scene_id),
+            );
+            if (matchedIds.size > 0) {
+              const remaining = confirmed.selectedProductIds.filter((id) => !matchedIds.has(id));
+              if (remaining.length === 0) {
+                onAllExistingSkipped?.();
+                onClose();
+                return;
+              }
+              effectiveConfirmed = {
+                ...confirmed,
+                selectedProductIds: remaining,
+                selectedProductCount: remaining.length,
+              };
+            }
+          }
           if (onDeferToDownloadCenter) {
             const taskId = createClientDownloadTaskId();
-            const isBatch = confirmed.selectedProductIds.length > 1 || confirmed.selectionScope === "checked";
+            const isBatch = effectiveConfirmed.selectedProductIds.length > 1 || effectiveConfirmed.selectionScope === "checked";
             const requestId = isBatch ? `landsat-batch-${taskId}` : `landsat-single-${taskId}`;
-            onDeferToDownloadCenter(confirmed, () => submit(confirmed, taskId, requestId), isBatch ? requestId : undefined);
+            onDeferToDownloadCenter(effectiveConfirmed, () => submit(effectiveConfirmed, taskId, requestId), isBatch ? requestId : undefined);
             onClose();
             return;
           }
           setPreparation({ state: "preparing" });
           try {
-            await submit(confirmed);
+            await submit(effectiveConfirmed);
             setPreparation({ state: "idle" });
             onClose();
           } catch (cause) {

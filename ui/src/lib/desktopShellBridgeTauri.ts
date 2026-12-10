@@ -4816,6 +4816,9 @@ export function createTauriDesktopShellBridge(
           if (typeof request.include_precise_orbit === "boolean") {
             options.include_precise_orbit = request.include_precise_orbit;
           }
+          if (request.reacquire_requested === true) {
+            options.reacquire_requested = true;
+          }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {
               batch_id: request.batch_id,
