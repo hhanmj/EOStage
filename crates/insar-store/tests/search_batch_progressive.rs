@@ -274,12 +274,22 @@ fn cancelled_finalize_keeps_rows_marks_incomplete_and_is_idempotent() {
         .unwrap();
     let kept = partial_search_stats(260, Some(900), "TYPED_CATALOG");
     assert!(store
-        .finalize_search_batch_staging("request", kept.clone(), SearchBatchProgressState::Cancelled)
+        .finalize_search_batch_staging(
+            "request",
+            kept.clone(),
+            SearchBatchProgressState::Cancelled,
+            true,
+        )
         .unwrap());
     // A racing second finalize (search thread after the cancel command) is
     // a no-op, not an error and not a second seal.
     assert!(!store
-        .finalize_search_batch_staging("request", kept.clone(), SearchBatchProgressState::Failed)
+        .finalize_search_batch_staging(
+            "request",
+            kept.clone(),
+            SearchBatchProgressState::Failed,
+            true
+        )
         .unwrap());
 
     let snapshot = store
@@ -313,10 +323,16 @@ fn early_finalize_rejects_complete_or_a_claim_of_completeness() {
             "request",
             partial_search_stats(260, None, "TYPED_CATALOG"),
             SearchBatchProgressState::Complete,
+            true,
         )
         .is_err());
     assert!(store
-        .finalize_search_batch_staging("request", stats(260), SearchBatchProgressState::Failed)
+        .finalize_search_batch_staging(
+            "request",
+            stats(260),
+            SearchBatchProgressState::Failed,
+            true
+        )
         .is_err());
     assert_eq!(
         store
@@ -337,6 +353,7 @@ fn failed_finalize_keeps_rows() {
             "request",
             partial_search_stats(250, None, "TYPED_CATALOG"),
             SearchBatchProgressState::Failed,
+            true,
         )
         .unwrap();
     let snapshot = store

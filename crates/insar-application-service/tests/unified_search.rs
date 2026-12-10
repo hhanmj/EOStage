@@ -1,3 +1,4 @@
+use insar_agent::host::UnifiedApplication;
 use insar_application_service::{
     ApplicationService, ApplicationServiceConfig, TaskAdmissionPreflight, UnifiedCreateTaskOptions,
     UnifiedSearchRequest,
@@ -604,6 +605,208 @@ fn source_view_keeps_successful_batch_and_persists_failure_across_restart() {
         "the failure is persisted, the old batch remains the view"
     );
     restarted.shutdown().unwrap();
+}
+
+/// A queued catalogue fixture: every provider call returns the next
+/// response in the queue, so one service can play both the Manual Workbench
+/// search (dataset X -> 250 scenes) and the Agent search (same dataset X
+/// -> 11 scenes).
+struct QueuedCatalog {
+    queries: Mutex<Vec<CatalogSearchQuery>>,
+    responses: Mutex<Vec<CatalogSearchResponse>>,
+}
+
+impl LiveCatalogSearch for QueuedCatalog {
+    fn search_catalog(
+        &self,
+        query: &CatalogSearchQuery,
+        _: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<CatalogSearchResponse> {
+        self.queries.lock().unwrap().push(query.clone());
+        let next = self.responses.lock().unwrap().remove(0);
+        Ok(next)
+    }
+}
+
+/// `2024-{month}-{day}` for a Julian day of 2024 (leap year), so every
+/// generated scene id stays consistent with its own acquisition time.
+fn julian_datetime(day: u32) -> String {
+    let month_lengths = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut remaining = day;
+    let mut month = 1;
+    for (index, &length) in month_lengths.iter().enumerate() {
+        if remaining <= length {
+            break;
+        }
+        remaining -= length;
+        month = index + 2;
+    }
+    format!("2024-{month:02}-{remaining:02}T03:07:56.017810Z")
+}
+
+fn scenes_response(scene_count: usize) -> CatalogSearchResponse {
+    let collection = json!({
+        "logical_dataset":"optical.hls.l30.v2",
+        "provider_id":"microsoft.planetary-computer",
+        "native_collection_id":"hls2-l30",
+        "collection_profile_id":"planetary-computer.hls2-l30.scene.v1",
+        "identity_rule_id":"planetary-computer.hls2.identity.v1",
+        "filename_rule_id":"planetary-computer.hls2.search-only.v1",
+        "delivery_model":"archive_first",
+        "production_enabled":true
+    });
+    let products = (0..scene_count)
+        .map(|index| {
+            let day = 117 + index as u32;
+            let scene_id = format!("HLS.L30.T49RDP.2024{day:03}T030756.v2.0");
+            json!({
+                "provider_id":"microsoft.planetary-computer",
+                "product_id": scene_id,
+                "display_name": scene_id,
+                "source_kind":"landsat",
+                "product_kind":"optical_scene",
+                "acquisition_datetime": julian_datetime(day),
+                "footprint_geojson":{"type":"Polygon","coordinates":[[[110,30],[111,30],[111,31],[110,30]]]},
+                "assets":[],
+                "properties":{"platform":"landsat_8","cloud_cover":79.0},
+                "payload":{}
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::from_value(json!({
+        "collection": collection,
+        "products": products,
+        "stats":{
+            "requested_limit":2000,
+            "matched_count":scene_count,
+            "request_count":1,
+            "transport_part_count":1,
+            "fetched_record_count":scene_count,
+            "mapped_record_count":scene_count,
+            "profile_filtered_record_count":0,
+            "exact_duplicate_record_count":0,
+            "unique_provider_product_count":scene_count,
+            "exact_matched_count":scene_count,
+            "returned_count":scene_count,
+            "remote_exhausted":true,
+            "working_set_satisfied":true,
+            "elapsed_ms":1,
+            "truncated":false
+        },
+        "item_errors":[]
+    }))
+    .unwrap()
+}
+
+/// Major-3 regression: Manual Map Workbench searches and Agent `search_start`
+/// searches on the SAME dataset must stay strictly isolated. The Manual
+/// search persists its 250-scene batch as the shared `source_views` row; the
+/// Agent search freezes its own 11-scene batch for the Agent session
+/// workspace (and downloads) while `get_source_views()` keeps returning the
+/// Manual batch untouched.
+#[test]
+fn agent_search_start_isolates_source_views_from_manual_workbench() {
+    let db = TempStore::new();
+    let catalog = Arc::new(QueuedCatalog {
+        queries: Mutex::new(Vec::new()),
+        // First provider call: Manual Workbench search (250 scenes).
+        // Second provider call: Agent search on the same dataset (11 scenes).
+        responses: Mutex::new(vec![scenes_response(250), scenes_response(11)]),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::clone(&catalog) as Arc<dyn LiveCatalogSearch>,
+        Arc::new(NoDownload),
+    ));
+
+    // Manual Workbench runs a search on dataset X: source_views records
+    // batch A (250 scenes).
+    let mut manual = request();
+    manual.request_id = "manual-hls-250".to_owned();
+    service
+        .search_start_with_options(manual, false)
+        .expect("manual search admitted");
+    let manual_terminal = wait_terminal(&service, "manual-hls-250");
+    assert_eq!(manual_terminal.stage, SearchProgressStage::Done);
+    assert_eq!(manual_terminal.items_kept, 250);
+    let manual_batch_id = manual_terminal
+        .batch_id
+        .expect("manual search names its frozen batch");
+    let manual_view = service
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        manual_view.batch_id.as_deref(),
+        Some(manual_batch_id.as_str())
+    );
+    assert_eq!(manual_view.item_count, 250);
+
+    // Agent search_start runs a search on the SAME dataset X: it freezes
+    // batch B (11 scenes) for the Agent session workspace, while
+    // get_source_views() STILL returns batch A (250 scenes).
+    // A wider condition than the Manual search's cached `80.0` superset, so
+    // the catalogue cache cannot answer the Agent search and it must reach
+    // the provider (the second queued response: 11 scenes).
+    let agent = insar_application_service::AgentApplication(Arc::clone(&service));
+    let filters = json!({"spacecraft":["landsat_8"],"cloud_cover_lte":90.0});
+    let started = agent
+        .application_search_start(
+            "science.hls.l30.v2",
+            &serde_json::to_value(aoi()).unwrap(),
+            "测试区（矩形）",
+            &Value::Null,
+            &filters,
+            "agent-hls-11",
+        )
+        .expect("agent search admitted");
+    assert_eq!(started["request_id"], "agent-hls-11");
+    assert_eq!(started["stage"], "done");
+    let agent_batch_id = started["batch_id"]
+        .as_str()
+        .expect("agent search returns its frozen batch_id")
+        .to_owned();
+    assert_ne!(agent_batch_id, manual_batch_id);
+
+    // The Agent batch is usable by the Agent session workspace and downloads.
+    assert_eq!(
+        service.search_batch_id("agent-hls-11").as_deref(),
+        Some(agent_batch_id.as_str())
+    );
+    let agent_page = agent
+        .application_batch_page(&agent_batch_id, 0, 1, 11, None)
+        .expect("agent batch pages through the session workspace");
+    assert_eq!(agent_page["total_count"], 11);
+
+    // Manual Workbench's source_views row is untouched by the Agent search.
+    let views = service.source_views().unwrap();
+    let view = views
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        view.batch_id.as_deref(),
+        Some(manual_batch_id.as_str()),
+        "Agent search_start must not overwrite Map Workbench's source_views entry"
+    );
+    assert_eq!(view.item_count, 250);
+    assert_eq!(view.pending_request_id, None);
+    assert!(view.last_error.is_none());
+
+    // The shared workbench slot still belongs to the Manual batch.
+    let workbench_batch = service
+        .restore(true)
+        .unwrap()
+        .workbench_batch
+        .expect("manual workbench batch survives the agent search");
+    assert_eq!(workbench_batch.batch_id, manual_batch_id);
+    assert_eq!(workbench_batch.candidates.len(), 250);
+
+    assert_eq!(catalog.queries.lock().unwrap().len(), 2);
+    service.shutdown().unwrap();
 }
 
 #[test]

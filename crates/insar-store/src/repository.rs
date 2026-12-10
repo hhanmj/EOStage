@@ -750,6 +750,10 @@ impl TaskStore {
         request_id: &str,
         search_stats: Option<FrozenSearchStats>,
         activate_workbench_slot: bool,
+        // `true` for Manual Workbench publications (per-source view
+        // indexing); `false` for Agent publications, whose batches stay
+        // isolated from Map Workbench's `source_views` pointer.
+        view_eligible: bool,
         terminal: SearchBatchProgressState,
     ) -> Result<(), StoreError> {
         if terminal == SearchBatchProgressState::Loading {
@@ -777,7 +781,7 @@ impl TaskStore {
             request_id,
             search_stats,
             activate_workbench_slot,
-            true,
+            view_eligible || matches!(terminal, SearchBatchProgressState::Interrupted),
             None,
             terminal,
         )?;

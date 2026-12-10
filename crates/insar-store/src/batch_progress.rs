@@ -459,6 +459,9 @@ impl TaskStore {
         request_id: &str,
         search_stats: FrozenSearchStats,
         state: SearchBatchProgressState,
+        // `true` for Manual Workbench early-finalized searches (workbench
+        // slot + view eligible); `false` for Agent ones (session-isolated).
+        activate_workbench: bool,
     ) -> Result<bool, StoreError> {
         if !matches!(
             state,
@@ -484,7 +487,7 @@ impl TaskStore {
             &self.seal_read_batch_cursor,
             request_id,
             Some(search_stats),
-            true,
+            activate_workbench,
             None,
             state,
         )?;

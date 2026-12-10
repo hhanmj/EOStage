@@ -1265,7 +1265,7 @@ fn lowercase_nisar_subset_filters_reuse_superset_without_false_empty() {
         json!({"start": "2026-06-18T00:00:00Z"}),
     );
     service
-        .catalog_search_and_freeze_with_progress_and_options(&bypass_lower_req, true, |_| {})
+        .catalog_search_and_freeze_with_progress_and_options(&bypass_lower_req, true, true, |_| {})
         .expect("bypass_cache lowercase + one-sided datetime NISAR query succeeds");
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     let bypass_batch = service
