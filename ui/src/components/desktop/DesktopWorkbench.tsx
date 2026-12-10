@@ -13454,18 +13454,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 confirmed.outputRoot.trim(),
               );
             }
-            const confirmedIncludeDem =
-              typeof confirmed.acquisition.frozenParameters?.request_dem === "boolean"
-                ? confirmed.acquisition.frozenParameters.request_dem
-                : companionStateRef.current.dem;
+            const confirmedIncludeDem = companionStateRef.current.dem;
             const confirmedDemWgs84 =
-              typeof confirmed.acquisition.frozenParameters?.dem_convert_to_wgs84_ellipsoid === "boolean"
-                ? confirmed.acquisition.frozenParameters.dem_convert_to_wgs84_ellipsoid
-                : companionStateRef.current.demConvertToWgs84Ellipsoid ?? true;
+              companionStateRef.current.demConvertToWgs84Ellipsoid ?? true;
             const confirmedDemSarscape =
-              typeof confirmed.acquisition.frozenParameters?.dem_export_sarscape === "boolean"
-                ? confirmed.acquisition.frozenParameters.dem_export_sarscape
-                : companionStateRef.current.demExportSarscape ?? true;
+              companionStateRef.current.demExportSarscape ?? true;
             setConfirmedDownloadSettings({
               batchId: confirmed.sourceBatchId,
               outputRoot: confirmed.outputRoot,

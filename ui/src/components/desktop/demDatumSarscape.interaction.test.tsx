@@ -804,3 +804,72 @@ test("8. Major-4: DownloadTaskRow refreshes taskPage when revision advances from
     assert.ok(view.getByTestId("dem-deliverable-row-ellipsoid_dem"));
   });
 });
+
+test("9. Major-2-R2: onConfirm runs before onConfirmSarCompanions and rejected primary confirm never spawns companion DEM", async () => {
+  const callOrder: string[] = [];
+  let shouldRejectConfirm = true;
+
+  const draft = createDownloadAcquisitionDraft({
+    sourceBatchId: "batch-s1-order",
+    sourceBatchRevision: 1,
+    selectionScope: "checked",
+    selectedProductIds: ["S1A_IW_SLC__1"],
+    frozenResourceId: "asf.sentinel-1.slc.v1",
+    acquisition: {
+      kind: "generic_sar",
+      frozenParameters: {
+        dataset: "SENTINEL-1",
+        product_type: "SLC",
+        allow_companion_orbit: true,
+        download_orbit: false,
+        request_dem: true,
+        dem_convert_to_wgs84_ellipsoid: true,
+        dem_export_sarscape: true,
+      },
+    },
+    destinationPrefill: "E:/EOStage/s1-out",
+    layout: "direct",
+    taskPolicy: "default",
+    concurrency: 2,
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadDestinationConfirmation
+        draft={draft}
+        chooseDirectory={async () => "E:/EOStage/s1-out"}
+        onCancel={() => {}}
+        onConfirm={async () => {
+          callOrder.push("onConfirm");
+          if (shouldRejectConfirm) {
+            throw new Error("rowSelectionExpired");
+          }
+        }}
+        onConfirmSarCompanions={async (opts) => {
+          callOrder.push(`onConfirmSarCompanions:${opts.includeDem}:${opts.demConvertToWgs84Ellipsoid}:${opts.demExportSarscape}`);
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  // Uncheck WGS84 inside modal before submitting
+  fireEvent.click(view.getByTestId("confirm-checkbox-dem-wgs84"));
+  fireEvent.click(view.getByRole("button", { name: /创建下载任务/ }));
+
+  await waitFor(() => {
+    assert.ok(view.getByText(/rowSelectionExpired/));
+  });
+  assert.deepEqual(callOrder, ["onConfirm"]);
+
+  // Retry after primary validation passes: onConfirm runs first, then onConfirmSarCompanions with updated flags
+  shouldRejectConfirm = false;
+  fireEvent.click(view.getByRole("button", { name: /创建下载任务/ }));
+  await waitFor(() => {
+    assert.equal(callOrder.length, 3);
+  });
+  assert.deepEqual(callOrder, [
+    "onConfirm",
+    "onConfirm",
+    "onConfirmSarCompanions:true:false:true",
+  ]);
+});

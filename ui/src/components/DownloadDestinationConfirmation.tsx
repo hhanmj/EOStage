@@ -517,6 +517,7 @@ export function DownloadDestinationConfirmation({
           });
         }
       } else {
+        await onConfirm(submitting.confirmedDraft);
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
@@ -529,7 +530,6 @@ export function DownloadDestinationConfirmation({
             outputDir: submitting.confirmedDraft.outputRoot,
           });
         }
-        await onConfirm(submitting.confirmedDraft);
       }
       dispatch({ type: "submission_succeeded" });
     } catch (cause) {
