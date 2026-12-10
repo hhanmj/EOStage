@@ -1008,7 +1008,7 @@ export function DownloadDestinationConfirmation({
               <span>{t("panels.downloadDestination.companionGacos")}（大气延迟 ZTD）</span>
             </label>
             <p className="text-xs text-muted-foreground">
-              按所选影像日期与空间范围自动向 www.gacos.net 提交申请，结果生成后会发往已配置的通知邮箱，并在下载中心跟进导入。
+              {t("panels.downloadDestination.companionGacosNote")}
             </p>
           </div>
         )}

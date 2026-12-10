@@ -238,7 +238,7 @@ test("companion Orbit is optional and follows the confirmed SLC directory", asyn
   assert.equal(checkbox.checked, false);
   fireEvent.click(checkbox);
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "选择目录" })); });
-  assert.ok(screen.getByText("SARscape 目录：F:/chosen/slc/Sentinel_Orbit/AUX_POEORB"));
+  assert.ok(screen.getByText("目录：F:/chosen/slc/Sentinel_Orbit/AUX_POEORB"));
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "创建下载任务" })); });
   assert.equal(confirmed.length, 1);
   assert.equal(confirmed[0].outputRoot, "F:/chosen/slc");
