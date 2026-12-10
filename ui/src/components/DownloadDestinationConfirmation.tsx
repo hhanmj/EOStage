@@ -758,17 +758,20 @@ export function DownloadDestinationConfirmation({
         {completeExisting.length > 0 && (
           <div
             data-testid="download-duplicate-policy"
-            className="mt-4 space-y-2 rounded-sp-md border border-sp-status-success/40 bg-sp-success-bg/40 p-3 text-xs"
+            className="mt-4 space-y-2.5 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
           >
-            <div className="font-semibold text-sp-text">
-              {t("panels.downloadDestination.existingCompleteTitle", {
-                count: completeExisting.length,
-              })}
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-emerald-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.existingCompleteTitle", {
+                  count: completeExisting.length,
+                })}
+              </span>
             </div>
-            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-secondary">
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
               {completeExisting.map((item) => (
                 <div key={`${item.scene_id}:${item.path}`} className="flex items-center justify-between gap-2 font-mono">
-                  <span className="min-w-0 truncate" title={item.path}>
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={item.path}>
                     {truncateMiddle(item.file_name || item.scene_id, 22, 16)}
                   </span>
                   {item.actual_bytes > 0 && (
@@ -779,7 +782,7 @@ export function DownloadDestinationConfirmation({
                 </div>
               ))}
             </div>
-            <div className="flex flex-wrap items-center gap-4 pt-1">
+            <div className="flex flex-wrap items-center gap-4 border-t border-sp-line pt-2">
               <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
                 <input
                   type="radio"
@@ -811,24 +814,27 @@ export function DownloadDestinationConfirmation({
         {corruptedOrIncomplete.length > 0 && (
           <div
             data-testid="download-corrupted-precheck"
-            className="mt-3 space-y-2 rounded-sp-md border border-sp-status-warning/50 bg-sp-warning-bg/45 p-3 text-xs"
+            className="mt-3 space-y-2 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
           >
-            <div className="font-semibold text-sp-warning-text">
-              {t("panels.downloadDestination.corruptedPrecheckTitle", {
-                count: corruptedOrIncomplete.length,
-              })}
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-amber-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.corruptedPrecheckTitle", {
+                  count: corruptedOrIncomplete.length,
+                })}
+              </span>
             </div>
-            <div className="text-sp-text-secondary">
+            <div className="text-sp-text-muted">
               {t("panels.downloadDestination.corruptedPrecheckNote")}
             </div>
-            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-secondary">
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
               {corruptedOrIncomplete.map((prob) => (
                 <div key={`${prob.scene_id}:${prob.path}:${prob.reason_code}`} className="flex items-center justify-between gap-2 font-mono">
-                  <span className="min-w-0 truncate text-sp-text" title={prob.path}>
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={prob.path}>
                     {truncateMiddle(prob.file_name || prob.scene_id, 22, 16)}
                   </span>
                   <span className="flex shrink-0 items-center gap-2 font-sans">
-                    <span className="rounded-sp-sm bg-sp-danger-bg px-1.5 py-0.5 font-medium text-sp-danger-text">
+                    <span className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-sp-danger-text">
                       {t(`panels.downloadDestination.problemReason.${prob.reason_code}` as MessageKey)}
                     </span>
                     <span className="font-mono tabular-nums text-sp-text-muted">
