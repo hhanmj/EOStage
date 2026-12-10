@@ -8,6 +8,7 @@ import {
   computeRemainingVisibleHoldMs,
   estimateDownloadTaskEta,
   type EtaEstimateResult,
+  type TaskEtaBaseline,
   type TaskEtaLike,
 } from "../lib/loadingStateMachine.ts";
 
@@ -155,36 +156,90 @@ export function useLiveNow(active: boolean, intervalMs = 1000): number {
   return nowMs;
 }
 
+interface TaskEtaSession {
+  taskId: string;
+  status: string;
+  runningSinceMs: number | null;
+  baselineDoneBytes: number;
+  baselineCompletedItems: number;
+}
+
 /**
  * Computes live countdown ETA ("估算中…" <1s, "约 … 剩余" >=1s) for running
- * download/transfer tasks using a stable per-run start timestamp.
+ * download/transfer tasks using a stable per-run start timestamp and session
+ * baseline so resumed historical bytes/items never inflate fallback speed.
  */
 export function useTaskEta(task: TaskEtaLike): EtaEstimateResult {
   const isRunning = task.status === "running";
-  const [runningSinceMs, setRunningSinceMs] = useState<number | null>(() =>
-    isRunning ? Date.now() : null
-  );
-  const prevRef = useRef<{ taskId: string; status: string }>({
+  const curDoneBytes = Number.isFinite(task.done_bytes) ? Math.max(0, task.done_bytes) : 0;
+  const curDoneItems =
+    typeof task.completed_items_count === "number" && Number.isFinite(task.completed_items_count)
+      ? Math.max(0, task.completed_items_count)
+      : 0;
+
+  const [session, setSession] = useState<TaskEtaSession>(() => ({
     taskId: task.task_id,
     status: task.status,
-  });
+    runningSinceMs: isRunning ? Date.now() : null,
+    baselineDoneBytes: isRunning ? curDoneBytes : 0,
+    baselineCompletedItems: isRunning ? curDoneItems : 0,
+  }));
 
   useEffect(() => {
-    const prev = prevRef.current;
-    if (isRunning) {
-      if (prev.taskId !== task.task_id || prev.status !== "running") {
-        setRunningSinceMs(Date.now());
-      } else {
-        setRunningSinceMs((cur) => cur ?? Date.now());
+    setSession((prev) => {
+      if (!isRunning) {
+        if (
+          prev.taskId === task.task_id &&
+          prev.status === task.status &&
+          prev.runningSinceMs === null
+        ) {
+          return prev;
+        }
+        return {
+          taskId: task.task_id,
+          status: task.status,
+          runningSinceMs: null,
+          baselineDoneBytes: 0,
+          baselineCompletedItems: 0,
+        };
       }
-    } else {
-      setRunningSinceMs(null);
-    }
-    prevRef.current = { taskId: task.task_id, status: task.status };
-  }, [isRunning, task.status, task.task_id]);
+
+      const taskChanged = prev.taskId !== task.task_id;
+      const transitionedToRunning = prev.status !== "running" || prev.runningSinceMs === null;
+      const bytesDropped = curDoneBytes < prev.baselineDoneBytes;
+      const itemsDropped = curDoneItems < prev.baselineCompletedItems;
+
+      if (taskChanged || transitionedToRunning || bytesDropped || itemsDropped) {
+        return {
+          taskId: task.task_id,
+          status: task.status,
+          runningSinceMs: Date.now(),
+          baselineDoneBytes: curDoneBytes,
+          baselineCompletedItems: curDoneItems,
+        };
+      }
+      if (prev.status !== task.status) {
+        return { ...prev, status: task.status };
+      }
+      return prev;
+    });
+  }, [isRunning, task.status, task.task_id, curDoneBytes, curDoneItems]);
 
   const nowMs = useLiveNow(isRunning);
-  return estimateDownloadTaskEta(task, runningSinceMs, nowMs);
+  const sameRunningSession =
+    isRunning && session.taskId === task.task_id && session.status === "running";
+  const effectiveRunningSinceMs = sameRunningSession ? session.runningSinceMs : null;
+  const effectiveBaseline: TaskEtaBaseline = sameRunningSession
+    ? {
+        doneBytes: Math.min(curDoneBytes, session.baselineDoneBytes),
+        completedItems: Math.min(curDoneItems, session.baselineCompletedItems),
+      }
+    : {
+        doneBytes: curDoneBytes,
+        completedItems: curDoneItems,
+      };
+
+  return estimateDownloadTaskEta(task, effectiveRunningSinceMs, nowMs, effectiveBaseline);
 }
 
 export interface UseCancellableActionOptions {

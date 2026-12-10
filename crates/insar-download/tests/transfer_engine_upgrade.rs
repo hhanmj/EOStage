@@ -576,6 +576,173 @@ fn low_speed_stall_watchdog_reconnects_from_exact_offset_and_completes() {
 }
 
 #[test]
+fn mid_stream_reset_recovers_on_a_fresh_connection_with_exact_range_integrity() {
+    let temp = TempDir::new("reset-reconnect");
+    let destination = temp.0.join("reset.bin");
+    let payload = deterministic_payload(64 * 1024);
+    let prefix = 12 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/reset.bin", listener.local_addr().unwrap());
+    let expected = payload.clone();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut first);
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"reset-v1\"\r\nContent-Length: {}\r\n\r\n",
+            expected.len()
+        );
+        first.write_all(headers.as_bytes()).unwrap();
+        first.write_all(&expected[..prefix]).unwrap();
+        first.flush().unwrap();
+        drop(first);
+
+        let (mut second, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut second);
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains(&format!("range: bytes={prefix}-")),
+            "{request}"
+        );
+        let tail = &expected[prefix..];
+        let headers = format!(
+            "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"reset-v1\"\r\nContent-Range: bytes {prefix}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+            expected.len() - 1,
+            expected.len(),
+            tail.len()
+        );
+        second.write_all(headers.as_bytes()).unwrap();
+        second.write_all(tail).unwrap();
+        second.flush().unwrap();
+    });
+    let transfer = HttpTransfer::new_with_proxy_policy(
+        TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_secs(5),
+            chunk_size: 4 * 1024,
+            ..TransferOptions::default()
+        },
+        insar_core::ProxyPolicy::Direct,
+    )
+    .unwrap()
+    .with_per_file_segments(1)
+    .with_stall_watchdog(true, 1024 * 1024, Duration::from_millis(80), 2)
+    .with_ssd_staging(false, false, None);
+    let request = TransferRequest::new(
+        "task-reset",
+        "item-reset",
+        &url,
+        destination.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap();
+    let result = transfer.download(&request, &|| false, &|| false, &mut |_| {});
+    server.join().unwrap();
+    assert_eq!(
+        result.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        result.failure
+    );
+    assert_eq!(fs::read(destination).unwrap(), payload);
+}
+
+#[test]
+fn sustained_severe_speed_collapse_reconnects_from_the_exact_live_offset() {
+    let temp = TempDir::new("speed-collapse");
+    let destination = temp.0.join("collapse.bin");
+    let payload = deterministic_payload(32 * 1024 * 1024);
+    let fast_prefix = 2 * 1024 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/collapse.bin", listener.local_addr().unwrap());
+    let expected = payload.clone();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut first);
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"collapse-v1\"\r\nContent-Length: {}\r\n\r\n",
+            expected.len()
+        );
+        first.write_all(headers.as_bytes()).unwrap();
+        first.write_all(&expected[..fast_prefix]).unwrap();
+        first.flush().unwrap();
+        // Eighteen seconds of severe collapse: below the 15 s stall window
+        // per poll, but above the rolling 2 s rate and 10 s collapse windows.
+        for index in 0..180 {
+            thread::sleep(Duration::from_millis(100));
+            if first.write_all(&[expected[fast_prefix + index]]).is_err() {
+                break;
+            }
+            let _ = first.flush();
+        }
+        drop(first);
+
+        let (mut second, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut second);
+        let lower = request.to_ascii_lowercase();
+        let range = lower.split("range: bytes=").nth(1).unwrap_or_default();
+        let start = range
+            .split('-')
+            .next()
+            .unwrap_or("0")
+            .parse::<usize>()
+            .unwrap();
+        assert!(start >= fast_prefix, "unexpected reconnect offset {start}");
+        let tail = &expected[start..];
+        let headers = format!(
+            "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"collapse-v1\"\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+            expected.len() - 1,
+            expected.len(),
+            tail.len()
+        );
+        second.write_all(headers.as_bytes()).unwrap();
+        second.write_all(tail).unwrap();
+        second.flush().unwrap();
+    });
+    let transfer = HttpTransfer::new_with_proxy_policy(
+        TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_secs(5),
+            chunk_size: 64 * 1024,
+            ..TransferOptions::default()
+        },
+        insar_core::ProxyPolicy::Direct,
+    )
+    .unwrap()
+    .with_per_file_segments(1)
+    .with_stall_watchdog(true, 32 * 1024, Duration::from_secs(15), 2)
+    .with_ssd_staging(false, false, None);
+    let request = TransferRequest::new(
+        "task-collapse",
+        "item-collapse",
+        &url,
+        destination.clone(),
+        Some(payload.len() as u64),
+    )
+    .unwrap();
+    let result = transfer.download(&request, &|| false, &|| false, &mut |_| {});
+    server.join().unwrap();
+    assert_eq!(
+        result.outcome,
+        DownloadOutcome::Completed,
+        "{:?}",
+        result.failure
+    );
+    assert!(transfer.stall_reconnect_count() >= 1);
+    let actual = fs::read(destination).unwrap();
+    assert!(
+        actual == payload,
+        "first byte difference: {:?}",
+        actual
+            .iter()
+            .zip(payload.iter())
+            .position(|(left, right)| left != right)
+    );
+}
+
+#[test]
 fn ssd_staging_checks_free_space_stages_part_and_promotes_sequentially() {
     let target_dir = TempDir::new("ssd-target");
     let staging_dir = TempDir::new("ssd-stage");

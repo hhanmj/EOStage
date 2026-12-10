@@ -89,6 +89,7 @@ mod safe_promotion;
 mod safe_promotion_qualification_tests;
 mod scheduler;
 mod segment_planner;
+mod stream_health;
 #[cfg(test)]
 mod test_suites;
 #[cfg(test)]
