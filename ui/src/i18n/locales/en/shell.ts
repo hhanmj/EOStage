@@ -529,6 +529,7 @@ export const shell: Messages["shell"] = {
       cancelled: "Cancelled",
       interrupted: "Interrupted",
       failed: "Failed",
+      gacosSubmitted: "Submitted",
     },
   },
   nav: {

@@ -38,7 +38,13 @@ export function humanTaskLabel(params: {
     datasetLabel = "GACOS 本地结果导入";
   } else if (rawLower.includes("gacos")) {
     datasetLabel = "GACOS 大气延迟";
-  } else if (rawUpper.includes("SENTINEL-1") || rawUpper.includes("S1")) {
+  } else if (
+    rawUpper.includes("SENTINEL-1") ||
+    rawUpper.includes("S1") ||
+    taskType.startsWith("sentinel1") ||
+    providerLower === "asf.catalog" ||
+    providerLower === "asf.sentinel1"
+  ) {
     if (taskType === "sentinel1_slc") {
       datasetLabel = "Sentinel-1 SLC";
     } else if (taskType === "sentinel1_grd") {
@@ -76,8 +82,15 @@ export function humanTaskLabel(params: {
     datasetLabel = "Sentinel-2 L1C";
   } else if (rawLower === "optical.landsat.c2.l2" || rawLower.includes("landsat")) {
     datasetLabel = "Landsat C2 L2";
-  } else if (rawDataset.startsWith("dem.")) {
-    datasetLabel = t("shared.taskCardNaming.demLabel");
+  } else if (rawDataset.startsWith("dem.") || providerLower.startsWith("dem.")) {
+    const demKey = (rawDataset || providerLower).toLowerCase();
+    if (demKey.includes("cop30")) {
+      datasetLabel = "Copernicus DEM 30m (GLO-30)";
+    } else if (demKey.includes("cop90")) {
+      datasetLabel = "Copernicus DEM 90m (GLO-90)";
+    } else {
+      datasetLabel = t("shared.taskCardNaming.demLabel");
+    }
   } else {
     const fromHelper = sarTaskDatasetLabel({
       dataset_id: params.dataset_id,

@@ -1,0 +1,207 @@
+import type { SnapshotItem } from "../../lib/generated/v3-contracts.ts";
+import {
+  SENTINEL2_L1C_LOGICAL_DATASET,
+  SENTINEL2_L2A_LOGICAL_DATASET,
+  SENTINEL2_L2A_PROVIDER_ID,
+} from "../../lib/sentinel2Catalog.ts";
+import type { ApplicationTask } from "../../shell/api/types.ts";
+import { isGacosWebformTask } from "../../shell/api/taskLogic.ts";
+
+export type DetailTaskKind = "gacos" | "orbit" | "dem" | "imagery";
+
+/**
+ * Classify a task into one of the 4 detail presentation types so each type
+ * renders only relevant metadata, delivery lists, and controls.
+ */
+export function classifyDetailTaskKind(
+  task: Pick<
+    ApplicationTask,
+    "task_id" | "category" | "source_provider_id" | "provider" | "dataset" | "task_type" | "auxiliary_kind"
+  >,
+): DetailTaskKind {
+  if (
+    isGacosWebformTask(task) ||
+    task.task_type === "GACOS request"
+  ) {
+    return "gacos";
+  }
+  if (
+    task.auxiliary_kind === "AUX_POEORB" ||
+    task.source_provider_id === "orbit.sentinel-1.poeorb.v1" ||
+    task.source_provider_id === "sentinel1.orbit" ||
+    task.source_provider_id === "esa.sentinel1_orbit" ||
+    task.dataset?.toUpperCase().includes("POEORB") ||
+    task.dataset?.toUpperCase().includes("RESORB") ||
+    task.task_id.startsWith("orbit-") ||
+    task.task_id.endsWith("-orbit")
+  ) {
+    return "orbit";
+  }
+  if (
+    task.category === "dem_convert" ||
+    task.source_provider_id?.startsWith("dem.") ||
+    task.dataset?.toUpperCase().includes("DEM")
+  ) {
+    return "dem";
+  }
+  return "imagery";
+}
+
+/**
+ * Only imagery tasks backed by a supported catalog source batch should expose
+ * the secondary source-batch append/successor panel.
+ */
+export function hasSupportedCatalogSourceBatch(
+  task: Pick<
+    ApplicationTask,
+    "task_id" | "category" | "source_provider_id" | "provider" | "dataset" | "task_type" | "auxiliary_kind"
+  >,
+): boolean {
+  if (classifyDetailTaskKind(task) !== "imagery") return false;
+  if (task.category !== "scene_download") return false;
+  const datasetUpper = task.dataset?.trim().toUpperCase() ?? "";
+  const normalizedTaskType = task.task_type?.trim().toLowerCase() ?? null;
+  const isSupportedS1Type =
+    normalizedTaskType === null ||
+    normalizedTaskType === "sentinel1_slc" ||
+    normalizedTaskType === "sentinel1_grd" ||
+    normalizedTaskType === "sentinel1_raw" ||
+    normalizedTaskType === "sentinel1_ocn";
+  return (
+    isSupportedS1Type &&
+    task.source_provider_id === "asf.catalog" &&
+    (datasetUpper === "SENTINEL-1" || datasetUpper === "SLC-BURST")
+  );
+}
+
+function safeHttpUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Return a genuine quicklook/thumbnail URL from a SnapshotItem only when one
+ * actually exists, preventing dead preview buttons on items without quicklooks.
+ */
+export function extractSnapshotItemQuicklookUrl(
+  item: {
+    metadata?: Record<string, unknown> | null;
+    payload?: Record<string, unknown> | null;
+    asset_access?: Record<string, unknown> | FrozenAssetAccessLike | null;
+  } | null | undefined,
+): string | null {
+  if (!item) return null;
+  const sources = [item.metadata, item.payload];
+  for (const source of sources) {
+    if (!source || typeof source !== "object") continue;
+    for (const key of ["quicklook_url", "browse_url", "thumbnail_url", "preview_url"] as const) {
+      const candidate = safeHttpUrl((source as Record<string, unknown>)[key]);
+      if (candidate) return candidate;
+    }
+    const assets = (source as Record<string, unknown>).assets;
+    if (Array.isArray(assets)) {
+      for (const asset of assets) {
+        if (!asset || typeof asset !== "object") continue;
+        const assetRecord = asset as Record<string, unknown>;
+        const role = String(assetRecord.role ?? "").toLowerCase();
+        if (role === "thumbnail" || role === "preview" || role === "browse" || role === "quicklook") {
+          const direct = safeHttpUrl(assetRecord.url) ?? safeHttpUrl(assetRecord.href);
+          if (direct) return direct;
+          if (Array.isArray(assetRecord.routes)) {
+            for (const route of assetRecord.routes) {
+              if (!route || typeof route !== "object") continue;
+              const locator = safeHttpUrl((route as Record<string, unknown>).locator);
+              if (locator) return locator;
+            }
+          }
+        }
+      }
+    }
+  }
+  const access = item.asset_access as Record<string, unknown> | null | undefined;
+  if (access && typeof access === "object") {
+    const role = String(access.role ?? "").toLowerCase();
+    if (role === "thumbnail" || role === "preview" || role === "browse") {
+      const ref = access.reference as Record<string, unknown> | undefined;
+      const candidate = safeHttpUrl(ref?.url) ?? safeHttpUrl(ref?.href);
+      if (candidate) return candidate;
+    }
+  }
+  return null;
+}
+
+type FrozenAssetAccessLike = {
+  role?: string;
+  reference?: Record<string, unknown>;
+};
+
+/**
+ * Determine whether a frozen SnapshotItem supports previewing, covering direct
+ * quicklook URLs, NISAR asset routes[].locator, and lazy desktop preview plans
+ * (CDSE Sentinel-2 / Landsat C2 L2).
+ */
+export function hasPreviewableQuicklook(
+  item: {
+    provider_id?: string | null;
+    metadata?: Record<string, unknown> | null;
+    payload?: Record<string, unknown> | null;
+    asset_access?: Record<string, unknown> | FrozenAssetAccessLike | null;
+  } | null | undefined,
+): boolean {
+  if (!item) return false;
+  if (extractSnapshotItemQuicklookUrl(item) !== null) return true;
+  const meta = (item.metadata ?? {}) as Record<string, unknown>;
+  const props = (meta.properties ?? {}) as Record<string, unknown>;
+  if (props.browse_available === true || props.quicklook_available === true) {
+    return true;
+  }
+  const providerId = (item.provider_id ?? "").trim().toLowerCase();
+  const logicalDataset = String(meta.logical_dataset ?? "").trim().toLowerCase();
+  if (
+    providerId === SENTINEL2_L2A_PROVIDER_ID ||
+    logicalDataset === SENTINEL2_L2A_LOGICAL_DATASET ||
+    logicalDataset === SENTINEL2_L1C_LOGICAL_DATASET
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatTaskDuration(createdAt?: string | null, updatedAt?: string | null): string | null {
+  if (!createdAt || !updatedAt) return null;
+  const start = Date.parse(createdAt);
+  const end = Date.parse(updatedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  const totalSec = Math.floor((end - start) / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
+  return `${minutes}m ${seconds}s`;
+}
+
+export function formatTaskBbox(bbox?: [number, number, number, number] | null): string | null {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return null;
+  if (!bbox.every((n) => typeof n === "number" && Number.isFinite(n))) return null;
+  const [west, south, east, north] = bbox;
+  return `${west.toFixed(4)}° ~ ${east.toFixed(4)}°, ${south.toFixed(4)}° ~ ${north.toFixed(4)}°`;
+}
+
+export function extractPathBasename(pathOrName?: string | null): string | null {
+  if (!pathOrName) return null;
+  const trimmed = pathOrName.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1]?.trim() || trimmed;
+}

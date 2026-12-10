@@ -76,8 +76,9 @@ import {
   type TaskOutcomeNotice,
 } from "@/shell/api/resultListLogic";
 import {
-  isGacosWebformTask,
-} from "@/shell/api/taskLogic";
+  effectiveGroupStatus,
+  groupOrbitCompanionTasks,
+} from "@/shell/api/orbitChildRows";
 import {
   parseShellRoute,
   resolveInitialRoute,
@@ -10370,14 +10371,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return map;
   }, [c1Tasks]);
 
+  const groupedC1Tasks = useMemo(() => groupOrbitCompanionTasks(c1Tasks), [c1Tasks]);
+
   const activeDownloadCount = useMemo(() => {
-    if (c1Tasks.length > 0) {
-      return c1Tasks.filter(
-        (t) => (t.status === "running" || t.status === "queued") && !(isGacosWebformTask(t) && t.status !== "running")
-      ).length;
+    if (groupedC1Tasks.length > 0) {
+      return groupedC1Tasks.filter((group) => {
+        const status = effectiveGroupStatus(group);
+        return status === "running" || status === "queued";
+      }).length;
     }
     return tasks.filter((t: any) => t.status === "running").length;
-  }, [c1Tasks, tasks]);
+  }, [groupedC1Tasks, tasks]);
 
   const activeSourceView = useMemo(() => {
     return sourceViews.find((v) => v.resource_id === activeResourceId) || null;
@@ -10874,8 +10878,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return activeWorkbenchSourceLabel;
     }
     if (route === "downloads") {
-      return c1Tasks.length > 0
-        ? translate("shell.titlebar.taskCount", { count: c1Tasks.length })
+      return groupedC1Tasks.length > 0
+        ? translate("shell.titlebar.taskCount", { count: groupedC1Tasks.length })
         : translate("shell.titlebar.noTasks");
     }
     if (route === "settings") {
@@ -10899,6 +10903,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     hasActiveAgentSession,
     activeWorkbenchSourceLabel,
     c1Tasks.length,
+    groupedC1Tasks.length,
     settingsCategory,
     translate,
     locale,

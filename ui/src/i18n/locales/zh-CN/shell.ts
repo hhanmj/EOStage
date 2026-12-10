@@ -527,6 +527,7 @@ export const shell = {
       cancelled: "已取消",
       interrupted: "已中断",
       failed: "失败",
+      gacosSubmitted: "已提交申请",
     },
   },
   nav: {

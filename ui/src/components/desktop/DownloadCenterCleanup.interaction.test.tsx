@@ -1,0 +1,819 @@
+import "../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
+import { I18nProvider, setCurrentLocale } from "../../i18n/index.ts";
+import type { ApplicationTask } from "../../shell/api/types";
+import { DesktopTitlebar } from "./DesktopTitlebar";
+import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
+import { DownloadTaskRow } from "./DownloadTaskRow";
+import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
+import { NISAR_RECOVERY_STORAGE_PREFIX } from "@/lib/sourceOperationCoordination";
+import { taskProgressPercent, taskStatusLabel } from "../../shell/api/agentWork";
+import { registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
+import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
+import {
+  classifyDetailTaskKind,
+  extractSnapshotItemQuicklookUrl,
+  hasPreviewableQuicklook,
+  hasSupportedCatalogSourceBatch,
+} from "./taskDetailLogic";
+import {
+  CATALOG_CATEGORY_TO_DOMAIN,
+  classifyTaskDomain,
+  extractItemMetadataBadges,
+} from "./taskTaxonomy";
+import catalogRegistryRaw from "../../lib/dataSourceCatalogRegistry.json" with { type: "json" };
+import { taskDataTypeKey } from "./downloadFilterLogic";
+import { humanTaskLabel } from "../../shell/api/taskCardNaming";
+
+test.afterEach(() => {
+  cleanup();
+  setCurrentLocale("zh-CN");
+});
+
+function makeParentSarTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
+  return {
+    task_id: "sar-parent-1",
+    revision: 2,
+    category: "scene_download",
+    name: "Sentinel-1 下载",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SENTINEL-1",
+    status: "completed",
+    done_bytes: 2_048_000,
+    total_bytes: 2_048_000,
+    items_count: 1,
+    completed_items_count: 1,
+    failed_items_count: 0,
+    output_dir: "E:/EOStage/sar-parent-1",
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:05:00Z",
+    scene_ids: ["S1A_IW_SLC__1SDV_20261201"],
+    ...overrides,
+  };
+}
+
+function makeCompanionOrbitTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
+  return {
+    task_id: "orbit-comp-1",
+    revision: 1,
+    category: "scene_download",
+    name: "精密轨道 POEORB",
+    provider: "ASF",
+    source_provider_id: "orbit.sentinel-1.poeorb.v1",
+    dataset: "POEORB",
+    auxiliary_kind: "AUX_POEORB",
+    source_task_id: "sar-parent-1",
+    status: "completed",
+    done_bytes: 4_100_000,
+    total_bytes: 4_100_000,
+    items_count: 1,
+    completed_items_count: 1,
+    failed_items_count: 0,
+    output_dir: "E:/EOStage/sar-parent-1/orbit",
+    scene_items: [
+      {
+        item_id: "orb-1",
+        scene_id: "S1A_OPER_AUX_POEORB_OPOD_20261201T000000.EOF",
+        status: "completed",
+        done_bytes: 4_100_000,
+        total_bytes: 4_100_000,
+        destination: "E:/EOStage/sar-parent-1/orbit/S1A_OPER_AUX_POEORB_OPOD_20261201T000000.EOF",
+        resolved_orbit_type: "POEORB",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeGacosTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
+  return {
+    task_id: "gacos-request-abc123",
+    revision: 1,
+    category: "scene_download",
+    name: "GACOS 大气延迟申请",
+    provider: "GACOS",
+    source_provider_id: "gacos.webform",
+    dataset: "GACOS",
+    status: "paused",
+    done_bytes: 0,
+    total_bytes: null,
+    items_count: 2,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "E:/EOStage/gacos-request-abc123",
+    bbox: [103.5, 30.2, 104.5, 31.2],
+    scene_ids: ["2026-11-01", "2026-11-13"],
+    created_at: "2026-12-01T08:00:00Z",
+    updated_at: "2026-12-01T08:00:10Z",
+    ...overrides,
+  };
+}
+
+function makeDemTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
+  return {
+    task_id: "dem-task-1",
+    revision: 1,
+    category: "dem_convert",
+    name: "COP30 DEM 下载与转换",
+    provider: "OpenTopography",
+    source_provider_id: "dem.cop30.v1",
+    dataset: "COP30 DEM",
+    status: "completed",
+    done_bytes: 8_388_608,
+    total_bytes: 8_388_608,
+    network_bytes_received: 5_242_880,
+    items_count: 1,
+    completed_items_count: 1,
+    failed_items_count: 0,
+    output_dir: "E:/EOStage/dem-task-1",
+    bbox: [103.5, 30.2, 104.5, 31.2],
+    scene_ids: ["cop30_dem_clipped.tif"],
+    ...overrides,
+  };
+}
+
+test("Titlebar & Download Center unify grouped task count (3 instead of 4) and GACOS submitted status", () => {
+  const sar = makeParentSarTask();
+  const orbit = makeCompanionOrbitTask();
+  const gacos = makeGacosTask({ completed_items_count: 2 });
+  const dem = makeDemTask();
+  const rawTasks = [sar, orbit, gacos, dem]; // 4 raw rows -> 3 grouped tasks (orbit grouped under sar)
+
+  const titlebarView = render(
+    <I18nProvider>
+      <DesktopTitlebar
+        activeDownloadCount={0}
+        downloadTasks={rawTasks}
+        onOpenDownloadDrawer={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  const trigger = titlebarView.getByTestId("titlebar-download-trigger");
+  assert.ok(trigger.textContent?.includes("3"));
+  fireEvent.click(trigger);
+
+  const popover = titlebarView.getByTestId("titlebar-download-popover");
+  assert.ok(popover.textContent?.includes("共 3 项"));
+  assert.ok(popover.textContent?.includes("已提交申请"));
+  assert.ok(popover.textContent?.includes("100%"));
+  assert.ok(!popover.textContent?.includes("已暂停"));
+  assert.equal(titlebarView.getAllByTestId("titlebar-download-popover-item").length, 3);
+  cleanup();
+
+  const drawerView = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={rawTasks}
+      />
+    </I18nProvider>,
+  );
+
+  assert.ok(drawerView.getByText("3 项"));
+  assert.ok(drawerView.queryByTestId("download-subview-artifacts") === null);
+});
+
+test("DownloadTaskRow hides directory & folder button and shows details button for GACOS, and hides pin on history rows", () => {
+  const gacos = makeGacosTask();
+  const gacosView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={gacos}
+        onViewDetails={() => {}}
+        onOpenFolder={() => {}}
+        onTogglePriority={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  assert.ok(gacosView.queryByTestId("task-page-metadata") === null);
+  assert.ok(gacosView.queryByRole("button", { name: "打开所在目录" }) === null);
+  assert.ok(gacosView.queryByRole("button", { name: "置顶任务" }) === null);
+  assert.ok(gacosView.getByRole("button", { name: "查看详情" }) !== null);
+  cleanup();
+
+  const completedSar = makeParentSarTask();
+  const historyRowView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={completedSar}
+        onViewDetails={() => {}}
+        onOpenFolder={() => {}}
+        onTogglePriority={() => {}}
+      />
+    </I18nProvider>,
+  );
+  assert.ok(historyRowView.queryByRole("button", { name: "置顶任务" }) === null);
+  fireEvent.click(historyRowView.getByRole("button", { name: "展开分景进度" }));
+  assert.ok(historyRowView.queryByTestId("download-catalog-bundle-bar") === null);
+  assert.ok(historyRowView.queryByTestId("deliver-external-gis-btn") === null);
+  assert.ok(historyRowView.queryByTestId("raster-pixel-probe") === null);
+  cleanup();
+
+  const activeSar = makeParentSarTask({ status: "running" });
+  const queueRowView = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={activeSar}
+        onTogglePriority={() => {}}
+      />
+    </I18nProvider>,
+  );
+  assert.ok(queueRowView.getByRole("button", { name: "置顶任务" }) !== null);
+});
+
+test("TaskDetailView renders type-specific detail views without unknownTypeSafetyRejected or demNotSupported", async () => {
+  const gacos = makeGacosTask();
+  const orbit = makeCompanionOrbitTask({ source_task_id: "sar-parent-1" });
+  const dem = makeDemTask();
+  const sar = makeParentSarTask();
+  const optical = makeParentSarTask({
+    task_id: "s2-task-1",
+    provider: "CDSE",
+    source_provider_id: "cdse.sentinel-2",
+    dataset: "SENTINEL-2",
+    name: "Sentinel-2 L2A",
+  });
+
+  // 1. GACOS detail
+  const gacosDrawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[gacos]}
+        focusTaskRequest={{ taskId: gacos.task_id, nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(gacosDrawer.getByTestId("detail-section-gacos") !== null);
+  });
+  assert.ok(gacosDrawer.getByTestId("gacos-email-delivery-card") !== null);
+  assert.ok(gacosDrawer.queryByTestId("source-batch-details") === null);
+  assert.ok(!gacosDrawer.container.textContent?.includes("任务类型未知或不可靠"));
+  assert.ok(gacosDrawer.getByTestId("task-events-details") !== null);
+  cleanup();
+
+  // 2. Orbit detail
+  const orbitDrawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[sar, orbit]}
+        focusTaskRequest={{ taskId: orbit.task_id, nonce: 2 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(orbitDrawer.getByTestId("detail-section-orbit") !== null);
+  });
+  assert.ok(orbitDrawer.container.textContent?.includes("S1A_OPER_AUX_POEORB_OPOD_20261201T000000.EOF"));
+  assert.ok(orbitDrawer.queryByTestId("source-batch-details") === null);
+  assert.ok(!orbitDrawer.container.textContent?.includes("任务类型未知或不可靠"));
+  cleanup();
+
+  // 3. DEM detail
+  const demDrawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[dem]}
+        focusTaskRequest={{ taskId: dem.task_id, nonce: 3 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(demDrawer.getByTestId("detail-section-dem") !== null);
+  });
+  assert.ok(demDrawer.queryByTestId("source-batch-details") === null);
+  assert.ok(!demDrawer.container.textContent?.includes("DEM 转换任务不支持从来源批次追加"));
+  cleanup();
+
+  // 4. Optical imagery without supported catalog source batch does NOT show source-batch-details
+  const opticalDrawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[optical]}
+        focusTaskRequest={{ taskId: optical.task_id, nonce: 4 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(opticalDrawer.getByTestId("detail-section-imagery") !== null);
+  });
+  assert.ok(opticalDrawer.queryByTestId("source-batch-details") === null);
+  assert.ok(!opticalDrawer.container.textContent?.includes("任务类型未知或不可靠"));
+  cleanup();
+
+  // 5. Supported ASF Sentinel-1 imagery puts source batch inside collapsible <details>
+  const sarDrawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[sar]}
+        focusTaskRequest={{ taskId: sar.task_id, nonce: 5 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(sarDrawer.getByTestId("detail-section-imagery") !== null);
+  });
+  assert.ok(sarDrawer.getByTestId("source-batch-details") !== null);
+});
+
+test("taskDetailLogic classifies types, source-batch support, and genuine quicklook URLs", () => {
+  assert.equal(classifyDetailTaskKind(makeGacosTask()), "gacos");
+  assert.equal(classifyDetailTaskKind(makeCompanionOrbitTask()), "orbit");
+  assert.equal(classifyDetailTaskKind(makeDemTask()), "dem");
+  assert.equal(classifyDetailTaskKind(makeParentSarTask()), "imagery");
+
+  assert.equal(hasSupportedCatalogSourceBatch(makeGacosTask()), false);
+  assert.equal(hasSupportedCatalogSourceBatch(makeCompanionOrbitTask()), false);
+  assert.equal(hasSupportedCatalogSourceBatch(makeDemTask()), false);
+  assert.equal(hasSupportedCatalogSourceBatch(makeParentSarTask()), true);
+
+  assert.equal(extractSnapshotItemQuicklookUrl({ metadata: {}, payload: {} }), null);
+  assert.equal(
+    extractSnapshotItemQuicklookUrl({
+      metadata: { quicklook_url: "https://example.com/ql.png" },
+      payload: {},
+    }),
+    "https://example.com/ql.png",
+  );
+});
+
+test("Major-1: Sentinel-1 sentinel1_slc/grd tasks are supported in TaskSourceBatchPanel without false unknownTypeSafetyRejected", async () => {
+  const sarSlc = makeParentSarTask({ task_type: "sentinel1_slc" });
+  const sarGrd = makeParentSarTask({ task_id: "sar-grd-1", task_type: "sentinel1_grd" });
+  const nisar = makeParentSarTask({ task_id: "nisar-1", dataset: "NISAR_L2", task_type: "nisar_subset" });
+
+  assert.equal(hasSupportedCatalogSourceBatch(sarSlc), true);
+  assert.equal(hasSupportedCatalogSourceBatch(sarGrd), true);
+  assert.equal(hasSupportedCatalogSourceBatch(nisar), false);
+
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskSourceBatchPage: async () => ({
+        ok: true,
+        page: {
+          task_id: "sar-slc-panel",
+          source_batch_id: "batch-1",
+          task_revision: 1,
+          task_status: "completed",
+          page_index: 0,
+          page_size: 24,
+          total_count: 1,
+          items: [
+            {
+              ordinal: 0,
+              belongs_to_task: true,
+              task_status: "completed",
+              checked: true,
+              bytes_completed: 100,
+              total_bytes: 100,
+              bytes_per_second: 0,
+              failure: null,
+              item: {
+                item_id: "s1-item-1",
+                provider_id: "asf.catalog",
+                display_name: "S1A_IW_SLC_1",
+                acquisition_datetime: "2026-12-01T00:00:00Z",
+                footprint_geojson: null,
+                metadata: { dataset: "SENTINEL-1" },
+                payload: {},
+              },
+            },
+          ],
+        },
+      }),
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <TaskSourceBatchPanel
+        taskId="sar-slc-panel"
+        taskTitle="Sentinel-1 SLC"
+        taskStatus="completed"
+        taskCategory="scene_download"
+        datasetLabel="SENTINEL-1"
+        sourceProviderId="asf.catalog"
+        taskType="sentinel1_slc"
+        newTaskPolicyReady={true}
+        newTaskConcurrency={2}
+        newTaskDownloadLayout="direct"
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByText("S1A_IW_SLC_1") !== null);
+  });
+  assert.ok(!view.container.textContent?.includes("任务类型未知或不可靠"));
+});
+
+test("Major-2: Completed parent SAR + queued companion POEORB stays grouped in queue (3 rows, no filter blackhole)", () => {
+  const sarCompleted = makeParentSarTask({ status: "completed", task_type: "sentinel1_slc" });
+  const orbitQueued = makeCompanionOrbitTask({ status: "queued", source_task_id: "sar-parent-1" });
+  const gacos = makeGacosTask();
+  const dem = makeDemTask();
+
+  const drawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[sarCompleted, orbitQueued, gacos, dem]}
+      />
+    </I18nProvider>,
+  );
+
+  // Header shows 3 grouped tasks, queue has 1 (the SAR+POEORB group), history has 2 (GACOS + DEM)
+  assert.ok(drawer.getByText("3 项") !== null);
+  assert.ok(drawer.getByText("执行队列") !== null);
+  assert.equal(drawer.container.querySelectorAll('[data-task-id]').length, 3);
+
+  // Clicking "进行中" + "Sentinel-1 SLC" still shows the grouped row (no 0-row blackhole)
+  fireEvent.click(drawer.getByTestId("download-status-filter-active"));
+  fireEvent.click(drawer.getByRole("button", { name: /Sentinel-1 SLC/ }));
+  assert.equal(drawer.container.querySelectorAll('[data-task-id]').length, 1);
+  assert.ok(drawer.container.querySelector('[data-task-id="sar-parent-1"]') !== null);
+});
+
+test("Major-3: gacos.local-result and gacos.manual-result classify as local tasks, and sentinel1.orbit classifies as orbit", async () => {
+  const gacosManual = makeParentSarTask({
+    task_id: "gacos-result-1",
+    source_provider_id: "gacos.manual-result",
+    provider: "GACOS",
+    dataset: "GACOS",
+    output_dir: "E:/EOStage/gacos-result-1",
+    status: "paused",
+  });
+  const gacosLocal = makeParentSarTask({
+    task_id: "gacos-import-1",
+    source_provider_id: "gacos.local-result",
+    provider: "GACOS",
+    dataset: "GACOS",
+  });
+  const formalOrbit = makeParentSarTask({
+    task_id: "task-123-orbit",
+    source_provider_id: "sentinel1.orbit",
+    dataset: "SENTINEL-1",
+    auxiliary_kind: null,
+  });
+
+  assert.equal(classifyDetailTaskKind(gacosManual), "imagery");
+  assert.equal(classifyDetailTaskKind(gacosLocal), "imagery");
+  assert.equal(classifyDetailTaskKind(formalOrbit), "orbit");
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[gacosManual]}
+        focusTaskRequest={{ taskId: gacosManual.task_id, nonce: 1 }}
+        onOpenFolder={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("detail-section-imagery") !== null);
+  });
+  assert.ok(view.queryByTestId("gacos-email-delivery-card") === null);
+  assert.ok(view.container.textContent?.includes("E:/EOStage/gacos-result-1"));
+});
+
+test("Major-4: GACOS detail reads payload.output_format/dates and avoids false green badge when rejected", async () => {
+  const gacos = makeGacosTask();
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async () => ({
+        ok: true,
+        page: {
+          task_id: gacos.task_id,
+          revision: gacos.revision,
+          page_index: 0,
+          page_size: 100,
+          total_count: 1,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "paused",
+              bytes_completed: 0,
+              total_bytes: null,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "gacos-item-1",
+                provider_id: "gacos.webform",
+                display_name: "GACOS 请求 1",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {},
+                payload: {
+                  output_format: "binary",
+                  dates: ["2026-11-01", "2026-11-13"],
+                  hour: 6,
+                  minute: 0,
+                },
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+      gacosRequestStatus: async () => ({
+        ok: true,
+        task_id: gacos.task_id,
+        task_status: "paused",
+        submitted_count: 0,
+        application_completed: false,
+        manual_action_required: false,
+        automatic_retry_allowed: false,
+        message: "申请被明确拒绝",
+        request_groups: [
+          {
+            item_id: "gacos-item-1",
+            dates: ["2026-11-01", "2026-11-13"],
+            hour: 6,
+            minute: 0,
+            bbox: [103.5, 30.2, 104.5, 31.2],
+          },
+        ],
+        records: [
+          {
+            attempt_id: "att-1",
+            task_id: gacos.task_id,
+            item_id: "gacos-item-1",
+            attempt_number: 0,
+            state: "rejected",
+            reason_code: "HTTP_500",
+            http_status: 500,
+            automatic_retry_allowed: false,
+            created_at: "2026-12-01T08:00:05Z",
+            updated_at: "2026-12-01T08:00:06Z",
+          },
+        ],
+      }),
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[gacos]}
+        focusTaskRequest={{ taskId: gacos.task_id, nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByText("Binary (.ztd)") !== null);
+  });
+  assert.ok(view.getByText("06:00 UTC") !== null);
+  assert.ok(view.getByText("2026-11-01") !== null);
+  assert.ok(view.queryByTestId("gacos-submitted-badge") === null);
+  assert.ok(view.getByTestId("gacos-rejected-badge") !== null);
+  assert.ok(view.container.textContent?.includes("申请被明确拒绝"));
+});
+
+test("Major-5: hasPreviewableQuicklook supports NISAR routes[].locator, CDSE S2, and Landsat browse_available", () => {
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "asf.nisar",
+      metadata: {
+        assets: [
+          {
+            role: "browse",
+            routes: [{ scheme: "https", locator: "https://datapool.asf.alaska.edu/BROWSE/NISAR/ql.png" }],
+          },
+        ],
+      },
+      payload: {},
+    }),
+    true,
+  );
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "copernicus.dataspace.odata",
+      metadata: { logical_dataset: "optical.sentinel-2.l2a" },
+      payload: {},
+    }),
+    true,
+  );
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "usgs.landsat",
+      metadata: { properties: { browse_available: true } },
+      payload: {},
+    }),
+    true,
+  );
+  assert.equal(
+    hasPreviewableQuicklook({
+      provider_id: "asf.catalog",
+      metadata: {},
+      payload: {},
+    }),
+    false,
+  );
+});
+
+test("P2-1: Unsent/partial/rejected paused GACOS tasks never show green 已提交申请 or 100%", () => {
+  const unsentGacos = makeGacosTask({ status: "paused", items_count: 2, completed_items_count: 0 });
+  const partialGacos = makeGacosTask({
+    task_id: "gacos-request-partial",
+    status: "paused",
+    items_count: 2,
+    completed_items_count: 1,
+  });
+  const confirmedGacos = makeGacosTask({
+    task_id: "gacos-request-ok",
+    status: "paused",
+    items_count: 2,
+    completed_items_count: 2,
+  });
+
+  // agentWork.ts
+  assert.notEqual(taskStatusLabel(unsentGacos), "已提交申请");
+  assert.notEqual(taskProgressPercent(unsentGacos), 100);
+  assert.notEqual(taskStatusLabel(partialGacos), "已提交申请");
+  assert.notEqual(taskProgressPercent(partialGacos), 100);
+  assert.equal(taskStatusLabel(confirmedGacos), "已提交申请");
+  assert.equal(taskProgressPercent(confirmedGacos), 100);
+
+  // DesktopTitlebar popover
+  const titlebarView = render(
+    <I18nProvider>
+      <DesktopTitlebar
+        activeDownloadCount={0}
+        downloadTasks={[unsentGacos]}
+        onOpenDownloadDrawer={() => {}}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(titlebarView.getByTestId("titlebar-download-trigger"));
+  const popover = titlebarView.getByTestId("titlebar-download-popover");
+  assert.ok(!popover.textContent?.includes("已提交申请"));
+  assert.ok(!popover.textContent?.includes("100%"));
+  cleanup();
+
+  // DownloadTaskRow
+  const rowView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={unsentGacos} onViewDetails={() => {}} />
+    </I18nProvider>,
+  );
+  assert.ok(rowView.queryByTestId("gacos-submitted-badge") === null);
+});
+
+test("P2-2: Pending NISAR recovery mounts TaskSourceBatchPanel without false red safety error", async () => {
+  const nisarTask = makeParentSarTask({
+    task_id: "nisar-pending-recovery-1",
+    dataset: "NISAR_L2",
+    task_type: "nisar_subset",
+  });
+  const normalNisar = makeParentSarTask({
+    task_id: "nisar-normal-1",
+    dataset: "NISAR_L2",
+    task_type: "nisar_subset",
+  });
+
+  // Normal NISAR without pending recovery does not mount source-batch-details
+  const normalDrawer = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open={true}
+        variant="page"
+        harnessData={[normalNisar]}
+        focusTaskRequest={{ taskId: normalNisar.task_id, nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(normalDrawer.getByTestId("detail-section-imagery") !== null);
+  });
+  assert.ok(normalDrawer.queryByTestId("source-batch-details") === null);
+  cleanup();
+
+  // Pending NISAR recovery mounts source-batch-details with recovery action and zero nisarSafetyRejected
+  window.localStorage.setItem(
+    `${NISAR_RECOVERY_STORAGE_PREFIX}${nisarTask.task_id}`,
+    JSON.stringify({ new_task_id: "nisar-successor-9" }),
+  );
+  try {
+    const recoveryDrawer = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer
+          open={true}
+          variant="page"
+          harnessData={[nisarTask]}
+          focusTaskRequest={{ taskId: nisarTask.task_id, nonce: 2 }}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(recoveryDrawer.getByTestId("source-batch-details") !== null);
+    });
+    assert.ok(recoveryDrawer.container.textContent?.includes("核对 NISAR 恢复请求"));
+    assert.ok(!recoveryDrawer.container.textContent?.includes("为保证数据安全已拒绝写操作"));
+  } finally {
+    window.localStorage.removeItem(`${NISAR_RECOVERY_STORAGE_PREFIX}${nisarTask.task_id}`);
+  }
+});
+
+test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM, em-dash, and 未知渠道", async () => {
+  // 1. Internal classification taxonomy covers 4 canonical domains
+  assert.equal(classifyTaskDomain({ source_provider_id: "asf.catalog", task_type: "sentinel1_slc" }).domain, "sar_imagery");
+  assert.equal(classifyTaskDomain({ dataset: "optical.sentinel-2.l2a" }).domain, "optical_imagery");
+  assert.equal(classifyTaskDomain({ source_provider_id: "dem.cop30.v1" }).domain, "auxiliary_data");
+  assert.equal(classifyTaskDomain({ source_provider_id: "sentinel1.orbit" }).domain, "auxiliary_data");
+  assert.equal(classifyTaskDomain({ source_provider_id: "gacos.webform" }).domain, "atmospheric_correction");
+
+  // 2. DEM with null dataset_id is named Copernicus DEM 30m, never "SAR 影像"
+  const demLabel = humanTaskLabel({ provider_id: "dem.cop30.v1", dataset_id: null, selected_count: 1 });
+  assert.equal(demLabel.title, "Copernicus DEM 30m (GLO-30)");
+  assert.equal(demLabel.title.includes("SAR"), false);
+
+  // 3. taskDataTypeKey never returns "—"
+  assert.equal(
+    taskDataTypeKey({ source_provider_id: "asf.catalog", task_type: "sentinel1_slc", dataset: "—" }),
+    "Sentinel-1 SLC",
+  );
+  assert.equal(
+    taskDataTypeKey({ source_provider_id: "dem.cop30.v1", dataset: "—" }),
+    "builtin:dem_convert",
+  );
+
+  // 4. Empty data_channel does not render 未知渠道 badge
+  const gacos = makeGacosTask({ data_channel: "" });
+  const rowView = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer open variant="page" tasks={[gacos]} />
+    </I18nProvider>,
+  );
+  assert.ok(rowView.queryByText("未知渠道") === null);
+  assert.ok(rowView.getByText("大气校正数据"));
+
+  // 5. Delivered imagery list metadata badges and practical search/copy/export controls
+  assert.deepEqual(
+    extractItemMetadataBadges({
+      metadata: { path_number: 55, frame_number: 96, flight_direction: "ASCENDING" },
+      payload: {},
+    }),
+    ["Path 55 / Frame 96", "ASCENDING"],
+  );
+});
+
+test("Normative contract: every entry in dataSourceCatalogRegistry.json maps to an explicit scientific domain", () => {
+  const registry = catalogRegistryRaw as Record<string, { category?: string }>;
+  const entries = Object.entries(registry);
+  assert.ok(entries.length > 0);
+  for (const [resourceId, entry] of entries) {
+    assert.ok(
+      entry.category && CATALOG_CATEGORY_TO_DOMAIN[entry.category],
+      `Catalog category '${entry.category}' for '${resourceId}' must be mapped in CATALOG_CATEGORY_TO_DOMAIN`,
+    );
+    const classified = classifyTaskDomain({ source_provider_id: resourceId, dataset: resourceId });
+    assert.notEqual(
+      classified.domain,
+      "other",
+      `Catalog resource '${resourceId}' must not fall back to 'other'`,
+    );
+    assert.equal(classified.catalogResourceId, resourceId);
+  }
+});

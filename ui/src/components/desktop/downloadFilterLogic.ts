@@ -9,24 +9,33 @@ export function taskDataTypeKey(
         category?: string | null;
         dataset?: string | null;
         provider?: string | null;
+        source_provider_id?: string | null;
         name?: string | null;
         task_type?: string | null;
+        auxiliary_kind?: string | null;
       }
     | null
     | undefined
 ): string {
   if (!task) return "builtin:other";
-  if (task.category === "dem_convert") {
-    return "builtin:dem_convert";
-  }
-
-  const dataset = (task.dataset || "").trim();
+  const rawDataset = (task.dataset || "").trim();
+  const dataset = rawDataset === "—" || rawDataset === "-" || rawDataset === "--" ? "" : rawDataset;
   const name = (task.name || "").trim();
   const taskType = (task.task_type || "").trim().toLowerCase();
   const providerLower = (task.provider || "").trim().toLowerCase();
+  const sourceProviderLower = (task.source_provider_id || "").trim().toLowerCase();
+  const auxKindLower = (task.auxiliary_kind || "").trim().toLowerCase();
+
+  if (
+    task.category === "dem_convert" ||
+    sourceProviderLower.startsWith("dem.")
+  ) {
+    return "builtin:dem_convert";
+  }
 
   if (
     providerLower.includes("gacos") ||
+    sourceProviderLower.includes("gacos") ||
     dataset.toLowerCase().includes("gacos") ||
     name.toUpperCase().includes("GACOS")
   ) {
@@ -35,11 +44,36 @@ export function taskDataTypeKey(
 
   if (
     providerLower.includes("orbit") ||
+    sourceProviderLower.includes("orbit") ||
+    auxKindLower === "aux_poeorb" ||
+    auxKindLower === "aux_resorb" ||
     taskType === "orbit" ||
     dataset.toLowerCase().includes("orbit") ||
     name.includes("精密轨道")
   ) {
     return "精密轨道 POEORB";
+  }
+
+  if (
+    taskType.startsWith("sentinel1") ||
+    sourceProviderLower === "asf.catalog" ||
+    sourceProviderLower === "asf.sentinel1"
+  ) {
+    const dsUpper = dataset.toUpperCase();
+    const nameUpper = name.toUpperCase();
+    if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
+      return "Sentinel-1 GRD";
+    }
+    if (taskType === "sentinel1_slc" || dsUpper.includes("SLC") || nameUpper.includes("SLC")) {
+      return "Sentinel-1 SLC";
+    }
+    if (taskType === "sentinel1_raw" || dsUpper.includes("RAW") || nameUpper.includes("RAW")) {
+      return "Sentinel-1 RAW";
+    }
+    if (taskType === "sentinel1_ocn" || dsUpper.includes("OCN") || nameUpper.includes("OCN")) {
+      return "Sentinel-1 OCN";
+    }
+    return "Sentinel-1";
   }
 
   if (dataset) {
@@ -361,6 +395,11 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   "compat.optical": "光学卫星归档中心",
   "compat.gacos": "GACOS 官方申请",
   "gacos.webform": "GACOS 官方申请",
+  "dem.cop30.v1": "Copernicus DEM 30m",
+  "dem.cop90.v1": "Copernicus DEM 90m",
+  "asf.catalog": "NASA ASF DAAC",
+  "asf.sentinel1": "NASA ASF DAAC",
+  "sentinel1.orbit": "CDSE Orbit",
   isro_bhoonidhi: "ISRO Bhoonidhi",
   bhoonidhi: "ISRO Bhoonidhi",
   asf_cmr: "NASA ASF DAAC",

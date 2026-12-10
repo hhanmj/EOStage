@@ -20,6 +20,7 @@ import {
   HardDrive,
   Copy,
   Maximize2,
+  Search,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -31,8 +32,8 @@ import type {
   UnifiedTaskItemAction,
 } from "@/shell/api/types";
 import {
-  partitionTasks,
   getAvailableTaskActions,
+  isGacosSubmissionConfirmed,
   isGacosWebformTask,
   isTaskFallbackEligible,
   isTaskHistoryRow,
@@ -42,8 +43,31 @@ import {
   RETRY_FALLBACK_DIALOG_TEXT,
   CLEAR_HISTORY_DIALOG_TEXT,
 } from "@/shell/api/taskLogic";
-import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
-import { updateApplicationDownloadTask } from "@/lib/bridge";
+import {
+  getDesktopShellBridge,
+  type DesktopGacosSubmissionResult,
+} from "@/lib/desktopShellBridge";
+import {
+  getGacosRequestStatus,
+  isTauriDesktopHost,
+  loadApplicationTaskEventPage,
+  loadApplicationTaskPage,
+  updateApplicationDownloadTask,
+  type TaskEventProjection,
+} from "@/lib/bridge";
+import { MAX_UI_TASK_PAGE_SIZE } from "@/lib/coreRestoreProjection";
+import { isReviewedPublicPreviewUrl } from "@/lib/catalogPreview";
+import { hasPendingNisarRecovery } from "@/lib/sourceOperationCoordination";
+import { FrozenProductPreview } from "@/components/FrozenProductPreview";
+import {
+  classifyDetailTaskKind,
+  extractPathBasename,
+  extractSnapshotItemQuicklookUrl,
+  formatTaskBbox,
+  formatTaskDuration,
+  hasPreviewableQuicklook,
+  hasSupportedCatalogSourceBatch,
+} from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
 import { failureReasonLine, taskCardSizeLine, pauseReasonLine } from "@/shell/api/taskCardLogic";
 import { explainActionError } from "@/shell/api/errorExplanations";
@@ -82,8 +106,8 @@ import {
   effectiveGroupStatus,
   groupOrbitCompanionTasks,
   isOrbitCompanion,
+  type OrbitTaskGroup,
 } from "@/shell/api/orbitChildRows";
-import { TaskArtifactsVerificationPanel } from "./TaskArtifactsVerificationPanel.tsx";
 import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
 import { DownloadFilterBar, taskDataTypeKey } from "./DownloadFilterBar.tsx";
@@ -94,6 +118,7 @@ import {
   taskMatchesStatusFilter,
   type DownloadStatusFilter,
 } from "./downloadFilterLogic.ts";
+import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts";
 import { DownloadTaskRow } from "./DownloadTaskRow.tsx";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import type { DownloadLayout } from "@/lib/generated/v3-contracts";
@@ -201,7 +226,6 @@ export function DesktopDownloadDrawer({
   const isPage = variant === "page";
   const [internalTasks, setInternalTasks] = useState<ApplicationTask[]>([]);
   const [selectedTaskDetail, setSelectedTaskDetail] = useState<ApplicationTask | null>(null);
-  const [drawerSubview, setDrawerSubview] = useState<"tasks" | "artifacts">("tasks");
 
   // 对话框状态
   const [fallbackConfirmTask, setFallbackConfirmTask] = useState<ApplicationTask | null>(null);
@@ -481,10 +505,22 @@ export function DesktopDownloadDrawer({
     }
   }, [open, allTasks, openFallback]);
 
-  // 纯函数分区：队列 vs 历史
+  // 先按伴随精轨归组，再按组代表状态分区为队列 vs 历史（与顶栏、筛选栏计数严格一致）
+  const groupedAllTasks = useMemo(() => groupOrbitCompanionTasks(allTasks), [allTasks]);
+
   const { queue, history } = useMemo(() => {
-    return partitionTasks(allTasks);
-  }, [allTasks]);
+    const queueGroups: OrbitTaskGroup[] = [];
+    const historyGroups: OrbitTaskGroup[] = [];
+    for (const group of groupedAllTasks) {
+      const groupStatus = effectiveGroupStatus(group);
+      if (isTaskHistoryRow({ ...group.task, status: groupStatus })) {
+        historyGroups.push(group);
+      } else {
+        queueGroups.push(group);
+      }
+    }
+    return { queue: queueGroups, history: historyGroups };
+  }, [groupedAllTasks]);
 
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<DownloadStatusFilter>("all");
@@ -596,11 +632,9 @@ export function DesktopDownloadDrawer({
     };
   }, [open, failedTaskIdsKey]);
 
-  const groupedAllTasks = useMemo(() => groupOrbitCompanionTasks(allTasks), [allTasks]);
-
   const filterAndSortTaskGroups = useCallback(
-    (source: ApplicationTask[]) => {
-      const grouped = groupOrbitCompanionTasks(source).filter(
+    (source: OrbitTaskGroup[]) => {
+      const grouped = source.filter(
         (group) =>
           (typeFilter === "all" || taskDataTypeKey(group.task) === typeFilter) &&
           taskMatchesStatusFilter(effectiveGroupStatus(group), statusFilter)
@@ -856,7 +890,14 @@ export function DesktopDownloadDrawer({
   const handleConfirmClearHistory = async () => {
     try {
       await clearTaskHistory();
-      if (selectedTaskDetail && history.some((t) => t.task_id === selectedTaskDetail.task_id)) {
+      if (
+        selectedTaskDetail &&
+        history.some(
+          (g) =>
+            g.task.task_id === selectedTaskDetail.task_id ||
+            g.companions.some((c) => c.task_id === selectedTaskDetail.task_id)
+        )
+      ) {
         setSelectedTaskDetail(null);
       }
       await reloadTasks();
@@ -940,51 +981,13 @@ export function DesktopDownloadDrawer({
 
           {!selectedTaskDetail && (
             <div className="max-w-5xl w-full mx-auto space-y-2">
-              <div
-                role="tablist"
-                aria-label={t("downloads.drawer.subviewsAria")}
-                className="inline-flex items-center gap-1 rounded-sp-md bg-sp-hover p-1"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerSubview === "tasks"}
-                  data-testid="download-subview-tasks"
-                  onClick={() => setDrawerSubview("tasks")}
-                  className={cn(
-                    "flex h-7 items-center rounded-sp-sm px-3 text-[13px] outline-none transition-colors duration-fast ease-sp cursor-pointer",
-                    drawerSubview === "tasks"
-                      ? "bg-sp-surface font-semibold text-sp-text shadow-card dark:bg-sp-card"
-                      : "text-sp-text-secondary hover:text-sp-text"
-                  )}
-                >
-                  {t("downloads.drawer.tabTasks")}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerSubview === "artifacts"}
-                  data-testid="download-subview-artifacts"
-                  onClick={() => setDrawerSubview("artifacts")}
-                  className={cn(
-                    "flex h-7 items-center rounded-sp-sm px-3 text-[13px] outline-none transition-colors duration-fast ease-sp cursor-pointer",
-                    drawerSubview === "artifacts"
-                      ? "bg-sp-surface font-semibold text-sp-text shadow-card dark:bg-sp-card"
-                      : "text-sp-text-secondary hover:text-sp-text"
-                  )}
-                >
-                  {t("downloads.drawer.tabArtifacts")}
-                </button>
-              </div>
-              {drawerSubview === "tasks" && (
-                <DownloadFilterBar
-                  tasks={allTasks}
-                  selectedType={typeFilter}
-                  onSelectType={setTypeFilter}
-                  selectedStatus={statusFilter}
-                  onSelectStatus={setStatusFilter}
-                />
-              )}
+              <DownloadFilterBar
+                tasks={allTasks}
+                selectedType={typeFilter}
+                onSelectType={setTypeFilter}
+                selectedStatus={statusFilter}
+                onSelectStatus={setStatusFilter}
+              />
             </div>
           )}
         </div>
@@ -1001,6 +1004,12 @@ export function DesktopDownloadDrawer({
             /* 任务详情二级视图（同一信息只在这一处详细展示） */
             <TaskDetailView
               task={allTasks.find((task) => task.task_id === selectedTaskDetail.task_id)!}
+              parentTask={(() => {
+                const detailTask = allTasks.find((task) => task.task_id === selectedTaskDetail.task_id);
+                return detailTask?.source_task_id
+                  ? allTasks.find((candidate) => candidate.task_id === detailTask.source_task_id) ?? null
+                  : null;
+              })()}
               showTimestamps={isPage}
               onBack={() => setSelectedTaskDetail(null)}
               onOpenFolder={onOpenFolder}
@@ -1012,18 +1021,6 @@ export function DesktopDownloadDrawer({
                 await reloadTasks();
                 if (onHistoricalMutationApplied) {
                   await onHistoricalMutationApplied();
-                }
-              }}
-            />
-          ) : drawerSubview === "artifacts" ? (
-            <TaskArtifactsVerificationPanel
-              tasks={allTasks}
-              onOpenFolder={onOpenFolder}
-              onOpenTask={(taskId) => {
-                const found = allTasks.find((entry) => entry.task_id === taskId);
-                if (found) {
-                  setDrawerSubview("tasks");
-                  setSelectedTaskDetail(found);
                 }
               }}
             />
@@ -1900,10 +1897,11 @@ export function StatusBadge({
 }
 
 /**
- * 任务详情二级视图（同一信息只在这一处详细展示）
+ * 任务详情二级视图（按任务类型定制展示：GACOS / 精密轨道 / DEM / SAR与光学影像）
  */
 export function TaskDetailView({
   task,
+  parentTask = null,
   showTimestamps = false,
   onBack,
   onOpenFolder,
@@ -1914,6 +1912,7 @@ export function TaskDetailView({
   newTaskPolicy,
 }: {
   task: ApplicationTask;
+  parentTask?: ApplicationTask | null;
   showTimestamps?: boolean;
   onBack?: () => void;
   onOpenFolder?: (task: TaskOutputRef) => void | Promise<void>;
@@ -1928,19 +1927,50 @@ export function TaskDetailView({
 }) {
   const { t } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
-  const eta = useTaskEta(task);
   const outputDir = taskOutputDir(task);
   const [techOpen, setTechOpen] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [pathCopyState, setPathCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [taskPage, setTaskPage] = useState<
+    Extract<Awaited<ReturnType<typeof loadApplicationTaskPage>>, { ok: true }>["page"] | null
+  >(null);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [events, setEvents] = useState<TaskEventProjection[]>([]);
+  const [gacosStatus, setGacosStatus] = useState<Extract<DesktopGacosSubmissionResult, { ok: true }> | null>(null);
+  const [previewItem, setPreviewItem] = useState<{ itemId: string; title: string; url: string | null } | null>(null);
+  const [itemQuery, setItemQuery] = useState("");
+  const [itemStatusFilter, setItemStatusFilter] = useState<"all" | "completed" | "failed">("all");
+  const [listCopyCount, setListCopyCount] = useState<number | null>(null);
+  const [copiedItemKey, setCopiedItemKey] = useState<string | null>(null);
 
-  const copyTaskId = async () => {
+  const detailKind = useMemo(() => classifyDetailTaskKind(task), [task]);
+  const isGacos = detailKind === "gacos";
+  const gacosLatestRecord = gacosStatus?.records?.[gacosStatus.records.length - 1] ?? null;
+  const gacosExplicitlyRejected = Boolean(
+    gacosStatus &&
+      !gacosStatus.application_completed &&
+      (gacosLatestRecord?.state === "rejected" || gacosStatus.task_status === "failed")
+  );
+  const gacosUncertain = Boolean(
+    gacosStatus &&
+      !gacosStatus.application_completed &&
+      !gacosExplicitlyRejected
+  );
+  const isGacosSubmitted = isGacosSubmissionConfirmed(task, gacosStatus);
+  const supportsSourceBatch = useMemo(() => hasSupportedCatalogSourceBatch(task), [task]);
+  const pendingNisarRecovery = hasPendingNisarRecovery(task.task_id);
+  const displayTitle = normalizeTaskDisplayName(task);
+  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const durationLabel = formatTaskDuration(task.created_at, task.updated_at);
+
+  const copyText = async (value: string, setter: (state: "idle" | "copied" | "failed") => void) => {
     try {
       const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
       if (!clipboard || typeof clipboard.writeText !== "function") throw new Error("clipboard unavailable");
-      await clipboard.writeText(task.task_id);
-      setCopyState("copied");
+      await clipboard.writeText(value);
+      setter("copied");
     } catch {
-      setCopyState("failed");
+      setter("failed");
     }
   };
 
@@ -1951,9 +1981,84 @@ export function TaskDetailView({
   }, [copyState, task.task_id]);
 
   useEffect(() => {
+    if (pathCopyState === "idle") return;
+    const timer = window.setTimeout(() => setPathCopyState("idle"), 3000);
+    return () => window.clearTimeout(timer);
+  }, [pathCopyState, task.task_id]);
+
+  useEffect(() => {
     setActionError(null);
     setCopyState("idle");
+    setPathCopyState("idle");
+    setPreviewItem(null);
   }, [task.task_id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setTaskPage(null);
+    setEvents([]);
+    setGacosStatus(null);
+    setPageLoading(true);
+
+    const loadDetails = async () => {
+      try {
+        const bridgeApp = getOptionalApplicationBridge();
+        if (bridgeApp?.taskPage) {
+          const pageRes = await loadApplicationTaskPage({
+            task_id: task.task_id,
+            expected_revision: task.revision,
+            page_index: 0,
+            page_size: MAX_UI_TASK_PAGE_SIZE,
+          });
+          if (!cancelled && pageRes.ok) {
+            setTaskPage(pageRes.page);
+          }
+        }
+      } catch {
+        // Bridge unavailable or rejected; keep fallback from task summary.
+      } finally {
+        if (!cancelled) setPageLoading(false);
+      }
+
+      try {
+        const bridgeApp = getOptionalApplicationBridge();
+        if (bridgeApp?.taskEventPage) {
+          const eventRes = await loadApplicationTaskEventPage({
+            task_id: task.task_id,
+            expected_revision: task.revision,
+            before_sequence: null,
+            page_size: 50,
+          });
+          if (!cancelled && eventRes.ok) {
+            setEvents(eventRes.items);
+          }
+        }
+      } catch {
+        // Ignore unavailable event page.
+      }
+
+      if (detailKind === "gacos") {
+        try {
+          const bridgeApp = getOptionalApplicationBridge();
+          const statusRes = bridgeApp?.gacosRequestStatus
+            ? await bridgeApp.gacosRequestStatus(task.task_id)
+            : isTauriDesktopHost()
+              ? await getGacosRequestStatus(task.task_id)
+              : null;
+          if (!cancelled && statusRes && statusRes.ok) {
+            setGacosStatus(statusRes as Extract<DesktopGacosSubmissionResult, { ok: true }>);
+          }
+        } catch {
+          // Ignore unavailable GACOS ledger status.
+        }
+      }
+    };
+
+    void loadDetails();
+    return () => {
+      cancelled = true;
+    };
+  }, [task.task_id, task.revision, detailKind]);
 
   const handleResumeClick = async () => {
     if (!onResume) return;
@@ -1975,22 +2080,309 @@ export function TaskDetailView({
     }
   };
 
+  const pageItems = taskPage?.items ?? [];
+  const totalItemCount = taskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
+  const isPageTruncated = Boolean(taskPage && taskPage.total_count > pageItems.length);
+
+  const itemCounts = useMemo(() => {
+    if (isGacos) {
+      if (gacosStatus) {
+        const total = Math.max(gacosStatus.request_groups.length, totalItemCount);
+        const completed = gacosStatus.submitted_count;
+        const failed = gacosStatus.records.filter((r) => r.state === "rejected").length;
+        return { completed, failed, skipped: 0, total };
+      }
+      const total = totalItemCount;
+      return {
+        completed: isGacosSubmitted ? total : (task.completed_items_count ?? 0),
+        failed: task.failed_items_count ?? 0,
+        skipped: 0,
+        total,
+      };
+    }
+    if (pageItems.length > 0 && !isPageTruncated) {
+      let completed = 0;
+      let failed = 0;
+      let skipped = 0;
+      for (const entry of pageItems) {
+        if (entry.status === "completed") completed += 1;
+        else if (entry.status === "skipped") skipped += 1;
+        else if (entry.status === "failed" || entry.status === "cancelled" || entry.status === "interrupted") failed += 1;
+      }
+      return {
+        completed,
+        failed,
+        skipped,
+        total: totalItemCount,
+      };
+    }
+    const completed = task.completed_items_count ?? (task.status === "completed" ? totalItemCount : 0);
+    const failed = task.failed_items_count ?? 0;
+    return { completed, failed, skipped: 0, total: totalItemCount };
+  }, [isGacos, gacosStatus, isGacosSubmitted, pageItems, isPageTruncated, totalItemCount, task]);
+
+  const totalDeliveredBytes = useMemo(() => {
+    if (task.bytes_reported !== false && task.done_bytes > 0) {
+      return task.done_bytes;
+    }
+    if (pageItems.length > 0) {
+      const sum = pageItems.reduce((acc, entry) => acc + (entry.bytes_completed ?? 0), 0);
+      if (sum > 0) return sum;
+    }
+    return task.bytes_reported === false ? null : task.done_bytes;
+  }, [task.bytes_reported, task.done_bytes, pageItems]);
+
+  const showNetworkBytes =
+    detailKind === "dem" ||
+    task.task_type === "nisar_subset" ||
+    typeof task.network_bytes_received === "number" ||
+    typeof taskPage?.network_bytes_received === "number";
+  const effectiveNetworkBytes =
+    typeof taskPage?.network_bytes_received === "number"
+      ? taskPage.network_bytes_received
+      : typeof task.network_bytes_received === "number"
+        ? task.network_bytes_received
+        : null;
+
+  const effectiveBbox = useMemo(() => {
+    if (task.bbox) return task.bbox;
+    const gacosBbox = gacosStatus?.request_groups?.[0]?.bbox;
+    if (gacosBbox) return gacosBbox;
+    const aoi = task.frozen_search_params?.aoi as Record<string, unknown> | null | undefined;
+    if (aoi && typeof aoi.west === "number" && typeof aoi.south === "number" && typeof aoi.east === "number" && typeof aoi.north === "number") {
+      return [aoi.west, aoi.south, aoi.east, aoi.north] as [number, number, number, number];
+    }
+    return null;
+  }, [task.bbox, task.frozen_search_params, gacosStatus]);
+  const bboxLabel = formatTaskBbox(effectiveBbox);
+
+  const domainLabel = t(classifyTaskDomain(task).labelKey);
+  const resolvedProviderLabel =
+    providerLabel ||
+    normalizeTaskProviderLabel(task.source_provider_id) ||
+    task.source_provider_id ||
+    t("downloads.detail.unknown");
+
+  const hasFailedPageItems = useMemo(
+    () => pageItems.some((e) => e.status === "failed"),
+    [pageItems],
+  );
+
+  const filteredPageItems = useMemo(() => {
+    const q = itemQuery.trim().toLowerCase();
+    return pageItems.filter((entry) => {
+      if (itemStatusFilter === "completed" && entry.status !== "completed") {
+        return false;
+      }
+      if (itemStatusFilter === "failed" && entry.status !== "failed") {
+        return false;
+      }
+      if (!q) return true;
+      const label = (extractPathBasename(entry.destination) ?? entry.item.display_name ?? entry.item.item_id).toLowerCase();
+      return label.includes(q) || entry.item.item_id.toLowerCase().includes(q);
+    });
+  }, [pageItems, itemQuery, itemStatusFilter]);
+
+  const handleCopyAllPaths = async () => {
+    const lines = filteredPageItems.map(
+      (entry) => entry.destination || entry.item.display_name || entry.item.item_id,
+    );
+    if (lines.length === 0) return;
+    try {
+      const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+      if (!clipboard || typeof clipboard.writeText !== "function") return;
+      await clipboard.writeText(lines.join("\n"));
+      setListCopyCount(lines.length);
+      window.setTimeout(() => setListCopyCount(null), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopySingleItem = async (key: string, value: string) => {
+    try {
+      const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+      if (!clipboard || typeof clipboard.writeText !== "function") return;
+      await clipboard.writeText(value);
+      setCopiedItemKey(key);
+      window.setTimeout(() => setCopiedItemKey((cur) => (cur === key ? null : cur)), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (filteredPageItems.length === 0 || typeof document === "undefined") return;
+    const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`;
+    const rows = [
+      ["filename", "status", "bytes", "acquisition_time", "path"].join(","),
+      ...filteredPageItems.map((entry) =>
+        [
+          escapeCsv(extractPathBasename(entry.destination) ?? entry.item.display_name ?? entry.item.item_id),
+          escapeCsv(entry.status),
+          String(entry.total_bytes ?? entry.bytes_completed ?? 0),
+          escapeCsv(entry.item.acquisition_datetime ?? ""),
+          escapeCsv(entry.destination ?? ""),
+        ].join(","),
+      ),
+    ];
+    const blob = new Blob([`\uFEFF${rows.join("\n")}`], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${task.task_id}-manifest.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const taskTypeLabelKey =
+    detailKind === "gacos"
+      ? "downloads.detail.gacosTask"
+      : detailKind === "orbit"
+        ? "downloads.detail.orbitTask"
+        : detailKind === "dem"
+          ? "downloads.detail.demTask"
+          : "downloads.detail.sceneTask";
+
+  const gacosMeta = useMemo(() => {
+    const firstItem = pageItems[0]?.item;
+    const meta = (firstItem?.metadata ?? {}) as Record<string, unknown>;
+    const payload = (firstItem?.payload ?? {}) as Record<string, unknown>;
+    const firstGroup = gacosStatus?.request_groups?.[0];
+    const utcFromGroup =
+      firstGroup && typeof firstGroup.hour === "number" && typeof firstGroup.minute === "number"
+        ? `${String(firstGroup.hour).padStart(2, "0")}:${String(firstGroup.minute).padStart(2, "0")} UTC`
+        : typeof payload.hour === "number" && typeof payload.minute === "number"
+          ? `${String(payload.hour).padStart(2, "0")}:${String(payload.minute).padStart(2, "0")} UTC`
+          : null;
+    const utcRaw = utcFromGroup ?? (typeof meta.utc === "string" ? meta.utc : typeof payload.utc === "string" ? payload.utc : null);
+    const rawOutputFormat =
+      typeof payload.output_format === "string"
+        ? payload.output_format
+        : typeof meta.format === "string"
+          ? meta.format
+          : typeof payload.format === "string"
+            ? payload.format
+            : typeof meta.product_format === "string"
+              ? meta.product_format
+              : firstItem || gacosStatus
+                ? "GeoTIFF"
+                : null;
+    const formatRaw =
+      rawOutputFormat === "binary"
+        ? "Binary (.ztd)"
+        : rawOutputFormat === "geotiff"
+          ? "GeoTIFF"
+          : rawOutputFormat;
+    const groups = gacosStatus?.request_groups ?? [];
+    const payloadDates = pageItems.flatMap((entry) => {
+      const p = (entry.item.payload ?? {}) as Record<string, unknown>;
+      return Array.isArray(p.dates)
+        ? p.dates.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        : [];
+    });
+    const dates: string[] =
+      groups.length > 0
+        ? Array.from(new Set(groups.flatMap((g) => g.dates)))
+        : payloadDates.length > 0
+          ? Array.from(new Set(payloadDates))
+          : (task.scene_ids ?? []).filter((id) => !/^GACOS\s*请求\s*\d+$/i.test(id));
+    return { utc: utcRaw, format: formatRaw, dates, groups };
+  }, [pageItems, gacosStatus, task.scene_ids]);
+
+  const localizedItemStatus = (rawStatus: string): string => {
+    switch (rawStatus.trim().toLowerCase()) {
+      case "completed":
+      case "succeeded":
+        return t("downloads.status.completed");
+      case "active":
+      case "running":
+      case "downloading":
+        return t("downloads.status.downloading");
+      case "paused":
+        return t("downloads.status.paused");
+      case "failed":
+      case "error":
+        return t("downloads.status.failed");
+      case "queued":
+      case "waiting":
+      case "pending":
+        return t("downloads.status.queued");
+      case "cancelled":
+        return t("downloads.status.cancelled");
+      case "interrupted":
+        return t("downloads.status.interrupted");
+      default:
+        return rawStatus;
+    }
+  };
+
+  const localizedEventKind = (kind: string): string => {
+    switch (kind) {
+      case "started":
+      case "resumed":
+      case "running":
+        return t("downloads.status.downloading");
+      case "paused":
+        return t("downloads.status.paused");
+      case "completed":
+        return t("downloads.status.completed");
+      case "failed":
+        return t("downloads.status.failed");
+      case "cancelled":
+        return t("downloads.status.cancelled");
+      case "queued":
+        return t("downloads.status.queued");
+      default:
+        return kind;
+    }
+  };
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-testid="task-detail-view" data-detail-kind={detailKind}>
       <div className="flex items-center justify-between">
         {onBack ? (
           <button
             type="button"
             onClick={onBack}
-            className="flex h-7 items-center gap-1 rounded-sp-sm px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover"
+            className="flex h-7 items-center gap-1 rounded-sp-sm px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover cursor-pointer"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-{t("downloads.drawer.backToList")}
+            {t("downloads.drawer.backToList")}
           </button>
         ) : (
           <div />
         )}
-        <StatusBadge status={task.status} category={task.category} />
+        {isGacos ? (
+          gacosExplicitlyRejected ? (
+            <span
+              data-testid="gacos-rejected-badge"
+              className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-danger-bg px-2 text-xs font-semibold text-sp-danger-text"
+            >
+              {t("downloads.detail.gacosRejected")}
+            </span>
+          ) : gacosUncertain ? (
+            <span
+              data-testid="gacos-uncertain-badge"
+              className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-warning-bg px-2 text-xs font-semibold text-sp-warning-text"
+            >
+              {t("downloads.detail.gacosUncertain")}
+            </span>
+          ) : isGacosSubmitted ? (
+            <span
+              data-testid="gacos-submitted-badge"
+              className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-success-bg px-2 text-xs font-semibold text-sp-success-text"
+            >
+              {t("shell.titlebar.taskStatus.gacosSubmitted")}
+            </span>
+          ) : (
+            <StatusBadge status={task.status} category={task.category} />
+          )
+        ) : (
+          <StatusBadge status={task.status} category={task.category} />
+        )}
       </div>
 
       {/* 磁盘空间不足已暂停提示行 */}
@@ -2013,26 +2405,155 @@ export function TaskDetailView({
         </div>
       )}
 
+      {/* 统一顶部概览卡 */}
       <div className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3">
         <div>
           <div className="text-xs text-sp-text-muted mb-1">{t("downloads.detail.taskName")}</div>
-          <div className="text-sm font-bold text-sp-text">{task.name}</div>
+          <div className="text-sm font-bold text-sp-text">{displayTitle}</div>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 pt-2 border-t border-sp-divider">
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-sp-divider">
+          <div>
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.dataDomain")}</div>
+            <div className="text-xs font-semibold text-sp-text mt-1">
+              {domainLabel}
+            </div>
+          </div>
           <div>
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.taskType")}</div>
             <div className="text-xs font-semibold text-sp-text mt-1">
-              {t(task.category === "dem_convert" ? "downloads.detail.demTask" : "downloads.detail.sceneTask")}
+              {t(taskTypeLabelKey)}
             </div>
           </div>
           <div>
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.provider")}</div>
             <div className="text-xs font-semibold text-sp-text mt-1">
-              {task.provider || t("downloads.detail.unknown")}
+              {resolvedProviderLabel}
             </div>
           </div>
+          <div>
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.itemCounts")}</div>
+            <div className="text-xs font-semibold text-sp-text mt-1 tabular-nums">
+              {t("downloads.detail.itemCountsSummary", {
+                completed: itemCounts.completed,
+                failed: itemCounts.failed,
+                skipped: itemCounts.skipped,
+                total: itemCounts.total,
+              })}
+            </div>
+          </div>
+          {!isGacos && (
+            <div>
+              <div className="text-xs text-sp-text-muted">{t("downloads.detail.deliveredSize")}</div>
+              <div className="text-xs font-semibold text-sp-text mt-1 font-mono tabular-nums">
+                {totalDeliveredBytes !== null ? formatBytes(totalDeliveredBytes) : "—"}
+              </div>
+            </div>
+          )}
+          {showNetworkBytes && (
+            <div>
+              <div className="text-xs text-sp-text-muted">{t("downloads.detail.networkBytes")}</div>
+              <div className="text-xs font-semibold text-sp-text mt-1 font-mono tabular-nums">
+                {effectiveNetworkBytes !== null ? formatBytes(effectiveNetworkBytes) : "—"}
+              </div>
+            </div>
+          )}
+          {durationLabel && (
+            <div>
+              <div className="text-xs text-sp-text-muted">{t("downloads.detail.duration")}</div>
+              <div className="text-xs font-semibold text-sp-text mt-1 font-mono tabular-nums">
+                {durationLabel}
+              </div>
+            </div>
+          )}
         </div>
+
+        {bboxLabel && (
+          <div className="pt-2 border-t border-sp-divider">
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.aoiBbox")}</div>
+            <div className="text-xs font-mono tabular-nums text-sp-text-secondary mt-1">
+              {bboxLabel}
+            </div>
+          </div>
+        )}
+
+        {(task.created_at || task.updated_at) && (showTimestamps || isTaskHistoryRow(task)) && (
+          <div className="pt-2 border-t border-sp-divider text-xs text-sp-text-muted flex flex-wrap justify-between gap-2 font-mono tabular-nums">
+            {task.created_at && (
+              <span>
+                {t("downloads.drawer.createdAtLabel", { time: formatTaskTimestamp(task.created_at) ?? task.created_at })}
+              </span>
+            )}
+            {task.updated_at && (
+              <span>
+                {isTaskHistoryRow(task) ? t("downloads.drawer.endedAtLabel") : t("downloads.drawer.updatedAtLabel")}{" "}
+                {formatTaskTimestamp(task.updated_at) ?? task.updated_at}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* 本地输出目录（仅本地文件任务展示） vs GACOS 邮件异步交付 */}
+        {isGacos ? (
+          <div
+            data-testid="gacos-email-delivery-card"
+            className="pt-2 border-t border-sp-divider space-y-1"
+          >
+            {gacosExplicitlyRejected || gacosUncertain ? (
+              <>
+                <div className={cn("text-xs font-semibold", gacosExplicitlyRejected ? "text-sp-danger-text" : "text-sp-warning-text")}>
+                  {gacosExplicitlyRejected ? t("downloads.detail.gacosRejected") : t("downloads.detail.gacosUncertain")}
+                </div>
+                <p className="text-xs text-sp-text-secondary leading-relaxed">
+                  {gacosStatus?.message || gacosLatestRecord?.reason_code || ""}
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="text-xs font-semibold text-sp-text">{t("downloads.detail.emailDeliveryTitle")}</div>
+                <p className="text-xs text-sp-text-secondary leading-relaxed">
+                  {t("downloads.detail.emailDeliveryDesc")}
+                </p>
+              </>
+            )}
+          </div>
+        ) : (
+          outputDir !== null && (
+            <div className="pt-2 border-t border-sp-divider">
+              <div className="text-xs text-sp-text-muted">{t("downloads.detail.outputDir")}</div>
+              <div className="flex items-center justify-between gap-2 mt-1">
+                <span
+                  className="text-xs font-mono text-sp-text-secondary truncate"
+                  title={outputDir}
+                >
+                  {outputDir}
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void copyText(outputDir, setPathCopyState)}
+                    className="flex h-7 items-center gap-1 px-2 rounded-sp-sm text-[13px] font-semibold text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+                    title={t("downloads.detail.copyPath")}
+                  >
+                    <Copy className="h-3 w-3" />
+                    {t(pathCopyState === "copied" ? "downloads.detail.copied" : pathCopyState === "failed" ? "downloads.detail.copyFailed" : "downloads.detail.copyPath")}
+                  </button>
+                  {onOpenFolder && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenFolderClick()}
+                      className="flex h-7 items-center gap-1 px-3 rounded-sp-sm text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover cursor-pointer"
+                      title={isFixtureBackend() ? t("downloads.task.fixtureFolderHint") : t("downloads.task.openFolder")}
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      {t("downloads.task.open")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )
+        )}
 
         {/* 技术信息：任务标识只在排查问题时需要，默认收起 */}
         <div className="pt-2 border-t border-sp-divider">
@@ -2045,7 +2566,7 @@ export function TaskDetailView({
             <ChevronRight
               className={cn("h-3 w-3 transition-transform duration-fast ease-sp", techOpen && "rotate-90")}
             />
-{t("downloads.detail.technicalInfo")}
+            {t("downloads.detail.technicalInfo")}
           </button>
           {techOpen && (
             <div className="mt-2 pl-4">
@@ -2056,7 +2577,7 @@ export function TaskDetailView({
                   type="button"
                   aria-label={t("downloads.detail.copyTaskId")}
                   title={t("downloads.detail.copyTaskId")}
-                  onClick={() => void copyTaskId()}
+                  onClick={() => void copyText(task.task_id, setCopyState)}
                   className="flex h-7 shrink-0 items-center gap-1 px-2 rounded-sp-sm text-[13px] font-semibold text-sp-text-muted hover:text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp"
                 >
                   <Copy className="h-3 w-3" />
@@ -2066,31 +2587,6 @@ export function TaskDetailView({
             </div>
           )}
         </div>
-
-        {outputDir !== null && (
-          <div className="pt-2 border-t border-sp-divider">
-            <div className="text-xs text-sp-text-muted">{t("downloads.detail.outputDir")}</div>
-            <div className="flex items-center justify-between gap-2 mt-1">
-              <span
-                className="text-xs font-mono text-sp-text-secondary truncate"
-                title={outputDir}
-              >
-                {outputDir}
-              </span>
-              {onOpenFolder && (
-                <button
-                  type="button"
-                  onClick={() => void handleOpenFolderClick()}
-                  className="flex h-7 items-center gap-1 px-3 rounded-sp-sm text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover shrink-0"
-                  title={isFixtureBackend() ? t("downloads.task.fixtureFolderHint") : t("downloads.task.openFolder")}
-                >
-                  <FolderOpen className="h-3 w-3" />
-                  {t("downloads.task.open")}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
 
         {task.status === "failed" && (() => {
           const reason = failureReasonLine(task);
@@ -2122,7 +2618,7 @@ export function TaskDetailView({
           return (
             <div className="pt-2 border-t border-sp-divider">
               <div className="text-xs font-semibold text-sp-danger-text mb-1">
-{t("downloads.detail.failureReason")}
+                {t("downloads.detail.failureReason")}
               </div>
               <div className="rounded-sp-sm bg-sp-danger-bg p-3 text-xs text-sp-danger-text leading-relaxed">
                 <div>{reason.primary}</div>
@@ -2158,38 +2654,7 @@ export function TaskDetailView({
           );
         })()}
 
-        {task.scene_ids && task.scene_ids.length > 0 && (
-          <div className="pt-2 border-t border-sp-divider">
-            <div className="text-xs text-sp-text-muted mb-2">
-{t("downloads.detail.productList", { amount: task.scene_ids.length })}
-            </div>
-            <div className="max-h-36 overflow-y-auto space-y-1 rounded-sp-sm bg-sp-canvas p-2 font-mono text-xs text-sp-text-secondary">
-              {task.scene_ids.map((id, idx) => (
-                <div key={idx} className="truncate" title={id}>
-                  {id}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {showTimestamps && (task.created_at || task.updated_at) && (
-          <div className="pt-2 border-t border-sp-divider text-xs text-sp-text-muted flex justify-between font-mono">
-            {task.created_at && (
-              <span>
-                {t("downloads.drawer.createdAtLabel", { time: formatTaskTimestamp(task.created_at) ?? task.created_at })}
-              </span>
-            )}
-            {task.updated_at && (
-              <span>
-                {isTaskHistoryRow(task) ? t("downloads.drawer.endedAtLabel") : t("downloads.drawer.updatedAtLabel")}{" "}
-                {formatTaskTimestamp(task.updated_at) ?? task.updated_at}
-              </span>
-            )}
-          </div>
-        )}
-
-        {task.status === "paused" && !isGacosWebformTask(task) && onResume && (
+        {task.status === "paused" && !isGacos && onResume && (
           <div className="pt-2 border-t border-sp-divider flex justify-end">
             <button
               type="button"
@@ -2202,29 +2667,594 @@ export function TaskDetailView({
             </button>
           </div>
         )}
-
-        {/* 来源检索结果与显式追加/历史后继面板 */}
-        <div className="pt-3 border-t border-sp-divider">
-          <div className="text-xs font-semibold text-sp-text mb-2">
-            {t("downloads.sourceBatch.panelTitle")}
-          </div>
-          <TaskSourceBatchPanel
-            taskId={task.task_id}
-            taskTitle={task.name}
-            taskStatus={task.status}
-            taskCategory={task.category}
-            datasetLabel={task.dataset}
-            sourceProviderId={task.source_provider_id}
-            taskType={task.task_type}
-            outputDir={outputDir}
-            newTaskPolicyReady={Boolean(newTaskPolicy)}
-            newTaskConcurrency={newTaskPolicy?.concurrency}
-            newTaskDownloadLayout={newTaskPolicy?.layout}
-            onHistoricalMutationApplied={onHistoricalMutationApplied}
-            compact={true}
-          />
-        </div>
       </div>
+
+      {/* 按任务类型定制主体内容 */}
+      {detailKind === "gacos" && (
+        <section
+          data-testid="detail-section-gacos"
+          className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
+        >
+          <div className="text-xs font-semibold text-sp-text">{t("downloads.detail.gacosSectionTitle")}</div>
+          {(gacosMeta.utc || gacosMeta.format) && (
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              {gacosMeta.utc && (
+                <div>
+                  <div className="text-sp-text-muted">{t("downloads.detail.gacosUtcTime")}</div>
+                  <div className="font-mono font-semibold text-sp-text mt-1">{gacosMeta.utc}</div>
+                </div>
+              )}
+              {gacosMeta.format && (
+                <div>
+                  <div className="text-sp-text-muted">{t("downloads.detail.gacosFormat")}</div>
+                  <div className="font-mono font-semibold text-sp-text mt-1">{gacosMeta.format}</div>
+                </div>
+              )}
+            </div>
+          )}
+          {gacosMeta.groups.length > 1 ? (
+            <div className="space-y-2">
+              {gacosMeta.groups.map((group) => (
+                <div key={group.item_id} className="rounded-sp-sm border border-sp-line bg-sp-canvas p-2 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sp-text-muted font-mono">
+                    <span>{String(group.hour).padStart(2, "0")}:{String(group.minute).padStart(2, "0")} UTC</span>
+                    <span>{formatTaskBbox(group.bbox)}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {group.dates.map((d, idx) => (
+                      <span
+                        key={`${group.item_id}-${d}-${idx}`}
+                        className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono text-xs text-sp-text-secondary"
+                      >
+                        {d}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : gacosMeta.dates.length > 0 && (
+            <div>
+              <div className="text-xs text-sp-text-muted mb-2">
+                {t("downloads.detail.gacosDates", { count: gacosMeta.dates.length })}
+              </div>
+              <div className="max-h-40 overflow-y-auto flex flex-wrap gap-2 rounded-sp-sm bg-sp-canvas p-2">
+                {gacosMeta.dates.map((d, idx) => (
+                  <span
+                    key={`${d}-${idx}`}
+                    className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono text-xs text-sp-text-secondary"
+                  >
+                    {d}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {gacosStatus && gacosStatus.records.length > 0 && (
+            <div>
+              <div className="text-xs text-sp-text-muted mb-2">
+                {t("downloads.detail.gacosAttempts", { count: gacosStatus.records.length })}
+              </div>
+              <div className="space-y-2">
+                {gacosStatus.records.map((rec) => {
+                  const stateLabel =
+                    rec.state === "submitted"
+                      ? t("shell.titlebar.taskStatus.gacosSubmitted")
+                      : rec.state === "rejected"
+                        ? t("downloads.detail.gacosRejected")
+                        : rec.state === "submission_uncertain" || rec.state === "manual_verification_required"
+                          ? t("downloads.detail.gacosUncertain")
+                          : t("downloads.detail.gacosPending");
+                  return (
+                    <div
+                      key={rec.attempt_id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
+                    >
+                      <span className="font-mono text-sp-text">
+                        #{rec.attempt_number + 1} · {stateLabel}
+                        {rec.reason_code ? ` (${rec.reason_code})` : ""}
+                      </span>
+                      <span className="font-mono text-sp-text-muted tabular-nums">
+                        {rec.http_status ? `HTTP ${rec.http_status} · ` : ""}
+                        {formatTaskTimestamp(rec.updated_at) ?? rec.updated_at}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {detailKind === "orbit" && (
+        <section
+          data-testid="detail-section-orbit"
+          className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-sp-text">
+              {t("downloads.detail.orbitSectionTitle", {
+                count: totalItemCount,
+              })}
+            </div>
+            {isPageTruncated && (
+              <span className="text-xs text-sp-text-muted">
+                {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
+              </span>
+            )}
+          </div>
+          {(parentTask || task.source_task_id) && (
+            <div className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs">
+              <span className="text-sp-text-muted">{t("downloads.detail.orbitParentTask")}: </span>
+              <span className="font-semibold text-sp-text">
+                {parentTask ? normalizeTaskDisplayName(parentTask) : task.source_task_id}
+              </span>
+            </div>
+          )}
+          {pageLoading && pageItems.length === 0 ? (
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
+          ) : pageItems.length > 0 ? (
+            <div className="space-y-2 max-h-72 overflow-y-auto">
+              {pageItems.map((entry) => {
+                const eofName =
+                  extractPathBasename(entry.destination) ??
+                  entry.orbit_recheck?.expected_file_name ??
+                  entry.item.display_name;
+                const orbitType =
+                  entry.orbit_recheck?.orbit_type ??
+                  (entry.destination?.includes("RESORB")
+                    ? "RESORB"
+                    : entry.destination?.includes("POEORB")
+                      ? "POEORB"
+                      : null);
+                return (
+                  <div
+                    key={entry.item.item_id}
+                    className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span className="font-mono font-semibold text-sp-text truncate" title={eofName}>
+                        {eofName}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {orbitType && (
+                          <span className="rounded-sp-sm bg-sp-surface-muted px-2 py-1 font-mono text-xs text-sp-text-secondary">
+                            {orbitType}
+                          </span>
+                        )}
+                        <span className="text-sp-text-muted">{localizedItemStatus(entry.status)}</span>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
+                      <span className="truncate font-mono">
+                        {entry.item.acquisition_datetime || entry.item.display_name}
+                      </span>
+                      <span className="font-mono tabular-nums shrink-0">
+                        {entry.total_bytes
+                          ? `${formatBytes(entry.bytes_completed)} / ${formatBytes(entry.total_bytes)}`
+                          : formatBytes(entry.bytes_completed)}
+                      </span>
+                    </div>
+                    {entry.failure?.reason_zh && (
+                      <div className="text-sp-danger-text">{entry.failure.reason_zh}</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (task.scene_items && task.scene_items.length > 0) || (task.scene_ids && task.scene_ids.length > 0) ? (
+            <div className="space-y-2 max-h-72 overflow-y-auto">
+              {(task.scene_items && task.scene_items.length > 0
+                ? task.scene_items.map((item) => ({
+                    key: item.item_id ?? item.scene_id,
+                    name: extractPathBasename(item.destination) ?? item.orbit_recheck?.expected_file_name ?? item.scene_id,
+                    scene: item.scene_id,
+                    status: item.status,
+                    bytes: item.done_bytes,
+                    total: item.total_bytes ?? null,
+                    error: item.failure?.reason_zh ?? null,
+                  }))
+                : (task.scene_ids ?? []).map((id) => ({
+                    key: id,
+                    name: id,
+                    scene: id,
+                    status: task.status,
+                    bytes: 0,
+                    total: null,
+                    error: null,
+                  }))
+              ).map((row) => (
+                <div key={row.key} className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1">
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="font-mono font-semibold text-sp-text truncate">{row.name}</span>
+                    <span className="text-sp-text-muted shrink-0">{localizedItemStatus(row.status)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-sp-text-muted">
+                    <span className="truncate font-mono">{row.scene}</span>
+                    {row.bytes > 0 && (
+                      <span className="font-mono tabular-nums shrink-0">
+                        {row.total ? `${formatBytes(row.bytes)} / ${formatBytes(row.total)}` : formatBytes(row.bytes)}
+                      </span>
+                    )}
+                  </div>
+                  {row.error && <div className="text-sp-danger-text">{row.error}</div>}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.orbitEmpty")}</div>
+          )}
+        </section>
+      )}
+
+      {detailKind === "dem" && (
+        <section
+          data-testid="detail-section-dem"
+          className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-sp-text">
+              {t("downloads.detail.demSectionTitle", { count: totalItemCount })}
+            </div>
+            {isPageTruncated && (
+              <span className="text-xs text-sp-text-muted">
+                {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
+              </span>
+            )}
+          </div>
+          {(task.dataset || task.source_provider_id) && (
+            <div className="text-xs">
+              <span className="text-sp-text-muted">{t("downloads.detail.demDataset")}: </span>
+              <span className="font-semibold text-sp-text">{displayTitle}</span>
+            </div>
+          )}
+          {pageLoading && pageItems.length === 0 ? (
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
+          ) : pageItems.length > 0 ? (
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {pageItems.map((entry) => {
+                const fileName = extractPathBasename(entry.destination) ?? entry.item.display_name;
+                return (
+                  <div
+                    key={entry.item.item_id}
+                    className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
+                  >
+                    <span className="font-mono text-sp-text truncate" title={entry.destination ?? fileName}>
+                      {fileName}
+                    </span>
+                    <span className="font-mono tabular-nums text-sp-text-muted shrink-0">
+                      {formatBytes(entry.bytes_completed)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : task.scene_ids && task.scene_ids.length > 0 ? (
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {task.scene_ids.map((id) => (
+                <div
+                  key={id}
+                  className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 font-mono text-xs text-sp-text truncate"
+                >
+                  {id}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.demEmpty")}</div>
+          )}
+        </section>
+      )}
+
+      {detailKind === "imagery" && (
+        <>
+          <section
+            data-testid="detail-section-imagery"
+            className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="text-xs font-semibold text-sp-text">
+                  {t("downloads.detail.imagerySectionTitle", {
+                    count: totalItemCount,
+                  })}
+                </div>
+                {isPageTruncated && (
+                  <span className="text-xs text-sp-text-muted">
+                    {t("downloads.detail.showingFirstNOfTotal", { shown: pageItems.length, total: totalItemCount })}
+                  </span>
+                )}
+              </div>
+              {pageItems.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="imagery-copy-all-paths-btn"
+                    onClick={() => void handleCopyAllPaths()}
+                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>
+                      {listCopyCount !== null
+                        ? t("downloads.detail.copiedCount", { count: listCopyCount })
+                        : t("downloads.detail.copyAllPaths")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="imagery-export-csv-btn"
+                    onClick={handleExportCsv}
+                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>{t("downloads.detail.exportCsv")}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+            {(pageItems.length > 1 || hasFailedPageItems) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {pageItems.length > 1 && (
+                  <div className="relative flex-1 min-w-[180px]">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted" />
+                    <input
+                      type="text"
+                      value={itemQuery}
+                      onChange={(e) => setItemQuery(e.target.value)}
+                      placeholder={t("downloads.detail.filterItemsPlaceholder")}
+                      data-testid="imagery-list-search-input"
+                      className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-canvas pl-8 pr-2 text-[13px] text-sp-text placeholder:text-sp-text-muted focus:border-sp-accent focus:outline-none"
+                    />
+                  </div>
+                )}
+                {hasFailedPageItems && (
+                  <div className="flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas p-1 text-xs">
+                    {(["all", "completed", "failed"] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setItemStatusFilter(st)}
+                        className={cn(
+                          "rounded-sp-sm px-2 py-1 text-[13px] font-semibold cursor-pointer",
+                          itemStatusFilter === st
+                            ? "bg-sp-surface text-sp-text shadow-xs"
+                            : "text-sp-text-muted hover:text-sp-text",
+                        )}
+                      >
+                        {t(
+                          st === "all"
+                            ? "downloads.detail.statusAll"
+                            : st === "completed"
+                              ? "downloads.detail.statusCompleted"
+                              : "downloads.detail.statusFailed",
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {previewItem && (
+              task.batch_id ? (
+                <div className="h-[360px] min-w-0 overflow-hidden rounded-sp-sm border border-sp-line">
+                  <FrozenProductPreview
+                    batchId={task.batch_id}
+                    itemId={previewItem.itemId}
+                    productLabel={previewItem.title}
+                    onClose={() => setPreviewItem(null)}
+                  />
+                </div>
+              ) : (
+                <div className="rounded-sp-sm border border-sp-line bg-sp-canvas p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-sp-text truncate">{previewItem.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItem(null)}
+                      className="text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
+                    >
+                      {t("downloads.detail.closePreview")}
+                    </button>
+                  </div>
+                  {previewItem.url && isReviewedPublicPreviewUrl(previewItem.url) ? (
+                    <img
+                      src={previewItem.url}
+                      alt={previewItem.title}
+                      className="max-h-64 w-full rounded-sp-sm object-contain bg-sp-surface-muted"
+                    />
+                  ) : (
+                    <div className="text-xs text-sp-text-muted">{t("downloads.detail.previewRequiresDesktop")}</div>
+                  )}
+                </div>
+              )
+            )}
+            {pageLoading && pageItems.length === 0 ? (
+              <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
+            ) : pageItems.length > 0 ? (
+              filteredPageItems.length > 0 ? (
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                  {filteredPageItems.map((entry) => {
+                    const canPreview = hasPreviewableQuicklook(entry.item);
+                    const quicklookUrl = extractSnapshotItemQuicklookUrl(entry.item);
+                    const fileLabel = extractPathBasename(entry.destination) ?? entry.item.display_name;
+                    const metaBadges = extractItemMetadataBadges(entry.item);
+                    const itemCopyNameKey = `name:${entry.item.item_id}`;
+                    const itemCopyPathKey = `path:${entry.item.item_id}`;
+                    return (
+                      <div
+                        key={entry.item.item_id}
+                        className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <span className="font-mono font-semibold text-sp-text truncate" title={entry.destination ?? entry.item.display_name}>
+                            {fileLabel}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySingleItem(itemCopyNameKey, fileLabel)}
+                              title={t("downloads.detail.copyFilename")}
+                              className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+                            >
+                              <Copy className="h-2.5 w-2.5" />
+                              <span>{copiedItemKey === itemCopyNameKey ? t("downloads.detail.copied") : t("downloads.detail.copyFilename")}</span>
+                            </button>
+                            {entry.destination && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopySingleItem(itemCopyPathKey, entry.destination!)}
+                                title={t("downloads.detail.copyPath")}
+                                className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+                              >
+                                <Copy className="h-2.5 w-2.5" />
+                                <span>{copiedItemKey === itemCopyPathKey ? t("downloads.detail.copied") : t("downloads.detail.copyPath")}</span>
+                              </button>
+                            )}
+                            {canPreview && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewItem({
+                                    itemId: entry.item.item_id,
+                                    title: entry.item.display_name,
+                                    url: quicklookUrl,
+                                  })
+                                }
+                                className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover cursor-pointer"
+                              >
+                                {t("downloads.detail.previewQuicklook")}
+                              </button>
+                            )}
+                            <span className="rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary">
+                              {localizedItemStatus(entry.status)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="truncate font-mono">
+                              {entry.item.acquisition_datetime ?? entry.item.provider_id}
+                            </span>
+                            {metaBadges.map((badge) => (
+                              <span
+                                key={badge}
+                                className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono text-xs text-sp-text-secondary"
+                              >
+                                {badge}
+                              </span>
+                            ))}
+                          </div>
+                          <span className="font-mono tabular-nums shrink-0">
+                            {entry.total_bytes
+                              ? `${formatBytes(entry.bytes_completed)} / ${formatBytes(entry.total_bytes)}`
+                              : formatBytes(entry.bytes_completed)}
+                          </span>
+                        </div>
+                        {entry.failure?.reason_zh && (
+                          <div className="text-sp-danger-text">{entry.failure.reason_zh}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-xs text-sp-text-muted">{t("downloads.detail.noMatchingItems")}</div>
+              )
+            ) : task.scene_items && task.scene_items.length > 0 ? (
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {task.scene_items.map((item) => (
+                  <div
+                    key={item.item_id ?? item.scene_id}
+                    className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span className="font-mono font-semibold text-sp-text truncate">{item.scene_id}</span>
+                      <span className="text-sp-text-muted shrink-0">{localizedItemStatus(item.status)}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-sp-text-muted font-mono tabular-nums">
+                      <span>{item.total_bytes ? `${formatBytes(item.done_bytes)} / ${formatBytes(item.total_bytes)}` : formatBytes(item.done_bytes)}</span>
+                    </div>
+                    {item.failure?.reason_zh && <div className="text-sp-danger-text">{item.failure.reason_zh}</div>}
+                  </div>
+                ))}
+              </div>
+            ) : task.scene_ids && task.scene_ids.length > 0 ? (
+              <div className="max-h-48 overflow-y-auto space-y-1 rounded-sp-sm bg-sp-canvas p-2 font-mono text-xs text-sp-text-secondary">
+                {task.scene_ids.map((id, idx) => (
+                  <div key={idx} className="truncate" title={id}>
+                    {id}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-xs text-sp-text-muted">{t("downloads.detail.imageryEmpty")}</div>
+            )}
+          </section>
+
+          {(supportsSourceBatch || pendingNisarRecovery) && (
+            <details
+              data-testid="source-batch-details"
+              open={pendingNisarRecovery || undefined}
+              className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line"
+            >
+              <summary className="cursor-pointer select-none text-xs font-semibold text-sp-text">
+                {t("downloads.detail.sourceBatchSectionTitle")}
+              </summary>
+              <div className="mt-3 pt-3 border-t border-sp-divider">
+                <TaskSourceBatchPanel
+                  taskId={task.task_id}
+                  taskTitle={task.name}
+                  taskStatus={task.status}
+                  taskCategory={task.category}
+                  datasetLabel={task.dataset}
+                  sourceProviderId={task.source_provider_id}
+                  taskType={task.task_type}
+                  outputDir={outputDir}
+                  newTaskPolicyReady={Boolean(newTaskPolicy)}
+                  newTaskConcurrency={newTaskPolicy?.concurrency}
+                  newTaskDownloadLayout={newTaskPolicy?.layout}
+                  onHistoricalMutationApplied={onHistoricalMutationApplied}
+                  compact={true}
+                />
+              </div>
+            </details>
+          )}
+        </>
+      )}
+
+      {/* 底部默认折叠的执行事件日志 */}
+      <details
+        data-testid="task-events-details"
+        className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line"
+      >
+        <summary className="cursor-pointer select-none text-xs font-semibold text-sp-text">
+          {t("downloads.detail.eventLogTitle", { count: events.length })}
+        </summary>
+        <div className="mt-3 pt-3 border-t border-sp-divider">
+          {events.length === 0 ? (
+            <div className="text-xs text-sp-text-muted">{t("downloads.detail.eventLogEmpty")}</div>
+          ) : (
+            <div className="max-h-60 overflow-y-auto space-y-2">
+              {events.map((ev) => (
+                <div
+                  key={ev.sequence}
+                  className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2 text-sp-text-muted">
+                    <span className="font-mono">#{ev.sequence} · {localizedEventKind(ev.event_kind)}</span>
+                    <span className="font-mono tabular-nums">{formatTaskTimestamp(ev.occurred_at) ?? ev.occurred_at}</span>
+                  </div>
+                  <div className="text-sp-text">
+                    {ev.item_label ? <span className="font-mono font-semibold mr-2">{ev.item_label}:</span> : null}
+                    {ev.message_zh}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </details>
     </div>
   );
 }

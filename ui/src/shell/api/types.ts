@@ -360,6 +360,7 @@ export interface TaskSceneItem {
 export interface ApplicationTask {
   task_id: string;
   revision: number;
+  batch_id?: string;
   category: TaskCategory;
   name: string;
   provider?: string;
