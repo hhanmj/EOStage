@@ -754,4 +754,43 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevInnerWidth });
     }
   });
+
+  await suite.test("docked agent-split grid track collapses with the side panel during drag and re-expands on pull-back", async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1440 });
+    try {
+      const view = render(
+        <I18nProvider>
+          <DesktopAgentWorkbench openSessionId="sess-grid-collapse" panelOpen={true} />
+        </I18nProvider>
+      );
+
+      const splitEl = await waitFor(() => view.container.querySelector(".agent-split") as HTMLElement);
+      const asideEl = await waitFor(() => view.container.querySelector("aside.side-panel") as HTMLElement);
+      const separator = await waitFor(() => view.container.querySelector('[role="separator"][aria-orientation="vertical"]') as HTMLElement);
+
+      assert.equal(splitEl.style.gridTemplateColumns, "minmax(0, 1fr) auto auto");
+      assert.equal(asideEl.getAttribute("data-panel-collapsed"), "false");
+      assert.notEqual(asideEl.style.width, "0px");
+
+      // Drag right past < 180px collapse threshold
+      fireEvent.pointerDown(separator, { button: 0, clientX: 800, pointerId: 21 });
+      fireEvent.pointerMove(window, { clientX: 1400, pointerId: 21 });
+
+      await waitFor(() => assert.equal(asideEl.getAttribute("data-panel-collapsed"), "true"));
+      assert.equal(splitEl.style.gridTemplateColumns, "minmax(0, 1fr) auto auto");
+      assert.equal(asideEl.style.width, "0px");
+      assert.ok(separator.className.includes("w-0"));
+
+      // Pull back >= 180px before pointerup -> re-expands smoothly
+      fireEvent.pointerMove(window, { clientX: 800, pointerId: 21 });
+      await waitFor(() => assert.equal(asideEl.getAttribute("data-panel-collapsed"), "false"));
+      assert.notEqual(asideEl.style.width, "0px");
+      assert.ok(separator.className.includes("w-2"));
+
+      fireEvent.pointerUp(window, { clientX: 800, pointerId: 21 });
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevInnerWidth });
+    }
+  });
 });

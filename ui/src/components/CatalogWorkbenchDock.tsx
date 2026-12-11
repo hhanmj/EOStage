@@ -26,7 +26,9 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { Progress } from "@/components/ui/progress";
 import type { DemDockProjection, DockPreferences } from "@/lib/catalogDock";
 import {
@@ -721,20 +723,23 @@ export function CatalogWorkbenchDock({
                       }
                     }}
                   >
-                    <input
-                      type="checkbox"
-                      checked={row.selected}
-                      aria-label={`选择下载 ${row.display_name}`}
+                    <span
+                      className="inline-flex shrink-0 items-center"
                       onClick={stopPropagation}
                       onKeyDown={stopPropagation}
-                      onChange={(event) => onToggleProduct(row.provider_product_key, event.currentTarget.checked)}
-                      className="h-4 w-4 shrink-0 accent-primary"
-                    />
+                    >
+                      <Checkbox
+                        checked={row.selected}
+                        aria-label={`选择下载 ${row.display_name}`}
+                        onChange={(event) => onToggleProduct(row.provider_product_key, event.currentTarget.checked)}
+                      />
+                    </span>
                     <div className="min-w-0 flex-1 self-stretch">
                       <div className="flex h-7 min-w-0 items-center gap-1.5">
-                        <span className="min-w-0 flex-1 truncate font-mono text-[13px] font-semibold" title={row.display_name}>
-                          {row.display_name}
-                        </span>
+                        <MiddleTruncateText
+                          text={row.display_name}
+                          className="min-w-0 flex-1 font-mono text-[13px] font-semibold"
+                        />
                         <button
                           type="button"
                           aria-label={`定位并预览 ${row.display_name}`}

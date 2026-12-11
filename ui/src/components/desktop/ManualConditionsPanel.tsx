@@ -19,6 +19,7 @@ import {
   CalendarDays,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Checkbox } from "@/components/ui/checkbox";
 import { useI18n } from "@/i18n";
 import { TIANDITU_TOKEN_CONSOLE_URL } from "@/lib/mapRuntimeCredentials";
 import {
@@ -1597,9 +1598,28 @@ export function ManualConditionsPanel({
     locale,
   ]);
 
+  const [blurredFields, setBlurredFields] = useState<{
+    relativeOrbit: boolean;
+    path: boolean;
+    frame: boolean;
+  }>({ relativeOrbit: false, path: false, frame: false });
+
+  useEffect(() => {
+    setBlurredFields({ relativeOrbit: false, path: false, frame: false });
+  }, [activeResourceId]);
+
   const relativeOrbitError = validationErrors.find((e) => e.field === "relativeOrbit")?.message;
   const pathError = validationErrors.find((e) => e.field === "path")?.message;
   const frameError = validationErrors.find((e) => e.field === "frame")?.message;
+  const visibleRelativeOrbitError = blurredFields.relativeOrbit ? relativeOrbitError : undefined;
+  const visiblePathError = blurredFields.path ? pathError : undefined;
+  const visibleFrameError = blurredFields.frame ? frameError : undefined;
+
+  const revealAllValidationErrors = useCallback(() => {
+    if (validationErrors.length > 0) {
+      setBlurredFields({ relativeOrbit: true, path: true, frame: true });
+    }
+  }, [validationErrors.length]);
 
   const handleToggle = (group: ManualConditionsGroup) => {
     setGroupState((prev) => toggleGroup(prev, group));
@@ -3233,11 +3253,10 @@ export function ManualConditionsPanel({
                             {toolOptions.xyzTileExportFormat !== "mbtiles" &&
                               toolOptions.xyzTileExportFormat !== "pmtiles" && (
                               <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   checked={toolOptions.xyzTileStitchMosaic}
                                   onChange={(e) => updateWorkbenchToolOptions({ xyzTileStitchMosaic: e.target.checked })}
-                                  className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                  className="mt-0.5"
                                 />
                                 <div className="flex flex-col gap-0.5">
                                   <span className="text-xs font-medium text-sp-text">{L.xyz.stitchToggleTitle}</span>
@@ -3249,12 +3268,11 @@ export function ManualConditionsPanel({
                             )}
 
                             <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                              <input
-                                type="checkbox"
+                              <Checkbox
                                 data-testid="xyz-clip-to-aoi-checkbox"
                                 checked={toolOptions.xyzTileClipToAoi}
                                 onChange={(e) => updateWorkbenchToolOptions({ xyzTileClipToAoi: e.target.checked })}
-                                className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                className="mt-0.5"
                               />
                               <div className="flex flex-col gap-0.5">
                                 <span className="text-xs font-medium text-sp-text">{L.xyz.clipToAoiTitle}</span>
@@ -3288,12 +3306,11 @@ export function ManualConditionsPanel({
                               {(toolOptions.xyzTileExportFormat === "pmtiles" ||
                               toolOptions.xyzTileExportFormat === "mbtiles") && (
                               <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   data-testid="xyz-resume-checkbox"
                                   checked={toolOptions.xyzTileResume}
                                   onChange={(e) => updateWorkbenchToolOptions({ xyzTileResume: e.target.checked })}
-                                  className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                  className="mt-0.5"
                                 />
                                 <div className="flex flex-col gap-0.5">
                                   <span className="text-xs font-medium text-sp-text">{L.xyz.resumeTitle}</span>
@@ -5290,17 +5307,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={relativeOrbit ?? ""}
-                            aria-invalid={Boolean(relativeOrbitError)}
-                            onChange={(e) => onRelativeOrbitChange(e.target.value)}
+                            aria-invalid={Boolean(visibleRelativeOrbitError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  relativeOrbit: nextVal,
+                                  relativeOrbitProfile: effectiveRelativeOrbitProfile,
+                                }).some((err) => err.field === "relativeOrbit")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, relativeOrbit: false }));
+                              }
+                              onRelativeOrbitChange(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, relativeOrbit: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              relativeOrbitError
+                              visibleRelativeOrbitError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {relativeOrbitError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{relativeOrbitError}</span>
+                          {visibleRelativeOrbitError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visibleRelativeOrbitError}</span>
                           )}
                         </div>
                       ) : profile?.path ? (
@@ -5317,17 +5356,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={path ?? ""}
-                            aria-invalid={Boolean(pathError)}
-                            onChange={(e) => onPathChange?.(e.target.value)}
+                            aria-invalid={Boolean(visiblePathError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  path: nextVal,
+                                  pathProfile: effectivePathProfile,
+                                }).some((err) => err.field === "path")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, path: false }));
+                              }
+                              onPathChange?.(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, path: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              pathError
+                              visiblePathError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {pathError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{pathError}</span>
+                          {visiblePathError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visiblePathError}</span>
                           )}
                         </div>
                       ) : <div />}
@@ -5346,17 +5407,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={profile.frame.exactWidth ? t("mapWorkbench.conditions.optionalDigits", { width: profile.frame.exactWidth }) : t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={frame ?? ""}
-                            aria-invalid={Boolean(frameError)}
-                            onChange={(e) => onFrameChange(e.target.value)}
+                            aria-invalid={Boolean(visibleFrameError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  frame: nextVal,
+                                  frameProfile: effectiveFrameProfile,
+                                }).some((err) => err.field === "frame")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, frame: false }));
+                              }
+                              onFrameChange(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, frame: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              frameError
+                              visibleFrameError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {frameError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{frameError}</span>
+                          {visibleFrameError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visibleFrameError}</span>
                           )}
                         </div>
                       ) : <div />}
@@ -5747,12 +5830,11 @@ export function ManualConditionsPanel({
 
                   <div className="flex flex-col gap-1.5">
                     <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         data-testid="dem-toggle-wgs84-ellipsoid"
                         checked={autoConvertEllipsoid}
                         onChange={() => onToggleAutoConvertEllipsoid?.()}
-                        className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
+                        className="mt-0.5 shrink-0"
                       />
                       <div className="flex flex-col gap-0.5 min-w-0">
                         <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.convertToWgs84Ellipsoid")}</span>
@@ -5762,12 +5844,11 @@ export function ManualConditionsPanel({
                       </div>
                     </label>
                     <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         data-testid="dem-toggle-export-sarscape"
                         checked={exportSarscape}
                         onChange={() => onToggleExportSarscape?.()}
-                        className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
+                        className="mt-0.5 shrink-0"
                       />
                       <div className="flex flex-col gap-0.5 min-w-0">
                         <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.exportSarscape")}</span>
@@ -6272,37 +6353,42 @@ export function ManualConditionsPanel({
             ) : null}
           </div>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              data-testid="btn-start-search"
-              onClick={onTriggerSearch}
-              disabled={isSearchDisabled}
-              aria-busy={searching}
-              title={
-                searching
-                  ? t("mapWorkbench.conditions.processing")
-                  : validationErrors.length > 0
-                  ? validationErrors.map((e) => e.message).join("；")
-                  : undefined
-              }
-              className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            <span
+              className="flex flex-1 min-w-0"
+              onPointerDownCapture={revealAllValidationErrors}
             >
-              {showSearchSpinner ? (
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-              ) : (
-                <Search className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>
-                {showSearchElapsed
-                  ? B.elapsedSeconds
-                      .replace("{label}", searchButtonLabel)
-                      .replace("{sec}", searchElapsedSeconds.toFixed(1))
-                  : searchButtonLabel}
-              </span>
-              {conditionsChanged && !searching && scientificMode === "sar" && (
-                <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
-              )}
-            </button>
+              <button
+                type="button"
+                data-testid="btn-start-search"
+                onClick={onTriggerSearch}
+                disabled={isSearchDisabled}
+                aria-busy={searching}
+                title={
+                  searching
+                    ? t("mapWorkbench.conditions.processing")
+                    : validationErrors.length > 0
+                    ? validationErrors.map((e) => e.message).join("；")
+                    : undefined
+                }
+                className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                {showSearchSpinner ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>
+                  {showSearchElapsed
+                    ? B.elapsedSeconds
+                        .replace("{label}", searchButtonLabel)
+                        .replace("{sec}", searchElapsedSeconds.toFixed(1))
+                    : searchButtonLabel}
+                </span>
+                {conditionsChanged && !searching && scientificMode === "sar" && (
+                  <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
+                )}
+              </button>
+            </span>
             {searching && onCancelSearch && (
               <button
                 type="button"

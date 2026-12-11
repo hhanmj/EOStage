@@ -360,7 +360,7 @@ export function SettingsModal({
                         "flex h-[30px] w-full items-center gap-2 rounded-sp-sm px-3 text-[13px] transition-colors duration-fast ease-sp whitespace-nowrap cursor-pointer select-none",
                         isActive
                           ? "bg-sp-selected font-semibold text-sp-text"
-                          : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+                          : "text-sp-text/90 hover:bg-sp-hover hover:text-sp-text"
                       )}
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />

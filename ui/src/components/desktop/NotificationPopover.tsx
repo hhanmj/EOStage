@@ -514,7 +514,7 @@ export function NotificationPopover({
       data-testid="titlebar-notification-popover"
       data-no-drag="true"
       className={cn(
-        "absolute top-full mt-1.5 z-50 w-[340px] rounded-[12px] border border-sp-line bg-sp-surface shadow-sp-overlay outline-none select-none text-sp-text dark:bg-sp-card",
+        "absolute top-full mt-1.5 z-50 w-[340px] rounded-[12px] bg-sp-elevated shadow-sp-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08] outline-none select-none text-sp-text",
         placement === "bottom-start" ? "origin-top-left left-0" : "origin-top-right right-0"
       )}
     >
