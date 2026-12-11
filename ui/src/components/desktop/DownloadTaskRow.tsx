@@ -23,7 +23,7 @@ import type {
   UnifiedTaskItemAction,
 } from "../../shell/api/types.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
-import { useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
+import { useDelayedFlag, useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
 import { isFixtureBackend } from "../../shell/api/fixture.ts";
 import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
@@ -289,12 +289,19 @@ export function DownloadTaskRow({
     scenePage?.taskId === task.task_id &&
     scenePage.revision === task.revision &&
     scenePage.items.length > 0;
+  const [settledSingleSceneTaskKey, setSettledSingleSceneTaskKey] = useState<string | null>(null);
+  const singleSceneTaskKey = `${task.task_id}:${task.revision}`;
+  const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
   const needSingleSceneAutoLoad =
     task.category === "scene_download" &&
     task.items_count === 1 &&
     !hasCachedSingleScene &&
     (!task.scene_items || task.scene_items.length === 0) &&
     (!task.scene_ids || task.scene_ids.length === 0);
+  const showSingleSceneSkeleton = useDelayedFlag(
+    needSingleSceneAutoLoad && !isSingleSceneSettled,
+    300,
+  );
   const needDemDeliverablesAutoLoad =
     task.category === "dem_convert" &&
     task.status === "completed" &&
@@ -340,6 +347,10 @@ export function DownloadTaskRow({
         });
       } catch {
         // 展开前的场景清单继续作为静默回退。
+      } finally {
+        if (!cancelled) {
+          setSettledSingleSceneTaskKey(`${taskId}:${revision}`);
+        }
       }
     };
 
@@ -565,13 +576,13 @@ export function DownloadTaskRow({
       : filteredActions;
 
   // 拼接第二行摘要信息
-  const line2Parts: string[] = [];
-  if (providerLabel && !isDem) line2Parts.push(providerLabel);
+  const line2Parts: Array<{ text: string; isSpeed?: boolean }> = [];
+  if (providerLabel && !isDem) line2Parts.push({ text: providerLabel });
   if (task.dataset && !shouldHideRedundantDatasetToken(task.dataset)) {
-    line2Parts.push(task.dataset);
+    line2Parts.push({ text: task.dataset });
   }
   if (isGacosWebform) {
-    line2Parts.push(t("downloads.row.gacosSubmittedEmail"));
+    line2Parts.push({ text: t("downloads.row.gacosSubmittedEmail") });
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
       const done =
@@ -580,27 +591,31 @@ export function DownloadTaskRow({
           : task.status === "completed"
             ? task.items_count
             : 0;
-      line2Parts.push(
-        task.items_unit === "files"
-          ? t("downloads.row.fileCount", { done, total: task.items_count })
-          : t("downloads.row.sceneCount", { done, total: task.items_count })
-      );
+      line2Parts.push({
+        text:
+          task.items_unit === "files"
+            ? t("downloads.row.fileCount", { done, total: task.items_count })
+            : t("downloads.row.sceneCount", { done, total: task.items_count }),
+      });
     }
     const sizeText = taskCardSizeLine(task, formatBytes);
     const showFinalSize = !isDem || task.status === "completed";
-    if (showFinalSize && sizeText) line2Parts.push(sizeText);
+    if (showFinalSize && sizeText) line2Parts.push({ text: sizeText });
     if (typeof task.network_bytes_received === "number" || isDem) {
-      line2Parts.push(
-        t("downloads.row.networkReceived", {
+      line2Parts.push({
+        text: t("downloads.row.networkReceived", {
           bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
         }),
-      );
+      });
     }
     if (task.status === "running") {
-      line2Parts.push(t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }));
+      line2Parts.push({
+        text: t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }),
+        isSpeed: true,
+      });
     }
     if (task.status === "running" && eta.kind !== "hidden") {
-      line2Parts.push(eta.textZh);
+      line2Parts.push({ text: eta.textZh });
     }
   }
 
@@ -748,16 +763,26 @@ export function DownloadTaskRow({
             ) : null}
           </div>
 
-          {/* 单景下载直接回显影像名称 */}
-          {singleSceneName && (
+          {/* 单景下载直接回显影像名称（异步加载前预留 18px 占位行） */}
+          {singleSceneName ? (
             <div
               data-testid="single-scene-name"
-              className="font-mono text-xs text-sp-text-secondary"
+              className="h-[18px] leading-[18px] font-mono text-xs text-sp-text-secondary"
               title={singleSceneName}
             >
               <MiddleTruncateText text={`影像: ${singleSceneName}`} className="w-full" title={singleSceneName} />
             </div>
-          )}
+          ) : needSingleSceneAutoLoad && !isSingleSceneSettled ? (
+            <div
+              data-testid="single-scene-name-placeholder"
+              aria-hidden="true"
+              className="h-[18px] flex items-center"
+            >
+              {showSingleSceneSkeleton ? (
+                <div className="h-3 w-48 sp-skeleton rounded-sp-sm" />
+              ) : null}
+            </div>
+          ) : null}
 
           {/* 完整下载中心专属元信息：保存目录置顶于摘要行之前（GACOS 邮件交付不显示本地目录） */}
           {!compact && !isGacosWebform && outputDir && (
@@ -773,9 +798,18 @@ export function DownloadTaskRow({
           {/* 行 2：规范化 provider · 完成/总 景 · 已传/总量 字节 · 实时速度 */}
           <div
             data-testid="task-summary-line"
-            className="text-xs text-sp-text-muted truncate"
+            className="text-xs text-sp-text-muted truncate tabular-nums"
           >
-            {line2Parts.join(" · ")}
+            {line2Parts.map((part, idx) => (
+              <React.Fragment key={idx}>
+                {idx > 0 && " · "}
+                {part.isSpeed ? (
+                  <span className="inline-block min-w-[9ch] tabular-nums">{part.text}</span>
+                ) : (
+                  part.text
+                )}
+              </React.Fragment>
+            ))}
           </div>
 
           {!compact && !independentOrbit && companions.length > 0 && !expanded && (

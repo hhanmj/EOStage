@@ -378,8 +378,8 @@ export function SettingsModal({
       <main
         className={
           isPage
-            ? "flex-1 overflow-y-scroll bg-sp-surface"
-            : "flex-1 overflow-y-scroll bg-sp-surface"
+            ? "flex-1 overflow-y-scroll sp-scroll-gutter bg-sp-surface"
+            : "flex-1 overflow-y-scroll sp-scroll-gutter bg-sp-surface"
         }
       >
         <div
@@ -426,7 +426,9 @@ export function SettingsModal({
                             className="eo-segmented-pill h-[26px] gap-1 px-3 cursor-pointer"
                           >
                             <Sun className="h-3.5 w-3.5" />
-                            <span>{t("settings.dialog.light")}</span>
+                            <span className="eo-bold-reserve" data-label={t("settings.dialog.light")}>
+                              <span>{t("settings.dialog.light")}</span>
+                            </span>
                           </button>
                           <button
                             type="button"
@@ -438,7 +440,9 @@ export function SettingsModal({
                             className="eo-segmented-pill h-[26px] gap-1 px-3 cursor-pointer"
                           >
                             <Moon className="h-3.5 w-3.5" />
-                            <span>{t("settings.dialog.dark")}</span>
+                            <span className="eo-bold-reserve" data-label={t("settings.dialog.dark")}>
+                              <span>{t("settings.dialog.dark")}</span>
+                            </span>
                           </button>
                         </div>
                       </div>
@@ -461,7 +465,9 @@ export function SettingsModal({
                               data-active={locale === language}
                               className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                             >
-                              {t(`common.locale.${language}`)}
+                              <span className="eo-bold-reserve" data-label={t(`common.locale.${language}`)}>
+                                <span>{t(`common.locale.${language}`)}</span>
+                              </span>
                             </button>
                           ))}
                         </div>
@@ -498,7 +504,9 @@ export function SettingsModal({
                                   onClick={() => commitFontSize(String(preset.px))}
                                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-2 text-[13px] cursor-pointer"
                                 >
-                                  <span>{t(preset.labelKey)}</span>
+                                  <span className="eo-bold-reserve" data-label={t(preset.labelKey)}>
+                                    <span>{t(preset.labelKey)}</span>
+                                  </span>
                                 </button>
                               );
                             })}
@@ -880,7 +888,9 @@ function BusySendSettingsSection() {
                   onClick={() => handleSelect("queue")}
                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                 >
-                  {t("settings.busySend.queue")}
+                  <span className="eo-bold-reserve" data-label={t("settings.busySend.queue")}>
+                    <span>{t("settings.busySend.queue")}</span>
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -890,7 +900,9 @@ function BusySendSettingsSection() {
                   onClick={() => handleSelect("steer")}
                   className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 cursor-pointer"
                 >
-                  {t("settings.busySend.steer")}
+                  <span className="eo-bold-reserve" data-label={t("settings.busySend.steer")}>
+                    <span>{t("settings.busySend.steer")}</span>
+                  </span>
                 </button>
               </div>
             </div>

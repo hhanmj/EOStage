@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
+import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
 import {
   canSceneShowMapPreview,
@@ -1749,8 +1750,19 @@ export function ManualWorkbench({
             <span className="text-xs text-sp-text-secondary tabular-nums whitespace-nowrap shrink-0">
               {summary.summaryText}
             </span>
-            {(checkedSceneIds.size > 0 || allMatchingSelected) && onClearChecked && (
-              <button type="button" onClick={onClearChecked} className="text-xs text-sp-text-secondary hover:text-sp-text underline whitespace-nowrap shrink-0 cursor-pointer">
+            {onClearChecked && (
+              <button
+                type="button"
+                onClick={onClearChecked}
+                disabled={!(checkedSceneIds.size > 0 || allMatchingSelected)}
+                aria-hidden={!(checkedSceneIds.size > 0 || allMatchingSelected) || undefined}
+                tabIndex={checkedSceneIds.size > 0 || allMatchingSelected ? 0 : -1}
+                className={cn(
+                  "text-xs text-sp-text-secondary hover:text-sp-text underline whitespace-nowrap shrink-0 cursor-pointer transition-opacity duration-fast",
+                  !(checkedSceneIds.size > 0 || allMatchingSelected) &&
+                    "opacity-0 pointer-events-none select-none",
+                )}
+              >
                 {t("mapWorkbench.results.clearChecked")}
               </button>
             )}
@@ -1862,11 +1874,28 @@ export function ManualWorkbench({
                 className="h-8 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <MessageSquarePlus className="w-3.5 h-3.5 text-sp-accent shrink-0" />
-                <span className="tabular-nums">
-                  {summary.count > 0
-                    ? t("mapWorkbench.results.askAgentWithSelected", { selected: summary.count })
-                    : t("mapWorkbench.results.askAgent")}
-                </span>
+                {summary.count > 0 ? (
+                  <span className="inline-flex items-center gap-0.5 tabular-nums">
+                    {(() => {
+                      const countToken = "__SP_COUNT__";
+                      const tpl = t("mapWorkbench.results.askAgentWithSelected", {
+                        selected: countToken as unknown as number,
+                      });
+                      const parts = tpl.split(countToken);
+                      return (
+                        <>
+                          {parts[0]}
+                          <span className="inline-block min-w-[2ch] text-center tabular-nums">
+                            {summary.count}
+                          </span>
+                          {parts[1] ?? ""}
+                        </>
+                      );
+                    })()}
+                  </span>
+                ) : (
+                  <span>{t("mapWorkbench.results.askAgent")}</span>
+                )}
               </button>
             )}
             {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
@@ -1885,20 +1914,22 @@ export function ManualWorkbench({
                       ? t("mapWorkbench.results.addCheckedTitle")
                       : t("mapWorkbench.results.selectScenesTitle"))
               }
-              className="eo-tactile-primary h-8 justify-center px-2.5 xl:min-w-[116px] xl:px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-opacity cursor-pointer shrink-0 whitespace-nowrap"
+              className="eo-tactile-primary h-8 min-w-[116px] justify-center px-2.5 xl:px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-opacity cursor-pointer shrink-0 whitespace-nowrap"
             >
               {showBatchCreatingSpinner ? (
                 <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-sp-accent-ink" />
               ) : (
                 <Download className="w-3.5 h-3.5 shrink-0" />
               )}
-              <span>
-                {batchCreating
-                  ? t("mapWorkbench.results.confirmingAccount")
-                  : isNisarSource
-                  ? L.sar.completeDownloadBtn
-                  : t("mapWorkbench.results.addToQueue")}
-              </span>
+              <StableButtonLabel
+                active={Boolean(batchCreating)}
+                activeLabel={t("mapWorkbench.results.confirmingAccount")}
+                idleLabel={
+                  isNisarSource
+                    ? L.sar.completeDownloadBtn
+                    : t("mapWorkbench.results.addToQueue")
+                }
+              />
             </button>
             )}
           </div>
@@ -2096,7 +2127,12 @@ export function ManualWorkbench({
                     )}
                   >
                     <Layers className="w-3 h-3 shrink-0" />
-                    <span>{t("mapWorkbench.results.groupByFrame")}</span>
+                    <span
+                      className="eo-bold-reserve"
+                      data-label={t("mapWorkbench.results.groupByFrame")}
+                    >
+                      <span>{t("mapWorkbench.results.groupByFrame")}</span>
+                    </span>
                   </button>
                 )}
                 {showToggleAllStacks && quickFilters.length === 0 && (
@@ -2129,13 +2165,17 @@ export function ManualWorkbench({
                           : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface"
                       )}
                     >
-                      <span>{item.label}</span>
-                      {isActive && (
+                      <span className="eo-bold-reserve" data-label={item.label}>
+                        <span>{item.label}</span>
+                      </span>
+                      {isActive ? (
                         effectiveSort.dir === "desc" ? (
-                          <ArrowDown className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.descending")} />
+                          <ArrowDown className="w-3.5 h-3.5 shrink-0 text-sp-text" aria-label={t("mapWorkbench.results.descending")} />
                         ) : (
-                          <ArrowUp className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.ascending")} />
+                          <ArrowUp className="w-3.5 h-3.5 shrink-0 text-sp-text" aria-label={t("mapWorkbench.results.ascending")} />
                         )
+                      ) : (
+                        <ArrowDown className="w-3.5 h-3.5 shrink-0 opacity-0" aria-hidden="true" />
                       )}
                     </button>
                   );
@@ -2176,7 +2216,12 @@ export function ManualWorkbench({
                   : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
               )}
             >
-              <span>{t("mapWorkbench.results.quickFilterAll")}</span>
+              <span
+                className="eo-bold-reserve"
+                data-label={t("mapWorkbench.results.quickFilterAll")}
+              >
+                <span>{t("mapWorkbench.results.quickFilterAll")}</span>
+              </span>
               <span className="font-mono text-xs tabular-nums text-sp-text-muted">{scenes.length}</span>
             </button>
             {quickFilters.map((f) => {
@@ -2195,7 +2240,9 @@ export function ManualWorkbench({
                       : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
                   )}
                 >
-                  <span>{f.label}</span>
+                  <span className="eo-bold-reserve" data-label={f.label}>
+                    <span>{f.label}</span>
+                  </span>
                   <span className="font-mono text-xs tabular-nums text-sp-text-muted">{f.count}</span>
                 </button>
               );
@@ -2509,7 +2556,7 @@ export function ManualWorkbench({
             );
           })()
         ) : (
-          <div ref={resultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto pb-20">
+          <div ref={resultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
             <div className="flex flex-col">
               {groupedSarStacks ? (
                 groupedSarStacks.map((stack) => {

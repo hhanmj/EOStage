@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowDownCircle, CheckCircle2, FolderArchive, Package, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import type { ApplicationTask } from "@/shell/api/types";
 import {
   LONG_WORK_ENTRY_DELAY_MS,
@@ -806,7 +807,7 @@ export function ProgressNotificationHost({
       aria-live="polite"
       className="fixed bottom-4 right-4 z-[2550] w-[344px] max-w-[calc(100vw-2rem)] flex flex-col-reverse gap-2 pointer-events-none"
     >
-      {cards.map((card) => {
+      {cards.map((card, cardIndex) => {
         const CategoryIcon =
           card.category === "export"
             ? FolderArchive
@@ -820,7 +821,18 @@ export function ProgressNotificationHost({
         return (
           <div
             key={card.id}
-            data-testid="progress-notification-card"
+            className={cn(
+              "grid transition-[grid-template-rows,margin] duration-base ease-sp",
+              isExiting
+                ? cardIndex > 0
+                  ? "grid-rows-[0fr] -mb-2"
+                  : "grid-rows-[0fr]"
+                : "grid-rows-[1fr]"
+            )}
+          >
+            <div className={cn("min-h-0", isExiting && "overflow-hidden")}>
+              <div
+                data-testid="progress-notification-card"
             data-notification-status={card.status}
             data-exiting={isExiting ? "true" : "false"}
             onMouseEnter={() => pauseCardTimer(card.id)}
@@ -944,22 +956,22 @@ export function ProgressNotificationHost({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-2 text-[12px] text-sp-text-muted">
-                <span className={cn("truncate", card.status === "failed" && "text-sp-danger-text")}>
+              <div className="flex items-center justify-between gap-2 text-[12px] text-sp-text-muted min-h-[18px]">
+                <span className={cn("truncate tabular-nums", card.status === "failed" && "text-sp-danger-text")}>
                   {card.detailLine}
                 </span>
                 {card.etaLine && (
-                  <span className="shrink-0 font-mono text-[12px] text-sp-text-secondary">
+                  <span className="shrink-0 font-mono tabular-nums text-[12px] text-sp-text-secondary">
                     {card.etaLine}
                   </span>
                 )}
               </div>
 
-              {card.reassureLine && (
+              <CollapsiblePanel open={Boolean(card.reassureLine)} duration="fast">
                 <div className="text-[12px] text-sp-text-muted">{card.reassureLine}</div>
-              )}
+              </CollapsiblePanel>
 
-              {card.status === "running" && (
+              <CollapsiblePanel open={card.status === "running"} duration="fast">
                 <div className="h-1.5 w-full rounded-full bg-sp-surface-muted/80 overflow-hidden mt-1">
                   {card.percent !== null ? (
                     <div
@@ -970,7 +982,9 @@ export function ProgressNotificationHost({
                     <div className="h-full w-1/3 bg-sp-accent-fill rounded-full progress-indeterminate-bar" />
                   )}
                 </div>
-              )}
+              </CollapsiblePanel>
+            </div>
+          </div>
             </div>
           </div>
         );

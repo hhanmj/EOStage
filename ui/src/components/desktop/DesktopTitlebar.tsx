@@ -791,12 +791,12 @@ export function DesktopTitlebar({
               className={cn(
                 "flex h-[23px] items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors cursor-pointer",
                 activeDownloadCount > 0
-                  ? "bg-[#ebf3ff] text-[#2563eb] hover:bg-[#dbeafe] dark:bg-[#172554]/50 dark:text-[#60a5fa]"
+                  ? "border border-transparent bg-[#ebf3ff] text-[#2563eb] hover:bg-[#dbeafe] dark:bg-[#172554]/50 dark:text-[#60a5fa]"
                   : "border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] text-[#52525b] hover:bg-white hover:text-[#18181b] dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#a1a1aa] dark:hover:text-white"
               )}
             >
               <Download className={cn("h-3 w-3 shrink-0", activeDownloadCount > 0 && "animate-bounce")} />
-              <span className="font-mono tabular-nums">
+              <span className="font-mono tabular-nums min-w-[2ch] text-center">
                 {activeDownloadCount > 0 ? activeDownloadCount : groupedDownloadTasks.length}
               </span>
             </button>

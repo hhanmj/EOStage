@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
 import { formatByteSize } from "@/lib/formatByteSize";
 import { preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
@@ -291,6 +292,7 @@ export function DownloadDestinationConfirmation({
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
+  const showPrecheckLoading = useDelayedFlag(Boolean(precheckLoading), 300);
 
   const completeExisting: ExistingDownloadFileState[] = useMemo(() => {
     if (precheckResult) {
@@ -627,7 +629,7 @@ export function DownloadDestinationConfirmation({
           </p>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto sp-scroll-gutter px-5 py-4">
           <div className="grid gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface-muted/60 px-3.5 py-2.5 text-xs sm:grid-cols-2">
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.product")}</span>{summary.label}</div>
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.content")}</span>{t("panels.downloadDestination.productCount", { products: draft.selectedProductCount })}</div>
@@ -753,7 +755,7 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
-        {precheckLoading && (
+        <CollapsiblePanel open={showPrecheckLoading} duration="fast">
           <div
             data-testid="download-precheck-loading"
             className="mt-4 flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 px-3 py-2 text-xs text-sp-text-secondary"
@@ -761,9 +763,9 @@ export function DownloadDestinationConfirmation({
             <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
             <span>{t("panels.downloadDestination.precheckScanning")}</span>
           </div>
-        )}
+        </CollapsiblePanel>
 
-        {completeExisting.length > 0 && (
+        <CollapsiblePanel open={completeExisting.length > 0} duration="fast">
           <div
             data-testid="download-duplicate-policy"
             className="mt-4 space-y-2.5 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
@@ -817,9 +819,9 @@ export function DownloadDestinationConfirmation({
               </label>
             </div>
           </div>
-        )}
+        </CollapsiblePanel>
 
-        {corruptedOrIncomplete.length > 0 && (
+        <CollapsiblePanel open={corruptedOrIncomplete.length > 0} duration="fast">
           <div
             data-testid="download-corrupted-precheck"
             className="mt-3 space-y-2 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
@@ -853,7 +855,7 @@ export function DownloadDestinationConfirmation({
               ))}
             </div>
           </div>
-        )}
+        </CollapsiblePanel>
 
         {useUnifiedNisarSheet && (
           <div className="mt-4 space-y-3 border-t border-sp-line pt-3.5">

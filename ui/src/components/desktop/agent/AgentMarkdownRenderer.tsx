@@ -11,6 +11,7 @@ import { Check, Copy, Download, Maximize2, WrapText, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { StableButtonLabel } from "@/components/ui/button";
 import {
   cleanCopyableMarkdown,
   splitInlineThink,
@@ -1495,7 +1496,7 @@ function FencedCodeBlockView({ language, code }: { language: string; code: strin
             className={cn(
               "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs transition-colors duration-fast ease-sp cursor-pointer",
               wrapLines
-                ? "bg-sp-active text-sp-text font-medium"
+                ? "bg-sp-active text-sp-text"
                 : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
             )}
           >
@@ -1510,16 +1511,15 @@ function FencedCodeBlockView({ language, code }: { language: string; code: strin
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
           >
             {copied ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-sp-status-success" />
-                <span className="text-sp-success-text">{t("agent.actions.copied")}</span>
-              </>
+              <Check className="h-3.5 w-3.5 shrink-0 text-sp-status-success" />
             ) : (
-              <>
-                <Copy className="h-3.5 w-3.5 text-sp-text-muted" />
-                <span>{t("agent.actions.copyCode")}</span>
-              </>
+              <Copy className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
             )}
+            <StableButtonLabel
+              active={copied}
+              activeLabel={<span className="text-sp-success-text">{t("agent.actions.copied")}</span>}
+              idleLabel={t("agent.actions.copyCode")}
+            />
           </button>
         </div>
       </div>
@@ -1707,15 +1707,12 @@ function MarkdownTableView({
         type="button"
         data-testid={inModal ? "btn-modal-copy-table-markdown" : "btn-copy-table-markdown"}
         onClick={() => void handleCopyMarkdown()}
-        title="复制 Markdown"
+        title={copiedMd ? "已复制 Markdown" : "复制 Markdown"}
         aria-label={copiedMd ? "已复制 Markdown" : "复制 Markdown"}
         className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-xs text-sp-text-muted hover:bg-sp-hover hover:text-sp-text transition-colors cursor-pointer"
       >
         {copiedMd ? (
-          <>
-            <Check className="h-3.5 w-3.5 text-sp-status-success" />
-            <span className="text-sp-success-text">已复制</span>
-          </>
+          <Check className="h-3.5 w-3.5 text-sp-status-success" />
         ) : (
           <Copy className="h-3.5 w-3.5" />
         )}

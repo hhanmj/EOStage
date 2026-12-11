@@ -173,7 +173,7 @@ test("optical eligible row renders AOI clip button and forwards scene_id", () =>
     />,
   );
   const nameEl = view.getByTestId("product-name");
-  assert.equal(nameEl.className.includes("min-w-[180px]"), true);
+  assert.equal(nameEl.className.includes("min-w-0"), true);
   assert.equal(nameEl.className.includes("truncate"), false);
   const clipBtn = view.getByTestId("btn-optical-aoi-clip-row");
   fireEvent.click(clipBtn);

@@ -5999,7 +5999,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <div
                   ref={scrollContainerRef}
                   onScroll={handleScroll}
-                  className="cds-scroll-fade-y h-full overflow-y-auto"
+                  className="cds-scroll-fade-y h-full overflow-y-auto sp-scroll-gutter"
                 >
                 <div className="w-full max-w-[760px] mx-auto px-6 pt-6 pb-12 flex flex-col gap-4">
                   {!isRealDesktop && !isFixtureMode ? (

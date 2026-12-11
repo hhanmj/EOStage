@@ -355,7 +355,12 @@ export function NetworkProxySettingsTab() {
                         onChange={() => handleSelectMode(opt.value)}
                         className="sr-only"
                       />
-                      <span>{t(`settings.network.modes.${opt.value}` as MessageKey)}</span>
+                      <span
+                        className="eo-bold-reserve"
+                        data-label={t(`settings.network.modes.${opt.value}` as MessageKey)}
+                      >
+                        <span>{t(`settings.network.modes.${opt.value}` as MessageKey)}</span>
+                      </span>
                     </label>
                   ))}
                 </div>

@@ -641,12 +641,11 @@ export function SidebarSessionTree({
           title={title}
           aria-current={isActive ? "true" : undefined}
           className={cn(
-            "flex h-full min-w-0 flex-1 items-center gap-2 rounded-[9px] pl-3 text-left text-[12.5px] outline-none cursor-pointer overflow-hidden whitespace-nowrap",
-            menuItems.length > 0 ? "pr-8" : "pr-2.5",
+            "flex h-full min-w-0 flex-1 items-center gap-2 rounded-[9px] pl-3 text-left text-[12.5px] outline-none cursor-pointer overflow-hidden whitespace-nowrap pr-2.5",
             indent && "pl-6"
           )}
         >
-          {runDot.visible && (
+          {runDot.visible ? (
             <span
               data-testid={`session-status-dot-${session.session_id}`}
               data-run-status={runDot.status}
@@ -654,6 +653,8 @@ export function SidebarSessionTree({
               aria-label={runDot.label}
               className={cn("h-1.5 w-1.5 shrink-0 rounded-full", runDot.className)}
             />
+          ) : (
+            <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full opacity-0" />
           )}
           {isPinned(session) && (
             <Pin className="h-3 w-3 shrink-0 text-[#71717a]" aria-label={t("shell.sessions.pinned")} />
@@ -661,8 +662,9 @@ export function SidebarSessionTree({
           <span className="min-w-0 flex-1 truncate">{title}</span>
           <span
             className={cn(
-              "shrink-0 text-xs text-[#a1a1aa] tabular-nums",
-              menuItems.length > 0 && "group-hover:hidden group-focus-within:hidden"
+              "shrink-0 min-w-[3.25rem] text-right text-xs text-[#a1a1aa] tabular-nums transition-opacity duration-fast",
+              menuItems.length > 0 &&
+                "group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[data-session-menu-wrap]_button[aria-expanded=true]]:opacity-0"
             )}
           >
             {formatHistoryTime(session.updated_at, now)}
