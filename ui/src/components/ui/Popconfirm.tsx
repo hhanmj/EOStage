@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 
 export interface PopconfirmProps {
   open: boolean;
@@ -85,7 +86,7 @@ export function Popconfirm({
   useLayoutEffect(() => {
     if (!open) return;
     updatePosition();
-  }, [open, anchorEl, align]);
+  }, [open, anchorEl, align, error, description, extra]);
 
   useEffect(() => {
     if (!open || typeof document === "undefined") return;
@@ -155,11 +156,11 @@ export function Popconfirm({
         </div>
       )}
       {extra}
-      {error && (
+      <CollapsiblePanel open={Boolean(error)} duration="fast">
         <div role="alert" className="rounded-sp-sm bg-sp-danger-bg p-2 text-xs text-sp-danger-text">
           {error}
         </div>
-      )}
+      </CollapsiblePanel>
       <div className="flex items-center justify-end gap-2 pt-1">
         <button
           ref={cancelBtnRef}

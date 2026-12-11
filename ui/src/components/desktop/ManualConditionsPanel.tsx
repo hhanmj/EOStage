@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { StableButtonLabel } from "@/components/ui/button";
 import { TIANDITU_TOKEN_CONSOLE_URL } from "@/lib/mapRuntimeCredentials";
 import {
   detectMissingComponentsFromError,
@@ -2263,7 +2264,7 @@ export function ManualConditionsPanel({
       <div
         ref={conditionsScrollRef}
         data-conditions-scroll="true"
-        className="flex-1 overflow-y-auto px-2.5 pt-2 pb-6 flex flex-col gap-2 min-h-0"
+        className="flex-1 overflow-y-auto sp-scroll-gutter px-2.5 pt-2 pb-6 flex flex-col gap-2 min-h-0"
       >
         {/* ================= 模式 1: 影像检索 (SAR / 光学) ================= */}
         {scientificMode === "sar" && (
@@ -6292,13 +6293,27 @@ export function ManualConditionsPanel({
               ) : (
                 <Search className="h-3.5 w-3.5 shrink-0" />
               )}
-              <span>
-                {showSearchElapsed
-                  ? B.elapsedSeconds
-                      .replace("{label}", searchButtonLabel)
-                      .replace("{sec}", searchElapsedSeconds.toFixed(1))
-                  : searchButtonLabel}
-              </span>
+              {showSearchElapsed ? (() => {
+                const secToken = "__SP_SEC__";
+                const tpl = B.elapsedSeconds
+                  .replace("{label}", searchButtonLabel)
+                  .replace("{sec}", secToken);
+                const parts = tpl.split(secToken);
+                return (
+                  <span className="inline-flex items-center">
+                    {parts[0]}
+                    <span
+                      data-testid="search-elapsed-sec"
+                      className="tabular-nums inline-block min-w-[4.5ch] text-left"
+                    >
+                      {searchElapsedSeconds.toFixed(1)}
+                    </span>
+                    {parts[1] ?? ""}
+                  </span>
+                );
+              })() : (
+                <span>{searchButtonLabel}</span>
+              )}
               {conditionsChanged && !searching && scientificMode === "sar" && (
                 <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
               )}
@@ -6312,7 +6327,11 @@ export function ManualConditionsPanel({
                 className="h-8 shrink-0 rounded-[10px] border border-sp-danger-text/30 bg-sp-danger-bg px-2.5 text-xs font-semibold text-sp-danger-text hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Square className="h-3 w-3 shrink-0 fill-current" />
-                <span>{cancellingSearch ? B.cancelling : B.abort}</span>
+                <StableButtonLabel
+                  active={cancellingSearch}
+                  activeLabel={B.cancelling}
+                  idleLabel={B.abort}
+                />
               </button>
             )}
           </div>

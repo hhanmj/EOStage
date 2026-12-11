@@ -378,8 +378,8 @@ export function SettingsModal({
       <main
         className={
           isPage
-            ? "flex-1 overflow-y-scroll bg-sp-surface"
-            : "flex-1 overflow-y-scroll bg-sp-surface"
+            ? "flex-1 overflow-y-scroll sp-scroll-gutter bg-sp-surface"
+            : "flex-1 overflow-y-scroll sp-scroll-gutter bg-sp-surface"
         }
       >
         <div

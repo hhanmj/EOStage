@@ -200,16 +200,25 @@ export function SpSelect({
                 )}
               >
                 <div className="flex flex-col min-w-0 flex-1">
-                  <span className="whitespace-nowrap">{opt.label}</span>
+                  <span
+                    className="eo-bold-reserve justify-items-start"
+                    data-label={opt.label}
+                  >
+                    <span className="whitespace-nowrap">{opt.label}</span>
+                  </span>
                   {opt.description && (
                     <span className="text-sp-text-muted text-xs whitespace-normal leading-tight">
                       {opt.description}
                     </span>
                   )}
                 </div>
-                {isSelected && (
-                  <Check className="w-3.5 h-3.5 text-sp-accent shrink-0" />
-                )}
+                <Check
+                  aria-hidden="true"
+                  className={cn(
+                    "w-3.5 h-3.5 text-sp-accent shrink-0 transition-opacity duration-fast",
+                    isSelected ? "opacity-100" : "opacity-0",
+                  )}
+                />
               </li>
             );
           })}

@@ -627,7 +627,7 @@ export function DownloadDestinationConfirmation({
           </p>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto sp-scroll-gutter px-5 py-4">
           <div className="grid gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface-muted/60 px-3.5 py-2.5 text-xs sm:grid-cols-2">
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.product")}</span>{summary.label}</div>
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.content")}</span>{t("panels.downloadDestination.productCount", { products: draft.selectedProductCount })}</div>
@@ -750,108 +750,6 @@ export function DownloadDestinationConfirmation({
                 })}
               </div>
             )}
-          </div>
-        )}
-
-        {precheckLoading && (
-          <div
-            data-testid="download-precheck-loading"
-            className="mt-4 flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 px-3 py-2 text-xs text-sp-text-secondary"
-          >
-            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-            <span>{t("panels.downloadDestination.precheckScanning")}</span>
-          </div>
-        )}
-
-        {completeExisting.length > 0 && (
-          <div
-            data-testid="download-duplicate-policy"
-            className="mt-4 space-y-2.5 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
-          >
-            <div className="flex items-center gap-2 font-semibold text-sp-text">
-              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-emerald-dot" aria-hidden="true" />
-              <span>
-                {t("panels.downloadDestination.existingCompleteTitle", {
-                  count: completeExisting.length,
-                })}
-              </span>
-            </div>
-            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
-              {completeExisting.map((item) => (
-                <div key={`${item.scene_id}:${item.path}`} className="flex items-center justify-between gap-2 font-mono">
-                  <span className="min-w-0 truncate text-sp-text-secondary" title={item.path}>
-                    {truncateMiddle(item.file_name || item.scene_id, 22, 16)}
-                  </span>
-                  {item.actual_bytes > 0 && (
-                    <span className="shrink-0 tabular-nums text-sp-text-muted">
-                      {formatByteSize(item.actual_bytes)}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-4 border-t border-sp-line pt-2">
-              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
-                <input
-                  type="radio"
-                  name="download-duplicate-policy"
-                  value="skip"
-                  className={RADIO_INPUT_CLASS}
-                  checked={resolvedDuplicatePolicy === "skip"}
-                  disabled={busy}
-                  onChange={() => handleDuplicatePolicySelect("skip")}
-                />
-                <span>{t("panels.downloadDestination.existingCompleteSkip")}</span>
-              </label>
-              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
-                <input
-                  type="radio"
-                  name="download-duplicate-policy"
-                  value="overwrite"
-                  className={RADIO_INPUT_CLASS}
-                  checked={resolvedDuplicatePolicy === "overwrite"}
-                  disabled={busy}
-                  onChange={() => handleDuplicatePolicySelect("overwrite")}
-                />
-                <span>{t("panels.downloadDestination.existingDuplicateOverwrite")}</span>
-              </label>
-            </div>
-          </div>
-        )}
-
-        {corruptedOrIncomplete.length > 0 && (
-          <div
-            data-testid="download-corrupted-precheck"
-            className="mt-3 space-y-2 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
-          >
-            <div className="flex items-center gap-2 font-semibold text-sp-text">
-              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-amber-dot" aria-hidden="true" />
-              <span>
-                {t("panels.downloadDestination.corruptedPrecheckTitle", {
-                  count: corruptedOrIncomplete.length,
-                })}
-              </span>
-            </div>
-            <div className="text-sp-text-muted">
-              {t("panels.downloadDestination.corruptedPrecheckNote")}
-            </div>
-            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
-              {corruptedOrIncomplete.map((prob) => (
-                <div key={`${prob.scene_id}:${prob.path}:${prob.reason_code}`} className="flex items-center justify-between gap-2 font-mono">
-                  <span className="min-w-0 truncate text-sp-text-secondary" title={prob.path}>
-                    {truncateMiddle(prob.file_name || prob.scene_id, 22, 16)}
-                  </span>
-                  <span className="flex shrink-0 items-center gap-2 font-sans">
-                    <span className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-sp-danger-text">
-                      {t(`panels.downloadDestination.problemReason.${prob.reason_code}` as MessageKey)}
-                    </span>
-                    <span className="font-mono tabular-nums text-sp-text-muted">
-                      {formatByteSize(prob.actual_bytes)}
-                    </span>
-                  </span>
-                </div>
-              ))}
-            </div>
           </div>
         )}
 
@@ -1399,6 +1297,108 @@ export function DownloadDestinationConfirmation({
               </div>
             )}
           </>
+        )}
+
+        {precheckLoading && (
+          <div
+            data-testid="download-precheck-loading"
+            className="mt-4 flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 px-3 py-2 text-xs text-sp-text-secondary"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            <span>{t("panels.downloadDestination.precheckScanning")}</span>
+          </div>
+        )}
+
+        {completeExisting.length > 0 && (
+          <div
+            data-testid="download-duplicate-policy"
+            className="mt-4 space-y-2.5 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
+          >
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-emerald-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.existingCompleteTitle", {
+                  count: completeExisting.length,
+                })}
+              </span>
+            </div>
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
+              {completeExisting.map((item) => (
+                <div key={`${item.scene_id}:${item.path}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={item.path}>
+                    {truncateMiddle(item.file_name || item.scene_id, 22, 16)}
+                  </span>
+                  {item.actual_bytes > 0 && (
+                    <span className="shrink-0 tabular-nums text-sp-text-muted">
+                      {formatByteSize(item.actual_bytes)}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-4 border-t border-sp-line pt-2">
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
+                <input
+                  type="radio"
+                  name="download-duplicate-policy"
+                  value="skip"
+                  className={RADIO_INPUT_CLASS}
+                  checked={resolvedDuplicatePolicy === "skip"}
+                  disabled={busy}
+                  onChange={() => handleDuplicatePolicySelect("skip")}
+                />
+                <span>{t("panels.downloadDestination.existingCompleteSkip")}</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
+                <input
+                  type="radio"
+                  name="download-duplicate-policy"
+                  value="overwrite"
+                  className={RADIO_INPUT_CLASS}
+                  checked={resolvedDuplicatePolicy === "overwrite"}
+                  disabled={busy}
+                  onChange={() => handleDuplicatePolicySelect("overwrite")}
+                />
+                <span>{t("panels.downloadDestination.existingDuplicateOverwrite")}</span>
+              </label>
+            </div>
+          </div>
+        )}
+
+        {corruptedOrIncomplete.length > 0 && (
+          <div
+            data-testid="download-corrupted-precheck"
+            className="mt-3 space-y-2 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
+          >
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-amber-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.corruptedPrecheckTitle", {
+                  count: corruptedOrIncomplete.length,
+                })}
+              </span>
+            </div>
+            <div className="text-sp-text-muted">
+              {t("panels.downloadDestination.corruptedPrecheckNote")}
+            </div>
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
+              {corruptedOrIncomplete.map((prob) => (
+                <div key={`${prob.scene_id}:${prob.path}:${prob.reason_code}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={prob.path}>
+                    {truncateMiddle(prob.file_name || prob.scene_id, 22, 16)}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2 font-sans">
+                    <span className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-sp-danger-text">
+                      {t(`panels.downloadDestination.problemReason.${prob.reason_code}` as MessageKey)}
+                    </span>
+                    <span className="font-mono tabular-nums text-sp-text-muted">
+                      {formatByteSize(prob.actual_bytes)}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
         )}
 
         {state.status === "submitting" && preparationRequestId && (

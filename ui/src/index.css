@@ -87,6 +87,8 @@
   --sp-duration-fast: 150ms;
   --sp-duration-base: 200ms;
   --sp-duration-slow: 260ms;
+  --sp-dur-fast: var(--sp-duration-fast);
+  --sp-dur-base: var(--sp-duration-base);
 
   /* 语义实体芯片与上下文信息色彩令牌 (Semantic Entity Chip & Context Telemetry Tokens) */
   --sp-token-skill-bg: #f5f3ff;
@@ -479,7 +481,7 @@
 }
 
 :lang(ja) {
-  --font-sans: "Yu Gothic UI", "Meiryo UI", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Hiragino Sans", "Yu Gothic UI", "Meiryo UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
 }
 
 @theme inline {
@@ -998,6 +1000,57 @@ select optgroup {
   display: none;
 }
 
+/* 共享纵向滚动条槽位预留，避免内容跨屏时水平跳动 10px */
+.sp-scroll-gutter {
+  scrollbar-gutter: stable;
+}
+
+/* 共享折叠容器：grid-template-rows 0fr -> 1fr 平滑过渡 */
+.sp-collapsible-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--sp-dur-base, 200ms) var(--sp-ease, cubic-bezier(0.2, 0, 0, 1)),
+    opacity var(--sp-dur-fast, 150ms) var(--sp-ease, cubic-bezier(0.2, 0, 0, 1));
+  opacity: 0;
+}
+
+.sp-collapsible-panel[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.sp-collapsible-panel[data-duration="fast"] {
+  transition-duration: var(--sp-dur-fast, 150ms);
+}
+
+.sp-collapsible-panel-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* 粗体字宽预留工具类：防止选中态 font-weight: 600 推挤相邻控件 */
+.eo-bold-reserve {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+}
+
+.eo-bold-reserve > * {
+  grid-area: 1 / 1;
+}
+
+.eo-bold-reserve::after {
+  content: attr(data-label);
+  grid-area: 1 / 1;
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  user-select: none;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
 /* Keep Leaflet tiles under the app chrome and rounded inside their card. */
 .leaflet-container {
   font: inherit;
@@ -1262,12 +1315,40 @@ select optgroup {
   border: 1px solid transparent;
 }
 
+.eo-segmented-pill[data-label] {
+  flex-direction: column;
+}
+
+.eo-segmented-pill[data-label]::after {
+  content: attr(data-label);
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  user-select: none;
+  pointer-events: none;
+}
+
 .eo-segmented-pill:hover:not([data-active="true"]):not(:disabled) {
   color: var(--sp-text);
   background: rgba(0, 0, 0, 0.04);
 }
 
-.dark .eo-segmented-pill:hover:not([data-active="true"]):not(:disabled) {
+.dark .eo-segmented-pill[data-label] {
+  flex-direction: column;
+}
+
+.eo-segmented-pill[data-label]::after {
+  content: attr(data-label);
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  user-select: none;
+  pointer-events: none;
+}
+
+.eo-segmented-pill:hover:not([data-active="true"]):not(:disabled) {
   color: var(--sp-text);
   background: rgba(255, 255, 255, 0.05);
 }
@@ -1443,6 +1524,17 @@ select optgroup {
   transition: background-color 140ms var(--sp-ease-out-expo), border-color 140ms var(--sp-ease-out-expo), color 140ms var(--sp-ease-out-expo);
   cursor: pointer;
   user-select: none;
+}
+
+.eo-settings-channel-pill[data-label]::after {
+  content: attr(data-label);
+  font-weight: 600;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  user-select: none;
+  pointer-events: none;
 }
 
 .eo-settings-channel-pill:hover {
@@ -3039,6 +3131,7 @@ select optgroup {
   .sp-top-toast-enter,
   .sp-progress-notif-enter,
   .sp-progress-notif-exit,
+  .sp-collapsible-panel,
   .sp-optimistic-shake,
   .sp-stream-caret,
   .sp-ai-char-wave,
@@ -3123,6 +3216,10 @@ select optgroup {
   .cds-split-pill-horizontal {
     transition: none !important;
     transform: translate(-50%, -50%) !important;
+  }
+
+  .sp-collapsible-panel {
+    transition: none !important;
   }
 }
 

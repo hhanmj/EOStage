@@ -997,7 +997,7 @@ export function DesktopDownloadDrawer({
         </div>
 
         {/* 内容区：列表视图 vs 详情二级视图 */}
-        <div className="flex-1 overflow-y-auto px-6 py-5">
+        <div className="flex-1 overflow-y-auto sp-scroll-gutter px-6 py-5">
           <div className="max-w-5xl w-full mx-auto space-y-6">
           {selectedTaskDetail && !allTasks.some((task) => task.task_id === selectedTaskDetail.task_id) ? (
             <div role="status" className="space-y-3 text-sm text-sp-text-secondary">
@@ -1715,10 +1715,10 @@ export function TaskCard({
 
       {/* Concentric Beard：左侧吞吐速度与大小，右侧操作按钮组 */}
       <div className="eo-settings-card-beard flex-wrap gap-2">
-        <div className="flex items-center gap-3 text-xs text-sp-text-muted font-mono">
+        <div className="flex items-center gap-3 text-xs text-sp-text-muted font-mono tabular-nums">
           <span>{taskCardSizeLine(task, formatBytes)}</span>
           <span>·</span>
-          <span>
+          <span className="inline-block min-w-[9ch] tabular-nums">
             {task.status === "running"
               ? (task.speed_formatted ? task.speed_formatted : t("downloads.task.transferring"))
               : task.status === "paused"
@@ -1736,7 +1736,7 @@ export function TaskCard({
           {task.status === "running" && eta.kind !== "hidden" && (
             <>
               <span>·</span>
-              <span data-testid="task-card-eta">{eta.textZh}</span>
+              <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">{eta.textZh}</span>
             </>
           )}
         </div>

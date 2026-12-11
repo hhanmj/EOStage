@@ -13,6 +13,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Brain, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import type { AgentStepDetailMode } from "@/lib/performanceAndUsagePrefs";
 import { EO_MONOCHROME_ICON_CLASS } from "./agentToolSemantics";
 
@@ -83,7 +84,10 @@ export function renderWidthLockedTimerText(text: string): React.ReactNode {
           key={idx}
           data-timer-digits=""
           className="inline-block font-mono tabular-nums text-center whitespace-nowrap align-baseline"
-          style={{ width: `calc(${part.length}ch + 1px)` }}
+          style={{
+            minWidth: part.includes(".") ? "4.5ch" : undefined,
+            width: `calc(${part.length}ch + 1px)`,
+          }}
         >
           {part}
         </span>
@@ -318,14 +322,14 @@ export function AgentThinkingCard({
             <span className="tabular-nums">{renderWidthLockedTimerText(inlineLabel)}</span>
           </div>
         )}
-        {expanded && canToggleBody && (
+        <CollapsiblePanel open={expanded && canToggleBody}>
           <div
             data-testid="agent-thinking-body"
             className="ml-2 border-l-[1.5px] border-sp-line pl-3.5 py-1 max-h-56 overflow-y-auto text-xs leading-[1.65] text-sp-text-secondary whitespace-pre-wrap break-words select-text"
           >
             {trimmedText}
           </div>
-        )}
+        </CollapsiblePanel>
       </div>
     );
   }
@@ -413,14 +417,14 @@ export function AgentThinkingCard({
         )}
       </div>
 
-      {expanded && trimmedText.length > 0 && (
+      <CollapsiblePanel open={expanded && trimmedText.length > 0}>
         <div
           data-testid="agent-thinking-body"
           className="ml-2.5 border-l-[1.5px] border-sp-line pl-3.5 py-1 max-h-56 overflow-y-auto text-xs leading-[1.65] text-sp-text-secondary whitespace-pre-wrap break-words select-text"
         >
           {trimmedText}
         </div>
-      )}
+      </CollapsiblePanel>
     </div>
   );
 }
