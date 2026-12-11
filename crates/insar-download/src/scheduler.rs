@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use insar_core::{
     DownloadFailure, DownloadItemProgress, DownloadItemResult, DownloadOutcome, FrozenTaskSnapshot,
-    NisarSubsetPlanV2, SnapshotItem, StoreTaskCommand, StoreUpdateTaskRequest, TaskRuntimeSnapshot,
-    TaskStateCommandKind,
+    NisarSubsetPlanV2, SnapshotItem, StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus,
+    TaskRuntimeSnapshot, TaskStateCommandKind,
 };
 use insar_store::{
     parse_nisar_subset_plan_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
@@ -297,6 +297,78 @@ impl UnrecordedFinishBackoff {
 
     fn holds(&self, key: &(String, String), now: Instant) -> bool {
         self.blocked.contains(key) || self.waits.get(key).is_some_and(|(until, _)| now < *until)
+    }
+}
+
+/// Item 49: appended once to a failure that settles after its one
+/// end-of-batch tail retry was already spent, so the diagnostic records the
+/// automatic retry honestly instead of looking like a first failure.
+const TAIL_RETRY_EXHAUSTED_MARKER: &str = "；已尝试过 1 次批次末尾自动重试";
+
+/// Item 49: the one end-of-batch tail retry an item owns after it exhausted
+/// its in-place retries with an isolated remote-server hiccup
+/// (`timeout` / `stream_interrupted`). Coordinator-lifetime bookkeeping: a
+/// restart loses the deferral, and the re-enqueued item is claimed by the
+/// ordinary queue path (an immediate retry, which is safe — the cap only
+/// binds within one coordinator lifetime, and no restart happens on its
+/// own).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TailRetryEntry {
+    /// The item sits re-enqueued in `queued_item_ids` waiting for the batch
+    /// tail; the scheduler holds it out of ordinary claims until every
+    /// healthy sibling has finished.
+    pending: bool,
+    /// The one tail retry has been claimed/dispatched. A later transient
+    /// failure settles through the existing network-pause / failed path
+    /// instead of deferring again — never an infinite loop.
+    used: bool,
+}
+
+#[derive(Default)]
+struct TailRetryBookkeeping {
+    entries: HashMap<(String, String), TailRetryEntry>,
+}
+
+impl TailRetryBookkeeping {
+    fn is_pending(&self, key: &(String, String)) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.pending && !entry.used)
+    }
+
+    fn is_used(&self, key: &(String, String)) -> bool {
+        self.entries.get(key).is_some_and(|entry| entry.used)
+    }
+
+    fn defer(&mut self, key: (String, String)) {
+        self.entries.insert(
+            key,
+            TailRetryEntry {
+                pending: true,
+                used: false,
+            },
+        );
+    }
+
+    fn mark_used(&mut self, key: &(String, String)) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.used = true;
+        }
+    }
+
+    /// A settled (terminal) item no longer owns a tail-retry entry.
+    fn remove_if_terminal(&mut self, store: &TaskStore, result: &DownloadItemResult) {
+        let key = (result.task_id.clone(), result.item_id.clone());
+        let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+            return;
+        };
+        let terminal = runtime.completed_item_ids.contains(&result.item_id)
+            || runtime.failed_item_ids.contains(&result.item_id)
+            || runtime.skipped_item_ids.contains(&result.item_id)
+            || runtime.cancelled_item_ids.contains(&result.item_id);
+        if terminal {
+            self.entries.remove(&key);
+        }
     }
 }
 
@@ -2020,6 +2092,10 @@ fn coordinate(
     let mut checkpoints = TransferCheckpointTracker::default();
     let mut transfer_samples = HashMap::new();
     let mut finish_backoff = UnrecordedFinishBackoff::default();
+    // Item 49: end-of-batch tail-retry deferral bookkeeping (one automatic
+    // tail retry per item that exhausted in-place retries with an isolated
+    // remote hiccup).
+    let mut tail_retries = TailRetryBookkeeping::default();
     let mut pending_cancelled: HashMap<(String, String), PendingCancelledFinish> = HashMap::new();
     restore_pending_cancelled_finishes(&store, &mut pending_cancelled, &mut finish_backoff);
     let mut orbit_gate = OrbitRecheckGate::default();
@@ -2276,7 +2352,7 @@ fn coordinate(
                 let _ = response.send(result);
                 false
             }
-            Ok(Message::Finished(result)) => {
+            Ok(Message::Finished(mut result)) => {
                 let finished_worker = running
                     .remove(&(result.task_id.clone(), result.item_id.clone()))
                     .map(|worker| {
@@ -2369,36 +2445,69 @@ fn coordinate(
                             }
                             runtime
                         } else {
-                            // Keep the transient item Active under a task hold.
-                            // It resumes from .part without becoming terminal.
-                            let mut network_paused = false;
-                            if let Some(cause) = transient_network_pause_cause(&result) {
-                                let existing = store
-                                    .load_network_paused_tasks()
-                                    .ok()
-                                    .and_then(|mut tasks| tasks.remove(&result.task_id));
-                                if existing.is_some() {
-                                    network_paused = store
-                                        .append_network_pause_item(&result.task_id, &result.item_id)
-                                        .is_ok();
-                                } else if let Ok(Some(runtime)) =
-                                    store.load_scheduler_control_runtime(&result.task_id)
-                                {
-                                    if !runtime.task_paused {
-                                        let request = StoreUpdateTaskRequest {
-                                            task_id: result.task_id.clone(),
-                                            expected_revision: runtime.revision,
-                                            command: StoreTaskCommand {
-                                                kind: TaskStateCommandKind::PauseTask,
-                                                item_ids: vec![],
-                                            },
-                                            event_id: event_id(
+                            // Item 49: an isolated remote hiccup (timeout /
+                            // stream_interrupted) whose item still owns its
+                            // one end-of-batch tail retry is deferred to the
+                            // batch tail — healthy siblings keep flowing and
+                            // the item's .part checkpoint survives — instead
+                            // of pausing the whole task mid-batch.
+                            let tail_deferred =
+                                defer_tail_retry_for_hiccup(&mut store, &result, &mut tail_retries);
+                            let key = (result.task_id.clone(), result.item_id.clone());
+                            let mut tail_retry_settle_marked = false;
+                            if tail_deferred.is_none()
+                                && tail_retries.is_used(&key)
+                                && result.failure.as_ref().is_some_and(|failure| {
+                                    !failure.reason_zh.contains(TAIL_RETRY_EXHAUSTED_MARKER)
+                                })
+                            {
+                                // Truthful settle metadata: this item already
+                                // spent its one automatic tail retry.
+                                if let Some(failure) = result.failure.as_mut() {
+                                    failure.reason_zh.push_str(TAIL_RETRY_EXHAUSTED_MARKER);
+                                }
+                                tail_retry_settle_marked = true;
+                            }
+                            if let Some(requeued) = tail_deferred {
+                                // The failure was recorded inside the deferral;
+                                // the re-enqueued runtime re-enters scheduling
+                                // so healthy siblings keep flowing.
+                                finish_backoff.observe(key, true, Instant::now());
+                                Some(requeued)
+                            } else {
+                                // Keep the transient item Active under a task hold.
+                                // It resumes from .part without becoming terminal.
+                                let mut network_paused = false;
+                                if let Some(cause) = transient_network_pause_cause(&result) {
+                                    let existing = store
+                                        .load_network_paused_tasks()
+                                        .ok()
+                                        .and_then(|mut tasks| tasks.remove(&result.task_id));
+                                    if existing.is_some() {
+                                        network_paused = store
+                                            .append_network_pause_item(
                                                 &result.task_id,
-                                                &format!("network-pause-{}", result.item_id),
-                                            ),
-                                            occurred_at: result.finished_at.clone(),
-                                        };
-                                        let fingerprint = control
+                                                &result.item_id,
+                                            )
+                                            .is_ok();
+                                    } else if let Ok(Some(runtime)) =
+                                        store.load_scheduler_control_runtime(&result.task_id)
+                                    {
+                                        if !runtime.task_paused {
+                                            let request = StoreUpdateTaskRequest {
+                                                task_id: result.task_id.clone(),
+                                                expected_revision: runtime.revision,
+                                                command: StoreTaskCommand {
+                                                    kind: TaskStateCommandKind::PauseTask,
+                                                    item_ids: vec![],
+                                                },
+                                                event_id: event_id(
+                                                    &result.task_id,
+                                                    &format!("network-pause-{}", result.item_id),
+                                                ),
+                                                occurred_at: result.finished_at.clone(),
+                                            };
+                                            let fingerprint = control
                                             .network_policy
                                             .read()
                                             .unwrap_or_else(|e| e.into_inner())
@@ -2407,45 +2516,48 @@ fn coordinate(
                                                 || insar_provider::network_proxy::ProxyFingerprint::for_policy(insar_core::ProxyPolicy::System).token(),
                                                 |current| insar_provider::network_proxy::ProxyFingerprint::for_policy(current.policy).token(),
                                             );
-                                        if store
-                                            .pause_task_for_network(
-                                                &request,
-                                                cause,
-                                                &result.item_id,
-                                                &runtime.active_item_ids,
-                                                fingerprint,
-                                            )
-                                            .is_ok()
-                                        {
-                                            network_paused = true;
-                                            network_watch_active = true;
-                                            let _ = reconcile_live_controls(&store, &mut running);
+                                            if store
+                                                .pause_task_for_network(
+                                                    &request,
+                                                    cause,
+                                                    &result.item_id,
+                                                    &runtime.active_item_ids,
+                                                    fingerprint,
+                                                )
+                                                .is_ok()
+                                            {
+                                                network_paused = true;
+                                                network_watch_active = true;
+                                                let _ =
+                                                    reconcile_live_controls(&store, &mut running);
+                                            }
                                         }
                                     }
                                 }
+                                if !network_paused || tail_retry_settle_marked {
+                                    persist_result(&mut store, &result);
+                                }
+                                let runtime = if network_paused {
+                                    store
+                                        .load_scheduler_control_runtime(&result.task_id)
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    finish_runtime(&mut store, &result)
+                                };
+                                if result.outcome != DownloadOutcome::Interrupted {
+                                    let recorded = runtime.is_some()
+                                        || !finished_item_still_active(&store, &result);
+                                    finish_backoff.observe(
+                                        (result.task_id.clone(), result.item_id.clone()),
+                                        recorded,
+                                        Instant::now(),
+                                    );
+                                }
+                                runtime
                             }
-                            if !network_paused {
-                                persist_result(&mut store, &result);
-                            }
-                            let runtime = if network_paused {
-                                store
-                                    .load_scheduler_control_runtime(&result.task_id)
-                                    .ok()
-                                    .flatten()
-                            } else {
-                                finish_runtime(&mut store, &result)
-                            };
-                            if result.outcome != DownloadOutcome::Interrupted {
-                                let recorded = runtime.is_some()
-                                    || !finished_item_still_active(&store, &result);
-                                finish_backoff.observe(
-                                    (result.task_id.clone(), result.item_id.clone()),
-                                    recorded,
-                                    Instant::now(),
-                                );
-                            }
-                            runtime
                         };
+                        tail_retries.remove_if_terminal(&store, &result);
                         if let Some(updated_runtime) = updated_runtime {
                             if let Some(updated_task) = stored_task_for_updated_runtime(
                                 &store,
@@ -2465,6 +2577,7 @@ fn coordinate(
                                     &mut disk,
                                     &orbit_gate,
                                     orbit_clock.now_utc_seconds(),
+                                    &mut tail_retries,
                                 );
                                 true
                             } else {
@@ -2604,6 +2717,7 @@ fn coordinate(
                     &mut disk,
                     &orbit_gate,
                     orbit_clock.now_utc_seconds(),
+                    &mut tail_retries,
                 );
             }
         }
@@ -2921,6 +3035,47 @@ fn persist_result_and_orbit_recheck(
 /// Apply one runtime command against the revision just read, retrying once
 /// on a lost revision race (a concurrent pause or cancellation wins and is
 /// respected). Returns the runtime after the applied command.
+fn apply_runtime_command_with_retry(
+    store: &mut TaskStore,
+    task_id: &str,
+    item_id: &str,
+    runtime: &TaskRuntimeSnapshot,
+    kind: TaskStateCommandKind,
+    label: &str,
+    occurred_at: &str,
+) -> Option<TaskRuntimeSnapshot> {
+    let mut request = StoreUpdateTaskRequest {
+        task_id: task_id.to_owned(),
+        expected_revision: runtime.revision,
+        command: StoreTaskCommand {
+            kind,
+            item_ids: vec![item_id.to_owned()],
+        },
+        event_id: event_id(task_id, &format!("{item_id}:{label}")),
+        occurred_at: occurred_at.to_owned(),
+    };
+    let mut attempts = 0;
+    loop {
+        match store.update_task(&request) {
+            Ok(_) => {
+                return store.load_scheduler_control_runtime(task_id).ok().flatten();
+            }
+            Err(StoreError::RevisionConflict) if attempts == 0 => {
+                // A concurrent transition advanced the revision; re-read and
+                // retry once so the Store applies the current state.
+                attempts += 1;
+                let runtime = store
+                    .load_scheduler_control_runtime(task_id)
+                    .ok()
+                    .flatten()?;
+                request.expected_revision = runtime.revision;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Orbit scheduled-fetch S3 (§3.4) wrapper over the shared retry applier.
 fn apply_command_with_revision(
     store: &mut TaskStore,
     runtime: &TaskRuntimeSnapshot,
@@ -2929,38 +3084,90 @@ fn apply_command_with_revision(
     label: &str,
     occurred_at: &str,
 ) -> Option<TaskRuntimeSnapshot> {
-    let mut request = StoreUpdateTaskRequest {
-        task_id: recheck.task_id.clone(),
-        expected_revision: runtime.revision,
-        command: StoreTaskCommand {
-            kind,
-            item_ids: vec![recheck.item_id.clone()],
-        },
-        event_id: event_id(&recheck.task_id, &format!("{}:{label}", recheck.item_id)),
-        occurred_at: occurred_at.to_owned(),
-    };
-    let mut attempts = 0;
-    loop {
-        match store.update_task(&request) {
-            Ok(_) => {
-                return store
-                    .load_scheduler_control_runtime(&recheck.task_id)
-                    .ok()
-                    .flatten();
-            }
-            Err(StoreError::RevisionConflict) if attempts == 0 => {
-                // A concurrent transition advanced the revision; re-read and
-                // retry once so the Store applies the current state.
-                attempts += 1;
-                let runtime = store
-                    .load_scheduler_control_runtime(&recheck.task_id)
-                    .ok()
-                    .flatten()?;
-                request.expected_revision = runtime.revision;
-            }
-            Err(_) => return None,
-        }
+    apply_runtime_command_with_retry(
+        store,
+        &recheck.task_id,
+        &recheck.item_id,
+        runtime,
+        kind,
+        label,
+        occurred_at,
+    )
+}
+
+/// Item 49: re-enqueue an item that just exhausted its in-place retries with
+/// an isolated remote hiccup, so its ONE end-of-batch tail retry runs after
+/// every healthy sibling has finished instead of pausing the whole task
+/// mid-batch. The failure is recorded truthfully first, then the same
+/// Active → Failed → Queued pair a user-facing retry uses requeues the item
+/// (the `.part` checkpoint survives: the item never becomes terminal until
+/// its tail retry settles). Returns false when the requeue cannot apply
+/// (concurrent pause/cancel/terminal race); the caller then keeps the
+/// existing network-pause / failed path.
+fn requeue_for_tail_retry(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+) -> Option<TaskRuntimeSnapshot> {
+    persist_result(store, result);
+    let runtime = store
+        .load_scheduler_control_runtime(&result.task_id)
+        .ok()
+        .flatten()?;
+    let failed = apply_runtime_command_with_retry(
+        store,
+        &result.task_id,
+        &result.item_id,
+        &runtime,
+        TaskStateCommandKind::MarkFailed,
+        "tail-retry-failed",
+        &result.finished_at,
+    )?;
+    apply_runtime_command_with_retry(
+        store,
+        &result.task_id,
+        &result.item_id,
+        &failed,
+        TaskStateCommandKind::RetryItems,
+        "tail-retry-requeue",
+        &result.finished_at,
+    )
+}
+
+/// Item 49 deferral decision for one finished item: defer it for its single
+/// end-of-batch tail retry when the failure is an isolated remote hiccup
+/// (`timeout` / `stream_interrupted`), the item has not spent its tail
+/// retry yet, and no user pause/cancel/terminal transition is in force.
+/// Returns the re-enqueued runtime on deferral, None otherwise (the caller
+/// keeps the existing PR #45 network-pause / failed path).
+fn defer_tail_retry_for_hiccup(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+    tail_retries: &mut TailRetryBookkeeping,
+) -> Option<TaskRuntimeSnapshot> {
+    isolated_remote_hiccup_cause(result)?;
+    let key = (result.task_id.clone(), result.item_id.clone());
+    if tail_retries.is_used(&key) {
+        return None;
     }
+    let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+        return None;
+    };
+    // A user pause/cancel (task level or terminal task) always wins: never
+    // auto-defer under an explicit user hold.
+    if runtime.task_paused
+        || runtime.paused_item_ids.contains(&result.item_id)
+        || matches!(
+            runtime.status,
+            TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+                | TaskLifecycleStatus::Completed
+        )
+    {
+        return None;
+    }
+    let requeued = requeue_for_tail_retry(store, result)?;
+    tail_retries.defer(key);
+    Some(requeued)
 }
 
 /// Waiting rows whose item is no longer in the schedulable, queued state are
@@ -3157,6 +3364,7 @@ fn schedule(
     disk: &mut CoordinatorDiskGuard,
     orbit_gate: &OrbitRecheckGate,
     orbit_now: u64,
+    tail_retries: &mut TailRetryBookkeeping,
 ) {
     if reconcile_live_controls(store, running).is_err() {
         return;
@@ -3184,6 +3392,7 @@ fn schedule(
             disk,
             orbit_gate,
             orbit_now,
+            tail_retries,
         );
     }
 }
@@ -3256,6 +3465,7 @@ fn schedule_stored_task(
     disk: &mut CoordinatorDiskGuard,
     orbit_gate: &OrbitRecheckGate,
     orbit_now: u64,
+    tail_retries: &mut TailRetryBookkeeping,
 ) {
     let runtime = stored_task.runtime;
     let task = stored_task.snapshot;
@@ -3353,6 +3563,12 @@ fn schedule_stored_task(
             updated_at: timestamp_now(),
         });
     }
+    // Item 49: while healthy sibling work remains, a deferred tail-retry
+    // item stays out of the ordinary claims (it waits for the batch tail).
+    // Once every non-deferred sibling has finished, the deferred items are
+    // claimed for their strictly-once tail retry — just before the task
+    // would otherwise settle.
+    let sibling_work_remains = tail_sibling_work_remains(&runtime, &task.task_id, tail_retries);
     let claims: Vec<String> = claimable
         .into_iter()
         .filter(|item_id| {
@@ -3365,6 +3581,10 @@ fn schedule_stored_task(
         // it occupies no capacity slot, triggers no ActivateItems and no
         // local scan, and cannot delay another task's items.
         .filter(|item_id| !orbit_gate.holds(&task.task_id, item_id, orbit_now))
+        .filter(|item_id| {
+            !tail_retries.is_pending(&(task.task_id.clone(), item_id.clone()))
+                || !sibling_work_remains
+        })
         .take(capacity)
         .collect();
     if claims.is_empty() {
@@ -3385,6 +3605,11 @@ fn schedule_stored_task(
     };
     for item_id in claims {
         let key = (task.task_id.clone(), item_id.clone());
+        // Item 49: a claimed tail-retry item has now spent its one automatic
+        // retry; a later transient failure settles instead of deferring again.
+        if tail_retries.is_pending(&key) {
+            tail_retries.mark_used(&key);
+        }
         if let Some(worker) = running.get(&key) {
             worker.control.set_paused(false);
         } else {
@@ -3417,6 +3642,25 @@ fn would_open_item(
     unstarted_active || (free_slot && !runtime.queued_item_ids.is_empty())
 }
 
+/// Item 49: whether this task still has healthy sibling work ahead of the
+/// deferred tail-retry items — any non-deferred queued item or any active
+/// item (running workers are spawned by this same pass). User-paused
+/// siblings are deliberately not counted: they are user-owned and can never
+/// "finish" on their own, so they must not hold the batch tail hostage.
+fn tail_sibling_work_remains(
+    runtime: &TaskRuntimeSnapshot,
+    task_id: &str,
+    tail_retries: &TailRetryBookkeeping,
+) -> bool {
+    if !runtime.active_item_ids.is_empty() {
+        return true;
+    }
+    runtime
+        .queued_item_ids
+        .iter()
+        .any(|item_id| !tail_retries.is_pending(&(task_id.to_owned(), item_id.clone())))
+}
+
 /// The narrow failure set eligible for proxy-triggered recovery. Retryable
 /// alone is insufficient: auth, disk and invalid-request failures must stay put.
 fn transient_network_pause_cause(result: &DownloadItemResult) -> Option<&'static str> {
@@ -3433,12 +3677,46 @@ fn transient_network_pause_cause(result: &DownloadItemResult) -> Option<&'static
     if failure.code != "DL005" {
         return None;
     }
+    network_cause_token(result).and_then(is_transient_network_pause_cause_token)
+}
+
+/// Item 49: the isolated remote-server hiccup set eligible for end-of-batch
+/// tail retry. `connect` / `dns` / `proxy` are deliberately absent: they
+/// mean the local route itself is down (a global outage, not one sick
+/// remote), which keeps PR #45's task-wide network pause intact.
+fn isolated_remote_hiccup_cause(result: &DownloadItemResult) -> Option<&'static str> {
+    if result.outcome != DownloadOutcome::Failed {
+        return None;
+    }
+    let failure = result.failure.as_ref()?;
+    if !failure.retryable || failure.code != "DL005" {
+        return None;
+    }
+    network_cause_token(result).and_then(|cause| match cause {
+        "timeout" | "stream_interrupted" => Some(cause),
+        _ => None,
+    })
+}
+
+fn network_cause_token(result: &DownloadItemResult) -> Option<&'static str> {
+    let failure = result.failure.as_ref()?;
     let marker = "network_cause=";
     let start = failure.reason_zh.find(marker)? + marker.len();
     let cause = failure.reason_zh[start..]
         .split_whitespace()
         .next()
         .unwrap_or_default();
+    match cause {
+        "connect" => Some("connect"),
+        "proxy" => Some("proxy"),
+        "dns" => Some("dns"),
+        "timeout" => Some("timeout"),
+        "stream_interrupted" => Some("stream_interrupted"),
+        _ => None,
+    }
+}
+
+fn is_transient_network_pause_cause_token(cause: &str) -> Option<&'static str> {
     match cause {
         "connect" => Some("connect"),
         "proxy" => Some("proxy"),
