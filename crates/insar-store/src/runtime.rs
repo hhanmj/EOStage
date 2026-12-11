@@ -890,6 +890,37 @@ impl TaskStore {
         self.update_scheduler_runtime_inner(request, None)
     }
 
+    /// Item 49: the one atomic scheduler deferral of an active item to the
+    /// queued state for its single end-of-batch tail retry. One IMMEDIATE
+    /// transaction re-verifies inside it that the item is still active and
+    /// no user pause is in force, then moves it Active → Queued exactly like
+    /// a user retry would — but silently: no `mark_failed` / `retry_items`
+    /// timeline events, no terminal `download_results` row for an item that
+    /// is still queued and retryable, and `download_progress` untouched so
+    /// a resumed transfer never restarts from 0 B. A concurrent pause or
+    /// cancellation wins: the deferral is refused, not forced.
+    pub fn defer_scheduler_item_for_tail_retry(
+        &mut self,
+        task_id: &str,
+        item_id: &str,
+        occurred_at: &str,
+    ) -> Result<TaskRuntimeSnapshot, StoreError> {
+        if task_id.trim().is_empty() || item_id.trim().is_empty() {
+            return Err(StoreError::invalid(
+                "tail retry deferral needs a task and an item",
+            ));
+        }
+        if occurred_at.trim().is_empty() {
+            return Err(StoreError::invalid("event timestamp is required"));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let runtime = defer_tail_retry_in_transaction(&transaction, task_id, item_id, occurred_at)?;
+        transaction.commit()?;
+        Ok(runtime)
+    }
+
     /// Finish a pre-I/O migration rejection as a terminal, visible local failure.
     ///
     /// In one IMMEDIATE transaction the exact download result/progress rows the
@@ -1096,6 +1127,84 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
         ],
     )?;
     Ok(runtime)
+}
+
+/// Item 49: the transaction body of `defer_scheduler_item_for_tail_retry`.
+/// Mirrors `update_scheduler_runtime_in_transaction`'s state reduction without
+/// writing any task event and without touching download rows: the deferral is
+/// engine-internal bookkeeping, not a user-visible transition.
+fn defer_tail_retry_in_transaction(
+    transaction: &Transaction<'_>,
+    task_id: &str,
+    item_id: &str,
+    occurred_at: &str,
+) -> Result<TaskRuntimeSnapshot, StoreError> {
+    reject_closed_task(transaction, task_id)?;
+    let mut runtime =
+        load_runtime_snapshot_connection(transaction, task_id)?.ok_or(StoreError::NotFound)?;
+    if runtime.task_id != task_id {
+        return Err(StoreError::invalid("runtime task ID differs"));
+    }
+    if !runtime
+        .active_item_ids
+        .iter()
+        .any(|candidate| candidate.as_str() == item_id)
+    {
+        return Err(StoreError::invalid(
+            "only an active item can be deferred for tail retry",
+        ));
+    }
+    // A concurrent user pause or item-level pause wins: never defer under
+    // an explicit user hold.
+    if runtime.task_paused
+        || runtime
+            .paused_item_ids
+            .iter()
+            .any(|candidate| candidate.as_str() == item_id)
+    {
+        return Err(StoreError::invalid(
+            "a user pause blocks tail retry deferral",
+        ));
+    }
+    // Active → Queued directly: the item keeps its .part checkpoint and its
+    // place in the queue; no terminal state and no user-visible command is
+    // involved (RetryItems would require a failed/cancelled item).
+    runtime
+        .active_item_ids
+        .retain(|candidate| candidate.as_str() != item_id);
+    runtime.queued_item_ids.push(item_id.to_owned());
+    runtime.validate().map_err(StoreError::invalid)?;
+    let revision = request_revision_safe(runtime.revision)?;
+    runtime.revision = revision;
+    runtime.updated_at = occurred_at.to_owned();
+    runtime.status = lifecycle_status(&runtime);
+    runtime.validate().map_err(StoreError::invalid)?;
+
+    let revision_sql = sqlite_integer(revision, "task revision")?;
+    let expected_sql = sqlite_integer(revision - 1, "expected task revision")?;
+    let runtime_json = serde_json::to_string(&runtime).map_err(StoreError::Corrupt)?;
+    let changed = transaction.execute(
+        "UPDATE task_runtime SET status = ?1, revision = ?2, updated_at = ?3, state_json = ?4 \
+         WHERE task_id = ?5 AND revision = ?6",
+        params![
+            lifecycle_status_name(&runtime.status),
+            revision_sql,
+            runtime.updated_at,
+            runtime_json,
+            runtime.task_id,
+            expected_sql
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict);
+    }
+    Ok(runtime)
+}
+
+fn request_revision_safe(revision: u64) -> Result<u64, StoreError> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| StoreError::invalid("task revision overflow"))
 }
 
 impl TaskStore {

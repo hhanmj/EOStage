@@ -305,23 +305,32 @@ impl UnrecordedFinishBackoff {
 /// automatic retry honestly instead of looking like a first failure.
 const TAIL_RETRY_EXHAUSTED_MARKER: &str = "；已尝试过 1 次批次末尾自动重试";
 
-/// Item 49: the one end-of-batch tail retry an item owns after it exhausted
-/// its in-place retries with an isolated remote-server hiccup
-/// (`timeout` / `stream_interrupted`). Coordinator-lifetime bookkeeping: a
-/// restart loses the deferral, and the re-enqueued item is claimed by the
-/// ordinary queue path (an immediate retry, which is safe — the cap only
-/// binds within one coordinator lifetime, and no restart happens on its
-/// own).
+/// Item 49: the lifecycle of the one end-of-batch tail retry an item owns
+/// after it exhausted its in-place retries with an isolated remote-server
+/// hiccup (`timeout` / `stream_interrupted`).
+/// - `Pending`: re-enqueued and held out of ordinary claims until every
+///   healthy sibling has finished;
+/// - `Dispatched`: claimed for its one tail retry and in flight;
+/// - `Exhausted`: the one tail retry was spent and failed; the item is
+///   never claimed again and settles terminally at the batch tail.
+///
+/// Coordinator-lifetime bookkeeping: a restart loses the deferral, and the
+/// re-enqueued item is claimed by the ordinary queue path (an immediate
+/// retry, which is safe — the cap only binds within one coordinator
+/// lifetime, and no restart happens on its own).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TailRetryState {
+    #[default]
+    Pending,
+    Dispatched,
+    Exhausted,
+}
+
 struct TailRetryEntry {
-    /// The item sits re-enqueued in `queued_item_ids` waiting for the batch
-    /// tail; the scheduler holds it out of ordinary claims until every
-    /// healthy sibling has finished.
-    pending: bool,
-    /// The one tail retry has been claimed/dispatched. A later transient
-    /// failure settles through the existing network-pause / failed path
-    /// instead of deferring again — never an infinite loop.
-    used: bool,
+    state: TailRetryState,
+    /// The failed result of the spent tail retry (marker stamped), persisted
+    /// when the item settles terminally at the batch tail.
+    settle_result: Option<DownloadItemResult>,
 }
 
 #[derive(Default)]
@@ -330,30 +339,64 @@ struct TailRetryBookkeeping {
 }
 
 impl TailRetryBookkeeping {
-    fn is_pending(&self, key: &(String, String)) -> bool {
-        self.entries
-            .get(key)
-            .is_some_and(|entry| entry.pending && !entry.used)
+    fn state_of(&self, key: &(String, String)) -> Option<TailRetryState> {
+        self.entries.get(key).map(|entry| entry.state)
     }
 
-    fn is_used(&self, key: &(String, String)) -> bool {
-        self.entries.get(key).is_some_and(|entry| entry.used)
+    fn is_pending(&self, key: &(String, String)) -> bool {
+        self.state_of(key) == Some(TailRetryState::Pending)
+    }
+
+    fn is_dispatched(&self, key: &(String, String)) -> bool {
+        self.state_of(key) == Some(TailRetryState::Dispatched)
+    }
+
+    fn is_exhausted(&self, key: &(String, String)) -> bool {
+        self.state_of(key) == Some(TailRetryState::Exhausted)
     }
 
     fn defer(&mut self, key: (String, String)) {
         self.entries.insert(
             key,
             TailRetryEntry {
-                pending: true,
-                used: false,
+                state: TailRetryState::Pending,
+                settle_result: None,
             },
         );
     }
 
-    fn mark_used(&mut self, key: &(String, String)) {
+    fn mark_dispatched(&mut self, key: &(String, String)) {
         if let Some(entry) = self.entries.get_mut(key) {
-            entry.used = true;
+            entry.state = TailRetryState::Dispatched;
         }
+    }
+
+    /// A cooperative pause (user or disk-low) during an in-flight tail retry
+    /// never burns the retry: the entry reverts to pending and the item is
+    /// claimed again after the pause is lifted.
+    fn revert_to_pending(&mut self, key: &(String, String)) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.state = TailRetryState::Pending;
+        }
+    }
+
+    fn mark_exhausted(&mut self, key: &(String, String), result: DownloadItemResult) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.state = TailRetryState::Exhausted;
+            entry.settle_result = Some(result);
+        }
+    }
+
+    /// Take the failed result of the spent tail retry (marker stamped) for
+    /// terminal settlement at the batch tail.
+    fn take_settle_result(&mut self, key: &(String, String)) -> Option<DownloadItemResult> {
+        self.entries
+            .get_mut(key)
+            .and_then(|entry| entry.settle_result.take())
+    }
+
+    fn remove(&mut self, key: &(String, String)) {
+        self.entries.remove(key);
     }
 
     /// A settled (terminal) item no longer owns a tail-retry entry.
@@ -368,6 +411,52 @@ impl TailRetryBookkeeping {
             || runtime.cancelled_item_ids.contains(&result.item_id);
         if terminal {
             self.entries.remove(&key);
+        }
+    }
+
+    /// Drop entries whose task left the schedulable set or whose item is no
+    /// longer active/queued (terminal, or explicitly user-paused mid-retry —
+    /// which reverts to pending instead). A user `RetryTask`/`RetryItems`
+    /// always starts from clean tail-retry state: its items left the
+    /// terminal set first, so their entries are gone before the retry.
+    fn reconcile(&mut self, store: &TaskStore) {
+        let Ok(tasks) = store.load_scheduler_tasks() else {
+            return;
+        };
+        let live: HashMap<&str, &TaskRuntimeSnapshot> = tasks
+            .iter()
+            .map(|task| (task.runtime.task_id.as_str(), &task.runtime))
+            .collect();
+        let mut reverted: Vec<(String, String)> = Vec::new();
+        let keys: Vec<(String, String)> = self.entries.keys().cloned().collect();
+        for key in keys {
+            let Some(runtime) = live.get(key.0.as_str()) else {
+                self.entries.remove(&key);
+                continue;
+            };
+            if runtime.paused_item_ids.contains(&key.1)
+                && self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| entry.state == TailRetryState::Dispatched)
+            {
+                reverted.push(key);
+                continue;
+            }
+            let terminal = runtime.completed_item_ids.contains(&key.1)
+                || runtime.failed_item_ids.contains(&key.1)
+                || runtime.skipped_item_ids.contains(&key.1)
+                || runtime.cancelled_item_ids.contains(&key.1);
+            let owns_state = runtime.active_item_ids.contains(&key.1)
+                || runtime.queued_item_ids.contains(&key.1);
+            if terminal || !owns_state {
+                self.entries.remove(&key);
+            }
+        }
+        for key in reverted {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.state = TailRetryState::Pending;
+            }
         }
     }
 }
@@ -2352,7 +2441,7 @@ fn coordinate(
                 let _ = response.send(result);
                 false
             }
-            Ok(Message::Finished(mut result)) => {
+            Ok(Message::Finished(result)) => {
                 let finished_worker = running
                     .remove(&(result.task_id.clone(), result.item_id.clone()))
                     .map(|worker| {
@@ -2454,24 +2543,11 @@ fn coordinate(
                             let tail_deferred =
                                 defer_tail_retry_for_hiccup(&mut store, &result, &mut tail_retries);
                             let key = (result.task_id.clone(), result.item_id.clone());
-                            let mut tail_retry_settle_marked = false;
-                            if tail_deferred.is_none()
-                                && tail_retries.is_used(&key)
-                                && result.failure.as_ref().is_some_and(|failure| {
-                                    !failure.reason_zh.contains(TAIL_RETRY_EXHAUSTED_MARKER)
-                                })
-                            {
-                                // Truthful settle metadata: this item already
-                                // spent its one automatic tail retry.
-                                if let Some(failure) = result.failure.as_mut() {
-                                    failure.reason_zh.push_str(TAIL_RETRY_EXHAUSTED_MARKER);
-                                }
-                                tail_retry_settle_marked = true;
-                            }
                             if let Some(requeued) = tail_deferred {
-                                // The failure was recorded inside the deferral;
-                                // the re-enqueued runtime re-enters scheduling
-                                // so healthy siblings keep flowing.
+                                // The item is re-enqueued (pending) or kept
+                                // queued (exhausted); the re-enqueued runtime
+                                // re-enters scheduling so healthy siblings keep
+                                // flowing and the batch tail settles it.
                                 finish_backoff.observe(key, true, Instant::now());
                                 Some(requeued)
                             } else {
@@ -2528,13 +2604,27 @@ fn coordinate(
                                             {
                                                 network_paused = true;
                                                 network_watch_active = true;
+                                                // A failure settling into the network
+                                                // pause carries its tail-retry note
+                                                // on the pause event; persist_result
+                                                // would delete download_progress.
+                                                if result.failure.as_ref().is_some_and(|failure| {
+                                                    failure
+                                                        .reason_zh
+                                                        .contains(TAIL_RETRY_EXHAUSTED_MARKER)
+                                                }) {
+                                                    let _ = store.append_network_pause_diagnostic(
+                                                        &result.task_id,
+                                                        TAIL_RETRY_EXHAUSTED_MARKER,
+                                                    );
+                                                }
                                                 let _ =
                                                     reconcile_live_controls(&store, &mut running);
                                             }
                                         }
                                     }
                                 }
-                                if !network_paused || tail_retry_settle_marked {
+                                if !network_paused {
                                     persist_result(&mut store, &result);
                                 }
                                 let runtime = if network_paused {
@@ -3100,74 +3190,216 @@ fn apply_command_with_revision(
 /// every healthy sibling has finished instead of pausing the whole task
 /// mid-batch. The failure is recorded truthfully first, then the same
 /// Active → Failed → Queued pair a user-facing retry uses requeues the item
-/// (the `.part` checkpoint survives: the item never becomes terminal until
-/// its tail retry settles). Returns false when the requeue cannot apply
-/// (concurrent pause/cancel/terminal race); the caller then keeps the
-/// existing network-pause / failed path.
+/// Item 49: atomically re-enqueue an active item as queued for its single
+/// end-of-batch tail retry — or, for an item whose retry just failed, keep it
+/// queued awaiting terminal settlement. One Store transaction (no terminal
+/// result row, no timeline events, `download_progress` untouched); a
+/// concurrent user pause refuses the deferral instead of forcing it.
 fn requeue_for_tail_retry(
     store: &mut TaskStore,
     result: &DownloadItemResult,
 ) -> Option<TaskRuntimeSnapshot> {
-    persist_result(store, result);
-    let runtime = store
+    store
+        .defer_scheduler_item_for_tail_retry(&result.task_id, &result.item_id, &result.finished_at)
+        .ok()?;
+    store
         .load_scheduler_control_runtime(&result.task_id)
         .ok()
-        .flatten()?;
-    let failed = apply_runtime_command_with_retry(
-        store,
-        &result.task_id,
-        &result.item_id,
-        &runtime,
-        TaskStateCommandKind::MarkFailed,
-        "tail-retry-failed",
-        &result.finished_at,
-    )?;
-    apply_runtime_command_with_retry(
-        store,
-        &result.task_id,
-        &result.item_id,
-        &failed,
-        TaskStateCommandKind::RetryItems,
-        "tail-retry-requeue",
-        &result.finished_at,
-    )
+        .flatten()
 }
 
-/// Item 49 deferral decision for one finished item: defer it for its single
-/// end-of-batch tail retry when the failure is an isolated remote hiccup
-/// (`timeout` / `stream_interrupted`), the item has not spent its tail
-/// retry yet, and no user pause/cancel/terminal transition is in force.
-/// Returns the re-enqueued runtime on deferral, None otherwise (the caller
-/// keeps the existing PR #45 network-pause / failed path).
+/// Item 49 deferral decision for one finished item. Returns the re-enqueued
+/// runtime when the item is deferred for its single end-of-batch tail retry
+/// (a fresh hiccup), or kept queued for terminal settlement (a spent retry);
+/// None otherwise, and the caller keeps the existing PR #45 network-pause /
+/// failed path.
 fn defer_tail_retry_for_hiccup(
     store: &mut TaskStore,
     result: &DownloadItemResult,
     tail_retries: &mut TailRetryBookkeeping,
 ) -> Option<TaskRuntimeSnapshot> {
-    isolated_remote_hiccup_cause(result)?;
     let key = (result.task_id.clone(), result.item_id.clone());
-    if tail_retries.is_used(&key) {
-        return None;
+    match tail_retries.state_of(&key) {
+        Some(TailRetryState::Dispatched) => {
+            // This finish completes the item's one tail-retry attempt.
+            if result.outcome == DownloadOutcome::Failed {
+                // The one automatic retry is spent: stamp the honest
+                // diagnostic, move the entry to exhausted and keep the item
+                // queued. It settles terminally at the batch tail — once
+                // every sibling (including sibling tail retries) finished.
+                let mut settle_result = result.clone();
+                if let Some(failure) = settle_result.failure.as_mut() {
+                    stamp_tail_retry_exhausted(&mut failure.reason_zh);
+                }
+                tail_retries.mark_exhausted(&key, settle_result);
+                requeue_for_tail_retry(store, result)
+            } else if result.outcome == DownloadOutcome::Interrupted {
+                // A cooperative pause during the retry never burns the retry.
+                tail_retries.revert_to_pending(&key);
+                None
+            } else {
+                // The tail retry succeeded; the entry is done.
+                tail_retries.remove(&key);
+                None
+            }
+        }
+        _ => {
+            // A fresh hiccup: defer only when no user pause/cancel/terminal
+            // transition is in force.
+            isolated_remote_hiccup_cause(result)?;
+            let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+                return None;
+            };
+            if runtime.task_paused
+                || runtime
+                    .paused_item_ids
+                    .iter()
+                    .any(|item| item == &result.item_id)
+                || matches!(
+                    runtime.status,
+                    TaskLifecycleStatus::Failed
+                        | TaskLifecycleStatus::Cancelled
+                        | TaskLifecycleStatus::Completed
+                )
+            {
+                return None;
+            }
+            let requeued = requeue_for_tail_retry(store, result)?;
+            tail_retries.defer(key);
+            Some(requeued)
+        }
     }
-    let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
-        return None;
-    };
-    // A user pause/cancel (task level or terminal task) always wins: never
-    // auto-defer under an explicit user hold.
-    if runtime.task_paused
-        || runtime.paused_item_ids.contains(&result.item_id)
-        || matches!(
-            runtime.status,
-            TaskLifecycleStatus::Failed
-                | TaskLifecycleStatus::Cancelled
-                | TaskLifecycleStatus::Completed
-        )
+}
+
+/// Item 49 settle gate: any active or claimable batch work at all — including
+/// sibling tail retries still running or awaiting their one retry — must
+/// finish before an exhausted item settles.
+fn tail_batch_work_remains(
+    runtime: &TaskRuntimeSnapshot,
+    task_id: &str,
+    tail_retries: &TailRetryBookkeeping,
+    orbit_gate: &OrbitRecheckGate,
+    finish_backoff: &UnrecordedFinishBackoff,
+    orbit_now: u64,
+) -> bool {
+    if !runtime.active_item_ids.is_empty() {
+        return true;
+    }
+    runtime.queued_item_ids.iter().any(|item_id| {
+        if orbit_gate.holds(task_id, item_id, orbit_now)
+            || finish_backoff
+                .blocked
+                .contains(&(task_id.to_owned(), item_id.clone()))
+        {
+            return false;
+        }
+        match tail_retries.state_of(&(task_id.to_owned(), (*item_id).clone())) {
+            // A sibling retry still awaits its turn; ordinary queued work
+            // obviously keeps the batch open.
+            Some(TailRetryState::Pending) | None => true,
+            // An exhausted item settles at the tail; a dispatched one is
+            // active and covered above.
+            _ => false,
+        }
+    })
+}
+
+/// Item 49 claim gate: healthy sibling work ahead of the deferred tail
+/// retries. Active healthy items (an item already running ITS tail retry is
+/// not new work — claiming a sibling retry alongside it uses free slots) and
+/// ordinary queued items keep the batch open; queued items held by the orbit
+/// recheck gate or the finish backoff are not batch work; a pending tail
+/// retry is the deferred set itself and never blocks a sibling retry.
+fn tail_sibling_work_remains(
+    runtime: &TaskRuntimeSnapshot,
+    task_id: &str,
+    tail_retries: &TailRetryBookkeeping,
+    orbit_gate: &OrbitRecheckGate,
+    finish_backoff: &UnrecordedFinishBackoff,
+    orbit_now: u64,
+) -> bool {
+    if runtime
+        .active_item_ids
+        .iter()
+        .any(|item_id| !tail_retries.is_dispatched(&(task_id.to_owned(), item_id.clone())))
     {
-        return None;
+        return true;
     }
-    let requeued = requeue_for_tail_retry(store, result)?;
-    tail_retries.defer(key);
-    Some(requeued)
+    runtime.queued_item_ids.iter().any(|item_id| {
+        if orbit_gate.holds(task_id, item_id, orbit_now)
+            || finish_backoff
+                .blocked
+                .contains(&(task_id.to_owned(), item_id.clone()))
+        {
+            return false;
+        }
+        !matches!(
+            tail_retries.state_of(&(task_id.to_owned(), (*item_id).clone())),
+            Some(TailRetryState::Pending) | Some(TailRetryState::Exhausted)
+        )
+    })
+}
+
+/// Item 49: settle exhausted tail-retry items once no sibling batch work
+/// remains — sibling tail retries all ran to completion first. An exhausted
+/// item can never succeed on its own again (its one automatic retry is
+/// spent), so it settles terminally with the honest diagnostic instead of a
+/// network pause that could only re-dispatch it.
+fn settle_exhausted_tail_retries(
+    store: &mut TaskStore,
+    task: &FrozenTaskSnapshot,
+    runtime: &TaskRuntimeSnapshot,
+    tail_retries: &mut TailRetryBookkeeping,
+    orbit_gate: &OrbitRecheckGate,
+    finish_backoff: &UnrecordedFinishBackoff,
+    orbit_now: u64,
+) {
+    if runtime.task_paused {
+        // A user hold always wins; the entries survive for later.
+        return;
+    }
+    let exhausted: Vec<String> = runtime
+        .queued_item_ids
+        .iter()
+        .filter(|item_id| tail_retries.is_exhausted(&(task.task_id.clone(), (*item_id).clone())))
+        .cloned()
+        .collect();
+    if exhausted.is_empty() {
+        return;
+    }
+    if tail_batch_work_remains(
+        runtime,
+        &task.task_id,
+        tail_retries,
+        orbit_gate,
+        finish_backoff,
+        orbit_now,
+    ) {
+        return;
+    }
+    for item_id in exhausted {
+        let key = (task.task_id.clone(), item_id.clone());
+        let Some(settle_result) = tail_retries.take_settle_result(&key) else {
+            continue;
+        };
+        let Ok(Some(current)) = store.load_scheduler_control_runtime(&task.task_id) else {
+            continue;
+        };
+        if let Some(_updated) = apply_runtime_command_with_retry(
+            store,
+            &task.task_id,
+            &item_id,
+            &current,
+            TaskStateCommandKind::MarkFailed,
+            "tail-retry-settle",
+            &timestamp_now(),
+        ) {
+            // Truthful terminal record: the failure row carries the
+            // tail-retry-exhausted note.
+            persist_result(store, &settle_result);
+            tail_retries.remove(&key);
+        }
+    }
 }
 
 /// Waiting rows whose item is no longer in the schedulable, queued state are
@@ -3378,6 +3610,9 @@ fn schedule(
             .map(|task| task.runtime.task_id.clone())
             .collect(),
     );
+    // Item 49: drop tail-retry entries whose task left the schedulable set or
+    // whose item settled or was user-held; a user retry starts clean.
+    tail_retries.reconcile(store);
     for stored_task in stored {
         schedule_stored_task(
             store,
@@ -3563,12 +3798,30 @@ fn schedule_stored_task(
             updated_at: timestamp_now(),
         });
     }
-    // Item 49: while healthy sibling work remains, a deferred tail-retry
-    // item stays out of the ordinary claims (it waits for the batch tail).
-    // Once every non-deferred sibling has finished, the deferred items are
-    // claimed for their strictly-once tail retry — just before the task
-    // would otherwise settle.
-    let sibling_work_remains = tail_sibling_work_remains(&runtime, &task.task_id, tail_retries);
+    // Item 49: settle exhausted tail-retry items once no sibling batch work
+    // remains — sibling tail retries all ran to completion first. This runs
+    // before the claims so a settled item is no longer queued.
+    settle_exhausted_tail_retries(
+        store,
+        &task,
+        &runtime,
+        tail_retries,
+        orbit_gate,
+        finish_backoff,
+        orbit_now,
+    );
+    // Item 49 claim gate: while healthy sibling work remains, a deferred
+    // (pending) tail-retry item stays out of the ordinary claims; once the
+    // batch tail is reached it is claimed for its strictly-once retry. An
+    // exhausted item is never claimed again.
+    let sibling_work_remains = tail_sibling_work_remains(
+        &runtime,
+        &task.task_id,
+        tail_retries,
+        orbit_gate,
+        finish_backoff,
+        orbit_now,
+    );
     let claims: Vec<String> = claimable
         .into_iter()
         .filter(|item_id| {
@@ -3582,8 +3835,15 @@ fn schedule_stored_task(
         // local scan, and cannot delay another task's items.
         .filter(|item_id| !orbit_gate.holds(&task.task_id, item_id, orbit_now))
         .filter(|item_id| {
-            !tail_retries.is_pending(&(task.task_id.clone(), item_id.clone()))
-                || !sibling_work_remains
+            match tail_retries.state_of(&(task.task_id.clone(), item_id.clone())) {
+                // Never claimed again: its one automatic retry is spent.
+                Some(TailRetryState::Exhausted) => false,
+                // Held for the batch tail while healthy siblings remain.
+                Some(TailRetryState::Pending) => !sibling_work_remains,
+                // Ordinary item (or a racing entry reconcile should have
+                // removed): claimable as usual.
+                _ => true,
+            }
         })
         .take(capacity)
         .collect();
@@ -3605,10 +3865,10 @@ fn schedule_stored_task(
     };
     for item_id in claims {
         let key = (task.task_id.clone(), item_id.clone());
-        // Item 49: a claimed tail-retry item has now spent its one automatic
-        // retry; a later transient failure settles instead of deferring again.
+        // Item 49: a claimed pending tail-retry item is now in flight for its
+        // one automatic retry.
         if tail_retries.is_pending(&key) {
-            tail_retries.mark_used(&key);
+            tail_retries.mark_dispatched(&key);
         }
         if let Some(worker) = running.get(&key) {
             worker.control.set_paused(false);
@@ -3640,25 +3900,6 @@ fn would_open_item(
     let free_slot =
         usize::try_from(runtime.concurrency).unwrap_or(usize::MAX) > runtime.active_item_ids.len();
     unstarted_active || (free_slot && !runtime.queued_item_ids.is_empty())
-}
-
-/// Item 49: whether this task still has healthy sibling work ahead of the
-/// deferred tail-retry items — any non-deferred queued item or any active
-/// item (running workers are spawned by this same pass). User-paused
-/// siblings are deliberately not counted: they are user-owned and can never
-/// "finish" on their own, so they must not hold the batch tail hostage.
-fn tail_sibling_work_remains(
-    runtime: &TaskRuntimeSnapshot,
-    task_id: &str,
-    tail_retries: &TailRetryBookkeeping,
-) -> bool {
-    if !runtime.active_item_ids.is_empty() {
-        return true;
-    }
-    runtime
-        .queued_item_ids
-        .iter()
-        .any(|item_id| !tail_retries.is_pending(&(task_id.to_owned(), item_id.clone())))
 }
 
 /// The narrow failure set eligible for proxy-triggered recovery. Retryable
@@ -3702,10 +3943,15 @@ fn network_cause_token(result: &DownloadItemResult) -> Option<&'static str> {
     let failure = result.failure.as_ref()?;
     let marker = "network_cause=";
     let start = failure.reason_zh.find(marker)? + marker.len();
-    let cause = failure.reason_zh[start..]
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
+    // The cause token ends at whitespace or a diagnostic delimiter: reasons
+    // such as `network_cause=timeout [source=network]` or
+    // `...；network_cause=stream_interrupted` must not swallow the suffix.
+    let cause = match failure.reason_zh[start..]
+        .find(|c: char| c.is_whitespace() || matches!(c, ';' | '；' | '[' | ']'))
+    {
+        Some(relative) => &failure.reason_zh[start..start + relative],
+        None => &failure.reason_zh[start..],
+    };
     match cause {
         "connect" => Some("connect"),
         "proxy" => Some("proxy"),
@@ -3713,6 +3959,30 @@ fn network_cause_token(result: &DownloadItemResult) -> Option<&'static str> {
         "timeout" => Some("timeout"),
         "stream_interrupted" => Some("stream_interrupted"),
         _ => None,
+    }
+}
+
+/// Item 49: stamp the tail-retry-exhausted note into the human-readable
+/// Chinese sentence (before the first `。`, or before the machine-readable
+/// ` HTTP transport error:` / ` network_cause=` / ` [source=` suffix) so
+/// `failureFirstSentence` keeps it visible on task cards instead of hiding
+/// it behind the transport diagnostic.
+fn stamp_tail_retry_exhausted(reason: &mut String) {
+    if reason.contains(TAIL_RETRY_EXHAUSTED_MARKER) {
+        return;
+    }
+    let earliest = [
+        "。",
+        " HTTP transport error:",
+        " network_cause=",
+        " [source=",
+    ]
+    .iter()
+    .filter_map(|marker| reason.find(marker))
+    .min();
+    match earliest {
+        Some(position) => reason.insert_str(position, TAIL_RETRY_EXHAUSTED_MARKER),
+        None => reason.push_str(TAIL_RETRY_EXHAUSTED_MARKER),
     }
 }
 

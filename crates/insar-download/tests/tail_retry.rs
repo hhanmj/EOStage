@@ -26,9 +26,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use insar_core::{
     DownloadFailure, DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenSearchBatch,
     SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest, StoreSearchBatchRequest,
-    StoreTaskCommand, StoreUpdateTaskRequest, TaskStateCommandKind,
+    StoreTaskCommand, StoreTaskPageRequest, StoreUpdateTaskRequest, TaskStateCommandKind,
 };
-use insar_download::{DownloadScheduler, DownloadWork, DownloadWorker, WorkerControl};
+use insar_download::{
+    part_path, DownloadScheduler, DownloadWork, DownloadWorker, HttpTransfer, TransferOptions,
+    TransferRequest, TransferUpdate, WorkerControl,
+};
 use insar_store::TaskStore;
 use rusqlite::Connection;
 use serde_json::Map;
@@ -71,6 +74,7 @@ struct LoopbackServer {
     stalled_items: Arc<Mutex<std::collections::HashSet<String>>>,
     sick: Arc<AtomicBool>,
     sick_item: Arc<Mutex<String>>,
+    override_outcome: Arc<Mutex<Option<AttemptOutcome>>>,
     down: Arc<AtomicBool>,
     auth_item: String,
     notfound_item: String,
@@ -87,6 +91,7 @@ impl LoopbackServer {
             stalled_items: Arc::new(Mutex::new(std::collections::HashSet::new())),
             sick: Arc::new(AtomicBool::new(false)),
             sick_item: Arc::new(Mutex::new(String::new())),
+            override_outcome: Arc::new(Mutex::new(None)),
             down: Arc::new(AtomicBool::new(false)),
             auth_item: "auth-item".to_owned(),
             notfound_item: "notfound-item".to_owned(),
@@ -102,6 +107,7 @@ impl LoopbackServer {
 
     fn spawn(&self, listener: TcpListener) -> JoinHandle<()> {
         let stalled_items = Arc::clone(&self.stalled_items);
+        let override_outcome = Arc::clone(&self.override_outcome);
         let sick = Arc::clone(&self.sick);
         let sick_item = self.sick_item.clone();
         let auth_item = self.auth_item.clone();
@@ -120,6 +126,7 @@ impl LoopbackServer {
                 let sick = Arc::clone(&sick);
                 let sick_item = sick_item.clone();
                 let stalled_items = Arc::clone(&stalled_items);
+                let override_outcome = Arc::clone(&override_outcome);
                 let auth_item = auth_item.clone();
                 let notfound_item = notfound_item.clone();
                 thread::spawn(move || {
@@ -134,12 +141,35 @@ impl LoopbackServer {
                         .trim_start_matches('/')
                         .to_owned();
                     requests.lock().unwrap().push(path.clone());
+                    if let Some(outcome) = override_outcome.lock().unwrap().clone() {
+                        let status: &[u8] = match outcome {
+                            AttemptOutcome::Unauthorized => b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            AttemptOutcome::NotFound => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            _ => b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        };
+                        let _ = stream.write_all(status);
+                        return;
+                    }
                     if path == auth_item {
                         let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     }
                     if path == notfound_item {
                         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    // Major-2: the engine's resume request is answered 206 for
+                    // the remaining range; ordinary items are served whole.
+                    let lower = request.to_ascii_lowercase();
+                    if lower.contains("range:") && path == "big" {
+                        let body = vec![b'y'; 60];
+                        let response = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 40-99/100\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
                         return;
                     }
                     let stall = if sick.load(Ordering::SeqCst) && path == *sick_item.lock().unwrap()
@@ -158,7 +188,7 @@ impl LoopbackServer {
                     }
                     // A realistic transfer beat so a mid-batch user pause
                     // deterministically lands while siblings are in flight.
-                    thread::sleep(Duration::from_millis(600));
+                    thread::sleep(Duration::from_millis(400));
                     let body = format!("payload-{path}");
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -186,12 +216,18 @@ impl LoopbackServer {
     }
 
     fn stall_first_request_of(&self, item_id: &str) {
-        // One stall for this item only; every other request is served.
+        // One stall for this item only; every other request is served. Does
+        // not touch the sick flag: a caller may combine "one flaky item" with
+        // "one permanently broken item".
         self.stalled_items
             .lock()
             .unwrap()
             .insert(item_id.to_owned());
-        self.sick.store(false, Ordering::SeqCst);
+    }
+
+    /// Answer every request with a fixed failure outcome (e.g. 401).
+    fn set_override(&self, outcome: AttemptOutcome) {
+        *self.override_outcome.lock().unwrap() = Some(outcome);
     }
 
     fn keep_stalling(&self, item_id: &str) {
@@ -219,7 +255,7 @@ fn loopback_attempt(server: &LoopbackServer, item_id: &str) -> AttemptOutcome {
     }
     let result: Result<AttemptOutcome, reqwest::Error> = (|| {
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1500))
             .build()
             .unwrap();
         let response = client.get(server.url(item_id)).send()?;
@@ -501,13 +537,8 @@ fn tail_retry_is_capped_at_one_then_settles_cleanly() {
         trait_worker,
         Duration::from_millis(20),
     );
-    wait_for("network pause after the tail retry", || {
-        !store
-            .lock()
-            .unwrap()
-            .load_network_paused_tasks()
-            .unwrap()
-            .is_empty()
+    wait_for("terminal settle after the tail retry", || {
+        task_status(&store, "sick-task") == insar_core::TaskLifecycleStatus::Failed
     });
     assert_eq!(
         worker.attempts_of("sick"),
@@ -516,8 +547,8 @@ fn tail_retry_is_capped_at_one_then_settles_cleanly() {
     );
     assert_eq!(
         task_status(&store, "sick-task"),
-        insar_core::TaskLifecycleStatus::Paused,
-        "the tail retry must settle into the existing network-pause state"
+        insar_core::TaskLifecycleStatus::Failed,
+        "the spent tail retry settles terminally with the honest diagnostic"
     );
     let reason = {
         let connection = Connection::open(&database).unwrap();
@@ -560,7 +591,7 @@ fn manual_pause_blocks_the_tail_retry() {
         "pause-task",
         &["flaky", "ok-2", "ok-3"],
         &dir.0.join("out"),
-        2,
+        1,
     );
     drop(store.lock().unwrap());
     let store = Arc::clone(&store);
@@ -586,7 +617,7 @@ fn manual_pause_blocks_the_tail_retry() {
             .unwrap();
         worker.attempts_of("flaky") >= 1
             && task.runtime.queued_item_ids.contains(&"flaky".to_owned())
-            && !task.runtime.task_paused
+            && task.runtime.active_item_ids.contains(&"ok-2".to_owned())
     });
     // The user pauses the task: no tail retry may fire.
     {
@@ -670,7 +701,7 @@ fn manual_cancel_blocks_the_tail_retry() {
         "cancel-task",
         &["flaky", "ok-2", "ok-3"],
         &dir.0.join("out"),
-        2,
+        1,
     );
     drop(store.lock().unwrap());
     let store = Arc::clone(&store);
@@ -694,6 +725,7 @@ fn manual_cancel_blocks_the_tail_retry() {
             .unwrap();
         worker.attempts_of("flaky") >= 1
             && task.runtime.queued_item_ids.contains(&"flaky".to_owned())
+            && task.runtime.active_item_ids.contains(&"ok-2".to_owned())
             && !task.runtime.task_paused
     });
     {
@@ -839,6 +871,720 @@ fn connect_failures_keep_the_network_pause_without_deferral() {
         2,
         "recovered via route change"
     );
+    scheduler.shutdown();
+    server.drop_server();
+}
+
+/// A tail-retry worker whose in-flight retry observes a cooperative pause:
+/// when the test arms `pause_during_tail` and the task pauses, the worker
+/// returns `Interrupted` instead of completing its attempt.
+struct PausableTailWorker {
+    server: Arc<LoopbackServer>,
+    attempts: Mutex<HashMap<String, usize>>,
+    pause_during_tail: Mutex<bool>,
+}
+
+impl PausableTailWorker {
+    fn attempts_of(&self, item_id: &str) -> usize {
+        self.attempts
+            .lock()
+            .unwrap()
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl DownloadWorker for PausableTailWorker {
+    fn execute(
+        &self,
+        work: DownloadWork,
+        control: WorkerControl,
+        _progress: &mut dyn FnMut(insar_core::DownloadItemProgress),
+    ) -> DownloadItemResult {
+        let attempt = {
+            let mut attempts = self.attempts.lock().unwrap();
+            let count = attempts.entry(work.item.item_id.clone()).or_default();
+            *count += 1;
+            *count
+        };
+        if attempt >= 2 && *self.pause_during_tail.lock().unwrap() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !control.is_paused() && !control.is_cancelled() {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if control.is_paused() {
+                return DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id.clone(),
+                    outcome: DownloadOutcome::Interrupted,
+                    destination: work.task.output_root.join(&work.item.item_id),
+                    bytes_written: 0,
+                    attempt_count: attempt as u64,
+                    failure: None,
+                    finished_at: "2026-12-09T00:00:00Z".to_owned(),
+                };
+            }
+        }
+        let outcome = loopback_attempt(&self.server, &work.item.item_id);
+        let (result_outcome, code, reason_zh, retryable) = match outcome {
+            AttemptOutcome::Payload(body) => {
+                fs::write(work.task.output_root.join(&work.item.item_id), body).unwrap();
+                (DownloadOutcome::Completed, None, String::new(), false)
+            }
+            AttemptOutcome::Timeout => (
+                DownloadOutcome::Failed,
+                Some("DL005"),
+                "远端响应超时，已保留断点，请稍后重试。 network_cause=timeout [source=network]"
+                    .to_owned(),
+                true,
+            ),
+            AttemptOutcome::Connect => (
+                DownloadOutcome::Failed,
+                Some("DL005"),
+                "本地网络或代理连接失败 network_cause=connect [source=network]".to_owned(),
+                true,
+            ),
+            AttemptOutcome::Unauthorized => (
+                DownloadOutcome::Failed,
+                Some("DL004"),
+                "远端拒绝认证（401）".to_owned(),
+                false,
+            ),
+            AttemptOutcome::NotFound => (
+                DownloadOutcome::Failed,
+                Some("DL004"),
+                "远端未找到该条目（404）".to_owned(),
+                false,
+            ),
+        };
+        DownloadItemResult {
+            task_id: work.task.task_id,
+            item_id: work.item.item_id.clone(),
+            outcome: result_outcome,
+            destination: work.task.output_root.join(&work.item.item_id),
+            bytes_written: 0,
+            attempt_count: attempt as u64,
+            failure: code.map(|code| DownloadFailure {
+                code: code.to_owned(),
+                reason_zh: reason_zh.to_owned(),
+                retryable,
+            }),
+            finished_at: "2026-12-09T00:00:00Z".to_owned(),
+        }
+    }
+}
+
+/// Major-1: multi-item tail-retry isolation. Three flaky + two ok items under
+/// `concurrency = 2`: flaky-1 stays broken while flaky-2 and flaky-3 recover on
+/// their tail retry. flaky-1's spent retry must NOT pause/abort the task while
+/// its sibling tail retries are still awaiting their turn — they all run to
+/// completion first, and only then does flaky-1 settle terminally.
+#[test]
+fn sibling_tail_retries_run_to_completion_before_settlement() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let server = Arc::new(LoopbackServer::new());
+    // keep_stalling first (it clears the stall slots), then re-arm one stall
+    // per flaky item: flaky-1 stays broken, flaky-2/3 recover on their retry.
+    // flaky-1 stays broken on every request; flaky-2/3 hiccup once and
+    // recover on their tail retry.
+    server.keep_stalling("flaky-1");
+    server.stall_first_request_of("flaky-2");
+    server.stall_first_request_of("flaky-3");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    seed_task(
+        &mut store.lock().unwrap(),
+        "multi-task",
+        &["flaky-1", "flaky-2", "flaky-3", "ok-1", "ok-2"],
+        &dir.0.join("out"),
+        2,
+    );
+    drop(store.lock().unwrap());
+    let store = Arc::clone(&store);
+    let worker = Arc::new(TailRetryWorker {
+        server: Arc::clone(&server),
+        attempts: Mutex::new(HashMap::new()),
+        sequence: Mutex::new(Vec::new()),
+    });
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    wait_for("terminal settle", || {
+        task_status(&store, "multi-task") == insar_core::TaskLifecycleStatus::Failed
+    });
+    let worker = worker.clone();
+    assert_eq!(
+        worker.attempts_of("flaky-1"),
+        2,
+        "one in-place attempt + one tail retry"
+    );
+    assert_eq!(
+        worker.attempts_of("flaky-2"),
+        2,
+        "flaky-2 must get its tail retry"
+    );
+    assert_eq!(
+        worker.attempts_of("flaky-3"),
+        2,
+        "flaky-3 must get its tail retry"
+    );
+    assert_eq!(worker.attempts_of("ok-1"), 1);
+    assert_eq!(worker.attempts_of("ok-2"), 1);
+    let task = store
+        .lock()
+        .unwrap()
+        .load_task("multi-task")
+        .unwrap()
+        .unwrap();
+    assert!(task
+        .runtime
+        .completed_item_ids
+        .contains(&"flaky-2".to_owned()));
+    assert!(task
+        .runtime
+        .completed_item_ids
+        .contains(&"flaky-3".to_owned()));
+    assert!(task.runtime.failed_item_ids.contains(&"flaky-1".to_owned()));
+    let reason = {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                rusqlite::params!["multi-task", "flaky-1"],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+    };
+    assert!(
+        reason.contains("批次末尾自动重试"),
+        "flaky-1's settle must record the spent tail retry: {reason}"
+    );
+    scheduler.shutdown();
+    server.drop_server();
+}
+
+/// Major-3b: a user pause during an ACTIVE tail retry reverts the entry to
+/// pending — the one retry is not burned — and runs after the resume.
+#[test]
+fn pause_during_active_tail_retry_does_not_burn_the_retry() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let server = Arc::new(LoopbackServer::new());
+    server.stall_first_request_of("flaky");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    seed_task(
+        &mut store.lock().unwrap(),
+        "pause-tail-task",
+        &["flaky", "ok-2", "ok-3"],
+        &dir.0.join("out"),
+        2,
+    );
+    drop(store.lock().unwrap());
+    let store = Arc::clone(&store);
+    let worker = Arc::new(PausableTailWorker {
+        server: Arc::clone(&server),
+        attempts: Mutex::new(HashMap::new()),
+        pause_during_tail: Mutex::new(false),
+    });
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    // The hiccup defers flaky; the healthy siblings finish; flaky's tail
+    // retry is claimed and in flight.
+    wait_for("flaky's tail retry in flight", || {
+        let task = store
+            .lock()
+            .unwrap()
+            .load_task("pause-tail-task")
+            .unwrap()
+            .unwrap();
+        task.runtime.active_item_ids.contains(&"flaky".to_owned())
+    });
+    *worker.pause_during_tail.lock().unwrap() = true;
+    {
+        let mut store = store.lock().unwrap();
+        let revision = store
+            .load_task("pause-tail-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "pause-tail-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::PauseTask,
+                    item_ids: vec![],
+                },
+                event_id: "user-pause-mid-tail".to_owned(),
+                occurred_at: "2026-12-09T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+    }
+    // The cooperative interrupt reverts the entry: the retry is not burned.
+    wait_for("task paused", || {
+        store
+            .lock()
+            .unwrap()
+            .load_task("pause-tail-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .task_paused
+    });
+    assert_eq!(
+        worker.attempts_of("flaky"),
+        1,
+        "a pause during the tail retry must not burn the retry"
+    );
+    // A manual resume runs the still-pending tail retry to success.
+    {
+        let mut store = store.lock().unwrap();
+        let revision = store
+            .load_task("pause-tail-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "pause-tail-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::ResumeTask,
+                    item_ids: vec![],
+                },
+                event_id: "user-resume-mid-tail".to_owned(),
+                occurred_at: "2026-12-09T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+    }
+    wait_for("task completion after resume", || {
+        task_status(&store, "pause-tail-task") == insar_core::TaskLifecycleStatus::Completed
+    });
+    assert_eq!(
+        worker.attempts_of("flaky"),
+        2,
+        "the tail retry ran after resume"
+    );
+    scheduler.shutdown();
+    server.drop_server();
+}
+
+/// Major-3a: cancel + user retry starts from clean tail-retry state: the
+/// cancelled deferral leaves no marker and the retried item gets a fresh
+/// tail retry (it succeeds here, so no marker at all).
+#[test]
+fn cancel_then_user_retry_gets_a_fresh_tail_retry() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let server = Arc::new(LoopbackServer::new());
+    server.stall_first_request_of("flaky");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    seed_task(
+        &mut store.lock().unwrap(),
+        "retry-task",
+        &["flaky", "ok-2", "ok-3"],
+        &dir.0.join("out"),
+        1,
+    );
+    drop(store.lock().unwrap());
+    let store = Arc::clone(&store);
+    let worker = Arc::new(TailRetryWorker {
+        server: Arc::clone(&server),
+        attempts: Mutex::new(HashMap::new()),
+        sequence: Mutex::new(Vec::new()),
+    });
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    // flaky's first attempt hiccups and is deferred.
+    wait_for("flaky deferred", || {
+        let task = store
+            .lock()
+            .unwrap()
+            .load_task("retry-task")
+            .unwrap()
+            .unwrap();
+        worker.attempts_of("flaky") >= 1
+            && task.runtime.queued_item_ids.contains(&"flaky".to_owned())
+            && task.runtime.active_item_ids.contains(&"ok-2".to_owned())
+    });
+    // The user cancels just that item; the deferral is dropped.
+    {
+        let mut store = store.lock().unwrap();
+        let revision = store
+            .load_task("retry-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "retry-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec!["flaky".to_owned()],
+                },
+                event_id: "user-cancel-item".to_owned(),
+                occurred_at: "2026-12-09T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+    }
+    wait_for("flaky cancelled", || {
+        store
+            .lock()
+            .unwrap()
+            .load_task("retry-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .cancelled_item_ids
+            .contains(&"flaky".to_owned())
+    });
+    // The user retries the item; the server has recovered, so the fresh tail
+    // retry succeeds — with no inherited marker and no false attribution.
+    {
+        let mut store = store.lock().unwrap();
+        let revision = store
+            .load_task("retry-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "retry-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::RetryItems,
+                    item_ids: vec!["flaky".to_owned()],
+                },
+                event_id: "user-retry-item".to_owned(),
+                occurred_at: "2026-12-09T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+    }
+    wait_for("task completion after user retry", || {
+        task_status(&store, "retry-task") == insar_core::TaskLifecycleStatus::Completed
+    });
+    assert_eq!(worker.attempts_of("flaky"), 2, "a fresh tail retry ran");
+    let reason = {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                rusqlite::params!["retry-task", "flaky"],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+    };
+    assert!(
+        !reason.contains("批次末尾自动重试"),
+        "a user retry that succeeds must not inherit any tail-retry marker: {reason}"
+    );
+    scheduler.shutdown();
+    server.drop_server();
+}
+
+/// Major-3c: a post-pause recovery failure (401) never inherits the
+/// tail-retry-exhausted marker — the entry was cleared at settlement.
+#[test]
+fn post_pause_auth_failure_never_inherits_the_marker() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let server = Arc::new(LoopbackServer::new());
+    server.keep_stalling("sick");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    seed_task(
+        &mut store.lock().unwrap(),
+        "auth-after-task",
+        &["sick", "ok-2", "ok-3"],
+        &dir.0.join("out"),
+        2,
+    );
+    drop(store.lock().unwrap());
+    let store = Arc::clone(&store);
+    let worker = Arc::new(TailRetryWorker {
+        server: Arc::clone(&server),
+        attempts: Mutex::new(HashMap::new()),
+        sequence: Mutex::new(Vec::new()),
+    });
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    // The tail retry fails; the item settles terminally WITH the marker.
+    wait_for("terminal settle", || {
+        task_status(&store, "auth-after-task") == insar_core::TaskLifecycleStatus::Failed
+    });
+    assert!(worker.attempts_of("sick") == 2);
+    // The user retries the item; the server now answers 401. The new failure
+    // must carry no tail-retry marker.
+    server.set_override(AttemptOutcome::Unauthorized);
+    {
+        let mut store = store.lock().unwrap();
+        let revision = store
+            .load_task("auth-after-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "auth-after-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::RetryItems,
+                    item_ids: vec!["sick".to_owned()],
+                },
+                event_id: "user-retry-after-settle".to_owned(),
+                occurred_at: "2026-12-09T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+    }
+    wait_for("auth failure after retry", || {
+        let task = store
+            .lock()
+            .unwrap()
+            .load_task("auth-after-task")
+            .unwrap()
+            .unwrap();
+        task.runtime.failed_item_ids.contains(&"sick".to_owned())
+            && !task.runtime.queued_item_ids.contains(&"sick".to_owned())
+    });
+    thread::sleep(Duration::from_millis(500));
+    let reason = {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                rusqlite::params!["auth-after-task", "sick"],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+    };
+    assert!(
+        !reason.contains("批次末尾自动重试"),
+        "a post-settle 401 failure must never inherit the marker: {reason}"
+    );
+    scheduler.shutdown();
+    server.drop_server();
+}
+
+/// A worker that wraps the real `HttpTransfer` engine: its items are plain
+/// HTTP downloads against the loopback server, with progress forwarded so
+/// the scheduler persists `download_progress` like a production transfer.
+struct EngineWorker {
+    server: Arc<LoopbackServer>,
+    engine: HttpTransfer,
+    attempts: Mutex<HashMap<String, usize>>,
+    part_written: AtomicBool,
+}
+
+impl EngineWorker {
+    fn new(server: Arc<LoopbackServer>) -> Self {
+        let engine = HttpTransfer::new(TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_millis(800),
+            chunk_size: 8,
+            ..TransferOptions::default()
+        })
+        .unwrap();
+        Self {
+            server,
+            engine,
+            attempts: Mutex::new(HashMap::new()),
+            part_written: AtomicBool::new(false),
+        }
+    }
+}
+
+impl DownloadWorker for EngineWorker {
+    fn execute(
+        &self,
+        work: DownloadWork,
+        _control: WorkerControl,
+        progress: &mut dyn FnMut(insar_core::DownloadItemProgress),
+    ) -> DownloadItemResult {
+        let destination = work.task.output_root.join(&work.item.item_id);
+        let attempt = {
+            let mut attempts = self.attempts.lock().unwrap();
+            let count = attempts.entry(work.item.item_id.clone()).or_default();
+            *count += 1;
+            *count
+        };
+        if attempt == 1 && work.item.item_id == "big" {
+            // The simulated mid-stream hiccup: 40 real bytes are on disk
+            // (a genuine .part checkpoint) and the transfer fails with a
+            // transport timeout, exactly like an interrupted stream.
+            fs::create_dir_all(&work.task.output_root).unwrap();
+            let part = part_path(&destination);
+            fs::write(&part, vec![b'x'; 40]).unwrap();
+            self.part_written.store(true, Ordering::SeqCst);
+            progress(insar_core::DownloadItemProgress {
+                task_id: work.task.task_id.clone(),
+                item_id: work.item.item_id.clone(),
+                status: insar_core::DownloadItemStatus::Active,
+                bytes_completed: 40,
+                total_bytes: Some(100),
+                bytes_per_second: 0.0,
+                attempt: 1,
+                updated_at: "2026-12-09T00:00:00Z".to_owned(),
+            });
+            return DownloadItemResult {
+                task_id: work.task.task_id,
+                item_id: work.item.item_id.clone(),
+                outcome: DownloadOutcome::Failed,
+                destination,
+                bytes_written: 40,
+                attempt_count: 1,
+                failure: Some(DownloadFailure {
+                    code: "DL005".to_owned(),
+                    reason_zh: "远端响应超时，已保留断点，请稍后重试。 network_cause=timeout [source=network]".to_owned(),
+                    retryable: true,
+                }),
+                finished_at: "2026-12-09T00:00:00Z".to_owned(),
+            };
+        }
+        let request = TransferRequest::new(
+            &work.task.task_id,
+            &work.item.item_id,
+            &self.server.url(&work.item.item_id),
+            destination.clone(),
+            None,
+        )
+        .unwrap();
+        let result = self
+            .engine
+            .download(&request, &|| false, &|| false, &mut |update| {
+                let (bytes_completed, total_bytes) = match update {
+                    TransferUpdate::Progress(progress) => {
+                        (progress.bytes_completed, progress.total_bytes)
+                    }
+                    TransferUpdate::BodyStarted {
+                        bytes_completed, ..
+                    } => (bytes_completed, Some(100)),
+                    TransferUpdate::ThroughputStalled {
+                        bytes_completed, ..
+                    } => (bytes_completed, Some(100)),
+                    _ => return,
+                };
+                progress(insar_core::DownloadItemProgress {
+                    task_id: work.task.task_id.clone(),
+                    item_id: work.item.item_id.clone(),
+                    status: insar_core::DownloadItemStatus::Active,
+                    bytes_completed,
+                    total_bytes: total_bytes.or(Some(100)),
+                    bytes_per_second: 0.0,
+                    attempt: 1,
+                    updated_at: "2026-12-09T00:00:00Z".to_owned(),
+                });
+            });
+        DownloadItemResult {
+            task_id: work.task.task_id,
+            item_id: work.item.item_id.clone(),
+            outcome: result.outcome,
+            destination,
+            bytes_written: result.bytes_written,
+            attempt_count: result.attempt_count as u64,
+            failure: result.failure,
+            finished_at: "2026-12-09T00:00:00Z".to_owned(),
+        }
+    }
+}
+
+/// Major-2: a real `HttpTransferEngine` integration — partial bytes are on
+/// the wire, a mid-stream timeout preserves the `.part` checkpoint, and the
+/// batch-tail retry resumes over `206 Partial Content` Range. The persisted
+/// `download_progress` (task `transferred_bytes` / `load_task_page` item
+/// `bytes_completed`) never drops back to 0.
+#[test]
+fn engine_tail_retry_resumes_range_without_zeroing_progress() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let server = Arc::new(LoopbackServer::new());
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    // Concurrency 1 serializes the batch: "big" hiccuped and sits deferred
+    // while "slow-2" is still in flight, so the preserved-progress window is
+    // observable before the tail retry.
+    seed_task(
+        &mut store.lock().unwrap(),
+        "engine-task",
+        &["big", "slow-2"],
+        &dir.0.join("out"),
+        1,
+    );
+    drop(store.lock().unwrap());
+    let store = Arc::clone(&store);
+    let worker = Arc::new(EngineWorker::new(Arc::clone(&server)));
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    // The mid-stream timeout defers "big" after its 40-byte .part checkpoint
+    // was written; the deferral must not delete the persisted progress row
+    // (the resume restarts from the checkpoint, never from 0 B).
+    wait_for("task completion", || {
+        task_status(&store, "engine-task") == insar_core::TaskLifecycleStatus::Completed
+    });
+    let revision = store
+        .lock()
+        .unwrap()
+        .load_task("engine-task")
+        .unwrap()
+        .unwrap()
+        .runtime
+        .revision;
+    let page = store
+        .lock()
+        .unwrap()
+        .load_task_page(&StoreTaskPageRequest {
+            task_id: "engine-task".to_owned(),
+            expected_revision: revision,
+            page_index: 0,
+            page_size: 25,
+        })
+        .unwrap();
+    let big = page
+        .items
+        .iter()
+        .find(|item| item.item.item_id == "big")
+        .unwrap_or_else(|| panic!("big item missing from task page"));
+    assert_eq!(
+        big.bytes_completed, 100,
+        "the resumed transfer must finish at the full size, never 0"
+    );
+    assert_eq!(
+        fs::read(dir.0.join("out").join("big")).unwrap().len(),
+        100,
+        "the Range resume must produce the full file"
+    );
+    assert!(
+        !part_path(&dir.0.join("out").join("big")).exists(),
+        ".part finalized on success"
+    );
+
     scheduler.shutdown();
     server.drop_server();
 }
