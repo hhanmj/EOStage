@@ -662,7 +662,8 @@ export function SidebarSessionTree({
           <span
             className={cn(
               "shrink-0 min-w-[3.25rem] text-right text-xs text-[#a1a1aa] tabular-nums transition-opacity duration-fast",
-              menuItems.length > 0 && "group-hover:opacity-0 group-focus-within:opacity-0"
+              menuItems.length > 0 &&
+                "group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[data-session-menu-wrap]_button[aria-expanded=true]]:opacity-0"
             )}
           >
             {formatHistoryTime(session.updated_at, now)}

@@ -1874,15 +1874,28 @@ export function ManualWorkbench({
                 className="h-8 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <MessageSquarePlus className="w-3.5 h-3.5 text-sp-accent shrink-0" />
-                <StableButtonLabel
-                  active={summary.count > 0}
-                  activeLabel={
-                    <span className="tabular-nums">
-                      {t("mapWorkbench.results.askAgentWithSelected", { selected: summary.count })}
-                    </span>
-                  }
-                  idleLabel={t("mapWorkbench.results.askAgent")}
-                />
+                {summary.count > 0 ? (
+                  <span className="inline-flex items-center gap-0.5 tabular-nums">
+                    {(() => {
+                      const countToken = "__SP_COUNT__";
+                      const tpl = t("mapWorkbench.results.askAgentWithSelected", {
+                        selected: countToken as unknown as number,
+                      });
+                      const parts = tpl.split(countToken);
+                      return (
+                        <>
+                          {parts[0]}
+                          <span className="inline-block min-w-[2ch] text-center tabular-nums">
+                            {summary.count}
+                          </span>
+                          {parts[1] ?? ""}
+                        </>
+                      );
+                    })()}
+                  </span>
+                ) : (
+                  <span>{t("mapWorkbench.results.askAgent")}</span>
+                )}
               </button>
             )}
             {activeResourceId !== "atmospheric.gacos.ztd.v1" && (

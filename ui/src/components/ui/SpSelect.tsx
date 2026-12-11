@@ -201,7 +201,7 @@ export function SpSelect({
               >
                 <div className="flex flex-col min-w-0 flex-1">
                   <span
-                    className="eo-bold-reserve justify-items-start"
+                    className="eo-bold-reserve justify-items-start self-start max-w-full"
                     data-label={opt.label}
                   >
                     <span className="whitespace-nowrap">{opt.label}</span>

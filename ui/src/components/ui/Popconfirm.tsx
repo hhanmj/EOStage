@@ -52,6 +52,13 @@ export function Popconfirm({
   onCancelRef.current = onCancel;
   busyRef.current = busy;
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+  const [cachedError, setCachedError] = useState<React.ReactNode>(error);
+
+  useEffect(() => {
+    if (error) {
+      setCachedError(error);
+    }
+  }, [error]);
 
   const updatePosition = () => {
     if (!open || typeof window === "undefined") return;
@@ -117,12 +124,20 @@ export function Popconfirm({
     document.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("resize", handleReposition);
     window.addEventListener("scroll", handleReposition, true);
+    const resizeObserver =
+      typeof ResizeObserver === "function" && bubbleRef.current
+        ? new ResizeObserver(() => updatePosition())
+        : null;
+    if (resizeObserver && bubbleRef.current) {
+      resizeObserver.observe(bubbleRef.current);
+    }
 
     return () => {
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("resize", handleReposition);
       window.removeEventListener("scroll", handleReposition, true);
+      resizeObserver?.disconnect();
       const prev = returnFocusRef.current;
       if (prev && prev.isConnected) {
         prev.focus();
@@ -147,21 +162,21 @@ export function Popconfirm({
           : { position: "fixed", top: "50%", left: "50%", transform: "translate(-50%, -50%)", width: `${POPOVER_WIDTH}px` }
       }
       onClick={(e) => e.stopPropagation()}
-      className="z-[1600] rounded-sp-card border border-sp-line bg-sp-surface p-3.5 text-xs text-sp-text shadow-sp-overlay dark:bg-sp-card space-y-2.5"
+      className="z-[1600] flex flex-col rounded-sp-card border border-sp-line bg-sp-surface p-3.5 text-xs text-sp-text shadow-sp-overlay dark:bg-sp-card"
     >
       <div className="font-semibold text-sp-text leading-snug">{title}</div>
       {description && (
-        <div className="text-xs text-sp-text-secondary leading-relaxed break-words">
+        <div className="mt-2.5 text-xs text-sp-text-secondary leading-relaxed break-words">
           {description}
         </div>
       )}
-      {extra}
+      {extra ? <div className="mt-2.5">{extra}</div> : null}
       <CollapsiblePanel open={Boolean(error)} duration="fast">
-        <div role="alert" className="rounded-sp-sm bg-sp-danger-bg p-2 text-xs text-sp-danger-text">
-          {error}
+        <div role="alert" className="mt-2.5 rounded-sp-sm bg-sp-danger-bg p-2 text-xs text-sp-danger-text">
+          {error ?? cachedError}
         </div>
       </CollapsiblePanel>
-      <div className="flex items-center justify-end gap-2 pt-1">
+      <div className="mt-2.5 flex items-center justify-end gap-2 pt-1">
         <button
           ref={cancelBtnRef}
           type="button"

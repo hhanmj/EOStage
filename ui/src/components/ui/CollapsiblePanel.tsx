@@ -49,16 +49,21 @@ export function CollapsiblePanel({
     }
     if (open) {
       setMounted(true);
-      const raf =
-        typeof requestAnimationFrame === "function"
-          ? requestAnimationFrame(() => setVisualOpen(true))
-          : null;
-      if (raf === null) {
+      let raf1: number | null = null;
+      let raf2: number | null = null;
+      if (typeof requestAnimationFrame === "function") {
+        raf1 = requestAnimationFrame(() => {
+          raf2 = requestAnimationFrame(() => setVisualOpen(true));
+        });
+      } else {
         setVisualOpen(true);
       }
       return () => {
-        if (raf !== null && typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(raf);
+        if (raf1 !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(raf1);
+        }
+        if (raf2 !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(raf2);
         }
       };
     }
@@ -92,6 +97,7 @@ export function CollapsiblePanel({
       data-open={visualOpen ? "true" : "false"}
       data-duration={duration}
       aria-hidden={!visualOpen || undefined}
+      inert={!visualOpen ? true : undefined}
       onTransitionEnd={(e) => {
         if (e.target === e.currentTarget && e.propertyName === "grid-template-rows" && !open) {
           setMounted(false);

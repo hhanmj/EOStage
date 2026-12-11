@@ -83,7 +83,10 @@ export function renderWidthLockedTimerText(text: string): React.ReactNode {
         <span
           key={idx}
           data-timer-digits=""
-          className="inline-block font-mono tabular-nums text-center whitespace-nowrap align-baseline"
+          className={cn(
+            "inline-block font-mono tabular-nums whitespace-nowrap align-baseline",
+            part.includes(".") ? "text-right" : "text-center",
+          )}
           style={{
             minWidth: part.includes(".") ? "4.5ch" : undefined,
             width: `calc(${part.length}ch + 1px)`,

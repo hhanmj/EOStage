@@ -124,7 +124,7 @@ export function TopCenterToastHost() {
             toast.exiting ? "grid-rows-[0fr] opacity-0" : "grid-rows-[1fr] opacity-100"
           )}
         >
-          <div className="overflow-hidden min-h-0 flex justify-center">
+          <div className={cn("min-h-0 flex justify-center", toast.exiting && "overflow-hidden")}>
             <div
               role="status"
               data-testid="top-center-toast"

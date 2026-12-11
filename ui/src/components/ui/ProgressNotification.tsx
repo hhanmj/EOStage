@@ -807,7 +807,7 @@ export function ProgressNotificationHost({
       aria-live="polite"
       className="fixed bottom-4 right-4 z-[2550] w-[344px] max-w-[calc(100vw-2rem)] flex flex-col-reverse gap-2 pointer-events-none"
     >
-      {cards.map((card) => {
+      {cards.map((card, cardIndex) => {
         const CategoryIcon =
           card.category === "export"
             ? FolderArchive
@@ -823,10 +823,14 @@ export function ProgressNotificationHost({
             key={card.id}
             className={cn(
               "grid transition-[grid-template-rows,margin] duration-base ease-sp",
-              isExiting ? "grid-rows-[0fr] -mb-2" : "grid-rows-[1fr]"
+              isExiting
+                ? cardIndex > 0
+                  ? "grid-rows-[0fr] -mb-2"
+                  : "grid-rows-[0fr]"
+                : "grid-rows-[1fr]"
             )}
           >
-            <div className="overflow-hidden min-h-0">
+            <div className={cn("min-h-0", isExiting && "overflow-hidden")}>
               <div
                 data-testid="progress-notification-card"
             data-notification-status={card.status}

@@ -324,7 +324,7 @@ export function CatalogResultRow({
           <div className="flex items-start justify-between gap-x-2 min-w-0">
             <div
               data-testid="product-name"
-              className="min-w-[180px] flex-1 line-clamp-1 font-mono text-xs leading-5 break-words [overflow-wrap:anywhere] text-sp-text"
+              className="min-w-0 flex-1 line-clamp-1 font-mono text-xs leading-5 break-words [overflow-wrap:anywhere] text-sp-text"
               title={displayTitle}
             >
               <ProductName value={displayTitle} />

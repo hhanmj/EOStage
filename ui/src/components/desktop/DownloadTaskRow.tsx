@@ -22,7 +22,7 @@ import type {
   UnifiedTaskItemAction,
 } from "../../shell/api/types.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
-import { useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
+import { useDelayedFlag, useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
 import { isFixtureBackend } from "../../shell/api/fixture.ts";
 import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
@@ -288,12 +288,19 @@ export function DownloadTaskRow({
     scenePage?.taskId === task.task_id &&
     scenePage.revision === task.revision &&
     scenePage.items.length > 0;
+  const [settledSingleSceneTaskKey, setSettledSingleSceneTaskKey] = useState<string | null>(null);
+  const singleSceneTaskKey = `${task.task_id}:${task.revision}`;
+  const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
   const needSingleSceneAutoLoad =
     task.category === "scene_download" &&
     task.items_count === 1 &&
     !hasCachedSingleScene &&
     (!task.scene_items || task.scene_items.length === 0) &&
     (!task.scene_ids || task.scene_ids.length === 0);
+  const showSingleSceneSkeleton = useDelayedFlag(
+    needSingleSceneAutoLoad && !isSingleSceneSettled,
+    300,
+  );
   const needDemDeliverablesAutoLoad =
     task.category === "dem_convert" &&
     task.status === "completed" &&
@@ -339,6 +346,10 @@ export function DownloadTaskRow({
         });
       } catch {
         // 展开前的场景清单继续作为静默回退。
+      } finally {
+        if (!cancelled) {
+          setSettledSingleSceneTaskKey(`${taskId}:${revision}`);
+        }
       }
     };
 
@@ -760,13 +771,15 @@ export function DownloadTaskRow({
             >
               影像: {singleSceneName}
             </div>
-          ) : needSingleSceneAutoLoad ? (
+          ) : needSingleSceneAutoLoad && !isSingleSceneSettled ? (
             <div
               data-testid="single-scene-name-placeholder"
               aria-hidden="true"
               className="h-[18px] flex items-center"
             >
-              <div className="h-3 w-48 sp-skeleton rounded-sp-sm" />
+              {showSingleSceneSkeleton ? (
+                <div className="h-3 w-48 sp-skeleton rounded-sp-sm" />
+              ) : null}
             </div>
           ) : null}
 

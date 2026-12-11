@@ -2644,7 +2644,12 @@ export function PluginsAndSkillsPage({
                   className="eo-segmented-pill gap-1.5 px-3 text-[12px] whitespace-nowrap cursor-pointer"
                 >
                   <Puzzle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("shell.pluginsPage.unifiedModulesAndSkillsTab")}</span>
+                  <span
+                    className="eo-bold-reserve"
+                    data-label={t("shell.pluginsPage.unifiedModulesAndSkillsTab")}
+                  >
+                    <span>{t("shell.pluginsPage.unifiedModulesAndSkillsTab")}</span>
+                  </span>
                   <span className="text-xs text-sp-text-muted font-normal tabular-nums">
                     {skills.length + visiblePluginTotal}
                   </span>
@@ -2659,7 +2664,12 @@ export function PluginsAndSkillsPage({
                   className="eo-segmented-pill gap-1.5 px-3 text-[12px] whitespace-nowrap cursor-pointer"
                 >
                   <Cable className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("shell.pluginsPage.mcpExternalSubtab")}</span>
+                  <span
+                    className="eo-bold-reserve"
+                    data-label={t("shell.pluginsPage.mcpExternalSubtab")}
+                  >
+                    <span>{t("shell.pluginsPage.mcpExternalSubtab")}</span>
+                  </span>
                   <span className="text-xs text-sp-text-muted font-normal tabular-nums">
                     {customConnectors.length}
                   </span>
