@@ -5710,7 +5710,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             isPanelOpen && panelMode === "docked" && effectivePanelWidth !== null
               ? {
                   display: "grid",
-                  gridTemplateColumns: `minmax(0, 1fr) auto ${effectivePanelWidth}px`,
+                  gridTemplateColumns: "minmax(0, 1fr) auto auto",
                   gridTemplateRows: "minmax(0, 1fr)",
                 }
               : {
@@ -7167,7 +7167,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
               onPointerDown={handleSeparatorPointerDown}
               onKeyDown={handleSeparatorKeyDown}
               onDoubleClick={handleResetPanelWidth}
-              className="group relative z-20 flex h-full w-2 shrink-0 cursor-col-resize items-center justify-center outline-none select-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+              className={cn(
+                "group relative z-20 flex h-full shrink-0 cursor-col-resize items-center justify-center outline-none select-none focus-visible:ring-1 focus-visible:ring-sp-accent",
+                dragPanelCollapsed || panelClosingAnim ? "w-0 overflow-hidden" : "w-2"
+              )}
             >
               <div
                 className={cn(
