@@ -215,7 +215,9 @@ fn sign_single_asset_in_memory(
         asset.resolved_href = None;
         return Ok(());
     };
-    if parsed.scheme() == "file" {
+    // A Windows drive path such as `D:\scenes\B04.tif` also parses as a URL
+    // whose scheme is the drive letter, so it is a local file as well.
+    if parsed.scheme() == "file" || parsed.scheme().len() == 1 {
         asset.resolved_href = None;
         return Ok(());
     }
@@ -2509,6 +2511,57 @@ mod risk_audit_tests {
             "StageDirGuard must remove stage directory on drop"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_drive_letter_band_href_is_a_local_file_and_needs_no_signing() {
+        let mut request = insar_gis::OpticalDerivedRequest {
+            mode: insar_gis::OpticalDerivedMode::SingleSceneClip,
+            aoi_bbox_wgs84: [117.0, 31.0, 117.1, 31.1],
+            aoi_rings_wgs84: None,
+            band_order: vec!["B04".to_owned()],
+            target_crs: None,
+            target_resolution_m: None,
+            resampling: insar_gis::OpticalResampling::Nearest,
+            cloud_mask: insar_gis::OpticalCloudMaskPolicy::None,
+            mosaic_strategy: insar_gis::OpticalMosaicStrategy::QualityFirst,
+            max_temporal_span_days: None,
+            overwrite: false,
+            scenes: vec![insar_gis::OpticalSceneInput {
+                scene_id: "s1".to_owned(),
+                source_kind: insar_gis::OpticalSourceKind::Sentinel2L2a,
+                collection: "sentinel-2-l2a".to_owned(),
+                acquired_at: Some("2026-11-28T00:00:00Z".to_owned()),
+                cloud_cover_pct: Some(1.0),
+                footprint_bbox_wgs84: None,
+                footprint_rings_wgs84: None,
+                native_epsg: None,
+                band_assets: vec![insar_gis::OpticalBandAssetInput {
+                    band_id: "B04".to_owned(),
+                    stable_href: r"D:\scenes\S2A\B04.tif".to_owned(),
+                    resolved_href: Some(
+                        "https://stale.blob.core.windows.net/container/B04.tif".to_owned(),
+                    ),
+                    band_resolution_m: Some(10.0),
+                    role: None,
+                }],
+                qa_asset: None,
+                secondary_qa_asset: None,
+                stac_metadata: None,
+            }],
+            output_tif_path: std::path::PathBuf::from(r"D:\out\clip.tif"),
+            write_lineage_sidecar: false,
+            write_provenance_sidecars: false,
+        };
+
+        super::sign_mpc_optical_request_in_memory(
+            &mut request,
+            insar_core::ProviderNetworkPolicy::direct(),
+            &|| false,
+        )
+        .expect("a drive-letter path is a local file and needs no signing");
+
+        assert_eq!(request.scenes[0].band_assets[0].resolved_href, None);
     }
 
     #[test]
