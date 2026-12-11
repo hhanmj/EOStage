@@ -39,11 +39,14 @@ use serde_json::Map;
 struct TempDir(std::path::PathBuf);
 impl TempDir {
     fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("tail-retry-{}-{nonce}", std::process::id()));
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("tail-retry-{}-{nonce}-{seq}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -917,11 +920,11 @@ impl DownloadWorker for PausableTailWorker {
             *count += 1;
             *count
         };
-        if attempt >= 2 {
+        if attempt == 2 {
             // The tail retry is in flight: a user pause during it must
             // interrupt it (returning Interrupted) instead of burning the
-            // retry. The pause flag is set by the coordinator the moment the
-            // task pauses.
+            // retry. Only attempt 2 watches for the pause; attempt 3 (the
+            // resumed retry) proceeds straight to its request.
             let deadline = Instant::now() + Duration::from_secs(4000);
             while !control.is_paused() && !control.is_cancelled() {
                 if Instant::now() >= deadline {
@@ -1135,6 +1138,9 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
             && task.runtime.active_item_ids.contains(&"flaky".to_owned())
     });
     // The user pauses mid-retry: the worker cooperatively interrupts.
+    // The server recovers right after the pause, so the resumed retry
+    // (attempt 3) succeeds deterministically.
+    server.set_override(AttemptOutcome::Payload("payload-flaky".to_owned()));
     {
         let mut store = store.lock().unwrap();
         let revision = store
@@ -1192,10 +1198,70 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
         2,
         "the reconcile ticks must not re-dispatch the paused retry"
     );
-    // The retry budget survived: the entry sits reverted to pending while
-    // the item is user-paused (a deleted entry would let a later
-    // ResumeItems re-run the item without the 1-retry cap). The resume
-    // re-running the retry is covered by manual_pause_blocks_the_tail_retry.
+    // A manual resume runs the still-pending tail retry once more; it
+    // succeeds (the server recovered) and the strict 1-retry cap holds.
+    {
+        let mut store = store.lock().unwrap();
+        let revision = store
+            .load_task("pause-tail-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "pause-tail-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::ResumeTask,
+                    item_ids: vec![],
+                },
+                event_id: "user-resume-mid-tail".to_owned(),
+                occurred_at: "2026-12-09T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+        let revision = store
+            .load_task("pause-tail-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "pause-tail-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::ResumeItems,
+                    item_ids: vec!["flaky".to_owned()],
+                },
+                event_id: "user-resume-item-mid-tail".to_owned(),
+                occurred_at: "2026-12-09T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+    }
+    wait_for("the resumed tail retry completed", || {
+        worker.attempts_of("flaky") == 3
+            && worker.outcome_of("flaky") == Some(DownloadOutcome::Completed)
+    });
+    assert_eq!(
+        worker.attempts_of("flaky"),
+        3,
+        "the interrupted retry re-ran exactly once after the resume"
+    );
+    let reason = {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                rusqlite::params!["pause-tail-task", "flaky"],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+    };
+    assert!(
+        !reason.contains("批次末尾自动重试"),
+        "a successful resumed retry carries no tail-retry marker: {reason}"
+    );
     scheduler.shutdown();
     server.drop_server();
 }
