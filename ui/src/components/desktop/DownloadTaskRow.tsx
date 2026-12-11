@@ -49,7 +49,15 @@ import { resolveAccountActionFromError } from "../../shell/api/opticalCreateErro
 import { openTaskOutputErrorText, resolveTaskActionErrorText } from "../../shell/api/taskActionFlow.ts";
 import { taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
 import {
+  demDeliverableRoleI18nKey,
+  extractDemDeliverables,
+  extractPathBasename,
+  middleTruncateFilename,
+} from "./taskDetailLogic.ts";
+import {
+  isTauriDesktopHost,
   loadApplicationTaskPage,
+  revealLocalFile,
 } from "../../lib/bridge.ts";
 import {
   detectMissingComponentsFromError,
@@ -277,16 +285,28 @@ export function DownloadTaskRow({
   }, [task.status, task.revision, task.updated_at]);
 
   const hasCachedSingleScene =
-    scenePage?.taskId === task.task_id && scenePage.items.length > 0;
+    scenePage?.taskId === task.task_id &&
+    scenePage.revision === task.revision &&
+    scenePage.items.length > 0;
   const needSingleSceneAutoLoad =
     task.category === "scene_download" &&
     task.items_count === 1 &&
     !hasCachedSingleScene &&
     (!task.scene_items || task.scene_items.length === 0) &&
     (!task.scene_ids || task.scene_ids.length === 0);
+  const needDemDeliverablesAutoLoad =
+    task.category === "dem_convert" &&
+    task.status === "completed" &&
+    !hasCachedSingleScene &&
+    (!task.scene_items || task.scene_items.length === 0);
 
   useEffect(() => {
-    if ((!expanded && !needSingleSceneAutoLoad) || task.category !== "scene_download") return;
+    if (
+      (!expanded && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad) ||
+      (task.category !== "scene_download" && task.category !== "dem_convert")
+    ) {
+      return;
+    }
     let cancelled = false;
     const taskId = task.task_id;
     const revision = task.revision;
@@ -326,7 +346,7 @@ export function DownloadTaskRow({
     return () => {
       cancelled = true;
     };
-  }, [expanded, needSingleSceneAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
+  }, [expanded, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
 
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage
@@ -1152,6 +1172,65 @@ export function DownloadTaskRow({
                             title={cleanReason}
                           >
                             {cleanReason}
+                          </div>
+                        );
+                      })()}
+                      {isDem && (() => {
+                        const deliverables = extractDemDeliverables(item);
+                        if (deliverables.length === 0) return null;
+                        return (
+                          <div
+                            data-testid="dem-deliverables-list"
+                            className="mt-1 pl-4 flex flex-col gap-1"
+                          >
+                            {deliverables.map((deliverable) => {
+                              const roleKey = demDeliverableRoleI18nKey(deliverable.role);
+                              const roleLabel = roleKey ? t(roleKey as MessageKey) : deliverable.role;
+                              const baseName = extractPathBasename(deliverable.path) ?? deliverable.path;
+                              return (
+                                <div
+                                  key={`${deliverable.role}:${deliverable.path}`}
+                                  data-testid={`dem-deliverable-row-${deliverable.role}`}
+                                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                                    <span className="shrink-0 rounded-sp-xs bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary">
+                                      {roleLabel}
+                                    </span>
+                                    <span
+                                      className="font-mono text-sp-text truncate"
+                                      title={deliverable.path}
+                                    >
+                                      {middleTruncateFilename(baseName)}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className="font-mono tabular-nums text-sp-text-muted">
+                                      {formatBytes(deliverable.size_bytes)}
+                                    </span>
+                                    {onOpenFolder && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void (async () => {
+                                            if (isTauriDesktopHost()) {
+                                              const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                              if (res.ok) return;
+                                            }
+                                            await openFolder(onOpenFolder);
+                                          })();
+                                        }}
+                                        aria-label={t("downloads.detail.locateFile")}
+                                        title={deliverable.path}
+                                        className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                                      >
+                                        <FolderOpen className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         );
                       })()}

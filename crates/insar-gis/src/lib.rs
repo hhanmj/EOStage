@@ -150,6 +150,23 @@ impl NativeGisError {
     }
 }
 
+/// Vertical policy of one native DEM conversion.
+///
+/// The two DEM exports are independent product decisions: converting to WGS84
+/// ellipsoid height needs the reviewed vertical grid of the source datum,
+/// while a SARscape export only needs the source raster's own pixels.  Keeping
+/// them apart lets a task produce the raw GeoTIFF plus exactly the outputs the
+/// user asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemVerticalPolicy {
+    /// Apply the reviewed vertical grid of the source model (EGM96/EGM2008)
+    /// to derive WGS84 ellipsoid heights.
+    GridTransform,
+    /// No vertical transformation: every output is derived from the source
+    /// pixels as-is (SARscape export of a raw EGM2008 GeoTIFF).
+    Identity,
+}
+
 /// Runtime-neutral native GIS facade.  The production constructor will bind
 /// only to the product-owned `runtime/gis` directory; it never searches PATH
 /// and never starts Python.
@@ -257,18 +274,29 @@ impl NativeGisEngine {
         raster::verify_dem_pixels(runtime, path.as_ref())
     }
 
+    /// Convert one DEM into its deliverables.
+    ///
+    /// `ellipsoid_output` is `None` when the caller only wants the SARscape
+    /// export derived from the source raster (raw EGM2008 GeoTIFF), and
+    /// `sarscape_output` is `None` when only the WGS84 ellipsoid GeoTIFF is
+    /// wanted.  `vertical_policy` states whether the reviewed vertical grid of
+    /// `source_model` is applied; `Identity` derives every output from the
+    /// source pixels as-is.
     pub fn convert_dem(
         &self,
         input: impl AsRef<Path>,
-        ellipsoid_output: impl AsRef<Path>,
+        ellipsoid_output: Option<&Path>,
         sarscape_output: Option<&Path>,
         source_model: &str,
+        vertical_policy: DemVerticalPolicy,
     ) -> Result<Value, NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         let source_model = source_model.trim().to_ascii_uppercase();
-        let grid_path = if source_model == "WGS84_ELLIPSOID" {
+        let grid_path = if vertical_policy == DemVerticalPolicy::Identity
+            || source_model == "WGS84_ELLIPSOID"
+        {
             None
         } else {
             Some(self.vertical_grids.required_path(&source_model)?)
@@ -277,9 +305,10 @@ impl NativeGisEngine {
             runtime,
             grid_path.as_deref(),
             input.as_ref(),
-            ellipsoid_output.as_ref(),
+            ellipsoid_output,
             sarscape_output,
             &source_model,
+            vertical_policy,
         )
     }
 
@@ -972,12 +1001,18 @@ impl LazyNativeGisEngine {
     pub fn convert_dem(
         &self,
         input: impl AsRef<Path>,
-        ellipsoid_output: impl AsRef<Path>,
+        ellipsoid_output: Option<&Path>,
         sarscape_output: Option<&Path>,
         source_model: &str,
+        vertical_policy: DemVerticalPolicy,
     ) -> Result<Value, NativeGisError> {
-        self.engine()?
-            .convert_dem(input, ellipsoid_output, sarscape_output, source_model)
+        self.engine()?.convert_dem(
+            input,
+            ellipsoid_output,
+            sarscape_output,
+            source_model,
+            vertical_policy,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1647,7 +1682,9 @@ fn vertical_grid_root_for_runtime(runtime_root: &Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::raster;
-    use super::{import_vector, LazyNativeGisEngine, NativeGisEngine, NativeGisErrorCode};
+    use super::{
+        import_vector, DemVerticalPolicy, LazyNativeGisEngine, NativeGisEngine, NativeGisErrorCode,
+    };
     use serde_json::json;
     use std::fs;
 
@@ -1976,7 +2013,13 @@ mod tests {
         let ellipsoid = output_root.join("native_ellipsoid.tif");
         let sarscape = output_root.join("native_dem");
         let result = engine
-            .convert_dem(&dem, &ellipsoid, Some(&sarscape), "EGM96")
+            .convert_dem(
+                &dem,
+                Some(&ellipsoid),
+                Some(&sarscape),
+                "EGM96",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("bounded native DEM conversion");
         assert_eq!(result["ok"], true);
         assert_eq!(result["executed"], true);
@@ -2006,7 +2049,13 @@ mod tests {
         std::fs::create_dir_all(&output_root).expect("native EGM2008 output directory");
         let ellipsoid = output_root.join("native_egm2008_ellipsoid.tif");
         let result = engine
-            .convert_dem(&dem, &ellipsoid, None, "EGM2008")
+            .convert_dem(
+                &dem,
+                Some(&ellipsoid),
+                None,
+                "EGM2008",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("bounded native EGM2008 conversion");
         assert_eq!(result["ok"], true);
         assert_eq!(result["source_vertical_datum"], "EGM2008");
@@ -2044,7 +2093,13 @@ mod tests {
         let ellipsoid = output_root.join("point_ellipsoid.tif");
         let sarscape = output_root.join("point_dem");
         engine
-            .convert_dem(&dem, &ellipsoid, Some(&sarscape), "EGM2008")
+            .convert_dem(
+                &dem,
+                Some(&ellipsoid),
+                Some(&sarscape),
+                "EGM2008",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("Point DEM EGM2008 conversion");
         let output_preview = engine
             .inspect_dem(&ellipsoid)
@@ -2083,7 +2138,13 @@ mod tests {
         std::fs::create_dir_all(&output_root).expect("native nodata output directory");
         let ellipsoid = output_root.join("native_nodata_ellipsoid.tif");
         engine
-            .convert_dem(&nodata_dem, &ellipsoid, None, "EGM96")
+            .convert_dem(
+                &nodata_dem,
+                Some(&ellipsoid),
+                None,
+                "EGM96",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect("native nodata conversion");
         let output_preview = engine
             .inspect_dem(&ellipsoid)
@@ -2165,7 +2226,13 @@ mod tests {
     #[test]
     fn unavailable_native_engine_fails_closed_without_a_worker_fallback() {
         let error = NativeGisEngine::unavailable()
-            .convert_dem("missing.tif", "out.tif", None, "EGM2008")
+            .convert_dem(
+                "missing.tif",
+                Some(std::path::Path::new("out.tif")),
+                None,
+                "EGM2008",
+                DemVerticalPolicy::GridTransform,
+            )
             .expect_err("native DEM execution must not fall back to a Worker");
         assert_eq!(error.code(), NativeGisErrorCode::GisEngineUnavailable);
     }

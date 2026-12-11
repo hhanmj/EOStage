@@ -114,7 +114,6 @@ import {
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
 import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
-import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
 import {
   sarFilterProfile,
   resolveEffectiveNumericBounds,
@@ -158,7 +157,11 @@ export interface WorkbenchDemPlanSummary {
   tileCount: number;
   sourceDatum: string;
   targetDatum: string;
+  convertToWgs84Ellipsoid?: boolean;
+  exportSarscape?: boolean;
+  plannedOutputs?: Array<{ role: string; path: string }>;
   rawDemPath: string;
+  ellipsoidDemPath?: string;
   sarscapeDemPath: string;
   outputDir: string;
 }
@@ -749,6 +752,8 @@ export interface ManualConditionsPanelProps {
   onDemSourceChange?: (source: string) => void;
   autoConvertEllipsoid?: boolean;
   onToggleAutoConvertEllipsoid?: () => void;
+  exportSarscape?: boolean;
+  onToggleExportSarscape?: () => void;
   orbitSourceType?: "current" | "local";
   onOrbitSourceTypeChange?: (type: "current" | "local") => void;
   tiandituToken?: string;
@@ -938,9 +943,11 @@ export function ManualConditionsPanel({
   cancellingSearch = false,
   activeSourceView,
   demSource = "COP30",
-  onDemSourceChange,
+  onDemSourceChange: _onDemSourceChange,
   autoConvertEllipsoid = true,
   onToggleAutoConvertEllipsoid,
+  exportSarscape = true,
+  onToggleExportSarscape,
   orbitSourceType = "current",
   onOrbitSourceTypeChange,
   tiandituToken = "",
@@ -1266,8 +1273,58 @@ export function ManualConditionsPanel({
     return lonSpan * latSpan;
   }, [workingAoi]);
 
-  const handlePreviewDemPlan = async () => {
-    if (!workingAoi || toolPreviewBusy) return;
+  const buildProjectedDemOutputs = (
+    rawDemPath: string,
+    outputDir: string,
+    dataset: string,
+    convertWgs84: boolean,
+    sarscape: boolean,
+  ): Array<{ role: string; path: string }> => {
+    const stem = rawDemPath
+      ? rawDemPath.replace(/\.[^./\\]+$/, "")
+      : `${outputDir ? `${outputDir.replace(/[/\\]+$/, "")}/` : ""}${dataset.toLowerCase()}`;
+    const rawPath = rawDemPath || `${stem}.tif`;
+    const outputs: Array<{ role: string; path: string }> = [{ role: "raw_dem", path: rawPath }];
+    if (convertWgs84) {
+      outputs.push({ role: "ellipsoid_dem", path: `${stem}_ellipsoid.tif` });
+    }
+    if (sarscape) {
+      outputs.push(
+        { role: "sarscape_dem", path: `${stem}_dem` },
+        { role: "sarscape_hdr", path: `${stem}_dem.hdr` },
+        { role: "sarscape_sml", path: `${stem}_dem.sml` },
+      );
+    }
+    return outputs;
+  };
+
+  const demPlanRequestGenRef = useRef(0);
+  const latestDemPreviewParamsRef = useRef({
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  });
+  latestDemPreviewParamsRef.current = {
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  };
+
+  const expectedSourceDatumForDem = (source: string): string => {
+    if (source.startsWith("COP") || source === "FABDEM") return "EGM2008";
+    if (source === "NISAR_DEM" || source.endsWith("_ELLIPSOIDAL")) return "WGS84_ELLIPSOID";
+    return "EGM96";
+  };
+
+  const handlePreviewDemPlan = async (overrides?: {
+    convertToWgs84Ellipsoid?: boolean;
+    exportSarscape?: boolean;
+  }) => {
+    if (!workingAoi) return;
+    const reqGen = ++demPlanRequestGenRef.current;
+    const reqDataset = demSource;
+    const nextWgs84 = overrides?.convertToWgs84Ellipsoid ?? autoConvertEllipsoid;
+    const nextSarscape = overrides?.exportSarscape ?? exportSarscape;
     setToolPreviewBusy(true);
     try {
       const targetOut = toolOptions.demOutputDir.trim();
@@ -1277,28 +1334,116 @@ export function ManualConditionsPanel({
         workingAoi.south,
         workingAoi.north,
         targetOut,
-        demSource
+        reqDataset,
+        "auto",
+        {
+          convertToWgs84Ellipsoid: nextWgs84,
+          exportSarscape: nextSarscape,
+        },
       );
+      if (
+        reqGen !== demPlanRequestGenRef.current ||
+        reqDataset !== latestDemPreviewParamsRef.current.demSource ||
+        nextWgs84 !== latestDemPreviewParamsRef.current.autoConvertEllipsoid ||
+        nextSarscape !== latestDemPreviewParamsRef.current.exportSarscape
+      ) {
+        return;
+      }
       if (plan && plan.ok) {
         const p = (plan.plan || {}) as Record<string, unknown>;
+        const resolvedSourceDatum = String(
+          p.source_vertical_datum || expectedSourceDatumForDem(reqDataset),
+        );
+        const resolvedTargetDatum =
+          typeof p.target_vertical_datum === "string" && p.target_vertical_datum.trim()
+            ? p.target_vertical_datum
+            : nextWgs84
+              ? "WGS84_ELLIPSOID"
+              : resolvedSourceDatum;
+        const resolvedRawPath = String(p.raw_dem_path || "");
+        const resolvedEllipsoidPath = nextWgs84 ? String(p.ellipsoid_dem_path || "") : "";
+        const resolvedSarscapePath = nextSarscape ? String(p.sarscape_ready_dem_path || "") : "";
+        const resolvedOutputs = Array.isArray(p.planned_outputs)
+          ? (p.planned_outputs as Array<{ role: string; path: string }>)
+          : buildProjectedDemOutputs(
+              resolvedRawPath,
+              targetOut,
+              String(p.dataset || reqDataset),
+              nextWgs84,
+              nextSarscape,
+            );
         updateWorkbenchToolOptions({
           lastDemPlanSummary: {
             ok: true,
-            dataset: String(p.dataset || demSource),
+            dataset: String(p.dataset || reqDataset),
             tileCount: typeof p.tile_count === "number" ? p.tile_count : estimatedDemTileCount,
-            sourceDatum: String(p.source_vertical_datum || (demSource.startsWith("COP") ? "EGM2008" : "EGM96")),
-            targetDatum: autoConvertEllipsoid ? "WGS84_ELLIPSOID" : String(p.source_vertical_datum || "EGM2008"),
-            rawDemPath: String(p.raw_dem_path || ""),
-            sarscapeDemPath: autoConvertEllipsoid ? String(p.sarscape_ready_dem_path || "") : "",
+            sourceDatum: resolvedSourceDatum,
+            targetDatum: resolvedTargetDatum,
+            convertToWgs84Ellipsoid: nextWgs84,
+            exportSarscape: nextSarscape,
+            plannedOutputs: resolvedOutputs,
+            rawDemPath: resolvedRawPath,
+            ellipsoidDemPath: resolvedEllipsoidPath,
+            sarscapeDemPath: resolvedSarscapePath,
             outputDir: targetOut,
           },
         });
       }
     } catch {
     } finally {
-      setToolPreviewBusy(false);
+      if (reqGen === demPlanRequestGenRef.current) {
+        setToolPreviewBusy(false);
+      }
     }
   };
+
+  useEffect(() => {
+    const summary = toolOptions.lastDemPlanSummary;
+    if (!summary || !summary.ok) return;
+    if (
+      summary.convertToWgs84Ellipsoid === autoConvertEllipsoid &&
+      summary.exportSarscape === exportSarscape &&
+      summary.dataset === demSource
+    ) {
+      return;
+    }
+    const datasetChanged = summary.dataset !== demSource;
+    const nextSourceDatum = datasetChanged
+      ? expectedSourceDatumForDem(demSource)
+      : summary.sourceDatum;
+    const nextRawPath = datasetChanged ? "" : summary.rawDemPath;
+    const nextTargetDatum = autoConvertEllipsoid ? "WGS84_ELLIPSOID" : nextSourceDatum;
+    const nextOutputs = buildProjectedDemOutputs(
+      nextRawPath,
+      summary.outputDir,
+      demSource,
+      autoConvertEllipsoid,
+      exportSarscape,
+    );
+    const rawEntry = nextOutputs.find((o) => o.role === "raw_dem");
+    const ellipsoidEntry = nextOutputs.find((o) => o.role === "ellipsoid_dem");
+    const sarscapeEntry = nextOutputs.find((o) => o.role === "sarscape_dem");
+    updateWorkbenchToolOptions({
+      lastDemPlanSummary: {
+        ...summary,
+        dataset: demSource,
+        sourceDatum: nextSourceDatum,
+        targetDatum: nextTargetDatum,
+        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        exportSarscape,
+        plannedOutputs: nextOutputs,
+        rawDemPath: rawEntry?.path ?? nextRawPath,
+        ellipsoidDemPath: ellipsoidEntry?.path ?? "",
+        sarscapeDemPath: sarscapeEntry?.path ?? "",
+      },
+    });
+    if (workingAoi && scientificMode === "dem") {
+      void handlePreviewDemPlan({
+        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        exportSarscape,
+      });
+    }
+  }, [autoConvertEllipsoid, exportSarscape, demSource]);
 
   const handlePreviewLocalDemConversion = async () => {
     const trimmed = (localDemPath || "").trim();
@@ -5492,17 +5637,7 @@ export function ManualConditionsPanel({
                 </div>
                 <div className="p-3 pt-0 flex flex-col gap-3">
                   <div className="flex flex-col gap-1">
-                    <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.demSource")}</span>
-                    <SpSelect
-                      value={demSource}
-                      onChange={(val) => onDemSourceChange?.(val)}
-                      options={DEM_DATASET_OPTIONS.filter((opt) => opt.enabled).map((opt) => ({
-                        value: opt.value,
-                        label: opt.label,
-                      }))}
-                      aria-label={t("mapWorkbench.conditions.demSource")}
-                    />
-                    <div className="mt-1 grid grid-cols-2 gap-1.5 rounded-sp-sm bg-sp-surface-muted p-2 text-xs text-sp-text-secondary">
+                    <div className="grid grid-cols-2 gap-1.5 rounded-sp-sm bg-sp-surface-muted p-2 text-xs text-sp-text-secondary">
                       <div>
                         <span className="text-sp-text-muted">{D.sourceDatumLabel}</span>
                         <span className="font-medium text-sp-text">{spec.datum}</span>
@@ -5610,18 +5745,34 @@ export function ManualConditionsPanel({
                     })()}
                   </div>
 
-                  <div className="flex flex-col gap-1">
-                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                  <div className="flex flex-col gap-1.5">
+                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
                       <input
                         type="checkbox"
+                        data-testid="dem-toggle-wgs84-ellipsoid"
                         checked={autoConvertEllipsoid}
                         onChange={() => onToggleAutoConvertEllipsoid?.()}
-                        className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                        className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
                       />
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.autoWgs84")}</span>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.convertToWgs84Ellipsoid")}</span>
                         <span className="text-xs text-sp-text-muted leading-snug">
-                          {D.autoConvertHint.replace("{geoid}", spec.geoid)}
+                          {t("mapWorkbench.conditions.convertToWgs84EllipsoidHint", { geoid: spec.geoid })}
+                        </span>
+                      </div>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
+                      <input
+                        type="checkbox"
+                        data-testid="dem-toggle-export-sarscape"
+                        checked={exportSarscape}
+                        onChange={() => onToggleExportSarscape?.()}
+                        className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
+                      />
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.exportSarscape")}</span>
+                        <span className="text-xs text-sp-text-muted leading-snug">
+                          {t("mapWorkbench.conditions.exportSarscapeHint")}
                         </span>
                       </div>
                     </label>
@@ -5650,23 +5801,59 @@ export function ManualConditionsPanel({
                         {D.boundsPrefix}{workingAoi.west.toFixed(3)}°E ~ {workingAoi.east.toFixed(3)}°E, {workingAoi.south.toFixed(3)}°N ~ {workingAoi.north.toFixed(3)}°N
                       </div>
                     )}
-                    {demSummary && demSummary.ok && (
-                      <div className="border-t border-sp-line pt-1.5 flex flex-col gap-1 text-xs text-sp-text-secondary">
-                        <div>
-                          {D.datumPlanPrefix}<span className="font-medium text-sp-text">{demSummary.sourceDatum} → {demSummary.targetDatum}</span>
+                    {demSummary && demSummary.ok && (() => {
+                      const formatDatum = (datum: string) =>
+                        datum === "WGS84_ELLIPSOID" ? D.datumWgs84Ellipsoid : datum;
+                      const roleLabel = (role: string) => {
+                        switch (role) {
+                          case "raw_dem":
+                            return t("downloads.detail.demRoleRaw");
+                          case "ellipsoid_dem":
+                            return t("downloads.detail.demRoleEllipsoid");
+                          case "sarscape_dem":
+                            return t("downloads.detail.demRoleSarscapeDem");
+                          case "sarscape_hdr":
+                            return t("downloads.detail.demRoleSarscapeHdr");
+                          case "sarscape_sml":
+                            return t("downloads.detail.demRoleSarscapeSml");
+                          default:
+                            return role;
+                        }
+                      };
+                      const outputs = demSummary.plannedOutputs && demSummary.plannedOutputs.length > 0
+                        ? demSummary.plannedOutputs
+                        : buildProjectedDemOutputs(
+                            demSummary.rawDemPath,
+                            demSummary.outputDir,
+                            demSummary.dataset,
+                            demSummary.convertToWgs84Ellipsoid ?? autoConvertEllipsoid,
+                            demSummary.exportSarscape ?? exportSarscape,
+                          );
+                      return (
+                        <div
+                          data-testid="dem-preview-plan-summary"
+                          className="border-t border-sp-line pt-1.5 flex flex-col gap-1 text-xs text-sp-text-secondary"
+                        >
+                          <div>
+                            {D.datumPlanPrefix}
+                            <span className="font-medium text-sp-text">
+                              {formatDatum(demSummary.sourceDatum)} → {formatDatum(demSummary.targetDatum)}
+                            </span>
+                          </div>
+                          <div className="text-sp-text-muted">{t("mapWorkbench.conditions.plannedOutputsLabel")}</div>
+                          <div className="flex flex-col gap-0.5 pl-1">
+                            {outputs.map((item) => (
+                              <div key={`${item.role}:${item.path}`} className="flex items-center justify-between gap-2 min-w-0">
+                                <span className="text-sp-text-muted shrink-0">{roleLabel(item.role)}</span>
+                                <span className="font-mono text-sp-text truncate" title={item.path}>
+                                  {item.path}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                        {demSummary.rawDemPath && (
-                          <div className="truncate" title={demSummary.rawDemPath}>
-                            {D.mosaicArtifactPrefix}<span className="font-mono text-sp-text">{demSummary.rawDemPath}</span>
-                          </div>
-                        )}
-                        {demSummary.sarscapeDemPath && (
-                          <div className="truncate" title={demSummary.sarscapeDemPath}>
-                            SARscape：<span className="font-mono text-sp-text">{demSummary.sarscapeDemPath}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 </div>
               </div>

@@ -22,7 +22,7 @@ import {
   Maximize2,
   Search,
 } from "lucide-react";
-import { useI18n } from "@/i18n";
+import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type {
   AccountId,
@@ -52,6 +52,7 @@ import {
   isTauriDesktopHost,
   loadApplicationTaskEventPage,
   loadApplicationTaskPage,
+  revealLocalFile,
   updateApplicationDownloadTask,
   type TaskEventProjection,
 } from "@/lib/bridge";
@@ -61,12 +62,15 @@ import { hasPendingNisarRecovery } from "@/lib/sourceOperationCoordination";
 import { FrozenProductPreview } from "@/components/FrozenProductPreview";
 import {
   classifyDetailTaskKind,
+  demDeliverableRoleI18nKey,
+  extractDemDeliverables,
   extractPathBasename,
   extractSnapshotItemQuicklookUrl,
   formatTaskBbox,
   formatTaskDuration,
   hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
+  middleTruncateFilename,
 } from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
 import { failureReasonLine, taskCardSizeLine, pauseReasonLine } from "@/shell/api/taskCardLogic";
@@ -2914,6 +2918,74 @@ export function TaskDetailView({
           ) : pageItems.length > 0 ? (
             <div className="space-y-2 max-h-64 overflow-y-auto">
               {pageItems.map((entry) => {
+                const deliverables = extractDemDeliverables({
+                  metadata: (entry.item as { metadata?: Record<string, unknown> | null }).metadata,
+                  destination: entry.destination,
+                  bytes_completed: entry.bytes_completed,
+                });
+                if (deliverables.length > 0) {
+                  return (
+                    <div
+                      key={entry.item.item_id}
+                      data-testid="detail-dem-deliverables"
+                      className="space-y-2"
+                    >
+                      {deliverables.length > 1 && (
+                        <div className="text-xs text-sp-text-muted">
+                          {t("downloads.detail.demDeliverablesCount", { count: deliverables.length })}
+                        </div>
+                      )}
+                      {deliverables.map((deliverable) => {
+                        const roleKey = demDeliverableRoleI18nKey(deliverable.role);
+                        const roleLabel = roleKey ? t(roleKey as MessageKey) : deliverable.role;
+                        const fileName = extractPathBasename(deliverable.path) ?? deliverable.path;
+                        return (
+                          <div
+                            key={`${entry.item.item_id}:${deliverable.role}:${deliverable.path}`}
+                            data-testid={`detail-dem-deliverable-${deliverable.role}`}
+                            className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <span className="shrink-0 rounded-sp-xs bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary">
+                                {roleLabel}
+                              </span>
+                              <span
+                                className="font-mono text-sp-text truncate"
+                                title={deliverable.path}
+                              >
+                                {middleTruncateFilename(fileName)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono tabular-nums text-sp-text-muted">
+                                {formatBytes(deliverable.size_bytes)}
+                              </span>
+                              {onOpenFolder && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void (async () => {
+                                      if (isTauriDesktopHost()) {
+                                        const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                        if (res.ok) return;
+                                      }
+                                      await handleOpenFolderClick();
+                                    })();
+                                  }}
+                                  aria-label={t("downloads.detail.locateFile")}
+                                  title={deliverable.path}
+                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                }
                 const fileName = extractPathBasename(entry.destination) ?? entry.item.display_name;
                 return (
                   <div
@@ -2921,7 +2993,7 @@ export function TaskDetailView({
                     className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
                   >
                     <span className="font-mono text-sp-text truncate" title={entry.destination ?? fileName}>
-                      {fileName}
+                      {middleTruncateFilename(fileName)}
                     </span>
                     <span className="font-mono tabular-nums text-sp-text-muted shrink-0">
                       {formatBytes(entry.bytes_completed)}

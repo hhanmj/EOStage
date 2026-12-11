@@ -252,7 +252,7 @@ export function CompanionDownloadPopover({
               )}
             </div>
             <span className="text-xs text-sp-text-muted">
-              {t("panels.companionDownload.demSubtitle")} · 自动转 WGS84 椭球高
+              {t("panels.companionDownload.demSubtitle")}
             </span>
           </div>
         </div>

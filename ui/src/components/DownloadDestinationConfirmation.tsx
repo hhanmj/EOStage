@@ -236,6 +236,8 @@ export interface DownloadDestinationConfirmationProps {
     includeOrbit: boolean;
     includeGacos: boolean;
     includeDem: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     outputDir: string;
   }) => Promise<void>;
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
@@ -335,6 +337,12 @@ export function DownloadDestinationConfirmation({
   );
   const [sarIncludeDem, setSarIncludeDem] = useState(
     draft.acquisition.frozenParameters?.request_dem === true,
+  );
+  const [demConvertToWgs84, setDemConvertToWgs84] = useState(
+    draft.acquisition.frozenParameters?.dem_convert_to_wgs84_ellipsoid !== false,
+  );
+  const [demExportSarscape, setDemExportSarscape] = useState(
+    draft.acquisition.frozenParameters?.dem_export_sarscape !== false,
   );
   const [liveNisarPreflightStatus, setLiveNisarPreflightStatus] = useState<{
     checked: boolean;
@@ -533,28 +541,28 @@ export function DownloadDestinationConfirmation({
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
       } else {
         await onConfirm(submitting.confirmedDraft);
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
       }
       dispatch({ type: "submission_succeeded" });
@@ -1027,9 +1035,11 @@ export function DownloadDestinationConfirmation({
         {onConfirmSarCompanions && showSentinel1Companions && (
           <div
             data-testid="confirm-sar-companion-section"
-            className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3"
+            className="mt-3 space-y-2 text-sm border-t border-sp-line pt-3"
           >
-            <div className="text-xs font-semibold text-sp-text">Sentinel-1 伴随辅助数据</div>
+            <div className="text-xs font-semibold text-sp-text">
+              {t("panels.downloadDestination.companionSectionTitle")}
+            </div>
             <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
               <Checkbox
                 data-testid="confirm-checkbox-dem"
@@ -1037,8 +1047,37 @@ export function DownloadDestinationConfirmation({
                 disabled={busy}
                 onChange={(event) => setSarIncludeDem(event.target.checked)}
               />
-              <span>30m 参考 DEM</span>
+              <span className="text-sp-text">{t("panels.downloadDestination.companionDemOption")}</span>
             </label>
+            {sarIncludeDem && (
+              <div
+                data-testid="confirm-dem-subtoggles"
+                className="ml-6 flex flex-col gap-1 border-l border-sp-line pl-3 text-xs"
+              >
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
+                    data-testid="confirm-checkbox-dem-wgs84"
+                    checked={demConvertToWgs84}
+                    disabled={busy}
+                    onChange={(event) => setDemConvertToWgs84(event.target.checked)}
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemWgs84")}
+                  </span>
+                </label>
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
+                    data-testid="confirm-checkbox-dem-sarscape"
+                    checked={demExportSarscape}
+                    disabled={busy}
+                    onChange={(event) => setDemExportSarscape(event.target.checked)}
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemSarscape")}
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
         )}
 

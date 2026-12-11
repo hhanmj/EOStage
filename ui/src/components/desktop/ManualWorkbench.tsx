@@ -237,6 +237,8 @@ export interface ManualWorkbenchProps {
   onDemSourceChange?: (source: string) => void;
   autoConvertEllipsoid?: boolean;
   onToggleAutoConvertEllipsoid?: () => void;
+  exportSarscape?: boolean;
+  onToggleExportSarscape?: () => void;
   orbitSourceType?: "current" | "local";
   onOrbitSourceTypeChange?: (type: "current" | "local") => void;
   localSlcPath?: string;
@@ -416,6 +418,8 @@ export function ManualWorkbench({
   onDemSourceChange,
   autoConvertEllipsoid,
   onToggleAutoConvertEllipsoid,
+  exportSarscape,
+  onToggleExportSarscape,
   orbitSourceType,
   onOrbitSourceTypeChange,
   localSlcPath,
@@ -1597,6 +1601,8 @@ export function ManualWorkbench({
         onDemSourceChange={onDemSourceChange}
         autoConvertEllipsoid={autoConvertEllipsoid}
         onToggleAutoConvertEllipsoid={onToggleAutoConvertEllipsoid}
+        exportSarscape={exportSarscape}
+        onToggleExportSarscape={onToggleExportSarscape}
         orbitSourceType={orbitSourceType}
         onOrbitSourceTypeChange={onOrbitSourceTypeChange}
         tiandituToken={tiandituToken}

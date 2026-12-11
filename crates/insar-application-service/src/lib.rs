@@ -15,6 +15,8 @@ mod china_admin_authority;
 mod companion_orbit;
 mod datav_geometry_verification;
 pub mod dem_limits;
+pub mod dem_plan;
+use dem_plan::DemPlannedOutput;
 pub mod experiment_projects;
 mod external_download_task;
 mod gacos_import_service;
@@ -32,6 +34,10 @@ pub mod optical_derived;
 mod optical_preparation;
 mod resource_capabilities;
 
+pub use dem_plan::{
+    deliverables_from_conversion_result, planned_outputs, resolve_dem_export_options,
+    resolve_dem_export_options_from_flags, DemDeliverable, DemExportOptions,
+};
 pub use experiment_projects::{
     ExperimentProjectExportResult, ExperimentProjectItemView, ExperimentProjectSnapshot,
 };
@@ -965,6 +971,13 @@ pub struct DemTaskPlanRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `output_mode`/`target_vertical_datum` request shape.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice (`_dem` + `.hdr` + `.sml`).
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub created_at: String,
 }
 
@@ -987,6 +1000,13 @@ pub struct DemTaskPlan {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Whether this plan converts the source DEM to WGS84 ellipsoid height.
+    pub convert_to_wgs84_ellipsoid: bool,
+    /// Whether this plan exports a SARscape-ready DEM.
+    pub export_sarscape: bool,
+    /// Exact planned deliverables (raw GeoTIFF, ellipsoid GeoTIFF and/or
+    /// SARscape `_dem` + `.hdr` + `.sml`), in scientific order.
+    pub planned_outputs: Vec<DemPlannedOutput>,
     pub created_at: String,
 }
 
@@ -1037,6 +1057,12 @@ pub struct StandaloneDemRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
 }
 
 /// A context-free online DEM task.  The bbox is the task's frozen request
@@ -1053,7 +1079,16 @@ pub struct StandaloneDemTaskRequest {
     pub provider: String,
     pub bbox: Vec<f64>,
     pub output_root: PathBuf,
+    #[serde(default)]
     pub convert: bool,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `convert` flag (conversion + SARscape export coupled).
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `convert` flag.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
 }
@@ -1072,7 +1107,16 @@ pub struct StandaloneDemAoiTaskRequest {
     pub aoi_geojson: Map<String, Value>,
     pub aoi_name: String,
     pub output_root: PathBuf,
+    #[serde(default)]
     pub convert: bool,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `convert` flag (conversion + SARscape export coupled).
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `convert` flag.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
 }
@@ -1182,6 +1226,14 @@ pub struct DemConversionRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `output_mode` / `target_vertical_datum` request shape.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `output_mode` request shape.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub created_at: String,
     pub concurrency: u64,
 }
@@ -2834,6 +2886,50 @@ struct DemWindowCompletion {
 }
 
 impl NativeDemDownloadWorker {
+    fn record_dem_deliverables(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        result: &Value,
+        raw_path: &str,
+    ) -> Result<(), String> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        let recorded = deliverables_from_conversion_result(result, std::path::Path::new(raw_path))
+            .map_err(|reason| format!("NATIVE_DEM_DELIVERABLES_INVALID: {reason}"))?;
+        if recorded.is_empty() {
+            // The operation left no file on disk to record (legacy mock ports);
+            // there is no deliverable truth to persist, and nothing is hidden.
+            return Ok(());
+        }
+        let deliverables = recorded
+            .into_iter()
+            .map(|deliverable| insar_store::StoreTaskDemDeliverable {
+                role: deliverable.role,
+                path: deliverable.path,
+                size_bytes: deliverable.size_bytes,
+            })
+            .collect::<Vec<_>>();
+        let occurred_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut store = store
+            .lock()
+            .map_err(|_| "DEM Store completion state is unavailable".to_owned())?;
+        store
+            .record_task_dem_deliverables(&insar_store::StoreTaskDemDeliverablesRequest {
+                task_id: task_id.to_owned(),
+                item_id: item_id.to_owned(),
+                deliverables,
+                occurred_at,
+            })
+            .map_err(|error| {
+                format!(
+                    "NATIVE_DEM_DELIVERABLES_PERSIST_FAILED: DEM deliverables could not be recorded: {error}"
+                )
+            })?;
+        Ok(())
+    }
+
     fn finalize_dem_windows_if_ready(
         &self,
         work: &DownloadWork,
@@ -2932,6 +3028,21 @@ impl NativeDemDownloadWorker {
             .map_err(|_| "DEM window completion state is unavailable".to_owned())?;
         if accepted {
             tasks.remove(&work.task.task_id);
+            if let Ok(value) = &result {
+                if let Some(merged_input) = value.get("merged_input_path").and_then(Value::as_str) {
+                    // Major-4: every window item of the merged task records the
+                    // same truthful deliverable set, so no item ever falls back
+                    // to a deleted staging file as its raw_dem.
+                    for candidate in &work.task.candidates {
+                        self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &candidate.item_id,
+                            value,
+                            merged_input,
+                        )?;
+                    }
+                }
+            }
             Ok(())
         } else {
             if let Some(completion) = tasks.get_mut(&work.task.task_id) {
@@ -3098,6 +3209,11 @@ impl DownloadWorker for NativeDemDownloadWorker {
                 finished_at: now(),
             };
         }
+        let raw_input_path = payload
+            .get("input_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let operation_result = self.port.call_with_transfer_progress(
             operation.approved_worker_operation.as_str(),
             Value::Object(payload),
@@ -3186,6 +3302,40 @@ impl DownloadWorker for NativeDemDownloadWorker {
                             failure: Some(failure),
                             finished_at: now(),
                         };
+                    }
+                    let window_count = work
+                        .item
+                        .payload
+                        .get("window_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if window_count <= 1 {
+                        // Single-window DEM download: record every file this item
+                        // actually wrote (raw GeoTIFF and any conversion outputs).
+                        let raw_path = &raw_input_path;
+                        if let Err(reason) = self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &work.item.item_id,
+                            &result,
+                            raw_path,
+                        ) {
+                            return DownloadItemResult {
+                                task_id,
+                                item_id,
+                                outcome: DownloadOutcome::Failed,
+                                destination,
+                                bytes_written: 0,
+                                attempt_count: 1,
+                                failure: Some(DownloadFailure {
+                                    code: "NATIVE_DEM_DELIVERABLES_PERSIST_FAILED".to_owned(),
+                                    reason_zh: format!(
+                                        "DEM 交付文件清单无法写入任务记录：{reason}"
+                                    ),
+                                    retryable: false,
+                                }),
+                                finished_at: now(),
+                            };
+                        }
                     }
                 }
                 progress(DownloadItemProgress {
@@ -5327,6 +5477,12 @@ impl ApplicationService {
         let task_stem = dem_task_source_stem(&request.dataset, source_vertical_datum);
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            request.convert,
+            request.convert,
+        );
         let mut payload = Map::new();
         payload.insert(
             "input_path".to_owned(),
@@ -5373,13 +5529,45 @@ impl ApplicationService {
         );
         payload.insert(
             "target_vertical_datum".to_owned(),
-            Value::String("WGS84_ELLIPSOID".to_owned()),
+            Value::String(export_options.target_vertical_datum(source_vertical_datum)),
         );
         payload.insert(
             "output_mode".to_owned(),
-            Value::String("sarscape".to_owned()),
+            Value::String(
+                if export_options.export_sarscape {
+                    "sarscape"
+                } else if export_options.convert_to_wgs84_ellipsoid {
+                    "ellipsoid"
+                } else {
+                    "raw"
+                }
+                .to_owned(),
+            ),
         );
-        payload.insert("convert".to_owned(), Value::Bool(request.convert));
+        payload.insert(
+            "convert".to_owned(),
+            Value::Bool(
+                export_options.convert_to_wgs84_ellipsoid || export_options.export_sarscape,
+            ),
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                planned_outputs(export_options, &input_path, &request.output_root)
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("planned DEM outputs serialize"),
+            ),
+        );
         payload.insert(
             "source_policy".to_owned(),
             Value::String("standalone_bbox".to_owned()),
@@ -5496,6 +5684,12 @@ impl ApplicationService {
         let request_tag = dem_request_file_tag(&request.created_at, &request.task_id)?;
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            request.convert,
+            request.convert,
+        );
         let staging_root = request
             .output_root
             .join(".eostage")
@@ -5568,13 +5762,45 @@ impl ApplicationService {
         );
         operation_payload.insert(
             "target_vertical_datum".to_owned(),
-            Value::String("WGS84_ELLIPSOID".to_owned()),
+            Value::String(export_options.target_vertical_datum(source_vertical_datum)),
         );
         operation_payload.insert(
             "output_mode".to_owned(),
-            Value::String("sarscape".to_owned()),
+            Value::String(
+                if export_options.export_sarscape {
+                    "sarscape"
+                } else if export_options.convert_to_wgs84_ellipsoid {
+                    "ellipsoid"
+                } else {
+                    "raw"
+                }
+                .to_owned(),
+            ),
         );
-        operation_payload.insert("convert".to_owned(), Value::Bool(request.convert));
+        operation_payload.insert(
+            "convert".to_owned(),
+            Value::Bool(
+                export_options.convert_to_wgs84_ellipsoid || export_options.export_sarscape,
+            ),
+        );
+        operation_payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        operation_payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        operation_payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                planned_outputs(export_options, &input_path, &request.output_root)
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("planned DEM outputs serialize"),
+            ),
+        );
         operation_payload.insert(
             "source_policy".to_owned(),
             Value::String("store_owned_aoi".to_owned()),
@@ -5758,6 +5984,47 @@ impl ApplicationService {
         if let Some(mode) = request.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(mode.clone()));
         }
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("sarscape"));
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        payload.insert(
+            "target_vertical_datum".to_owned(),
+            Value::String(
+                export_options.target_vertical_datum(
+                    request
+                        .source_vertical_datum
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                        .as_deref()
+                        .unwrap_or("EGM2008"),
+                ),
+            ),
+        );
         let operation = dem_worker_operation(&request.operation);
         let result = self
             .dem_operation_port
@@ -5986,6 +6253,31 @@ impl ApplicationService {
             });
         }
         self.region_aoi_for_task(&request.region_id)?;
+        let source_vertical_datum = request
+            .source_vertical_datum
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| standalone_dem_source_datum(&request.dataset).to_owned());
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
+        let options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
         Ok(DemTaskPlan {
             request_id: request.request_id.clone(),
             task_id: request.task_id.clone(),
@@ -5997,9 +6289,12 @@ impl ApplicationService {
             operation: request.operation.clone(),
             input_path: request.input_path.clone(),
             output_root: request.output_root.clone(),
-            source_vertical_datum: request.source_vertical_datum.clone(),
-            target_vertical_datum: request.target_vertical_datum.clone(),
+            source_vertical_datum: Some(source_vertical_datum.clone()),
+            target_vertical_datum: Some(options.target_vertical_datum(&source_vertical_datum)),
             output_mode: request.output_mode.clone(),
+            convert_to_wgs84_ellipsoid: options.convert_to_wgs84_ellipsoid,
+            export_sarscape: options.export_sarscape,
+            planned_outputs: planned_outputs(options, &request.input_path, &request.output_root),
             created_at: request.created_at.clone(),
         })
     }
@@ -6029,6 +6324,8 @@ impl ApplicationService {
             source_vertical_datum: request.plan.source_vertical_datum.clone(),
             target_vertical_datum: request.plan.target_vertical_datum.clone(),
             output_mode: request.plan.output_mode.clone(),
+            convert_to_wgs84_ellipsoid: Some(request.plan.convert_to_wgs84_ellipsoid),
+            export_sarscape: Some(request.plan.export_sarscape),
             created_at: request.plan.created_at.clone(),
         })?;
         let aoi = self.region_aoi_for_task(&plan.region_id)?;
@@ -6080,6 +6377,25 @@ impl ApplicationService {
         if let Some(output_mode) = plan.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(output_mode.clone()));
         }
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(plan.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(plan.export_sarscape),
+        );
+        payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                plan.planned_outputs
+                    .iter()
+                    .map(|output| {
+                        serde_json::to_value(output).expect("planned DEM output serializes")
+                    })
+                    .collect(),
+            ),
+        );
         if plan.operation == DemTaskOperation::Convert {
             payload.insert("execute".to_owned(), Value::Bool(true));
         }
@@ -6212,6 +6528,36 @@ impl ApplicationService {
         if let Some(output_mode) = request.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(output_mode.clone()));
         }
+        // Thread the decoupled export options into the frozen task payload so
+        // native_dem_convert never fails with NATIVE_DEM_INVALID_PAYLOAD: an
+        // explicit flag wins, and a legacy output_mode / target_vertical_datum
+        // request resolves each side independently.
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
         if aoi.bbox.len() < 4 {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "formal DEM conversion requires a four-coordinate AOI bbox".to_owned(),
@@ -21379,6 +21725,8 @@ mod tests {
                 source_vertical_datum: None,
                 target_vertical_datum: None,
                 output_mode: None,
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
                 created_at: "2026-08-14T00:00:00Z".to_owned(),
             })
             .expect_err("missing Worker must fail closed");
