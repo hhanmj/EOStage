@@ -200,10 +200,19 @@ export function resolveAgentComposerTotalSceneCount(input: {
   return Math.max(total, loaded);
 }
 
+/** Pre-handoff Agent workspace AOI/filter snapshot so Toggle OFF restores prior state cleanly. */
+export interface HandoffPreStateSnapshot {
+  workingAoi: Bbox | null;
+  workingGeometry: Record<string, unknown> | null;
+  aoiLabel: string;
+  activeBatchFilter?: "all" | string;
+}
+
 /** `null` scope is a brand-new draft; otherwise the owning Agent session. */
 export interface ScopedWorkbenchHandoff {
   scopeSessionId: string | null;
   snapshot: WorkbenchHandoffSnapshot;
+  preState?: HandoffPreStateSnapshot;
 }
 
 export function resolvePendingWorkbenchHandoffForSession(
@@ -239,7 +248,11 @@ export function rebindScopedWorkbenchHandoffOnSessionCreated(
 ): ScopedWorkbenchHandoff | null {
   if (!scoped) return null;
   if (scoped.scopeSessionId === null) {
-    return { scopeSessionId: newSessionId, snapshot: scoped.snapshot };
+    return {
+      scopeSessionId: newSessionId,
+      snapshot: scoped.snapshot,
+      ...(scoped.preState ? { preState: scoped.preState } : {}),
+    };
   }
   return scoped;
 }

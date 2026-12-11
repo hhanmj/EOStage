@@ -686,6 +686,8 @@ export function cacheImportedAgentWorkbenchBatch(
   imported: ImportedAgentWorkbenchBatch,
   options: CacheImportedAgentWorkbenchBatchOptions = {}
 ): AgentSessionWorkspaceState {
+  const sid = imported.state.sessionId.trim();
+  const prev = memoryWorkspaceBySession.get(sid);
   const importedBatch: AgentSessionBatchEntry = {
     batchId: imported.batchId,
     resourceId: imported.state.resourceId,
@@ -695,18 +697,30 @@ export function cacheImportedAgentWorkbenchBatch(
     totalCount: imported.totalCount,
     updatedAtMs: Date.now(),
   };
-  return setAgentSessionWorkspaceCacheState(imported.state.sessionId, {
+  const nextBatches =
+    options.batches ?? [
+      ...(prev?.batches ?? []).filter(
+        (b) => b.batchId !== imported.batchId && (b.scenes.length > 0 || b.totalCount > 0)
+      ),
+      importedBatch,
+    ];
+  const requestedFilter =
+    options.activeBatchFilter ??
+    (nextBatches.length > 1 ? (prev?.activeBatchFilter ?? "all") : "all");
+  const projected = projectAgentSessionBatchCollection(nextBatches, requestedFilter);
+  const hasMultiple = nextBatches.length > 1;
+  return setAgentSessionWorkspaceCacheState(sid, {
     workingAoi: imported.state.workingAoi,
     workingGeometry: imported.state.workingGeometry,
     aoiLabel: imported.state.aoiLabel,
-    batchId: imported.batchId,
-    resourceId: imported.state.resourceId,
-    scenes: options.scenes,
-    rowStates: options.rowStates,
-    batchTotalCount: imported.totalCount,
+    batchId: hasMultiple ? projected.activeBatchId : imported.batchId,
+    resourceId: hasMultiple ? projected.activeResourceId : imported.state.resourceId,
+    scenes: hasMultiple ? projected.scenes : options.scenes,
+    rowStates: hasMultiple ? projected.rowStates : options.rowStates,
+    batchTotalCount: hasMultiple ? projected.totalCount : imported.totalCount,
     selectedSceneId: options.selectedSceneId,
-    batches: options.batches ?? [importedBatch],
-    activeBatchFilter: options.activeBatchFilter,
+    batches: nextBatches,
+    activeBatchFilter: projected.activeFilter,
   });
 }
 
@@ -1535,22 +1549,35 @@ export function resolveAgentTitlebarSceneCount(opts: {
 
 /**
  * Builds an isolated workspace patch that detaches a previously imported Manual Workbench
- * handoff batch while preserving any other search batches owned by the Agent session.
+ * handoff batch while preserving any other search batches owned by the Agent session
+ * and restoring the pre-handoff AOI/filter snapshot.
  */
 export function buildDetachedWorkbenchHandoffPatch(
   workspace: AgentSessionWorkspaceState | null | undefined,
-  importedBatchId?: string | null
+  importedBatchId?: string | null,
+  preState?: {
+    workingAoi: Bbox | null;
+    workingGeometry: Record<string, unknown> | null;
+    aoiLabel: string;
+    activeBatchFilter?: "all" | string;
+  } | null
 ): AgentSessionWorkspacePatch {
   const remainingBatches = importedBatchId
     ? (workspace?.batches ?? []).filter((b) => b.batchId !== importedBatchId)
     : [];
+  const restoredAoiPatch = {
+    workingAoi: preState ? preState.workingAoi : null,
+    workingGeometry: preState ? preState.workingGeometry : null,
+    aoiLabel: preState ? preState.aoiLabel : "",
+  };
   if (remainingBatches.length > 0) {
     const requestedFilter =
       workspace?.activeBatchFilter === importedBatchId
-        ? "all"
-        : (workspace?.activeBatchFilter ?? "all");
+        ? (preState?.activeBatchFilter ?? "all")
+        : (workspace?.activeBatchFilter ?? preState?.activeBatchFilter ?? "all");
     const projected = projectAgentSessionBatchCollection(remainingBatches, requestedFilter);
     return {
+      ...restoredAoiPatch,
       batchId: projected.activeBatchId,
       resourceId: projected.activeResourceId,
       scenes: projected.scenes,
@@ -1562,9 +1589,7 @@ export function buildDetachedWorkbenchHandoffPatch(
     };
   }
   return {
-    workingAoi: null,
-    workingGeometry: null,
-    aoiLabel: "",
+    ...restoredAoiPatch,
     batchId: null,
     resourceId: null,
     scenes: [],

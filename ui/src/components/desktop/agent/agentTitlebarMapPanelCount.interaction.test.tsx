@@ -7,8 +7,10 @@ import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
 import { DesktopTitlebar } from "../DesktopTitlebar";
 import { AgentComposer } from "../AgentComposer";
+import { AgentComposerEyebrow } from "./AgentComposerEyebrow";
 import {
   buildDetachedWorkbenchHandoffPatch,
+  cacheImportedAgentWorkbenchBatch,
   clearAgentSessionWorkspaceCache,
   getAgentSessionWorkspaceState,
   peekAgentSessionWorkspaceState,
@@ -18,6 +20,7 @@ import {
   upsertAgentSessionBatch,
   type AgentSessionWorkspaceState,
 } from "@/shell/api/agentSessionWorkspace";
+import type { HandoffPreStateSnapshot } from "@/shell/api/workbenchAgentHandoff";
 import {
   extractSearchResourceIdFromEvents,
   pickAgentSearchedView,
@@ -429,16 +432,22 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
   );
 
   await suite.test(
-    "5. Workbench reference button toggles on to attach 250 scenes and toggles off to cancel without mutating Map Workbench",
+    "5. Toggle ON/OFF uses cacheImportedAgentWorkbenchBatch + preState AOI restore so non-intersecting session scenes (11) survive",
     () => {
+      const hefeiAoi = { west: 117.0, south: 31.5, east: 117.5, north: 32.0, crs: "EPSG:4326" as const };
+      const wuhanAoi = { west: 114.0, south: 30.2, east: 114.6, north: 30.8, crs: "EPSG:4326" as const };
       const hefeiScenes = Array.from({ length: 11 }, (_, i) => makeScene(`s2-${i + 1}`));
-      const manualScenes = Array.from({ length: 10 }, (_, i) => makeScene(`s1-${i + 1}`));
+      const wuhanScenes = Array.from({ length: 10 }, (_, i) => ({
+        ...makeScene(`s1-${i + 1}`),
+        source_id: "science.sentinel-1.standard.v1",
+        footprint_bbox: wuhanAoi,
+      }));
 
       const initialSessionWs: AgentSessionWorkspaceState = {
         sessionId: "sess-toggle-test",
-        workingAoi: null,
+        workingAoi: hefeiAoi,
         workingGeometry: null,
-        aoiLabel: "Hefei",
+        aoiLabel: "合肥市",
         batchId: "batch-s2-11",
         resourceId: "science.sentinel-2.l2a.v1",
         scenes: hefeiScenes,
@@ -460,6 +469,7 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
       function ToggleHarness() {
         const [manualTotalCount] = useState(250);
         const [hasHandoff, setHasHandoff] = useState(false);
+        const [preState, setPreState] = useState<HandoffPreStateSnapshot | null>(null);
         const [sessionWs, setSessionWs] = useState<AgentSessionWorkspaceState>(initialSessionWs);
         const [input, setInput] = useState("");
 
@@ -470,31 +480,51 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
           draftWorkspace: { workingAoi: null, scenes: [], batchTotalCount: 0 },
         });
 
+        const handleCancel = () => {
+          const detachPatch = buildDetachedWorkbenchHandoffPatch(
+            sessionWs,
+            "batch-imported-250",
+            preState
+          );
+          const next = setAgentSessionWorkspaceCacheState("sess-toggle-test", detachPatch);
+          setSessionWs(next);
+          setPreState(null);
+          setHasHandoff(false);
+        };
+
         const handleToggle = () => {
           if (hasHandoff) {
-            const detachPatch = buildDetachedWorkbenchHandoffPatch(sessionWs, "batch-imported-250");
-            const next = setAgentSessionWorkspaceCacheState("sess-toggle-test", detachPatch);
-            setSessionWs(next);
-            setHasHandoff(false);
+            handleCancel();
             return;
           }
-          const nextBatches = [
-            ...(sessionWs.batches ?? []),
+          setPreState({
+            workingAoi: sessionWs.workingAoi,
+            workingGeometry: sessionWs.workingGeometry,
+            aoiLabel: sessionWs.aoiLabel,
+            activeBatchFilter: sessionWs.activeBatchFilter,
+          });
+          // Exercise production cacheImportedAgentWorkbenchBatch directly (without options.batches)
+          const next = cacheImportedAgentWorkbenchBatch(
             {
               batchId: "batch-imported-250",
-              resourceId: "science.sentinel-1.standard.v1",
-              revision: 1,
-              scenes: manualScenes,
-              rowStates: new Map(),
               totalCount: manualTotalCount,
-              updatedAtMs: 2000,
+              loadedCount: wuhanScenes.length,
+              state: {
+                sessionId: "sess-toggle-test",
+                workingAoi: wuhanAoi,
+                workingGeometry: null,
+                aoiLabel: "武汉市",
+                batchId: "batch-imported-250",
+                resourceId: "science.sentinel-1.standard.v1",
+              },
             },
-          ];
-          const next = setAgentSessionWorkspaceCacheState("sess-toggle-test", {
-            batches: nextBatches,
-            batchTotalCount: 261,
-            scenes: [...hefeiScenes, ...manualScenes],
-          });
+            {
+              scenes: wuhanScenes,
+              rowStates: new Map(),
+              selectedSceneId: null,
+              activeBatchFilter: "all",
+            }
+          );
           setSessionWs(next);
           setHasHandoff(true);
         };
@@ -503,6 +533,8 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
           <div>
             <DesktopTitlebar
               activeRoute="agent"
+              aoiSummary={sessionWs.aoiLabel || null}
+              onOpenAoiModal={() => {}}
               panelToggle={{ open: true, onToggle: () => {}, sceneCount: titlebarCount }}
             />
             <AgentComposer
@@ -511,6 +543,23 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
               onSubmit={() => {}}
               channels={[]}
               channelReadiness={{ ready: true, reason: null } as any}
+              eyebrow={
+                hasHandoff ? (
+                  <AgentComposerEyebrow
+                    hasBoundAoi={Boolean(sessionWs.workingAoi)}
+                    aoiLabel={sessionWs.aoiLabel}
+                    sourceLabel="Sentinel-1"
+                    scenesCount={titlebarCount}
+                    checkedCount={0}
+                    queuedMessages={[]}
+                    workbenchHandoff={{
+                      label: "工作台检索 · Sentinel-1 · 250 景",
+                      onDismiss: handleCancel,
+                      onOpenMap: () => {},
+                    }}
+                  />
+                ) : null
+              }
               hasWorkbenchHandoff={hasHandoff}
               manualWorkbenchHandoff={{
                 hasResults: true,
@@ -535,22 +584,51 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
 
         assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
         assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("11"));
+        assert.ok(view.getByTestId("titlebar-aoi-pill").textContent?.includes("合肥市"));
 
-        // Click once -> attaches workbench latest search (11 + 250 = 261)
+        // Click once -> attaches workbench latest search (Wuhan 250) while preserving Hefei 11 in batches
         fireEvent.click(toggleBtn);
         assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
-        assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("261"));
+        assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("250"));
 
-        // Click again -> cancels/detaches workbench reference, restoring 11 and preserving manual workbench 250
+        // Click toggle again -> cancels/detaches workbench reference, restoring Hefei AOI & 11 scenes
         fireEvent.click(toggleBtn);
         assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
         assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("11"));
-        assert.ok(!view.getByTestId("titlebar-panel-toggle").textContent?.includes("261"));
+        assert.ok(view.getByTestId("titlebar-aoi-pill").textContent?.includes("合肥市"));
         assert.equal(view.getByTestId("manual-workbench-total").textContent, "250");
+
+        // Major-2 regression: Toggle ON again, then click "×" on the unsent eyebrow chip -> detaches cleanly
+        fireEvent.click(toggleBtn);
+        assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
+        const dismissChipBtn = view.getByTestId("btn-dismiss-workbench-handoff");
+        fireEvent.click(dismissChipBtn);
+        assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+        assert.ok(view.queryByTestId("btn-dismiss-workbench-handoff") === null);
+        assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("11"));
+        assert.ok(view.getByTestId("titlebar-aoi-pill").textContent?.includes("合肥市"));
       } finally {
         clearAgentSessionWorkspaceCache();
         cleanup();
       }
+    }
+  );
+
+  await suite.test(
+    "6. DesktopAgentWorkbench routes unsent eyebrow chip × through onCancelWorkbenchHandoff",
+    () => {
+      const src = readFileSync(
+        fileURLToPath(new URL("../DesktopAgentWorkbench.tsx", import.meta.url)),
+        "utf8"
+      );
+      assert.ok(
+        src.includes("onCancelWorkbenchHandoff?: (expectedSnapshotId?: string) => void"),
+        "DesktopAgentWorkbenchProps must declare onCancelWorkbenchHandoff"
+      );
+      assert.ok(
+        src.includes("onCancelWorkbenchHandoff(pendingWorkbenchHandoff.id)"),
+        "Unsent composer eyebrow chip × must invoke onCancelWorkbenchHandoff"
+      );
     }
   );
 });
