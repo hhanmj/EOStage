@@ -143,6 +143,7 @@ const SKILL_BADGE_MAP: Record<Exclude<Locale, "zh-CN">, Record<string, string>> 
 
 const SKILL_AUTHOR_MAP: Record<Exclude<Locale, "zh-CN">, Record<string, string>> = {
   en: {
+    User: "User",
     自定义: "Custom",
     本地导入: "Local Import",
     远程导入: "Remote Import",
@@ -150,6 +151,7 @@ const SKILL_AUTHOR_MAP: Record<Exclude<Locale, "zh-CN">, Record<string, string>>
     "EOStage 扩展库": "EOStage Hub",
   },
   ja: {
+    User: "ユーザー",
     自定义: "カスタム",
     本地导入: "ローカル導入",
     远程导入: "リモート導入",

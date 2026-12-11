@@ -103,6 +103,11 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     resizeMapResults: "地図と結果の幅を調整",
     collapsedValue: "折りたたみ済み",
     pixelsValue: "{value} ピクセル",
+    workbenchSearchSourceChip: "ワークベンチ検索 · {count} シーン",
+    syncedAgentLayerChip: "チャット「{title}」· {count} シーン",
+    hideSyncedLayer: "このチャットレイヤーを非表示",
+    showSyncedLayer: "このチャットレイヤーを表示",
+    removeSyncedLayer: "このチャットレイヤーを削除",
   },
   results: {
     title: "結果",
@@ -271,8 +276,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     geodesyStation: "観測点 {station}",
   },
   row: {
-    ascending: "Ascending",
-    descending: "Descending",
+    ascending: "上昇軌道",
+    descending: "下降軌道",
     alreadyInTask: "タスクに追加済み",
     uncheck: "選択を解除",
     check: "選択",

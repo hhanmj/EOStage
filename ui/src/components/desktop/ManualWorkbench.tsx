@@ -1446,7 +1446,7 @@ export function ManualWorkbench({
                   className="inline-flex h-7 items-center gap-1 rounded-full border border-sp-line bg-sp-surface/95 px-2.5 text-xs font-medium text-sp-text shadow-overlay"
                 >
                   <span className="h-2 w-2 rounded-full bg-sp-accent-fill shrink-0" />
-                  <span>{`工作台检索 · ${scenes.length} 景`}</span>
+                  <span>{t("mapWorkbench.map.workbenchSearchSourceChip", { count: scenes.length })}</span>
                 </span>
               )}
               {syncedAgentLayers.map((layer) => (
@@ -1457,13 +1457,13 @@ export function ManualWorkbench({
                 >
                   <span className="h-2 w-2 rounded-full bg-[#8b5cf6] shrink-0" />
                   <span className="max-w-[11rem] truncate font-medium" title={`${layer.sessionTitle} · ${layer.sourceLabel}`}>
-                    {`来自对话「${layer.sessionTitle}」· ${layer.scenes.length} 景`}
+                    {t("mapWorkbench.map.syncedAgentLayerChip", { title: layer.sessionTitle, count: layer.scenes.length })}
                   </span>
                   <button
                     type="button"
                     data-testid={`btn-toggle-synced-layer-${layer.id}`}
-                    aria-label={layer.visible ? "隐藏该对话图层" : "显示该对话图层"}
-                    title={layer.visible ? "隐藏该对话图层" : "显示该对话图层"}
+                    aria-label={layer.visible ? t("mapWorkbench.map.hideSyncedLayer") : t("mapWorkbench.map.showSyncedLayer")}
+                    title={layer.visible ? t("mapWorkbench.map.hideSyncedLayer") : t("mapWorkbench.map.showSyncedLayer")}
                     onClick={() => onToggleSyncedAgentLayer?.(layer.id)}
                     className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                   >
@@ -1472,8 +1472,8 @@ export function ManualWorkbench({
                   <button
                     type="button"
                     data-testid={`btn-remove-synced-layer-${layer.id}`}
-                    aria-label="移出该对话图层"
-                    title="移出该对话图层"
+                    aria-label={t("mapWorkbench.map.removeSyncedLayer")}
+                    title={t("mapWorkbench.map.removeSyncedLayer")}
                     onClick={() => onRemoveSyncedAgentLayer?.(layer.id)}
                     className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                   >

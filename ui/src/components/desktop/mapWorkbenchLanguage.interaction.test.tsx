@@ -12,6 +12,11 @@ import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale, translate, useI18n, type Locale } from "../../i18n";
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { ManualWorkbench, type ManualWorkbenchProps } from "./ManualWorkbench";
+import { CatalogWorkbenchDock } from "../CatalogWorkbenchDock";
+import { DownloadDestinationConfirmation } from "../DownloadDestinationConfirmation";
+import { createDownloadAcquisitionDraft } from "../../lib/downloadDestinationConfirmation";
+import { projectCatalogRows } from "../../lib/catalogPreview";
+import type { SarProduct } from "../../lib/generated/v3-contracts";
 import { WaybackPanel } from "./WaybackPanel";
 import { AgentComposerEyebrow } from "./agent/AgentComposerEyebrow";
 import type { Bbox } from "../../lib/bridge";
@@ -454,7 +459,7 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
   assert.equal(popoverText.includes("轨道信息"), false, "SAR i popover must not leak 轨道信息");
   assert.equal(popoverText.includes("点击 i 复制"), false, "SAR i popover footer must not leak Chinese");
   assert.ok(popoverText.includes("軌道情報"));
-  assert.ok(popoverText.includes("Ascending"));
+  assert.ok(popoverText.includes("上昇軌道"));
   assert.ok(popoverText.includes("i をクリックして標準英語メタデータをコピー"));
 });
 
@@ -773,6 +778,191 @@ test("AgentComposerEyebrow renders localized ja and en live-context pills withou
     assert.ok(enText.includes("Completed tasks 4"));
     assert.equal(/[\u4e00-\u9fff]/.test(enText), false, `en eyebrow leaked CJK: ${enText}`);
     enView.unmount();
+  } finally {
+    cleanup();
+    setCurrentLocale("zh-CN");
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  }
+});
+
+test("Japanese Map Workbench, CatalogWorkbenchDock, and DownloadDestinationConfirmation have zero hardcoded Chinese leakage", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "ja");
+  setCurrentLocale("ja");
+  try {
+    const view = render(
+      <I18nProvider>
+        <div style={{ width: 1440 }}>
+          <ManualWorkbench
+            {...props}
+            layoutWidth={1440}
+            syncedAgentLayers={[
+              {
+                id: "layer-ja-1",
+                sessionTitle: "Tokyo Survey",
+                sourceLabel: "Sentinel-1",
+                visible: true,
+                scenes: props.scenes,
+              },
+            ]}
+          />
+        </div>
+      </I18nProvider>,
+    );
+
+    const provenanceText = view.getByTestId("workbench-layer-provenance-bar").textContent || "";
+    assert.ok(provenanceText.includes("ワークベンチ検索 · 1 シーン"), `Unexpected provenance chip: ${provenanceText}`);
+    assert.ok(provenanceText.includes("チャット「Tokyo Survey」· 1 シーン"), `Unexpected synced chip: ${provenanceText}`);
+    assert.equal(/工作台检索|来自对话|隐藏该对话图层|移出该对话图层/.test(provenanceText), false);
+    assert.ok((view.container.textContent || "").includes("上昇軌道"));
+    assert.equal((view.container.textContent || "").includes("升轨"), false);
+    cleanup();
+
+    const sarProduct: SarProduct = {
+      product_key: "s1-ja-1",
+      product_id: "S1A_IW_SLC__JA_TEST",
+      scene_id: "S1A_IW_SLC__JA_TEST",
+      provider: "asf",
+      dataset: "SENTINEL-1",
+      platform: "Sentinel-1A",
+      instrument: "C-SAR",
+      processing_level: "SLC",
+      product_family: "sar",
+      beam_mode: "IW",
+      beam_swath: null,
+      polarization: "VV+VH",
+      flight_direction: "ASCENDING",
+      look_direction: "RIGHT",
+      relative_orbit: 69,
+      absolute_orbit: 50000,
+      frame: 450,
+      asf_frame: 450,
+      path: 69,
+      acquisition_start: "2024-04-08T10:01:32Z",
+      acquisition_stop: null,
+      footprint_geojson: null,
+      footprint_bbox: null,
+      download_url: "https://example.invalid/s1.zip",
+      file_name: "S1A_IW_SLC__JA_TEST.zip",
+      file_size_remote: 4200000000,
+      checksum: null,
+      local_path: null,
+      burst: null,
+      native_metadata: {},
+      assets: [],
+    };
+    const dockView = render(
+      <I18nProvider>
+        <CatalogWorkbenchDock
+          products={[sarProduct]}
+          rows={projectCatalogRows([sarProduct], new Set(), null)}
+          selectedProductKeys={new Set()}
+          activeDownloadProductKeys={new Set()}
+          pausedDownloadProductKeys={new Set()}
+          taskProductKeys={new Set()}
+          demTasks={[]}
+          preview={{ product_key: sarProduct.product_key, status: "idle", descriptor: null, url: null, message: "" }}
+          activePreviewProductKey={null}
+          previewProductLabel={sarProduct.product_id}
+          filterQuery=""
+          pageIndex={0}
+          pageSize={100}
+          preferences={{ tab: "results", context: "catalog", heightMode: "normal", heightPx: 300 }}
+          onPreferencesChange={() => {}}
+          onFilterQueryChange={() => {}}
+          onPageIndexChange={() => {}}
+          onActivateProduct={() => {}}
+          onToggleProduct={() => {}}
+          onShowProductInfo={() => {}}
+          onHideProductInfo={() => {}}
+          onCopyProductInfo={() => {}}
+          onAssetDetailsProduct={() => {}}
+          onVisibleProductKeysChange={() => {}}
+          onPauseProduct={() => {}}
+          onResumeProduct={() => {}}
+          onDownloadProduct={() => {}}
+          onSelectAll={() => {}}
+          onClearSelection={() => {}}
+          onDownloadSelected={() => {}}
+        />
+      </I18nProvider>,
+    );
+    const dockText = dockView.container.textContent || "";
+    assert.ok(dockText.includes("カタログ結果"));
+    assert.ok(dockText.includes("全選択"));
+    assert.ok(dockText.includes("ダウンロード"));
+    assert.equal(/目录结果|下载所选|清空筛选|暂无可展示/.test(dockText), false, `CatalogWorkbenchDock leaked zh-CN: ${dockText}`);
+    cleanup();
+
+    const confirmView = render(
+      <I18nProvider>
+        <DownloadDestinationConfirmation
+          draft={createDownloadAcquisitionDraft({
+            sourceBatchId: "batch-ja-confirm",
+            sourceBatchRevision: 1,
+            selectionScope: "checked",
+            selectedProductIds: ["NISAR_L_RSLC_JA_TEST"],
+            selectedProductCount: 1,
+            destinationPrefill: "/tmp/downloads",
+            layout: "sar_dataset_processing",
+            taskPolicy: "manual",
+            concurrency: 2,
+            selectedScenes: [
+              {
+                scene_id: "NISAR_L_RSLC_JA_TEST",
+                file_name: "NISAR_L_RSLC_JA_TEST.h5",
+                platform: "NISAR",
+                product_type: "RSLC",
+                beam_mode: null,
+                polarization: "HH+HV",
+                acquisition_datetime: "2025-05-01T00:00:00Z",
+                absolute_orbit: null,
+                relative_orbit: 12,
+                path: 12,
+                frame: 34,
+                orbit_direction: "ascending",
+                file_size_remote: 1024 * 1024 * 1024,
+                has_url: true,
+              },
+            ],
+            acquisition: {
+              kind: "nisar_subset",
+              frozenParameters: {
+                subset_aoi: geometry,
+                frequency: "A",
+                transfer_mode: "subset_only",
+                polarizations: ["HH", "HV"],
+              },
+            },
+          })}
+          chooseDirectory={async () => null}
+          selectedScenes={[
+            {
+              scene_id: "NISAR_L_RSLC_JA_TEST",
+              file_name: "NISAR_L_RSLC_JA_TEST.h5",
+              platform: "NISAR",
+              product_type: "RSLC",
+              beam_mode: null,
+              polarization: "HH+HV",
+              acquisition_datetime: "2025-05-01T00:00:00Z",
+              absolute_orbit: null,
+              relative_orbit: 12,
+              path: 12,
+              frame: 34,
+              orbit_direction: "ascending",
+              file_size_remote: 1024 * 1024 * 1024,
+              has_url: true,
+            },
+          ]}
+          onCancel={() => {}}
+          onConfirm={async () => {}}
+          onConfirmNisarSubset={async () => {}}
+        />
+      </I18nProvider>,
+    );
+    const confirmText = confirmView.container.textContent || "";
+    assert.ok(confirmText.includes("配信方式"));
+    assert.ok(confirmText.includes("選択済みシーン一覧（1 シーン）"));
+    assert.equal(/交付方式|已选景清单|整景原包下载|频段 \(Frequency\)|极化通道/.test(confirmText), false, `DownloadDestinationConfirmation leaked zh-CN: ${confirmText}`);
   } finally {
     cleanup();
     setCurrentLocale("zh-CN");

@@ -103,6 +103,11 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     resizeMapResults: "Resize map and results columns",
     collapsedValue: "Collapsed",
     pixelsValue: "{value} pixels",
+    workbenchSearchSourceChip: "Workbench · {count} scenes",
+    syncedAgentLayerChip: "From chat \"{title}\" · {count} scenes",
+    hideSyncedLayer: "Hide chat layer",
+    showSyncedLayer: "Show chat layer",
+    removeSyncedLayer: "Remove chat layer",
   },
   results: {
     title: "Results",

@@ -2721,11 +2721,12 @@ function MapProviderStatusOverlay({
 }
 
 function MetricScaleBar({ resolution }: { resolution: number }) {
+  const { t } = useI18n();
   const scale = resolveMetricScale(resolution);
   return (
     <div
       data-testid="map-scale-bar"
-      aria-label={`比例尺 ${scale.label}`}
+      aria-label={t("panels.map.scaleBarAria", { label: scale.label })}
       className={cn(
         MAP_CHIP_BASE_CLASS,
         "pointer-events-none flex shrink-0 select-none flex-col items-center justify-center gap-0.5 px-2 text-[10px] leading-none font-medium tabular-nums text-sp-text backdrop-blur-md",
@@ -4502,7 +4503,7 @@ function WorkbenchMapComponent({
     if (typeof pickFile !== "function") return;
     try {
       const picked = await pickFile(t("panels.map.loadLocalPmTiles"), [
-        "PMTiles 瓦片归档 (*.pmtiles)",
+        t("panels.map.pmtilesFilterLabel"),
       ]);
       if (picked && picked.ok && picked.path && picked.path.trim()) {
         setLayersOpen(false);

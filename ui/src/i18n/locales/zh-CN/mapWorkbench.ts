@@ -101,6 +101,11 @@ export const mapWorkbench = {
     resizeMapResults: "调整地图与结果宽度",
     collapsedValue: "已收起",
     pixelsValue: "{value} 像素",
+    workbenchSearchSourceChip: "工作台检索 · {count} 景",
+    syncedAgentLayerChip: "来自对话「{title}」· {count} 景",
+    hideSyncedLayer: "隐藏该对话图层",
+    showSyncedLayer: "显示该对话图层",
+    removeSyncedLayer: "移出该对话图层",
   },
   results: {
     title: "结果",

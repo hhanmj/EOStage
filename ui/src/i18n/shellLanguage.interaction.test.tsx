@@ -252,3 +252,20 @@ test("TaskArtifactsVerificationPanel renders zero CJK in English and zero Simpli
     cleanup();
   }
 });
+
+test("PluginsAndSkillsPage renders Japanese UI without Simplified-Chinese leakage", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "ja");
+  const view = render(
+    <I18nProvider>
+      <PluginsAndSkillsPage />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.getByText("プラグインとスキル"));
+  });
+  const text = view.container.textContent || "";
+  assert.ok(text.includes("モジュールとスキル"));
+  assert.ok(text.includes("MCP・外部ツール"));
+  assert.equal(/作者：|内置脱水|远程导入|插件与技能|分析技能|扩展与工具连接/.test(text), false, `PluginsAndSkillsPage in ja leaked zh-CN: ${text.slice(0, 300)}`);
+});
