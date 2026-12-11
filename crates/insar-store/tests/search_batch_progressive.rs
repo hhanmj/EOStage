@@ -144,7 +144,7 @@ fn publish_loading(store: &mut TaskStore, request_id: &str, batch_id: &str, arri
     append(store, request_id, &candidates(0, arrived));
     assert_eq!(
         store
-            .publish_search_batch_staging_progressive(request_id, None)
+            .publish_search_batch_staging_progressive(request_id, None, false)
             .unwrap(),
         batch_id
     );
@@ -417,7 +417,7 @@ fn publication_needs_one_full_page_and_is_unique() {
     begin(&mut store, "request", "batch-small");
     append(&mut store, "request", &candidates(0, PAGE as usize - 1));
     assert!(store
-        .publish_search_batch_staging_progressive("request", None)
+        .publish_search_batch_staging_progressive("request", None, false)
         .is_err());
     assert!(matches!(
         store
@@ -431,11 +431,11 @@ fn publication_needs_one_full_page_and_is_unique() {
         &candidates(PAGE as usize - 1, PAGE as usize),
     );
     store
-        .publish_search_batch_staging_progressive("request", Some(7))
+        .publish_search_batch_staging_progressive("request", Some(7), false)
         .unwrap();
     assert!(matches!(
         store
-            .publish_search_batch_staging_progressive("request", None)
+            .publish_search_batch_staging_progressive("request", None, false)
             .unwrap_err(),
         StoreError::AlreadyExists
     ));

@@ -965,7 +965,7 @@ fn restarted_service_surfaces_interrupted_batch_in_source_views_for_optical_and_
                 .append_search_batch_staging_candidates(req_id, &items)
                 .unwrap();
             store
-                .publish_search_batch_staging_progressive(req_id, Some(500))
+                .publish_search_batch_staging_progressive(req_id, Some(500), false)
                 .unwrap();
         }
     }
@@ -1011,6 +1011,247 @@ fn restarted_service_surfaces_interrupted_batch_in_source_views_for_optical_and_
     assert_eq!(progress.loaded_count, 250);
     assert_eq!(progress.remote_total, Some(500));
     service.shutdown().unwrap();
+}
+
+/// Restart recovery must preserve search-state isolation: an isolated Agent
+/// loading batch is sealed as interrupted with `view_eligible = 0`, so
+/// Manual Map Workbench's `source_views()` keeps pointing at Manual's own
+/// batch; Manual loading batches keep the existing interrupted-recovery
+/// behavior (view-eligible like any frozen user search).
+#[test]
+fn restart_recovery_keeps_isolated_agent_batch_view_ineligible() {
+    let db = TempStore::new();
+    let catalog = Arc::new(Catalog {
+        queries: Mutex::new(Vec::new()),
+        response: scenes_response(250),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::clone(&catalog) as Arc<dyn LiveCatalogSearch>,
+        Arc::new(NoDownload),
+    ));
+    // Manual Workbench runs a search on dataset X: source_views records
+    // batch A (250 scenes).
+    let mut manual = request();
+    manual.request_id = "manual-recovery-250".to_owned();
+    service
+        .search_start_with_options(manual, false)
+        .expect("manual search admitted");
+    let manual_terminal = wait_terminal(&service, "manual-recovery-250");
+    assert_eq!(manual_terminal.stage, SearchProgressStage::Done);
+    let manual_batch_id = manual_terminal
+        .batch_id
+        .expect("manual search names its frozen batch");
+    let manual_view = service
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(manual_view.item_count, 250);
+    service.shutdown().unwrap();
+
+    // The process ends while an isolated Agent search on the same dataset is
+    // still loading (its published loading row is recorded isolated), exactly
+    // as the streaming publication would have left it.
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        store
+            .mark_source_view_pending(
+                "science.hls.l30.v2",
+                "agent-recovery-req",
+                "2030-11-05T00:00:00Z",
+            )
+            .unwrap();
+        let batch_header = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-agent-recovery".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: "2030-11-05T00:00:01Z".to_owned(),
+            aoi_name: "测试区".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                    "logical_dataset": "optical.hls.l30.v2",
+                    "provider_id": "microsoft.planetary-computer",
+                    "native_collection_id": "hls2-l30",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: Vec::new(),
+        };
+        let workbench = SearchWorkbenchState {
+            batch_id: "batch-agent-recovery".to_owned(),
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 50,
+            revision: 0,
+        };
+        store
+            .begin_search_batch_staging(&insar_store::StoreSearchBatchStagingRequest {
+                request_id: "agent-recovery-req".to_owned(),
+                batch_header,
+                workbench,
+                max_candidates: 500,
+            })
+            .unwrap();
+        let items = (0..250)
+            .map(|idx| SnapshotItem {
+                item_id: format!("batch-agent-recovery-item-{idx:03}"),
+                provider_id: "microsoft.planetary-computer".to_owned(),
+                display_name: format!("Scene {idx}"),
+                acquisition_datetime: Some("2026-10-01T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .append_search_batch_staging_candidates("agent-recovery-req", &items)
+            .unwrap();
+        store
+            .publish_search_batch_staging_progressive("agent-recovery-req", Some(500), true)
+            .unwrap();
+    }
+
+    // Restart: the new service seals every loading batch as interrupted.
+    let restarted = ApplicationService::new(ApplicationServiceConfig::business_store(&db.0));
+    // Manual Workbench's source_views still points at its own 250-scene
+    // batch: the interrupted Agent batch stays view-ineligible.
+    let views = restarted.source_views().unwrap();
+    let view = views
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        view.batch_id.as_deref(),
+        Some(manual_batch_id.as_str()),
+        "restart recovery must not move Manual Workbench's source_views to the interrupted Agent batch"
+    );
+    assert_eq!(view.item_count, 250);
+    assert_eq!(view.pending_request_id, None);
+
+    // The Agent batch exists, sealed as interrupted with its arrived rows.
+    let agent_page = restarted
+        .batch_page(&insar_store::StoreBatchPageRequest {
+            batch_id: "batch-agent-recovery".to_owned(),
+            revision: 0,
+            page: 0,
+            page_size: 10,
+        })
+        .unwrap();
+    assert_eq!(
+        agent_page.state,
+        insar_core::SearchBatchProgressState::Interrupted
+    );
+    assert_eq!(agent_page.loaded_count, 250);
+    // ... and its header row stays view_eligible = 0.
+    let agent_eligible: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row(
+            "SELECT view_eligible FROM search_batch_headers WHERE batch_id = ?1",
+            ["batch-agent-recovery"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        agent_eligible, 0,
+        "isolated Agent batch is never view-eligible"
+    );
+
+    // Manual loading batches keep the existing recovery behavior: seeding one
+    // and reconciling it seals it view-eligible like any frozen user search.
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        store
+            .mark_source_view_pending(
+                "science.hls.l30.v2",
+                "manual-recovery-req",
+                "2030-11-05T00:00:00Z",
+            )
+            .unwrap();
+        let batch_header = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-manual-recovery".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: "2030-11-05T00:00:02Z".to_owned(),
+            aoi_name: "测试区".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                "logical_dataset": "optical.hls.l30.v2",
+                "provider_id": "microsoft.planetary-computer",
+                "native_collection_id": "hls2-l30",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: Vec::new(),
+        };
+        let workbench = SearchWorkbenchState {
+            batch_id: "batch-manual-recovery".to_owned(),
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 50,
+            revision: 0,
+        };
+        store
+            .begin_search_batch_staging(&insar_store::StoreSearchBatchStagingRequest {
+                request_id: "manual-recovery-req".to_owned(),
+                batch_header,
+                workbench,
+                max_candidates: 500,
+            })
+            .unwrap();
+        let items = (0..250)
+            .map(|idx| SnapshotItem {
+                item_id: format!("batch-manual-recovery-item-{idx:03}"),
+                provider_id: "microsoft.planetary-computer".to_owned(),
+                display_name: format!("Scene {idx}"),
+                acquisition_datetime: Some("2026-10-01T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .append_search_batch_staging_candidates("manual-recovery-req", &items)
+            .unwrap();
+        store
+            .publish_search_batch_staging_progressive("manual-recovery-req", Some(500), false)
+            .unwrap();
+        assert_eq!(store.interrupt_loading_search_batches().unwrap(), 1);
+    }
+    let manual_eligible: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row(
+            "SELECT view_eligible FROM search_batch_headers WHERE batch_id = ?1",
+            ["batch-manual-recovery"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        manual_eligible, 1,
+        "Manual interrupted batch stays view-eligible"
+    );
+    let manual_view = restarted
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(
+        manual_view.batch_id.as_deref(),
+        Some("batch-manual-recovery"),
+        "Manual interrupted recovery still advances Manual Workbench's view"
+    );
+    restarted.shutdown().unwrap();
 }
 
 #[test]

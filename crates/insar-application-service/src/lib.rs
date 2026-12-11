@@ -10802,7 +10802,11 @@ impl ApplicationService {
                 max_candidates: continuation_cap,
             })?;
             store.append_search_batch_staging_candidates(&request.request_id, &candidates)?;
-            store.publish_search_batch_staging_progressive(&request.request_id, remote_total)?;
+            store.publish_search_batch_staging_progressive(
+                &request.request_id,
+                remote_total,
+                !activate_workbench,
+            )?;
             Ok(())
         })?;
         Ok(unified_search::SarFirstPageOutcome::StagedForContinuation(
@@ -11336,6 +11340,10 @@ impl ApplicationService {
             chunk: Vec<SnapshotItem>,
             mapped_count: u64,
             progressive: &'a ProgressiveDelivery,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: bool,
         }
 
         impl StagingStreamSink<'_> {
@@ -11353,7 +11361,11 @@ impl ApplicationService {
                     if staged >= insar_store::PROGRESSIVE_PUBLICATION_ROWS {
                         let remote_total = self.progressive.remote_total();
                         self.service
-                            .publish_catalogue_progressive(&self.request.request_id, remote_total)
+                            .publish_catalogue_progressive(
+                                &self.request.request_id,
+                                remote_total,
+                                self.isolated,
+                            )
                             .map_err(application_to_provider_error)?;
                         self.progressive.mark_published(remote_total);
                     }
@@ -11485,6 +11497,10 @@ impl ApplicationService {
             chunk: Vec::with_capacity(CATALOGUE_STREAMING_CHUNK),
             mapped_count: 0,
             progressive: &progressive,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: !activate_workbench,
         };
         // Once rows are readable, a failed source ends the search with them
         // kept instead of falling back to another source.
@@ -13129,10 +13145,14 @@ impl ApplicationService {
     }
 
     /// #22 B slice 3(c): make a staging request readable as a loading batch.
+    // `isolated` marks an Agent session search: its loading batch is never
+    // eligible for Manual Map Workbench's per-source view indexing, including
+    // after restart recovery.
     fn publish_catalogue_progressive(
         &self,
         request_id: &str,
         remote_total: Option<u64>,
+        isolated: bool,
     ) -> Result<(), ApplicationServiceError> {
         self.with_business_runtime(|runtime| {
             let mut store = runtime
@@ -13140,7 +13160,7 @@ impl ApplicationService {
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
             store
-                .publish_search_batch_staging_progressive(request_id, remote_total)
+                .publish_search_batch_staging_progressive(request_id, remote_total, isolated)
                 .map(|_| ())
                 .map_err(ApplicationServiceError::from)
         })

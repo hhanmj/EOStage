@@ -2425,7 +2425,11 @@ mod error_tests {
                         })
                         .collect();
                     store.append_search_batch_staging_candidates(req_id, &items)?;
-                    store.publish_search_batch_staging_progressive(req_id, Some(count as u64))?;
+                    store.publish_search_batch_staging_progressive(
+                        req_id,
+                        Some(count as u64),
+                        false,
+                    )?;
                     Ok(())
                 })
                 .unwrap();
@@ -2741,7 +2745,7 @@ mod error_tests {
                     })
                     .collect();
                 store.append_search_batch_staging_candidates(req_id, &items)?;
-                store.publish_search_batch_staging_progressive(req_id, Some(251))?;
+                store.publish_search_batch_staging_progressive(req_id, Some(251), false)?;
                 Ok(())
             })
             .unwrap();
@@ -2893,7 +2897,7 @@ mod error_tests {
                         })
                         .collect();
                     store.append_search_batch_staging_candidates(req, &items)?;
-                    store.publish_search_batch_staging_progressive(req, Some(251))?;
+                    store.publish_search_batch_staging_progressive(req, Some(251), false)?;
                     Ok(())
                 })
                 .unwrap();
