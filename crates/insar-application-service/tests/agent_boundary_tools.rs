@@ -104,6 +104,25 @@ impl GlobalBoundaryProvider for AmbiguousGlobalProvider {
         _limit: usize,
     ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
         self.searches.fetch_add(1, Ordering::SeqCst);
+        if query == "Windhoek" {
+            // Namibia (NA) alongside a US candidate so country filtering is observable.
+            return Ok(vec![
+                Self::candidate(
+                    "Windhoek",
+                    "Khomas, Namibia",
+                    "relation:na",
+                    "NA",
+                    [16.8, -22.6, 17.1, -22.5],
+                ),
+                Self::candidate(
+                    "Windhoek District",
+                    "United States",
+                    "relation:us",
+                    "US",
+                    [-100.0, 37.0, -99.0, 38.0],
+                ),
+            ]);
+        }
         if query != "Springfield" {
             return Ok(Vec::new());
         }
@@ -310,6 +329,37 @@ fn placeholder_identity_and_region_values_are_normalized_to_not_provided() {
     );
     assert_eq!(exact["count"], 1);
     assert_eq!(exact["selection_required"], false);
+}
+
+#[test]
+fn namibia_country_code_is_preserved_while_other_placeholders_are_stripped() {
+    // "NA" is Namibia's ISO alpha-2 code, not an unknown placeholder: the
+    // country filter must keep working for Namibia while n/a / unknown are
+    // still normalized away.
+    let (service, _store, _searches, _resolves) = fixture();
+    let mut port = HostPort::new(AgentApplication(Arc::new(service)));
+
+    let namibia = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({"query": "Windhoek", "country_code": "NA"}),
+    );
+    assert_eq!(namibia["count"], 1, "{namibia}");
+    assert_eq!(namibia["matched_count"], 1, "{namibia}");
+    assert_eq!(namibia["candidates"][0]["country_code"], "NA");
+
+    for stripped in ["n/a", "unknown", "all", "?"] {
+        let upper = read(
+            &mut port,
+            "application_admin_boundary_search",
+            json!({"query": "Windhoek", "country_code": stripped}),
+        );
+        assert_eq!(
+            upper["count"], 2,
+            "{stripped} must be normalized away, not applied as a filter: {upper}"
+        );
+        assert_eq!(upper["matched_count"], 2, "{upper}");
+    }
 }
 
 #[test]
