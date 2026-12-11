@@ -343,6 +343,60 @@ async fn first_consecutive_repeat_of_write_tool_still_hard_stops() {
 }
 
 #[tokio::test]
+async fn first_read_repeat_of_array_result_is_wrapped_with_guidance() {
+    // A cacheable read tool that answers with a bare array (e.g. source_list)
+    // is wrapped on the first repeat so the guidance and the cache flag both
+    // reach the model and the UI summary.
+    struct ArrayReadDispatcher;
+    impl Dispatcher for ArrayReadDispatcher {
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+            Box::pin(async { Ok(json!(["src-a", "src-b"])) })
+        }
+        fn is_cacheable_read_tool(&self, tool_id: &str) -> bool {
+            tool_id == "source_list"
+        }
+    }
+    let tools = [ToolDescription {
+        name: "source_list".into(),
+        description: "list sources".into(),
+        parameters: json!({"type":"object"}),
+    }];
+    let error = AgentLoop { max_steps: 5 }
+        .run(
+            &SameCall("source_list"),
+            &ArrayReadDispatcher,
+            &tools,
+            Checkpoint::new(vec![Message {
+                role: "user".into(),
+                content: "List sources".into(),
+            }]),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RepeatedCall);
+    let checkpoint = error.checkpoint.expect("checkpoint attached");
+    let tool_texts: Vec<String> = checkpoint
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.clone())
+        .collect();
+    let wrapped = tool_texts.last().expect("the wrapped repeat result");
+    assert!(
+        wrapped.contains("\"sources\":[\"src-a\",\"src-b\"]"),
+        "{wrapped}"
+    );
+    assert!(wrapped.contains("\"cached_same_run\":true"), "{wrapped}");
+    assert!(wrapped.contains("guidance_zh"), "{wrapped}");
+}
+
+#[tokio::test]
 async fn a_repeated_or_unoffered_tool_call_has_its_own_error_kind() {
     let tools = [ToolDescription {
         name: "read_catalog".into(),

@@ -6386,6 +6386,59 @@ fn identical_consecutive_tool_calls_end_as_repeated_tool_call() {
     check("AgentErrorPayload", &error);
 }
 
+/// A cacheable read-only tool (admin_boundary_search) may repeat once: the
+/// second identical call is answered from read_call_cache with a guidance
+/// note instead of ending the turn, and only the third consecutive repeat
+/// triggers repeated_tool_call.
+#[test]
+fn repeated_cacheable_read_call_hits_read_call_cache_then_repeated_tool_call() {
+    let f = fixture("read-repeat-cache", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("b1", "admin_boundary_search", json!({"query": "四川"})),
+        tool_turn("b2", "admin_boundary_search", json!({"query": "四川"})),
+        tool_turn("b3", "admin_boundary_search", json!({"query": "四川"})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "查四川行政区", SendContext::default())
+        .unwrap();
+    let error = first_error(&f);
+    assert_eq!(error["code"], "repeated_tool_call", "{error}");
+    assert_eq!(f.run_status(&run_id), "failed");
+    // Only the first call reached the service; the second was served from
+    // the same-run read cache.
+    assert_eq!(
+        f.fake.boundary_searches.load(Ordering::SeqCst),
+        1,
+        "the repeat must hit read_call_cache, not the service"
+    );
+    let seen = f.replay.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "two reads plus the repeat that stopped");
+    let tool_texts: Vec<String> = seen
+        .iter()
+        .flatten()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.clone())
+        .collect();
+    // The last tool result is the cached repeat (the first result is
+    // replayed in history, hence more than one entry).
+    let cached = tool_texts.last().expect("a cached tool result");
+    assert!(
+        cached.contains("\"cached_same_run\":true"),
+        "the second call must be marked as a cache hit: {}",
+        cached
+    );
+    assert!(
+        cached.contains("guidance_zh") && cached.contains("该只读查询本轮已返回"),
+        "the cached repeat must carry the guidance note: {}",
+        cached
+    );
+    assert!(
+        tool_texts.iter().any(|t| !t.contains("guidance_zh")),
+        "the first call must not carry guidance: {tool_texts:?}"
+    );
+}
+
 /// A local path in the user's message is replaced in the body that is sent
 /// (it never leaves the machine) and the run goes on instead of failing.
 #[test]
@@ -13770,6 +13823,80 @@ fn mixed_single_and_multi_question_fields_prefer_questions_and_summary_keeps_det
         !failed_summary.contains("mutually exclusive"),
         "the exclusivity deadlock must be gone: {failed_summary}"
     );
+}
+
+#[test]
+fn empty_questions_array_falls_back_to_single_fields_or_is_rejected() {
+    // An empty `questions` array carries no question: with legacy
+    // single-question fields present it falls back to them; alone it is a
+    // concrete invalid-parameters request.
+    let f = fixture("question-empty-array", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "qe-1",
+            "ask_user_question",
+            json!({
+                "question_zh": "单题正文",
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": []
+            }),
+        ),
+        tool_turn("qe-2", "ask_user_question", json!({"questions": []})),
+        raw_turn("已确认，继续下一步。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "确认筛选细节", SendContext::default())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_card = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "single-question fallback card not emitted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let qid = q_card.payload["question_id"].as_str().unwrap().to_owned();
+    let questions = q_card.payload["questions"].as_array().unwrap().clone();
+    assert_eq!(questions.len(), 1, "empty questions array must fall back");
+    assert_eq!(questions[0]["question_zh"], "单题正文");
+
+    let res = f
+        .host
+        .question_answer(
+            &qid,
+            json!([{"question_id": "q1", "values": ["a"], "labels_zh": ["A"]}]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(res["status"], "answered");
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
+
+    // `{"questions": []}` alone is rejected with its concrete detail.
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let failed = page
+        .events
+        .iter()
+        .filter(|e| e.kind == "tool_round" && e.payload["tool_id"] == json!("ask_user_question"))
+        .map(|e| {
+            e.payload["output_summary"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .find(|s| s.contains("questions must be an array of 1 to 4 items"))
+        .expect("empty questions array alone must be rejected");
+    assert!(failed.contains("查询条件格式不对"), "{failed}");
 }
 
 #[test]

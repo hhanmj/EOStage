@@ -284,13 +284,18 @@ fn placeholder_identity_and_region_values_are_normalized_to_not_provided() {
     assert_eq!(result["matched_count"], 2);
     assert_eq!(result["selection_required"], true);
 
-    // Case-insensitive ASCII placeholders behave the same.
+    // Case-insensitive ASCII placeholders behave the same, and optional
+    // region / filter placeholders (province, country_code, level) are
+    // normalized too.
     let upper = read(
         &mut port,
         "application_admin_boundary_search",
         json!({
             "query": "Springfield",
             "city": "ALL",
+            "province": "全部",
+            "country_code": "all",
+            "level": "不限",
             "provider_object_id": "Unknown"
         }),
     );
@@ -305,6 +310,40 @@ fn placeholder_identity_and_region_values_are_normalized_to_not_provided() {
     );
     assert_eq!(exact["count"], 1);
     assert_eq!(exact["selection_required"], false);
+}
+
+#[test]
+fn genuine_invalid_codes_and_all_placeholder_inputs_are_rejected() {
+    // Non-placeholder invalid codes keep the strict provider validation;
+    // all-placeholder inputs must not silently resolve to a default search.
+    let (service, _store, searches, _resolves) = fixture();
+    let mut port = HostPort::new(AgentApplication(Arc::new(service)));
+
+    for bad in ["4200", "abc123", "4200001"] {
+        let input = json!({"province": "湖北", "provider_object_id": bad});
+        let error = port
+            .read("application_admin_boundary_search", &input)
+            .err()
+            .unwrap_or_else(|| panic!("{bad} must be rejected"));
+        assert_eq!(error, ErrorClass::InvalidParameters, "{bad}");
+    }
+    assert_eq!(
+        searches.load(Ordering::SeqCst),
+        0,
+        "invalid codes must be rejected before any service call"
+    );
+
+    let all_placeholder = json!({"provider_object_id": "?"});
+    let error = port
+        .read("application_admin_boundary_search", &all_placeholder)
+        .err()
+        .expect("all-placeholder input must be rejected");
+    assert_eq!(error, ErrorClass::InvalidParameters);
+    assert_eq!(
+        searches.load(Ordering::SeqCst),
+        0,
+        "rejected input must not reach the service"
+    );
 }
 
 #[test]

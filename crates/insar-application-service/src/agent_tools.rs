@@ -1051,7 +1051,7 @@ pub(crate) fn normalize_agent_s1_capabilities(capabilities: &mut Value) {
 fn is_unknown_placeholder(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "?" | "？" | "unknown" | "none" | "null" | "all" | "全部"
+        "?" | "？" | "unknown" | "none" | "null" | "all" | "n/a" | "na" | "全部" | "不限" | "无"
     )
 }
 
@@ -1578,13 +1578,13 @@ impl UnifiedApplication for AgentApplication {
             .get("country_code")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_unknown_placeholder(value))
             .map(|value| value.to_ascii_uppercase());
         let level_filter = input
             .get("level")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_unknown_placeholder(value))
             .map(str::to_owned);
         let provider_object_filter = input
             .get("provider_object_id")
@@ -1596,8 +1596,8 @@ impl UnifiedApplication for AgentApplication {
             .as_deref()
             .and_then(Self::normalize_provider_object_identity);
         let request = AdminBoundarySearchRequest {
-            query: str_field("query"),
-            province: str_field("province"),
+            query: placeholder_to_empty(str_field("query")),
+            province: placeholder_to_empty(str_field("province")),
             city: placeholder_to_empty(str_field("city")),
             district: placeholder_to_empty(str_field("district")),
             provider_object_id: provider_search_filter,
@@ -1605,6 +1605,17 @@ impl UnifiedApplication for AgentApplication {
             // reflects real ambiguity even when the caller asks for one row.
             limit: Some(20),
         };
+        // Placeholder-only input must not silently resolve to a whole-China
+        // default search; it is a concrete invalid-parameters request that
+        // the host maps to a targeted service_invalid_input hint.
+        if request.query.is_empty()
+            && request.province.is_empty()
+            && request.city.is_empty()
+            && request.district.is_empty()
+            && provider_object_filter.is_none()
+        {
+            return Err(ErrorClass::InvalidParameters);
+        }
         let response = self
             .0
             .admin_boundary_search(&request)

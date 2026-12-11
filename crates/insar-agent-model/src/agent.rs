@@ -1149,13 +1149,26 @@ fn deduplicate_tool_call_ids(calls: &mut [ToolCall], existing_messages: &[Messag
 /// Guidance appended to the cached result of the first consecutive repeat of a
 /// cacheable read-only tool: the dispatcher serves it from `read_call_cache`,
 /// and the model is told to advance on the existing result instead of ending
-/// the turn or re-calling.
+/// the turn or re-calling. Failed results and bare arrays (e.g. `source_list`)
+/// are wrapped so the guidance always reaches the model and the UI summary.
 fn append_read_repeat_guidance(result: &mut Value) {
-    if let Some(obj) = result.as_object_mut() {
-        obj.insert(
-            "guidance_zh".into(),
-            serde_json::json!("该只读查询本轮已返回，请直接基于现有结果推进下一步，勿再次重复调用"),
-        );
+    if result.get("error").is_some() || result.get("ok") == Some(&Value::Bool(false)) {
+        return;
+    }
+    let guidance =
+        serde_json::json!("该只读查询本轮已返回，请直接基于现有结果推进下一步，勿再次重复调用");
+    match result {
+        Value::Object(obj) => {
+            obj.insert("guidance_zh".into(), guidance);
+        }
+        Value::Array(arr) => {
+            *result = serde_json::json!({
+                "sources": arr,
+                "cached_same_run": true,
+                "guidance_zh": guidance,
+            });
+        }
+        _ => {}
     }
 }
 

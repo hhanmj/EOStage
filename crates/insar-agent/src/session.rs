@@ -3498,7 +3498,7 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             .or_else(|| safe.get("error"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && *s != "[local]");
         let msg = safe
             .get("message_zh")
             .or_else(|| safe.get("message"))
@@ -3508,11 +3508,12 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
         // Keep the concrete sanitized `detail` (the specific conflict,
         // e.g. which fields clash) so failed rows explain why; the generic
         // message_zh alone hides the real cause from the UI and the model.
+        // Skip placeholders and a detail that only restates the message.
         let detail = safe
             .get("detail")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|d| !d.is_empty())
+            .filter(|d| !d.is_empty() && *d != "[local]" && Some(*d) != msg)
             .map(|d| d.chars().take(160).collect::<String>());
         let mut combined = match (reason, msg) {
             (Some(r), Some(m)) => format!("{r}：{m}"),
@@ -5674,17 +5675,25 @@ fn validate_question_card_args(
     };
 
     let has_questions = map.get("questions").is_some_and(|v| !v.is_null());
+    // An empty `questions` array is treated as omitted when legacy
+    // single-question fields are present: Responses strict filling can emit
+    // both, and an empty array carries no question to show. Without those
+    // fields it stays a concrete invalid-parameters request.
+    let questions_is_empty_array = map
+        .get("questions")
+        .is_some_and(|v| v.as_array().is_some_and(|arr| arr.is_empty()));
+    let use_questions = has_questions && !questions_is_empty_array;
     let has_single_fields = ["question_zh", "options", "multi_select"]
         .iter()
         .any(|k| map.get(*k).is_some_and(|v| !v.is_null()));
-    if has_questions && has_single_fields {
+    if use_questions && has_single_fields {
         // Responses strict normalization can force the model to fill every
         // top-level field, so legacy single-question fields may arrive next to
         // `questions`. Prefer `questions` (the canonical multi-question form,
         // where a single question is a length-1 array) and ignore the legacy
         // single-question fields instead of deadlocking on exclusivity.
     }
-    if has_questions {
+    if use_questions {
         let Some(raw_questions) = map.get("questions").and_then(Value::as_array) else {
             return Err("questions must be an array of 1 to 4 items".into());
         };
@@ -5788,6 +5797,9 @@ fn validate_question_card_args(
         }));
     }
 
+    if has_questions && questions_is_empty_array && !has_single_fields {
+        return Err("questions must be an array of 1 to 4 items".into());
+    }
     let question_zh = map
         .get("question_zh")
         .and_then(Value::as_str)
