@@ -137,6 +137,7 @@ import {
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
 import {
+  buildDetachedWorkbenchHandoffPatch,
   filterBatchCollectionByAoi,
   findAgentSceneBatchOwner,
   cacheImportedAgentWorkbenchBatch,
@@ -11097,13 +11098,58 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     ]
   );
 
+  const effectivePendingWorkbenchHandoff = useMemo(
+    () => resolvePendingWorkbenchHandoffForSession(
+      scopedPendingHandoff,
+      hasActiveAgentSession ? activeAgentSessionId : null
+    ),
+    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
+  );
+
+  const cancelManualWorkbenchHandoff = useCallback(
+    async (activeHandoff: WorkbenchHandoffSnapshot) => {
+      setScopedPendingHandoff((prev) => dismissScopedWorkbenchHandoff(prev, activeHandoff.id));
+      const sid = activeAgentSessionIdRef.current;
+      if (!sid) {
+        void handoffOrchestrator.clear(async () => {});
+        setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+        return;
+      }
+      agentSessionClearGenerationsRef.current.bump(sid);
+      const currentWs = peekAgentSessionWorkspaceState(sid);
+      const detachPatch = buildDetachedWorkbenchHandoffPatch(
+        currentWs,
+        activeHandoff.importedBatchId ?? null
+      );
+      const updatedCache = setAgentSessionWorkspaceCacheState(sid, detachPatch);
+      if (activeAgentSessionIdRef.current === sid) {
+        setAgentSessionWorkspace(updatedCache);
+      }
+      try {
+        const saved = await handoffOrchestrator.clear(() =>
+          setAgentSessionWorkspaceState(sid, detachPatch)
+        );
+        if (saved !== undefined && activeAgentSessionIdRef.current === sid) {
+          setAgentSessionWorkspace(saved);
+        }
+      } catch (error) {
+        console.warn("Cancel Agent workbench handoff failed:", error);
+      }
+    },
+    [handoffOrchestrator]
+  );
+
   const handleSendManualWorkbenchToAgent = useCallback(() => {
     void applyManualWorkbenchHandoff({ switchToAgent: true });
   }, [applyManualWorkbenchHandoff]);
 
   const handlePullManualWorkbenchIntoAgent = useCallback(() => {
+    if (effectivePendingWorkbenchHandoff) {
+      void cancelManualWorkbenchHandoff(effectivePendingWorkbenchHandoff);
+      return;
+    }
     void applyManualWorkbenchHandoff({ switchToAgent: false });
-  }, [applyManualWorkbenchHandoff]);
+  }, [effectivePendingWorkbenchHandoff, cancelManualWorkbenchHandoff, applyManualWorkbenchHandoff]);
 
   const handleDismissWorkbenchHandoff = useCallback((expectedSnapshotId?: string) => {
     setScopedPendingHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedSnapshotId));
@@ -11157,13 +11203,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [handoffOrchestrator]
   );
 
-  const effectivePendingWorkbenchHandoff = useMemo(
-    () => resolvePendingWorkbenchHandoffForSession(
-      scopedPendingHandoff,
-      hasActiveAgentSession ? activeAgentSessionId : null
-    ),
-    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
-  );
+  // effectivePendingWorkbenchHandoff moved above handlePullManualWorkbenchIntoAgent
 
   const handleOpenAgentInMapWorkbench = useCallback(
     async (targetResourceId?: string | null, targetBatchId?: string | null) => {

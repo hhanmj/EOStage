@@ -6,11 +6,14 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
 import { DesktopTitlebar } from "../DesktopTitlebar";
+import { AgentComposer } from "../AgentComposer";
 import {
+  buildDetachedWorkbenchHandoffPatch,
   clearAgentSessionWorkspaceCache,
   getAgentSessionWorkspaceState,
   peekAgentSessionWorkspaceState,
   resolveAgentTitlebarSceneCount,
+  setAgentSessionWorkspaceCacheState,
   setAgentSessionWorkspaceState,
   upsertAgentSessionBatch,
   type AgentSessionWorkspaceState,
@@ -421,6 +424,132 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
         } else {
           (window as any).__TAURI_INTERNALS__ = prevTauri;
         }
+      }
+    }
+  );
+
+  await suite.test(
+    "5. Workbench reference button toggles on to attach 250 scenes and toggles off to cancel without mutating Map Workbench",
+    () => {
+      const hefeiScenes = Array.from({ length: 11 }, (_, i) => makeScene(`s2-${i + 1}`));
+      const manualScenes = Array.from({ length: 10 }, (_, i) => makeScene(`s1-${i + 1}`));
+
+      const initialSessionWs: AgentSessionWorkspaceState = {
+        sessionId: "sess-toggle-test",
+        workingAoi: null,
+        workingGeometry: null,
+        aoiLabel: "Hefei",
+        batchId: "batch-s2-11",
+        resourceId: "science.sentinel-2.l2a.v1",
+        scenes: hefeiScenes,
+        batchTotalCount: 11,
+        batches: [
+          {
+            batchId: "batch-s2-11",
+            resourceId: "science.sentinel-2.l2a.v1",
+            revision: 1,
+            scenes: hefeiScenes,
+            rowStates: new Map(),
+            totalCount: 11,
+            updatedAtMs: 1000,
+          },
+        ],
+        activeBatchFilter: "all",
+      };
+
+      function ToggleHarness() {
+        const [manualTotalCount] = useState(250);
+        const [hasHandoff, setHasHandoff] = useState(false);
+        const [sessionWs, setSessionWs] = useState<AgentSessionWorkspaceState>(initialSessionWs);
+        const [input, setInput] = useState("");
+
+        const titlebarCount = resolveAgentTitlebarSceneCount({
+          isIsolated: true,
+          activeSessionId: "sess-toggle-test",
+          sessionWorkspace: sessionWs,
+          draftWorkspace: { workingAoi: null, scenes: [], batchTotalCount: 0 },
+        });
+
+        const handleToggle = () => {
+          if (hasHandoff) {
+            const detachPatch = buildDetachedWorkbenchHandoffPatch(sessionWs, "batch-imported-250");
+            const next = setAgentSessionWorkspaceCacheState("sess-toggle-test", detachPatch);
+            setSessionWs(next);
+            setHasHandoff(false);
+            return;
+          }
+          const nextBatches = [
+            ...(sessionWs.batches ?? []),
+            {
+              batchId: "batch-imported-250",
+              resourceId: "science.sentinel-1.standard.v1",
+              revision: 1,
+              scenes: manualScenes,
+              rowStates: new Map(),
+              totalCount: manualTotalCount,
+              updatedAtMs: 2000,
+            },
+          ];
+          const next = setAgentSessionWorkspaceCacheState("sess-toggle-test", {
+            batches: nextBatches,
+            batchTotalCount: 261,
+            scenes: [...hefeiScenes, ...manualScenes],
+          });
+          setSessionWs(next);
+          setHasHandoff(true);
+        };
+
+        return (
+          <div>
+            <DesktopTitlebar
+              activeRoute="agent"
+              panelToggle={{ open: true, onToggle: () => {}, sceneCount: titlebarCount }}
+            />
+            <AgentComposer
+              value={input}
+              onInputChange={setInput}
+              onSubmit={() => {}}
+              channels={[]}
+              channelReadiness={{ ready: true, reason: null } as any}
+              hasWorkbenchHandoff={hasHandoff}
+              manualWorkbenchHandoff={{
+                hasResults: true,
+                sourceId: "science.sentinel-1.standard.v1",
+                sourceLabel: "Sentinel-1",
+                loadedCount: 10,
+                totalCount: manualTotalCount,
+                selectedCount: 0,
+              }}
+              onPullFromManualWorkbench={handleToggle}
+            />
+            <div data-testid="manual-workbench-total">{manualTotalCount}</div>
+          </div>
+        );
+      }
+
+      try {
+        clearAgentSessionWorkspaceCache();
+        setAgentSessionWorkspaceCacheState("sess-toggle-test", initialSessionWs);
+        const view = render(<ToggleHarness />);
+        const toggleBtn = view.getByTestId("btn-pull-workbench-handoff");
+
+        assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+        assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("11"));
+
+        // Click once -> attaches workbench latest search (11 + 250 = 261)
+        fireEvent.click(toggleBtn);
+        assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
+        assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("261"));
+
+        // Click again -> cancels/detaches workbench reference, restoring 11 and preserving manual workbench 250
+        fireEvent.click(toggleBtn);
+        assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+        assert.ok(view.getByTestId("titlebar-panel-toggle").textContent?.includes("11"));
+        assert.ok(!view.getByTestId("titlebar-panel-toggle").textContent?.includes("261"));
+        assert.equal(view.getByTestId("manual-workbench-total").textContent, "250");
+      } finally {
+        clearAgentSessionWorkspaceCache();
+        cleanup();
       }
     }
   );

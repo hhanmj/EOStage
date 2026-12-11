@@ -1532,3 +1532,46 @@ export function resolveAgentTitlebarSceneCount(opts: {
   }
   return effectiveBatchTotalCount;
 }
+
+/**
+ * Builds an isolated workspace patch that detaches a previously imported Manual Workbench
+ * handoff batch while preserving any other search batches owned by the Agent session.
+ */
+export function buildDetachedWorkbenchHandoffPatch(
+  workspace: AgentSessionWorkspaceState | null | undefined,
+  importedBatchId?: string | null
+): AgentSessionWorkspacePatch {
+  const remainingBatches = importedBatchId
+    ? (workspace?.batches ?? []).filter((b) => b.batchId !== importedBatchId)
+    : [];
+  if (remainingBatches.length > 0) {
+    const requestedFilter =
+      workspace?.activeBatchFilter === importedBatchId
+        ? "all"
+        : (workspace?.activeBatchFilter ?? "all");
+    const projected = projectAgentSessionBatchCollection(remainingBatches, requestedFilter);
+    return {
+      batchId: projected.activeBatchId,
+      resourceId: projected.activeResourceId,
+      scenes: projected.scenes,
+      rowStates: projected.rowStates,
+      batchTotalCount: projected.totalCount,
+      selectedSceneId: null,
+      batches: remainingBatches,
+      activeBatchFilter: projected.activeFilter,
+    };
+  }
+  return {
+    workingAoi: null,
+    workingGeometry: null,
+    aoiLabel: "",
+    batchId: null,
+    resourceId: null,
+    scenes: [],
+    rowStates: new Map<string, RowTaskState>(),
+    batchTotalCount: 0,
+    selectedSceneId: null,
+    batches: [],
+    activeBatchFilter: "all",
+  };
+}

@@ -505,8 +505,10 @@ export const agent = {
     dismissWorkbenchHandoff: "移除工作台检索引用",
     viewWorkbenchHandoffOnMap: "在 Agent 地图中查看带入的工作台检索结果",
     pullWorkbenchResults: "引用工作台最近检索",
+    cancelWorkbenchResults: "取消引用工作台最近检索",
     pullWorkbenchResultsTooltip: "导入工作台：{name} · {count} 景",
     pullWorkbenchResultsTooltipSelected: "导入工作台：{name} · {count} 景（已选 {selected} 景）",
+    cancelWorkbenchResultsTooltip: "已引用工作台检索（{name} · {count} 景），再次点击取消引用",
     handoffAttachmentLimitError: "已附加的附件与工作台检索引用合计超过 {max} 项上限，请先移除 1 个附件或关闭工作台引用后再发送",
   },
   conversation: {
