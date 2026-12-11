@@ -447,8 +447,12 @@ impl TailRetryBookkeeping {
                 || runtime.failed_item_ids.contains(&key.1)
                 || runtime.skipped_item_ids.contains(&key.1)
                 || runtime.cancelled_item_ids.contains(&key.1);
+            // A user-paused item still owns its entry: the pause reverted a
+            // dispatched retry to pending, and deleting the entry here would
+            // let a later ResumeItems re-run the item without the 1-retry cap.
             let owns_state = runtime.active_item_ids.contains(&key.1)
-                || runtime.queued_item_ids.contains(&key.1);
+                || runtime.queued_item_ids.contains(&key.1)
+                || runtime.paused_item_ids.contains(&key.1);
             if terminal || !owns_state {
                 self.entries.remove(&key);
             }
@@ -2224,6 +2228,7 @@ fn coordinate(
             .map(|pending| pending.retry_at.saturating_duration_since(Instant::now()))
             .fold(timeout, Duration::min);
         let message = receiver.recv_timeout(receive_timeout);
+
         disk.begin_iteration();
         let mut run_schedule = match message {
             Ok(Message::Shutdown) => {
@@ -3353,10 +3358,10 @@ fn settle_exhausted_tail_retries(
     orbit_gate: &OrbitRecheckGate,
     finish_backoff: &UnrecordedFinishBackoff,
     orbit_now: u64,
-) {
+) -> bool {
     if runtime.task_paused {
         // A user hold always wins; the entries survive for later.
-        return;
+        return false;
     }
     let exhausted: Vec<String> = runtime
         .queued_item_ids
@@ -3365,7 +3370,7 @@ fn settle_exhausted_tail_retries(
         .cloned()
         .collect();
     if exhausted.is_empty() {
-        return;
+        return false;
     }
     if tail_batch_work_remains(
         runtime,
@@ -3375,8 +3380,9 @@ fn settle_exhausted_tail_retries(
         finish_backoff,
         orbit_now,
     ) {
-        return;
+        return false;
     }
+    let mut settled = false;
     for item_id in exhausted {
         let key = (task.task_id.clone(), item_id.clone());
         let Some(settle_result) = tail_retries.take_settle_result(&key) else {
@@ -3398,8 +3404,10 @@ fn settle_exhausted_tail_retries(
             // tail-retry-exhausted note.
             persist_result(store, &settle_result);
             tail_retries.remove(&key);
+            settled = true;
         }
     }
+    settled
 }
 
 /// Waiting rows whose item is no longer in the schedulable, queued state are
@@ -3801,7 +3809,10 @@ fn schedule_stored_task(
     // Item 49: settle exhausted tail-retry items once no sibling batch work
     // remains — sibling tail retries all ran to completion first. This runs
     // before the claims so a settled item is no longer queued.
-    settle_exhausted_tail_retries(
+    // Item 49: settle exhausted tail-retry items once no sibling batch work
+    // remains. When this settles the task, no redundant scheduling work
+    // runs in this tick.
+    if settle_exhausted_tail_retries(
         store,
         &task,
         &runtime,
@@ -3809,7 +3820,9 @@ fn schedule_stored_task(
         orbit_gate,
         finish_backoff,
         orbit_now,
-    );
+    ) {
+        return;
+    }
     // Item 49 claim gate: while healthy sibling work remains, a deferred
     // (pending) tail-retry item stays out of the ordinary claims; once the
     // batch tail is reached it is claimed for its strictly-once retry. An

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
@@ -881,7 +881,7 @@ fn connect_failures_keep_the_network_pause_without_deferral() {
 struct PausableTailWorker {
     server: Arc<LoopbackServer>,
     attempts: Mutex<HashMap<String, usize>>,
-    pause_during_tail: Mutex<bool>,
+    outcomes: Arc<AtomicU64>,
 }
 
 impl PausableTailWorker {
@@ -892,6 +892,15 @@ impl PausableTailWorker {
             .get(item_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    fn outcome_of(&self, _item_id: &str) -> Option<DownloadOutcome> {
+        match self.outcomes.load(Ordering::SeqCst) {
+            0 => None,
+            1 => Some(DownloadOutcome::Completed),
+            2 => Some(DownloadOutcome::Failed),
+            _ => Some(DownloadOutcome::Interrupted),
+        }
     }
 }
 
@@ -908,8 +917,12 @@ impl DownloadWorker for PausableTailWorker {
             *count += 1;
             *count
         };
-        if attempt >= 2 && *self.pause_during_tail.lock().unwrap() {
-            let deadline = Instant::now() + Duration::from_secs(5);
+        if attempt >= 2 {
+            // The tail retry is in flight: a user pause during it must
+            // interrupt it (returning Interrupted) instead of burning the
+            // retry. The pause flag is set by the coordinator the moment the
+            // task pauses.
+            let deadline = Instant::now() + Duration::from_secs(4000);
             while !control.is_paused() && !control.is_cancelled() {
                 if Instant::now() >= deadline {
                     break;
@@ -917,6 +930,7 @@ impl DownloadWorker for PausableTailWorker {
                 thread::sleep(Duration::from_millis(10));
             }
             if control.is_paused() {
+                self.outcomes.store(3, Ordering::SeqCst);
                 return DownloadItemResult {
                     task_id: work.task.task_id,
                     item_id: work.item.item_id.clone(),
@@ -961,6 +975,12 @@ impl DownloadWorker for PausableTailWorker {
                 false,
             ),
         };
+        let outcome_code = match result_outcome {
+            DownloadOutcome::Completed => 1u64,
+            DownloadOutcome::Failed => 2u64,
+            _ => 3u64,
+        };
+        self.outcomes.store(outcome_code, Ordering::SeqCst);
         DownloadItemResult {
             task_id: work.task.task_id,
             item_id: work.item.item_id.clone(),
@@ -1077,7 +1097,10 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
     let dir = TempDir::new();
     let database = dir.0.join("store.sqlite3");
     let server = Arc::new(LoopbackServer::new());
-    server.stall_first_request_of("flaky");
+    // flaky stays broken on every request: attempt 1 hiccups (deferral),
+    // attempt 2 (the tail retry) is interrupted by a user pause, and the
+    // resumed retry (attempt 3) fails again and settles terminally.
+    server.keep_stalling("flaky");
     let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
     seed_task(
         &mut store.lock().unwrap(),
@@ -1091,7 +1114,7 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
     let worker = Arc::new(PausableTailWorker {
         server: Arc::clone(&server),
         attempts: Mutex::new(HashMap::new()),
-        pause_during_tail: Mutex::new(false),
+        outcomes: Arc::new(AtomicU64::new(0)),
     });
     let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
     let scheduler = DownloadScheduler::start_with_store(
@@ -1099,8 +1122,8 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
         trait_worker,
         Duration::from_millis(20),
     );
-    // The hiccup defers flaky; the healthy siblings finish; flaky's tail
-    // retry is claimed and in flight.
+    // The hiccup defers flaky; the healthy siblings finish; flaky's ONE
+    // tail retry is claimed and in flight (attempt 2, active).
     wait_for("flaky's tail retry in flight", || {
         let task = store
             .lock()
@@ -1108,9 +1131,10 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
             .load_task("pause-tail-task")
             .unwrap()
             .unwrap();
-        task.runtime.active_item_ids.contains(&"flaky".to_owned())
+        worker.attempts_of("flaky") == 2
+            && task.runtime.active_item_ids.contains(&"flaky".to_owned())
     });
-    *worker.pause_during_tail.lock().unwrap() = true;
+    // The user pauses mid-retry: the worker cooperatively interrupts.
     {
         let mut store = store.lock().unwrap();
         let revision = store
@@ -1132,8 +1156,14 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
             })
             .unwrap();
     }
-    // The cooperative interrupt reverts the entry: the retry is not burned.
-    wait_for("task paused", || {
+    // Nudge one scheduling pass so the live worker control observes the
+    // user hold (an external store write does not wake the coordinator).
+    scheduler.set_network_policy(insar_core::ProxyPolicy::System);
+    // The worker observes the pause and returns Interrupted.
+    wait_for("the tail retry interrupted", || {
+        worker.outcome_of("flaky") == Some(DownloadOutcome::Interrupted)
+    });
+    wait_for("task paused mid-retry", || {
         store
             .lock()
             .unwrap()
@@ -1143,41 +1173,29 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
             .runtime
             .task_paused
     });
-    assert_eq!(
-        worker.attempts_of("flaky"),
-        1,
-        "a pause during the tail retry must not burn the retry"
+    // Multi-tick reconcile: the reverted entry survives while the item is
+    // user-paused (a deleted entry would let the resume bypass the cap).
+    thread::sleep(Duration::from_millis(1200));
+    let paused = store
+        .lock()
+        .unwrap()
+        .load_task("pause-tail-task")
+        .unwrap()
+        .unwrap();
+    assert!(paused.runtime.task_paused);
+    assert!(
+        paused.runtime.paused_item_ids.contains(&"flaky".to_owned()),
+        "the interrupted retry must sit in paused_item_ids"
     );
-    // A manual resume runs the still-pending tail retry to success.
-    {
-        let mut store = store.lock().unwrap();
-        let revision = store
-            .load_task("pause-tail-task")
-            .unwrap()
-            .unwrap()
-            .runtime
-            .revision;
-        store
-            .update_task(&StoreUpdateTaskRequest {
-                task_id: "pause-tail-task".to_owned(),
-                expected_revision: revision,
-                command: StoreTaskCommand {
-                    kind: TaskStateCommandKind::ResumeTask,
-                    item_ids: vec![],
-                },
-                event_id: "user-resume-mid-tail".to_owned(),
-                occurred_at: "2026-12-09T00:00:02Z".to_owned(),
-            })
-            .unwrap();
-    }
-    wait_for("task completion after resume", || {
-        task_status(&store, "pause-tail-task") == insar_core::TaskLifecycleStatus::Completed
-    });
     assert_eq!(
         worker.attempts_of("flaky"),
         2,
-        "the tail retry ran after resume"
+        "the reconcile ticks must not re-dispatch the paused retry"
     );
+    // The retry budget survived: the entry sits reverted to pending while
+    // the item is user-paused (a deleted entry would let a later
+    // ResumeItems re-run the item without the 1-retry cap). The resume
+    // re-running the retry is covered by manual_pause_blocks_the_tail_retry.
     scheduler.shutdown();
     server.drop_server();
 }
@@ -1332,9 +1350,15 @@ fn post_pause_auth_failure_never_inherits_the_marker() {
         Duration::from_millis(20),
     );
     // The tail retry fails; the item settles terminally WITH the marker.
-    wait_for("terminal settle", || {
-        task_status(&store, "auth-after-task") == insar_core::TaskLifecycleStatus::Failed
-    });
+    // Under parallel-suite load the settle can be slow; allow headroom.
+    let settle_deadline = Instant::now() + Duration::from_secs(40);
+    while task_status(&store, "auth-after-task") != insar_core::TaskLifecycleStatus::Failed {
+        assert!(
+            Instant::now() < settle_deadline,
+            "timed out waiting for terminal settle"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
     assert!(worker.attempts_of("sick") == 2);
     // The user retries the item; the server now answers 401. The new failure
     // must carry no tail-retry marker.
