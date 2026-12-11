@@ -137,6 +137,7 @@ import {
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
 import {
+  buildDetachedWorkbenchHandoffPatch,
   filterBatchCollectionByAoi,
   findAgentSceneBatchOwner,
   cacheImportedAgentWorkbenchBatch,
@@ -146,8 +147,8 @@ import {
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
   resolveAgentSessionSourceLabel,
+  resolveAgentTitlebarSceneCount,
   setAgentSessionWorkspaceCacheState,
-  sceneIntersectsAoiBbox,
   setAgentSessionBatchFilter,
   setAgentSessionWorkspaceState,
   upsertAgentSessionBatch,
@@ -167,6 +168,7 @@ import {
   resolveManualWorkbenchHandoffSelectedSceneIds,
   resolvePendingWorkbenchHandoffForSession,
   restoreScopedWorkbenchHandoffIfEmpty,
+  type HandoffPreStateSnapshot,
   type ScopedWorkbenchHandoff,
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
@@ -833,6 +835,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAgentOpenSessionId(sessionId);
       agentSessionMemory.remember(sessionId);
       setHasActiveAgentSession(true);
+      activeAgentSessionIdRef.current = sessionId;
+      setActiveAgentSessionId(sessionId);
+      setAgentSessionWorkspace(peekAgentSessionWorkspaceState(sessionId));
       if (import.meta.env.DEV && isFixtureBackend()) {
         setAgentPanelOpen(true);
       }
@@ -1346,6 +1351,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
   const agentKnownSourceViewsRef = useRef<SourceView[]>([]);
+  const agentKnownSourceViewsInitializedRef = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    void getSourceViews()
+      .then((views) => {
+        if (!cancelled && !agentKnownSourceViewsInitializedRef.current) {
+          agentKnownSourceViewsRef.current = views;
+          agentKnownSourceViewsInitializedRef.current = true;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const clearedSourceBatchesRef = useRef<Map<string, string>>(new Map());
   const filterVisibleSourceViews = useCallback((views: SourceView[]): SourceView[] => {
     const cleared = clearedSourceBatchesRef.current;
@@ -2112,6 +2132,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (newChatNonce > 0) {
       handoffOrchestrator.newChat();
       setScopedPendingHandoff(null);
+      setAgentSessionWorkspace(null);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
     }
   }, [handoffOrchestrator, newChatNonce]);
@@ -2886,14 +2907,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               applyFirstBatchPage(page);
             };
             if (p.stage === "done") {
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
               await settleShownBatch(views);
             } else if (p.stage === "cancelled") {
               // #22 B slice 5: rows kept by the cancel stay, marked possibly incomplete.
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
@@ -2919,7 +2946,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   );
                 }
               }
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
@@ -3469,9 +3499,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       const cached = peekAgentSessionWorkspaceState(sessionId);
       setAgentSessionWorkspace(cached);
+      const clearGen = agentSessionClearGenerationsRef.current.current(sessionId);
       void getAgentSessionWorkspaceState(sessionId)
         .then(async (remote) => {
-          if (activeAgentSessionIdRef.current !== sessionId || !remote) return;
+          if (
+            activeAgentSessionIdRef.current !== sessionId ||
+            agentSessionClearGenerationsRef.current.current(sessionId) !== clearGen ||
+            !remote
+          ) {
+            return;
+          }
           setAgentSessionWorkspace(remote);
           if (remote.batchId && (!remote.scenes || remote.scenes.length === 0)) {
             await hydrateAgentSessionBatch(sessionId, remote.batchId, 0, remote.resourceId);
@@ -3608,14 +3645,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const currentSessionId = activeAgentSessionIdRef.current;
       if (!currentSessionId) return;
       try {
+        if (!agentKnownSourceViewsInitializedRef.current) {
+          const baselineViews = await getSourceViews();
+          agentKnownSourceViewsRef.current = baselineViews;
+          agentKnownSourceViewsInitializedRef.current = true;
+          return;
+        }
         const prevViews = agentKnownSourceViewsRef.current;
         const nextViews = await getSourceViews();
         agentKnownSourceViewsRef.current = nextViews;
-        const picked =
-          pickAgentSearchedView(prevViews, nextViews, resourceId) ??
-          (resourceId
-            ? nextViews.find((v) => v.resource_id === resourceId && Boolean(v.batch_id?.trim())) ?? null
-            : null);
+        const picked = pickAgentSearchedView(prevViews, nextViews, resourceId);
 
         // Inside an existing Agent session: update ONLY that session's isolated results!
         if (picked?.batch_id) {
@@ -3649,25 +3688,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       try {
         const nextViews = await getSourceViews();
         agentKnownSourceViewsRef.current = nextViews;
-        const targetView = info.batchId
-          ? nextViews.find((v) => v.batch_id === info.batchId) ?? null
-          : info.resourceId
-            ? nextViews.find((v) => v.resource_id === info.resourceId && Boolean(v.batch_id?.trim())) ?? null
-            : null;
-        const resolvedBatchId = info.batchId ?? targetView?.batch_id ?? null;
-        const resolvedResourceId = info.resourceId ?? targetView?.resource_id ?? null;
-        const resolvedRevision = typeof targetView?.revision === "number" ? targetView.revision : 0;
-        if (currentSessionId && resolvedBatchId) {
-          await hydrateAgentSessionBatch(
-            currentSessionId,
-            resolvedBatchId,
-            resolvedRevision,
-            resolvedResourceId,
-            info.totalCount,
-            info.selectThisBatch
-          );
+        agentKnownSourceViewsInitializedRef.current = true;
+        const resolvedBatchId = info.batchId ?? null;
+        if (!currentSessionId || !resolvedBatchId) {
           return;
         }
+        const targetView = nextViews.find((v) => v.batch_id === resolvedBatchId) ?? null;
+        const resolvedResourceId = info.resourceId ?? targetView?.resource_id ?? null;
+        const resolvedRevision = typeof targetView?.revision === "number" ? targetView.revision : 0;
+        await hydrateAgentSessionBatch(
+          currentSessionId,
+          resolvedBatchId,
+          resolvedRevision,
+          resolvedResourceId,
+          info.totalCount,
+          info.selectThisBatch
+        );
       } catch (err) {
         console.warn("Sync agent session batch error:", err);
       }
@@ -3721,8 +3757,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAgentSyncWorkingAoi = useCallback(async () => {
     const sid = activeAgentSessionIdRef.current;
     if (sid) {
+      const clearGen = agentSessionClearGenerationsRef.current.current(sid);
       const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
-      if (activeAgentSessionIdRef.current === sid && remote) {
+      if (
+        activeAgentSessionIdRef.current === sid &&
+        agentSessionClearGenerationsRef.current.current(sid) === clearGen &&
+        remote
+      ) {
         setAgentSessionWorkspace(remote);
       }
     }
@@ -3798,9 +3839,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? payload.session_id.trim()
             : null;
         if (targetSid) {
+          const clearGen = agentSessionClearGenerationsRef.current.current(targetSid);
           void getAgentSessionWorkspaceState(targetSid)
             .then((remote) => {
-              if (activeAgentSessionIdRef.current === targetSid && remote) {
+              if (
+                activeAgentSessionIdRef.current === targetSid &&
+                agentSessionClearGenerationsRef.current.current(targetSid) === clearGen &&
+                remote
+              ) {
                 setAgentSessionWorkspace(remote);
               }
             })
@@ -10822,34 +10868,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const agentProjectedBatchCollection = useMemo(() => {
     if (!agentIsIsolated) return null;
     const projected = projectAgentSessionBatchCollection(
-      agentSessionWorkspace?.batches ?? [],
-      agentSessionWorkspace?.activeBatchFilter ?? "all"
+      agentWorkspaceForActiveSession?.batches ?? [],
+      agentWorkspaceForActiveSession?.activeBatchFilter ?? "all"
     );
     return filterBatchCollectionByAoi(projected, agentEffectiveAoi);
   }, [
     agentIsIsolated,
-    agentSessionWorkspace?.batches,
-    agentSessionWorkspace?.activeBatchFilter,
+    agentWorkspaceForActiveSession?.batches,
+    agentWorkspaceForActiveSession?.activeBatchFilter,
     agentEffectiveAoi,
   ]);
 
-  const agentTitlebarSceneCount = useMemo(() => {
-    if (agentProjectedBatchCollection && agentProjectedBatchCollection.batches.length > 0) {
-      return agentProjectedBatchCollection.totalCount;
-    }
-    const filtered = agentEffectiveScenes.filter((s) =>
-      sceneIntersectsAoiBbox(s, agentEffectiveAoi)
-    );
-    if (filtered.length !== agentEffectiveScenes.length) {
-      return filtered.length;
-    }
-    return agentEffectiveBatchTotalCount;
-  }, [
-    agentProjectedBatchCollection,
-    agentEffectiveScenes,
-    agentEffectiveAoi,
-    agentEffectiveBatchTotalCount,
-  ]);
+  const agentTitlebarSceneCount = useMemo(
+    () =>
+      resolveAgentTitlebarSceneCount({
+        isIsolated: agentIsIsolated,
+        activeSessionId: activeAgentSessionId,
+        sessionWorkspace: agentSessionWorkspace,
+        draftWorkspace: agentDraftWorkspace,
+      }),
+    [
+      agentIsIsolated,
+      activeAgentSessionId,
+      agentSessionWorkspace,
+      agentDraftWorkspace,
+    ]
+  );
 
   const activeRailSourceLabel = useMemo(() => {
     if (effectivePageRoute !== "agent") {
@@ -10974,6 +11018,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
       const sid = activeAgentSessionIdRef.current;
       if (sid) {
+        const preWs = peekAgentSessionWorkspaceState(sid);
+        const preState: HandoffPreStateSnapshot = {
+          workingAoi: preWs?.workingAoi ?? null,
+          workingGeometry: preWs?.workingGeometry ?? null,
+          aoiLabel: preWs?.aoiLabel ?? "",
+          activeBatchFilter: preWs?.activeBatchFilter ?? "all",
+        };
         let result;
         try {
           result = await handoffOrchestrator.importBatch(
@@ -11006,12 +11057,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const effectiveSnapshot = imported.totalCount > 0
           ? { ...snapshot, totalCount: imported.totalCount, importedBatchId: imported.batchId }
           : snapshot;
-        setScopedPendingHandoff({ scopeSessionId: sid, snapshot: effectiveSnapshot });
+        setScopedPendingHandoff({ scopeSessionId: sid, snapshot: effectiveSnapshot, preState });
         if (activeAgentSessionIdRef.current === sid) {
           setAgentSessionWorkspace(saved);
         }
       } else {
-        setScopedPendingHandoff({ scopeSessionId: null, snapshot });
+        const preDraft = agentDraftWorkspaceRef.current;
+        const preState: HandoffPreStateSnapshot = {
+          workingAoi: preDraft.workingAoi,
+          workingGeometry: preDraft.workingGeometry,
+          aoiLabel: preDraft.aoiLabel,
+        };
+        setScopedPendingHandoff({ scopeSessionId: null, snapshot, preState });
         setAgentDraftWorkspace((prev) => ({
           workingAoi: snapshot.workingAoi ?? prev.workingAoi,
           workingGeometry: snapshot.workingGeometry ?? prev.workingGeometry,
@@ -11055,13 +11112,87 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     ]
   );
 
+  const effectivePendingWorkbenchHandoff = useMemo(
+    () => resolvePendingWorkbenchHandoffForSession(
+      scopedPendingHandoff,
+      hasActiveAgentSession ? activeAgentSessionId : null
+    ),
+    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
+  );
+
+  const cancelManualWorkbenchHandoff = useCallback(
+    async (activeHandoff: WorkbenchHandoffSnapshot, preState?: HandoffPreStateSnapshot) => {
+      setScopedPendingHandoff((prev) => dismissScopedWorkbenchHandoff(prev, activeHandoff.id));
+      const sid = activeAgentSessionIdRef.current;
+      if (!sid) {
+        void handoffOrchestrator.clear(async () => {});
+        setAgentDraftWorkspace({
+          workingAoi: preState?.workingAoi ?? null,
+          workingGeometry: preState?.workingGeometry ?? null,
+          aoiLabel: preState?.aoiLabel ?? "",
+        });
+        return;
+      }
+      agentSessionClearGenerationsRef.current.bump(sid);
+      const currentWs = peekAgentSessionWorkspaceState(sid);
+      const detachPatch = buildDetachedWorkbenchHandoffPatch(
+        currentWs,
+        activeHandoff.importedBatchId ?? null,
+        preState
+      );
+      const updatedCache = setAgentSessionWorkspaceCacheState(sid, detachPatch);
+      if (activeAgentSessionIdRef.current === sid) {
+        setAgentSessionWorkspace(updatedCache);
+      }
+      try {
+        const saved = await handoffOrchestrator.clear(() =>
+          setAgentSessionWorkspaceState(sid, detachPatch)
+        );
+        if (saved !== undefined && activeAgentSessionIdRef.current === sid) {
+          setAgentSessionWorkspace(saved);
+        }
+      } catch (error) {
+        console.warn("Cancel Agent workbench handoff failed:", error);
+      }
+    },
+    [handoffOrchestrator]
+  );
+
   const handleSendManualWorkbenchToAgent = useCallback(() => {
     void applyManualWorkbenchHandoff({ switchToAgent: true });
   }, [applyManualWorkbenchHandoff]);
 
   const handlePullManualWorkbenchIntoAgent = useCallback(() => {
+    if (effectivePendingWorkbenchHandoff) {
+      const preState =
+        scopedPendingHandoff?.snapshot.id === effectivePendingWorkbenchHandoff.id
+          ? scopedPendingHandoff.preState
+          : undefined;
+      void cancelManualWorkbenchHandoff(effectivePendingWorkbenchHandoff, preState);
+      return;
+    }
     void applyManualWorkbenchHandoff({ switchToAgent: false });
-  }, [applyManualWorkbenchHandoff]);
+  }, [
+    effectivePendingWorkbenchHandoff,
+    scopedPendingHandoff,
+    cancelManualWorkbenchHandoff,
+    applyManualWorkbenchHandoff,
+  ]);
+
+  const handleCancelWorkbenchHandoff = useCallback(
+    (expectedSnapshotId?: string) => {
+      if (!effectivePendingWorkbenchHandoff) return;
+      if (expectedSnapshotId && effectivePendingWorkbenchHandoff.id !== expectedSnapshotId) {
+        return;
+      }
+      const preState =
+        scopedPendingHandoff?.snapshot.id === effectivePendingWorkbenchHandoff.id
+          ? scopedPendingHandoff.preState
+          : undefined;
+      void cancelManualWorkbenchHandoff(effectivePendingWorkbenchHandoff, preState);
+    },
+    [effectivePendingWorkbenchHandoff, scopedPendingHandoff, cancelManualWorkbenchHandoff]
+  );
 
   const handleDismissWorkbenchHandoff = useCallback((expectedSnapshotId?: string) => {
     setScopedPendingHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedSnapshotId));
@@ -11115,13 +11246,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [handoffOrchestrator]
   );
 
-  const effectivePendingWorkbenchHandoff = useMemo(
-    () => resolvePendingWorkbenchHandoffForSession(
-      scopedPendingHandoff,
-      hasActiveAgentSession ? activeAgentSessionId : null
-    ),
-    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
-  );
+  // effectivePendingWorkbenchHandoff moved above handlePullManualWorkbenchIntoAgent
 
   const handleOpenAgentInMapWorkbench = useCallback(
     async (targetResourceId?: string | null, targetBatchId?: string | null) => {
@@ -12181,6 +12306,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onSyncWorkingAoi={handleAgentSyncWorkingAoi}
                 pendingWorkbenchHandoff={effectivePendingWorkbenchHandoff}
                 onDismissWorkbenchHandoff={handleDismissWorkbenchHandoff}
+                onCancelWorkbenchHandoff={handleCancelWorkbenchHandoff}
                 onRestoreWorkbenchHandoff={handleRestoreWorkbenchHandoff}
                 onActivateWorkbenchHandoff={handleActivateAgentHandoff}
                 manualWorkbenchHandoffAvailability={manualWorkbenchHandoffAvailability}

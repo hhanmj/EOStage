@@ -210,8 +210,8 @@ fn column_names(path: &Path, table: &str) -> Vec<String> {
 fn schema_40_creates_the_orbit_recheck_and_companion_preference_tables() {
     let database = TempDatabase::new("schema");
     let store = TaskStore::open(database.path()).unwrap();
-    assert_eq!(insar_store::STORE_SCHEMA_VERSION, 43);
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(insar_store::STORE_SCHEMA_VERSION, 44);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     let tables = store.table_names().unwrap();
     assert!(tables.iter().any(|name| name == "orbit_recheck_schedule"));
     assert!(tables.iter().any(|name| name == "companion_preferences"));
@@ -278,7 +278,7 @@ fn a_v39_store_migrates_to_40_without_touching_existing_rows() {
     assert!(!table_exists(database.path(), "companion_preferences"));
 
     let store = TaskStore::open_existing(database.path()).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     assert!(table_exists(database.path(), "orbit_recheck_schedule"));
     assert!(table_exists(database.path(), "companion_preferences"));
     assert_eq!(
@@ -297,7 +297,7 @@ fn a_v40_store_opened_by_v39_code_fails_closed_with_newer_schema() {
     let database = TempDatabase::new("v40-by-v39");
     {
         let store = TaskStore::open(database.path()).unwrap();
-        assert_eq!(store.health().unwrap().schema_version, 43);
+        assert_eq!(store.health().unwrap().schema_version, 44);
     }
     // A v39-era binary cannot open this Store: `NewerSchema` fails closed and
     // the database is not mutated. This documents the one-way boundary the
@@ -307,7 +307,7 @@ fn a_v40_store_opened_by_v39_code_fails_closed_with_newer_schema() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     drop(connection);
-    assert_eq!(version, 43);
+    assert_eq!(version, 44);
 }
 
 #[test]

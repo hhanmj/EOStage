@@ -1253,7 +1253,13 @@ impl UnifiedApplication for AgentApplication {
             "request_id": request_id,
         }))
         .map_err(|_| ErrorClass::InvalidParameters)?;
-        let started = self.0.search_start(request).map_err(service_error)?;
+        // Agent search-state isolation: the frozen batch and its batch_id
+        // belong to the Agent session workspace (and downloads), while Manual
+        // Map Workbench's shared `source_views` rows stay untouched.
+        let started = self
+            .0
+            .search_start_isolated(request)
+            .map_err(service_error)?;
         if !started.terminal {
             return self.application_search_progress(&started.request_id);
         }

@@ -92,7 +92,7 @@ fn a_new_store_has_the_local_reuse_tables_and_a_v30_store_gains_them() {
     let database = TempDatabase::new("migration");
     {
         let store = TaskStore::open(database.path()).unwrap();
-        assert_eq!(STORE_SCHEMA_VERSION, 43);
+        assert_eq!(STORE_SCHEMA_VERSION, 44);
         let tables = store.table_names().unwrap();
         for table in LOCAL_REUSE_TABLES {
             assert!(tables.iter().any(|name| name == table), "{table}");
@@ -115,7 +115,7 @@ fn a_new_store_has_the_local_reuse_tables_and_a_v30_store_gains_them() {
         connection.pragma_update(None, "user_version", 30).unwrap();
     }
     let store = TaskStore::open(database.path()).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     let tables = store.table_names().unwrap();
     for table in LOCAL_REUSE_TABLES {
         assert!(

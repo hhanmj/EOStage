@@ -5947,7 +5947,7 @@ fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache(
         .insert("spacecraft".to_owned(), json!(["sentinel_2a"]));
     let zero_remote = Arc::new(AtomicBool::new(false));
     service
-        .catalog_search_and_freeze_with_progress_and_options(&narrow_1, false, |update| {
+        .catalog_search_and_freeze_with_progress_and_options(&narrow_1, false, true, |update| {
             if update.provider_request_count == Some(0) {
                 zero_remote.store(true, Ordering::Release);
             }
@@ -5982,7 +5982,7 @@ fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache(
         .filters
         .insert("spacecraft".to_owned(), json!(["sentinel_2b"]));
     service
-        .catalog_search_and_freeze_with_progress_and_options(&narrow_2, false, |_| {})
+        .catalog_search_and_freeze_with_progress_and_options(&narrow_2, false, true, |_| {})
         .unwrap();
     assert_eq!(
         calls.load(Ordering::Relaxed),
@@ -6004,7 +6004,7 @@ fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache(
     bypass_req.request_id = "cat-bypass".to_owned();
     bypass_req.batch_id = "cat-bypass-batch".to_owned();
     service
-        .catalog_search_and_freeze_with_progress_and_options(&bypass_req, true, |_| {})
+        .catalog_search_and_freeze_with_progress_and_options(&bypass_req, true, true, |_| {})
         .unwrap();
     assert_eq!(
         calls.load(Ordering::Relaxed),

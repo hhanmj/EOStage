@@ -176,8 +176,8 @@ fn rewind_to_v38(path: &Path) {
 fn schema_39_creates_the_candidate_row_table() {
     let database = TempDatabase::new("schema");
     let store = TaskStore::open(database.path()).unwrap();
-    assert_eq!(insar_store::STORE_SCHEMA_VERSION, 43);
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(insar_store::STORE_SCHEMA_VERSION, 44);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     assert!(store
         .table_names()
         .unwrap()
@@ -371,7 +371,7 @@ fn a_v38_store_upgrades_without_rows_for_old_batches_and_old_batches_keep_workin
     rewind_to_v38(database.path());
 
     let mut store = TaskStore::open_existing(database.path()).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     assert_eq!(row_count(database.path()), 0, "no lazy backfill");
 
     let old = store.load_search_batch("old").unwrap().unwrap();

@@ -402,6 +402,7 @@ export interface DesktopAgentWorkbenchProps {
   onSyncWorkingAoi?: () => void | Promise<void>;
   pendingWorkbenchHandoff?: WorkbenchHandoffSnapshot | null;
   onDismissWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
+  onCancelWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
   onRestoreWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => void;
   onActivateWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => Promise<void>;
   manualWorkbenchHandoffAvailability?: ManualWorkbenchHandoffAvailability | null;
@@ -680,6 +681,7 @@ export function DesktopAgentWorkbench({
   onSyncWorkingAoi,
   pendingWorkbenchHandoff = null,
   onDismissWorkbenchHandoff,
+  onCancelWorkbenchHandoff,
   onRestoreWorkbenchHandoff,
   onActivateWorkbenchHandoff,
   manualWorkbenchHandoffAvailability = null,
@@ -5629,7 +5631,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             label: workbenchHandoffLabel,
                             onDismiss: () => {
                               setAttachmentError(null);
-                              onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                              if (onCancelWorkbenchHandoff) {
+                                onCancelWorkbenchHandoff(pendingWorkbenchHandoff.id);
+                              } else {
+                                onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                              }
                             },
                             onOpenMap: () => openSplitPanel("map"),
                           }}
@@ -6933,7 +6939,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 label: workbenchHandoffLabel,
                                 onDismiss: () => {
                                   setAttachmentError(null);
-                                  onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                                  if (onCancelWorkbenchHandoff) {
+                                    onCancelWorkbenchHandoff(pendingWorkbenchHandoff.id);
+                                  } else {
+                                    onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                                  }
                                 },
                                 onOpenMap: () => openSplitPanel("map"),
                               }

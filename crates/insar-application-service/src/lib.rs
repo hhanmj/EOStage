@@ -6831,7 +6831,7 @@ impl ApplicationService {
     ) -> Result<SearchCancelOutcome, ApplicationServiceError> {
         let cancelled = self.cancel_request(request_id)?;
         let kept = if cancelled {
-            self.finalize_loading_catalogue(request_id, SearchBatchProgressState::Cancelled)?
+            self.finalize_loading_catalogue(request_id, SearchBatchProgressState::Cancelled, true)?
         } else {
             None
         };
@@ -10045,7 +10045,7 @@ impl ApplicationService {
             };
             progress(update);
         };
-        let result = self.sar_search_and_freeze_inner(request, &publish);
+        let result = self.sar_search_and_freeze_inner(request, true, &publish);
         match &result {
             Ok(_) => publish(
                 SarSearchProgressUpdate::terminal(
@@ -10088,6 +10088,10 @@ impl ApplicationService {
     fn sar_search_and_freeze_inner<F>(
         &self,
         request: &ApplicationSarSearchAndFreezeRequest,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches, whose frozen batches stay
+        // isolated from Map Workbench's shared state.
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10164,6 +10168,7 @@ impl ApplicationService {
                     search_stats,
                     candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 );
             }
@@ -10186,6 +10191,7 @@ impl ApplicationService {
                     search_stats,
                     cached.candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 );
             }
@@ -10391,7 +10397,7 @@ impl ApplicationService {
                     &StoreSearchBatchRequest {
                         batch,
                         workbench,
-                        activate_workbench: true,
+                        activate_workbench,
                     },
                     &cache_key,
                     cache_now,
@@ -10410,6 +10416,9 @@ impl ApplicationService {
         search_stats: Option<FrozenSearchStats>,
         candidates: Vec<SnapshotItem>,
         page_size: u64,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches (session-isolated batch).
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10445,7 +10454,7 @@ impl ApplicationService {
                 .save_search_batch(&StoreSearchBatchRequest {
                     batch,
                     workbench,
-                    activate_workbench: true,
+                    activate_workbench,
                 })
                 .map_err(ApplicationServiceError::from)
         })
@@ -10456,6 +10465,9 @@ impl ApplicationService {
         request: &ApplicationSarSearchAndFreezeRequest,
         continuation_cap: u64,
         bypass_cache: bool,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches (session-isolated batch).
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<unified_search::SarFirstPageOutcome, ApplicationServiceError>
     where
@@ -10541,6 +10553,7 @@ impl ApplicationService {
                     search_stats,
                     candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 )?;
                 return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
@@ -10567,6 +10580,7 @@ impl ApplicationService {
                     Some(stats),
                     cached.candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 )?;
                 return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
@@ -10745,7 +10759,7 @@ impl ApplicationService {
                         &StoreSearchBatchRequest {
                             batch,
                             workbench,
-                            activate_workbench: true,
+                            activate_workbench,
                         },
                         &cache_key,
                         cache_now,
@@ -10788,7 +10802,11 @@ impl ApplicationService {
                 max_candidates: continuation_cap,
             })?;
             store.append_search_batch_staging_candidates(&request.request_id, &candidates)?;
-            store.publish_search_batch_staging_progressive(&request.request_id, remote_total)?;
+            store.publish_search_batch_staging_progressive(
+                &request.request_id,
+                remote_total,
+                !activate_workbench,
+            )?;
             Ok(())
         })?;
         Ok(unified_search::SarFirstPageOutcome::StagedForContinuation(
@@ -10876,16 +10894,21 @@ impl ApplicationService {
         batch_created_at: &str,
         stats: FrozenSearchStats,
         terminal: insar_core::SearchBatchProgressState,
+        // `true` for Manual Workbench continuations (workbench slot + view
+        // eligible); `false` for Agent continuations (session-isolated).
+        activate_workbench: bool,
     ) -> Result<(), ApplicationServiceError> {
         self.mutate_business_store(|store| {
-            let activate_slot = store
-                .load_workbench()?
-                .is_none_or(|wb| wb.batch.created_at.as_str() <= batch_created_at);
+            let activate_slot = activate_workbench
+                && store
+                    .load_workbench()?
+                    .is_none_or(|wb| wb.batch.created_at.as_str() <= batch_created_at);
             store
                 .seal_search_batch_staging_publication(
                     request_id,
                     Some(stats),
                     activate_slot,
+                    activate_workbench,
                     terminal,
                 )
                 .map_err(ApplicationServiceError::from)
@@ -10916,6 +10939,8 @@ impl ApplicationService {
 
     /// Issue #3 R2 B4: plan a route-neutral intent into the reviewed seed
     /// query, then run the unchanged catalogue path and its fallback plan.
+    /// Manual Workbench callers keep the shared workbench slot and the
+    /// per-source view pointer in sync (`activate_workbench = true`).
     pub fn catalog_intent_search_and_freeze_with_progress<F>(
         &self,
         request: &ApplicationCatalogIntentSearchAndFreezeRequest,
@@ -10924,20 +10949,32 @@ impl ApplicationService {
     where
         F: Fn(SarSearchProgressUpdate),
     {
-        self.catalog_intent_search_and_freeze_with_progress_and_options(request, false, progress)
+        self.catalog_intent_search_and_freeze_with_progress_and_options(
+            request, false, true, progress,
+        )
     }
 
+    /// `activate_workbench` is `true` for Manual Workbench searches, which
+    /// freeze a user search that activates the Workbench slot and stays
+    /// eligible for per-source view indexing; `false` for Agent searches,
+    /// whose frozen batches belong to the Agent session workspace only.
     pub fn catalog_intent_search_and_freeze_with_progress_and_options<F>(
         &self,
         request: &ApplicationCatalogIntentSearchAndFreezeRequest,
         bypass_cache: bool,
+        activate_workbench: bool,
         progress: F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
         F: Fn(SarSearchProgressUpdate),
     {
         let planned = plan_catalogue_intent_request(request)?;
-        self.catalog_search_and_freeze_with_progress_and_options(&planned, bypass_cache, progress)
+        self.catalog_search_and_freeze_with_progress_and_options(
+            &planned,
+            bypass_cache,
+            activate_workbench,
+            progress,
+        )
     }
 
     pub fn catalog_search_and_freeze_with_progress<F>(
@@ -10948,13 +10985,18 @@ impl ApplicationService {
     where
         F: Fn(SarSearchProgressUpdate),
     {
-        self.catalog_search_and_freeze_with_progress_and_options(request, false, progress)
+        self.catalog_search_and_freeze_with_progress_and_options(request, false, true, progress)
     }
 
+    /// `activate_workbench` is `true` for Manual Workbench searches, which
+    /// freeze a user search that activates the Workbench slot and stays
+    /// eligible for per-source view indexing; `false` for Agent searches,
+    /// whose frozen batches belong to the Agent session workspace only.
     pub fn catalog_search_and_freeze_with_progress_and_options<F>(
         &self,
         request: &ApplicationCatalogSearchAndFreezeRequest,
         bypass_cache: bool,
+        activate_workbench: bool,
         progress: F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10990,7 +11032,13 @@ impl ApplicationService {
             SarSearchProgressStage::Validating,
             "正在校验目录检索条件",
         ));
-        let result = self.catalog_search_and_freeze_inner(request, bypass_cache, &publish, started);
+        let result = self.catalog_search_and_freeze_inner(
+            request,
+            bypass_cache,
+            activate_workbench,
+            &publish,
+            started,
+        );
         // #22 B slice 3(c): the terminal update of a progressively delivered
         // search names its batch and loaded count, including a cancelled or
         // failed one whose arrived rows were kept.
@@ -11048,6 +11096,10 @@ impl ApplicationService {
         &self,
         request: &ApplicationCatalogSearchAndFreezeRequest,
         bypass_cache: bool,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches, whose frozen batches stay
+        // isolated from Map Workbench's shared state.
+        activate_workbench: bool,
         progress: &F,
         started: Instant,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
@@ -11202,7 +11254,7 @@ impl ApplicationService {
                     .save_search_batch(&StoreSearchBatchRequest {
                         batch,
                         workbench,
-                        activate_workbench: true,
+                        activate_workbench,
                     })
                     .map_err(ApplicationServiceError::from)
             });
@@ -11288,6 +11340,10 @@ impl ApplicationService {
             chunk: Vec<SnapshotItem>,
             mapped_count: u64,
             progressive: &'a ProgressiveDelivery,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: bool,
         }
 
         impl StagingStreamSink<'_> {
@@ -11305,7 +11361,11 @@ impl ApplicationService {
                     if staged >= insar_store::PROGRESSIVE_PUBLICATION_ROWS {
                         let remote_total = self.progressive.remote_total();
                         self.service
-                            .publish_catalogue_progressive(&self.request.request_id, remote_total)
+                            .publish_catalogue_progressive(
+                                &self.request.request_id,
+                                remote_total,
+                                self.isolated,
+                            )
                             .map_err(application_to_provider_error)?;
                         self.progressive.mark_published(remote_total);
                     }
@@ -11437,6 +11497,10 @@ impl ApplicationService {
             chunk: Vec::with_capacity(CATALOGUE_STREAMING_CHUNK),
             mapped_count: 0,
             progressive: &progressive,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: !activate_workbench,
         };
         // Once rows are readable, a failed source ends the search with them
         // kept instead of falling back to another source.
@@ -11552,7 +11616,12 @@ impl ApplicationService {
                     ),
                     Err(error) => {
                         let error = ApplicationServiceError::Provider(error);
-                        self.stop_catalogue_staging(&request.request_id, &progressive, &error);
+                        self.stop_catalogue_staging(
+                            &request.request_id,
+                            &progressive,
+                            &error,
+                            activate_workbench,
+                        );
                         return Err(error);
                     }
                 }
@@ -11572,7 +11641,12 @@ impl ApplicationService {
                         let error = ApplicationServiceError::Provider(error);
                         // Cancel or provider failure before publication leaves no
                         // batch, rows or staging; after it the arrived rows are kept.
-                        self.stop_catalogue_staging(&request.request_id, &progressive, &error);
+                        self.stop_catalogue_staging(
+                            &request.request_id,
+                            &progressive,
+                            &error,
+                            activate_workbench,
+                        );
                         return Err(error);
                     }
                 }
@@ -11703,7 +11777,7 @@ impl ApplicationService {
                     .seal_catalog_search_batch_staging_with_cache_streaming(
                         &request.request_id,
                         Some(search_stats),
-                        true,
+                        activate_workbench,
                         &request.search,
                         &cache_key,
                         cache_now,
@@ -11718,7 +11792,12 @@ impl ApplicationService {
             // answer — no batch, rows or staging — even after rows were
             // readable; only a cancel keeps the arrived rows.
             if sar_search_error_is_cancelled(error) {
-                self.stop_catalogue_staging(&request.request_id, &progressive, error);
+                self.stop_catalogue_staging(
+                    &request.request_id,
+                    &progressive,
+                    error,
+                    activate_workbench,
+                );
             } else {
                 let _ = self.abort_catalogue_staging(&request.request_id);
             }
@@ -13066,10 +13145,14 @@ impl ApplicationService {
     }
 
     /// #22 B slice 3(c): make a staging request readable as a loading batch.
+    // `isolated` marks an Agent session search: its loading batch is never
+    // eligible for Manual Map Workbench's per-source view indexing, including
+    // after restart recovery.
     fn publish_catalogue_progressive(
         &self,
         request_id: &str,
         remote_total: Option<u64>,
+        isolated: bool,
     ) -> Result<(), ApplicationServiceError> {
         self.with_business_runtime(|runtime| {
             let mut store = runtime
@@ -13077,7 +13160,7 @@ impl ApplicationService {
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
             store
-                .publish_search_batch_staging_progressive(request_id, remote_total)
+                .publish_search_batch_staging_progressive(request_id, remote_total, isolated)
                 .map(|_| ())
                 .map_err(ApplicationServiceError::from)
         })
@@ -13103,10 +13186,14 @@ impl ApplicationService {
     /// Seal a loading request early, keeping its arrived rows under truthful
     /// possibly-incomplete statistics. Returns the kept batch id, or `None`
     /// when the request was not loading (already sealed or never published).
+    // `activate_workbench` is `true` for Manual Workbench early-finalized
+    // searches (workbench slot + view eligible); `false` for Agent ones
+    // (session-isolated batch).
     fn finalize_loading_catalogue(
         &self,
         request_id: &str,
         state: SearchBatchProgressState,
+        activate_workbench: bool,
     ) -> Result<Option<String>, ApplicationServiceError> {
         self.with_business_runtime(|runtime| {
             let mut store = runtime
@@ -13122,7 +13209,7 @@ impl ApplicationService {
                 "TYPED_CATALOG",
             );
             Ok(store
-                .finalize_search_batch_staging(request_id, stats, state)?
+                .finalize_search_batch_staging(request_id, stats, state, activate_workbench)?
                 .then_some(loading.batch_id))
         })
     }
@@ -13134,11 +13221,15 @@ impl ApplicationService {
     /// that seal itself fails the request is aborted, so nothing half-written
     /// stays readable; if the runtime is already gone the loading state stays
     /// and the next start marks it interrupted.
+    // `activate_workbench` is `true` for Manual Workbench searches; `false`
+    // for Agent searches, whose kept rows stay isolated from Map Workbench's
+    // shared state.
     fn stop_catalogue_staging(
         &self,
         request_id: &str,
         progressive: &ProgressiveDelivery,
         error: &ApplicationServiceError,
+        activate_workbench: bool,
     ) {
         if !progressive.is_published() {
             let _ = self.abort_catalogue_staging(request_id);
@@ -13149,7 +13240,7 @@ impl ApplicationService {
         } else {
             SearchBatchProgressState::Failed
         };
-        if let Err(error) = self.finalize_loading_catalogue(request_id, state) {
+        if let Err(error) = self.finalize_loading_catalogue(request_id, state, activate_workbench) {
             if !matches!(error, ApplicationServiceError::BusinessRuntimeUnavailable) {
                 let _ = self.abort_catalogue_staging(request_id);
             }
