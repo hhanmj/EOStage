@@ -152,6 +152,57 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Item 49: attach a diagnostic note (e.g. the tail-retry-exhausted
+    /// marker) to the task's latest network pause event, so a failure that
+    /// settles into the pause keeps its honest metadata without a
+    /// `download_results` write that would delete `download_progress`.
+    pub fn append_network_pause_diagnostic(
+        &mut self,
+        task_id: &str,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        if task_id.trim().is_empty() || note.trim().is_empty() {
+            return Err(StoreError::invalid("network pause diagnostic is required"));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = transaction
+            .query_row(
+                "SELECT payload_json FROM task_events WHERE task_id = ?1 AND event_type = 'pause_task' \
+                 ORDER BY sequence DESC LIMIT 1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Err(StoreError::NotFound);
+        };
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&raw).map_err(StoreError::Corrupt)?;
+        if payload
+            .get(NETWORK_PAUSE_PAYLOAD_KEY)
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            return Err(StoreError::invalid("latest pause is not a network pause"));
+        }
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "network_pause_diagnostic".to_owned(),
+                serde_json::Value::String(note.to_owned()),
+            );
+        }
+        let updated = serde_json::to_string(&payload).map_err(StoreError::Corrupt)?;
+        transaction.execute(
+            "UPDATE task_events SET payload_json = ?1 WHERE task_id = ?2 AND event_type = 'pause_task' \
+             AND sequence = (SELECT MAX(sequence) FROM task_events WHERE task_id = ?2 AND event_type = 'pause_task')",
+            params![updated, task_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn resume_network_paused_task(
         &mut self,
         request: &StoreUpdateTaskRequest,
