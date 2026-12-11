@@ -374,6 +374,7 @@ export function computeTaskDetailDeliveredBytes(
   if (detailKind === "dem" && pageItems.length > 0) {
     let demSum = 0;
     let foundPersisted = false;
+    const seenPaths = new Set<string>();
     for (const entry of pageItems) {
       if (!hasPersistedDemDeliverables(entry)) continue;
       foundPersisted = true;
@@ -384,6 +385,11 @@ export function computeTaskDetailDeliveredBytes(
         bytes_completed: entry.bytes_completed,
       });
       for (const d of deliverables) {
+        const normPath = d.path.trim().replace(/\\/g, "/");
+        if (normPath) {
+          if (seenPaths.has(normPath)) continue;
+          seenPaths.add(normPath);
+        }
         if (typeof d.size_bytes === "number" && Number.isFinite(d.size_bytes) && d.size_bytes > 0) {
           demSum += d.size_bytes;
         }

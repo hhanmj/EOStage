@@ -271,3 +271,30 @@ test("Major-1: TaskDetailView DEM helpers resolve real provider, sum deliverable
     true,
   );
 });
+
+test("computeTaskDetailDeliveredBytes deduplicates identical deliverable paths across antimeridian window items", () => {
+  const sharedDeliverables = [
+    { role: "raw_dem", path: "/tmp/dem/antimeridian_merged.tif", size_bytes: 158000 },
+    { role: "ellipsoid_dem", path: "/tmp/dem/antimeridian_merged_ellipsoid.tif", size_bytes: 158000 },
+    { role: "sarscape_dem", path: "/tmp/dem/antimeridian_merged_dem", size_bytes: 159000 },
+    { role: "sarscape_hdr", path: "/tmp/dem/antimeridian_merged_dem.hdr", size_bytes: 700 },
+    { role: "sarscape_sml", path: "/tmp/dem/antimeridian_merged_dem.sml", size_bytes: 800 },
+  ];
+  const totalBytes = computeTaskDetailDeliveredBytes(
+    { bytes_reported: true, done_bytes: 158000 },
+    "dem",
+    [
+      {
+        bytes_completed: 79000,
+        destination: "/tmp/dem/antimeridian_merged.tif",
+        item: { metadata: { dem_deliverables: sharedDeliverables } },
+      },
+      {
+        bytes_completed: 79000,
+        destination: "/tmp/dem/antimeridian_merged.tif",
+        item: { metadata: { dem_deliverables: sharedDeliverables } },
+      },
+    ],
+  );
+  assert.equal(totalBytes, 476500);
+});
