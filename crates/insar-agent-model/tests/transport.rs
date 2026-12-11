@@ -59,6 +59,39 @@ fn request_bodies_include_native_tool_schema_without_key() {
 }
 
 #[test]
+fn responses_function_tools_carry_explicit_strict_false() {
+    // OpenAI Responses / Codex endpoints implicitly normalize an omitted
+    // `strict` to strict Structured Outputs mode; every function tool must
+    // explicitly opt out so optional / mutually exclusive fields stay optional.
+    let route =
+        ModelRoute::new(Protocol::Responses, "https://example.invalid/v1", "gpt-5").unwrap();
+    let tools = [ToolDescription {
+        name: "ask_user_question".into(),
+        description: "ask the user".into(),
+        parameters: json!({"type":"object","properties":{"question_zh":{"type":"string"},"questions":{"type":"array"}}}),
+    }];
+    let (url, body) = route
+        .request(
+            &[Message {
+                role: "user".into(),
+                content: "Pick one".into(),
+            }],
+            &tools,
+        )
+        .unwrap();
+    assert_eq!(url.as_str(), "https://example.invalid/v1/responses");
+    let sent = body["tools"].as_array().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["type"], "function");
+    assert_eq!(sent[0]["name"], "ask_user_question");
+    assert_eq!(sent[0]["strict"], json!(false));
+    assert_eq!(
+        sent[0]["parameters"]["properties"]["questions"]["type"],
+        "array"
+    );
+}
+
+#[test]
 fn outbound_scrub_removes_sensitive_punctuated_path_and_url_without_disclosing_key() {
     let route =
         ModelRoute::new(Protocol::ChatCompletions, "https://example.invalid/v1", "m").unwrap();
