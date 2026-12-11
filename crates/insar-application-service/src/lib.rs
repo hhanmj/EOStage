@@ -1484,6 +1484,9 @@ mod account_preflight_tests;
 #[cfg(test)]
 mod bhoonidhi_catalogue_completion_tests;
 
+#[cfg(test)]
+mod legacy_data_dir_tests;
+
 #[derive(Clone)]
 struct UsgsM2mSessionRuntime {
     session: Arc<UsgsM2mSession>,
@@ -1601,41 +1604,133 @@ pub struct ArchiveDownloadTaskAck {
     pub archived_at: String,
 }
 
-/// Default persisted Store location used by a desktop host. This function only
-/// resolves a local path; it does not open SQLite or inspect credentials.
-pub fn default_store_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("APPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
+/// Ordered per-user base directories that may hold desktop application
+/// data. Windows keeps the canonical Store under `LOCALAPPDATA` and falls
+/// back to `APPDATA`; macOS uses `~/Library/Application Support`; Linux
+/// uses `XDG_DATA_HOME` or `~/.local/share`. The first entry matches the
+/// base `default_store_path` has always used.
+fn app_data_base_dirs() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(value) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            bases.push(PathBuf::from(value));
+        }
+        if let Some(value) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            bases.push(PathBuf::from(value));
+        }
+    }
     #[cfg(unix)]
-    let base = base.or_else(|| {
+    {
         #[cfg(target_os = "macos")]
         {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .map(|home| home.join("Library").join("Application Support"))
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                bases.push(
+                    PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support"),
+                );
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                        .map(|home| home.join(".local").join("share"))
-                })
+            if let Some(value) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                bases.push(PathBuf::from(value));
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                bases.push(PathBuf::from(home).join(".local").join("share"));
+            }
         }
-    });
-    let base = base.unwrap_or_else(std::env::temp_dir);
-    base.join("EOStage").join("v3").join("tasks.sqlite3")
+    }
+    if bases.is_empty() {
+        bases.push(std::env::temp_dir());
+    }
+    bases
+}
+
+/// Default persisted Store location used by a desktop host. This function only
+/// resolves a local path; it does not open SQLite or inspect credentials.
+pub fn default_store_path() -> PathBuf {
+    app_data_base_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("EOStage")
+        .join("v3")
+        .join("tasks.sqlite3")
+}
+
+/// Brand folder names written by earlier releases of the desktop product.
+/// Upgrading users keep their Store, credentials vault, settings, custom
+/// skills and connectors under one of these; resolution must still find
+/// them instead of starting from an empty profile.
+pub(crate) const LEGACY_APP_DATA_DIR_NAMES: &[&str] =
+    &["InSAR Studio", "ScenePort", "insar-studio"];
+
+/// Store database file names an earlier release may have used inside its
+/// `v3` data directory (first block) or directly beneath the brand folder
+/// (second block). The order fixes which candidate wins when several exist.
+pub(crate) const LEGACY_STORE_LAYOUTS: &[&[&str]] = &[
+    &["v3", "tasks.sqlite3"],
+    &["v3", "store.sqlite3"],
+    &["v3", "store.sqlite"],
+    &["v3", "insar.sqlite"],
+    &["tasks.sqlite3"],
+    &["store.sqlite3"],
+    &["store.sqlite"],
+    &["insar.sqlite"],
+];
+
+fn legacy_store_candidates(base: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for name in LEGACY_APP_DATA_DIR_NAMES {
+        let brand_dir = base.join(name);
+        for layout in LEGACY_STORE_LAYOUTS {
+            let mut path = brand_dir.clone();
+            for segment in *layout {
+                path = path.join(segment);
+            }
+            candidates.push(path);
+        }
+    }
+    candidates
+}
+
+/// Core of `resolve_existing_store_path`: pick the Store a desktop host
+/// should open for a user who may be upgrading from an earlier release.
+///
+/// Detection only: the canonical `EOStage` location wins whenever its
+/// database already exists (including under a non-preferred base such as
+/// `APPDATA` while `LOCALAPPDATA` is preferred), the first existing database
+/// found under a legacy brand folder wins otherwise, and the canonical
+/// location is the final answer for a fresh install. The chosen path is
+/// never created, moved, renamed or deleted here, so existing user data
+/// stays exactly where the earlier release left it.
+pub(crate) fn resolve_existing_store_path_in(bases: &[PathBuf], canonical: &Path) -> PathBuf {
+    if canonical.is_file() {
+        return canonical.to_path_buf();
+    }
+    for base in bases {
+        let alt_base_store = base.join("EOStage").join("v3").join("tasks.sqlite3");
+        if alt_base_store != *canonical && alt_base_store.is_file() {
+            return alt_base_store;
+        }
+    }
+    for base in bases {
+        for candidate in legacy_store_candidates(base) {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    canonical.to_path_buf()
+}
+
+/// Desktop host entry point: resolve the Store that already holds the
+/// upgrading user's data (see `resolve_existing_store_path_in`).
+pub fn resolve_existing_store_path() -> PathBuf {
+    let bases = app_data_base_dirs();
+    resolve_existing_store_path_in(&bases, &default_store_path())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

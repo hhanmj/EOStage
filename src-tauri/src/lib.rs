@@ -1750,7 +1750,10 @@ pub fn run() -> tauri::Result<()> {
     let capability_observations = application::native_gis_capability_observations(&native_gis);
     run_desktop_with_application_service(
         application::ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
-            insar_application_service::default_store_path(),
+            // Upgrading users keep their Store, credentials vault, settings,
+            // custom skills and connectors under a legacy brand folder;
+            // resolution must still find that data instead of starting empty.
+            insar_application_service::resolve_existing_store_path(),
             capability_observations,
             native_gis,
         ),

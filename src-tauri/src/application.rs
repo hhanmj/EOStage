@@ -1,4 +1,5 @@
 use crate::compat_worker::CompatWorkerState;
+use insar_application_service::resolve_existing_store_path;
 use insar_application_service::{
     default_store_path, with_ui_smoke_loopback_runtime, AccountSessionStatus,
     AdminBoundaryOptionsRequest, AdminBoundaryOptionsResult, AdminBoundaryResolveRequest,
@@ -208,7 +209,7 @@ fn native_optical_derived_execute(
         .and_then(|p| p.parent())
         .map(std::path::Path::to_path_buf)
         .or_else(|| {
-            default_store_path()
+            resolve_existing_store_path()
                 .parent()
                 .map(std::path::Path::to_path_buf)
         })
@@ -10816,7 +10817,7 @@ pub fn resolve_app_data_dir(state: &ApplicationServiceState) -> std::path::PathB
         .agent_application()
         .data_root()
         .or_else(|| {
-            default_store_path()
+            resolve_existing_store_path()
                 .parent()
                 .map(std::path::Path::to_path_buf)
         })
