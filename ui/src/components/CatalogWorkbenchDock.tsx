@@ -25,6 +25,7 @@ import {
 } from "react";
 
 import { Badge } from "@/components/ui/badge";
+import { useI18n } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -100,6 +101,7 @@ export type CatalogWorkbenchDockProps = {
   onDownloadSelected: () => void;
   showDownloadSelected?: boolean;
   rowDownloadLabel?: string;
+  rowDownloadScope?: "full" | "single";
   acquisitionOptions?: ReactNode;
   onClosePreview: () => void;
   onCancelPreview: () => void;
@@ -136,8 +138,10 @@ function rowAction(
     | "onResumeProduct"
     | "onDownloadProduct"
     | "rowDownloadLabel"
-  >,
+    | "rowDownloadScope"
+  > & { t: ReturnType<typeof useI18n>["t"] },
 ) {
+  const { t } = props;
   const taskPaused = Boolean(props.taskPaused);
   if (downloading) {
     return (
@@ -152,7 +156,7 @@ function rowAction(
         onKeyDown={stopPropagation}
       >
         <Pause className="h-3.5 w-3.5" />
-        暂停
+        {t("panels.catalogDock.pauseBtn")}
       </Button>
     );
   }
@@ -169,7 +173,7 @@ function rowAction(
         onKeyDown={stopPropagation}
       >
         <Play className="h-3.5 w-3.5" />
-        继续
+        {t("panels.catalogDock.resumeBtn")}
       </Button>
     );
   }
@@ -180,10 +184,10 @@ function rowAction(
         variant="outline"
         className="h-8 shrink-0 px-2"
         disabled
-        title={taskPaused ? "整个任务已暂停，请在任务队列中继续" : "该产品已在当前任务中"}
+        title={taskPaused ? t("panels.catalogDock.taskPausedTitle") : t("panels.catalogDock.inTaskTitle")}
       >
         <Clock3 className="h-3.5 w-3.5" />
-        {taskPaused ? "任务暂停" : "任务中"}
+        {taskPaused ? t("panels.catalogDock.taskPausedBadge") : t("panels.catalogDock.inTaskBadge")}
       </Button>
     );
   }
@@ -197,7 +201,7 @@ function rowAction(
         title={restrictedSarReason(row.dataset)}
       >
         <LockKeyhole className="h-3.5 w-3.5" />
-        受限数据
+        {t("panels.catalogDock.restrictedDataBtn")}
       </Button>
     );
   }
@@ -207,7 +211,12 @@ function rowAction(
       variant="outline"
       className="h-8 shrink-0 px-2"
       disabled={props.downloadBusy || Boolean(props.rowDownloadDisabledReason)}
-      title={props.rowDownloadDisabledReason || (props.rowDownloadLabel === "完整产品" ? "下载该完整产品" : "只下载该产品")}
+      title={
+        props.rowDownloadDisabledReason ||
+        (props.rowDownloadScope === "full"
+          ? t("panels.catalogDock.downloadFullProductTitle")
+          : t("panels.catalogDock.downloadOnlyProductTitle"))
+      }
       onClick={(event) => {
         event.stopPropagation();
         props.onDownloadProduct(row.provider_product_key);
@@ -215,7 +224,7 @@ function rowAction(
       onKeyDown={stopPropagation}
     >
       <Download className="h-3.5 w-3.5" />
-      {props.rowDownloadLabel ?? "下载"}
+      {props.rowDownloadLabel ?? t("panels.catalogDock.downloadBtn")}
     </Button>
   );
 }
@@ -230,22 +239,25 @@ function sourceProviderLabel(providerId: string): string {
   }
 }
 
-function sourceFallbackReasonLabel(reason: CoreWorkbenchSourceAttemptProjection["fallback_reason"]): string {
+function sourceFallbackReasonLabel(
+  reason: CoreWorkbenchSourceAttemptProjection["fallback_reason"],
+  t: ReturnType<typeof useI18n>["t"],
+): string {
   switch (reason) {
-    case "transient_network": return "网络异常";
-    case "rate_limited": return "服务限流";
-    case "server_error": return "服务端暂时错误";
-    default: return "可恢复故障";
+    case "transient_network": return t("panels.catalogDock.fallbackTransientNetwork");
+    case "rate_limited": return t("panels.catalogDock.fallbackRateLimited");
+    case "server_error": return t("panels.catalogDock.fallbackServerError");
+    default: return t("panels.catalogDock.fallbackRecoverable");
   }
 }
 
 function catalogFieldChipClass(label: string, value: string): string {
   if (label !== "Direction") return "border-success/25 bg-success/10 text-success";
   const normalized = value.trim().toUpperCase();
-  if (normalized === "ASCENDING" || normalized === "ASC" || value === "升轨") {
+  if (normalized === "ASCENDING" || normalized === "ASC" || value === "升轨" || value === "上昇軌道" || value === "昇交軌道") {
     return "border-[#2563eb]/30 bg-[#2563eb]/10 text-[#2563eb] dark:text-[#93c5fd]";
   }
-  if (normalized === "DESCENDING" || normalized === "DESC" || value === "降轨") {
+  if (normalized === "DESCENDING" || normalized === "DESC" || value === "降轨" || value === "下降軌道" || value === "降交軌道") {
     return "border-[#f97316]/30 bg-[#f97316]/10 text-[#ea580c] dark:text-[#fdba74]";
   }
   return "border-border bg-muted/40 text-muted-foreground";
@@ -269,7 +281,7 @@ export function CatalogWorkbenchDock({
   sourceAttempts = [],
   pageBusy = false,
   searchPending = false,
-  searchPendingLabel = "正在检索并冻结新结果；上一批结果暂时隐藏。",
+  searchPendingLabel,
   revealProductKey = null,
   revealGeneration = 0,
   preferences,
@@ -293,7 +305,8 @@ export function CatalogWorkbenchDock({
   onClearSelection,
   onDownloadSelected,
   showDownloadSelected = true,
-  rowDownloadLabel = "下载",
+  rowDownloadLabel,
+  rowDownloadScope,
   acquisitionOptions = null,
   onPauseSelected,
   onResumeSelected,
@@ -306,6 +319,9 @@ export function CatalogWorkbenchDock({
   downloadBusy = false,
   downloadDisabledReason = null,
 }: CatalogWorkbenchDockProps) {
+  const { t } = useI18n();
+  const effectiveSearchPendingLabel = searchPendingLabel ?? t("panels.catalogDock.searchPendingDefault");
+  const effectiveRowDownloadLabel = rowDownloadLabel ?? t("panels.catalogDock.downloadBtn");
   const dockRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const lastRevealRef = useRef<string | null>(null);
@@ -436,14 +452,14 @@ export function CatalogWorkbenchDock({
     <section
       ref={dockRef}
       data-catalog-workbench-dock
-      aria-label="目录与 DEM 结果工作坞"
+      aria-label={t("panels.catalogDock.dockAria")}
       className="relative z-[730] flex min-h-11 shrink-0 flex-col overflow-hidden border-t border-border bg-background/96 shadow-[0_-8px_28px_rgba(15,23,42,0.12)]"
       style={{ height: renderedHeight }}
     >
       {preferences.heightMode !== "collapsed" && (
         <div
           role="separator"
-          aria-label="调整结果工作坞高度"
+          aria-label={t("panels.catalogDock.resizeAria")}
           aria-orientation="horizontal"
           aria-valuemin={180}
           aria-valuemax={Math.max(180, availableHeight - 160)}
@@ -481,7 +497,7 @@ export function CatalogWorkbenchDock({
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border/70 px-2.5">
         <Layers3 className="h-4 w-4 shrink-0 text-primary" />
         <span className="truncate text-xs font-semibold">
-          {context === "catalog" ? "目录结果" : "DEM 任务结果"}
+          {context === "catalog" ? t("panels.catalogDock.catalogResultsTitle") : t("panels.catalogDock.demResultsTitle")}
         </span>
         {hasCatalog && (
           boundedPageMode && countSummary ? (
@@ -496,19 +512,19 @@ export function CatalogWorkbenchDock({
               <Badge variant="neutral" data-search-count="current" data-testid="scope-current">{countSummary.current}</Badge>
               <Badge variant="success" data-search-count="selected" data-testid="scope-selected">{countSummary.selected}</Badge>
             </div>
-          ) : <Badge variant="neutral">{`${rows.length}/${products.length} 产品`}</Badge>
+          ) : <Badge variant="neutral">{t("panels.catalogDock.productRatioBadge", { shown: rows.length, total: products.length })}</Badge>
         )}
         {hasCatalog && sourceAttempts.length > 1 && (
           <details className="relative shrink-0 text-[11px]" data-source-attempts>
             <summary
               data-testid="source-attempts-summary"
               className="cursor-pointer list-none rounded-md border border-border bg-muted/35 px-2 py-1 text-muted-foreground hover:bg-muted"
-              title="查看本次检索自动换源记录"
+              title={t("panels.catalogDock.sourceAttemptsTitle")}
             >
-              来源切换 {sourceAttempts.length - 1} 次
+              {t("panels.catalogDock.sourceSwitchCount", { count: sourceAttempts.length - 1 })}
             </summary>
             <div className="absolute left-0 top-full z-40 mt-1 w-80 rounded-md border border-border bg-popover p-2 shadow-lg">
-              <div className="mb-1 font-medium text-foreground">本次检索来源轨迹</div>
+              <div className="mb-1 font-medium text-foreground">{t("panels.catalogDock.sourceTraceHeading")}</div>
               <div className="space-y-1">
                 {sourceAttempts.map((attempt, index) => (
                   <div key={`${attempt.provider_id}:${attempt.native_collection_id}:${index}`} className="rounded border border-border/60 px-2 py-1">
@@ -517,8 +533,8 @@ export function CatalogWorkbenchDock({
                     </div>
                     <div className="text-muted-foreground">
                       {attempt.outcome === "succeeded"
-                        ? "成功"
-                        : `${sourceFallbackReasonLabel(attempt.fallback_reason)}，已自动切换`}
+                        ? t("panels.catalogDock.attemptSucceeded")
+                        : t("panels.catalogDock.attemptSwitched", { reason: sourceFallbackReasonLabel(attempt.fallback_reason, t) })}
                     </div>
                   </div>
                 ))}
@@ -526,7 +542,7 @@ export function CatalogWorkbenchDock({
             </div>
           </details>
         )}
-        {!boundedPageMode && selectedCount > 0 && <Badge variant="success">已选 {selectedCount}</Badge>}
+        {!boundedPageMode && selectedCount > 0 && <Badge variant="success">{t("panels.catalogDock.selectedCountBadge", { count: selectedCount })}</Badge>}
         {hasDem && <Badge variant="neutral">DEM {demTasks.length}</Badge>}
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {hasCatalog && hasDem && (
@@ -536,21 +552,21 @@ export function CatalogWorkbenchDock({
                 className={cn("rounded px-2 py-1", context === "catalog" && "bg-background font-medium shadow-sm")}
                 onClick={() => updatePreferences({ context: "catalog" })}
               >
-                目录
+                {t("panels.catalogDock.tabCatalog")}
               </button>
               <button
                 type="button"
                 className={cn("rounded px-2 py-1", context === "dem" && "bg-background font-medium shadow-sm")}
                 onClick={() => updatePreferences({ context: "dem" })}
               >
-                DEM
+                {t("panels.catalogDock.tabDem")}
               </button>
             </div>
           )}
           <button
             type="button"
-            aria-label={preferences.heightMode === "collapsed" ? "展开底部工作坞" : "折叠底部工作坞"}
-            title={preferences.heightMode === "collapsed" ? "展开底部工作坞" : "折叠底部工作坞"}
+            aria-label={preferences.heightMode === "collapsed" ? t("panels.catalogDock.expandDock") : t("panels.catalogDock.collapseDock")}
+            title={preferences.heightMode === "collapsed" ? t("panels.catalogDock.expandDock") : t("panels.catalogDock.collapseDock")}
             className="grid h-8 w-8 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
             onClick={() => updatePreferences({
               heightMode: preferences.heightMode === "collapsed" ? "normal" : "collapsed",
@@ -570,20 +586,20 @@ export function CatalogWorkbenchDock({
             <Input
               value={filterQuery}
               onChange={(event) => onFilterQueryChange(event.currentTarget.value)}
-              aria-label={boundedPageMode ? "筛选冻结结果" : "筛选目录产品"}
-              placeholder={boundedPageMode ? "多关键词筛选：产品 / 平台 / 级别 / 时间 / 云量 / 轨道 / 瓦片" : "多关键词筛选产品 / 平台 / 级别 / 时间 / 云量 / 轨道 / 瓦片"}
+              aria-label={boundedPageMode ? t("panels.catalogDock.filterFrozenAria") : t("panels.catalogDock.filterCatalogAria")}
+              placeholder={boundedPageMode ? t("panels.catalogDock.filterFrozenPlaceholder") : t("panels.catalogDock.filterCatalogPlaceholder")}
               className="mr-auto h-7 min-w-[220px] max-w-[520px] flex-1 text-xs"
             />
             {filterQuery.trim() && (
               <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => onFilterQueryChange("")}>
-                清空筛选
+                {t("panels.catalogDock.clearFilter")}
               </Button>
             )}
             <Button size="sm" variant="outline" className="h-7" onClick={onSelectAll} disabled={pageBusy}>
-              全选
+              {t("panels.catalogDock.selectAll")}
             </Button>
             <Button size="sm" variant="outline" className="h-7" onClick={onClearSelection} disabled={pageBusy}>
-              重置
+              {t("panels.catalogDock.resetSelection")}
             </Button>
             {showSelectedTaskActions && (
               <>
@@ -593,10 +609,10 @@ export function CatalogWorkbenchDock({
                   className="h-7"
                   onClick={onPauseSelected}
                   disabled={selectedPausableCount === 0}
-                  title={selectedPausableCount > 0 ? "暂停勾选且正在下载的产品" : "勾选正在下载的产品后可暂停"}
+                  title={selectedPausableCount > 0 ? t("panels.catalogDock.pauseSelectedTitle") : t("panels.catalogDock.pauseSelectedDisabledTitle")}
                 >
                   <Pause className="h-3.5 w-3.5" />
-                  暂停所选{selectedPausableCount > 0 ? ` (${selectedPausableCount})` : ""}
+                  {t("panels.catalogDock.pauseSelectedBtn")}{selectedPausableCount > 0 ? ` (${selectedPausableCount})` : ""}
                 </Button>
                 <Button
                   size="sm"
@@ -604,10 +620,10 @@ export function CatalogWorkbenchDock({
                   className="h-7"
                   onClick={onResumeSelected}
                   disabled={selectedResumableCount === 0 || Boolean(resumeSelectedDisabledReason)}
-                  title={resumeSelectedDisabledReason || "继续勾选且已暂停的产品"}
+                  title={resumeSelectedDisabledReason || t("panels.catalogDock.resumeSelectedTitle")}
                 >
                   <Play className="h-3.5 w-3.5" />
-                  继续所选{selectedResumableCount > 0 ? ` (${selectedResumableCount})` : ""}
+                  {t("panels.catalogDock.resumeSelectedBtn")}{selectedResumableCount > 0 ? ` (${selectedResumableCount})` : ""}
                 </Button>
               </>
             )}
@@ -618,35 +634,41 @@ export function CatalogWorkbenchDock({
                 className="h-7"
                 onClick={onDownloadSelected}
                 disabled={downloadBusy || (boundedPageMode ? boundedCheckedCount === 0 : selectedCount === 0) || Boolean(downloadDisabledReason)}
-                title={downloadDisabledReason || "下载已勾选产品"}
+                title={downloadDisabledReason || t("panels.catalogDock.downloadSelectedTitle")}
               >
                 {downloadBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> : <Download className="h-3.5 w-3.5" />}
-                下载所选
+                {t("panels.catalogDock.downloadSelectedBtn")}
               </Button>
             )}
           </div>
           {boundedPageMode && (
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-2 py-1.5 text-[11px] text-muted-foreground">
               <span>
-                筛选冻结结果 · 第 {boundedPageNumber}/{boundedPageCount} 页 · {countSummary?.current ?? `当前显示 ${rows.length}`} · {countSummary?.frozen ?? `已载入 ${boundedTotalCount}`} · {countSummary?.selected ?? `已选择 ${boundedCheckedCount}`}
+                {t("panels.catalogDock.boundedSummaryLine", {
+                  page: boundedPageNumber,
+                  pages: boundedPageCount,
+                  current: countSummary?.current ?? t("panels.catalogDock.currentShownCount", { count: rows.length }),
+                  frozen: countSummary?.frozen ?? t("panels.catalogDock.loadedTotalCount", { count: boundedTotalCount }),
+                  selected: countSummary?.selected ?? t("panels.catalogDock.checkedCount", { count: boundedCheckedCount }),
+                })}
               </span>
               <div className="flex items-center gap-1">
                 <Button
                   size="sm"
                   variant="outline"
                   className="h-7 px-2"
-                  aria-label="上一页"
+                  aria-label={t("panels.catalogDock.prevPage")}
                   disabled={pageBusy || boundedPageNumber <= 1}
                   onClick={() => onPageIndexChange(boundedPageNumber - 2)}
                 >
-                  上一页
+                  {t("panels.catalogDock.prevPage")}
                 </Button>
                 <Input
                   type="number"
                   min={1}
                   max={boundedPageCount}
                   value={boundedPageNumber}
-                  aria-label="结果页码"
+                  aria-label={t("panels.catalogDock.pageNumberAria")}
                   className="h-7 w-16 px-2 text-center"
                   disabled={pageBusy}
                   onChange={(event) => {
@@ -660,11 +682,11 @@ export function CatalogWorkbenchDock({
                   size="sm"
                   variant="outline"
                   className="h-7 px-2"
-                  aria-label="下一页"
+                  aria-label={t("panels.catalogDock.nextPage")}
                   disabled={pageBusy || boundedPageNumber >= boundedPageCount}
                   onClick={() => onPageIndexChange(boundedPageNumber)}
                 >
-                  下一页
+                  {t("panels.catalogDock.nextPage")}
                 </Button>
               </div>
             </div>
@@ -672,7 +694,7 @@ export function CatalogWorkbenchDock({
           {searchPending && (
             <div className="flex shrink-0 items-center gap-2 border-b border-primary/20 bg-primary/5 px-3 py-2 text-xs text-muted-foreground" data-catalog-search-pending>
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
-              <span className="whitespace-normal break-words">{searchPendingLabel}</span>
+              <span className="whitespace-normal break-words">{effectiveSearchPendingLabel}</span>
             </div>
           )}
           <div
@@ -693,8 +715,8 @@ export function CatalogWorkbenchDock({
             {!searchPending && rows.length === 0 ? (
               <div className="grid h-full min-h-20 place-items-center px-4 text-center text-xs text-muted-foreground">
                 {products.length === 0
-                  ? "未找到符合当前条件的数据。"
-                  : "没有匹配当前筛选条件的产品；清空筛选可恢复完整结果。"}
+                  ? t("panels.catalogDock.emptyCatalogNoProducts")
+                  : t("panels.catalogDock.emptyCatalogNoMatches")}
               </div>
             ) : null}
             <div className="relative min-w-[820px]" style={{ height: rowWindow.totalHeight }}>
@@ -730,7 +752,7 @@ export function CatalogWorkbenchDock({
                     >
                       <Checkbox
                         checked={row.selected}
-                        aria-label={`选择下载 ${row.display_name}`}
+                        aria-label={t("panels.catalogDock.selectProductAria", { name: row.display_name })}
                         onChange={(event) => onToggleProduct(row.provider_product_key, event.currentTarget.checked)}
                       />
                     </span>
@@ -742,8 +764,8 @@ export function CatalogWorkbenchDock({
                         />
                         <button
                           type="button"
-                          aria-label={`定位并预览 ${row.display_name}`}
-                          title={onPreviewProduct ? "在地图中定位并打开影像预览" : "影像预览将在影像与地图绑定后可用"}
+                          aria-label={t("panels.catalogDock.previewProductAria", { name: row.display_name })}
+                          title={onPreviewProduct ? t("panels.catalogDock.previewProductTitle") : t("panels.catalogDock.previewProductDisabledTitle")}
                           disabled={!onPreviewProduct}
                           className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onClick={(event) => {
@@ -756,8 +778,8 @@ export function CatalogWorkbenchDock({
                         </button>
                         <button
                           type="button"
-                          aria-label={`查看并复制 ${row.display_name} 元数据`}
-                          title="悬浮查看元数据，点击复制"
+                          aria-label={t("panels.catalogDock.metadataProductAria", { name: row.display_name })}
+                          title={t("panels.catalogDock.metadataProductTitle")}
                           className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onMouseEnter={(event) => onShowProductInfo(row.provider_product_key, event.currentTarget.getBoundingClientRect())}
                           onMouseLeave={onHideProductInfo}
@@ -774,8 +796,8 @@ export function CatalogWorkbenchDock({
                         {assetDetailProductKeys?.has(row.provider_product_key) && onAssetDetailsProduct && (
                           <button
                             type="button"
-                            aria-label={`查看 ${row.display_name} 波段与资产详情`}
-                            title="查看完整文件集及远端总大小"
+                            aria-label={t("panels.catalogDock.assetDetailsAria", { name: row.display_name })}
+                            title={t("panels.catalogDock.assetDetailsTitle")}
                             disabled={assetDetailsLoadingProductKey === row.provider_product_key}
                             className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             onClick={(event) => {
@@ -797,17 +819,17 @@ export function CatalogWorkbenchDock({
                         )}
                       </div>
                       <div className="flex h-7 min-w-0 items-center gap-1 overflow-hidden text-[12px]">
-                        <span className={cn("shrink-0 rounded-md border border-success/25 bg-success/10 px-1.5 py-0.5 font-medium text-success", row.kind === "optical" && "whitespace-nowrap text-center")} title={`平台: ${row.platform}`}>{row.platform}</span>
+                        <span className={cn("shrink-0 rounded-md border border-success/25 bg-success/10 px-1.5 py-0.5 font-medium text-success", row.kind === "optical" && "whitespace-nowrap text-center")} title={t("panels.catalogDock.platformTitle", { platform: row.platform })}>{row.platform}</span>
                         {row.download_restricted && (
                           <span className="flex shrink-0 items-center gap-1 rounded-md border border-warning/30 bg-warning/10 px-1.5 py-0.5 font-medium text-warning" title={restrictedSarReason(row.dataset)}>
                             <LockKeyhole className="h-3 w-3" />
-                            受限
+                            {t("panels.catalogDock.restrictedBadge")}
                           </span>
                         )}
-                        <span className={cn("shrink-0 rounded-md border border-success/25 bg-success/10 px-1.5 py-0.5 font-medium text-success", row.kind === "optical" && "whitespace-nowrap text-center")} title={`产品/处理级别: ${row.processing_level}`}>{row.processing_level}</span>
+                        <span className={cn("shrink-0 rounded-md border border-success/25 bg-success/10 px-1.5 py-0.5 font-medium text-success", row.kind === "optical" && "whitespace-nowrap text-center")} title={t("panels.catalogDock.processingLevelTitle", { level: row.processing_level })}>{row.processing_level}</span>
                         <span className={cn("max-w-[190px] shrink truncate rounded-md border border-success/20 bg-success/10 px-1.5 py-0.5 font-mono font-medium text-success", row.kind === "optical" && "max-w-none shrink-0 whitespace-nowrap text-center")} title={row.acquisition_time}>{row.acquisition_time}</span>
                         {(row.file_size_label || row.kind === "optical") && (
-                          <span className={cn("shrink-0 rounded-md border border-success/20 bg-success/10 px-1.5 py-0.5 font-mono font-medium text-success", row.kind === "optical" && "whitespace-nowrap text-center")} title={row.file_size_title ?? `远端文件大小: ${row.file_size_label ?? "未知"}`}>
+                          <span className={cn("shrink-0 rounded-md border border-success/20 bg-success/10 px-1.5 py-0.5 font-mono font-medium text-success", row.kind === "optical" && "whitespace-nowrap text-center")} title={row.file_size_title ?? t("panels.catalogDock.remoteFileSizeTitle", { size: row.file_size_label ?? t("panels.catalogDock.unknownValue") })}>
                             {row.file_size_label ?? "—"}
                           </span>
                         )}
@@ -825,7 +847,7 @@ export function CatalogWorkbenchDock({
                         {!row.footprint_available && (
                           <span className="flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-muted-foreground">
                             <MapPinned className="h-3 w-3" />
-                            无范围
+                            {t("panels.catalogDock.noFootprintBadge")}
                           </span>
                         )}
                       </div>
@@ -837,7 +859,9 @@ export function CatalogWorkbenchDock({
                       onPauseProduct,
                       onResumeProduct,
                       onDownloadProduct,
-                      rowDownloadLabel,
+                      rowDownloadLabel: effectiveRowDownloadLabel,
+                      rowDownloadScope,
+                      t,
                     })}
                   </div>
                 );
@@ -852,7 +876,7 @@ export function CatalogWorkbenchDock({
         <div className="min-h-0 flex-1 overflow-auto p-2">
           {demTasks.length === 0 ? (
             <div className="grid h-full min-h-20 place-items-center text-xs text-muted-foreground">
-              暂无可展示的 DEM 任务结果。
+              {t("panels.catalogDock.emptyDemTasks")}
             </div>
           ) : (
             <div className="grid gap-2 lg:grid-cols-2">
@@ -869,7 +893,7 @@ export function CatalogWorkbenchDock({
                   </div>
                   <div className="mt-2"><Progress value={task.progress.percent} indeterminate={!task.progress.determinate} /></div>
                   <div className="mt-1 flex gap-3 text-[11px] text-muted-foreground">
-                    <span>{task.progress.percent == null ? "总量待获取" : `${task.progress.percent}%`}</span>
+                    <span>{task.progress.percent == null ? t("panels.catalogDock.totalPending") : `${task.progress.percent}%`}</span>
                     <span className="min-w-0 flex-1 truncate" title={task.current_stage}>{task.current_stage}</span>
                   </div>
                   {task.artifacts.length > 0 && (

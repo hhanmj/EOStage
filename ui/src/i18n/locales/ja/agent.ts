@@ -321,7 +321,7 @@ export const agent: Messages["agent"] = {
     taskAction: "タスク操作",
     adminBoundarySearch: "行政区画境界を検索",
     localRasterInspect: "ローカルラスターのメタデータを確認",
-    scanLocalDirectory: "ローカル目录監査",
+    scanLocalDirectory: "ローカルディレクトリ監査",
     exportLocalTable: "ローカル表エクスポート",
     writeLocalDocument: "ローカル文書エクスポート",
     exportSpatialVector: "空間ベクターエクスポート",
