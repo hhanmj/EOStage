@@ -548,7 +548,8 @@ test("7. Collapsed sidebar opens unified spring Credits popover and BillingModal
   );
   fireEvent.click(railView.getByTestId("rail-account-btn"));
   const popover = await waitFor(() => railView.getByTestId("rail-account-popover"));
-  assert.ok(popover.className.includes("sp-spring-dropdown-surface"));
+  assert.ok(popover.className.includes("sp-intentional-menu"));
+  assert.equal(popover.getAttribute("data-intentional-menu-state"), "open");
   const navEl = railView.container.querySelector("nav");
   assert.ok(navEl?.className.includes("overflow-visible"), "collapsed rail must allow account popover overflow");
   assert.ok(popover.textContent?.includes("3,000 Credits"));

@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useI18n, type MessageKey } from "../../i18n/index.ts";
 import { cn } from "../../lib/utils.ts";
+import { MiddleTruncateText } from "../ui/MiddleTruncateText.tsx";
 import type {
   ApplicationTask,
   TaskLifecycleStatus,
@@ -751,10 +752,10 @@ export function DownloadTaskRow({
           {singleSceneName && (
             <div
               data-testid="single-scene-name"
-              className="font-mono text-xs text-sp-text-secondary truncate"
+              className="font-mono text-xs text-sp-text-secondary"
               title={singleSceneName}
             >
-              影像: {singleSceneName}
+              <MiddleTruncateText text={`影像: ${singleSceneName}`} className="w-full" title={singleSceneName} />
             </div>
           )}
 
@@ -1065,12 +1066,10 @@ export function DownloadTaskRow({
                             sceneStatusDotClass(item.status)
                           )}
                         />
-                        <span
-                          className="font-mono text-xs truncate flex-1 text-sp-text"
-                          title={item.scene_id}
-                        >
-                          {item.scene_id}
-                        </span>
+                        <MiddleTruncateText
+                          text={item.scene_id}
+                          className="font-mono text-xs flex-1 text-sp-text"
+                        />
                         <div className="w-24 h-1 rounded-full bg-sp-line overflow-hidden shrink-0">
                           <div
                             className={cn(
@@ -1258,12 +1257,10 @@ export function DownloadTaskRow({
               {task.scene_ids.map((id) => (
                 <div key={id} className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp">
                   <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
-                  <span
-                    className="font-mono text-xs truncate flex-1 text-sp-text"
-                    title={id}
-                  >
-                    {id}
-                  </span>
+                  <MiddleTruncateText
+                    text={id}
+                    className="font-mono text-xs flex-1 text-sp-text"
+                  />
                 </div>
               ))}
               {orbitPageMessages()}

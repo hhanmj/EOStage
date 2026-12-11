@@ -34,7 +34,7 @@ import type { ShellRoute } from "@/shell/api/shellRoutes";
 import { historyFixtureSessionsFactory } from "./DesktopAgentWorkbench";
 import { SidebarSessionTree } from "./SidebarSessionTree";
 import { type NotificationItem } from "@/shell/api/notificationBell";
-import { SpringDropdownSurface } from "./SpringDropdownPrimitives";
+import { IntentionalMenuSurface } from "./IntentionalMenuSurface";
 import { hasUnreadReleaseNotice, subscribeReleaseChangelog } from "@/shell/api/releaseChangelog";
 import { NotificationPopover } from "./NotificationPopover";
 import { AboutEOStageModal } from "./AboutEOStageModal";
@@ -1834,11 +1834,11 @@ export function DesktopActivityRail({
               )}
             </button>
 
-            <SpringDropdownSurface
+            <IntentionalMenuSurface
               open={Boolean(accountMenuOpen && accountStatus?.logged_in)}
               data-testid="rail-account-popover"
               className={cn(
-                "origin-bottom-left absolute z-50 w-60 rounded-[12px] border border-[#e4e4e7] bg-white p-2 shadow-xl dark:border-[#27272a] dark:bg-[#1e1e22]",
+                "origin-bottom-left absolute z-50 w-60 rounded-sp-modal border border-sp-line bg-sp-elevated p-2 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]",
                 isExpandedView ? "bottom-full left-2.5 mb-1.5" : "bottom-1 left-full ml-2"
               )}
             >
@@ -1915,7 +1915,7 @@ export function DesktopActivityRail({
                   </div>
                 </>
               )}
-            </SpringDropdownSurface>
+            </IntentionalMenuSurface>
           </div>
 
           <div

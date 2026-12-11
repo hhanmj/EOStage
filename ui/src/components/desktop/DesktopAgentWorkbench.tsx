@@ -211,8 +211,13 @@ import {
   resolvePanelOpen,
   resolvePanelMode,
   resolvePanelTab,
+  PANEL_BUTTON_TRANSITION_MS,
+  PANEL_DRAG_TRANSITION_MS,
+  PANEL_MIN_WIDTH,
   panelWidth,
   clampPanelWidth,
+  resolvePanelDragGesture,
+  type PanelTransitionSource,
   type PanelTab,
   type PanelOpenIntent,
 } from "@/shell/api/agentPanelLogic";
@@ -739,11 +744,58 @@ export function DesktopAgentWorkbench({
     openIntent: panelIntent,
   });
 
-  const handleClosePanel = useCallback(() => {
-    setPanelRequested(false);
-    setPanelIntent(null);
-    onPanelOpenChange?.(false);
-  }, [onPanelOpenChange]);
+  const [panelTransitionSource, setPanelTransitionSource] = useState<PanelTransitionSource>("button");
+  const [panelClosingAnim, setPanelClosingAnim] = useState(false);
+  const [dragPanelCollapsed, setDragPanelCollapsed] = useState(false);
+  const [dragSnapTransition, setDragSnapTransition] = useState(false);
+  const closePanelTimerRef = useRef<number | null>(null);
+  const dragSnapTimerRef = useRef<number | null>(null);
+  const suppressNextExpandClickRef = useRef(false);
+
+  const cancelPendingPanelTimers = useCallback(() => {
+    if (closePanelTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(closePanelTimerRef.current);
+      closePanelTimerRef.current = null;
+    }
+    if (dragSnapTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(dragSnapTimerRef.current);
+      dragSnapTimerRef.current = null;
+    }
+  }, []);
+
+  const handleClosePanel = useCallback((source: PanelTransitionSource = "button") => {
+    cancelPendingPanelTimers();
+    setPanelTransitionSource(source);
+    const durationMs = source === "drag" ? PANEL_DRAG_TRANSITION_MS : PANEL_BUTTON_TRANSITION_MS;
+    const isJsdom = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent || "");
+    if (typeof window === "undefined" || isJsdom || source === "drag") {
+      setPanelClosingAnim(false);
+      setDragPanelCollapsed(false);
+      setPanelRequested(false);
+      setPanelIntent(null);
+      onPanelOpenChange?.(false);
+      return;
+    }
+    setPanelClosingAnim(true);
+    closePanelTimerRef.current = window.setTimeout(() => {
+      closePanelTimerRef.current = null;
+      setPanelClosingAnim(false);
+      setDragPanelCollapsed(false);
+      setPanelRequested(false);
+      setPanelIntent(null);
+      onPanelOpenChange?.(false);
+    }, durationMs);
+  }, [cancelPendingPanelTimers, onPanelOpenChange]);
+
+  const handleOpenPanel = useCallback((source: PanelTransitionSource = "button") => {
+    cancelPendingPanelTimers();
+    setPanelTransitionSource(source);
+    setPanelClosingAnim(false);
+    setDragPanelCollapsed(false);
+    setPanelRequested(true);
+    setPanelIntent("map-view");
+    onPanelOpenChange?.(true);
+  }, [cancelPendingPanelTimers, onPanelOpenChange]);
 
   const panelMode = resolvePanelMode(viewportWidth);
   const defaultPanelWidth = panelWidth(viewportWidth);
@@ -791,13 +843,18 @@ export function DesktopAgentWorkbench({
   const cleanupDockSeparatorDragRef = useRef<(() => void) | null>(null);
 
   useEffect(() => () => {
+    cancelPendingPanelTimers();
     cleanupSeparatorDragRef.current?.();
     cleanupDockSeparatorDragRef.current?.();
-  }, []);
+  }, [cancelPendingPanelTimers]);
 
-  const handleSeparatorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const startUnifiedPanelDrag = (
+    e: React.PointerEvent<HTMLElement>,
+    opts: { startCollapsed: boolean }
+  ) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    cancelPendingPanelTimers();
     cleanupSeparatorDragRef.current?.();
     const handle = e.currentTarget;
     const pointerId = e.pointerId;
@@ -812,27 +869,75 @@ export function DesktopAgentWorkbench({
     } catch {
       // ignore
     }
-    setIsDraggingSeparator(true);
 
     const startX = e.clientX;
-    const currentW = effectivePanelWidth ?? defaultPanelWidth ?? 538;
+    const restoredW = effectivePanelWidth ?? defaultPanelWidth ?? 538;
+    const initialW = opts.startCollapsed ? 0 : restoredW;
     const sidebar = splitContainerRef.current
       ? (window.innerWidth - splitContainerRef.current.clientWidth)
       : (typeof document !== "undefined" ? (document.querySelector(`nav[aria-label='${t("shell.nav.main")}']`)?.clientWidth || 0) : 0);
 
-    let latestDesired = currentW;
+    let movedEnough = !opts.startCollapsed;
+    let collapsedNow = opts.startCollapsed;
+    let latestClampedWidth = restoredW;
     let cleanedUp = false;
+
+    if (!opts.startCollapsed) {
+      setIsDraggingSeparator(true);
+      setPanelTransitionSource("drag");
+      setDragPanelCollapsed(false);
+      setDragSnapTransition(false);
+    }
+
+    const triggerSnapAnimation = () => {
+      setPanelTransitionSource("drag");
+      setDragSnapTransition(true);
+      if (dragSnapTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(dragSnapTimerRef.current);
+      }
+      if (typeof window !== "undefined") {
+        dragSnapTimerRef.current = window.setTimeout(() => {
+          dragSnapTimerRef.current = null;
+          setDragSnapTransition(false);
+        }, PANEL_DRAG_TRANSITION_MS);
+      }
+    };
 
     const onPointerMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
-      const desired = currentW + delta;
-      latestDesired = desired;
-      if (desired < 280) {
-        setUserPanelWidth(Math.max(0, desired));
-      } else {
-        const clamped = clampPanelWidth(desired, window.innerWidth, sidebar);
-        setUserPanelWidth(clamped);
-        writePersistedPanelWidth(clamped);
+      if (!movedEnough) {
+        if (Math.abs(delta) < 5) return;
+        movedEnough = true;
+        suppressNextExpandClickRef.current = true;
+        setIsDraggingSeparator(true);
+        setPanelTransitionSource("drag");
+        setPanelClosingAnim(false);
+        setDragPanelCollapsed(true);
+        setPanelRequested(true);
+        setPanelIntent("map-view");
+        onPanelOpenChange?.(true);
+      }
+
+      const rawDesired = initialW + delta;
+      const next = resolvePanelDragGesture({
+        rawDesired,
+        wasCollapsed: collapsedNow,
+        viewportWidth: window.innerWidth,
+        sidebarWidth: sidebar,
+      });
+
+      if (next.crossedThreshold) {
+        triggerSnapAnimation();
+      }
+      collapsedNow = next.collapsed;
+      setDragPanelCollapsed(next.collapsed);
+
+      if (!next.collapsed) {
+        latestClampedWidth = next.displayWidth;
+        setUserPanelWidth(next.displayWidth);
+        if (rawDesired >= PANEL_MIN_WIDTH) {
+          writePersistedPanelWidth(next.displayWidth);
+        }
       }
     };
 
@@ -860,15 +965,23 @@ export function DesktopAgentWorkbench({
       }
       if (!updateState) return;
       setIsDraggingSeparator(false);
-      if (latestDesired < 280) {
-        // 拖动窄于 280px，释放时吸附关闭面板，重新打开恢复上次有效宽度
-        setUserPanelWidth(currentW);
-        writePersistedPanelWidth(currentW);
-        handleClosePanel();
+      setDragSnapTransition(false);
+
+      // Collapsed handle tapped without dragging -> let click handler open with 260ms button motion
+      if (opts.startCollapsed && !movedEnough) {
+        suppressNextExpandClickRef.current = true;
+        handleOpenPanel("button");
+        return;
+      }
+
+      if (collapsedNow) {
+        setUserPanelWidth(restoredW);
+        writePersistedPanelWidth(restoredW);
+        handleClosePanel("drag");
       } else {
-        const clamped = clampPanelWidth(latestDesired, window.innerWidth, sidebar);
-        setUserPanelWidth(clamped);
-        writePersistedPanelWidth(clamped);
+        setDragPanelCollapsed(false);
+        setUserPanelWidth(latestClampedWidth);
+        writePersistedPanelWidth(latestClampedWidth);
       }
     };
 
@@ -881,6 +994,15 @@ export function DesktopAgentWorkbench({
     window.addEventListener("pointercancel", onDragEnd);
     window.addEventListener("blur", onDragEnd);
     handle.addEventListener("lostpointercapture", onDragEnd);
+  };
+
+  const handleSeparatorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    startUnifiedPanelDrag(e, { startCollapsed: false });
+  };
+
+  const handleExpandHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (panelMode !== "docked") return;
+    startUnifiedPanelDrag(e, { startCollapsed: true });
   };
 
   const handleSeparatorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -4860,24 +4982,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   const renderSidePanel = () => {
     if (!isPanelOpen) return null;
+    const isVisuallyCollapsed = panelMode === "docked" && (dragPanelCollapsed || panelClosingAnim);
+    const panelMotionMode =
+      panelMode !== "docked"
+        ? "button"
+        : isDraggingSeparator
+          ? (dragSnapTransition ? "drag" : "live")
+          : panelTransitionSource;
+    const renderedWidth =
+      panelMode === "docked" && effectivePanelWidth !== null
+        ? (isVisuallyCollapsed ? 0 : effectivePanelWidth)
+        : null;
     return (
       <aside
+        data-panel-motion={panelMotionMode}
+        data-panel-collapsed={isVisuallyCollapsed ? "true" : "false"}
         className={cn(
-          "side-panel flex flex-col min-w-0 min-h-0 bg-sp-surface z-30",
+          "side-panel sp-side-panel-shell flex flex-col min-w-0 min-h-0 bg-sp-surface z-30 overflow-hidden",
           panelMode === "overlay"
             ? viewportWidth < 1000
               ? "absolute inset-0 z-30 w-full h-full bg-sp-surface"
               : "fixed right-0 top-12 bottom-0 w-[420px] max-w-full shadow-modal border-l border-sp-line"
-            : "relative h-full border-l border-sp-line",
+            : cn("relative h-full border-l", isVisuallyCollapsed ? "border-transparent" : "border-sp-line"),
           isDraggingSeparator && "pointer-events-none select-none"
         )}
-        style={panelMode === "docked" && effectivePanelWidth !== null ? { width: `${effectivePanelWidth}px` } : undefined}
+        style={renderedWidth !== null ? { width: `${renderedWidth}px` } : undefined}
         aria-label={t("agent.workbench.sidePanel")}
       >
         {/* 面板头部：单层半透明磨砂悬浮胶囊（无双层白底嵌套，100% 高度让渡给地图） */}
         <div
           data-testid="agent-split-panel-header"
-          className="panel-head absolute top-3 left-1/2 -translate-x-1/2 z-[760] flex h-8 w-max max-w-[calc(100%-8.5rem)] items-center gap-0.5 rounded-full border border-black/10 dark:border-white/15 bg-white/75 dark:bg-zinc-900/72 px-1 shadow-sm backdrop-blur-md select-none"
+          className="panel-head sp-side-panel-content absolute top-3 left-1/2 -translate-x-1/2 z-[760] flex h-8 w-max max-w-[calc(100%-8.5rem)] items-center gap-0.5 rounded-full border border-black/10 dark:border-white/15 bg-white/75 dark:bg-zinc-900/72 px-1 shadow-sm backdrop-blur-md select-none"
         >
           <AdaptivePanelPillNavbar
             panelTab={panelTab === "map" && dockMode === "full" ? "results" : panelTab}
@@ -4909,7 +5044,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               data-testid="btn-collapse-split-panel"
               aria-label={t("agent.workbench.collapsePanel")}
               title={t("agent.workbench.collapsePanel")}
-              onClick={handleClosePanel}
+              onClick={() => handleClosePanel("button")}
               className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-black/[0.06] dark:hover:bg-white/10 hover:text-sp-text cursor-pointer transition-colors shrink-0"
             >
               <ChevronRight className="w-3.5 h-3.5" />
@@ -4919,7 +5054,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               type="button"
               aria-label={t("agent.workbench.closePanel")}
               title={t("agent.workbench.closePanel")}
-              onClick={handleClosePanel}
+              onClick={() => handleClosePanel("button")}
               className="flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:text-sp-text hover:bg-black/[0.06] dark:hover:bg-white/10 cursor-pointer transition-colors shrink-0"
             >
               <X className="w-3.5 h-3.5" />
@@ -4931,7 +5066,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         <div
           data-testid="eo-session-pane-well"
           className={cn(
-            "flex-1 min-h-0 flex flex-col overflow-hidden",
+            "sp-side-panel-content flex-1 min-h-0 flex flex-col overflow-hidden",
             panelTab !== "map" && "mx-2 mb-2 mt-14 eo-inset-well"
           )}
         >
@@ -7047,14 +7182,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
             <button
               type="button"
               data-testid="agent-expand-map-handle"
+              onPointerDown={handleExpandHandlePointerDown}
               onClick={() => {
-                setPanelRequested(true);
-                setPanelIntent("map-view");
-                onPanelOpenChange?.(true);
+                if (suppressNextExpandClickRef.current) {
+                  suppressNextExpandClickRef.current = false;
+                  return;
+                }
+                handleOpenPanel("button");
               }}
               aria-label={t("shell.titlebar.expandMap")}
               title={t("shell.titlebar.expandMap")}
-              className="sp-magnetic-peek-left absolute right-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-l-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-l border-sp-line flex flex-col items-center justify-center cursor-pointer transition-colors group"
+              className="sp-magnetic-peek-left absolute right-0 top-1/2 -translate-y-1/2 z-[1001] w-5 h-16 rounded-l-sp-md bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shadow-md border-y border-l border-sp-line flex flex-col items-center justify-center cursor-ew-resize transition-colors group"
             >
               <ChevronLeft className="w-3.5 h-3.5 sp-peek-arrow" />
             </button>

@@ -808,7 +808,7 @@ export function DesktopTitlebar({
               aria-label={t("shell.titlebar.downloadPopoverAria")}
               data-testid="titlebar-download-popover"
               data-no-drag="true"
-              className="origin-top-right absolute right-0 top-full mt-1.5 z-50 w-80 rounded-[12px] border border-[#e4e4e7] bg-white shadow-xl outline-none select-none text-[#18181b] dark:border-[#27272a] dark:bg-[#1e1e22] dark:text-[#f4f4f5]"
+              className="origin-top-right absolute right-0 top-full mt-1.5 z-50 w-80 rounded-[12px] bg-sp-elevated shadow-sp-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08] outline-none select-none text-sp-text"
             >
               {/* Popover Header */}
               <div
@@ -1026,7 +1026,7 @@ export function DesktopTitlebar({
             aria-label={t("shell.titlebar.workspaceMenuAria")}
             data-testid="titlebar-workspace-menu"
             data-no-drag="true"
-            className="origin-top-right absolute top-full right-0 z-50 mt-1.5 w-56 rounded-[12px] border border-[#e4e4e7] bg-white shadow-lg dark:border-[#27272a] dark:bg-[#1e1e22]"
+            className="origin-top-right absolute top-full right-0 z-50 mt-1.5 w-56 rounded-[12px] bg-sp-elevated shadow-sp-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
             innerClassName="p-1"
           >
             <div

@@ -6,6 +6,7 @@
  */
 
 import React, { useEffect, useRef } from "react";
+import { Checkbox } from "@/components/ui/checkbox";
 import { ArrowRight, Check, Download, Loader2, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import type { SceneRow, Bbox } from "../../lib/bridge";
@@ -177,14 +178,13 @@ export function CompanionDownloadPopover({
               companionState.preciseOrbit ? "bg-sp-hover" : "hover:bg-sp-surface"
             }`}
           >
-            <input
-              type="checkbox"
-              checked={companionState.preciseOrbit}
-              onClick={(e) => e.stopPropagation()}
-              onChange={handleToggleOrbit}
-              data-testid="checkbox-precise-orbit"
-              className="mt-0.5 h-4 w-4 rounded border-sp-line text-sp-accent focus:ring-sp-accent cursor-pointer"
-            />
+            <span onClick={(e) => e.stopPropagation()} className="mt-0.5 shrink-0">
+              <Checkbox
+                checked={companionState.preciseOrbit}
+                onChange={handleToggleOrbit}
+                data-testid="checkbox-precise-orbit"
+              />
+            </span>
             <div className="flex flex-col gap-0.5 flex-1 min-w-0">
               <div className="flex items-center justify-between gap-1">
                 <span className="text-xs font-semibold text-sp-text">
@@ -222,17 +222,14 @@ export function CompanionDownloadPopover({
               : "hover:bg-sp-surface cursor-pointer"
           }`}
         >
-          <input
-            type="checkbox"
-            disabled={!isSar}
-            checked={isSar && companionState.dem}
-            onClick={(e) => e.stopPropagation()}
-            onChange={handleToggleDem}
-            data-testid="checkbox-dem"
-            className={`mt-0.5 h-4 w-4 rounded border-sp-line text-sp-accent focus:ring-sp-accent ${
-              isSar ? "cursor-pointer" : "cursor-not-allowed"
-            }`}
-          />
+          <span onClick={(e) => e.stopPropagation()} className="mt-0.5 shrink-0">
+            <Checkbox
+              disabled={!isSar}
+              checked={isSar && companionState.dem}
+              onChange={handleToggleDem}
+              data-testid="checkbox-dem"
+            />
+          </span>
           <div className="flex flex-col gap-0.5 flex-1 min-w-0">
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-semibold text-sp-text">
@@ -269,17 +266,14 @@ export function CompanionDownloadPopover({
               : "hover:bg-sp-surface cursor-pointer"
           }`}
         >
-          <input
-            type="checkbox"
-            disabled={!isSar}
-            checked={isSar && companionState.gacos}
-            onClick={(e) => e.stopPropagation()}
-            onChange={handleToggleGacos}
-            data-testid="checkbox-gacos"
-            className={`mt-0.5 h-4 w-4 rounded border-sp-line text-sp-accent focus:ring-sp-accent ${
-              isSar ? "cursor-pointer" : "cursor-not-allowed"
-            }`}
-          />
+          <span onClick={(e) => e.stopPropagation()} className="mt-0.5 shrink-0">
+            <Checkbox
+              disabled={!isSar}
+              checked={isSar && companionState.gacos}
+              onChange={handleToggleGacos}
+              data-testid="checkbox-gacos"
+            />
+          </span>
           <div className="flex flex-col gap-0.5 flex-1 min-w-0">
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-semibold text-sp-text">

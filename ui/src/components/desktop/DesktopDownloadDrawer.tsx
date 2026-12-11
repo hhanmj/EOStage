@@ -982,9 +982,13 @@ export function DesktopDownloadDrawer({
               </div>
             )}
           </div>
+        </div>
 
+        {/* 内容区：列表视图 vs 详情二级视图 */}
+        <div className="flex-1 overflow-y-auto px-6 py-5">
+          <div className="max-w-5xl w-full mx-auto space-y-6">
           {!selectedTaskDetail && (
-            <div className="max-w-5xl w-full mx-auto space-y-2">
+            <div className="w-full space-y-2">
               <DownloadFilterBar
                 tasks={allTasks}
                 selectedType={typeFilter}
@@ -994,11 +998,6 @@ export function DesktopDownloadDrawer({
               />
             </div>
           )}
-        </div>
-
-        {/* 内容区：列表视图 vs 详情二级视图 */}
-        <div className="flex-1 overflow-y-auto px-6 py-5">
-          <div className="max-w-5xl w-full mx-auto space-y-6">
           {selectedTaskDetail && !allTasks.some((task) => task.task_id === selectedTaskDetail.task_id) ? (
             <div role="status" className="space-y-3 text-sm text-sp-text-secondary">
               <p>{t("downloads.drawer.missingTask")}</p>

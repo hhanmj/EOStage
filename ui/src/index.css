@@ -3,46 +3,47 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  /* 基础与共享 token 调整 (基线第 3 节 & 第 8 节) */
+  /* 基础与共享 token 调整 (Codex 浅色高对比度基线) */
   --radius: 20px;
 
-  --background: #f4f7fb;
-  --foreground: #0f172a;
-  --card: rgba(255, 255, 255, 0.66);
-  --card-foreground: #101828;
-  --popover: rgba(255, 255, 255, 0.84);
-  --popover-foreground: #101828;
+  --background: #ffffff;
+  --foreground: #0d0d0d;
+  --card: #f9f9f9;
+  --card-foreground: #171717;
+  --popover: #ffffff;
+  --popover-foreground: #171717;
   --primary: #0066d6;
   --primary-foreground: #ffffff;
-  --secondary: rgba(255, 255, 255, 0.54);
-  --secondary-foreground: #101828;
-  --muted: rgba(241, 245, 249, 0.72);
-  --muted-foreground: #667085;
-  --accent: rgba(255, 255, 255, 0.68);
-  --accent-foreground: #101828;
+  --secondary: #f9f9f9;
+  --secondary-foreground: #171717;
+  --muted: #f3f3f3;
+  --muted-foreground: #666666;
+  --accent: #efefef;
+  --accent-foreground: #0d0d0d;
   --destructive: #d92d20;
   --destructive-foreground: #ffffff;
   --success: #34c759;
   --warning: #ff9500;
   --border: rgba(255, 255, 255, 0.58);
-  --input: rgba(148, 163, 184, 0.28);
+  --input: rgba(0, 0, 0, 0.12);
   --ring: #0a84ff;
 
-  /* EOStage 设计参数体系 --sp-* (基线第 3 节) */
-  --sp-canvas: #F4F5F7;
+  /* EOStage 设计参数体系 --sp-* (Codex 浅色层级) */
+  --sp-canvas: #FFFFFF;
   --sp-surface: #FFFFFF;
-  --sp-surface-muted: #F7F8FA;
-  --sp-card: #F7F8FA;
-  --sp-selected: #FFFFFF;
-  --sp-hover: rgba(0, 0, 0, 0.05);
+  --sp-surface-muted: #F9F9F9;
+  --sp-card: #F9F9F9;
+  --sp-elevated: #FFFFFF;
+  --sp-selected: #EFEFEF;
+  --sp-hover: rgba(0, 0, 0, 0.045);
   --sp-line: rgba(0, 0, 0, 0.14); /* 对白 ≈1.4:1，指挥端 2026-10-27 决定（基线 3.x 补记） */
-  --sp-divider: rgba(226, 232, 240, 0.8);
-  --sp-text: #0f172a;
-  --sp-text-secondary: #475569;
-  --sp-text-muted: #667085;
-  --sp-text-disabled: #94a3b8;
+  --sp-divider: rgba(0, 0, 0, 0.06);
+  --sp-text: #0D0D0D;
+  --sp-text-secondary: #424242;
+  --sp-text-muted: #6E6E6E;
+  --sp-text-disabled: #A3A3A3;
   --sp-accent: #007aff;
-  --sp-accent-strong: #0066d6;
+  --sp-accent-strong: #0D0D0D;
   --sp-accent-fill: #0066d6;
   --sp-accent-ink: #ffffff;
   --sp-font-size: 14px;
@@ -72,9 +73,9 @@
   --sp-primary-rim: rgba(255, 255, 255, 0.24);
   --sp-primary-under: rgba(0, 0, 0, 0.36);
 
-  --sp-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02);
-  --sp-shadow-overlay: 0 4px 16px rgba(15, 23, 42, 0.08);
-  --sp-shadow-modal: 0 24px 64px -10px rgba(0, 0, 0, 0.18);
+  --sp-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02);
+  --sp-shadow-overlay: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 4px 16px rgba(0, 0, 0, 0.08);
+  --sp-shadow-modal: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 24px 64px -10px rgba(0, 0, 0, 0.18);
 
   /* 动效参数体系 (基线第 3 节 & 任务书第 2.1 节；物理阻尼曲线规范) */
   --sp-ease: cubic-bezier(0.2, 0, 0, 1);
@@ -134,41 +135,42 @@
 }
 
 .dark {
-  --background: #080d14;
-  --foreground: #eef2f7;
-  --card: rgba(17, 24, 39, 0.58);
-  --card-foreground: #eef2f7;
-  --popover: rgba(17, 24, 39, 0.84);
-  --popover-foreground: #eef2f7;
+  --background: #181818;
+  --foreground: #ffffff;
+  --card: #232323;
+  --card-foreground: #ffffff;
+  --popover: #363636;
+  --popover-foreground: #ffffff;
   --primary: #0a84ff;
-  --primary-foreground: #07111f;
-  --secondary: rgba(255, 255, 255, 0.1);
-  --secondary-foreground: #eef2f7;
-  --muted: rgba(31, 41, 55, 0.62);
-  --muted-foreground: #9aa6b2;
-  --accent: rgba(255, 255, 255, 0.12);
-  --accent-foreground: #eef2f7;
+  --primary-foreground: #ffffff;
+  --secondary: #2c2c2c;
+  --secondary-foreground: #dedede;
+  --muted: #232323;
+  --muted-foreground: #959595;
+  --accent: #353535;
+  --accent-foreground: #ffffff;
   --destructive: #ff453a;
   --destructive-foreground: #ffffff;
   --success: #30d158;
   --warning: #ffd60a;
   --border: rgba(255, 255, 255, 0.14);
-  --input: rgba(148, 163, 184, 0.26);
+  --input: rgba(255, 255, 255, 0.12);
   --ring: #0a84ff;
 
-  /* EOStage 设计参数体系 --sp-* 深色 (基线第 3 节) */
-  --sp-canvas: #0C0F14;
-  --sp-surface: #161B22;
-  --sp-surface-muted: #11141A;
-  --sp-card: #1C222E;
-  --sp-selected: #1C222E;
-  --sp-hover: rgba(255, 255, 255, 0.05);
-  --sp-line: rgba(255, 255, 255, 0.14); /* 对 #161B22 为 1.54:1、对 #1C222E 为 1.56:1（≈1.5:1），指挥端 2026-10-27 决定 */
-  --sp-divider: #334155;
-  --sp-text: #f8fafc;
-  --sp-text-secondary: #cbd5e1;
-  --sp-text-muted: #94a3b8;
-  --sp-text-disabled: #64748b;
+  /* EOStage 设计参数体系 --sp-* 深色 (Codex 冷静深色层级) */
+  --sp-canvas: #181818;
+  --sp-surface: #232323;
+  --sp-surface-muted: #1e1e1e;
+  --sp-card: #232323;
+  --sp-elevated: #363636;
+  --sp-selected: #353535;
+  --sp-hover: rgba(255, 255, 255, 0.06);
+  --sp-line: rgba(255, 255, 255, 0.14); /* 指挥端 2026-10-27 决定；.sp-modern 内使用 0.08 发丝环框 */
+  --sp-divider: rgba(255, 255, 255, 0.06);
+  --sp-text: #FFFFFF;
+  --sp-text-secondary: #DEDEDE;
+  --sp-text-muted: #959595;
+  --sp-text-disabled: #636363;
   --sp-accent: #60a5fa;
   --sp-accent-strong: #f4f4f5;
   --sp-accent-fill: #f4f4f5;
@@ -198,20 +200,20 @@
   --sp-primary-rim: rgba(255, 255, 255, 0.65);
   --sp-primary-under: rgba(0, 0, 0, 0.28);
 
-  --sp-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.4);
-  --sp-shadow-overlay: 0 4px 16px rgba(0, 0, 0, 0.36);
-  --sp-shadow-modal: 0 24px 64px -10px rgba(0, 0, 0, 0.7);
+  --sp-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --sp-shadow-overlay: 0 0 0 1px rgba(255, 255, 255, 0.10), 0 4px 16px rgba(0, 0, 0, 0.42);
+  --sp-shadow-modal: 0 0 0 1px rgba(255, 255, 255, 0.10), 0 24px 64px -10px rgba(0, 0, 0, 0.72);
 
   /* index.css 旧十六进制提升为 --sp-* 变量 (深色) */
-  --sp-scrollbar-thumb: #334155;
-  --sp-scrollbar-thumb-hover: #475569;
+  --sp-scrollbar-thumb: #3a3a3a;
+  --sp-scrollbar-thumb-hover: #525252;
   --sp-badge-neutral-bg: rgba(255, 255, 255, 0.08);
-  --sp-badge-neutral-text: #9CA3AF;
-  --sp-btn-bg: #1C222E;
-  --sp-btn-hover-bg: #242C3B;
-  --sp-btn-text: #F3F4F6;
-  --sp-select-opt-bg: #111827;
-  --sp-select-opt-text: #eef2f7;
+  --sp-badge-neutral-text: #CFCFCF;
+  --sp-btn-bg: #232323;
+  --sp-btn-hover-bg: #353535;
+  --sp-btn-text: #FFFFFF;
+  --sp-select-opt-bg: #363636;
+  --sp-select-opt-text: #FFFFFF;
   --sp-map-water: #131b26;
 
   --sp-token-skill-bg: rgba(139, 92, 246, 0.14);
@@ -236,18 +238,19 @@
 }
 
 [data-theme="dark"] {
-  --sp-canvas: #0f0f12;
-  --sp-surface: #16161a;
-  --sp-surface-muted: #1f1f24;
-  --sp-card: #1b1b20;
-  --sp-selected: #2a2a32;
-  --sp-hover: #24242b;
-  --sp-line: #34343c;
-  --sp-divider: #27272e;
-  --sp-text: #fafafa;
-  --sp-text-secondary: #c4c4cc;
-  --sp-text-muted: #8e8e98;
-  --sp-text-disabled: #52525b;
+  --sp-canvas: #181818;
+  --sp-surface: #232323;
+  --sp-surface-muted: #1e1e1e;
+  --sp-card: #232323;
+  --sp-elevated: #363636;
+  --sp-selected: #353535;
+  --sp-hover: rgba(255, 255, 255, 0.06);
+  --sp-line: rgba(255, 255, 255, 0.08);
+  --sp-divider: rgba(255, 255, 255, 0.06);
+  --sp-text: #FFFFFF;
+  --sp-text-secondary: #DEDEDE;
+  --sp-text-muted: #959595;
+  --sp-text-disabled: #636363;
   --sp-accent: #60a5fa;
   --sp-accent-strong: #f4f4f5;
   --sp-accent-fill: #f4f4f5;
@@ -296,39 +299,40 @@
   --text-lg--line-height: 1.45;
   --text-xl: calc(18px * var(--sp-font-scale, 1));
   --text-xl--line-height: 1.35;
-  /* 工作台视觉地基 + 下沉式雾灰毛玻璃侧栏 + Solid Glass 边缘倒角光影体系 */
-  --sp-canvas: #eff0f2;
+  /* 工作台视觉地基 + Codex 浅色清透层级 + Solid Glass 边缘倒角光影体系 */
+  --sp-canvas: #ffffff;
   --sp-surface: #ffffff;
-  --sp-surface-muted: #f4f5f7;
-  --sp-card: #ffffff;
-  --sp-selected: #dedfe2;
-  --sp-hover: rgba(15, 23, 42, 0.045);
-  --sp-line: #e4e5e8;
-  --sp-divider: #eceef0;
-  --sp-sidebar-frost: linear-gradient(180deg, rgba(242, 243, 245, 0.92) 0%, rgba(235, 237, 240, 0.88) 100%);
-  --sp-sidebar-hover: rgba(15, 23, 42, 0.045);
-  --sp-sidebar-selected: rgba(15, 23, 42, 0.074);
-  --sp-note-shadow: 0 0 0 1px rgba(15, 23, 42, 0.045), 0 1px 4px rgba(15, 23, 42, 0.028), 0 4px 12px rgba(15, 23, 42, 0.022);
-  --sp-text: #18181b;
-  --sp-text-secondary: #52525b;
-  --sp-text-muted: #71717a;
-  --sp-text-disabled: #a1a1aa;
+  --sp-surface-muted: #f9f9f9;
+  --sp-card: #f9f9f9;
+  --sp-elevated: #ffffff;
+  --sp-selected: #efefef;
+  --sp-hover: rgba(0, 0, 0, 0.045);
+  --sp-line: rgba(0, 0, 0, 0.08);
+  --sp-divider: rgba(0, 0, 0, 0.06);
+  --sp-sidebar-frost: #f9f9f9;
+  --sp-sidebar-hover: rgba(0, 0, 0, 0.045);
+  --sp-sidebar-selected: #efefef;
+  --sp-note-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 4px rgba(0, 0, 0, 0.03), 0 4px 12px rgba(0, 0, 0, 0.025);
+  --sp-text: #0d0d0d;
+  --sp-text-secondary: #424242;
+  --sp-text-muted: #6e6e6e;
+  --sp-text-disabled: #a3a3a3;
   --sp-accent: #2563eb;
-  --sp-accent-strong: #18181b;
-  --sp-accent-fill: #18181b;
+  --sp-accent-strong: #0d0d0d;
+  --sp-accent-fill: #0d0d0d;
   --sp-accent-ink: #ffffff;
   --sp-glass-rim: rgba(255, 255, 255, 0.94);
   --sp-glass-inner: rgba(255, 255, 255, 0.45);
-  --sp-glass-edge: rgba(15, 23, 42, 0.075);
-  --sp-glass-contact: rgba(15, 23, 42, 0.04);
-  --sp-glass-shade: rgba(15, 23, 42, 0.07);
-  --sp-well-shade: rgba(15, 23, 42, 0.06);
+  --sp-glass-edge: rgba(0, 0, 0, 0.06);
+  --sp-glass-contact: rgba(0, 0, 0, 0.04);
+  --sp-glass-shade: rgba(0, 0, 0, 0.07);
+  --sp-well-shade: rgba(0, 0, 0, 0.06);
   --sp-well-rim: rgba(255, 255, 255, 0.9);
   --sp-primary-rim: rgba(255, 255, 255, 0.25);
   --sp-primary-under: rgba(0, 0, 0, 0.4);
-  --sp-shadow-card: inset 0 1px 0 var(--sp-glass-rim), inset 0 0 0 1px var(--sp-glass-inner), 0 1px 2px var(--sp-glass-contact), 0 8px 20px -10px var(--sp-glass-shade);
-  --sp-shadow-overlay: inset 0 1px 0 var(--sp-glass-rim), 0 0 0 1px var(--sp-glass-edge), 0 1px 2px var(--sp-glass-contact), 0 6px 12px -4px rgba(15, 23, 42, 0.05), 0 20px 44px -12px rgba(15, 23, 42, 0.11);
-  --sp-shadow-modal: inset 0 1px 0 var(--sp-glass-rim), 0px 24px 48px -12px rgba(0, 0, 0, 0.16);
+  --sp-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.06), inset 0 1px 0 var(--sp-glass-rim), 0 1px 2px var(--sp-glass-contact), 0 8px 20px -10px var(--sp-glass-shade);
+  --sp-shadow-overlay: 0 0 0 1px rgba(0, 0, 0, 0.07), inset 0 1px 0 var(--sp-glass-rim), 0 1px 2px var(--sp-glass-contact), 0 6px 12px -4px rgba(0, 0, 0, 0.05), 0 20px 44px -12px rgba(0, 0, 0, 0.11);
+  --sp-shadow-modal: 0 0 0 1px rgba(0, 0, 0, 0.08), inset 0 1px 0 var(--sp-glass-rim), 0px 24px 48px -12px rgba(0, 0, 0, 0.16);
 
   /* 同心圆与表层几何变量 */
   --eo-band-bg: #f4f4f5;
@@ -392,22 +396,23 @@
 
 .dark .sp-modern,
 [data-theme="dark"] .sp-modern {
-  --sp-canvas: #111215;
-  --sp-surface: #18191d;
-  --sp-surface-muted: #1f2025;
-  --sp-card: #1c1d22;
-  --sp-selected: #2a2b32;
-  --sp-hover: rgba(255, 255, 255, 0.052);
-  --sp-line: #32333b;
-  --sp-divider: #26272e;
-  --sp-sidebar-frost: linear-gradient(180deg, rgba(19, 20, 24, 0.92) 0%, rgba(15, 16, 19, 0.88) 100%);
-  --sp-sidebar-hover: rgba(255, 255, 255, 0.052);
-  --sp-sidebar-selected: rgba(255, 255, 255, 0.09);
-  --sp-note-shadow: 0 0 1px rgba(255, 255, 255, 0.085), -3px 0 16px rgba(0, 0, 0, 0.44), 0 4px 14px rgba(0, 0, 0, 0.28);
-  --sp-text: #fafafa;
-  --sp-text-secondary: #c4c4cc;
-  --sp-text-muted: #8e8e98;
-  --sp-text-disabled: #52525b;
+  --sp-canvas: #181818;
+  --sp-surface: #232323;
+  --sp-surface-muted: #1e1e1e;
+  --sp-card: #232323;
+  --sp-elevated: #363636;
+  --sp-selected: #353535;
+  --sp-hover: rgba(255, 255, 255, 0.06);
+  --sp-line: rgba(255, 255, 255, 0.08);
+  --sp-divider: rgba(255, 255, 255, 0.06);
+  --sp-sidebar-frost: #232323;
+  --sp-sidebar-hover: rgba(255, 255, 255, 0.06);
+  --sp-sidebar-selected: #353535;
+  --sp-note-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), -3px 0 16px rgba(0, 0, 0, 0.44), 0 4px 14px rgba(0, 0, 0, 0.28);
+  --sp-text: #ffffff;
+  --sp-text-secondary: #dedede;
+  --sp-text-muted: #959595;
+  --sp-text-disabled: #636363;
   --sp-accent: #60a5fa;
   --sp-accent-strong: #f4f4f5;
   --sp-accent-fill: #f4f4f5;
@@ -421,18 +426,18 @@
   --sp-well-rim: rgba(255, 255, 255, 0.08);
   --sp-primary-rim: rgba(255, 255, 255, 0.72);
   --sp-primary-under: rgba(0, 0, 0, 0.28);
-  --sp-shadow-card: inset 0 1px 0 var(--sp-glass-rim), inset 0 0 0 1px var(--sp-glass-inner), 0 1px 2px var(--sp-glass-contact), 0 12px 28px -12px var(--sp-glass-shade);
-  --sp-shadow-overlay: inset 0 1px 0 var(--sp-glass-rim), 0 0 0 1px var(--sp-glass-edge), 0 6px 16px -6px var(--sp-glass-contact), 0 24px 52px -16px var(--sp-glass-shade);
-  --sp-shadow-modal: inset 0 1px 0 var(--sp-glass-rim), 0 24px 64px -12px rgba(0, 0, 0, 0.75);
+  --sp-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 var(--sp-glass-rim), 0 1px 2px var(--sp-glass-contact), 0 12px 28px -12px var(--sp-glass-shade);
+  --sp-shadow-overlay: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 var(--sp-glass-rim), 0 6px 16px -6px var(--sp-glass-contact), 0 24px 52px -16px var(--sp-glass-shade);
+  --sp-shadow-modal: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 var(--sp-glass-rim), 0 24px 64px -12px rgba(0, 0, 0, 0.75);
   --sp-skeleton-base: rgba(255, 255, 255, 0.075);
   --sp-skeleton-band: rgba(255, 255, 255, 0.14);
 
-  --eo-band-bg: #1f1f24;
-  --eo-band-neutral-bg: #1f1f24;
-  --eo-band-border: #34343c;
-  --eo-composer-bg: #18181c;
-  --eo-well-bg: #0f0f12;
-  --eo-user-bubble: #24242b;
+  --eo-band-bg: #232323;
+  --eo-band-neutral-bg: #232323;
+  --eo-band-border: rgba(255, 255, 255, 0.08);
+  --eo-composer-bg: #232323;
+  --eo-well-bg: #181818;
+  --eo-user-bubble: #2e2e2e;
   --eo-green: #34d399;
   --eo-blue: #60a5fa;
   --eo-orange: #fbbf24;
@@ -503,6 +508,7 @@
   --color-sp-surface: var(--sp-surface);
   --color-sp-surface-muted: var(--sp-surface-muted);
   --color-sp-card: var(--sp-card);
+  --color-sp-elevated: var(--sp-elevated);
   --color-sp-selected: var(--sp-selected);
   --color-sp-hover: var(--sp-hover);
   --color-sp-line: var(--sp-line);
@@ -2047,6 +2053,63 @@ select optgroup {
 
 .sp-spring-dropdown-hl {
   will-change: transform, width, height, opacity;
+}
+
+/* 克制右键/侧栏弹框动效（Intentional 方案：0ms 打开 + 0ms 悬停高亮 + 120ms 轻淡出关闭） */
+.sp-intentional-menu {
+  opacity: 1;
+  transition: opacity 120ms ease-out;
+}
+
+.sp-intentional-menu.sp-intentional-menu-closing {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sp-intentional-menu button,
+.sp-intentional-menu a,
+.sp-intentional-menu [role="menuitem"],
+.sp-intentional-menu [role="menuitemradio"] {
+  transition: none !important;
+}
+
+/* 右侧面板统一手势收起/展开动效（按钮 260ms vs 拖拽 220ms，内容提前淡出） */
+.sp-side-panel-shell {
+  will-change: width;
+}
+
+.sp-side-panel-shell[data-panel-motion="button"] {
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1), border-color 260ms ease-out;
+}
+
+.sp-side-panel-shell[data-panel-motion="drag"] {
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 220ms ease-out;
+}
+
+.sp-side-panel-shell[data-panel-motion="live"] {
+  transition: none;
+}
+
+.sp-side-panel-content {
+  opacity: 1;
+  transition: opacity 130ms ease-out;
+}
+
+.sp-side-panel-shell[data-panel-motion="drag"] .sp-side-panel-content {
+  transition: opacity 110ms ease-out;
+}
+
+.sp-side-panel-shell[data-panel-collapsed="true"] .sp-side-panel-content {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-intentional-menu,
+  .sp-side-panel-shell,
+  .sp-side-panel-content {
+    transition: none !important;
+  }
 }
 
 /* 边缘把手 Magnetic Peek 磁吸探出微动效 */

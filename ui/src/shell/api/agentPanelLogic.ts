@@ -1,12 +1,18 @@
 /**
  * agentPanelLogic.ts
- * Agent 右侧面板纯函数逻辑模块（开合裁决、模式判断、页签守卫、宽度计算）
+ * Agent 右侧面板纯函数逻辑模块（开合裁决、模式判断、页签守卫、宽度计算与统一拖拽手势状态机）
  * 规范：W5-2c
  */
 
 export type PanelTab = "map" | "results" | "task";
 export type PanelMode = "docked" | "overlay";
 export type PanelOpenIntent = "map-view" | "rect-draw" | null;
+export type PanelTransitionSource = "button" | "drag";
+
+export const PANEL_MIN_WIDTH = 360;
+export const PANEL_COLLAPSE_THRESHOLD = PANEL_MIN_WIDTH / 2; // 180px: 过半自动收起 / 回拉展开阈值
+export const PANEL_BUTTON_TRANSITION_MS = 260;
+export const PANEL_DRAG_TRANSITION_MS = 220;
 
 export interface ResolvePanelOpenParams {
   requested: boolean;
@@ -73,7 +79,7 @@ export function clampPanelWidth(
 ): number {
   const sidebar = sidebarWidth ?? 0;
   const available = viewportWidth - sidebar;
-  const minPanel = 360;
+  const minPanel = PANEL_MIN_WIDTH;
   const maxPanel = Math.max(minPanel, available - 420);
 
   if (Number.isNaN(desired) || !Number.isFinite(desired)) {
@@ -82,4 +88,45 @@ export function clampPanelWidth(
   if (desired < minPanel) return minPanel;
   if (desired > maxPanel) return maxPanel;
   return Math.round(desired);
+}
+
+export interface PanelDragGestureState {
+  /** 面板当前视觉上是否已触发收起（过半收起 / 未松手回拉展开） */
+  collapsed: boolean;
+  /** 面板目标渲染宽度：收起态为 0，最小宽度阈值内卡在 360px，其余直接跟手 */
+  displayWidth: number;
+  /** 本帧是否刚跨过阈值触发了收起或展开过渡（true 时启用 220ms 拖拽动画，否则 0ms 跟手） */
+  crossedThreshold: boolean;
+}
+
+/**
+ * 右侧面板统一拖拽手势纯函数裁决：
+ * 1. rawDesired >= 360：展开态，1:1 跟手调宽。
+ * 2. 180 <= rawDesired < 360：
+ *    - 若之前展开，则卡在 360px 不再变窄（防误操作、不死锁）；
+ *    - 若之前已过半收起（未松手回拉），则自动触发重新展开到 360px。
+ * 3. rawDesired < 180（拖过最小宽度的一半）：自动触发收起态（displayWidth = 0）。
+ */
+export function resolvePanelDragGesture(params: {
+  rawDesired: number;
+  wasCollapsed: boolean;
+  viewportWidth: number;
+  sidebarWidth?: number;
+}): PanelDragGestureState {
+  const { rawDesired, wasCollapsed, viewportWidth, sidebarWidth } = params;
+  const clamped = clampPanelWidth(rawDesired, viewportWidth, sidebarWidth);
+
+  if (rawDesired < PANEL_COLLAPSE_THRESHOLD) {
+    return {
+      collapsed: true,
+      displayWidth: 0,
+      crossedThreshold: !wasCollapsed,
+    };
+  }
+
+  return {
+    collapsed: false,
+    displayWidth: clamped,
+    crossedThreshold: wasCollapsed,
+  };
 }
