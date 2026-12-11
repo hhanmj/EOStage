@@ -44,6 +44,8 @@ export function IntentionalMenuSurface({
   const [mounted, setMounted] = useState(open);
   const [closing, setClosing] = useState(false);
   const exitTimerRef = useRef<number | null>(null);
+  const onPresentChangeRef = useRef(onPresentChange);
+  onPresentChangeRef.current = onPresentChange;
 
   if (open && !mounted) {
     setMounted(true);
@@ -53,8 +55,8 @@ export function IntentionalMenuSurface({
   }
 
   useEffect(() => {
-    onPresentChange?.(mounted);
-  }, [mounted, onPresentChange]);
+    onPresentChangeRef.current?.(mounted);
+  }, [mounted]);
 
   useEffect(() => {
     return () => {
@@ -62,9 +64,9 @@ export function IntentionalMenuSurface({
         window.clearTimeout(exitTimerRef.current);
         exitTimerRef.current = null;
       }
-      onPresentChange?.(false);
+      onPresentChangeRef.current?.(false);
     };
-  }, [onPresentChange]);
+  }, []);
 
   useEffect(() => {
     if (exitTimerRef.current !== null && typeof window !== "undefined") {

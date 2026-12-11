@@ -718,7 +718,7 @@ export function SidebarSessionTree({
                 <IntentionalMenuSurface
                   open={showMoreMenu}
                   role="menu"
-                  className="origin-top-right absolute top-full right-0 z-50 mt-1 w-44 rounded-sp-modal border border-sp-line bg-sp-elevated p-1 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
+                  className="origin-top-right absolute top-full right-0 z-50 mt-1 w-44 rounded-sp-modal bg-sp-elevated p-1 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
                 >
                   <button
                     type="button"
@@ -965,7 +965,7 @@ export function SidebarSessionTree({
                 open={showFilterMenu}
                 role="menu"
                 aria-label={t("shell.sidebar.viewAndSortAria")}
-                className="origin-top-right absolute top-full right-0 z-50 mt-1 w-36 rounded-sp-modal border border-sp-line bg-sp-elevated p-1 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
+                className="origin-top-right absolute top-full right-0 z-50 mt-1 w-36 rounded-sp-modal bg-sp-elevated p-1 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
               >
                   {(
                     [

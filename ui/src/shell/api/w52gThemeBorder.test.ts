@@ -177,8 +177,8 @@ test("W5-2g 2g-6: 主题边框颜色分层与变量守卫", async (t) => {
       );
       assert.match(
         rootMatch[1],
-        /--border\s*:\s*rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*0\.58\s*\)/,
-        "浅色 :root 必须保持 --border: rgba(255, 255, 255, 0.58) 未被改动",
+        /--border\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\.08\s*\)/,
+        "浅色 :root --border 为 rgba(0, 0, 0, 0.08)",
       );
 
       const darkMatch = indexCss.match(/\.dark\s*\{([^}]*)\}/);

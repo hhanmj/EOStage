@@ -11,20 +11,22 @@ export function splitMiddleEllipsis(
   value: string,
   suffixLength = 12
 ): [string, string] {
-  if (!value || value.length <= suffixLength + 6) {
+  if (!value) return ["", ""];
+  const chars = Array.from(value);
+  if (chars.length <= suffixLength + 6) {
     return [value, ""];
   }
-  const dotIdx = value.lastIndexOf(".");
-  const hasShortExt = dotIdx > 0 && value.length - dotIdx <= 8;
+  const dotIdx = chars.lastIndexOf(".");
+  const hasShortExt = dotIdx > 0 && chars.length - dotIdx <= 8;
   const keepTail = hasShortExt
-    ? Math.max(suffixLength, value.length - dotIdx + 6)
+    ? Math.max(suffixLength, chars.length - dotIdx + 6)
     : suffixLength;
-  const clampedTail = Math.min(keepTail, Math.floor(value.length * 0.45));
-  if (clampedTail <= 0 || clampedTail >= value.length) {
+  const clampedTail = Math.min(keepTail, Math.floor(chars.length * 0.45));
+  if (clampedTail <= 0 || clampedTail >= chars.length) {
     return [value, ""];
   }
-  const splitAt = value.length - clampedTail;
-  return [value.slice(0, splitAt), value.slice(splitAt)];
+  const splitAt = chars.length - clampedTail;
+  return [chars.slice(0, splitAt).join(""), chars.slice(splitAt).join("")];
 }
 
 export interface MiddleTruncateTextProps {
@@ -50,6 +52,7 @@ export function MiddleTruncateText({
   }
   return (
     <span
+      aria-label={text}
       className={cn("inline-flex min-w-0 max-w-full items-baseline", className)}
       title={title ?? text}
     >

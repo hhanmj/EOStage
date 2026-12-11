@@ -1838,17 +1838,17 @@ export function DesktopActivityRail({
               open={Boolean(accountMenuOpen && accountStatus?.logged_in)}
               data-testid="rail-account-popover"
               className={cn(
-                "origin-bottom-left absolute z-50 w-60 rounded-sp-modal border border-sp-line bg-sp-elevated p-2 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]",
+                "origin-bottom-left absolute z-50 w-60 rounded-sp-modal bg-sp-elevated p-2 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]",
                 isExpandedView ? "bottom-full left-2.5 mb-1.5" : "bottom-1 left-full ml-2"
               )}
             >
               {accountStatus?.logged_in && (
                 <>
-                  <div data-spring-item="" className="px-2 py-1.5 border-b border-[#f4f4f5] dark:border-[#27272a]">
-                    <div className="truncate text-[12.5px] font-semibold text-[#18181b] dark:text-[#f4f4f5]">
+                  <div data-spring-item="" className="px-2 py-1.5 border-b border-sp-divider">
+                    <div className="truncate text-[12.5px] font-semibold text-sp-text">
                       {accountStatus.email}
                     </div>
-                    <div className="mt-1 flex items-center justify-between gap-2 text-xs text-[#71717a] dark:text-[#a1a1aa]">
+                    <div className="mt-1 flex items-center justify-between gap-2 text-xs text-sp-text-muted">
                       <span className="tabular-nums">
                         {t("shell.accountRail.availableCredits", { credits: accountStatus.total_credits.toLocaleString() })}
                       </span>
@@ -1858,7 +1858,7 @@ export function DesktopActivityRail({
                         onClick={() => onRefreshAccount?.()}
                         aria-label={t("shell.accountRail.refreshCreditsAria")}
                         title={t("shell.accountRail.refreshBalanceTitle")}
-                        className="flex h-6 w-6 items-center justify-center rounded text-[#71717a] hover:bg-[#f4f4f5] hover:text-[#18181b] cursor-pointer dark:hover:bg-[#27272a] dark:hover:text-white"
+                        className="flex h-6 w-6 items-center justify-center rounded text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                       >
                         <RefreshCw className="h-3 w-3" />
                       </button>
@@ -1872,7 +1872,7 @@ export function DesktopActivityRail({
                         setAccountMenuOpen(false);
                         onOpenBilling?.("balance");
                       }}
-                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-[#18181b] hover:bg-[#f4f4f5] cursor-pointer dark:text-[#e4e4e7] dark:hover:bg-[#27272a]"
+                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-sp-text hover:bg-sp-hover cursor-pointer"
                     >
                       {t("shell.accountRail.billingMenu")}
                     </button>
@@ -1883,7 +1883,7 @@ export function DesktopActivityRail({
                         setAccountMenuOpen(false);
                         onOpenBilling?.("usage");
                       }}
-                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-[#18181b] hover:bg-[#f4f4f5] cursor-pointer dark:text-[#e4e4e7] dark:hover:bg-[#27272a]"
+                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-sp-text hover:bg-sp-hover cursor-pointer"
                     >
                       {t("shell.accountRail.aiUsageMenu")}
                     </button>
@@ -1895,12 +1895,12 @@ export function DesktopActivityRail({
                         onOpenSettingsCategory?.("models");
                         onNavigate("settings");
                       }}
-                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-[#18181b] hover:bg-[#f4f4f5] cursor-pointer dark:text-[#e4e4e7] dark:hover:bg-[#27272a]"
+                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-sp-text hover:bg-sp-hover cursor-pointer"
                     >
                       {t("shell.accountRail.officialModelsMenu")}
                     </button>
                   </div>
-                  <div data-spring-item="" className="border-t border-[#f4f4f5] pt-1 dark:border-[#27272a]">
+                  <div data-spring-item="" className="border-t border-sp-divider pt-1">
                     <button
                       type="button"
                       data-testid="rail-account-logout-btn"
@@ -1908,7 +1908,7 @@ export function DesktopActivityRail({
                         setAccountMenuOpen(false);
                         onLogoutAccount?.();
                       }}
-                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-[12.5px] text-[#71717a] hover:bg-[#f4f4f5] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-[#27272a] dark:hover:text-white"
+                      className="flex h-8 w-full items-center rounded-[6px] px-2 text-left text-[12.5px] text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                     >
                       {t("shell.accountRail.signOutMenu")}
                     </button>

@@ -4131,7 +4131,7 @@ export function PluginsAndSkillsPage({
         {/* 页签 ② 连接器与外部工具 (Connectors)                   */}
         {/* ==================================================== */}
         {activeTab === "tools" && (
-          <div data-testid="tools-panel" className="max-w-6xl space-y-6">
+          <div data-testid="tools-panel" className="max-w-7xl mx-auto space-y-6">
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
                 <div>

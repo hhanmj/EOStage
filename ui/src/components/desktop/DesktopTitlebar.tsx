@@ -813,12 +813,12 @@ export function DesktopTitlebar({
               {/* Popover Header */}
               <div
                 data-spring-item=""
-                className="flex items-center justify-between border-b border-[#ebebeb] px-3.5 py-2.5 dark:border-[#27272a]"
+                className="flex items-center justify-between border-b border-sp-divider px-3.5 py-2.5"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <h3 className="text-xs font-semibold">{t("shell.titlebar.downloadPopoverTitle")}</h3>
-                    <span className="rounded-full bg-[#f4f4f5] px-1.5 py-0.2 font-mono text-xs text-[#52525b] dark:bg-[#27272a] dark:text-[#a1a1aa]">
+                    <span className="rounded-full bg-sp-hover px-1.5 py-0.2 font-mono text-xs text-sp-text-muted">
                       {activeDownloadCount > 0
                         ? t("shell.titlebar.downloadPopoverActiveCount", { active: activeDownloadCount, total: groupedDownloadTasks.length })
                         : t("shell.titlebar.downloadPopoverTotalCount", { total: groupedDownloadTasks.length })}
@@ -836,7 +836,7 @@ export function DesktopTitlebar({
                       setDownloadPopoverOpen(false);
                       onOpenDownloadDrawer();
                     }}
-                    className="shrink-0 rounded-[5px] border border-[#e4e4e7] bg-[#fafafa] px-2 py-1 text-xs font-medium text-[#3f3f46] hover:bg-[#f4f4f5] hover:text-[#18181b] cursor-pointer dark:border-[#27272a] dark:bg-[#27272a] dark:text-[#e4e7]"
+                    className="shrink-0 rounded-[5px] border border-sp-line bg-sp-card px-2 py-1 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                   >
                     {t("shell.titlebar.downloadPopoverSideDrawer")}
                   </button>
@@ -853,7 +853,7 @@ export function DesktopTitlebar({
                   ref={dlHighlight.highlightRef}
                   data-testid="spring-dropdown-highlight"
                   aria-hidden="true"
-                  className="sp-spring-dropdown-hl pointer-events-none absolute top-0 left-0 z-0 rounded-[8px] bg-[#f4f4f5] opacity-0 dark:bg-[#27272a]"
+                  className="sp-spring-dropdown-hl pointer-events-none absolute top-0 left-0 z-0 rounded-[8px] bg-sp-hover opacity-0"
                 />
                 <div className="flex flex-col gap-0.5 p-1.5">
                   {previewTasks.length === 0 ? (
@@ -946,7 +946,7 @@ export function DesktopTitlebar({
               {/* Popover Footer: Enter Download Center Page */}
               <div
                 data-spring-item=""
-                className="border-t border-[#ebebeb] p-2 dark:border-[#27272a]"
+                className="border-t border-sp-divider p-2"
               >
                 <button
                   type="button"
@@ -1038,7 +1038,7 @@ export function DesktopTitlebar({
                 ref={wsHighlight.highlightRef}
                 data-testid="spring-dropdown-highlight"
                 aria-hidden="true"
-                className="sp-spring-dropdown-hl pointer-events-none absolute top-0 left-0 z-0 rounded-[7px] bg-[#f4f4f5] opacity-0 dark:bg-[#27272a]"
+                className="sp-spring-dropdown-hl pointer-events-none absolute top-0 left-0 z-0 rounded-[7px] bg-sp-hover opacity-0"
               />
 
               <button
@@ -1061,7 +1061,7 @@ export function DesktopTitlebar({
                 <span className="font-mono text-xs text-[#a1a1aa]">{modShortcut("N")}</span>
               </button>
 
-              <div className="relative z-10 my-1 h-px bg-[#ebebeb] dark:bg-[#27272a]" />
+              <div className="relative z-10 my-1 h-px bg-sp-divider" />
 
               {(["agent", "workbench", "downloads"] as const).map((routeKey) => {
                 const item = ROUTE_META[routeKey];
@@ -1149,7 +1149,7 @@ export function DesktopTitlebar({
                 );
               })}
 
-              <div className="relative z-10 my-1 h-px bg-[#ebebeb] dark:bg-[#27272a]" />
+              <div className="relative z-10 my-1 h-px bg-sp-divider" />
 
               <button
                 type="button"

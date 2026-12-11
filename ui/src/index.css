@@ -24,7 +24,7 @@
   --destructive-foreground: #ffffff;
   --success: #34c759;
   --warning: #ff9500;
-  --border: rgba(255, 255, 255, 0.58);
+  --border: rgba(0, 0, 0, 0.08);
   --input: rgba(0, 0, 0, 0.12);
   --ring: #0a84ff;
 
@@ -397,7 +397,7 @@
 .dark .sp-modern,
 [data-theme="dark"] .sp-modern {
   --sp-canvas: #181818;
-  --sp-surface: #232323;
+  --sp-surface: #181818;
   --sp-surface-muted: #1e1e1e;
   --sp-card: #232323;
   --sp-elevated: #363636;
@@ -2082,6 +2082,15 @@ select optgroup {
   transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1), border-color 260ms ease-out;
 }
 
+@starting-style {
+  .sp-side-panel-shell[data-panel-motion="button"] {
+    width: 0px !important;
+  }
+  .sp-side-panel-shell[data-panel-motion="button"] .sp-side-panel-content {
+    opacity: 0;
+  }
+}
+
 .sp-side-panel-shell[data-panel-motion="drag"] {
   transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 220ms ease-out;
 }
@@ -3022,8 +3031,7 @@ select optgroup {
 
 /* 下沉式雾灰毛玻璃侧边栏 + 浮起式圆角纯白主画布体系 */
 .sp-quiet-window-shell {
-  background-color: var(--sp-canvas);
-  background-image: var(--sp-sidebar-frost);
+  background: var(--sp-sidebar-frost, var(--sp-canvas));
 }
 
 .sp-quiet-titlebar {

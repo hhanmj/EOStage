@@ -221,6 +221,7 @@ import {
   type PanelTab,
   type PanelOpenIntent,
 } from "@/shell/api/agentPanelLogic";
+import { prefersReducedMotion } from "@/lib/springDropdownMotion";
 import {
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
@@ -729,27 +730,13 @@ export function DesktopAgentWorkbench({
   const [panelRequested, setPanelRequested] = useState<boolean>(false);
   const [panelIntent, setPanelIntent] = useState<PanelOpenIntent>(null);
 
-  useEffect(() => {
-    if (panelOpen === false) {
-      setPanelRequested(false);
-      setPanelIntent(null);
-    } else if (panelOpen === true) {
-      setPanelRequested(true);
-    }
-  }, [panelOpen]);
-
-  const isPanelOpen = resolvePanelOpen({
-    requested: panelOpen !== undefined ? panelOpen : panelRequested,
-    viewportWidth,
-    openIntent: panelIntent,
-  });
-
   const [panelTransitionSource, setPanelTransitionSource] = useState<PanelTransitionSource>("button");
   const [panelClosingAnim, setPanelClosingAnim] = useState(false);
   const [dragPanelCollapsed, setDragPanelCollapsed] = useState(false);
   const [dragSnapTransition, setDragSnapTransition] = useState(false);
   const closePanelTimerRef = useRef<number | null>(null);
   const dragSnapTimerRef = useRef<number | null>(null);
+  const dragCollapseStartedAtRef = useRef<number | null>(null);
   const suppressNextExpandClickRef = useRef(false);
 
   const cancelPendingPanelTimers = useCallback(() => {
@@ -761,14 +748,38 @@ export function DesktopAgentWorkbench({
       window.clearTimeout(dragSnapTimerRef.current);
       dragSnapTimerRef.current = null;
     }
+    dragCollapseStartedAtRef.current = null;
   }, []);
 
+  useEffect(() => {
+    cancelPendingPanelTimers();
+    setPanelClosingAnim(false);
+    if (panelOpen === false) {
+      setDragPanelCollapsed(false);
+      setPanelRequested(false);
+      setPanelIntent(null);
+    } else if (panelOpen === true) {
+      setDragPanelCollapsed(false);
+      setPanelRequested(true);
+    }
+  }, [panelOpen, cancelPendingPanelTimers]);
+
+  const isPanelOpen = resolvePanelOpen({
+    requested: panelOpen !== undefined ? panelOpen : panelRequested,
+    viewportWidth,
+    openIntent: panelIntent,
+  });
+
   const handleClosePanel = useCallback((source: PanelTransitionSource = "button") => {
+    const inFlightDragElapsed =
+      source === "drag" && dragSnapTimerRef.current !== null && dragCollapseStartedAtRef.current !== null
+        ? Math.max(0, PANEL_DRAG_TRANSITION_MS - (Date.now() - dragCollapseStartedAtRef.current))
+        : 0;
     cancelPendingPanelTimers();
     setPanelTransitionSource(source);
-    const durationMs = source === "drag" ? PANEL_DRAG_TRANSITION_MS : PANEL_BUTTON_TRANSITION_MS;
+    const durationMs = source === "drag" ? inFlightDragElapsed : PANEL_BUTTON_TRANSITION_MS;
     const isJsdom = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent || "");
-    if (typeof window === "undefined" || isJsdom || source === "drag") {
+    if (typeof window === "undefined" || isJsdom || prefersReducedMotion() || durationMs <= 0) {
       setPanelClosingAnim(false);
       setDragPanelCollapsed(false);
       setPanelRequested(false);
@@ -856,7 +867,7 @@ export function DesktopAgentWorkbench({
     e.preventDefault();
     cancelPendingPanelTimers();
     cleanupSeparatorDragRef.current?.();
-    const handle = e.currentTarget;
+    const captureTarget = opts.startCollapsed ? (splitContainerRef.current ?? e.currentTarget) : e.currentTarget;
     const pointerId = e.pointerId;
     const prevBodyCursor = typeof document !== "undefined" ? document.body.style.cursor : "";
     const prevBodyUserSelect = typeof document !== "undefined" ? document.body.style.userSelect : "";
@@ -865,7 +876,7 @@ export function DesktopAgentWorkbench({
       document.body.style.userSelect = "none";
     }
     try {
-      handle.setPointerCapture(pointerId);
+      captureTarget.setPointerCapture(pointerId);
     } catch {
       // ignore
     }
@@ -927,7 +938,10 @@ export function DesktopAgentWorkbench({
       });
 
       if (next.crossedThreshold) {
+        dragCollapseStartedAtRef.current = next.collapsed ? Date.now() : null;
         triggerSnapAnimation();
+      } else if (!next.collapsed) {
+        dragCollapseStartedAtRef.current = null;
       }
       collapsedNow = next.collapsed;
       setDragPanelCollapsed(next.collapsed);
@@ -951,14 +965,14 @@ export function DesktopAgentWorkbench({
       window.removeEventListener("pointerup", onDragEnd);
       window.removeEventListener("pointercancel", onDragEnd);
       window.removeEventListener("blur", onDragEnd);
-      handle.removeEventListener("lostpointercapture", onDragEnd);
+      captureTarget.removeEventListener("lostpointercapture", onDragEnd);
       if (typeof document !== "undefined") {
         document.body.style.cursor = prevBodyCursor;
         document.body.style.userSelect = prevBodyUserSelect;
       }
       try {
-        if (typeof handle.hasPointerCapture !== "function" || handle.hasPointerCapture(pointerId)) {
-          handle.releasePointerCapture(pointerId);
+        if (typeof captureTarget.hasPointerCapture !== "function" || captureTarget.hasPointerCapture(pointerId)) {
+          captureTarget.releasePointerCapture(pointerId);
         }
       } catch {
         // ignore
@@ -993,7 +1007,7 @@ export function DesktopAgentWorkbench({
     window.addEventListener("pointerup", onDragEnd);
     window.addEventListener("pointercancel", onDragEnd);
     window.addEventListener("blur", onDragEnd);
-    handle.addEventListener("lostpointercapture", onDragEnd);
+    captureTarget.addEventListener("lostpointercapture", onDragEnd);
   };
 
   const handleSeparatorPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -5707,7 +5721,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         >
           {!activeSessionId ? (
-            <div className="agent-empty relative flex h-full w-full items-center justify-center p-6 overflow-auto bg-sp-surface bg-white dark:bg-[#18181b]">
+            <div className="agent-empty relative flex h-full w-full items-center justify-center p-6 overflow-auto bg-sp-surface">
               <div className="hero flex w-full max-w-[660px] flex-col gap-3.5 -mt-4">
                 {/* EOStage Hero Row: EOStage Wordmark on left, Real Map-Split Segmented Pill on right */}
                 <div className="flex min-h-7 items-center justify-between gap-2 pl-1.5 pr-1">

@@ -1604,12 +1604,22 @@ export function ManualConditionsPanel({
     frame: boolean;
   }>({ relativeOrbit: false, path: false, frame: false });
 
+  useEffect(() => {
+    setBlurredFields({ relativeOrbit: false, path: false, frame: false });
+  }, [activeResourceId]);
+
   const relativeOrbitError = validationErrors.find((e) => e.field === "relativeOrbit")?.message;
   const pathError = validationErrors.find((e) => e.field === "path")?.message;
   const frameError = validationErrors.find((e) => e.field === "frame")?.message;
   const visibleRelativeOrbitError = blurredFields.relativeOrbit ? relativeOrbitError : undefined;
   const visiblePathError = blurredFields.path ? pathError : undefined;
   const visibleFrameError = blurredFields.frame ? frameError : undefined;
+
+  const revealAllValidationErrors = useCallback(() => {
+    if (validationErrors.length > 0) {
+      setBlurredFields({ relativeOrbit: true, path: true, frame: true });
+    }
+  }, [validationErrors.length]);
 
   const handleToggle = (group: ManualConditionsGroup) => {
     setGroupState((prev) => toggleGroup(prev, group));
@@ -5299,12 +5309,28 @@ export function ManualConditionsPanel({
                             value={relativeOrbit ?? ""}
                             aria-invalid={Boolean(visibleRelativeOrbitError)}
                             onChange={(e) => {
-                              if (!e.target.value) {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  relativeOrbit: nextVal,
+                                  relativeOrbitProfile: effectiveRelativeOrbitProfile,
+                                }).some((err) => err.field === "relativeOrbit")
+                              ) {
                                 setBlurredFields((prev) => ({ ...prev, relativeOrbit: false }));
                               }
-                              onRelativeOrbitChange(e.target.value);
+                              onRelativeOrbitChange(nextVal);
                             }}
-                            onBlur={() => setBlurredFields((prev) => ({ ...prev, relativeOrbit: true }))}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, relativeOrbit: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
                               visibleRelativeOrbitError
@@ -5332,12 +5358,28 @@ export function ManualConditionsPanel({
                             value={path ?? ""}
                             aria-invalid={Boolean(visiblePathError)}
                             onChange={(e) => {
-                              if (!e.target.value) {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  path: nextVal,
+                                  pathProfile: effectivePathProfile,
+                                }).some((err) => err.field === "path")
+                              ) {
                                 setBlurredFields((prev) => ({ ...prev, path: false }));
                               }
-                              onPathChange?.(e.target.value);
+                              onPathChange?.(nextVal);
                             }}
-                            onBlur={() => setBlurredFields((prev) => ({ ...prev, path: true }))}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, path: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
                               visiblePathError
@@ -5367,12 +5409,28 @@ export function ManualConditionsPanel({
                             value={frame ?? ""}
                             aria-invalid={Boolean(visibleFrameError)}
                             onChange={(e) => {
-                              if (!e.target.value) {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  frame: nextVal,
+                                  frameProfile: effectiveFrameProfile,
+                                }).some((err) => err.field === "frame")
+                              ) {
                                 setBlurredFields((prev) => ({ ...prev, frame: false }));
                               }
-                              onFrameChange(e.target.value);
+                              onFrameChange(nextVal);
                             }}
-                            onBlur={() => setBlurredFields((prev) => ({ ...prev, frame: true }))}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, frame: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
                               visibleFrameError
@@ -6295,37 +6353,42 @@ export function ManualConditionsPanel({
             ) : null}
           </div>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              data-testid="btn-start-search"
-              onClick={onTriggerSearch}
-              disabled={isSearchDisabled}
-              aria-busy={searching}
-              title={
-                searching
-                  ? t("mapWorkbench.conditions.processing")
-                  : validationErrors.length > 0
-                  ? validationErrors.map((e) => e.message).join("；")
-                  : undefined
-              }
-              className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            <span
+              className="flex flex-1 min-w-0"
+              onPointerDownCapture={revealAllValidationErrors}
             >
-              {showSearchSpinner ? (
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-              ) : (
-                <Search className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>
-                {showSearchElapsed
-                  ? B.elapsedSeconds
-                      .replace("{label}", searchButtonLabel)
-                      .replace("{sec}", searchElapsedSeconds.toFixed(1))
-                  : searchButtonLabel}
-              </span>
-              {conditionsChanged && !searching && scientificMode === "sar" && (
-                <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
-              )}
-            </button>
+              <button
+                type="button"
+                data-testid="btn-start-search"
+                onClick={onTriggerSearch}
+                disabled={isSearchDisabled}
+                aria-busy={searching}
+                title={
+                  searching
+                    ? t("mapWorkbench.conditions.processing")
+                    : validationErrors.length > 0
+                    ? validationErrors.map((e) => e.message).join("；")
+                    : undefined
+                }
+                className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                {showSearchSpinner ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>
+                  {showSearchElapsed
+                    ? B.elapsedSeconds
+                        .replace("{label}", searchButtonLabel)
+                        .replace("{sec}", searchElapsedSeconds.toFixed(1))
+                    : searchButtonLabel}
+                </span>
+                {conditionsChanged && !searching && scientificMode === "sar" && (
+                  <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
+                )}
+              </button>
+            </span>
             {searching && onCancelSearch && (
               <button
                 type="button"
