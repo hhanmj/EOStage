@@ -117,6 +117,7 @@ export const downloads = {
     taskName: "任务名称",
     taskType: "任务类型",
     demTask: "DEM 转换任务",
+    demDownloadTask: "DEM 下载任务",
     sceneTask: "影像下载任务",
     gacosTask: "GACOS 大气延迟申请",
     orbitTask: "精密轨道 (POEORB)",

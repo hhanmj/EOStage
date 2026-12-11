@@ -918,7 +918,7 @@ test("companion checkboxes (Orbit/GACOS/DEM) share unified rounded-square shape 
     const visualBox = input.nextElementSibling as HTMLElement | null;
     assert.ok(visualBox, "checkbox should render a visual rounded-square box");
     assert.equal(visualBox.getAttribute("data-checkbox-shape"), "rounded-square");
-    assert.match(visualBox.className, /rounded-sp-sm/);
+    assert.match(visualBox.className, /rounded-\[4px\]/);
     assert.match(visualBox.className, /bg-sp-accent-strong/);
     assert.match(visualBox.className, /text-sp-accent-ink/);
   }

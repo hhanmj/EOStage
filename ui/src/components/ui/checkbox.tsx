@@ -29,7 +29,7 @@ export const Checkbox = React.forwardRef<HTMLInputElement, CheckboxProps>(
           aria-hidden="true"
           data-checkbox-shape="rounded-square"
           className={cn(
-            "inline-flex h-4 w-4 items-center justify-center rounded-sp-sm transition-colors duration-fast ease-sp",
+            "inline-flex h-4 w-4 items-center justify-center rounded-[4px] transition-colors duration-fast ease-sp",
             "peer-focus-visible:ring-2 peer-focus-visible:ring-sp-accent peer-focus-visible:ring-offset-1",
             disabled
               ? "bg-sp-surface-muted ring-1 ring-sp-line text-sp-text-disabled opacity-60"

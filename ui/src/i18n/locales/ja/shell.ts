@@ -490,6 +490,7 @@ export const shell: Messages["shell"] = {
     noNotifications: "新しい通知はありません",
     unread: "未読",
     windowControls: "ウィンドウ操作（Windows ネイティブ）",
+    macosWindowControls: "ウィンドウ操作",
     minimize: "最小化",
     maximizeRestore: "最大化 / 元に戻す",
     closeWindow: "ウィンドウを閉じる",

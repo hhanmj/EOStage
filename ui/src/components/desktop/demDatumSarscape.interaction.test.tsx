@@ -943,3 +943,149 @@ test("10. Codex P1: scene_coverage bbox mismatch returns DEM_AOI_BBOX_STALE erro
   assert.ok(outcome.error && outcome.error.includes("不一致"));
   assert.equal(createdTasks.length, 0, "must never silently create a DEM task for the wrong study AOI");
 });
+
+test("11. Major-1 & MiddleTruncateText: TaskDetailView sums DEM deliverables, avoids unknown channel, and labels raw-only DEM tasks", async () => {
+  const deliverables = [
+    { role: "raw_dem", path: "/tmp/dem/cop30_raw.tif", size_bytes: 158000 },
+    { role: "ellipsoid_dem", path: "/tmp/dem/cop30_ellipsoid.tif", size_bytes: 158000 },
+    { role: "sarscape_dem", path: "/tmp/dem/cop30_dem", size_bytes: 159000 },
+    { role: "sarscape_hdr", path: "/tmp/dem/cop30_dem.hdr", size_bytes: 700 },
+    { role: "sarscape_sml", path: "/tmp/dem/cop30_dem.sml", size_bytes: 800 },
+  ];
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { task_id: string; page_size: number }) => ({
+        ok: true,
+        page: {
+          task_id: req.task_id,
+          revision: 1,
+          page_index: 0,
+          page_size: req.page_size,
+          total_count: 1,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 158000,
+              total_bytes: 158000,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: "/tmp/dem/cop30_raw.tif",
+              failure: null,
+              finished_at: "2026-12-01T10:05:00Z",
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "dem-item-sum",
+                provider_id: "compat.dem",
+                display_name: "COP30",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata:
+                  req.task_id === "dem-raw-only"
+                    ? { dem_deliverables: [deliverables[0]] }
+                    : { dem_deliverables: deliverables },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+      taskEventPage: async () => ({ ok: true, items: [] }),
+    } as never,
+  });
+
+  const fullDemTask: ApplicationTask = {
+    task_id: "dem-full-5",
+    revision: 1,
+    category: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "compat.dem",
+    source_provider_id: "compat.dem",
+    data_channel: "COPERNICUS_AWS",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 158000,
+    total_bytes: 158000,
+    items_count: 1,
+    output_dir: "/tmp/dem",
+  };
+
+  const fullView = render(
+    <I18nProvider>
+      <TaskDetailView task={fullDemTask} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(fullView.queryByTestId("detail-dem-deliverable-sarscape_sml"));
+  });
+  assert.equal(fullView.container.textContent?.includes("未知渠道"), false);
+  assert.ok(fullView.container.textContent?.includes("Copernicus AWS 公开 COG"));
+  assert.ok(fullView.container.textContent?.includes("465.3 KB"));
+  assert.ok(fullView.container.textContent?.includes("DEM 转换任务"));
+  fullView.unmount();
+
+  const rawOnlyTask: ApplicationTask = {
+    ...fullDemTask,
+    task_id: "dem-raw-only",
+    frozen_search_params: { auto_convert_ellipsoid: false, export_sarscape: false },
+  };
+  const rawView = render(
+    <I18nProvider>
+      <TaskDetailView task={rawOnlyTask} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(rawView.queryByTestId("detail-dem-deliverable-raw_dem"));
+  });
+  assert.ok(rawView.container.textContent?.includes("DEM 下载任务"));
+  rawView.unmount();
+});
+
+test("12. DEM preview planned outputs render with MiddleTruncateText preserving all 5 suffixes", () => {
+  updateWorkbenchToolOptions({
+    lastDemPlanSummary: {
+      ok: true,
+      dataset: "COP30",
+      tileCount: 1,
+      sourceDatum: "EGM2008",
+      targetDatum: "WGS84_ELLIPSOID",
+      convertToWgs84Ellipsoid: true,
+      exportSarscape: true,
+      rawDemPath: "/Users/example/EOStage/dem/very_long_study_area_name_cop30_raw.tif",
+      ellipsoidDemPath: "/Users/example/EOStage/dem/very_long_study_area_name_cop30_raw_ellipsoid.tif",
+      sarscapeDemPath: "/Users/example/EOStage/dem/very_long_study_area_name_cop30_raw_dem",
+      outputDir: "/Users/example/EOStage/dem",
+    },
+  });
+  const preview = render(
+    <I18nProvider>
+      <ManualConditionsPanel
+        {...basePanelProps()}
+        convertToWgs84Ellipsoid={true}
+        exportSarscape={true}
+      />
+    </I18nProvider>,
+  );
+  const summaryEl = preview.getByTestId("dem-preview-plan-summary");
+  const pinnedTails = Array.from(summaryEl.querySelectorAll("span.shrink-0"));
+  const tailTexts = pinnedTails.map((el) => el.textContent ?? "");
+  for (const suffix of [".tif", "_ellipsoid.tif", "_dem", ".hdr", ".sml"]) {
+    assert.ok(
+      tailTexts.some((txt) => txt.endsWith(suffix)),
+      `expected MiddleTruncateText shrink-0 tail ending with ${suffix}, got ${JSON.stringify(tailTexts)}`,
+    );
+  }
+  preview.unmount();
+});

@@ -7,6 +7,11 @@ import {
 import type { ApplicationTask } from "../../shell/api/types.ts";
 import { isGacosWebformTask } from "../../shell/api/taskLogic.ts";
 import { isCanonicalDemDatasetId } from "../../shell/api/taskCardNaming.ts";
+import {
+  normalizeTaskDisplayName,
+  normalizeTaskProviderLabel,
+  taskDataChannelLabel,
+} from "./downloadFilterLogic.ts";
 
 export interface DemDeliverableEntry {
   role: string;
@@ -280,4 +285,170 @@ export function extractPathBasename(pathOrName?: string | null): string | null {
   if (!trimmed) return null;
   const parts = trimmed.split(/[\\/]/);
   return parts[parts.length - 1]?.trim() || trimmed;
+}
+
+function isNonEmptyKnownProvider(
+  label: string,
+  unknownChannelLabel: string,
+): boolean {
+  const trimmed = label.trim();
+  return Boolean(trimmed) && trimmed !== unknownChannelLabel && trimmed.toLowerCase() !== "compat.dem";
+}
+
+/**
+ * Resolve the human-readable provider/source label for TaskDetailView.
+ * Never surfaces routing aliases (`compat.dem`) or `"未知渠道"` for DEM tasks.
+ */
+export function resolveTaskDetailProviderLabel(
+  task: Pick<
+    ApplicationTask,
+    "provider" | "source_provider_id" | "data_channel" | "dataset" | "category" | "name"
+  >,
+  detailKind: DetailTaskKind,
+  unknownLabel: string,
+  unknownChannelLabel: string,
+): string {
+  if (typeof task.data_channel === "string" && task.data_channel.trim().length > 0) {
+    const channelLabel = taskDataChannelLabel(task.data_channel);
+    if (isNonEmptyKnownProvider(channelLabel, unknownChannelLabel)) {
+      return channelLabel;
+    }
+  }
+
+  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  if (isNonEmptyKnownProvider(providerLabel, unknownChannelLabel)) {
+    return providerLabel;
+  }
+
+  const sourceProviderLabel = normalizeTaskProviderLabel(task.source_provider_id);
+  if (isNonEmptyKnownProvider(sourceProviderLabel, unknownChannelLabel)) {
+    return sourceProviderLabel;
+  }
+
+  if (detailKind === "dem") {
+    const dataset = task.dataset?.trim();
+    if (dataset) {
+      const normalizedDataset = normalizeTaskDisplayName({ dataset, category: task.category });
+      if (normalizedDataset && normalizedDataset !== "DEM 高程" && normalizedDataset !== "未命名任务") {
+        return normalizedDataset;
+      }
+      return dataset;
+    }
+    const nameLabel = normalizeTaskDisplayName({ name: task.name, dataset: task.dataset, category: task.category });
+    if (nameLabel && nameLabel !== "DEM 高程" && nameLabel !== "未命名任务") {
+      return nameLabel;
+    }
+    return unknownLabel;
+  }
+
+  return task.source_provider_id || unknownLabel;
+}
+
+export interface TaskDetailPageEntryLike {
+  bytes_completed?: number | null;
+  destination?: string | null;
+  item: {
+    metadata?: Record<string, unknown> | null;
+    dem_deliverables?: DemDeliverableEntry[] | null;
+  };
+}
+
+function hasPersistedDemDeliverables(entry: TaskDetailPageEntryLike): boolean {
+  if (Array.isArray(entry.item.dem_deliverables) && entry.item.dem_deliverables.length > 0) {
+    return true;
+  }
+  const metaRaw = entry.item.metadata?.dem_deliverables;
+  return Array.isArray(metaRaw) && metaRaw.length > 0;
+}
+
+/**
+ * Compute total delivered bytes for TaskDetailView.
+ * For DEM tasks with persisted `dem_deliverables`, sums all delivered file sizes
+ * rather than reporting only the raw GeoTIFF byte count.
+ */
+export function computeTaskDetailDeliveredBytes(
+  task: Pick<ApplicationTask, "bytes_reported" | "done_bytes">,
+  detailKind: DetailTaskKind,
+  pageItems: TaskDetailPageEntryLike[],
+): number | null {
+  if (detailKind === "dem" && pageItems.length > 0) {
+    let demSum = 0;
+    let foundPersisted = false;
+    for (const entry of pageItems) {
+      if (!hasPersistedDemDeliverables(entry)) continue;
+      foundPersisted = true;
+      const deliverables = extractDemDeliverables({
+        metadata: entry.item.metadata,
+        dem_deliverables: entry.item.dem_deliverables,
+        destination: entry.destination,
+        bytes_completed: entry.bytes_completed,
+      });
+      for (const d of deliverables) {
+        if (typeof d.size_bytes === "number" && Number.isFinite(d.size_bytes) && d.size_bytes > 0) {
+          demSum += d.size_bytes;
+        }
+      }
+    }
+    if (foundPersisted && demSum > 0) {
+      return demSum;
+    }
+  }
+
+  if (task.bytes_reported !== false && task.done_bytes > 0) {
+    return task.done_bytes;
+  }
+  if (pageItems.length > 0) {
+    const sum = pageItems.reduce((acc, entry) => acc + (entry.bytes_completed ?? 0), 0);
+    if (sum > 0) return sum;
+  }
+  return task.bytes_reported === false ? null : task.done_bytes;
+}
+
+/**
+ * Returns true when a DEM task has neither WGS84 ellipsoid conversion nor
+ * SARscape export enabled (raw GeoTIFF download only).
+ */
+export function isDemRawDownloadOnly(
+  task: Pick<ApplicationTask, "frozen_search_params">,
+  pageItems: TaskDetailPageEntryLike[],
+): boolean {
+  const frozen = (task.frozen_search_params ?? null) as Record<string, unknown> | null;
+  if (frozen) {
+    if (frozen.auto_convert_ellipsoid === false && frozen.export_sarscape === false) {
+      return true;
+    }
+    if (frozen.dem_convert_to_wgs84_ellipsoid === false && frozen.dem_export_sarscape === false) {
+      return true;
+    }
+    if (frozen.convert_to_wgs84_ellipsoid === false && frozen.export_sarscape === false) {
+      return true;
+    }
+    const snap = frozen.frozen_dem_snapshot as Record<string, unknown> | null | undefined;
+    if (snap && snap.convertToWgs84Ellipsoid === false && snap.exportSarscape === false) {
+      return true;
+    }
+  }
+
+  let sawPersistedDeliverables = false;
+  let allRawOnly = true;
+  for (const entry of pageItems) {
+    const meta = entry.item.metadata ?? null;
+    if (meta && meta.convert_to_wgs84_ellipsoid === false && meta.export_sarscape === false) {
+      return true;
+    }
+    if (hasPersistedDemDeliverables(entry)) {
+      sawPersistedDeliverables = true;
+      const deliverables = extractDemDeliverables({
+        metadata: entry.item.metadata,
+        dem_deliverables: entry.item.dem_deliverables,
+        destination: entry.destination,
+        bytes_completed: entry.bytes_completed,
+      });
+      if (deliverables.length === 0 || deliverables.some((d) => d.role !== "raw_dem")) {
+        allRawOnly = false;
+      }
+    }
+  }
+
+  return sawPersistedDeliverables && allRawOnly;
 }

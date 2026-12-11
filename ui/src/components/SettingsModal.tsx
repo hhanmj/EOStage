@@ -871,8 +871,13 @@ function BusySendSettingsSection() {
         <div className="eo-settings-card-content">
           <div className="eo-settings-card-row">
             <div className="flex items-center justify-between gap-4">
-              <div className="min-w-0 flex-1 text-[12.5px] text-sp-text-secondary">
-                {t("settings.busySend.description")}
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <h4 className="text-[14px] font-normal text-sp-text">
+                  {t("settings.busySend.title")}
+                </h4>
+                <div className="text-[12.5px] text-sp-text-secondary">
+                  {t("settings.busySend.description")}
+                </div>
               </div>
 
               <div

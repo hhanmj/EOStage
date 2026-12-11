@@ -119,6 +119,7 @@ export const downloads: Messages["downloads"] = {
     taskName: "タスク名",
     taskType: "タスクの種類",
     demTask: "DEM 変換タスク",
+    demDownloadTask: "DEM ダウンロードタスク",
     sceneTask: "画像ダウンロードタスク",
     gacosTask: "GACOS 大気遅延申請",
     orbitTask: "精密軌道 (POEORB)",

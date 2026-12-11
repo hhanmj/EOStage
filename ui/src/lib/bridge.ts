@@ -8645,7 +8645,7 @@ export function joinDemPath(root: string, leaf: string): string {
 }
 
 export function standaloneDemOutputRoot(outputDir: string): string {
-  return outputDir.trim() || (isWindowsRuntime() ? "C:\\InSAR\\standalone-dem" : "/eostage/standalone-dem");
+  return outputDir.trim() || (isWindowsRuntime() ? "C:\\EOStage\\standalone-dem" : "/eostage/standalone-dem");
 }
 
 function standaloneDemSourceDatum(inputPath: string, dataset: string, requested: string): string {
