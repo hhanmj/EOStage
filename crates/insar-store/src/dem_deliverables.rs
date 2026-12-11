@@ -17,6 +17,16 @@ use crate::{canonical_utc_identity_timestamp, StoreError, TaskStore};
 pub const DEM_DELIVERABLES_EVENT_TYPE: &str = "dem_deliverables_v1";
 pub const DEM_DELIVERABLES_CONTRACT: &str = "dem_deliverables_v1";
 
+/// Maximum recorded deliverables of one DEM item.
+///
+/// A supported raw-only multi-tile download writes one GeoTIFF per source
+/// tile plus a promoted primary raster, and a converted download adds the
+/// ellipsoid GeoTIFF and the SARscape `_dem` + `.hdr` + `.sml` set.  The
+/// product admits at most 512 source tiles per request, so the truthful
+/// worst case is 512 tiles + primary + ellipsoid + 3 SARscape files = 517;
+/// the bound is that plus headroom for future output kinds.
+const MAX_DEM_DELIVERABLES: usize = 512 + 8;
+
 const ROLES: &[&str] = &[
     "raw_dem",
     "ellipsoid_dem",
@@ -59,7 +69,7 @@ impl StoreTaskDemDeliverablesRequest {
                 "DEM deliverable item identity is invalid",
             ));
         }
-        if self.deliverables.is_empty() || self.deliverables.len() > 16 {
+        if self.deliverables.is_empty() || self.deliverables.len() > MAX_DEM_DELIVERABLES {
             return Err(StoreError::invalid("DEM deliverable list is invalid"));
         }
         if self.occurred_at.is_empty() || self.occurred_at.len() > 64 {

@@ -159,9 +159,11 @@ fn deliverables(root: &std::path::Path) -> Vec<StoreTaskDemDeliverable> {
 #[test]
 fn completed_dem_item_records_and_projects_every_deliverable() {
     let database = TempDatabase::new();
-    let output_root = database.path().parent().expect("parent");
+    let output_root = unique_output_root("completed");
+    let _ = fs::remove_dir_all(&output_root);
+    fs::create_dir_all(&output_root).unwrap();
     let mut store = TaskStore::open(database.path()).expect("open store");
-    let task_id = seed_dem_task(&mut store, output_root);
+    let task_id = seed_dem_task(&mut store, &output_root);
     store
         .record_task_dem_deliverables(&StoreTaskDemDeliverablesRequest {
             task_id: task_id.clone(),
@@ -205,9 +207,11 @@ fn completed_dem_item_records_and_projects_every_deliverable() {
 #[test]
 fn repeat_recording_replaces_rather_than_duplicates() {
     let database = TempDatabase::new();
-    let output_root = database.path().parent().expect("parent");
+    let output_root = unique_output_root("repeat");
+    let _ = fs::remove_dir_all(&output_root);
+    fs::create_dir_all(&output_root).unwrap();
     let mut store = TaskStore::open(database.path()).expect("open store");
-    let task_id = seed_dem_task(&mut store, output_root);
+    let task_id = seed_dem_task(&mut store, &output_root);
     let request = StoreTaskDemDeliverablesRequest {
         task_id: task_id.clone(),
         item_id: "dem-deliverable-item".to_owned(),
@@ -222,6 +226,7 @@ fn repeat_recording_replaces_rather_than_duplicates() {
             size_bytes: 42,
         }],
     };
+    fs::create_dir_all(output_root.join("dem-output")).unwrap();
     fs::write(
         output_root.join("dem-output").join("raw_dem.tif"),
         b"repeat-bytes",
@@ -257,16 +262,18 @@ fn repeat_recording_replaces_rather_than_duplicates() {
 #[test]
 fn rejects_unknown_items_and_invalid_roles() {
     let database = TempDatabase::new();
-    let output_root = database.path().parent().expect("parent");
+    let output_root = unique_output_root("reject");
+    let _ = fs::remove_dir_all(&output_root);
+    fs::create_dir_all(&output_root).unwrap();
     let mut store = TaskStore::open(database.path()).expect("open store");
-    let task_id = seed_dem_task(&mut store, output_root);
+    let task_id = seed_dem_task(&mut store, &output_root);
 
     let error = store
         .record_task_dem_deliverables(&StoreTaskDemDeliverablesRequest {
             task_id: task_id.clone(),
             item_id: "unknown-item".to_owned(),
             occurred_at: "2026-12-31T00:00:02Z".to_owned(),
-            deliverables: deliverables(output_root),
+            deliverables: deliverables(&output_root),
         })
         .unwrap_err();
     assert!(format!("{error:?}").contains("not part of the task"));
@@ -294,4 +301,131 @@ fn rejects_unknown_items_and_invalid_roles() {
         })
         .unwrap_err();
     assert_eq!(error.code(), "V3_STORE_NOT_FOUND");
+}
+
+fn unique_output_root(label: &str) -> PathBuf {
+    static NEXT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_OUT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "insar-dem-out-{label}-{}-{seq}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn supported_multitile_deliverable_lists_persist_cleanly() {
+    // Codex P2: a supported raw-only multi-tile download writes one GeoTIFF
+    // per source tile plus the promoted primary raster; a valid 16-tile
+    // request produces 17 deliverables and must persist cleanly (the old
+    // 16-item cap rejected it after all files were downloaded).
+    let database = TempDatabase::new();
+    let output_root = unique_output_root("multitile");
+    let _ = fs::remove_dir_all(&output_root);
+    fs::create_dir_all(&output_root).unwrap();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let task_id = seed_dem_task(&mut store, &output_root);
+    let dem_output = output_root.join("dem-output");
+    fs::create_dir_all(&dem_output).unwrap();
+
+    let mut recorded = Vec::new();
+    let primary = dem_output.join("COP90_EGM2008_2026.tif");
+    fs::write(&primary, b"primary-bytes").unwrap();
+    recorded.push(StoreTaskDemDeliverable {
+        role: "raw_dem".to_owned(),
+        path: primary.to_string_lossy().to_string(),
+        size_bytes: fs::metadata(&primary).unwrap().len(),
+    });
+    for index in 0..16 {
+        let tile = dem_output.join(format!("COP90_EGM2008_2026__tile_{index}.tif"));
+        fs::write(&tile, format!("tile-{index}").as_bytes()).unwrap();
+        recorded.push(StoreTaskDemDeliverable {
+            role: "raw_dem".to_owned(),
+            path: tile.to_string_lossy().to_string(),
+            size_bytes: fs::metadata(&tile).unwrap().len(),
+        });
+    }
+    assert_eq!(recorded.len(), 17);
+
+    store
+        .record_task_dem_deliverables(&StoreTaskDemDeliverablesRequest {
+            task_id: task_id.clone(),
+            item_id: "dem-deliverable-item".to_owned(),
+            deliverables: recorded.clone(),
+            occurred_at: "2026-12-31T00:00:02Z".to_owned(),
+        })
+        .expect("17 deliverables of a supported 16-tile download persist cleanly");
+
+    let page = store
+        .load_task_page(&StoreTaskPageRequest {
+            task_id: task_id.clone(),
+            expected_revision: 1,
+            page_index: 0,
+            page_size: 50,
+        })
+        .expect("DEM task page");
+    let projected: Vec<StoreTaskDemDeliverable> = serde_json::from_value(
+        page.items[0]
+            .item
+            .metadata
+            .get("dem_deliverables")
+            .expect("DEM deliverables are projected")
+            .clone(),
+    )
+    .expect("projected DEM deliverables deserialize");
+    assert_eq!(projected.len(), 17);
+    assert_eq!(projected[0].path, primary.to_string_lossy().to_string());
+    assert_eq!(projected[16].role, "raw_dem");
+}
+
+#[test]
+fn absurdly_oversized_deliverable_lists_are_rejected() {
+    // The cap tracks the product's supported tile bound (512 tiles plus
+    // primary and conversion outputs); an absurdly oversized list is still
+    // rejected before anything is persisted.
+    let database = TempDatabase::new();
+    let output_root = unique_output_root("oversize");
+    let _ = fs::remove_dir_all(&output_root);
+    fs::create_dir_all(&output_root).unwrap();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let task_id = seed_dem_task(&mut store, &output_root);
+    let dem_output = output_root.join("dem-output");
+    fs::create_dir_all(&dem_output).unwrap();
+
+    let mut oversized = Vec::new();
+    let primary = dem_output.join("COP90_EGM2008_2026.tif");
+    fs::write(&primary, b"primary-bytes").unwrap();
+    oversized.push(StoreTaskDemDeliverable {
+        role: "raw_dem".to_owned(),
+        path: primary.to_string_lossy().to_string(),
+        size_bytes: fs::metadata(&primary).unwrap().len(),
+    });
+    for index in 0..1024 {
+        let tile = dem_output.join(format!("COP90_EGM2008_2026__tile_{index}.tif"));
+        fs::write(&tile, b"tile").unwrap();
+        oversized.push(StoreTaskDemDeliverable {
+            role: "raw_dem".to_owned(),
+            path: tile.to_string_lossy().to_string(),
+            size_bytes: 4,
+        });
+    }
+
+    let request = StoreTaskDemDeliverablesRequest {
+        task_id: task_id.clone(),
+        item_id: "dem-deliverable-item".to_owned(),
+        deliverables: oversized,
+        occurred_at: "2026-12-31T00:00:02Z".to_owned(),
+    };
+    assert!(request.validate().is_err());
+    assert!(store
+        .record_task_dem_deliverables(&StoreTaskDemDeliverablesRequest {
+            task_id: task_id.clone(),
+            item_id: "dem-deliverable-item".to_owned(),
+            deliverables: vec![StoreTaskDemDeliverable {
+                role: "raw_dem".to_owned(),
+                path: primary.to_string_lossy().to_string(),
+                size_bytes: 13,
+            }],
+            occurred_at: "2026-12-31T00:00:02Z".to_owned(),
+        })
+        .is_ok());
 }
