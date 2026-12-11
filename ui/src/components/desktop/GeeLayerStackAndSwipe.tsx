@@ -22,7 +22,7 @@ import {
 } from "@/components/map/leafletBindings";
 import type { Bbox } from "@/lib/bridge";
 import type { MapLayerGroup } from "@/lib/mapLayerStore";
-import { useI18n } from "@/i18n";
+import { getCurrentLocale, translate, useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import {
   GEO_VECTOR_OVERLAY_STYLES,
@@ -399,7 +399,8 @@ export function GeeMapLeafletOverlays({
  */
 export function formatCleanSwipeLayerTitle(
   rawTitle: string,
-  acquisitionDate?: string | null
+  acquisitionDate?: string | null,
+  fallbackLabel?: string,
 ): string {
   let cleaned = (rawTitle ?? "").trim();
   if (!cleaned) {
@@ -418,7 +419,7 @@ export function formatCleanSwipeLayerTitle(
             ? "NISAR"
             : lowerRaw.includes("copernicus")
               ? "Sentinel"
-              : "遥感图层";
+              : fallbackLabel ?? translate(getCurrentLocale(), "mapWorkbench.gee.fallbackLayerTitle");
 
   if (cleaned.includes("::ITEM::")) {
     cleaned = cleaned.split("::ITEM::").pop()?.trim() ?? cleaned;
@@ -675,34 +676,34 @@ export function GeeLayerStackHud({
               className="min-w-0 truncate max-w-[160px]"
               title={
                 swipeLeftLayer
-                  ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate)
+                  ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
                   : undefined
               }
             >
-              左(Before):{" "}
+              {t("mapWorkbench.gee.swipeBeforePrefix")}
               {swipeLeftLayer
-                ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate)
-                : "待选右图后开启（点击可取消）"}
+                ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
+                : t("mapWorkbench.gee.swipeWaitRightHint")}
             </span>
             <span className="text-sp-text-muted">|</span>
             <span
               className="min-w-0 truncate max-w-[160px]"
               title={
                 swipeRightLayer
-                  ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate)
+                  ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
                   : undefined
               }
             >
-              右(After):{" "}
+              {t("mapWorkbench.gee.swipeAfterPrefix")}
               {swipeRightLayer
-                ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate)
-                : "待选对比景（再点已选可取消）"}
+                ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
+                : t("mapWorkbench.gee.swipeWaitCompareHint")}
             </span>
             <button
               type="button"
               data-testid="scene-swipe-clear"
               onClick={onClearSwipe}
-              aria-label="退出卷帘对比"
+              aria-label={t("mapWorkbench.gee.exitSwipeAria")}
               className="h-4 w-4 rounded-full inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
             >
               <X className="h-3 w-3" />

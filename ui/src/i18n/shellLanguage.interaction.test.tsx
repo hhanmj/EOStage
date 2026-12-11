@@ -5,6 +5,7 @@ import React from "react";
 import { waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import { I18nProvider, LOCALE_STORAGE_KEY } from "../i18n";
+import { localizeAgentSkillForDisplay } from "../lib/pluginsLocale";
 import { DesktopTitlebar } from "../components/desktop/DesktopTitlebar";
 import { SettingsModal } from "../components/SettingsModal";
 import { PluginsAndSkillsPage } from "../components/desktop/PluginsAndSkillsPage";
@@ -268,4 +269,21 @@ test("PluginsAndSkillsPage renders Japanese UI without Simplified-Chinese leakag
   assert.ok(text.includes("モジュールとスキル"));
   assert.ok(text.includes("MCP・外部ツール"));
   assert.equal(/作者：|内置脱水|远程导入|插件与技能|分析技能|扩展与工具连接/.test(text), false, `PluginsAndSkillsPage in ja leaked zh-CN: ${text.slice(0, 300)}`);
+
+  const localizedBundled = localizeAgentSkillForDisplay(
+    {
+      id: "gee-assistant",
+      name: "Google Earth Engine (GEE) 遥感科学检索与云端计算规程",
+      description: "按 EOStage 原生 GEE 工具链执行",
+      prompt: "...",
+      isBuiltin: true,
+      category: "core",
+      badge: "官方",
+      sourceLabel: "内置工作流",
+      sharedComponentNote: "本地导入 SKILL.md 技能包",
+    },
+    "ja",
+  );
+  assert.equal(localizedBundled.name, "Google Earth Engine (GEE) カタログ検索・クラウド計算ガイド");
+  assert.equal(localizedBundled.sharedComponentNote, "ローカル導入 SKILL.md スキルパッケージ");
 });

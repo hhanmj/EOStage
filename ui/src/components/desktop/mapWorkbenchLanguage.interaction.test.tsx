@@ -19,6 +19,8 @@ import { projectCatalogRows } from "../../lib/catalogPreview";
 import type { SarProduct } from "../../lib/generated/v3-contracts";
 import { WaybackPanel } from "./WaybackPanel";
 import { AgentComposerEyebrow } from "./agent/AgentComposerEyebrow";
+import { GeeLayerStackHud, formatCleanSwipeLayerTitle } from "./GeeLayerStackAndSwipe";
+import { extractGeeErrorMessage } from "./GeeCatalogAutocomplete";
 import type { Bbox } from "../../lib/bridge";
 
 const geometry = {
@@ -813,8 +815,12 @@ test("Japanese Map Workbench, CatalogWorkbenchDock, and DownloadDestinationConfi
     assert.ok(provenanceText.includes("ワークベンチ検索 · 1 シーン"), `Unexpected provenance chip: ${provenanceText}`);
     assert.ok(provenanceText.includes("チャット「Tokyo Survey」· 1 シーン"), `Unexpected synced chip: ${provenanceText}`);
     assert.equal(/工作台检索|来自对话|隐藏该对话图层|移出该对话图层/.test(provenanceText), false);
-    assert.ok((view.container.textContent || "").includes("上昇軌道"));
-    assert.equal((view.container.textContent || "").includes("升轨"), false);
+    const workbenchText = view.container.textContent || "";
+    assert.ok(workbenchText.includes("上昇軌道"));
+    assert.ok(workbenchText.includes("下降軌道"));
+    assert.equal(workbenchText.includes("Ascending"), false, "ja ManualWorkbench must not show untranslated Ascending");
+    assert.equal(workbenchText.includes("Descending"), false, "ja ManualWorkbench must not show untranslated Descending");
+    assert.equal(workbenchText.includes("升轨"), false);
     cleanup();
 
     const sarProduct: SarProduct = {
@@ -963,6 +969,58 @@ test("Japanese Map Workbench, CatalogWorkbenchDock, and DownloadDestinationConfi
     assert.ok(confirmText.includes("配信方式"));
     assert.ok(confirmText.includes("選択済みシーン一覧（1 シーン）"));
     assert.equal(/交付方式|已选景清单|整景原包下载|频段 \(Frequency\)|极化通道/.test(confirmText), false, `DownloadDestinationConfirmation leaked zh-CN: ${confirmText}`);
+  } finally {
+    cleanup();
+    setCurrentLocale("zh-CN");
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  }
+});
+
+test("M1 & M2: GeeLayerStackHud swipe status bar and extractGeeErrorMessage localize cleanly in ja and en", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "ja");
+  setCurrentLocale("ja");
+  try {
+    assert.equal(
+      formatCleanSwipeLayerTitle("PROVIDER::UNKNOWN::ITEM::", null),
+      "リモートセンシングレイヤー",
+    );
+
+    const swipeJa = render(
+      <I18nProvider>
+        <GeeLayerStackHud
+          swipeLeftLayer={{ id: "left-1", title: "PROVIDER::UNKNOWN::ITEM::LEFT", acquisitionDate: "2024-04-01" }}
+          swipeRightLayer={null}
+          onClearSwipe={() => {}}
+        />
+      </I18nProvider>,
+    );
+    const swipeBar = swipeJa.getByTestId("scene-swipe-status-bar");
+    const swipeText = swipeBar.textContent || "";
+    assert.ok(swipeText.includes("左 (Before):"));
+    assert.ok(swipeText.includes("右 (After):"));
+    assert.ok(swipeText.includes("比較シーンを選択（再クリックで解除）"));
+    assert.equal(
+      swipeJa.getByTestId("scene-swipe-clear").getAttribute("aria-label"),
+      "スワイプ比較を終了",
+    );
+    assert.equal(/待选右图|待选对比景|退出卷帘对比|遥感图层/.test(swipeText), false, `ja swipe bar leaked zh-CN: ${swipeText}`);
+    cleanup();
+
+    const jaErrNull = extractGeeErrorMessage(null, 0, "ja");
+    const jaErrObj = extractGeeErrorMessage("[object Object]", 0, "ja");
+    const jaErrCode = extractGeeErrorMessage({ code: "GEE_QUOTA" }, 0, "ja");
+    const jaErrMixed = extractGeeErrorMessage({ message_zh: "中文错误", message: "Quota exceeded" }, 0, "ja");
+    assert.ok(jaErrNull.includes("GEE サービスの呼び出しに失敗しました"));
+    assert.ok(jaErrObj.includes("非テキストのエラーオブジェクト"));
+    assert.equal(jaErrCode, "GEE エラー (GEE_QUOTA)");
+    assert.equal(jaErrMixed, "Quota exceeded");
+    for (const msg of [jaErrNull, jaErrObj, jaErrCode]) {
+      assert.equal(/服务调用失败|研究区范围|错误/.test(msg), false, `ja GEE error leaked zh-CN: ${msg}`);
+    }
+
+    const enErrNull = extractGeeErrorMessage(null, 0, "en");
+    assert.ok(enErrNull.includes("GEE service call failed"));
+    assert.equal(/[\u4e00-\u9fff]/.test(enErrNull), false);
   } finally {
     cleanup();
     setCurrentLocale("zh-CN");

@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { Bbox } from "@/lib/bridge";
-import { useI18n } from "@/i18n";
+import { getCurrentLocale, translate, useI18n, type Locale } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { SpSelect } from "@/components/ui/SpSelect";
@@ -67,22 +67,26 @@ export interface GeeAnalysisOptionItem {
 /**
  * 统一解包 Tauri / GEE 结构化错误对象，彻底杜绝 "[object Object]" 显示。
  */
-export function extractGeeErrorMessage(err: unknown, depth = 0): string {
+export function extractGeeErrorMessage(
+  err: unknown,
+  depth = 0,
+  locale: Locale = getCurrentLocale(),
+): string {
   if (depth > 4) {
-    return "GEE 服务调用失败，请稍后重试。";
+    return translate(locale, "mapWorkbench.gee.errorCallFailed");
   }
   if (err == null) {
-    return "GEE 服务调用失败（未返回错误详情）。";
+    return translate(locale, "mapWorkbench.gee.errorCallFailedNoDetails");
   }
   if (typeof err === "string") {
     const trimmed = err.trim();
     if (!trimmed || trimmed === "[object Object]") {
-      return "GEE 服务返回了非文本错误对象，请检查研究区范围与账号权限后重试。";
+      return translate(locale, "mapWorkbench.gee.errorNonTextObject");
     }
     if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
       try {
         const parsed = JSON.parse(trimmed);
-        return extractGeeErrorMessage(parsed, depth + 1);
+        return extractGeeErrorMessage(parsed, depth + 1, locale);
       } catch {
         // Keep raw string when not valid JSON
       }
@@ -94,7 +98,7 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
     if (msg && msg !== "[object Object]") {
       if (msg.startsWith("{") && msg.endsWith("}")) {
         try {
-          return extractGeeErrorMessage(JSON.parse(msg), depth + 1);
+          return extractGeeErrorMessage(JSON.parse(msg), depth + 1, locale);
         } catch {
           return msg;
         }
@@ -103,25 +107,37 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
     }
     const cause = (err as Error & { cause?: unknown }).cause;
     if (cause !== undefined) {
-      return extractGeeErrorMessage(cause, depth + 1);
+      return extractGeeErrorMessage(cause, depth + 1, locale);
     }
   }
   if (typeof err === "object") {
     const obj = err as Record<string, unknown>;
-    const candidateKeys = [
-      "message_zh",
-      "context",
-      "message",
-      "error",
-      "reason",
-      "detail",
-      "details",
-      "cause",
-    ];
+    const candidateKeys =
+      locale === "zh-CN"
+        ? [
+            "message_zh",
+            "context",
+            "message",
+            "error",
+            "reason",
+            "detail",
+            "details",
+            "cause",
+          ]
+        : [
+            "context",
+            "message",
+            "error",
+            "reason",
+            "detail",
+            "details",
+            "cause",
+            "message_zh",
+          ];
     for (const key of candidateKeys) {
       const val = obj[key];
       if (val !== undefined && val !== null) {
-        const extracted = extractGeeErrorMessage(val, depth + 1);
+        const extracted = extractGeeErrorMessage(val, depth + 1, locale);
         if (extracted && extracted !== "[object Object]") {
           const codeStr =
             typeof obj.code === "string" && obj.code.trim() ? obj.code.trim() : "";
@@ -133,7 +149,9 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
       }
     }
     if (typeof obj.code === "string" && obj.code.trim()) {
-      return `GEE 错误 (${obj.code.trim()})`;
+      return translate(locale, "mapWorkbench.gee.errorWithCode", {
+        code: obj.code.trim(),
+      });
     }
     try {
       const serialized = JSON.stringify(obj);
@@ -147,7 +165,7 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
   const coerced = String(err);
   return coerced && coerced !== "[object Object]"
     ? coerced
-    : "GEE 服务调用失败，请稍后重试。";
+    : translate(locale, "mapWorkbench.gee.errorCallFailed");
 }
 
 function isTooLargeGridError(err: unknown, messageText: string): boolean {
@@ -822,7 +840,7 @@ export function GeeWorkbenchPanel({
       });
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      setStatusNote({ ok: false, text: extractGeeErrorMessage(err) });
+      setStatusNote({ ok: false, text: extractGeeErrorMessage(err, 0, locale) });
     } finally {
       if (requestGenRef.current === gen) {
         setBusyMode(null);
@@ -974,7 +992,7 @@ export function GeeWorkbenchPanel({
       }
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      setStatusNote({ ok: false, text: extractGeeErrorMessage(err) });
+      setStatusNote({ ok: false, text: extractGeeErrorMessage(err, 0, locale) });
     } finally {
       if (requestGenRef.current === gen) {
         setBusyMode(null);
@@ -1033,7 +1051,7 @@ export function GeeWorkbenchPanel({
       });
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      const message = extractGeeErrorMessage(err);
+      const message = extractGeeErrorMessage(err, 0, locale);
       setStatusNote({ ok: false, text: message });
       if (isTooLargeGridError(err, message)) {
         const errObj =
@@ -1680,7 +1698,7 @@ export function GeeWorkbenchPanel({
               className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-[13px] font-semibold text-sp-text hover:bg-sp-hover cursor-pointer shrink-0 whitespace-nowrap"
             >
               <X className="h-3 w-3 shrink-0" />
-              <span>{locale === "en" ? "Cancel" : "中止"}</span>
+              <span>{t("mapWorkbench.gee.cancelActionBtn")}</span>
             </button>
           </div>
         )}

@@ -4591,8 +4591,8 @@ export function ManualConditionsPanel({
                               }
                               options={[
                                 { value: "ALL", label: T.bhoonidhiAll },
-                                { value: "ASCENDING", label: "Ascending" },
-                                { value: "DESCENDING", label: "Descending" },
+                                { value: "ASCENDING", label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending" },
+                                { value: "DESCENDING", label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending" },
                               ]}
                               aria-label={T.bhoonidhiOrbitLabel}
                             />
@@ -4756,8 +4756,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.operaRtcAll, val: "all" },
-                                  { label: "Ascending", val: "ascending" },
-                                  { label: "Descending", val: "descending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -4812,8 +4812,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.mpcS1RtcAll, val: "all" },
-                                  { label: "Ascending", val: "ascending" },
-                                  { label: "Descending", val: "descending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -5270,8 +5270,8 @@ export function ManualConditionsPanel({
                       <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                         {[
                           { label: t("mapWorkbench.conditions.all"), val: "all" },
-                          { label: "Ascending", val: "ascending" },
-                          { label: "Descending", val: "descending" },
+                          { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                          { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                         ].map((item) => (
                           <button
                             key={item.val}

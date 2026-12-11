@@ -101,6 +101,7 @@ export type CatalogWorkbenchDockProps = {
   onDownloadSelected: () => void;
   showDownloadSelected?: boolean;
   rowDownloadLabel?: string;
+  rowDownloadScope?: "full" | "single";
   acquisitionOptions?: ReactNode;
   onClosePreview: () => void;
   onCancelPreview: () => void;
@@ -137,6 +138,7 @@ function rowAction(
     | "onResumeProduct"
     | "onDownloadProduct"
     | "rowDownloadLabel"
+    | "rowDownloadScope"
   > & { t: ReturnType<typeof useI18n>["t"] },
 ) {
   const { t } = props;
@@ -211,7 +213,7 @@ function rowAction(
       disabled={props.downloadBusy || Boolean(props.rowDownloadDisabledReason)}
       title={
         props.rowDownloadDisabledReason ||
-        (props.rowDownloadLabel === "完整产品" || props.rowDownloadLabel === "Full product" || props.rowDownloadLabel === "完全製品"
+        (props.rowDownloadScope === "full"
           ? t("panels.catalogDock.downloadFullProductTitle")
           : t("panels.catalogDock.downloadOnlyProductTitle"))
       }
@@ -304,6 +306,7 @@ export function CatalogWorkbenchDock({
   onDownloadSelected,
   showDownloadSelected = true,
   rowDownloadLabel,
+  rowDownloadScope,
   acquisitionOptions = null,
   onPauseSelected,
   onResumeSelected,
@@ -857,6 +860,7 @@ export function CatalogWorkbenchDock({
                       onResumeProduct,
                       onDownloadProduct,
                       rowDownloadLabel: effectiveRowDownloadLabel,
+                      rowDownloadScope,
                       t,
                     })}
                   </div>

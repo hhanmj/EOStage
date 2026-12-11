@@ -195,13 +195,37 @@ export function localizeSkillDisciplineLabel(
   return labels[locale][discipline] ?? fallbackLabel;
 }
 
+const BUNDLED_PLUGIN_SKILL_IDS: Record<string, string> = {
+  "eostage-gee-plugin": "gee-assistant",
+  "eostage-gdal-stream-plugin": "plugin-skill-gdal-vsicurl-stream",
+  "eostage-open-geodata-plugin": "plugin-skill-open-geodata-fusion",
+  "eostage-mapgis-compat-plugin": "plugin-skill-mapgis-legacy-migration",
+};
+
+function localizeSharedComponentNote(note: string | undefined, locale: Exclude<Locale, "zh-CN">): string | undefined {
+  if (!note) return note;
+  const map: Record<Exclude<Locale, "zh-CN">, Record<string, string>> = {
+    en: {
+      "本地导入 SKILL.md 技能包": "Locally imported SKILL.md skill package",
+      "自定义技能包": "Custom skill package",
+    },
+    ja: {
+      "本地导入 SKILL.md 技能包": "ローカル導入 SKILL.md スキルパッケージ",
+      "自定义技能包": "カスタムスキルパッケージ",
+    },
+  };
+  return map[locale][note] ?? note;
+}
+
 export function localizeAgentSkillForDisplay(skill: AgentSkill, locale: Locale): AgentSkill {
   if (locale === "zh-CN") return skill;
   // Check bundled plugin skills first
   for (const [pluginId, suiteMap] of Object.entries(BUNDLED_PLUGIN_LOCALIZATION)) {
     const loc = suiteMap[locale];
     if (!loc?.skillName) continue;
+    const bundledSkillId = BUNDLED_PLUGIN_SKILL_IDS[pluginId];
     if (
+      (bundledSkillId && skill.id === bundledSkillId) ||
       skill.id === `plugin-skill-${pluginId}` ||
       skill.id.startsWith(`plugin-skill-${pluginId}-`) ||
       skill.name === loc.skillName
@@ -211,6 +235,7 @@ export function localizeAgentSkillForDisplay(skill: AgentSkill, locale: Locale):
         name: loc.skillName,
         description: loc.skillDescription ?? skill.description,
         overview: loc.skillDescription ?? skill.overview,
+        sharedComponentNote: localizeSharedComponentNote(skill.sharedComponentNote, locale),
         badge: (localizeSkillBadge(skill.badge, locale) ?? skill.badge) as AgentSkill["badge"],
         sourceLabel: localizeSkillSourceLabel(skill.sourceLabel, locale),
         disciplineLabel: localizeSkillDisciplineLabel(skill.discipline, skill.disciplineLabel, locale),
@@ -251,6 +276,7 @@ export function localizeAgentSkillForDisplay(skill: AgentSkill, locale: Locale):
     overview: hasCjkOverview ? localizedDesc : skill.overview,
     author: localizedAuthor,
     license: localizedLicense,
+    sharedComponentNote: localizeSharedComponentNote(skill.sharedComponentNote, locale),
     disciplineLabel: localizeSkillDisciplineLabel(skill.discipline, skill.disciplineLabel, locale),
     badge: (localizeSkillBadge(skill.badge, locale) ?? skill.badge) as AgentSkill["badge"],
     sourceLabel: localizeSkillSourceLabel(skill.sourceLabel, locale),
