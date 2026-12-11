@@ -1317,7 +1317,7 @@ export function DesktopActivityRail({
               aria-label={t("shell.nav.backToWorkspace")}
               title={t("shell.nav.backToWorkspace")}
               className={cn(
-                "relative z-10 flex sp-rail-row items-center text-[13px] font-medium text-[#18181b] transition-colors hover:bg-black/[0.06] cursor-pointer overflow-hidden whitespace-nowrap dark:text-[#f4f4f5] dark:hover:bg-white/[0.07]",
+                "relative z-10 flex sp-rail-row items-center text-[13px] font-medium text-sp-text transition-colors hover:bg-sp-hover cursor-pointer overflow-hidden whitespace-nowrap",
                 targetExpanded
                   ? "flex-1 gap-2.5 rounded-[9px] px-[8.5px]"
                   : "sp-rail-icon-btn justify-center rounded-[8px] px-0"
@@ -1345,7 +1345,7 @@ export function DesktopActivityRail({
               data-testid="rail-settings-spring-highlight"
               aria-hidden="true"
               className={cn(
-                "pointer-events-none absolute top-0 left-0 bg-black/[0.072] opacity-0 dark:bg-white/[0.09]",
+                "pointer-events-none absolute top-0 left-0 bg-sp-selected opacity-0",
                 targetExpanded ? "rounded-[9px]" : "rounded-[8px]"
               )}
             />
@@ -1359,7 +1359,7 @@ export function DesktopActivityRail({
                 )}
               >
                 {targetExpanded && (
-                  <div className="px-[8.5px] py-1 text-xs font-semibold text-[#71717a]">
+                  <div className="px-[8.5px] py-1 text-xs font-semibold text-sp-text-muted">
                     {t(group.labelKey)}
                   </div>
                 )}
@@ -1396,21 +1396,16 @@ export function DesktopActivityRail({
                           : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                         isActive
                           ? cn(
-                              "font-medium text-[#18181b] dark:text-white",
-                              !springSettingsReady && "bg-black/[0.072] dark:bg-white/[0.09]"
+                              "font-medium text-sp-text",
+                              !springSettingsReady && "bg-sp-selected"
                             )
                           : cn(
-                              targetExpanded
-                                ? "text-[#3f3f46] dark:text-[#a1a1aa]"
-                                : "text-[#52525b] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:text-white",
-                              !springSettingsReady &&
-                                (targetExpanded
-                                  ? "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]"
-                                  : "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]")
+                              "text-sp-text/90 hover:text-sp-text",
+                              !springSettingsReady && "hover:bg-sp-hover"
                             )
                       )}
                     >
-                      <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                      <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                       {targetExpanded && <span className="truncate whitespace-nowrap">{label}</span>}
                     </button>
                   );
@@ -1463,7 +1458,7 @@ export function DesktopActivityRail({
                 onClick={() => onOpenCommandPalette?.()}
                 title={t("shell.nav.commandPaletteTitle")}
                 aria-label={t("shell.nav.commandPaletteAria")}
-                className="flex sp-rail-header-icon-btn items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                className="flex sp-rail-header-icon-btn items-center justify-center rounded-[8px] text-sp-text/90 transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
               >
                 <Search className="sp-rail-icon h-[15px] w-[15px] stroke-[1.75]" />
               </button>
@@ -1477,8 +1472,8 @@ export function DesktopActivityRail({
                 title={t("shell.titlebar.notifications")}
                 aria-label={t("shell.titlebar.notifications")}
                 className={cn(
-                  "relative flex sp-rail-header-icon-btn items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
-                  inboxOpen && "bg-black/[0.072] text-[#18181b] dark:bg-white/[0.09] dark:text-white"
+                  "relative flex sp-rail-header-icon-btn items-center justify-center rounded-[8px] text-sp-text/90 transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer",
+                  inboxOpen && "bg-sp-selected text-sp-text"
                 )}
               >
                 <Inbox className="sp-rail-icon h-[15px] w-[15px] stroke-[1.75]" />
@@ -1506,7 +1501,7 @@ export function DesktopActivityRail({
               ref={navHighlightRef}
               data-testid="rail-spring-highlight"
               aria-hidden="true"
-              className="pointer-events-none absolute top-0 left-0 rounded-[9px] bg-black/[0.072] opacity-0 dark:bg-white/[0.09]"
+              className="pointer-events-none absolute top-0 left-0 rounded-[9px] bg-sp-selected opacity-0"
             />
 
             {/* + 新建会话 */}
@@ -1532,11 +1527,11 @@ export function DesktopActivityRail({
                 className={cn(
                   "relative z-10 flex sp-rail-row items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
                   isExpandedView ? "w-full gap-2.5 rounded-[9px] px-[8.5px]" : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
-                  "text-[#3f3f46] dark:text-[#a1a1aa]",
-                  !springNavReady && (isExpandedView ? "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]" : "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]")
+                  "text-sp-text/90 hover:text-sp-text",
+                  !springNavReady && "hover:bg-sp-hover"
                 )}
               >
-                <Plus className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.75] text-[#52525b] dark:text-[#a1a1aa]" />
+                <Plus className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.75]" />
                 {isExpandedView && (
                   <span data-rail-fade="" className="truncate">
                     {t("shell.titlebar.newChat")}
@@ -1588,19 +1583,19 @@ export function DesktopActivityRail({
                           : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                         isActive
                           ? cn(
-                              "font-medium text-[#18181b] dark:text-white",
-                              !springNavReady && "bg-black/[0.072] dark:bg-white/[0.09]"
+                              "font-medium text-sp-text",
+                              !springNavReady && "bg-sp-selected"
                             )
                           : cn(
-                              "text-[#3f3f46] dark:text-[#a1a1aa]",
-                              !springNavReady && (isExpandedView ? "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]" : "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]")
+                              "text-sp-text/90 hover:text-sp-text",
+                              !springNavReady && "hover:bg-sp-hover"
                             )
                       )}
                     >
                       {isDownloads ? (
                         <>
                           <span className="flex items-center gap-2.5 truncate">
-                            <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                            <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                             {isExpandedView && (
                               <span data-rail-fade="" className="truncate">
                                 {expandedText}
@@ -1623,7 +1618,7 @@ export function DesktopActivityRail({
                         </>
                       ) : (
                         <>
-                          <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                          <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                           {isExpandedView && (
                             <span data-rail-fade="" className="truncate">
                               {expandedText}
@@ -1674,17 +1669,17 @@ export function DesktopActivityRail({
                               : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                             dataCatalogOpen
                               ? cn(
-                                  "font-medium text-[#18181b] dark:text-white",
-                                  !springNavReady && "bg-black/[0.072] dark:bg-white/[0.09]"
+                                  "font-medium text-sp-text",
+                                  !springNavReady && "bg-sp-selected"
                                 )
                               : cn(
-                                  "text-[#3f3f46] dark:text-[#a1a1aa]",
-                                  !springNavReady && (isExpandedView ? "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]" : "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]")
+                                  "text-sp-text/90 hover:text-sp-text",
+                                  !springNavReady && "hover:bg-sp-hover"
                                 )
                           )}
                         >
                           <span className="flex min-w-0 items-center gap-2.5 truncate">
-                            <Layers className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                            <Layers className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                             {isExpandedView && (
                               <span data-rail-fade="" className="truncate">
                                 {t("shell.titlebar.dataCatalog")}
@@ -1729,16 +1724,16 @@ export function DesktopActivityRail({
                               : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                             !dataCatalogOpen && activeRoute === "history"
                               ? cn(
-                                  "font-medium text-[#18181b] dark:text-white",
-                                  !springNavReady && "bg-black/[0.072] dark:bg-white/[0.09]"
+                                  "font-medium text-sp-text",
+                                  !springNavReady && "bg-sp-selected"
                                 )
                               : cn(
-                                  "text-[#3f3f46] dark:text-[#a1a1aa]",
-                                  !springNavReady && (isExpandedView ? "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]" : "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]")
+                                  "text-sp-text/90 hover:text-sp-text",
+                                  !springNavReady && "hover:bg-sp-hover"
                                 )
                           )}
                         >
-                          <BookOpen className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                          <BookOpen className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                           {isExpandedView && (
                             <span data-rail-fade="" className="truncate">
                               {t("shell.nav.allChats")}
@@ -1936,7 +1931,7 @@ export function DesktopActivityRail({
                 aria-label={t("shell.accountRail.shortcutsAndHelpAria")}
                 title={t("shell.accountRail.aboutEostageTitle")}
                 className={cn(
-                  "flex items-center justify-center rounded-[8px] text-[#71717a] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
+                  "flex items-center justify-center rounded-[8px] text-sp-text/90 transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer",
                   isExpandedView ? "sp-rail-header-icon-btn" : "sp-rail-icon-btn"
                 )}
               >
@@ -1950,7 +1945,7 @@ export function DesktopActivityRail({
               onClick={handleOpenSettings}
               aria-label={t("shell.nav.settings")}
               title={t("shell.nav.settings")}
-              className="flex sp-rail-icon-btn items-center justify-center rounded-[8px] text-[#71717a] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white"
+              className="flex sp-rail-icon-btn items-center justify-center rounded-[8px] text-sp-text/90 transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
             >
               <Settings className="sp-rail-icon h-[15px] w-[15px] stroke-[1.6]" />
             </button>
