@@ -1663,16 +1663,16 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
                 "title_zh": {"type": "string", "minLength": 1, "maxLength": 120,
                     "description": "可选总标题（多题模式建议填写）"},
                 "question_zh": {"type": "string", "minLength": 1, "maxLength": 240,
-                    "description": "【单题模式必填】澄清问题正文；严禁与 questions 同时传入"},
+                    "description": "【单题模式必填】澄清问题正文；与 questions 同时传入时会被忽略（以 questions 为准）"},
                 "multi_select": {"type": "boolean",
-                    "description": "【单题模式可选】是否允许复选；严禁与 questions 同时传入"},
+                    "description": "【单题模式可选】是否允许复选；与 questions 同时传入时会被忽略"},
                 "allow_custom": {"type": "boolean",
                     "description": "是否提供「其他/补充说明」自由输入，默认 true"},
                 "options": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
-                    "description": "【单题模式必填】候选项列表；严禁与 questions 同时传入",
+                    "description": "【单题模式必填】候选项列表；与 questions 同时传入时会被忽略",
                     "items": {
                         "type": "object",
                         "required": ["label_zh", "value"],
@@ -1688,7 +1688,7 @@ pub(crate) fn input_schema(tool_id: &str) -> Value {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 4,
-                    "description": "【多题模式必填】结构化多题列表（1到4题）；传入此字段时不得同时传入单题字段 question_zh/options/multi_select",
+                    "description": "【多题模式必填】结构化多题列表（1到4题）；传入此字段时以它为准，同时传入的单题字段 question_zh/options/multi_select 会被忽略",
                     "items": {
                         "type": "object",
                         "required": ["id", "question_zh", "options"],
@@ -2509,6 +2509,9 @@ impl ToolDenial {
             }
             ("service_invalid_input", "create_task") => {
                 "batch_id、revision 与 item_ids 用 batch_page 读到的批次与产品。".into()
+            }
+            ("service_invalid_input", "admin_boundary_search") => {
+                "不知道编码时省略 provider_object_id，只传 query 或 province；不要把 ?、全部、unknown 这类占位值当编码传入，也不要猜测编码。".into()
             }
             ("service_invalid_input", _) => "核对编号与参数后再试一次。".into(),
             ("account_required", _) => {
@@ -3499,16 +3502,27 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
         let msg = safe
             .get("message_zh")
             .or_else(|| safe.get("message"))
-            .or_else(|| safe.get("detail"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|m| !m.is_empty() && *m != "[local]");
-        let combined = match (reason, msg) {
+        // Keep the concrete sanitized `detail` (the specific conflict,
+        // e.g. which fields clash) so failed rows explain why; the generic
+        // message_zh alone hides the real cause from the UI and the model.
+        let detail = safe
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(|d| d.chars().take(160).collect::<String>());
+        let mut combined = match (reason, msg) {
             (Some(r), Some(m)) => format!("{r}：{m}"),
             (None, Some(m)) => m.to_owned(),
             (Some(r), None) => format!("执行未通过：{r}"),
             (None, None) => "工具调用未成功".to_owned(),
         };
+        if let Some(d) = detail {
+            combined = format!("{combined}（{d}）");
+        }
         let clean = clip_summary_text(&history::outbound_text(&combined), 420);
         return (!clean.is_empty()).then_some(clean);
     }
@@ -5664,10 +5678,11 @@ fn validate_question_card_args(
         .iter()
         .any(|k| map.get(*k).is_some_and(|v| !v.is_null()));
     if has_questions && has_single_fields {
-        return Err(
-            "single-question fields (question_zh, options, multi_select) and multi-question field (questions) are mutually exclusive"
-                .into(),
-        );
+        // Responses strict normalization can force the model to fill every
+        // top-level field, so legacy single-question fields may arrive next to
+        // `questions`. Prefer `questions` (the canonical multi-question form,
+        // where a single question is a length-1 array) and ignore the legacy
+        // single-question fields instead of deadlocking on exclusivity.
     }
     if has_questions {
         let Some(raw_questions) = map.get("questions").and_then(Value::as_array) else {
@@ -6297,6 +6312,13 @@ where
 
     fn accepts_unoffered_calls(&self) -> bool {
         !self.casual_fast_path
+    }
+
+    /// Pure read-only tools with a same-run result cache: a first consecutive
+    /// repeat is served from `read_call_cache` with guidance instead of ending
+    /// the turn (see `AgentLoop::run`).
+    fn is_cacheable_read_tool(&self, tool_id: &str) -> bool {
+        is_cacheable_read_tool(tool_id)
     }
 
     fn take_pending_vision_messages(&self) -> Vec<Message> {

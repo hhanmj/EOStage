@@ -1,4 +1,9 @@
-use std::{future::Future, pin::Pin};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
+    sync::Arc,
+};
 
 use insar_agent_model::{
     agent::{AgentLoop, Checkpoint, Dispatcher, Model, StructuredAnswer},
@@ -228,6 +233,113 @@ impl Model for SameCall {
     ) -> Option<Result<Value, ModelError>> {
         None
     }
+}
+
+#[tokio::test]
+async fn first_consecutive_repeat_of_cacheable_read_tool_is_served_with_guidance() {
+    // A cacheable pure read tool may repeat once: the dispatcher answers
+    // (from read_call_cache in production) and the model gets guidance to
+    // advance; the next consecutive repeat still hard-stops the turn.
+    let calls = Arc::new(AtomicUsize::new(0));
+    struct ReadDispatcher(Arc<AtomicUsize>);
+    impl Dispatcher for ReadDispatcher {
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({"batch": "fixture"})) })
+        }
+        fn is_cacheable_read_tool(&self, tool_id: &str) -> bool {
+            tool_id == "read_catalog"
+        }
+    }
+    let tools = [ToolDescription {
+        name: "read_catalog".into(),
+        description: "read only".into(),
+        parameters: json!({"type":"object"}),
+    }];
+    let agent = AgentLoop { max_steps: 5 };
+    let error = agent
+        .run(
+            &SameCall("read_catalog"),
+            &ReadDispatcher(Arc::clone(&calls)),
+            &tools,
+            Checkpoint::new(vec![Message {
+                role: "user".into(),
+                content: "DEM".into(),
+            }]),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RepeatedCall);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the first repeat must reach the dispatcher instead of aborting"
+    );
+    let checkpoint = error.checkpoint.expect("checkpoint attached");
+    let tool_texts: Vec<String> = checkpoint
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.clone())
+        .collect();
+    assert!(
+        tool_texts
+            .iter()
+            .any(|c| c.contains("guidance_zh") && c.contains("该只读查询本轮已返回")),
+        "the repeated read result must carry the guidance note: {tool_texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn first_consecutive_repeat_of_write_tool_still_hard_stops() {
+    // Write / side-effect tools keep the immediate RepeatedCall stop on the
+    // very first repeat (propose_plan included, since it is never cacheable).
+    let calls = Arc::new(AtomicUsize::new(0));
+    struct WriteDispatcher(Arc<AtomicUsize>);
+    impl Dispatcher for WriteDispatcher {
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn is_cacheable_read_tool(&self, _tool_id: &str) -> bool {
+            false
+        }
+    }
+    let tools = [ToolDescription {
+        name: "write_stuff".into(),
+        description: "writes".into(),
+        parameters: json!({"type":"object"}),
+    }];
+    let error = AgentLoop { max_steps: 5 }
+        .run(
+            &SameCall("write_stuff"),
+            &WriteDispatcher(Arc::clone(&calls)),
+            &tools,
+            Checkpoint::new(vec![Message {
+                role: "user".into(),
+                content: "DEM".into(),
+            }]),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::RepeatedCall);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the repeat must not execute"
+    );
 }
 
 #[tokio::test]

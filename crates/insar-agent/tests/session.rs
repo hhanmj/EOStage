@@ -13676,6 +13676,103 @@ fn question_card_multi_question_and_custom_text_sanitizes_paths_and_resumes_same
 }
 
 #[test]
+fn mixed_single_and_multi_question_fields_prefer_questions_and_summary_keeps_detail() {
+    // Responses strict filling can force every top-level field on the model,
+    // so legacy single-question fields may arrive next to `questions`.
+    // `questions` must win, produce a valid card, and a later malformed call
+    // must keep its concrete detail in the failed-row UI summary.
+    let f = fixture("question-mixed-prefer", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "q-mixed",
+            "ask_user_question",
+            json!({
+                "title_zh": "混合字段测试",
+                "question_zh": "单题正文",
+                "multi_select": true,
+                "allow_custom": true,
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": [{
+                    "id": "q1",
+                    "question_zh": "多题之一",
+                    "options": [{"label_zh": "B", "value": "b"}]
+                }]
+            }),
+        ),
+        tool_turn(
+            "q-bad",
+            "ask_user_question",
+            json!({
+                "question_zh": "单题正文",
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": "bad"
+            }),
+        ),
+        raw_turn("已按多题卡确认，继续下一步。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "帮我确认筛选细节", SendContext::default())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_card = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "mixed question card not emitted");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let qid = q_card.payload["question_id"].as_str().unwrap().to_owned();
+    let questions = q_card.payload["questions"].as_array().unwrap().clone();
+    assert_eq!(questions.len(), 1, "questions must win over single fields");
+    assert_eq!(questions[0]["question_zh"], "多题之一");
+    assert_eq!(q_card.payload["title_zh"], "混合字段测试");
+
+    let res = f
+        .host
+        .question_answer(
+            &qid,
+            json!([{"question_id": "q1", "values": ["b"], "labels_zh": ["B"]}]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(res["status"], "answered");
+
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
+
+    // The failed malformed call must surface its concrete detail in the
+    // tool_round output summary instead of only the generic message.
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let failed_summary = page
+        .events
+        .iter()
+        .filter(|e| e.kind == "tool_round" && e.payload["tool_id"] == json!("ask_user_question"))
+        .map(|e| {
+            e.payload["output_summary"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .find(|s| s.contains("questions must be an array of 1 to 4 items"))
+        .expect("failed question call must keep its detail in output_summary");
+    assert!(
+        failed_summary.contains("查询条件格式不对"),
+        "generic message must stay alongside the detail: {failed_summary}"
+    );
+    assert!(
+        !failed_summary.contains("mutually exclusive"),
+        "the exclusivity deadlock must be gone: {failed_summary}"
+    );
+}
+
+#[test]
 fn parked_question_card_is_superseded_without_error_by_new_turn_and_aoi_change() {
     let f = fixture("question-superseded", vec![]);
     f.replay.turns.lock().unwrap().extend([
@@ -16188,7 +16285,8 @@ fn large_image_attachments_persist_on_disk_for_preview_enforce_security_and_clea
 
 #[test]
 fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases() {
-    // 1) ask_user_question rejects mixed single-question and multi-question fields;
+    // 1) ask_user_question prefers `questions` when single-question fields
+    //    also arrive (Responses strict filling), rejects malformed questions;
     //    goal_manifest separates candidates_ready / task_created / delivered phases;
     //    multi-step plan failure after step 0 reports partial_failure=true and completed_step_count=1.
     let f = fixture("harness-contracts-1", vec![]);
@@ -16249,21 +16347,8 @@ fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases(
         .expect("set auto approve");
 
     f.replay.turns.lock().unwrap().extend([
-        // Mixed single + multi question fields must fail validation cleanly
-        tool_turn(
-            "q-mixed",
-            "ask_user_question",
-            json!({
-                "question_zh": "单题正文",
-                "options": [{"label_zh": "A", "value": "a"}],
-                "questions": [{
-                    "id": "q1",
-                    "question_zh": "多题之一",
-                    "options": [{"label_zh": "B", "value": "b"}]
-                }]
-            }),
-        ),
-        // Mixed non-array questions + single-question field must also be rejected
+        // Mixed non-array questions + single-question field must be rejected
+        // (the valid mixed case now prefers `questions`; see the dedicated test)
         tool_turn(
             "q-mixed-badtype",
             "ask_user_question",
@@ -16375,8 +16460,10 @@ fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases(
         .collect();
 
     assert!(
-        tool_msgs.iter().any(|m| m.contains("mutually exclusive")),
-        "mixed question_zh + questions must be rejected: {tool_msgs:?}"
+        tool_msgs
+            .iter()
+            .any(|m| m.contains("questions must be an array of 1 to 4 items")),
+        "non-array questions must still be rejected: {tool_msgs:?}"
     );
     assert!(
         tool_msgs.iter().any(|m| {

@@ -1043,6 +1043,26 @@ pub(crate) fn normalize_agent_s1_capabilities(capabilities: &mut Value) {
     }
 }
 
+/// Obvious "unknown / not provided" placeholder values (trimmed,
+/// case-insensitive) that strict tool-schema filling can push into optional
+/// identity and region fields. They are treated as not provided instead of
+/// being forwarded to provider code validation (`validated_datav_adcode`),
+/// which would reject them as invalid codes.
+fn is_unknown_placeholder(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "?" | "？" | "unknown" | "none" | "null" | "all" | "全部"
+    )
+}
+
+fn placeholder_to_empty(value: String) -> String {
+    if is_unknown_placeholder(&value) {
+        String::new()
+    } else {
+        value
+    }
+}
+
 pub(crate) fn append_agent_optical_capabilities(capabilities: &mut Value) {
     let Ok(catalog) = insar_core::SearchFilterSchemaCatalog::embedded_ref() else {
         return;
@@ -1570,7 +1590,7 @@ impl UnifiedApplication for AgentApplication {
             .get("provider_object_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_unknown_placeholder(value))
             .map(str::to_owned);
         let provider_search_filter = provider_object_filter
             .as_deref()
@@ -1578,8 +1598,8 @@ impl UnifiedApplication for AgentApplication {
         let request = AdminBoundarySearchRequest {
             query: str_field("query"),
             province: str_field("province"),
-            city: str_field("city"),
-            district: str_field("district"),
+            city: placeholder_to_empty(str_field("city")),
+            district: placeholder_to_empty(str_field("district")),
             provider_object_id: provider_search_filter,
             // Always ask for the bounded maximum so `selection_required`
             // reflects real ambiguity even when the caller asks for one row.

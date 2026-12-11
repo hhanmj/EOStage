@@ -264,6 +264,50 @@ fn boundary_limit_one_still_reports_ambiguity_and_exact_filter_is_enforced() {
 }
 
 #[test]
+fn placeholder_identity_and_region_values_are_normalized_to_not_provided() {
+    // Strict tool-schema filling can push obvious "unknown" placeholders
+    // (? / unknown / none / null / all / 全部) into optional identity and
+    // region fields; they must be treated as not provided, not forwarded
+    // to provider code validation as if they were real codes.
+    let (service, _store, searches, _resolves) = fixture();
+    let mut port = HostPort::new(AgentApplication(Arc::new(service)));
+
+    let placeholders = json!({
+        "query": "Springfield",
+        "city": "全部",
+        "district": "全部",
+        "provider_object_id": "?"
+    });
+    let result = read(&mut port, "application_admin_boundary_search", placeholders);
+    assert_eq!(searches.load(Ordering::SeqCst), 1);
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["matched_count"], 2);
+    assert_eq!(result["selection_required"], true);
+
+    // Case-insensitive ASCII placeholders behave the same.
+    let upper = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({
+            "query": "Springfield",
+            "city": "ALL",
+            "provider_object_id": "Unknown"
+        }),
+    );
+    assert_eq!(upper["count"], 2);
+    assert_eq!(upper["matched_count"], 2);
+
+    // A genuine code is still enforced as an exact filter (not dropped).
+    let exact = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({"query": "Springfield", "provider_object_id": "relation:1"}),
+    );
+    assert_eq!(exact["count"], 1);
+    assert_eq!(exact["selection_required"], false);
+}
+
+#[test]
 fn ambiguous_free_text_cannot_bind_but_an_exact_candidate_can() {
     let (service, _store, searches, resolves) = fixture();
     let mut port = HostPort::new(AgentApplication(Arc::new(service)));
