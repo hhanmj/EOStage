@@ -1,5 +1,6 @@
 import * as React from "react";
 import { cva, type VariantProps } from "class-variance-authority";
+import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
@@ -26,17 +27,88 @@ const buttonVariants = cva(
   },
 );
 
+export interface StableButtonLabelProps {
+  active: boolean;
+  activeLabel: React.ReactNode;
+  idleLabel: React.ReactNode;
+  className?: string;
+}
+
+/**
+ * 单格 inline-grid 标签叠层：同时渲染候选状态文本，保持按钮宽度稳定不跳动。
+ */
+export function StableButtonLabel({
+  active,
+  activeLabel,
+  idleLabel,
+  className,
+}: StableButtonLabelProps) {
+  return (
+    <span className={cn("inline-grid items-center justify-items-center", className)}>
+      <span
+        aria-hidden={active ? undefined : true}
+        className={cn("[grid-area:1/1] whitespace-nowrap", !active && "invisible select-none")}
+      >
+        {activeLabel}
+      </span>
+      <span
+        aria-hidden={active ? true : undefined}
+        className={cn("[grid-area:1/1] whitespace-nowrap", active && "invisible select-none")}
+      >
+        {idleLabel}
+      </span>
+    </span>
+  );
+}
+
 export interface ButtonProps
   extends React.ButtonHTMLAttributes<HTMLButtonElement>,
-    VariantProps<typeof buttonVariants> {}
+    VariantProps<typeof buttonVariants> {
+  loading?: boolean;
+  loadingLabel?: React.ReactNode;
+}
 
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant, size, ...props }, ref) => (
+  ({ className, variant, size, loading, loadingLabel, disabled, children, ...props }, ref) => (
     <button
       ref={ref}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
-    />
+    >
+      {loading !== undefined ? (
+        <span className="inline-grid items-center justify-items-center">
+          <span
+            aria-hidden={loading || undefined}
+            className={cn(
+              "[grid-area:1/1] inline-flex items-center justify-center gap-2",
+              loading && "invisible select-none",
+            )}
+          >
+            {children}
+          </span>
+          {loadingLabel !== undefined ? (
+            <span
+              aria-hidden={!loading || undefined}
+              className={cn(
+                "[grid-area:1/1] inline-flex items-center justify-center gap-1.5",
+                !loading && "invisible select-none",
+              )}
+            >
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              <span>{loadingLabel}</span>
+            </span>
+          ) : loading ? (
+            <span className="[grid-area:1/1] inline-flex items-center justify-center">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            </span>
+          ) : null}
+        </span>
+      ) : (
+        children
+      )}
+    </button>
   ),
 );
 Button.displayName = "Button";

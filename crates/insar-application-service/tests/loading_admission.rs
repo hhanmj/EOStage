@@ -143,7 +143,7 @@ fn publish_loading(database: &PathBuf, request_id: &str, batch_id: &str, arrived
             .unwrap();
     }
     store
-        .publish_search_batch_staging_progressive(request_id, Some(900))
+        .publish_search_batch_staging_progressive(request_id, Some(900), false)
         .unwrap();
 }
 

@@ -2622,8 +2622,8 @@ export function PluginsAndSkillsPage({
       className="flex flex-1 min-w-0 h-full flex-col overflow-hidden bg-sp-surface"
     >
       {/* 顶部标题与自解释能力页签：工作区聚焦「分析技能」与「扩展与工具连接」，运行组件与系统工具已归位至「设置 → 运行环境与工具」 */}
-      <header className="shrink-0 border-b border-sp-line bg-sp-canvas px-6 sm:px-7 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+      <header className="shrink-0 border-b border-sp-line bg-sp-canvas px-7 py-3.5">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0">
             <h1 className="text-[18px] font-bold text-sp-text tracking-[-0.015em] leading-tight whitespace-nowrap">
               {isSettingsSurface
@@ -2644,7 +2644,12 @@ export function PluginsAndSkillsPage({
                   className="eo-segmented-pill gap-1.5 px-3 text-[12px] whitespace-nowrap cursor-pointer"
                 >
                   <Puzzle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("shell.pluginsPage.unifiedModulesAndSkillsTab")}</span>
+                  <span
+                    className="eo-bold-reserve"
+                    data-label={t("shell.pluginsPage.unifiedModulesAndSkillsTab")}
+                  >
+                    <span>{t("shell.pluginsPage.unifiedModulesAndSkillsTab")}</span>
+                  </span>
                   <span className="text-xs text-sp-text-muted font-normal tabular-nums">
                     {skills.length + visiblePluginTotal}
                   </span>
@@ -2659,7 +2664,12 @@ export function PluginsAndSkillsPage({
                   className="eo-segmented-pill gap-1.5 px-3 text-[12px] whitespace-nowrap cursor-pointer"
                 >
                   <Cable className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("shell.pluginsPage.mcpExternalSubtab")}</span>
+                  <span
+                    className="eo-bold-reserve"
+                    data-label={t("shell.pluginsPage.mcpExternalSubtab")}
+                  >
+                    <span>{t("shell.pluginsPage.mcpExternalSubtab")}</span>
+                  </span>
                   <span className="text-xs text-sp-text-muted font-normal tabular-nums">
                     {customConnectors.length}
                   </span>
@@ -2683,7 +2693,7 @@ export function PluginsAndSkillsPage({
       {/* 主工作区 */}
       <main
         ref={mainRef}
-        className="flex-1 overflow-y-auto px-7 py-5 min-h-0 bg-sp-surface"
+        className="flex-1 overflow-y-auto px-7 py-6 min-h-0 bg-sp-surface"
       >
         {/* ==================================================== */}
         {/* 页签 ① 技能 (Skills) */}
@@ -2691,7 +2701,7 @@ export function PluginsAndSkillsPage({
         {activeTab === "skills" && (
           <div
             data-testid="skills-panel"
-            className="max-w-7xl flex flex-col lg:grid lg:grid-cols-[216px_minmax(0,1fr)] gap-5 items-start"
+            className="max-w-7xl mx-auto flex flex-col lg:grid lg:grid-cols-[216px_minmax(0,1fr)] gap-6 items-start"
           >
             {/* 左侧能力分类侧栏（含实时计数） */}
             <aside
@@ -4131,7 +4141,7 @@ export function PluginsAndSkillsPage({
         {/* 页签 ② 连接器与外部工具 (Connectors)                   */}
         {/* ==================================================== */}
         {activeTab === "tools" && (
-          <div data-testid="tools-panel" className="max-w-6xl space-y-6">
+          <div data-testid="tools-panel" className="max-w-7xl mx-auto space-y-6">
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
                 <div>

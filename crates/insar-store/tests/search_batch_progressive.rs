@@ -144,7 +144,7 @@ fn publish_loading(store: &mut TaskStore, request_id: &str, batch_id: &str, arri
     append(store, request_id, &candidates(0, arrived));
     assert_eq!(
         store
-            .publish_search_batch_staging_progressive(request_id, None)
+            .publish_search_batch_staging_progressive(request_id, None, false)
             .unwrap(),
         batch_id
     );
@@ -274,12 +274,22 @@ fn cancelled_finalize_keeps_rows_marks_incomplete_and_is_idempotent() {
         .unwrap();
     let kept = partial_search_stats(260, Some(900), "TYPED_CATALOG");
     assert!(store
-        .finalize_search_batch_staging("request", kept.clone(), SearchBatchProgressState::Cancelled)
+        .finalize_search_batch_staging(
+            "request",
+            kept.clone(),
+            SearchBatchProgressState::Cancelled,
+            true,
+        )
         .unwrap());
     // A racing second finalize (search thread after the cancel command) is
     // a no-op, not an error and not a second seal.
     assert!(!store
-        .finalize_search_batch_staging("request", kept.clone(), SearchBatchProgressState::Failed)
+        .finalize_search_batch_staging(
+            "request",
+            kept.clone(),
+            SearchBatchProgressState::Failed,
+            true
+        )
         .unwrap());
 
     let snapshot = store
@@ -313,10 +323,16 @@ fn early_finalize_rejects_complete_or_a_claim_of_completeness() {
             "request",
             partial_search_stats(260, None, "TYPED_CATALOG"),
             SearchBatchProgressState::Complete,
+            true,
         )
         .is_err());
     assert!(store
-        .finalize_search_batch_staging("request", stats(260), SearchBatchProgressState::Failed)
+        .finalize_search_batch_staging(
+            "request",
+            stats(260),
+            SearchBatchProgressState::Failed,
+            true
+        )
         .is_err());
     assert_eq!(
         store
@@ -337,6 +353,7 @@ fn failed_finalize_keeps_rows() {
             "request",
             partial_search_stats(250, None, "TYPED_CATALOG"),
             SearchBatchProgressState::Failed,
+            true,
         )
         .unwrap();
     let snapshot = store
@@ -400,7 +417,7 @@ fn publication_needs_one_full_page_and_is_unique() {
     begin(&mut store, "request", "batch-small");
     append(&mut store, "request", &candidates(0, PAGE as usize - 1));
     assert!(store
-        .publish_search_batch_staging_progressive("request", None)
+        .publish_search_batch_staging_progressive("request", None, false)
         .is_err());
     assert!(matches!(
         store
@@ -414,11 +431,11 @@ fn publication_needs_one_full_page_and_is_unique() {
         &candidates(PAGE as usize - 1, PAGE as usize),
     );
     store
-        .publish_search_batch_staging_progressive("request", Some(7))
+        .publish_search_batch_staging_progressive("request", Some(7), false)
         .unwrap();
     assert!(matches!(
         store
-            .publish_search_batch_staging_progressive("request", None)
+            .publish_search_batch_staging_progressive("request", None, false)
             .unwrap_err(),
         StoreError::AlreadyExists
     ));

@@ -5979,13 +5979,71 @@ function mockAsfPlan(): Json {
   };
 }
 
+export interface DemExportOptions {
+  convertToWgs84Ellipsoid?: boolean;
+  exportSarscape?: boolean;
+}
+
+function resolveDemExportFlags(
+  options?: DemExportOptions,
+  legacyConvert = true,
+): { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean } {
+  if (
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean")
+  ) {
+    return {
+      convertToWgs84Ellipsoid: Boolean(options.convertToWgs84Ellipsoid),
+      exportSarscape: Boolean(options.exportSarscape),
+    };
+  }
+  return {
+    convertToWgs84Ellipsoid: Boolean(legacyConvert),
+    exportSarscape: Boolean(legacyConvert),
+  };
+}
+
+function buildPlannedDemOutputs(
+  rawPath: string,
+  outputRoot: string,
+  stem: string,
+  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+): Array<{ role: string; path: string }> {
+  const outputs: Array<{ role: string; path: string }> = [
+    { role: "raw_dem", path: rawPath },
+  ];
+  if (options.convertToWgs84Ellipsoid) {
+    outputs.push({
+      role: "ellipsoid_dem",
+      path: joinDemPath(outputRoot, `${stem}_ellipsoid.tif`),
+    });
+  }
+  if (options.exportSarscape) {
+    outputs.push(
+      { role: "sarscape_dem", path: joinDemPath(outputRoot, `${stem}_dem`) },
+      { role: "sarscape_hdr", path: joinDemPath(outputRoot, `${stem}_dem.hdr`) },
+      { role: "sarscape_sml", path: joinDemPath(outputRoot, `${stem}_dem.sml`) },
+    );
+  }
+  return outputs;
+}
+
 function mockDemPlan(
   dataset: string,
   bbox: Bbox = mock.region?.bbox ?? MOCK_BBOX,
   safe = mock.region?.safe_name ?? "standalone_dem",
   root = mock.workspace?.root ?? "C:\\InSAR",
+  options?: DemExportOptions,
 ): Json {
   const b = bbox;
+  const flags = resolveDemExportFlags(options, true);
+  const sourceDatum = mockSourceDatum(dataset);
+  const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : sourceDatum;
+  const stem = demSourceStem(dataset);
+  const rawDemPath = `${root}\\${stem}.tif`;
+  const ellipsoidDemPath = flags.convertToWgs84Ellipsoid ? `${root}\\${stem}_ellipsoid.tif` : "";
+  const sarscapeDemPath = flags.exportSarscape ? `${root}\\${stem}_dem` : "";
   return {
     dataset,
     provider: "OPENTOPOGRAPHY",
@@ -5997,11 +6055,14 @@ function mockDemPlan(
     },
     processing_bbox: b,
     buffer_degrees: 0.05,
-    source_vertical_datum: mockSourceDatum(dataset),
-    target_vertical_datum: "WGS84_ELLIPSOID",
-    raw_dem_path: `${root}\\${demSourceStem(dataset)}.tif`,
-    ellipsoid_dem_path: `${root}\\${demSourceStem(dataset)}_ellipsoid.tif`,
-    sarscape_ready_dem_path: `${root}\\${demSourceStem(dataset)}_dem`,
+    source_vertical_datum: sourceDatum,
+    target_vertical_datum: targetDatum,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
+    planned_outputs: buildPlannedDemOutputs(rawDemPath, root, stem, flags),
+    raw_dem_path: rawDemPath,
+    ellipsoid_dem_path: ellipsoidDemPath,
+    sarscape_ready_dem_path: sarscapeDemPath,
   };
 }
 
@@ -7071,6 +7132,7 @@ async function planFormalDemTask(
   dataset: string,
   requestedBbox?: Bbox,
   requestedProvider = "auto",
+  options?: DemExportOptions,
 ): Promise<PlanReportResult> {
   const context = await getContext();
   if (!context.ok) return context;
@@ -7093,6 +7155,7 @@ async function planFormalDemTask(
   if (!identity) {
     return { ok: false, error: "该 DEM 数据集未在 ResourceRegistry 中登记正式任务路由", code: "RESOURCE_REGISTRY_UNAVAILABLE" };
   }
+  const flags = resolveDemExportFlags(options, true);
   const taskId = stableUiNodeId("dem-plan", `${context.region.region_id}-${dataset}`);
   const plan = await planApplicationDemTask({
     request_id: `dem-plan-${taskId}`,
@@ -7105,6 +7168,8 @@ async function planFormalDemTask(
     operation: "prepare_sarscape",
     input_path: joinDemPath(root, `${demSourceStem(dataset)}.tif`),
     output_root: root,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
     created_at: new Date().toISOString(),
   });
   if (!plan.ok) return plan;
@@ -7123,10 +7188,18 @@ async function planFormalDemTask(
       source_vertical_datum: plan.plan.source_vertical_datum ?? null,
       target_vertical_datum: plan.plan.target_vertical_datum ?? null,
       output_mode: plan.plan.output_mode ?? null,
+      convert_to_wgs84_ellipsoid: plan.plan.convert_to_wgs84_ellipsoid ?? flags.convertToWgs84Ellipsoid,
+      export_sarscape: plan.plan.export_sarscape ?? flags.exportSarscape,
+      planned_outputs: plan.plan.planned_outputs ?? buildPlannedDemOutputs(plan.plan.input_path, plan.plan.output_root, demSourceStem(dataset), flags),
       operation: plan.plan.operation,
       created_at: plan.plan.created_at,
       raw_dem_path: plan.plan.input_path,
-      sarscape_ready_dem_path: joinDemPath(plan.plan.output_root, `${demSourceStem(dataset)}_dem`),
+      ellipsoid_dem_path: (plan.plan.convert_to_wgs84_ellipsoid ?? flags.convertToWgs84Ellipsoid)
+        ? joinDemPath(plan.plan.output_root, `${demSourceStem(dataset)}_ellipsoid.tif`)
+        : "",
+      sarscape_ready_dem_path: (plan.plan.export_sarscape ?? flags.exportSarscape)
+        ? joinDemPath(plan.plan.output_root, `${demSourceStem(dataset)}_dem`)
+        : "",
     },
     report: {
       source: "ApplicationService.ResourceRegistry.runtime_projection",
@@ -7140,14 +7213,19 @@ export async function planDemDownload(
   outputDir = "",
   dataset = "COP30",
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<PlanReportResult> {
-  if (isTauriDesktopHost()) return planFormalDemTask(outputDir, dataset, undefined, provider);
+  if (isTauriDesktopHost()) return planFormalDemTask(outputDir, dataset, undefined, provider, options);
   if (hasBridge()) return api().plan_dem_download(outputDir, dataset);
   if (!mock.region?.has_aoi) {
     return { ok: false, error: "请先在『区域 AOI』设置处理范围（bbox）", code: "AOI001" };
   }
   mockDataset = dataset;
-  return { ok: true, plan: mockDemPlan(dataset), report: mockReport() };
+  return {
+    ok: true,
+    plan: mockDemPlan(dataset, mock.region?.bbox ?? MOCK_BBOX, mock.region?.safe_name ?? "standalone_dem", mock.workspace?.root ?? "C:\\InSAR", options),
+    report: mockReport(),
+  };
 }
 
 export async function planDemDownloadBbox(
@@ -7158,6 +7236,7 @@ export async function planDemDownloadBbox(
   outputDir = "",
   dataset = "COP30",
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<PlanReportResult> {
   if (isTauriDesktopHost()) {
     if (!(west < east) || !(south < north)) {
@@ -7176,6 +7255,7 @@ export async function planDemDownloadBbox(
       identity.provider,
       "auto",
       bbox,
+      options,
     );
     if (!planned.ok) return planned;
     return {
@@ -7198,7 +7278,7 @@ export async function planDemDownloadBbox(
   const bbox: Bbox = { west, east, south, north, crs: "EPSG:4326" };
   return {
     ok: true,
-    plan: mockDemPlan(dataset, bbox, "standalone_dem", outputDir || mock.workspace?.root || "C:\\InSAR"),
+    plan: mockDemPlan(dataset, bbox, "standalone_dem", outputDir || mock.workspace?.root || "C:\\InSAR", options),
     report: mockReport(),
   };
 }
@@ -7496,6 +7576,7 @@ async function startTauriDemForCurrentAoi(
   convert: boolean,
   provider: string,
   expectedBbox?: Bbox,
+  options?: DemExportOptions,
 ): Promise<DemTaskCommandResult> {
   const context = await getContext();
   if (!context.ok) return context;
@@ -7520,6 +7601,19 @@ async function startTauriDemForCurrentAoi(
       code: "RESOURCE_REGISTRY_UNAVAILABLE",
     };
   }
+  const hasExplicitFlags =
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean");
+  const flags = hasExplicitFlags
+    ? {
+        convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
+        exportSarscape: Boolean(options?.exportSarscape),
+      }
+    : {
+        convertToWgs84Ellipsoid: Boolean(convert),
+        exportSarscape: Boolean(convert),
+      };
   const root = standaloneDemOutputRoot(outputDir);
   const taskId = stableUiNodeId(
     "dem-task-standalone",
@@ -7534,7 +7628,9 @@ async function startTauriDemForCurrentAoi(
     aoi_geojson: (recordValue(aoi.geometry) ?? {}) as Record<string, unknown>,
     aoi_name: aoi.display_name.trim(),
     output_root: root,
-    convert,
+    convert: flags.convertToWgs84Ellipsoid || flags.exportSarscape,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
     // This is per-task window concurrency. Whole DEM tasks are admitted by the
     // native scheduler from its persisted limit, never by this request field.
     concurrency: 1,
@@ -7548,21 +7644,36 @@ export async function startDemDownload(
   keySource = "auto",
   convert = true,
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<DemTaskCommandResult> {
   if (isTauriDesktopHost()) {
-    return startTauriDemForCurrentAoi(outputDir, dataset, convert, provider);
+    return startTauriDemForCurrentAoi(outputDir, dataset, convert, provider, undefined, options);
   }
+  const hasExplicitFlags =
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean");
+  const flags = hasExplicitFlags
+    ? {
+        convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
+        exportSarscape: Boolean(options?.exportSarscape),
+      }
+    : {
+        convertToWgs84Ellipsoid: Boolean(convert),
+        exportSarscape: Boolean(convert),
+      };
+  const effectiveConvert = flags.convertToWgs84Ellipsoid || flags.exportSarscape;
   if (hasBridge()) {
     const method = api().start_dem_download;
     return typeof method === "function"
       ? validateDemTaskCommandResult(
-          await method(outputDir, dataset, keySource, convert, provider),
+          await method(outputDir, dataset, keySource, effectiveConvert, provider),
           "start_dem_download",
         )
       : demProtocolError("start_dem_download");
   }
   if (!demDevelopmentMockEnabled()) return demProtocolError("start_dem_download");
-  return startMockDemDownload(outputDir, dataset, keySource, convert, undefined, provider);
+  return startMockDemDownload(outputDir, dataset, keySource, effectiveConvert, undefined, provider);
 }
 
 export async function startDemDownloadBbox(
@@ -7575,21 +7686,43 @@ export async function startDemDownloadBbox(
   keySource = "auto",
   convert = true,
   provider = "auto",
+  options?: DemExportOptions,
 ): Promise<DemTaskCommandResult> {
   if (isTauriDesktopHost()) {
-    return startTauriDemForCurrentAoi(outputDir, dataset, convert, provider, {
-      west,
-      east,
-      south,
-      north,
-      crs: "EPSG:4326",
-    });
+    return startTauriDemForCurrentAoi(
+      outputDir,
+      dataset,
+      convert,
+      provider,
+      {
+        west,
+        east,
+        south,
+        north,
+        crs: "EPSG:4326",
+      },
+      options,
+    );
   }
+  const hasExplicitFlags =
+    options &&
+    (typeof options.convertToWgs84Ellipsoid === "boolean" ||
+      typeof options.exportSarscape === "boolean");
+  const flags = hasExplicitFlags
+    ? {
+        convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
+        exportSarscape: Boolean(options?.exportSarscape),
+      }
+    : {
+        convertToWgs84Ellipsoid: Boolean(convert),
+        exportSarscape: Boolean(convert),
+      };
+  const effectiveConvert = flags.convertToWgs84Ellipsoid || flags.exportSarscape;
   if (hasBridge()) {
     const method = api().start_dem_download_bbox;
     return typeof method === "function"
       ? validateDemTaskCommandResult(
-          await method(west, east, south, north, outputDir, dataset, keySource, convert, provider),
+          await method(west, east, south, north, outputDir, dataset, keySource, effectiveConvert, provider),
           "start_dem_download_bbox",
         )
       : demProtocolError("start_dem_download_bbox");
@@ -7602,7 +7735,7 @@ export async function startDemDownloadBbox(
     outputDir,
     dataset,
     keySource,
-    convert,
+    effectiveConvert,
     {
       west,
       east,
@@ -8554,12 +8687,14 @@ async function planStandaloneDemConversion(
   provider: string,
   sourceVerticalDatum: string,
   bbox?: Bbox,
+  options?: DemExportOptions,
 ): Promise<ConvertResult> {
   if (!inputPath.trim()) return { ok: false, error: "请选择本地 DEM 文件", code: "DEM004" };
   const identity = formalDemIdentity(dataset, provider);
   if (!identity) {
     return { ok: false, error: "该 DEM 数据集未在 ResourceRegistry 中登记正式任务路由", code: "RESOURCE_REGISTRY_UNAVAILABLE" };
   }
+  const flags = resolveDemExportFlags(options, true);
   const root = standaloneDemOutputRoot(outputDir);
   const source = standaloneDemSourceDatum(inputPath, dataset, sourceVerticalDatum);
   if (source === "UNKNOWN") {
@@ -8569,8 +8704,9 @@ async function planStandaloneDemConversion(
       code: "DEM_SOURCE_DATUM_REQUIRED",
     };
   }
+  const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : source;
   const response = await runApplicationStandaloneDem({
-    request_id: stableUiNodeId("standalone-dem-plan", `${dataset}-${inputPath}`),
+    request_id: stableUiNodeId("standalone-dem-plan", `${dataset}-${inputPath}-${flags.convertToWgs84Ellipsoid ? "wgs84" : "raw"}-${flags.exportSarscape ? "sar" : "nosar"}`),
     dataset: identity.dataset,
     provider: identity.provider,
     operation: "prepare_sarscape",
@@ -8578,8 +8714,10 @@ async function planStandaloneDemConversion(
     output_root: root,
     bbox: bbox ? [bbox.west, bbox.south, bbox.east, bbox.north] : null,
     source_vertical_datum: source,
-    target_vertical_datum: "WGS84_ELLIPSOID",
-    output_mode: "sarscape",
+    target_vertical_datum: targetDatum,
+    output_mode: flags.exportSarscape ? "sarscape" : "ellipsoid",
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
   });
   if ("ok" in response && response.ok === false) return applicationError(response);
   const envelope = recordValue(response);
@@ -8588,32 +8726,38 @@ async function planStandaloneDemConversion(
     return standaloneDemError(response, "Native DEM 计划失败");
   }
   const stem = standaloneDemStem(inputPath, dataset);
-  const requires = source !== "WGS84_ELLIPSOID";
+  const requires = flags.convertToWgs84Ellipsoid && source !== "WGS84_ELLIPSOID";
   const geoid = requires ? (source === "EGM2008" ? "EGM2008" : "EGM96") : null;
+  const backendPlan = recordValue(operationResult.plan) ?? {};
   const plan = {
     dataset: identity.dataset,
     provider: identity.provider,
     raw_dem_path: inputPath,
     source_vertical_datum: source,
-    target_vertical_datum: "WGS84_ELLIPSOID",
+    target_vertical_datum: targetDatum,
+    convert_to_wgs84_ellipsoid: flags.convertToWgs84Ellipsoid,
+    export_sarscape: flags.exportSarscape,
+    planned_outputs: buildPlannedDemOutputs(inputPath, root, stem, flags),
     requires_conversion: requires,
     requires_geoid: requires,
-    ellipsoid_dem_path: joinDemPath(root, `${stem}_ellipsoid.tif`),
-    sarscape_ready_dem_path: joinDemPath(root, `${stem}_dem`),
+    ellipsoid_dem_path: flags.convertToWgs84Ellipsoid ? joinDemPath(root, `${stem}_ellipsoid.tif`) : "",
+    sarscape_ready_dem_path: flags.exportSarscape ? joinDemPath(root, `${stem}_dem`) : "",
     bbox: bbox ?? null,
-    ...(recordValue(operationResult.plan) ?? {}),
+    ...backendPlan,
   };
-  const steps = requires
-    ? [
-        {
+  const steps = [
+    ...(requires
+      ? [{
           step_type: "VERTICAL_DATUM_CONVERSION",
           description: `${source} → WGS84_ELLIPSOID（geoid: ${geoid}）`,
           requires_geoid: true,
           geoid_model: geoid,
-        },
-        { step_type: "COPY_TO_SARSCAPE_READY", description: "导出 SARscape ENVI _dem + .hdr + .sml" },
-      ]
-    : [{ step_type: "COPY_TO_SARSCAPE_READY", description: "导出 SARscape ENVI _dem + .hdr + .sml" }];
+        }]
+      : []),
+    ...(flags.exportSarscape
+      ? [{ step_type: "COPY_TO_SARSCAPE_READY", description: "导出 SARscape ENVI _dem + .hdr + .sml" }]
+      : []),
+  ];
   return {
     ok: true,
     dataset: identity.dataset,
@@ -8621,11 +8765,13 @@ async function planStandaloneDemConversion(
       requires_conversion: requires,
       requires_geoid: requires,
       source,
-      target: "WGS84_ELLIPSOID",
+      target: targetDatum,
       geoid_model: geoid,
       message: requires
         ? `检测到高程基准为 ${source}，将转换为 WGS84_ELLIPSOID，采用产品内置 ${geoid}。`
-        : "该 DEM 已按 WGS84 椭球高处理，将导出 SARscape ENVI _dem + .hdr + .sml。",
+        : flags.exportSarscape
+          ? `保留源高程基准 ${source}，并导出 SARscape ENVI _dem + .hdr + .sml。`
+          : `保留源高程基准 ${source}，仅保存原始 GeoTIFF。`,
     },
     plan: { ...plan, steps },
     report: {
@@ -8672,6 +8818,8 @@ async function runStandaloneDemConversion(
     source_vertical_datum: source,
     target_vertical_datum: "WGS84_ELLIPSOID",
     output_mode: outputMode,
+    convert_to_wgs84_ellipsoid: true,
+    export_sarscape: outputMode === "sarscape",
   });
   if ("ok" in response && response.ok === false) return applicationError(response);
   const envelope = recordValue(response);

@@ -507,8 +507,10 @@ export const agent: Messages["agent"] = {
     dismissWorkbenchHandoff: "ワークベンチ検索の引用を削除",
     viewWorkbenchHandoffOnMap: "取り込んだワークベンチ検索結果を Agent 地図で表示",
     pullWorkbenchResults: "ワークベンチ検索を引用",
+    cancelWorkbenchResults: "ワークベンチ検索の引用を解除",
     pullWorkbenchResultsTooltip: "ワークベンチから取り込み：{name} · {count} シーン",
     pullWorkbenchResultsTooltipSelected: "ワークベンチから取り込み：{name} · {count} シーン（{selected} 件選択）",
+    cancelWorkbenchResultsTooltip: "ワークベンチ検索を引用中（{name} · {count} シーン）— 再クリックで解除",
     handoffAttachmentLimitError: "添付ファイルとワークベンチ検索引用の合計が上限（{max} 件）を超えています。送信前に添付を 1 件削除するか引用を閉じてください。",
   },
   conversation: {

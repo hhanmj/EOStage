@@ -1043,6 +1043,35 @@ pub(crate) fn normalize_agent_s1_capabilities(capabilities: &mut Value) {
     }
 }
 
+/// Obvious "unknown / not provided" placeholder values (trimmed,
+/// case-insensitive) that strict tool-schema filling can push into optional
+/// identity and region fields. They are treated as not provided instead of
+/// being forwarded to provider code validation (`validated_datav_adcode`),
+/// which would reject them as invalid codes. `country_code` is the one
+/// exception: a two-letter code such as Namibia's "NA" is a real ISO
+/// alpha-2 value and is preserved (see `is_plausible_country_code`).
+fn is_unknown_placeholder(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "?" | "？" | "unknown" | "none" | "null" | "all" | "n/a" | "na" | "全部" | "不限" | "无"
+    )
+}
+
+fn placeholder_to_empty(value: String) -> String {
+    if is_unknown_placeholder(&value) {
+        String::new()
+    } else {
+        value
+    }
+}
+
+/// A trimmed two-letter ASCII value is a plausible ISO 3166-1 alpha-2 country
+/// code (e.g. "NA" for Namibia) and must never be stripped as an unknown
+/// placeholder, unlike longer or non-ASCII placeholder words.
+fn is_plausible_country_code(value: &str) -> bool {
+    value.len() == 2 && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 pub(crate) fn append_agent_optical_capabilities(capabilities: &mut Value) {
     let Ok(catalog) = insar_core::SearchFilterSchemaCatalog::embedded_ref() else {
         return;
@@ -1253,7 +1282,13 @@ impl UnifiedApplication for AgentApplication {
             "request_id": request_id,
         }))
         .map_err(|_| ErrorClass::InvalidParameters)?;
-        let started = self.0.search_start(request).map_err(service_error)?;
+        // Agent search-state isolation: the frozen batch and its batch_id
+        // belong to the Agent session workspace (and downloads), while Manual
+        // Map Workbench's shared `source_views` rows stay untouched.
+        let started = self
+            .0
+            .search_start_isolated(request)
+            .map_err(service_error)?;
         if !started.terminal {
             return self.application_search_progress(&started.request_id);
         }
@@ -1548,37 +1583,54 @@ impl UnifiedApplication for AgentApplication {
             .and_then(Value::as_u64)
             .map(|n| (n as usize).clamp(1, 20))
             .unwrap_or(8);
+        // "NA" is Namibia's ISO alpha-2 code, not an unknown placeholder:
+        // only strip values that are placeholders and not a plausible
+        // two-letter country code.
         let country_filter = input
             .get("country_code")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| {
+                !value.is_empty()
+                    && (!is_unknown_placeholder(value) || is_plausible_country_code(value))
+            })
             .map(|value| value.to_ascii_uppercase());
         let level_filter = input
             .get("level")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_unknown_placeholder(value))
             .map(str::to_owned);
         let provider_object_filter = input
             .get("provider_object_id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !is_unknown_placeholder(value))
             .map(str::to_owned);
         let provider_search_filter = provider_object_filter
             .as_deref()
             .and_then(Self::normalize_provider_object_identity);
         let request = AdminBoundarySearchRequest {
-            query: str_field("query"),
-            province: str_field("province"),
-            city: str_field("city"),
-            district: str_field("district"),
+            query: placeholder_to_empty(str_field("query")),
+            province: placeholder_to_empty(str_field("province")),
+            city: placeholder_to_empty(str_field("city")),
+            district: placeholder_to_empty(str_field("district")),
             provider_object_id: provider_search_filter,
             // Always ask for the bounded maximum so `selection_required`
             // reflects real ambiguity even when the caller asks for one row.
             limit: Some(20),
         };
+        // Placeholder-only input must not silently resolve to a whole-China
+        // default search; it is a concrete invalid-parameters request that
+        // the host maps to a targeted service_invalid_input hint.
+        if request.query.is_empty()
+            && request.province.is_empty()
+            && request.city.is_empty()
+            && request.district.is_empty()
+            && provider_object_filter.is_none()
+        {
+            return Err(ErrorClass::InvalidParameters);
+        }
         let response = self
             .0
             .admin_boundary_search(&request)

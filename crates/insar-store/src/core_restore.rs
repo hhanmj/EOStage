@@ -1374,6 +1374,13 @@ impl TaskStore {
             .iter()
             .map(|value| (value.item_id.as_str(), value))
             .collect();
+        // DEM download truth: every file the completed DEM item actually wrote
+        // (raw GeoTIFF, ellipsoid GeoTIFF and/or SARscape `_dem` + `.hdr` + `.sml`),
+        // projected into the item metadata the Download Center detail view reads.
+        let dem_deliverables_by_item = crate::dem_deliverables::load_task_dem_deliverables(
+            &self.connection,
+            &request.task_id,
+        )?;
         let total_count = u64::try_from(task.runtime.selected_item_ids.len())
             .map_err(|_| StoreError::invalid("task item count exceeds platform range"))?;
         let offset = request
@@ -1415,10 +1422,20 @@ impl TaskStore {
             } else {
                 public_download_failure(result)
             };
+            let frozen_total = frozen_item_total_bytes(item);
+            let mut displayed_item = (*item).clone();
+            if let Some(deliverables) = dem_deliverables_by_item.get(item_id.as_str()) {
+                if !deliverables.is_empty() {
+                    displayed_item.metadata.insert(
+                        "dem_deliverables".to_owned(),
+                        serde_json::to_value(deliverables).expect("DEM deliverables serialize"),
+                    );
+                }
+            }
             let page_item = StoreTaskPageItem {
                 ordinal: u64::try_from(ordinal)
                     .map_err(|_| StoreError::invalid("task item ordinal exceeds platform range"))?,
-                item: (*item).clone(),
+                item: displayed_item,
                 checked: task
                     .runtime
                     .checked_item_ids
@@ -1451,8 +1468,8 @@ impl TaskStore {
                             .then_some(value.bytes_written)
                         })
                     })
-                    .or_else(|| frozen_item_total_bytes(item)),
-                source_total_bytes: frozen_item_total_bytes(item),
+                    .or(frozen_total),
+                source_total_bytes: frozen_total,
                 local_reuse: self
                     .task_item_local_reuse(&request.task_id, item_id)?
                     .as_ref()

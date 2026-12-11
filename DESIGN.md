@@ -40,12 +40,12 @@ The Agent shell (`DesktopWorkbench` root, class `.sp-modern`) redefines these in
 | `--text-sm` / `--text-sm--line-height` | 14px / 22px | Card body and primary controls |
 | `--text-base` / `--text-base--line-height` | 15px / 26px | Conversation body (with `leading-[1.75]`) |
 | `--text-lg`, `--text-xl` | 17px, 20px | Panel and page titles |
-| `--sp-canvas`, `--sp-surface`, `--sp-card` | light `#f3f3f2` / `#ffffff` / `#f6f6f5`; dark `#0e0e0e` / `#171717` / `#1f1f1f` | Neutral shell canvas (sidebar, title bar), main panel, soft card fill |
-| `--sp-line`, `--sp-divider` | light 8% / 6% black; dark 9% / 7% white | Separation is by soft fills and spacing first; lines are secondary |
-| `--sp-hover`, `--sp-selected` | light 4% / 6% black; dark 5% / 8% white | Row hover and current item |
-| `--sp-text`, `--sp-text-secondary`, `--sp-text-muted` | light `#0a0a0a` / `#525252` / `#737373`; dark `#fafafa` / `#a3a3a3` / `#8f8f8f` | Neutral text hierarchy |
-| `--sp-accent`, `--sp-accent-strong` | light `#2563eb` / `#1d4ed8`; dark `#60a5fa` / `#93c5fd` | Links, focus, in-progress state (≥ 5:1 on the surface) |
-| `--sp-accent-fill` | light `#18181b`, dark `#f4f4f5` | Primary carbon-black button fill in light (`#ffffff` ink) / high-contrast fill in dark (`#09090b` ink); blue is not used for primary buttons |
+| `--sp-canvas`, `--sp-surface`, `--sp-card`, `--sp-elevated` | light `#ffffff` / `#ffffff` / `#f9f9f9` / `#ffffff`; dark `#181818` / `#232323` / `#232323` / `#363636` | Crisp shell canvas, main surface, soft card/sidebar fill, elevated popover |
+| `--sp-line`, `--sp-divider` | light 8% / 6% black; dark 8% / 6% white | Translucent hairline borders and dividers; shadowed cards pair with subtle ring borders |
+| `--sp-hover`, `--sp-selected` | light 4.5% black / `#efefef`; dark 6% white / `#353535` | Row hover and current item |
+| `--sp-text`, `--sp-text-secondary`, `--sp-text-muted` | light `#0d0d0d` / `#424242` / `#6e6e6e`; dark `#ffffff` / `#dedede` / `#959595` | High-contrast neutral text hierarchy |
+| `--sp-accent`, `--sp-accent-strong` | light `#2563eb` / `#0d0d0d`; dark `#60a5fa` / `#f4f4f5` | Links, focus, in-progress state (≥ 5:1 on the surface) |
+| `--sp-accent-fill` | light `#0d0d0d`, dark `#f4f4f5` | Primary carbon-black button fill in light (`#ffffff` ink) / high-contrast fill in dark (`#09090b` ink); blue is not used for primary buttons |
 | `--sp-token-skill-bg`, `--sp-token-skill-border`, `--sp-token-skill-ink` | light `#f5f3ff` / `22%` violet / `#6d28d9`; dark `14%` `#8b5cf6` / `30%` `#a78bfa` / `#ddd6fe` | Violet semantic entity chip for `skill` commands & selected composer workflows |
 | `--sp-token-dataset-bg`, `--sp-token-dataset-border`, `--sp-token-dataset-ink` | light `#eef4ff` / `22%` cobalt / `#1e40af`; dark `14%` `#60a5fa` / `28%` `#60a5fa` / `#bfdbfe` | Mineral cobalt entity chip for `@dataset` sensor & catalog references (≥ 5.5:1 contrast) |
 | `--sp-token-aoi-bg`, `--sp-token-aoi-border`, `--sp-token-aoi-ink` | light `#f0fdfa` / `24%` teal / `#0f766e`; dark `13%` `#2dd4bf` / `28%` `#2dd4bf` / `#99f6e4` | Cartographic mineral-teal entity chip for `#AOI` geographic regions, kept visually distinct from `--sp-success-*` operational status badges |

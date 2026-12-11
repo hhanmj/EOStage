@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
 import { formatByteSize } from "@/lib/formatByteSize";
 import { preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
@@ -236,6 +237,8 @@ export interface DownloadDestinationConfirmationProps {
     includeOrbit: boolean;
     includeGacos: boolean;
     includeDem: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     outputDir: string;
   }) => Promise<void>;
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
@@ -289,6 +292,7 @@ export function DownloadDestinationConfirmation({
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
+  const showPrecheckLoading = useDelayedFlag(Boolean(precheckLoading), 300);
 
   const completeExisting: ExistingDownloadFileState[] = useMemo(() => {
     if (precheckResult) {
@@ -335,6 +339,12 @@ export function DownloadDestinationConfirmation({
   );
   const [sarIncludeDem, setSarIncludeDem] = useState(
     draft.acquisition.frozenParameters?.request_dem === true,
+  );
+  const [demConvertToWgs84, setDemConvertToWgs84] = useState(
+    draft.acquisition.frozenParameters?.dem_convert_to_wgs84_ellipsoid !== false,
+  );
+  const [demExportSarscape, setDemExportSarscape] = useState(
+    draft.acquisition.frozenParameters?.dem_export_sarscape !== false,
   );
   const [liveNisarPreflightStatus, setLiveNisarPreflightStatus] = useState<{
     checked: boolean;
@@ -533,28 +543,28 @@ export function DownloadDestinationConfirmation({
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
       } else {
         await onConfirm(submitting.confirmedDraft);
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
-          if (includeOrbit || includeGacos || sarIncludeDem) {
-            await onConfirmSarCompanions({
-              includeOrbit,
-              includeGacos,
-              includeDem: sarIncludeDem,
-              outputDir: submitting.confirmedDraft.outputRoot,
-            });
-          }
+          await onConfirmSarCompanions({
+            includeOrbit,
+            includeGacos,
+            includeDem: sarIncludeDem,
+            demConvertToWgs84Ellipsoid: demConvertToWgs84,
+            demExportSarscape,
+            outputDir: submitting.confirmedDraft.outputRoot,
+          });
         }
       }
       dispatch({ type: "submission_succeeded" });
@@ -619,7 +629,7 @@ export function DownloadDestinationConfirmation({
           </p>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto sp-scroll-gutter px-5 py-4">
           <div className="grid gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface-muted/60 px-3.5 py-2.5 text-xs sm:grid-cols-2">
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.product")}</span>{summary.label}</div>
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.content")}</span>{t("panels.downloadDestination.productCount", { products: draft.selectedProductCount })}</div>
@@ -745,7 +755,7 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
-        {precheckLoading && (
+        <CollapsiblePanel open={showPrecheckLoading} duration="fast">
           <div
             data-testid="download-precheck-loading"
             className="mt-4 flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 px-3 py-2 text-xs text-sp-text-secondary"
@@ -753,9 +763,9 @@ export function DownloadDestinationConfirmation({
             <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
             <span>{t("panels.downloadDestination.precheckScanning")}</span>
           </div>
-        )}
+        </CollapsiblePanel>
 
-        {completeExisting.length > 0 && (
+        <CollapsiblePanel open={completeExisting.length > 0} duration="fast">
           <div
             data-testid="download-duplicate-policy"
             className="mt-4 space-y-2.5 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
@@ -809,9 +819,9 @@ export function DownloadDestinationConfirmation({
               </label>
             </div>
           </div>
-        )}
+        </CollapsiblePanel>
 
-        {corruptedOrIncomplete.length > 0 && (
+        <CollapsiblePanel open={corruptedOrIncomplete.length > 0} duration="fast">
           <div
             data-testid="download-corrupted-precheck"
             className="mt-3 space-y-2 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
@@ -845,7 +855,7 @@ export function DownloadDestinationConfirmation({
               ))}
             </div>
           </div>
-        )}
+        </CollapsiblePanel>
 
         {useUnifiedNisarSheet && (
           <div className="mt-4 space-y-3 border-t border-sp-line pt-3.5">
@@ -1027,9 +1037,11 @@ export function DownloadDestinationConfirmation({
         {onConfirmSarCompanions && showSentinel1Companions && (
           <div
             data-testid="confirm-sar-companion-section"
-            className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3"
+            className="mt-3 space-y-2 text-sm border-t border-sp-line pt-3"
           >
-            <div className="text-xs font-semibold text-sp-text">Sentinel-1 伴随辅助数据</div>
+            <div className="text-xs font-semibold text-sp-text">
+              {t("panels.downloadDestination.companionSectionTitle")}
+            </div>
             <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
               <Checkbox
                 data-testid="confirm-checkbox-dem"
@@ -1037,8 +1049,37 @@ export function DownloadDestinationConfirmation({
                 disabled={busy}
                 onChange={(event) => setSarIncludeDem(event.target.checked)}
               />
-              <span>30m 参考 DEM</span>
+              <span className="text-sp-text">{t("panels.downloadDestination.companionDemOption")}</span>
             </label>
+            {sarIncludeDem && (
+              <div
+                data-testid="confirm-dem-subtoggles"
+                className="ml-6 flex flex-col gap-1 border-l border-sp-line pl-3 text-xs"
+              >
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
+                    data-testid="confirm-checkbox-dem-wgs84"
+                    checked={demConvertToWgs84}
+                    disabled={busy}
+                    onChange={(event) => setDemConvertToWgs84(event.target.checked)}
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemWgs84")}
+                  </span>
+                </label>
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
+                    data-testid="confirm-checkbox-dem-sarscape"
+                    checked={demExportSarscape}
+                    disabled={busy}
+                    onChange={(event) => setDemExportSarscape(event.target.checked)}
+                  />
+                  <span className="text-sp-text-secondary">
+                    {t("panels.downloadDestination.companionDemSarscape")}
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
         )}
 

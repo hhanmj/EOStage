@@ -31,6 +31,7 @@ import { mappedSourceName } from "../../shell/api/sourceDisplayName";
 import { formatByteSize } from "@/lib/formatByteSize";
 import { MAP_ASC_COLOR, MAP_DESC_COLOR } from "../WorkbenchMap";
 import { useI18n } from "@/i18n";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   isSentinel1OrbitApplicable,
   getPreciseOrbitPreference,
@@ -488,13 +489,11 @@ export function AgentConfirmCard({
             <dt className="text-sp-text-muted whitespace-nowrap">NISAR 裁剪</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1">
               <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   data-testid="agent-confirm-nisar-subset"
                   checked={includeNisarSubset}
                   disabled={proj.state !== "pending" || isAuto}
                   onChange={(e) => setIncludeNisarSubset(e.target.checked)}
-                  className="rounded border-sp-line"
                 />
                 <span>按 AOI 范围裁剪 (HDF5 HTTP Range)</span>
               </label>
@@ -568,13 +567,11 @@ export function AgentConfirmCard({
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.preciseOrbit")}</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1">
               <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   aria-label={t("agent.confirm.preciseOrbitOption")}
                   checked={includePreciseOrbit}
                   disabled={proj.state !== "pending" || isAuto}
                   onChange={(e) => handlePreciseOrbitToggle(e.target.checked)}
-                  className="rounded border-sp-line"
                 />
                 <span>{t("agent.confirm.companionOrbit")}</span>
               </label>

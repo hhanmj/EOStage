@@ -270,7 +270,11 @@ export function taskDataTypeKey(
     return dataset;
   }
 
-  if (providerLower.includes("compat.dem")) {
+  if (
+    task.category === "dem_convert" ||
+    providerLower.includes("compat.dem") ||
+    providerLower.startsWith("dem.")
+  ) {
     return "DEM 高程";
   }
   if (providerLower.includes("compat.sar")) {
@@ -449,15 +453,16 @@ export function normalizeTaskDisplayName(
     | {
         name?: string | null;
         dataset?: string | null;
+        category?: string | null;
       }
     | null
     | undefined
 ): string {
   const rawName = (task?.name || "").trim();
-  if (!rawName) {
-    const fallbackDs = (task?.dataset || "").trim();
-    const mappedFallback = CANONICAL_TASK_DISPLAY_NAME_MAP[fallbackDs.toUpperCase()];
-    return mappedFallback || fallbackDs || "未命名任务";
+  const fallbackDs = (task?.dataset || "").trim();
+  const mappedFallback = CANONICAL_TASK_DISPLAY_NAME_MAP[fallbackDs.toUpperCase()];
+  if (!rawName || (task?.category === "dem_convert" && rawName === "SAR 影像")) {
+    return mappedFallback || fallbackDs || (task?.category === "dem_convert" ? "DEM 高程" : "未命名任务");
   }
   const direct = CANONICAL_TASK_DISPLAY_NAME_MAP[rawName.toUpperCase()];
   if (direct) return direct;

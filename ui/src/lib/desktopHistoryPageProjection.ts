@@ -68,6 +68,15 @@ export function mapCoreTaskSummaryToStoreTaskSummary(
     failure: null,
     pause_reason: null,
     output_root: task.output_root,
+    operation: task.operation
+      ? {
+          ...task.operation,
+          source_provider: task.operation.source_provider ?? null,
+          input_path: task.operation.input_path ?? null,
+          source_vertical_datum: task.operation.source_vertical_datum ?? null,
+          convert: task.operation.convert ?? null,
+        }
+      : null,
     source_task_id: task.source_task_id ?? null,
     auxiliary_kind: task.auxiliary_kind ?? null,
   };

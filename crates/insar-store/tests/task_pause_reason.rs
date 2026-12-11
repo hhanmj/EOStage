@@ -392,7 +392,7 @@ fn pause_reasons_coexist_with_the_schema_34_upgrade() {
     let database = TempDatabase::new("schema-34");
     {
         let mut store = TaskStore::open(&database.0).expect("open store");
-        assert_eq!(store.health().unwrap().schema_version, 43);
+        assert_eq!(store.health().unwrap().schema_version, 44);
         seed_task(&mut store, "before");
         seed_task(&mut store, "after");
         let pause = command(
@@ -409,7 +409,7 @@ fn pause_reasons_coexist_with_the_schema_34_upgrade() {
         .expect("rewind to schema 33");
 
     let mut store = TaskStore::open_existing(&database.0).expect("upgrade to schema 37");
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     let pause = command(
         &store,
         "after",

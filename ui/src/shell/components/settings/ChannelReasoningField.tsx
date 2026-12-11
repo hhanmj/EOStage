@@ -72,7 +72,9 @@ export function ChannelReasoningField({
             isOff ? "eo-segmented-pill-active" : "text-sp-text-secondary hover:text-sp-text"
           )}
         >
-          {t("settings.channels.off")}
+          <span className="eo-bold-reserve" data-label={t("settings.channels.off")}>
+            <span>{t("settings.channels.off")}</span>
+          </span>
         </button>
         <button
           type="button"
@@ -88,7 +90,9 @@ export function ChannelReasoningField({
             isDefault ? "eo-segmented-pill-active" : "text-sp-text-secondary hover:text-sp-text"
           )}
         >
-          {t("settings.channels.default")}
+          <span className="eo-bold-reserve" data-label={t("settings.channels.default")}>
+            <span>{t("settings.channels.default")}</span>
+          </span>
         </button>
       </div>
     </div>

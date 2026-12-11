@@ -170,6 +170,25 @@ impl DemOperationPort for RecordingDemPort {
         {
             return Ok(json!({}));
         }
+        if operation == "dem_finalize_windows" {
+            // Answer like the native runtime: the merged raster exists at the
+            // planned merged path (write it so deliverable recording can
+            // stat the real file).
+            let merged = payload
+                .get("merged_input_path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("merged.tif")
+                .to_owned();
+            if let Some(parent) = std::path::Path::new(&merged).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&merged, b"merged-dem-bytes");
+            return Ok(json!({
+                "ok": true,
+                "operation": "dem_finalize_windows",
+                "merged_input_path": merged,
+            }));
+        }
         Ok(json!({"ok": true, "bytes_written": 4096}))
     }
 }
@@ -255,6 +274,8 @@ fn request(
         convert: false,
         concurrency: 2,
         created_at: "2026-08-19T00:00:00Z".to_owned(),
+        convert_to_wgs84_ellipsoid: None,
+        export_sarscape: None,
     }
 }
 
@@ -410,7 +431,9 @@ fn new_zealand_dem_is_one_task_with_two_bounded_items() {
         .unwrap()
         .ends_with("COP90_EGM2008_20260819_5eb2f326.tif"));
     assert_eq!(finalization["source_vertical_datum"], "EGM2008");
-    assert_eq!(finalization["target_vertical_datum"], "WGS84_ELLIPSOID");
+    // convert=false truthfully reports the source datum as the target: no
+    // WGS84 ellipsoid conversion was requested.
+    assert_eq!(finalization["target_vertical_datum"], "EGM2008");
     assert_eq!(finalization["convert"], false);
 }
 
@@ -1161,4 +1184,98 @@ fn gacos_online_batch_uses_the_complete_sentinel1_search_freeze() {
         response["plan"]["batches"][0]["requests"][0]["form_fields"]["date"],
         "20240229\n20240312"
     );
+}
+
+#[test]
+fn both_antimeridian_windows_record_the_merged_deliverables() {
+    // Major-4: a 2-window antimeridian DEM task must record the merged
+    // deliverable set on every window item; no item may ever fall back to
+    // a deleted staging file as its raw_dem.
+    let temp = TempStore::new("nz-deliverables");
+    let port = Arc::new(RecordingDemPort {
+        calls: Mutex::new(Vec::new()),
+        failure_message: None,
+        fail_window: None,
+        malformed_window: None,
+    });
+    let (service, port) = service_with_port(&temp, port);
+    let geometry = fixture("new-zealand");
+    bind(
+        &service,
+        geometry.clone(),
+        "New Zealand",
+        vec![-179.0, -47.0, 179.0, -34.0],
+    );
+
+    service
+        .create_standalone_dem_aoi_task(&request(&temp, geometry, "New Zealand"))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while port
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(operation, _)| operation == "dem_finalize_windows")
+        .count()
+        < 1
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The recording port answers dem_finalize_windows like the native
+    // runtime: with the merged raster path.
+    {
+        let calls = port.calls.lock().unwrap();
+        let finalize = calls
+            .iter()
+            .filter(|(operation, _)| operation == "dem_finalize_windows")
+            .collect::<Vec<_>>();
+        assert_eq!(finalize.len(), 1);
+    }
+
+    // Wait until both window items completed and the merged deliverables are
+    // recorded (the recording happens after the finalization port call).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let task = service
+            .core_restore(true)
+            .unwrap()
+            .core
+            .tasks
+            .into_iter()
+            .find(|task| task.task_id == "dem-antimeridian")
+            .unwrap();
+        if task.completed_count == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "antimeridian task did not complete"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let page = task_page(&service, "dem-antimeridian");
+    assert_eq!(page.items.len(), 2);
+    let merged_name = "COP90_EGM2008_20260819_5eb2f326.tif";
+    for item in &page.items {
+        let deliverables = item
+            .item
+            .metadata
+            .get("dem_deliverables")
+            .and_then(serde_json::Value::as_array)
+            .expect("every window item records the merged deliverables");
+        assert_eq!(deliverables.len(), 1);
+        assert_eq!(deliverables[0]["role"], "raw_dem");
+        let path = deliverables[0]["path"].as_str().unwrap();
+        assert!(
+            path.ends_with(merged_name),
+            "window item must record the merged raster, not a staging file: {path}"
+        );
+        assert_eq!(
+            deliverables[0]["size_bytes"],
+            json!(fs::metadata(path).unwrap().len())
+        );
+    }
 }

@@ -473,6 +473,17 @@ export type DesktopWorkspacePrepareLocationResult =
 
 export type DesktopDemTaskOperation = "inspect" | "prepare_sarscape" | "convert";
 
+export type DesktopDemPlannedOutput = {
+  role: string;
+  path: string;
+};
+
+export type DesktopDemDeliverable = {
+  role: string;
+  path: string;
+  size_bytes: number;
+};
+
 export type DesktopDemTaskPlanRequest = {
   request_id: string;
   task_id: string;
@@ -487,10 +498,16 @@ export type DesktopDemTaskPlanRequest = {
   source_vertical_datum?: string | null;
   target_vertical_datum?: string | null;
   output_mode?: "ellipsoid" | "sarscape" | string | null;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
   created_at: string;
 };
 
-export type DesktopDemTaskPlan = DesktopDemTaskPlanRequest;
+export type DesktopDemTaskPlan = DesktopDemTaskPlanRequest & {
+  convert_to_wgs84_ellipsoid?: boolean;
+  export_sarscape?: boolean;
+  planned_outputs?: DesktopDemPlannedOutput[];
+};
 
 export type DesktopDemTaskPlanResult =
   | { ok: true; plan: DesktopDemTaskPlan }
@@ -517,6 +534,8 @@ export type DesktopStandaloneDemRequest = {
   source_vertical_datum?: string | null;
   target_vertical_datum?: string | null;
   output_mode?: string | null;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
 };
 
 export type DesktopStandaloneDemTaskRequest = {
@@ -528,6 +547,8 @@ export type DesktopStandaloneDemTaskRequest = {
   aoi_name: string;
   output_root: string;
   convert: boolean;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
   concurrency: number;
   created_at: string;
 };

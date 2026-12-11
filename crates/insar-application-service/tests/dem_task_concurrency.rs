@@ -184,6 +184,8 @@ fn create(app: &ApplicationService, temp: &Temp, id: &str, index: u32) {
         convert: false,
         concurrency: 10,
         created_at: format!("2026-09-30T00:00:{index:02}Z"),
+        convert_to_wgs84_ellipsoid: None,
+        export_sarscape: None,
     })
     .unwrap();
 }
