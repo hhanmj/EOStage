@@ -207,7 +207,10 @@ import { DesktopDownloadDrawer, type DesktopPendingDownloadPreparation, type Dow
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import { defaultUnifiedClient } from "@/shell/api/unifiedClient";
-import type { ExistingDownloadCheckItem, ExistingDownloadMatch } from "@/shell/api/types";
+import type {
+  ExistingDownloadCheckItem,
+} from "@/shell/api/types";
+import { useDownloadPrecheck } from "@/components/desktop/useDownloadPrecheck";
 import { DownloadCenterPage } from "./DownloadCenterPage";
 import { PluginsAndSkillsPage } from "./PluginsAndSkillsPage";
 import {
@@ -7160,6 +7163,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     admissibleCount,
     overrideResourceId,
     opticalDelivery,
+    reacquireRequested,
   }: {
     batchId: string;
     revision: number;
@@ -7176,6 +7180,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     admissibleCount?: number;
     overrideResourceId?: string | null;
     opticalDelivery?: OpticalConfirmationDelivery;
+    reacquireRequested?: boolean;
   }) => {
     const generation = sourceSwitchGenerationRef.current;
     const originAgentSessionId =
@@ -7450,12 +7455,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               concurrency,
               layout,
               ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
+              ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
             })
           : await createTask(batchId, revision, itemIds, {
           output_root: outputRoot,
           concurrency,
           layout,
           ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
+          ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
         });
       }
       if (!hasTaskReceipt(taskRef)) {
@@ -11559,9 +11566,70 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [paletteSessions, setPaletteSessions] = useState<AgentSessionSummary[]>([]);
   const [paletteWorkspaces, setPaletteWorkspaces] = useState<AgentWorkspace[]>([]);
   const agentSessionManualOutputDirsRef = useRef<Map<string, string>>(new Map());
-  const [downloadDuplicateMatches, setDownloadDuplicateMatches] = useState<ExistingDownloadMatch[]>([]);
-  const [downloadDuplicatePolicy, setDownloadDuplicatePolicy] = useState<"skip" | "overwrite">("skip");
-  const [downloadTargetOutputDir, setDownloadTargetOutputDir] = useState<string>("");
+  const activeConfirmIds = downloadConfirmationDraft?.selectedProductIds ?? landsatDownloadRequest?.itemIds ?? null;
+  const activeConfirmPrefill = downloadConfirmationDraft?.destinationPrefill ?? landsatDownloadRequest?.outputRoot ?? "";
+  const activeConfirmBatchId =
+    downloadConfirmationDraft?.sourceBatchId ?? landsatDownloadRequest?.batchContext.batch_id ?? null;
+  const activeConfirmAllMatching = downloadConfirmationDraft?.selectionScope === "all_matching";
+  const activeConfirmTrigger = downloadConfirmationDraft ?? landsatDownloadRequest ?? null;
+
+  const buildExistingCheckItems = useCallback(
+    (ids: readonly string[]): ExistingDownloadCheckItem[] =>
+      ids.map((id) => {
+        const scene =
+          scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
+          checkedScenesRef.current.get(id) ??
+          findAgentSceneBatchOwner(
+            effectivePageRouteRef.current === "agent"
+              ? peekAgentSessionWorkspaceState(activeAgentSessionIdRef.current)
+              : null,
+            id,
+          )?.scene;
+        const meta = (scene?.native_metadata ?? {}) as Record<string, unknown>;
+        return {
+          scene_id: scene?.scene_id || id,
+          file_name: scene?.file_name || id,
+          target_relpath:
+            typeof meta.target_relpath === "string" && meta.target_relpath.trim()
+              ? meta.target_relpath.trim()
+              : null,
+          expected_bytes:
+            typeof scene?.file_size_remote === "number" && scene.file_size_remote > 0
+              ? scene.file_size_remote
+              : null,
+        };
+      }),
+    [],
+  );
+
+  const checkExistingForPrecheck = useCallback(
+    (
+      items: ExistingDownloadCheckItem[],
+      targetDir: string | null,
+      options?: import("@/shell/api/types").ExistingDownloadPrecheckOptions,
+    ) => defaultUnifiedClient.checkExistingDownloadedScenes(items, targetDir, options),
+    [],
+  );
+
+  const {
+    precheckResult: downloadPrecheckResult,
+    precheckLoading: downloadPrecheckLoading,
+    duplicateMatches: downloadDuplicateMatches,
+    duplicatePolicy: downloadDuplicatePolicy,
+    setDuplicatePolicy: setDownloadDuplicatePolicy,
+    targetOutputDir: downloadTargetOutputDir,
+    setTargetOutputDir: setDownloadTargetOutputDir,
+    resolveDownloadIdsAfterDuplicatePolicy,
+  } = useDownloadPrecheck({
+    activeConfirmTrigger,
+    activeConfirmIds,
+    activeConfirmPrefill,
+    activeConfirmBatchId,
+    activeConfirmAllMatching,
+    isFixtureMode: isFixtureBackend(),
+    buildCheckItems: buildExistingCheckItems,
+    checkExisting: checkExistingForPrecheck,
+  });
 
   const handleTriggerStandaloneCompanion = useCallback(async () => {
     if (standaloneCompanionBusy) return;
@@ -11814,104 +11882,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return entries;
   }, [sarDownloadPolicy?.default_output_root, storageRootPath]);
 
-  const activeConfirmIds = downloadConfirmationDraft?.selectedProductIds ?? landsatDownloadRequest?.itemIds ?? null;
-  const activeConfirmPrefill = downloadConfirmationDraft?.destinationPrefill ?? landsatDownloadRequest?.outputRoot ?? "";
 
-  useEffect(() => {
-    if (!activeConfirmIds) {
-      setDownloadDuplicateMatches([]);
-      setDownloadDuplicatePolicy("skip");
-      setDownloadTargetOutputDir("");
-      return;
-    }
-    setDownloadDuplicatePolicy("skip");
-    setDownloadTargetOutputDir(activeConfirmPrefill || "");
-  }, [downloadConfirmationDraft, landsatDownloadRequest]);
-
-  useEffect(() => {
-    if (!activeConfirmIds || isFixtureBackend()) return;
-    let cancelled = false;
-    const effectiveDir = (downloadTargetOutputDir || activeConfirmPrefill || "").trim();
-    const checkItems: ExistingDownloadCheckItem[] = activeConfirmIds.map((id) => {
-      const scene =
-        scenes.find((s) => s.scene_id === id || s.product_key === id) ??
-        checkedScenesRef.current.get(id) ??
-        findAgentSceneBatchOwner(
-          effectivePageRoute === "agent"
-            ? peekAgentSessionWorkspaceState(activeAgentSessionIdRef.current)
-            : null,
-          id
-        )?.scene;
-      const meta = (scene?.native_metadata ?? {}) as Record<string, unknown>;
-      return {
-        scene_id: scene?.scene_id || id,
-        file_name: scene?.file_name || id,
-        target_relpath:
-          typeof meta.target_relpath === "string" && meta.target_relpath.trim()
-            ? meta.target_relpath.trim()
-            : null,
-      };
-    });
-    if (checkItems.length === 0) {
-      setDownloadDuplicateMatches([]);
-      return;
-    }
-    defaultUnifiedClient
-      .checkExistingDownloadedScenes(checkItems, effectiveDir || null)
-      .then((matches) => {
-        if (!cancelled) {
-          setDownloadDuplicateMatches(Array.isArray(matches) ? matches : []);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setDownloadDuplicateMatches([]);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeConfirmIds, activeConfirmPrefill, downloadTargetOutputDir, scenes, effectivePageRoute]);
-
-  const resolveDownloadIdsAfterDuplicatePolicy = useCallback(
-    async (candidateIds: string[], targetDir: string): Promise<{ itemIds: string[]; skipIds: string[] }> => {
-      if (downloadDuplicatePolicy !== "skip") {
-        return { itemIds: candidateIds, skipIds: [] };
-      }
-      let matchedIds = new Set(downloadDuplicateMatches.map((m) => m.scene_id));
-      const trimmedTarget = targetDir.trim();
-      const previousTarget = (downloadTargetOutputDir || downloadConfirmationDraft?.destinationPrefill || "").trim();
-      if (trimmedTarget && trimmedTarget !== previousTarget && candidateIds.length > 0 && !isFixtureBackend()) {
-        try {
-          const recheckItems: ExistingDownloadCheckItem[] = candidateIds.map((id) => {
-            const scene =
-              scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
-              checkedScenesRef.current.get(id);
-            const meta = (scene?.native_metadata ?? {}) as Record<string, unknown>;
-            return {
-              scene_id: scene?.scene_id || id,
-              file_name: scene?.file_name || id,
-              target_relpath:
-                typeof meta.target_relpath === "string" && meta.target_relpath.trim()
-                  ? meta.target_relpath.trim()
-                  : null,
-            };
-          });
-          const fresh = await defaultUnifiedClient.checkExistingDownloadedScenes(recheckItems, trimmedTarget);
-          matchedIds = new Set(fresh.map((m) => m.scene_id));
-        } catch {
-          // fall back to latest checked duplicate matches
-        }
-      }
-      if (matchedIds.size === 0) {
-        return { itemIds: candidateIds, skipIds: [] };
-      }
-      const skipIds = candidateIds.filter((id) => matchedIds.has(id));
-      const remaining = candidateIds.filter((id) => !matchedIds.has(id));
-      return { itemIds: remaining, skipIds };
-    },
-    [downloadDuplicatePolicy, downloadDuplicateMatches, downloadTargetOutputDir, downloadConfirmationDraft],
-  );
 
   useEffect(() => {
     if (!workingAoi || !workingGeometry || !aoiLabel) return;
@@ -12924,6 +12895,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return picked.path?.trim() || null;
           }}
           duplicateMatches={downloadDuplicateMatches}
+          precheckResult={downloadPrecheckResult}
+          precheckLoading={downloadPrecheckLoading}
           duplicatePolicy={downloadDuplicatePolicy}
           onDuplicatePolicyChange={setDownloadDuplicatePolicy}
           onOutputRootChange={setDownloadTargetOutputDir}
@@ -13329,6 +13302,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               admissibleCount: confirmed.allMatchPreview?.admissible_count,
               overrideResourceId: agentConfirmBatchMatch?.resourceId,
               opticalDelivery,
+              reacquireRequested: downloadDuplicatePolicy === "overwrite",
             });
           }}
         />
@@ -13356,9 +13330,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             activeResourceId="science.landsat.c2-l2.v1"
             selectedScenes={resolvedLandsatScenes}
             duplicateMatches={downloadDuplicateMatches}
+            precheckResult={downloadPrecheckResult}
+            precheckLoading={downloadPrecheckLoading}
             duplicatePolicy={downloadDuplicatePolicy}
             onDuplicatePolicyChange={setDownloadDuplicatePolicy}
             onOutputRootChange={setDownloadTargetOutputDir}
+            resolveDuplicateIds={resolveDownloadIdsAfterDuplicatePolicy}
+            onAllExistingSkipped={() => {
+              setTaskOutcomeNotice({
+                tone: "neutral",
+                text: translate("mapWorkbench.results.allExistingSkipped"),
+              });
+            }}
             onOpenAccountSettings={(accountId) => {
               dispatchPendingAccountCardFocus(accountId);
               setLandsatDownloadRequest(null);

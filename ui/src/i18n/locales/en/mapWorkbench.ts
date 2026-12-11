@@ -217,6 +217,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     failureReasonMissing: "No failure reason returned",
     multipleFailures: "{failed}/{total} items failed: {reason}",
     existingTask: "An identical unfinished task already exists and is being reused",
+    allExistingSkipped: "All selected files already exist intact and were skipped",
     taskReceiptUnknown: "The task outcome could not be confirmed. Check Download Center; your selection was kept.",
     taskCreationFailed: "Task creation failed",
     opticalSource: "Optical",
