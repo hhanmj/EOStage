@@ -1604,48 +1604,85 @@ pub struct ArchiveDownloadTaskAck {
     pub archived_at: String,
 }
 
-/// Ordered per-user base directories that may hold desktop application
-/// data. Windows keeps the canonical Store under `LOCALAPPDATA` and falls
-/// back to `APPDATA`; macOS uses `~/Library/Application Support`; Linux
-/// uses `XDG_DATA_HOME` or `~/.local/share`. The first entry matches the
-/// base `default_store_path` has always used.
-fn app_data_base_dirs() -> Vec<PathBuf> {
+/// Windows per-user base directories, honouring isolation. `LOCALAPPDATA`
+/// is the canonical base; `APPDATA` is only probed as a secondary base when
+/// `LOCALAPPDATA` is unset or both share the same parent directory (the
+/// normal `...\AppData\Local` / `...\AppData\Roaming` layout). An isolated
+/// `LOCALAPPDATA` override therefore never falls through to the developer's
+/// real `APPDATA` Store.
+#[cfg(target_os = "windows")]
+fn windows_app_data_bases(local: Option<PathBuf>, roaming: Option<PathBuf>) -> Vec<PathBuf> {
     let mut bases = Vec::new();
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(value) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            bases.push(PathBuf::from(value));
-        }
-        if let Some(value) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            bases.push(PathBuf::from(value));
-        }
-    }
-    #[cfg(unix)]
-    {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                bases.push(
-                    PathBuf::from(home)
-                        .join("Library")
-                        .join("Application Support"),
-                );
+    if let Some(local) = local {
+        bases.push(local);
+        if let Some(roaming) = roaming {
+            let shares_parent = local.parent() == roaming.parent();
+            if shares_parent {
+                bases.push(roaming);
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            if let Some(value) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-                bases.push(PathBuf::from(value));
-            }
-            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                bases.push(PathBuf::from(home).join(".local").join("share"));
-            }
-        }
-    }
-    if bases.is_empty() {
-        bases.push(std::env::temp_dir());
+    } else if let Some(roaming) = roaming {
+        bases.push(roaming);
     }
     bases
+}
+
+/// Unix per-user base directories, honouring isolation. macOS uses
+/// `~/Library/Application Support`; Linux probes `XDG_DATA_HOME` only when
+/// it is explicitly set and otherwise falls back to `~/.local/share`, so
+/// an explicit XDG override never falls through to `HOME`.
+#[cfg(unix)]
+fn unix_app_data_bases(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        // macOS never reads XDG_DATA_HOME; keep the parameter for a shared
+        // signature and silence the unused-variable lint on Darwin.
+        let _ = xdg;
+        if let Some(home) = home {
+            bases.push(home.join("Library").join("Application Support"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = xdg {
+            bases.push(xdg);
+        } else if let Some(home) = home {
+            bases.push(home.join(".local").join("share"));
+        }
+    }
+    bases
+}
+
+/// Ordered per-user base directories that may hold desktop application
+/// data. Windows keeps the canonical Store under `LOCALAPPDATA` (see
+/// `windows_app_data_bases`); macOS uses `~/Library/Application Support`;
+/// Linux uses `XDG_DATA_HOME` or `~/.local/share` (see `unix_app_data_bases`).
+/// The first entry matches the base `default_store_path` has always used.
+fn app_data_base_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let bases = windows_app_data_bases(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    #[cfg(unix)]
+    let bases = unix_app_data_bases(
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    if bases.is_empty() {
+        vec![std::env::temp_dir()]
+    } else {
+        bases
+    }
 }
 
 /// Default persisted Store location used by a desktop host. This function only
@@ -1660,26 +1697,26 @@ pub fn default_store_path() -> PathBuf {
         .join("tasks.sqlite3")
 }
 
-/// Brand folder names written by earlier releases of the desktop product.
-/// Upgrading users keep their Store, credentials vault, settings, custom
-/// skills and connectors under one of these; resolution must still find
-/// them instead of starting from an empty profile.
+/// Brand folder names written by earlier releases of the desktop product,
+/// newest legacy brand first: users who upgraded `InSAR Studio` ->
+/// `ScenePort` -> `EOStage` must open their latest `ScenePort` data rather
+/// than stale `InSAR Studio` data.
 pub(crate) const LEGACY_APP_DATA_DIR_NAMES: &[&str] =
-    &["InSAR Studio", "ScenePort", "insar-studio"];
+    &["ScenePort", "InSAR Studio", "insar-studio"];
 
-/// Store database file names an earlier release may have used inside its
-/// `v3` data directory (first block) or directly beneath the brand folder
-/// (second block). The order fixes which candidate wins when several exist.
-pub(crate) const LEGACY_STORE_LAYOUTS: &[&[&str]] = &[
-    &["v3", "tasks.sqlite3"],
-    &["v3", "store.sqlite3"],
-    &["v3", "store.sqlite"],
-    &["v3", "insar.sqlite"],
-    &["tasks.sqlite3"],
-    &["store.sqlite3"],
-    &["store.sqlite"],
-    &["insar.sqlite"],
-];
+/// The only Store layout an earlier release used that this resolver still
+/// probes: a versioned `v3/tasks.sqlite3` TaskStore database. Unversioned
+/// root databases (`insar.sqlite`, `store.sqlite`, `tasks.sqlite3` directly
+/// beneath the brand folder) can be Python-era v2 files that `TaskStore::open`
+/// would mutate or fail on, so they are never probed.
+pub(crate) const LEGACY_STORE_LAYOUTS: &[&[&str]] = &[&["v3", "tasks.sqlite3"]];
+
+/// Minimum size (bytes) of a real SQLite TaskStore database. Empty or
+/// near-empty remnants must never shadow a valid legacy Store.
+pub(crate) const MIN_VALID_STORE_BYTES: u64 = 100;
+
+/// The 16-byte magic header every SQLite database file starts with.
+pub(crate) const SQLITE_FORMAT_HEADER: &[u8] = b"SQLite format 3\0";
 
 fn legacy_store_candidates(base: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -1696,29 +1733,52 @@ fn legacy_store_candidates(base: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// Whether `path` is a real, non-empty SQLite TaskStore database: a regular
+/// file of at least `MIN_VALID_STORE_BYTES` bytes whose first 16 bytes are
+/// the SQLite magic header. Zero-byte files, truncated remnants and
+/// non-SQLite files never pass, so they cannot shadow a valid Store.
+pub(crate) fn is_valid_task_store_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < MIN_VALID_STORE_BYTES {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; SQLITE_FORMAT_HEADER.len()];
+    use std::io::Read as _;
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    header == SQLITE_FORMAT_HEADER
+}
+
 /// Core of `resolve_existing_store_path`: pick the Store a desktop host
 /// should open for a user who may be upgrading from an earlier release.
 ///
 /// Detection only: the canonical `EOStage` location wins whenever its
-/// database already exists (including under a non-preferred base such as
-/// `APPDATA` while `LOCALAPPDATA` is preferred), the first existing database
-/// found under a legacy brand folder wins otherwise, and the canonical
-/// location is the final answer for a fresh install. The chosen path is
-/// never created, moved, renamed or deleted here, so existing user data
-/// stays exactly where the earlier release left it.
+/// database is a valid TaskStore (including under a non-preferred base such
+/// as `APPDATA` while `LOCALAPPDATA` is preferred), a valid database found
+/// under a legacy brand folder wins otherwise, and the canonical location is
+/// the final answer for a fresh install. The chosen path is never created,
+/// moved, renamed or deleted here, so existing user data stays exactly
+/// where the earlier release left it.
 pub(crate) fn resolve_existing_store_path_in(bases: &[PathBuf], canonical: &Path) -> PathBuf {
-    if canonical.is_file() {
+    if is_valid_task_store_file(canonical) {
         return canonical.to_path_buf();
     }
     for base in bases {
         let alt_base_store = base.join("EOStage").join("v3").join("tasks.sqlite3");
-        if alt_base_store != *canonical && alt_base_store.is_file() {
+        if alt_base_store != *canonical && is_valid_task_store_file(&alt_base_store) {
             return alt_base_store;
         }
     }
     for base in bases {
         for candidate in legacy_store_candidates(base) {
-            if candidate.is_file() {
+            if is_valid_task_store_file(&candidate) {
                 return candidate;
             }
         }

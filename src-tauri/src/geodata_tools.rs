@@ -7429,16 +7429,29 @@ pub(crate) fn scrub_gee_entries_from_local_vault(app_data_dir: &Path) {
     #[cfg(test)]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            let ambient_vault = PathBuf::from(home)
+            // The active Store profile may be a legacy brand folder, so the
+            // ambient guard must cover every profile an earlier release could
+            // have written, not only `EOStage/v3`.
+            let support = PathBuf::from(home)
                 .join("Library")
-                .join("Application Support")
+                .join("Application Support");
+            let mut ambient_vaults = vec![support
                 .join("EOStage")
                 .join("v3")
-                .join("credentials-vault.v1.json");
-            if local_vault == ambient_vault
-                || (local_vault.canonicalize().ok() == ambient_vault.canonicalize().ok()
-                    && ambient_vault.exists())
-            {
+                .join("credentials-vault.v1.json")];
+            for legacy_name in ["ScenePort", "InSAR Studio", "insar-studio"] {
+                ambient_vaults.push(
+                    support
+                        .join(legacy_name)
+                        .join("v3")
+                        .join("credentials-vault.v1.json"),
+                );
+            }
+            if ambient_vaults.iter().any(|ambient| {
+                local_vault == *ambient
+                    || (local_vault.canonicalize().ok() == ambient.canonicalize().ok()
+                        && ambient.exists())
+            }) {
                 return;
             }
         }
