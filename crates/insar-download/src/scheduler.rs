@@ -329,8 +329,16 @@ enum TailRetryState {
 struct TailRetryEntry {
     state: TailRetryState,
     /// The failed result of the spent tail retry (marker stamped), persisted
-    /// when the item settles terminally at the batch tail.
+    /// when the item settles terminally at the batch tail. Popped only once
+    /// the settlement transition has committed.
     settle_result: Option<DownloadItemResult>,
+    /// The task's latest user retry/cancel event sequence observed when
+    /// this entry was created. A later explicit user retry/cancel (even one
+    /// that happens entirely between two reconcile ticks) starts a fresh
+    /// retry generation: the entry predating it must be cleared, or the
+    /// fresh user-retried item could be marked failed with the stale
+    /// exhausted result without ever downloading.
+    user_action_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -355,14 +363,24 @@ impl TailRetryBookkeeping {
         self.state_of(key) == Some(TailRetryState::Exhausted)
     }
 
-    fn defer(&mut self, key: (String, String)) {
+    fn defer(&mut self, key: (String, String), user_action_seq: Option<u64>) {
         self.entries.insert(
             key,
             TailRetryEntry {
                 state: TailRetryState::Pending,
                 settle_result: None,
+                user_action_seq,
             },
         );
+    }
+
+    /// Clone the saved settlement result without removing it: the entry is
+    /// dropped only once the Store transition commits, so a transient
+    /// SQLite busy error never strands the task in Exhausted.
+    fn peek_settle_result(&self, key: &(String, String)) -> Option<DownloadItemResult> {
+        self.entries
+            .get(key)
+            .and_then(|entry| entry.settle_result.clone())
     }
 
     fn mark_dispatched(&mut self, key: &(String, String)) {
@@ -389,12 +407,6 @@ impl TailRetryBookkeeping {
 
     /// Take the failed result of the spent tail retry (marker stamped) for
     /// terminal settlement at the batch tail.
-    fn take_settle_result(&mut self, key: &(String, String)) -> Option<DownloadItemResult> {
-        self.entries
-            .get_mut(key)
-            .and_then(|entry| entry.settle_result.take())
-    }
-
     fn remove(&mut self, key: &(String, String)) {
         self.entries.remove(key);
     }
@@ -427,6 +439,21 @@ impl TailRetryBookkeeping {
             .iter()
             .map(|task| (task.runtime.task_id.as_str(), &task.runtime))
             .collect();
+        // The current retry generation per live task: any explicit user
+        // retry/cancel event after an entry was created starts a fresh
+        // generation and clears that entry — even when the cancel + retry
+        // happened entirely between two ticks (a snapshot-only check would
+        // never see the intermediate cancelled state, and the stale entry
+        // could mark the fresh user-retried item failed without downloading).
+        let generations: HashMap<&str, Option<u64>> = tasks
+            .iter()
+            .map(|task| {
+                (
+                    task.runtime.task_id.as_str(),
+                    latest_user_retry_sequence(store, &task.runtime.task_id),
+                )
+            })
+            .collect();
         let mut reverted: Vec<(String, String)> = Vec::new();
         let keys: Vec<(String, String)> = self.entries.keys().cloned().collect();
         for key in keys {
@@ -453,7 +480,17 @@ impl TailRetryBookkeeping {
             let owns_state = runtime.active_item_ids.contains(&key.1)
                 || runtime.queued_item_ids.contains(&key.1)
                 || runtime.paused_item_ids.contains(&key.1);
-            if terminal || !owns_state {
+            // A user retry/cancel after this entry was created starts a fresh
+            // retry generation: the stale entry must go, or it could settle
+            // the fresh user-retried item with its outdated exhausted result.
+            let stale_generation = match self.entries.get(&key) {
+                Some(entry) => match generations.get(key.0.as_str()) {
+                    Some(&current) => entry.user_action_seq != current,
+                    None => false,
+                },
+                None => false,
+            };
+            if terminal || !owns_state || stale_generation {
                 self.entries.remove(&key);
             }
         }
@@ -3213,6 +3250,28 @@ fn requeue_for_tail_retry(
         .flatten()
 }
 
+/// The task's latest explicit user retry/cancel event sequence, if any. A
+/// user retry/cancel starts a fresh retry generation: tail-retry entries
+/// predating it must be cleared even when the cancel + retry happened
+/// entirely between two reconcile ticks (a snapshot-only membership check
+/// would never see the intermediate cancelled state).
+fn latest_user_retry_sequence(store: &TaskStore, task_id: &str) -> Option<u64> {
+    let events = match store.list_task_events(task_id) {
+        Ok(events) => events,
+        Err(_) => return None,
+    };
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "retry_task" | "retry_items" | "cancel_task" | "cancel_items"
+            )
+        })
+        .map(|event| event.sequence)
+        .max()
+}
+
 /// Item 49 deferral decision for one finished item. Returns the re-enqueued
 /// runtime when the item is deferred for its single end-of-batch tail retry
 /// (a fresh hiccup), or kept queued for terminal settlement (a spent retry);
@@ -3270,7 +3329,11 @@ fn defer_tail_retry_for_hiccup(
                 return None;
             }
             let requeued = requeue_for_tail_retry(store, result)?;
-            tail_retries.defer(key);
+            // Record the retry generation this deferral belongs to: any later
+            // explicit user retry/cancel starts a fresh generation and clears
+            // this entry in reconcile.
+            let user_action_seq = latest_user_retry_sequence(store, &result.task_id);
+            tail_retries.defer(key, user_action_seq);
             Some(requeued)
         }
     }
@@ -3385,7 +3448,10 @@ fn settle_exhausted_tail_retries(
     let mut settled = false;
     for item_id in exhausted {
         let key = (task.task_id.clone(), item_id.clone());
-        let Some(settle_result) = tail_retries.take_settle_result(&key) else {
+        // Peek (never pop): the entry is dropped only once the settlement
+        // transition commits, so a transient SQLite busy error retries the
+        // settlement next tick instead of stranding the task in Exhausted.
+        let Some(settle_result) = tail_retries.peek_settle_result(&key) else {
             continue;
         };
         let Ok(Some(current)) = store.load_scheduler_control_runtime(&task.task_id) else {
@@ -3401,7 +3467,8 @@ fn settle_exhausted_tail_retries(
             &timestamp_now(),
         ) {
             // Truthful terminal record: the failure row carries the
-            // tail-retry-exhausted note.
+            // tail-retry-exhausted note. Only now, with the transition
+            // committed, is the entry dropped.
             persist_result(store, &settle_result);
             tail_retries.remove(&key);
             settled = true;

@@ -77,7 +77,7 @@ struct LoopbackServer {
     stalled_items: Arc<Mutex<std::collections::HashSet<String>>>,
     sick: Arc<AtomicBool>,
     sick_item: Arc<Mutex<String>>,
-    override_outcome: Arc<Mutex<Option<AttemptOutcome>>>,
+    override_outcome: Arc<Mutex<std::collections::HashMap<String, AttemptOutcome>>>,
     down: Arc<AtomicBool>,
     auth_item: String,
     notfound_item: String,
@@ -94,7 +94,7 @@ impl LoopbackServer {
             stalled_items: Arc::new(Mutex::new(std::collections::HashSet::new())),
             sick: Arc::new(AtomicBool::new(false)),
             sick_item: Arc::new(Mutex::new(String::new())),
-            override_outcome: Arc::new(Mutex::new(None)),
+            override_outcome: Arc::new(Mutex::new(std::collections::HashMap::new())),
             down: Arc::new(AtomicBool::new(false)),
             auth_item: "auth-item".to_owned(),
             notfound_item: "notfound-item".to_owned(),
@@ -144,7 +144,7 @@ impl LoopbackServer {
                         .trim_start_matches('/')
                         .to_owned();
                     requests.lock().unwrap().push(path.clone());
-                    if let Some(outcome) = override_outcome.lock().unwrap().clone() {
+                    if let Some(outcome) = override_outcome.lock().unwrap().get(&path).cloned() {
                         let status: &[u8] = match outcome {
                             AttemptOutcome::Unauthorized => b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             AttemptOutcome::NotFound => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -228,9 +228,12 @@ impl LoopbackServer {
             .insert(item_id.to_owned());
     }
 
-    /// Answer every request with a fixed failure outcome (e.g. 401).
-    fn set_override(&self, outcome: AttemptOutcome) {
-        *self.override_outcome.lock().unwrap() = Some(outcome);
+    /// Answer every request of `item_id` with a fixed outcome (e.g. 401).
+    fn set_override(&self, item_id: &str, outcome: AttemptOutcome) {
+        self.override_outcome
+            .lock()
+            .unwrap()
+            .insert(item_id.to_owned(), outcome);
     }
 
     fn keep_stalling(&self, item_id: &str) {
@@ -1140,7 +1143,7 @@ fn pause_during_active_tail_retry_does_not_burn_the_retry() {
     // The user pauses mid-retry: the worker cooperatively interrupts.
     // The server recovers right after the pause, so the resumed retry
     // (attempt 3) succeeds deterministically.
-    server.set_override(AttemptOutcome::Payload("payload-flaky".to_owned()));
+    server.set_override("flaky", AttemptOutcome::Payload("payload-flaky".to_owned()));
     {
         let mut store = store.lock().unwrap();
         let revision = store
@@ -1428,7 +1431,7 @@ fn post_pause_auth_failure_never_inherits_the_marker() {
     assert!(worker.attempts_of("sick") == 2);
     // The user retries the item; the server now answers 401. The new failure
     // must carry no tail-retry marker.
-    server.set_override(AttemptOutcome::Unauthorized);
+    server.set_override("sick", AttemptOutcome::Unauthorized);
     {
         let mut store = store.lock().unwrap();
         let revision = store
@@ -1675,6 +1678,169 @@ fn engine_tail_retry_resumes_range_without_zeroing_progress() {
         ".part finalized on success"
     );
 
+    scheduler.shutdown();
+    server.drop_server();
+}
+
+/// Codex P2 #2: a rapid user cancel + retry of an exhausted item between two
+/// coordinator reconcile ticks must clear the stale tail-retry entry — the
+/// fresh user retry then actually executes (a snapshot-only membership check
+/// would never see the intermediate cancelled state and would settle the fresh
+/// item with the stale exhausted result without downloading it).
+#[test]
+fn rapid_cancel_retry_clears_the_stale_entry() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let server = Arc::new(LoopbackServer::new());
+    // flaky-1 and flaky-2 hiccup once (stalled first request); ok-3 is
+    // healthy. flaky-1's RETRY fails immediately (override), flaky-2's
+    // retry stalls for seconds — a wide, deterministic window where
+    // flaky-1 sits Exhausted/queued while flaky-2's retry is in flight.
+    server.keep_stalling("flaky-1");
+    server.keep_stalling("flaky-2");
+    server.stall_first_request_of("flaky-1");
+    server.stall_first_request_of("flaky-2");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    seed_task(
+        &mut store.lock().unwrap(),
+        "gen-task",
+        &["flaky-1", "flaky-2", "ok-3"],
+        &dir.0.join("out"),
+        2,
+    );
+    drop(store.lock().unwrap());
+    let store = Arc::clone(&store);
+    let worker = Arc::new(TailRetryWorker {
+        server: Arc::clone(&server),
+        attempts: Mutex::new(HashMap::new()),
+        sequence: Mutex::new(Vec::new()),
+    });
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    // Both flaky items hiccup on attempt 1 and are deferred; ok-3 completes.
+    wait_for("both flaky items deferred", || {
+        let task = store
+            .lock()
+            .unwrap()
+            .load_task("gen-task")
+            .unwrap()
+            .unwrap();
+        worker.attempts_of("flaky-1") >= 1
+            && worker.attempts_of("flaky-2") >= 1
+            && task.runtime.queued_item_ids.contains(&"flaky-1".to_owned())
+            && task.runtime.queued_item_ids.contains(&"flaky-2".to_owned())
+    });
+    // flaky-1's tail retry failed first: flaky-1 sits Exhausted/queued while
+    // flaky-2's retry is still pending (its settle waits for flaky-2 — a
+    // wide window between two reconcile ticks).
+    // Both tail retries are claimed once ok-3 finished: flaky-1's retry
+    // fails at once (override) while flaky-2's retry is still in flight
+    // (its request stalls for seconds — a wide window).
+    // flaky-1's retry fails at once (a 401), while flaky-2's retry is
+    // still in flight (its request stalls for seconds — a wide window).
+    server.set_override("flaky-1", AttemptOutcome::Unauthorized);
+    wait_for(
+        "flaky-1 exhausted while flaky-2's retry is in flight",
+        || {
+            let task = store
+                .lock()
+                .unwrap()
+                .load_task("gen-task")
+                .unwrap()
+                .unwrap();
+            worker.attempts_of("flaky-1") == 2
+                && task.runtime.queued_item_ids.contains(&"flaky-1".to_owned())
+                && task.runtime.active_item_ids.contains(&"flaky-2".to_owned())
+        },
+    );
+    // Rapid user cancel + retry of flaky-1 between two reconcile ticks.
+    {
+        let mut store = store.lock().unwrap();
+        let revision = store
+            .load_task("gen-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "gen-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec!["flaky-1".to_owned()],
+                },
+                event_id: "rapid-cancel".to_owned(),
+                occurred_at: "2026-12-09T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        let revision = store
+            .load_task("gen-task")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "gen-task".to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::RetryItems,
+                    item_ids: vec!["flaky-1".to_owned()],
+                },
+                event_id: "rapid-retry".to_owned(),
+                occurred_at: "2026-12-09T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+    }
+    // The server recovers flaky-1 right after the retry.
+    server.set_override(
+        "flaky-1",
+        AttemptOutcome::Payload("payload-flaky-1".to_owned()),
+    );
+    // The stale entry must be cleared by reconcile: flaky-1's fresh user retry
+    // actually executes (attempt 3) instead of being settled with the stale
+    // exhausted result without downloading.
+    wait_for("flaky-1's fresh user retry completed", || {
+        worker.attempts_of("flaky-1") == 3 && fs::read(dir.0.join("out").join("flaky-1")).is_ok()
+    });
+    // flaky-2's spent tail retry settles terminally with its honest marker.
+    wait_for("flaky-2 settled terminally", || {
+        task_status(&store, "gen-task") == insar_core::TaskLifecycleStatus::Failed
+    });
+    let reason = {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                rusqlite::params!["gen-task", "flaky-2"],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+    };
+    assert!(
+        reason.contains("批次末尾自动重试"),
+        "flaky-2's settle must record its spent tail retry: {reason}"
+    );
+    // flaky-1's fresh retry carries no stale marker.
+    let reason = {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                rusqlite::params!["gen-task", "flaky-1"],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default()
+    };
+    assert!(
+        !reason.contains("批次末尾自动重试"),
+        "flaky-1's fresh user retry must not inherit the stale marker: {reason}"
+    );
     scheduler.shutdown();
     server.drop_server();
 }
