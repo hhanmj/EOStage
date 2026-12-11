@@ -352,7 +352,6 @@ fn task_store_validation_helpers() {
     assert!(!is_valid_task_store_file(&root.join("missing.sqlite3")));
 }
 
-#[cfg(target_os = "windows")]
 #[test]
 fn an_isolated_localappdata_override_never_falls_through_to_unrelated_appdata() {
     let local = std::env::temp_dir().join("isolated-local");
@@ -368,7 +367,6 @@ fn an_isolated_localappdata_override_never_falls_through_to_unrelated_appdata() 
     );
 }
 
-#[cfg(target_os = "windows")]
 #[test]
 fn appdata_is_probed_only_when_localappdata_is_unset_or_shares_its_parent() {
     let local = std::env::temp_dir()
@@ -381,7 +379,7 @@ fn appdata_is_probed_only_when_localappdata_is_unset_or_shares_its_parent() {
         .join("Roaming");
     assert_eq!(
         crate::windows_app_data_bases(Some(local.clone()), Some(roaming.clone())),
-        vec![local, roaming],
+        vec![local.clone(), roaming.clone()],
         "same-parent AppData bases must both be probed"
     );
 
@@ -399,36 +397,65 @@ fn appdata_is_probed_only_when_localappdata_is_unset_or_shares_its_parent() {
     assert!(crate::windows_app_data_bases(None, None).is_empty());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_ignores_an_explicit_xdg_data_home_override() {
+    // macOS never reads XDG_DATA_HOME; the home fallback wins.
+    let home = std::env::temp_dir().join("real-home");
+    assert_eq!(
+        crate::unix_app_data_bases(
+            None,
+            Some(std::env::temp_dir().join("isolated-xdg")),
+            Some(home.clone())
+        ),
+        vec![home.join("Library").join("Application Support")]
+    );
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn an_explicit_xdg_data_home_override_never_falls_through_to_home() {
     let xdg = std::env::temp_dir().join("isolated-xdg");
     let home = std::env::temp_dir().join("real-home");
     assert_eq!(
-        crate::unix_app_data_bases(Some(xdg.clone()), Some(home.clone())),
+        crate::unix_app_data_bases(None, Some(xdg.clone()), Some(home)),
         vec![xdg],
         "an explicit XDG_DATA_HOME must be the only probed base"
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn macos_probes_home_application_support_only() {
-    let home = std::env::temp_dir().join("real-home");
-    assert_eq!(
-        crate::unix_app_data_bases(None, Some(home.clone())),
-        vec![home.join("Library").join("Application Support")]
-    );
-    assert!(crate::unix_app_data_bases(None, None).is_empty());
+fn unix_home_fallback_is_chosen_only_without_localappdata_and_xdg() {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::temp_dir().join("real-home");
+        assert_eq!(
+            crate::unix_app_data_bases(None, None, Some(home.clone())),
+            vec![home.join("Library").join("Application Support")]
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let home = std::env::temp_dir().join("real-home");
+        assert_eq!(
+            crate::unix_app_data_bases(None, None, Some(home.clone())),
+            vec![home.join(".local").join("share")]
+        );
+    }
+    assert!(crate::unix_app_data_bases(None, None, None).is_empty());
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
-fn linux_falls_back_to_home_local_share_only_without_xdg() {
+fn an_explicit_localappdata_override_is_a_single_base_on_unix() {
+    // Unix/macOS LOCALAPPDATA parity: a non-empty LOCALAPPDATA is a
+    // single-base override ahead of XDG_DATA_HOME and HOME, so an
+    // isolated override never leaks into the real user Store.
+    let local = std::env::temp_dir().join("isolated-local");
+    let xdg = std::env::temp_dir().join("isolated-xdg");
     let home = std::env::temp_dir().join("real-home");
     assert_eq!(
-        crate::unix_app_data_bases(None, Some(home.clone())),
-        vec![home.join(".local").join("share")]
+        crate::unix_app_data_bases(Some(local.clone()), Some(xdg), Some(home)),
+        vec![local],
+        "LOCALAPPDATA must be the only probed base on Unix/macOS"
     );
-    assert!(crate::unix_app_data_bases(None, None).is_empty());
 }

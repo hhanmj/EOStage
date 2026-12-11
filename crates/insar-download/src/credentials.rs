@@ -1023,15 +1023,20 @@ mod platform_keyring {
         header == SQLITE_FORMAT_HEADER
     }
 
-    /// macOS per-user base directory that may hold desktop application data.
-    fn macos_app_data_base_dirs() -> Vec<PathBuf> {
+    /// macOS per-user base directories, honouring isolation. A non-empty
+    /// `LOCALAPPDATA` is a single-base override ahead of `HOME`, matching
+    /// `default_store_path` on `origin/main` and the desktop Store resolver.
+    fn macos_app_data_base_dirs(
+        local_appdata: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> Vec<PathBuf> {
         let mut bases = Vec::new();
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            bases.push(
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support"),
-            );
+        if let Some(local_appdata) = local_appdata {
+            bases.push(local_appdata);
+            return bases;
+        }
+        if let Some(home) = home {
+            bases.push(home.join("Library").join("Application Support"));
         }
         bases
     }
@@ -1079,7 +1084,14 @@ mod platform_keyring {
     /// (see `active_v3_profile_dir_in`), or the canonical
     /// `EOStage/v3/credentials-vault.v1.json` for a fresh install.
     fn default_macos_vault_path() -> PathBuf {
-        let bases = macos_app_data_base_dirs();
+        let bases = macos_app_data_base_dirs(
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+        );
         let canonical_v3 = bases
             .first()
             .map(|base| base.join("EOStage").join("v3"))
@@ -1957,6 +1969,17 @@ mod platform_keyring {
                     "invalid remnant kind {kind} must be skipped"
                 );
             }
+        }
+
+        #[test]
+        fn an_explicit_localappdata_override_is_a_single_base_on_macos() {
+            // macOS LOCALAPPDATA parity: a non-empty LOCALAPPDATA is a
+            // single-base override ahead of HOME, so an isolated override
+            // never leaks into the real user vault location.
+            let local = std::env::temp_dir().join("isolated-local");
+            let home = std::env::temp_dir().join("real-home");
+            let bases = super::macos_app_data_base_dirs(Some(local.clone()), Some(home));
+            assert_eq!(bases, vec![local]);
         }
     }
 }

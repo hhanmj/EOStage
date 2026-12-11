@@ -1610,11 +1610,15 @@ pub struct ArchiveDownloadTaskAck {
 /// normal `...\AppData\Local` / `...\AppData\Roaming` layout). An isolated
 /// `LOCALAPPDATA` override therefore never falls through to the developer's
 /// real `APPDATA` Store.
-#[cfg(target_os = "windows")]
+///
+/// Pure `PathBuf` helper: compiled and unit-tested on every platform
+/// (Windows CI must not fail with E0425), unused only where the platform
+/// probe does not select it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn windows_app_data_bases(local: Option<PathBuf>, roaming: Option<PathBuf>) -> Vec<PathBuf> {
     let mut bases = Vec::new();
     if let Some(local) = local {
-        bases.push(local);
+        bases.push(local.clone());
         if let Some(roaming) = roaming {
             let shares_parent = local.parent() == roaming.parent();
             if shares_parent {
@@ -1627,13 +1631,27 @@ fn windows_app_data_bases(local: Option<PathBuf>, roaming: Option<PathBuf>) -> V
     bases
 }
 
-/// Unix per-user base directories, honouring isolation. macOS uses
-/// `~/Library/Application Support`; Linux probes `XDG_DATA_HOME` only when
-/// it is explicitly set and otherwise falls back to `~/.local/share`, so
-/// an explicit XDG override never falls through to `HOME`.
-#[cfg(unix)]
-fn unix_app_data_bases(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
+/// Unix per-user base directories, honouring isolation. A non-empty
+/// `LOCALAPPDATA` is a single-base override ahead of everything else (Unix
+/// parity with the Windows canonical base and with `default_store_path` on
+/// `origin/main`). macOS then uses `~/Library/Application Support`; Linux
+/// probes `XDG_DATA_HOME` only when it is explicitly set and otherwise
+/// falls back to `~/.local/share`, so an explicit XDG override never falls
+/// through to `HOME`.
+/// Pure `PathBuf` helper: compiled and unit-tested on every platform
+/// (Windows CI must not fail with E0425), unused only where the platform
+/// probe does not select it.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unix_app_data_bases(
+    local_appdata: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let mut bases = Vec::new();
+    if let Some(local_appdata) = local_appdata {
+        bases.push(local_appdata);
+        return bases;
+    }
     #[cfg(target_os = "macos")]
     {
         // macOS never reads XDG_DATA_HOME; keep the parameter for a shared
@@ -1671,6 +1689,9 @@ fn app_data_base_dirs() -> Vec<PathBuf> {
     );
     #[cfg(unix)]
     let bases = unix_app_data_bases(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
         std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
