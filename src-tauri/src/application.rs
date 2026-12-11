@@ -1,9 +1,10 @@
 use crate::compat_worker::CompatWorkerState;
+use insar_application_service::resolve_existing_store_path;
 use insar_application_service::{
-    default_store_path, with_ui_smoke_loopback_runtime, AccountSessionStatus,
-    AdminBoundaryOptionsRequest, AdminBoundaryOptionsResult, AdminBoundaryResolveRequest,
-    AdminBoundaryResult, AdminBoundarySearchRequest, AdminBoundarySearchResult,
-    ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest, ApplicationBindRegionAoiRequest,
+    with_ui_smoke_loopback_runtime, AccountSessionStatus, AdminBoundaryOptionsRequest,
+    AdminBoundaryOptionsResult, AdminBoundaryResolveRequest, AdminBoundaryResult,
+    AdminBoundarySearchRequest, AdminBoundarySearchResult, ApplicationAoiImportRequest,
+    ApplicationAoiNormalizeRequest, ApplicationBindRegionAoiRequest,
     ApplicationCatalogIntentSearchAndFreezeRequest, ApplicationCatalogSearchAndFreezeRequest,
     ApplicationClearRegionAoiRequest, ApplicationNetworkSettings,
     ApplicationSarBackgroundCountRequest, ApplicationSarBackgroundCountResult,
@@ -208,7 +209,7 @@ fn native_optical_derived_execute(
         .and_then(|p| p.parent())
         .map(std::path::Path::to_path_buf)
         .or_else(|| {
-            default_store_path()
+            resolve_existing_store_path()
                 .parent()
                 .map(std::path::Path::to_path_buf)
         })
@@ -3438,7 +3439,7 @@ fn store_search_progress(
 
 impl ApplicationServiceState {
     pub fn new() -> Self {
-        Self::with_store_path(default_store_path())
+        Self::with_store_path(resolve_existing_store_path())
     }
 
     pub fn with_store_path(path: PathBuf) -> Self {
@@ -10816,7 +10817,7 @@ pub fn resolve_app_data_dir(state: &ApplicationServiceState) -> std::path::PathB
         .agent_application()
         .data_root()
         .or_else(|| {
-            default_store_path()
+            resolve_existing_store_path()
                 .parent()
                 .map(std::path::Path::to_path_buf)
         })
@@ -12645,7 +12646,7 @@ pub fn compute_application_usage_statistics(
     }
     sqlite_candidates.push(data_root.join("tasks.sqlite3"));
     sqlite_candidates.push(data_root.join("store.sqlite"));
-    sqlite_candidates.push(default_store_path());
+    sqlite_candidates.push(resolve_existing_store_path());
     sqlite_candidates.push(data_root.join("insar.sqlite"));
     let sqlite_size_bytes = sqlite_candidates
         .iter()
@@ -13247,7 +13248,7 @@ fn resolve_primary_sqlite_path(
     }
     candidates.push(data_root.join("tasks.sqlite3"));
     candidates.push(data_root.join("store.sqlite"));
-    candidates.push(default_store_path());
+    candidates.push(resolve_existing_store_path());
     candidates.push(data_root.join("insar.sqlite"));
     for path in &candidates {
         if path.is_file() {
