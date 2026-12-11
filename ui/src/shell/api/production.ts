@@ -253,6 +253,7 @@ export async function createTask(
     ...(options?.include_precise_orbit === undefined
       ? {}
       : { include_precise_orbit: options.include_precise_orbit }),
+    ...(options?.reacquire_requested === true ? { reacquire_requested: true } : {}),
   });
 }
 

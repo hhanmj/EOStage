@@ -31,6 +31,67 @@ use serde_json::{json, Map, Value};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// A stored (uncompressed) ZIP with one entry (a real archive, so the
+/// precheck's structural probe accepts the completed task's file).
+fn minimal_zip(data: &[u8]) -> Vec<u8> {
+    let name = b"payload.bin";
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+    let mut central = Vec::new();
+    central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+    central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    central.extend_from_slice(&0_u32.to_le_bytes());
+    central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    central.extend_from_slice(&0_u32.to_le_bytes());
+    central.extend_from_slice(name);
+    let directory_offset = out.len() as u64;
+    let directory_size = central.len() as u64;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&(1_u16).to_le_bytes());
+    out.extend_from_slice(&(1_u16).to_le_bytes());
+    out.extend_from_slice(&(directory_size as u32).to_le_bytes());
+    out.extend_from_slice(&(directory_offset as u32).to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
+/// A little-endian TIFF with one strip at the end of the file.
+fn minimal_tiff(strip: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42_u16.to_le_bytes());
+    out.extend_from_slice(&8_u32.to_le_bytes());
+    let entries: [(u16, u16, u32, u32); 4] = [
+        (256, 3, 1, 4),
+        (257, 3, 1, 4),
+        (273, 4, 1, 8 + 2 + 4 * 12 + 4),
+        (279, 4, 1, strip.len() as u32),
+    ];
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, kind, count, value) in entries {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(strip);
+    out
+}
+
 struct TempWorkspace(PathBuf);
 impl TempWorkspace {
     fn new(label: &str) -> Self {
@@ -172,13 +233,16 @@ impl DownloadWorker for SelectiveWorker {
         {
             fs::create_dir_all(&work.task.output_root).unwrap();
             let destination = work.task.output_root.join(&work.item.display_name);
-            fs::write(&destination, b"hello-scene!").unwrap();
+            // A real ZIP: the precheck now verifies real structure, so a
+            // completed task must leave an intact archive on disk.
+            let zip = minimal_zip(b"hello-scene!");
+            fs::write(&destination, &zip).unwrap();
             return DownloadItemResult {
                 task_id: work.task.task_id,
                 item_id,
                 outcome: DownloadOutcome::Completed,
                 destination,
-                bytes_written: 12,
+                bytes_written: zip.len() as u64,
                 attempt_count: 1,
                 failure: None,
                 finished_at: "2026-07-25T00:00:05Z".to_owned(),
@@ -744,7 +808,10 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
     // AND finds another pre-existing file directly inside an alternate target_dir.
     let alt_dir = ws.0.join("alt-target");
     fs::create_dir_all(&alt_dir).unwrap();
-    fs::write(alt_dir.join("LOCAL_ONLY.tif"), b"raster").unwrap();
+    fs::write(alt_dir.join("LOCAL_ONLY.tif"), minimal_tiff(b"raster")).unwrap();
+    // An explicit target_dir is scanned exclusively (Blocker-2): the
+    // completed task's file must physically be in alt_dir too.
+    fs::write(alt_dir.join("SCENE_A.zip"), minimal_zip(b"hello-scene!")).unwrap();
 
     let matches = service
         .check_existing_downloaded_scenes(
@@ -753,16 +820,19 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
                     scene_id: "scene-a".to_owned(),
                     file_name: "SCENE_A.zip".to_owned(),
                     target_relpath: None,
+                    expected_bytes: None,
                 },
                 ExistingDownloadCheckItem {
                     scene_id: "scene-local".to_owned(),
                     file_name: "LOCAL_ONLY.tif".to_owned(),
                     target_relpath: None,
+                    expected_bytes: None,
                 },
                 ExistingDownloadCheckItem {
                     scene_id: "scene-missing".to_owned(),
                     file_name: "MISSING.zip".to_owned(),
                     target_relpath: None,
+                    expected_bytes: None,
                 },
             ],
             Some(alt_dir.to_string_lossy().into_owned()),
@@ -779,6 +849,7 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
                 scene_id: "bad".to_owned(),
                 file_name: "../secret".to_owned(),
                 target_relpath: None,
+                expected_bytes: None,
             }],
             Some(alt_dir.to_string_lossy().into_owned()),
         )

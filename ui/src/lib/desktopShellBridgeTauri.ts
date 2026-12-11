@@ -4834,6 +4834,9 @@ export function createTauriDesktopShellBridge(
           if (typeof request.include_precise_orbit === "boolean") {
             options.include_precise_orbit = request.include_precise_orbit;
           }
+          if (request.reacquire_requested === true) {
+            options.reacquire_requested = true;
+          }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {
               batch_id: request.batch_id,
@@ -4891,11 +4894,17 @@ export function createTauriDesktopShellBridge(
         checkExistingDownloadedScenes: (
           items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
           targetDir: string | null = null,
+          options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
         ) =>
           dependencies.invoke("check_existing_downloaded_scenes", {
             items,
             targetDir,
-          }) as Promise<import("../shell/api/types.ts").ExistingDownloadMatch[]>,
+            ...(options?.searchBatchId ? { searchBatchId: options.searchBatchId } : {}),
+            ...(options?.selectedIds && options.selectedIds.length > 0
+              ? { selectedIds: options.selectedIds }
+              : {}),
+            ...(options?.allMatching ? { allMatching: true } : {}),
+          }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>,
         taskOverview: async () => {
           const raw = await dependencies.invoke("application_task_overview");
           return parseTaskOverview(raw);

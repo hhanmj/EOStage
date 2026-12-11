@@ -4829,6 +4829,21 @@ impl ApplicationServiceState {
             .check_existing_downloaded_scenes(items, target_dir)
     }
 
+    /// The structured download precheck: verified intact files plus the
+    /// corrupted/incomplete ones that must be re-downloaded, with reason
+    /// codes. When `search_batch_id` is named the authoritative file names
+    /// and expected sizes come from the frozen batch snapshot.
+    pub fn check_existing_downloaded_scenes_precheck(
+        &self,
+        request: insar_application_service::ExistingDownloadPrecheckRequest,
+    ) -> Result<
+        insar_application_service::ExistingDownloadPrecheckResult,
+        insar_application_service::ApplicationServiceError,
+    > {
+        self.service
+            .check_existing_downloaded_scenes_precheck(request)
+    }
+
     pub fn update_download_task(
         &self,
         request: &StoreUpdateTaskRequest,

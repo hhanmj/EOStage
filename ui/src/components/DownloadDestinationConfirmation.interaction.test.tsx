@@ -238,7 +238,7 @@ test("companion Orbit is optional and follows the confirmed SLC directory", asyn
   assert.equal(checkbox.checked, false);
   fireEvent.click(checkbox);
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "选择目录" })); });
-  assert.ok(screen.getByText("SARscape 目录：F:/chosen/slc/Sentinel_Orbit/AUX_POEORB"));
+  assert.ok(screen.getByText("目录：F:/chosen/slc/Sentinel_Orbit/AUX_POEORB"));
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "创建下载任务" })); });
   assert.equal(confirmed.length, 1);
   assert.equal(confirmed[0].outputRoot, "F:/chosen/slc");
@@ -805,4 +805,125 @@ test("XYZ Tianditu submission failure keeps modal open, displays error, and offe
   assert.ok(screen.getByRole("dialog", { name: "确认下载任务" }));
   fireEvent.click(screen.getByTestId("confirm-open-tianditu-account-btn"));
   assert.deepEqual(accountTargets, ["tianditu"]);
+});
+
+test("precheck UI separates complete_existing (skippable) from corrupted_or_incomplete (re-download) with localized reasons", () => {
+  const completeExisting = Array.from({ length: 116 }, (_, idx) => ({
+    scene_id: `S1A_IW_SLC__1SDV_${String(idx + 1).padStart(3, "0")}`,
+    file_name: `S1A_IW_SLC__1SDV_20260101T000000_${String(idx + 1).padStart(3, "0")}.zip`,
+    path: `F:/downloads/default/S1A_IW_SLC__1SDV_20260101T000000_${String(idx + 1).padStart(3, "0")}.zip`,
+    actual_bytes: 4_200_000_000,
+    expected_bytes: 4_200_000_000,
+  }));
+
+  render(
+    <DownloadDestinationConfirmation
+      draft={draft()}
+      chooseDirectory={async () => null}
+      onCancel={() => undefined}
+      onConfirm={async () => undefined}
+      duplicatePolicy="skip"
+      precheckResult={{
+        existing_count: 116,
+        existing_scenes: completeExisting.map((item) => ({
+          scene_id: item.scene_id,
+          path: item.path,
+          size_bytes: item.actual_bytes,
+        })),
+        complete_existing: completeExisting,
+        corrupted_or_incomplete: [
+          {
+            scene_id: "S1A_CORRUPT_ZIP",
+            file_name: "S1A_IW_SLC__1SDV_20260102T000000_CORRUPT.zip",
+            path: "F:/downloads/default/S1A_IW_SLC__1SDV_20260102T000000_CORRUPT.zip",
+            actual_bytes: 512,
+            expected_bytes: 4_200_000_000,
+            reason_code: "truncated_zip",
+          },
+          {
+            scene_id: "S1A_PART_FILE",
+            file_name: "S1A_IW_SLC__1SDV_20260103T000000_PARTIAL.zip",
+            path: "F:/downloads/default/S1A_IW_SLC__1SDV_20260103T000000_PARTIAL.zip",
+            actual_bytes: 1024,
+            expected_bytes: 4_200_000_000,
+            reason_code: "incomplete_part",
+          },
+        ],
+      }}
+    />,
+  );
+
+  const completePanel = screen.getByTestId("download-duplicate-policy");
+  assert.match(completePanel.textContent ?? "", /完整已存在：116 景（默认跳过）/);
+  assert.match(completePanel.textContent ?? "", /跳过完整文件仅下载其余/);
+  assert.match(completePanel.textContent ?? "", /全部重新下载/);
+
+  const corruptedPanel = screen.getByTestId("download-corrupted-precheck");
+  assert.match(corruptedPanel.textContent ?? "", /损坏或不完整：2 景（将自动重新下载）/);
+  assert.match(corruptedPanel.textContent ?? "", /压缩包截断\/损坏/);
+  assert.match(corruptedPanel.textContent ?? "", /断点下载未完成 \(\.part\)/);
+});
+
+test("companion checkboxes (Orbit/GACOS/DEM) share unified rounded-square shape and high-contrast checked tokens while radios stay circular", () => {
+  render(
+    <DownloadDestinationConfirmation
+      draft={createDownloadAcquisitionDraft({
+        sourceBatchId: "batch-checkbox-shape",
+        sourceBatchRevision: 1,
+        selectionScope: "checked",
+        selectedProductIds: ["S1A_001"],
+        selectedProductCount: 1,
+        acquisition: {
+          kind: "sentinel1",
+          frozenParameters: {
+            allow_companion_orbit: true,
+            download_orbit: true,
+            allow_companion_gacos: true,
+            request_gacos: true,
+            request_dem: true,
+          },
+        },
+        destinationPrefill: "F:/downloads/s1",
+        layout: "direct",
+        taskPolicy: "manual",
+        concurrency: 2,
+      })}
+      activeResourceId="asf.sentinel1-slc.v1"
+      chooseDirectory={async () => null}
+      onCancel={() => undefined}
+      onConfirm={async () => undefined}
+      onConfirmSarCompanions={async () => undefined}
+      duplicatePolicy="skip"
+      precheckResult={{
+        existing_count: 1,
+        existing_scenes: [{ scene_id: "S1A_001", path: "F:/downloads/s1/S1A_001.zip", size_bytes: 1024 }],
+        complete_existing: [
+          {
+            scene_id: "S1A_001",
+            file_name: "S1A_001.zip",
+            path: "F:/downloads/s1/S1A_001.zip",
+            actual_bytes: 1024,
+          },
+        ],
+        corrupted_or_incomplete: [],
+      }}
+    />,
+  );
+
+  const orbitInput = screen.getByRole("checkbox", { name: /同时下载精密轨道/ }) as HTMLInputElement;
+  const gacosInput = screen.getByTestId("confirm-checkbox-gacos") as HTMLInputElement;
+  const demInput = screen.getByTestId("confirm-checkbox-dem") as HTMLInputElement;
+  for (const input of [orbitInput, gacosInput, demInput]) {
+    assert.equal(input.checked, true);
+    const visualBox = input.nextElementSibling as HTMLElement | null;
+    assert.ok(visualBox, "checkbox should render a visual rounded-square box");
+    assert.equal(visualBox.getAttribute("data-checkbox-shape"), "rounded-square");
+    assert.match(visualBox.className, /rounded-sp-sm/);
+    assert.match(visualBox.className, /bg-sp-accent-strong/);
+    assert.match(visualBox.className, /text-sp-accent-ink/);
+  }
+
+  for (const radio of screen.getAllByRole("radio")) {
+    assert.match(radio.className, /rounded-full/);
+  }
 });

@@ -165,6 +165,7 @@ fn options() -> UnifiedCreateTaskOptions {
         layout: DownloadLayout::Direct,
         concurrency: 1,
         include_precise_orbit: None,
+        reacquire_requested: false,
     }
 }
 

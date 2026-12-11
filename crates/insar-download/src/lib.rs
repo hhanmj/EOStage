@@ -238,6 +238,8 @@ pub use file_core::{
     part_completed_bytes, part_path, plan_download_target, plan_sar_catalog_target, read_exact_at,
     DownloadFileError, FilePreparation, ResolvedPartContext,
 };
+// The canonical read-only structural probe (local-reuse D3), reused by the
+// application-service download precheck so integrity has one source of truth.
 pub use hdf5_plugin_isolation::{
     establish_hdf5_plugin_isolation, establish_hdf5_process_isolation,
     hdf5_plugin_isolation_established, hdf5_plugin_loading_disabled, hdf5_process_isolation_status,
@@ -246,6 +248,7 @@ pub use hdf5_plugin_isolation::{
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
 #[doc(hidden)]
 pub use hdf5_plugin_isolation::{Hdf5TestLock, Hdf5TestLockGuard, HDF5_TEST_LOCK};
+pub use local_reuse::{probe_existing_file, probe_existing_path, StructuralIntegrity};
 // Used by the live-acceptance local qualification tests in
 // nisar_subset_writer_tests.rs, which offline-nisar-subset-test-support also
 // compiles outside cfg(test); other builds with the feature leave it unused.

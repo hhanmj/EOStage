@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight, FolderOpen, Loader2 } from "lucide-react";
 import { useI18n, type MessageKey, type MessageValues } from "@/i18n";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
@@ -16,7 +17,13 @@ import {
   type LandsatContentSelection,
 } from "@/lib/landsatAssetSelection";
 import { landsatAssetDisplayName, landsatAssetRoleLabel } from "@/lib/landsatAssetDetails";
-import type { AccountId } from "@/shell/api/types";
+import type {
+  AccountId,
+  ExistingDownloadFileProblem,
+  ExistingDownloadFileState,
+  ExistingDownloadPrecheckResult,
+} from "@/shell/api/types";
+import { truncateMiddle } from "@/shell/api/rowProjection";
 import type { DesktopLandsatAssetDetail } from "@/lib/desktopShellBridge";
 import {
   SENTINEL2_L1C_BANDS,
@@ -234,6 +241,8 @@ export interface DownloadDestinationConfirmationProps {
     outputDir: string;
   }) => Promise<void>;
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
+  precheckResult?: ExistingDownloadPrecheckResult | null;
+  precheckLoading?: boolean;
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (p: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
@@ -241,6 +250,8 @@ export interface DownloadDestinationConfirmationProps {
 }
 
 const NISAR_POL_OPTIONS = ["HH", "HV", "VV", "VH"] as const;
+const RADIO_INPUT_CLASS =
+  "h-4 w-4 shrink-0 appearance-none rounded-full border border-sp-line bg-sp-surface checked:border-[5px] checked:border-sp-accent-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer";
 
 export function DownloadDestinationConfirmation({
   draft,
@@ -257,6 +268,8 @@ export function DownloadDestinationConfirmation({
   onConfirmOpticalDelivery,
   onConfirmSarCompanions,
   duplicateMatches,
+  precheckResult,
+  precheckLoading,
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
@@ -278,6 +291,27 @@ export function DownloadDestinationConfirmation({
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
+
+  const completeExisting: ExistingDownloadFileState[] = useMemo(() => {
+    if (precheckResult) {
+      return precheckResult.complete_existing;
+    }
+    if (duplicateMatches && duplicateMatches.length > 0) {
+      return duplicateMatches.map((m) => ({
+        scene_id: m.scene_id,
+        file_name: m.path.split(/[\\/]/).pop() || m.scene_id,
+        path: m.path,
+        actual_bytes: typeof m.size_bytes === "number" ? m.size_bytes : 0,
+        expected_bytes: null,
+      }));
+    }
+    return [];
+  }, [precheckResult, duplicateMatches]);
+
+  const corruptedOrIncomplete: ExistingDownloadFileProblem[] = useMemo(
+    () => precheckResult?.corrupted_or_incomplete ?? [],
+    [precheckResult],
+  );
 
   // Unified delivery sheet controls (Item 3)
   const datasetFamily = useMemo(
@@ -719,51 +753,104 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
-        {duplicateMatches && duplicateMatches.length > 0 && (
+        {precheckLoading && (
+          <div
+            data-testid="download-precheck-loading"
+            className="mt-4 flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface-muted/50 px-3 py-2 text-xs text-sp-text-secondary"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            <span>{t("panels.downloadDestination.precheckScanning")}</span>
+          </div>
+        )}
+
+        {completeExisting.length > 0 && (
           <div
             data-testid="download-duplicate-policy"
-            className="mt-4 space-y-2 rounded-sp-md border border-sp-warning-border/60 bg-sp-warning-bg/20 p-3 text-xs"
+            className="mt-4 space-y-2.5 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
           >
-            <div className="font-semibold text-sp-text">
-              {t("panels.downloadDestination.existingDuplicateTitle", {
-                count: duplicateMatches.length,
-              })}
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-emerald-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.existingCompleteTitle", {
+                  count: completeExisting.length,
+                })}
+              </span>
             </div>
-            <div className="max-h-24 space-y-1 overflow-y-auto text-sp-text-muted">
-              {duplicateMatches.map((dup) => (
-                <div key={`${dup.scene_id}:${dup.path}`} className="flex items-center justify-between gap-2 font-mono">
-                  <span className="truncate" title={dup.path}>
-                    {dup.scene_id} · {dup.path}
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
+              {completeExisting.map((item) => (
+                <div key={`${item.scene_id}:${item.path}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={item.path}>
+                    {truncateMiddle(item.file_name || item.scene_id, 22, 16)}
                   </span>
-                  {typeof dup.size_bytes === "number" && dup.size_bytes > 0 && (
-                    <span className="shrink-0 tabular-nums">{formatByteSize(dup.size_bytes)}</span>
+                  {item.actual_bytes > 0 && (
+                    <span className="shrink-0 tabular-nums text-sp-text-muted">
+                      {formatByteSize(item.actual_bytes)}
+                    </span>
                   )}
                 </div>
               ))}
             </div>
-            <div className="flex flex-wrap items-center gap-4 pt-1">
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-sp-text">
+            <div className="flex flex-wrap items-center gap-4 border-t border-sp-line pt-2">
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
                 <input
                   type="radio"
                   name="download-duplicate-policy"
                   value="skip"
+                  className={RADIO_INPUT_CLASS}
                   checked={resolvedDuplicatePolicy === "skip"}
                   disabled={busy}
                   onChange={() => handleDuplicatePolicySelect("skip")}
                 />
-                <span>{t("panels.downloadDestination.existingDuplicateSkip")}</span>
+                <span>{t("panels.downloadDestination.existingCompleteSkip")}</span>
               </label>
-              <label className="inline-flex items-center gap-1.5 cursor-pointer text-sp-text">
+              <label className="inline-flex items-center gap-2 cursor-pointer py-0.5 text-sp-text">
                 <input
                   type="radio"
                   name="download-duplicate-policy"
                   value="overwrite"
+                  className={RADIO_INPUT_CLASS}
                   checked={resolvedDuplicatePolicy === "overwrite"}
                   disabled={busy}
                   onChange={() => handleDuplicatePolicySelect("overwrite")}
                 />
                 <span>{t("panels.downloadDestination.existingDuplicateOverwrite")}</span>
               </label>
+            </div>
+          </div>
+        )}
+
+        {corruptedOrIncomplete.length > 0 && (
+          <div
+            data-testid="download-corrupted-precheck"
+            className="mt-3 space-y-2 rounded-sp-md border border-sp-line bg-sp-card p-3 text-xs"
+          >
+            <div className="flex items-center gap-2 font-semibold text-sp-text">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-sp-sem-amber-dot" aria-hidden="true" />
+              <span>
+                {t("panels.downloadDestination.corruptedPrecheckTitle", {
+                  count: corruptedOrIncomplete.length,
+                })}
+              </span>
+            </div>
+            <div className="text-sp-text-muted">
+              {t("panels.downloadDestination.corruptedPrecheckNote")}
+            </div>
+            <div className="max-h-28 space-y-1 overflow-y-auto text-sp-text-muted">
+              {corruptedOrIncomplete.map((prob) => (
+                <div key={`${prob.scene_id}:${prob.path}:${prob.reason_code}`} className="flex items-center justify-between gap-2 font-mono">
+                  <span className="min-w-0 truncate text-sp-text-secondary" title={prob.path}>
+                    {truncateMiddle(prob.file_name || prob.scene_id, 22, 16)}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2 font-sans">
+                    <span className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-danger-bg px-1.5 py-0.5 text-[11px] font-medium text-sp-danger-text">
+                      {t(`panels.downloadDestination.problemReason.${prob.reason_code}` as MessageKey)}
+                    </span>
+                    <span className="font-mono tabular-nums text-sp-text-muted">
+                      {formatByteSize(prob.actual_bytes)}
+                    </span>
+                  </span>
+                </div>
+              ))}
             </div>
           </div>
         )}
@@ -777,6 +864,7 @@ export function DownloadDestinationConfirmation({
                   type="radio"
                   name="unified-delivery-mode"
                   value="aoi_subset"
+                  className={RADIO_INPUT_CLASS}
                   checked={unifiedDeliveryChoice === "aoi_subset"}
                   disabled={busy}
                   onChange={() => setUnifiedDeliveryChoice("aoi_subset")}
@@ -795,6 +883,7 @@ export function DownloadDestinationConfirmation({
                   type="radio"
                   name="unified-delivery-mode"
                   value="full_archive"
+                  className={RADIO_INPUT_CLASS}
                   checked={unifiedDeliveryChoice === "full_archive"}
                   disabled={busy}
                   onChange={() => setUnifiedDeliveryChoice("full_archive")}
@@ -820,6 +909,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="nisar-frequency"
                         value={freq}
+                        className={RADIO_INPUT_CLASS}
                         checked={nisarFrequency === freq}
                         disabled={busy}
                         onChange={() => setNisarFrequency(freq)}
@@ -833,9 +923,8 @@ export function DownloadDestinationConfirmation({
                   {NISAR_POL_OPTIONS.map((pol) => {
                     const checked = nisarPolarizations.includes(pol);
                     return (
-                      <label key={pol} className="inline-flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
+                      <label key={pol} className="group inline-flex items-center gap-2 cursor-pointer py-0.5">
+                        <Checkbox
                           checked={checked}
                           disabled={busy}
                           onChange={() => {
@@ -887,9 +976,8 @@ export function DownloadDestinationConfirmation({
 
         {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_orbit === true && (
           <div className="mt-4 space-y-1.5 text-sm">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 checked={state.draft.acquisition.frozenParameters.download_orbit === true}
                 disabled={busy}
                 onChange={(event) => {
@@ -904,7 +992,7 @@ export function DownloadDestinationConfirmation({
                   }
                 }}
               />
-              {t("panels.downloadDestination.companionOrbitOption")}
+              <span>{t("panels.downloadDestination.companionOrbitOption")}</span>
             </label>
             {state.draft.acquisition.frozenParameters.download_orbit === true && (
               <span className="inline-block rounded-full bg-sp-surface-muted text-sp-accent px-2 py-0.5 text-xs font-medium">
@@ -920,9 +1008,8 @@ export function DownloadDestinationConfirmation({
 
         {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_gacos === true && (
           <div className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 data-testid="confirm-checkbox-gacos"
                 checked={state.draft.acquisition.frozenParameters.request_gacos === true}
                 disabled={busy}
@@ -940,7 +1027,7 @@ export function DownloadDestinationConfirmation({
               <span>{t("panels.downloadDestination.companionGacos")}（大气延迟 ZTD）</span>
             </label>
             <p className="text-xs text-muted-foreground">
-              按所选影像日期与空间范围自动向 www.gacos.net 提交申请，结果生成后会发往已配置的通知邮箱，并在下载中心跟进导入。
+              {t("panels.downloadDestination.companionGacosNote")}
             </p>
           </div>
         )}
@@ -953,14 +1040,12 @@ export function DownloadDestinationConfirmation({
             <div className="text-xs font-semibold text-sp-text">
               {t("panels.downloadDestination.companionSectionTitle")}
             </div>
-            <label className="flex items-center gap-2 cursor-pointer rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover transition-colors">
-              <input
-                type="checkbox"
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
                 data-testid="confirm-checkbox-dem"
                 checked={sarIncludeDem}
                 disabled={busy}
                 onChange={(event) => setSarIncludeDem(event.target.checked)}
-                className="h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
               />
               <span className="text-sp-text">{t("panels.downloadDestination.companionDemOption")}</span>
             </label>
@@ -969,27 +1054,23 @@ export function DownloadDestinationConfirmation({
                 data-testid="confirm-dem-subtoggles"
                 className="ml-6 flex flex-col gap-1 border-l border-sp-line pl-3 text-xs"
               >
-                <label className="flex items-center gap-2 cursor-pointer rounded-sp-sm px-2 py-1 hover:bg-sp-hover transition-colors">
-                  <input
-                    type="checkbox"
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
                     data-testid="confirm-checkbox-dem-wgs84"
                     checked={demConvertToWgs84}
                     disabled={busy}
                     onChange={(event) => setDemConvertToWgs84(event.target.checked)}
-                    className="h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
                   />
                   <span className="text-sp-text-secondary">
                     {t("panels.downloadDestination.companionDemWgs84")}
                   </span>
                 </label>
-                <label className="flex items-center gap-2 cursor-pointer rounded-sp-sm px-2 py-1 hover:bg-sp-hover transition-colors">
-                  <input
-                    type="checkbox"
+                <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+                  <Checkbox
                     data-testid="confirm-checkbox-dem-sarscape"
                     checked={demExportSarscape}
                     disabled={busy}
                     onChange={(event) => setDemExportSarscape(event.target.checked)}
-                    className="h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent shrink-0"
                   />
                   <span className="text-sp-text-secondary">
                     {t("panels.downloadDestination.companionDemSarscape")}
@@ -1010,6 +1091,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="sentinel2-delivery-form"
                     value="safe_archive"
+                    className={RADIO_INPUT_CLASS}
                     checked={sentinel2Delivery === "safe_archive"}
                     disabled={busy || sentinel2Parameters.safe_archive_available !== true}
                     onChange={() => dispatch({ type: "sentinel2_delivery_changed", deliveryForm: "safe_archive" })}
@@ -1026,6 +1108,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="sentinel2-delivery-form"
                     value="analysis_bands"
+                    className={RADIO_INPUT_CLASS}
                     checked={sentinel2Delivery === "analysis_bands"}
                     disabled={busy || sentinel2Parameters.analysis_bands_available !== true}
                     onChange={() => dispatch({ type: "sentinel2_delivery_changed", deliveryForm: "analysis_bands" })}
@@ -1080,6 +1163,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="sentinel2-band-preset"
                         value={preset}
+                        className={RADIO_INPUT_CLASS}
                         checked={sentinel2BandPreset === preset}
                         disabled={busy}
                         onChange={() => dispatch({ type: "sentinel2_band_preset_changed", preset })}
@@ -1097,9 +1181,9 @@ export function DownloadDestinationConfirmation({
                   {sentinel2BandPreset === "custom" && (
                     <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                       {sentinel2BandCatalog.map((band) => (
-                        <label key={band.key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                          <input
-                            type="checkbox"
+                        <label key={band.key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                          <Checkbox
+                            className="mt-0.5"
                             checked={sentinel2SelectedBandSet.has(band.key)}
                             disabled={busy}
                             onChange={() => dispatch({ type: "sentinel2_band_toggled", bandKey: band.key })}
@@ -1144,6 +1228,7 @@ export function DownloadDestinationConfirmation({
                     type="radio"
                     name="hls-band-preset"
                     value={preset}
+                    className={RADIO_INPUT_CLASS}
                     checked={hlsBandPreset === preset}
                     disabled={busy}
                     onChange={() => dispatch({ type: "hls_band_preset_changed", preset })}
@@ -1163,9 +1248,9 @@ export function DownloadDestinationConfirmation({
               {hlsBandPreset === "custom" && (
                 <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                   {hlsBandCatalog.map((band) => (
-                    <label key={band.key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                      <input
-                        type="checkbox"
+                    <label key={band.key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                      <Checkbox
+                        className="mt-0.5"
                         checked={hlsSelectedBandSet.has(band.key)}
                         disabled={busy}
                         onChange={() => dispatch({ type: "hls_band_toggled", bandKey: band.key })}
@@ -1206,6 +1291,7 @@ export function DownloadDestinationConfirmation({
                         type="radio"
                         name="landsat-content-selection"
                         value={selection}
+                        className={RADIO_INPUT_CLASS}
                         checked={landsatContentSelection === selection}
                         disabled={disabled}
                         onChange={() => dispatch({ type: "landsat_content_changed", selection })}
@@ -1226,9 +1312,9 @@ export function DownloadDestinationConfirmation({
                 {landsatContentSelection === "custom" && landsatAssets.length > 0 && (
                   <div className="max-h-64 space-y-0.5 overflow-y-auto rounded-sp-md border border-sp-line bg-sp-card p-1.5">
                     {landsatAssets.map((asset) => (
-                      <label key={asset.asset_key} className="flex items-start gap-2 rounded-sp-sm px-2 py-1.5 hover:bg-sp-hover">
-                        <input
-                          type="checkbox"
+                      <label key={asset.asset_key} className="group flex items-start gap-2.5 rounded-sp-sm px-2 py-1.5 cursor-pointer hover:bg-sp-hover">
+                        <Checkbox
+                          className="mt-0.5"
                           checked={landsatSelectedAssetSet.has(asset.asset_key)}
                           disabled={busy}
                           onChange={() => dispatch({ type: "landsat_asset_toggled", assetKey: asset.asset_key })}
@@ -1266,6 +1352,7 @@ export function DownloadDestinationConfirmation({
                       type="radio"
                       name="landsat-delivery-form"
                       value="official_archive"
+                      className={RADIO_INPUT_CLASS}
                       checked={landsatDelivery === "official_archive"}
                       disabled={busy || landsatParameters.official_archive_available !== true}
                       onChange={() => dispatch({ type: "landsat_delivery_changed", deliveryForm: "official_archive" })}
@@ -1280,6 +1367,7 @@ export function DownloadDestinationConfirmation({
                       type="radio"
                       name="landsat-delivery-form"
                       value="complete_asset_set"
+                      className={RADIO_INPUT_CLASS}
                       checked={landsatDelivery === "complete_asset_set"}
                       disabled={busy || landsatParameters.complete_asset_set_available !== true}
                       onChange={() => dispatch({ type: "landsat_delivery_changed", deliveryForm: "complete_asset_set" })}

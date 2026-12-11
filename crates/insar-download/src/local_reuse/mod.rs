@@ -31,6 +31,8 @@ pub(crate) use gate::{
     scan_local_reuse, GateRequest, ScanReuse,
 };
 pub(crate) use probe::{ProbeFormat, ProbeOutcome};
+// The canonical read-only structural probe the precheck reuses (D3).
+pub use probe::{probe_existing_file, probe_existing_path, StructuralIntegrity};
 pub(crate) use quarantine::{conflict_stamp, quarantine_conflict, CONFLICT_MARKER};
 
 use crate::checksum::ChecksumAlgorithm;

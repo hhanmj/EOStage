@@ -175,6 +175,7 @@ fn search_start_works_while_task_preflight_is_waiting() {
                 layout: DownloadLayout::Direct,
                 concurrency: 1,
                 include_precise_orbit: None,
+                reacquire_requested: false,
             },
             &preflight,
         )
