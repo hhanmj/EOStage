@@ -22,6 +22,7 @@ import { cn } from "@/lib/utils";
 import { t, useI18n } from "@/i18n";
 import { isTauriDesktopHost } from "@/lib/bridge.ts";
 import { HoverHintLabel } from "@/components/desktop/HoverHintLabel.tsx";
+import { Checkbox } from "@/components/ui/checkbox";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { SpSelect } from "@/components/ui/SpSelect";
 import type { AgentChannelModel, AgentReasoningLevel } from "@/lib/generated/v3-contracts";
@@ -871,7 +872,7 @@ function ChannelModelInlineEditor({
             />
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1 text-[13px] text-sp-text-secondary">
               <div className="flex items-center gap-1">
                 <label htmlFor={`${fieldUid}-ctx`}>{t("settings.channels.contextWindow")}</label>
@@ -995,13 +996,11 @@ function ChannelModelInlineEditor({
                         : "bg-sp-card text-sp-text-secondary hover:bg-sp-hover"
                     )}
                   >
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       aria-label={t("settings.channels.imageInputLabel", { index: modelIndex + 1 })}
                       checked={isImageEnabled}
                       disabled={disabled}
                       onChange={(event) => toggleMediaInputType("image", event.target.checked)}
-                      className="h-3.5 w-3.5 accent-sp-accent-fill"
                     />
                     <span>{t("settings.channels.imageInput")}</span>
                   </label>
@@ -1076,15 +1075,13 @@ function ChannelModelInlineEditor({
                         : "bg-sp-card text-sp-text-secondary hover:bg-sp-hover"
                     )}
                   >
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       aria-label={t("settings.channels.supportsToolsLabel", { index: modelIndex + 1 })}
                       checked={isToolsEnabled}
                       disabled={disabled}
                       onChange={(event) =>
                         update({ supports_tools: event.target.checked }, "supports_tools")
                       }
-                      className="h-3.5 w-3.5 accent-sp-accent-fill"
                     />
                     <span>{t("settings.channels.supportsTools")}</span>
                   </label>
@@ -1560,12 +1557,10 @@ export function ChannelModelsFetchDialog({
           className="eo-settings-input h-9"
         />
         <label className="flex cursor-pointer items-center gap-2 text-[13px] text-sp-text-secondary">
-          <input
-            type="checkbox"
+          <Checkbox
             aria-label={t("settings.channels.smartFilterLabel")}
             checked={smartFilter}
             onChange={(e) => setSmartFilter(e.target.checked)}
-            className="h-4 w-4 accent-sp-accent-fill"
           />
           <span>{t("settings.channels.smartFilterLabel")}</span>
         </label>
@@ -1605,8 +1600,7 @@ export function ChannelModelsFetchDialog({
                   checked.has(id) && "bg-sp-selected font-normal"
                 )}
               >
-                <input
-                  type="checkbox"
+                <Checkbox
                   aria-label={t("settings.channels.selectModel", { id })}
                   checked={checked.has(id)}
                   onChange={() =>
@@ -1617,7 +1611,6 @@ export function ChannelModelsFetchDialog({
                       return next;
                     })
                   }
-                  className="h-4 w-4 accent-sp-accent-fill"
                 />
                 <span className="min-w-0 flex-1 truncate font-mono text-[13px]">{id}</span>
                 {checked.has(id) && <Check className="h-3.5 w-3.5 shrink-0 text-sp-text" />}

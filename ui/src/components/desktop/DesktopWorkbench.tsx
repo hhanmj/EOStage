@@ -12330,7 +12330,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         {/* 内容区（浮起式四圆角纯白主画布 + 左侧层叠边缘阴影） */}
         <div
           data-testid="eo-workspace-island"
-          className="sp-quiet-main-plane relative flex flex-1 min-w-0 flex-col overflow-hidden bg-white dark:bg-[#18191d]"
+          className="sp-quiet-main-plane relative flex flex-1 min-w-0 flex-col overflow-hidden bg-sp-surface"
         >
           {/* 非阻塞可关闭 TaskRef 提示条 (P0-7) */}
           {taskWarning && (
