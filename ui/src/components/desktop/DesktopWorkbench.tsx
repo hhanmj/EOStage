@@ -190,6 +190,7 @@ import {
   getSavedCompanionExtentMode,
   isSentinel1Resource,
   resolveAuxiliaryExtent,
+  startCompanionDemForExplicitBbox,
 } from "@/lib/companionDownloadLogic";
 import {
   executeCompanionGacosRequest,
@@ -7132,32 +7133,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const startCop30 = async (
         opts: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
       ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
-        const anyGisWork = opts.convertToWgs84Ellipsoid || opts.exportSarscape;
         try {
-          let res = await startDemDownloadBbox(
-            bbox.west,
-            bbox.east,
-            bbox.south,
-            bbox.north,
+          const res = await startCompanionDemForExplicitBbox(
+            bbox,
             outputDir,
-            "COP30",
-            "auto",
-            anyGisWork,
-            "auto",
             opts,
+            startDemDownloadBbox,
           );
-          if (res && !res.ok && (res as { code?: string }).code === "DEM_AOI_BBOX_STALE") {
-            res = await startDemDownload(
-              outputDir,
-              "COP30",
-              "auto",
-              anyGisWork,
-              "auto",
-              opts,
-            );
-          }
           if (res && res.ok) {
             return { ok: true };
+          }
+          if (res && res.code === "DEM_AOI_BBOX_STALE") {
+            return { ok: false, error: res.error ?? undefined };
           }
           const missing = detectMissingComponentsFromError(res, { sourceDatumOrDataset: "COP30" });
           if (missing.length > 0) {

@@ -23,6 +23,7 @@ import {
   planDemDownloadBbox,
   startDemDownloadBbox,
 } from "../../lib/bridge.ts";
+import { startCompanionDemForExplicitBbox } from "../../lib/companionDownloadLogic.ts";
 
 test.afterEach(() => {
   cleanup();
@@ -872,4 +873,73 @@ test("9. Major-2-R2: onConfirm runs before onConfirmSarCompanions and rejected p
     "onConfirm",
     "onConfirmSarCompanions:true:false:true",
   ]);
+});
+
+test("10. Codex P1: scene_coverage bbox mismatch returns DEM_AOI_BBOX_STALE error and never silently downloads wrong study AOI", async () => {
+  const createdTasks: unknown[] = [];
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  const validCore = {
+    readiness: { schema_version: 11, ready: true },
+    workspace_context: {
+      workspace_id: "workspace-dem",
+      workspace_root: "E:/EOStage/ws",
+      workspace_name: "Workspace",
+      project_id: "project-dem",
+      project_name: "Project",
+      region_id: "region-dem",
+      region_name: "Region",
+    },
+    region_aoi: {
+      region_id: "region-dem",
+      revision: 1,
+      display_name: "StudyAOI",
+      bbox: [117.0, 31.8, 117.2, 32.0],
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[117.0, 31.8], [117.2, 31.8], [117.2, 32.0], [117.0, 32.0], [117.0, 31.8]]],
+      },
+      source: "drawn",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+    region_aois: [],
+    dem_source_identity: null,
+    tasks: [],
+    legacy_task_warnings: [],
+    workbench: null,
+  };
+
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      coreRestore: async () => ({
+        ok: true,
+        readiness: { contract: "application.v1", status: "ready", store_schema_version: 11 },
+        core: validCore as never,
+      }),
+      createStandaloneDemTask: async (req) => {
+        createdTasks.push(req);
+        return {
+          ok: true,
+          readiness: { contract: "application.v1", status: "ready", store_schema_version: 11 },
+          core: validCore as never,
+        };
+      },
+    } as never,
+  });
+
+  // scene_coverage bbox differs from Store StudyAOI [117.0, 117.2, 31.8, 32.0]
+  const sceneCoverageBbox = { west: 116.5, east: 117.8, south: 31.2, north: 32.5, crs: "EPSG:4326" };
+  const outcome = await startCompanionDemForExplicitBbox(
+    sceneCoverageBbox,
+    "E:/EOStage/dem-out",
+    { convertToWgs84Ellipsoid: true, exportSarscape: false },
+    startDemDownloadBbox,
+  );
+
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "DEM_AOI_BBOX_STALE");
+  assert.ok(outcome.error && outcome.error.includes("不一致"));
+  assert.equal(createdTasks.length, 0, "must never silently create a DEM task for the wrong study AOI");
 });

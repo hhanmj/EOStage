@@ -133,6 +133,50 @@ export function setSavedCompanionDemPreference(resourceId: string, enabled: bool
   }
 }
 
+export async function startCompanionDemForExplicitBbox(
+  bbox: Bbox,
+  outputDir: string,
+  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+  startDemDownloadBboxFn: (
+    west: number,
+    east: number,
+    south: number,
+    north: number,
+    outputDir: string,
+    dataset: string,
+    keySource: string,
+    convert: boolean,
+    provider: string,
+    options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+  ) => Promise<{ ok: boolean; code?: string | null; error?: string | null }>,
+): Promise<{ ok: boolean; code?: string | null; error?: string | null }> {
+  const anyGisWork = options.convertToWgs84Ellipsoid || options.exportSarscape;
+  const res = await startDemDownloadBboxFn(
+    bbox.west,
+    bbox.east,
+    bbox.south,
+    bbox.north,
+    outputDir,
+    "COP30",
+    "auto",
+    anyGisWork,
+    "auto",
+    options,
+  );
+  if (res && res.ok) {
+    return { ok: true };
+  }
+  if (res && res.code === "DEM_AOI_BBOX_STALE") {
+    return {
+      ok: false,
+      code: "DEM_AOI_BBOX_STALE",
+      error:
+        "伴随 DEM 范围与当前研究区 AOI 不一致（当前桌面端仅支持按已绑定研究区 AOI 创建 DEM 任务）；请切换伴随范围为「研究区范围」或先更新研究区后再试。",
+    };
+  }
+  return res;
+}
+
 export function getSavedCompanionDemExportOptions(resourceId: string): {
   convertToWgs84Ellipsoid: boolean;
   exportSarscape: boolean;
