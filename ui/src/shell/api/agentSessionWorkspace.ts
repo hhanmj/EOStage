@@ -1571,10 +1571,17 @@ export function buildDetachedWorkbenchHandoffPatch(
     aoiLabel: preState ? preState.aoiLabel : "",
   };
   if (remainingBatches.length > 0) {
+    const savedFilter = preState?.activeBatchFilter;
+    const canRestoreSavedFilter =
+      savedFilter === "all" ||
+      (typeof savedFilter === "string" &&
+        remainingBatches.some((b) => b.batchId === savedFilter));
+    const currentFilter = workspace?.activeBatchFilter;
     const requestedFilter =
-      workspace?.activeBatchFilter === importedBatchId
-        ? (preState?.activeBatchFilter ?? "all")
-        : (workspace?.activeBatchFilter ?? preState?.activeBatchFilter ?? "all");
+      (currentFilter === importedBatchId || currentFilter === "all" || !currentFilter) &&
+      canRestoreSavedFilter
+        ? savedFilter!
+        : (currentFilter ?? (canRestoreSavedFilter ? savedFilter! : "all"));
     const projected = projectAgentSessionBatchCollection(remainingBatches, requestedFilter);
     return {
       ...restoredAoiPatch,

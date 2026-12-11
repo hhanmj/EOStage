@@ -631,4 +631,79 @@ test("Agent titlebar Map Panel badge isolates Agent session count from Map Workb
       );
     }
   );
+
+  await suite.test(
+    "7. Codex P2 #2 regression: multi-batch session restores selected activeBatchFilter after Toggle ON -> Toggle OFF",
+    () => {
+      const s1Scenes = Array.from({ length: 4 }, (_, i) => ({
+        ...makeScene(`s1-own-${i + 1}`),
+        source_id: "science.sentinel-1.standard.v1",
+      }));
+      const s2Scenes = Array.from({ length: 7 }, (_, i) => makeScene(`s2-own-${i + 1}`));
+      const manualScenes = Array.from({ length: 5 }, (_, i) => ({
+        ...makeScene(`manual-${i + 1}`),
+        source_id: "science.landsat.c2-l2.v1",
+      }));
+
+      const preState: HandoffPreStateSnapshot = {
+        workingAoi: null,
+        workingGeometry: null,
+        aoiLabel: "",
+        activeBatchFilter: "batch-s2-7",
+      };
+
+      const sessionAfterToggleOn: AgentSessionWorkspaceState = {
+        sessionId: "sess-multibatch",
+        workingAoi: null,
+        workingGeometry: null,
+        aoiLabel: "",
+        batchId: "batch-imported-250",
+        resourceId: "science.landsat.c2-l2.v1",
+        scenes: [...s1Scenes, ...s2Scenes, ...manualScenes],
+        batchTotalCount: 261,
+        batches: [
+          {
+            batchId: "batch-s1-4",
+            resourceId: "science.sentinel-1.standard.v1",
+            revision: 1,
+            scenes: s1Scenes,
+            rowStates: new Map(),
+            totalCount: 4,
+            updatedAtMs: 1000,
+          },
+          {
+            batchId: "batch-s2-7",
+            resourceId: "science.sentinel-2.l2a.v1",
+            revision: 1,
+            scenes: s2Scenes,
+            rowStates: new Map(),
+            totalCount: 7,
+            updatedAtMs: 1500,
+          },
+          {
+            batchId: "batch-imported-250",
+            resourceId: "science.landsat.c2-l2.v1",
+            revision: 0,
+            scenes: manualScenes,
+            rowStates: new Map(),
+            totalCount: 250,
+            updatedAtMs: 2000,
+          },
+        ],
+        // Toggle ON sets activeBatchFilter to "all"
+        activeBatchFilter: "all",
+      };
+
+      const detachPatch = buildDetachedWorkbenchHandoffPatch(
+        sessionAfterToggleOn,
+        "batch-imported-250",
+        preState
+      );
+
+      assert.equal(detachPatch.activeBatchFilter, "batch-s2-7");
+      assert.equal(detachPatch.batchId, "batch-s2-7");
+      assert.equal(detachPatch.batchTotalCount, 7);
+      assert.equal(detachPatch.batches?.length, 2);
+    }
+  );
 });
