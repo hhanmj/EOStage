@@ -635,6 +635,7 @@ export const agent: Messages["agent"] = {
     enableSwipeBtn: "左右スワイプ比較を開始",
   },
   workPanel: {
+    runsLabel: "実行履歴",
     emptyNoDownloads: "この実行ではダウンロードタスクが作成されていません",
   },
   homeStarters: {

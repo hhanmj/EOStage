@@ -1587,6 +1587,11 @@ function triggerCsvDownload(csv: string, filename = "eostage-table.csv"): boolea
   }
 }
 
+function isUnbrokenIdentifierCell(raw: string): boolean {
+  const trimmed = raw.trim().replace(/^`+|`+$/g, "");
+  return trimmed.length > 0 && trimmed.length <= 64 && /^[A-Za-z0-9_./:-]+$/.test(trimmed);
+}
+
 function MarkdownTableContent({
   headers,
   alignments,
@@ -1627,13 +1632,19 @@ function MarkdownTableContent({
           <tr key={`${keyPrefix}-tr-${rIdx}`} className="hover:bg-sp-hover transition-colors duration-fast">
             {row.map((cell, cIdx) => {
               const align = alignments[cIdx] ?? "left";
+              const isIdentifierCell = isUnbrokenIdentifierCell(cell);
               return (
                 <td
                   key={`${keyPrefix}-td-${rIdx}-${cIdx}`}
                   className={cn(
                     relaxed
-                      ? "px-4 py-2 text-sp-text align-top min-w-[84px] max-w-[440px] break-words"
-                      : "px-3 py-1.5 text-sp-text align-top min-w-[84px] max-w-[420px] break-words",
+                      ? "px-4 py-2 text-sp-text align-top min-w-[84px] break-normal"
+                      : "px-3 py-1.5 text-sp-text align-top min-w-[84px] break-normal",
+                    isIdentifierCell
+                      ? "whitespace-nowrap"
+                      : relaxed
+                        ? "max-w-[440px]"
+                        : "max-w-[420px]",
                     align === "center" && "text-center",
                     align === "right" && "text-right tabular-nums",
                     align === "left" && "text-left"

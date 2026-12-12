@@ -574,8 +574,10 @@ import {
   cleanStaleFilterValues,
   isNisarLogicalResourceId,
   isNisarSBandResourceId,
+  resolveEffectiveNumericBounds,
   resolveNisarProductLevel,
 } from "@/shell/api/sarFilterProfile";
+import { validateConditions } from "@/shell/api/manualConditionsLogic";
 import { mergeRowStates } from "@/shell/api/rowStateSync";
 import { withCreatePending, withoutCreatePending } from "@/shell/api/creatingFeedback";
 import {
@@ -597,6 +599,17 @@ export interface DesktopWorkbenchProps {
 const SIDEBAR_EXPANDED_KEY = "eostage.shell.sidebarExpanded";
 const SIDEBAR_WIDTH_KEY = "eostage.shell.sidebarWidth";
 const SHELL_FONT_SIZE_KEY = "eostage.shell.fontSize";
+const WORKBENCH_ACTIVE_RESOURCE_KEY = "eostage.workbench.activeResourceId";
+
+function readPersistedWorkbenchResourceId(): string {
+  if (typeof window === "undefined") return "science.sentinel-1.standard.v1";
+  try {
+    const saved = window.localStorage.getItem(WORKBENCH_ACTIVE_RESOURCE_KEY);
+    return saved && saved.trim() ? saved.trim() : "science.sentinel-1.standard.v1";
+  } catch {
+    return "science.sentinel-1.standard.v1";
+  }
+}
 
 // DEM_RESOURCE_ID_TO_CODE / DEM_CODE_TO_RESOURCE_ID imported from @/lib/demSources
 
@@ -890,7 +903,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     navigate(fallback);
   }, [navigate]);
 
-  const [scientificMode, setScientificMode] = useState<ScientificMode>("sar");
+  const [scientificMode, setScientificMode] = useState<ScientificMode>(() =>
+    DEM_RESOURCE_ID_TO_CODE[readPersistedWorkbenchResourceId()] ? "dem" : "sar",
+  );
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
 
   // 切片 5: DEV 门控的 hash 参数直达助手栏状态
@@ -1346,11 +1361,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [route, agentPanelOpen]);
 
   // 3. C1 契约数据源身份与多源视图 (注册表 ID 作为唯一身份)
-  const [activeResourceId, setActiveResourceId] = useState<string>("science.sentinel-1.standard.v1");
+  const [activeResourceId, setActiveResourceId] = useState<string>(() =>
+    readPersistedWorkbenchResourceId(),
+  );
   const activeResourceIdRef = useRef(activeResourceId);
   activeResourceIdRef.current = activeResourceId;
   const lastImageResourceIdRef = useRef<string>("science.sentinel-1.standard.v1");
   const [availableSources, setAvailableSources] = useState<SourceDescriptor[]>([]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(WORKBENCH_ACTIVE_RESOURCE_KEY, activeResourceId);
+    } catch {
+      // Ignore storage write errors in restricted environments.
+    }
+  }, [activeResourceId]);
+  useEffect(() => {
+    if (availableSources.length === 0) return;
+    const exists =
+      availableSources.some((s) => s.resource_id === activeResourceId) ||
+      Boolean(CATALOG_METADATA_REGISTRY[activeResourceId]) ||
+      Boolean(DEM_RESOURCE_ID_TO_CODE[activeResourceId]);
+    if (!exists) {
+      setActiveResourceId("science.sentinel-1.standard.v1");
+      setScientificMode("sar");
+    }
+  }, [availableSources, activeResourceId]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
   const agentKnownSourceViewsRef = useRef<SourceView[]>([]);
@@ -1435,7 +1471,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [_burstStrategy, setBurstStrategy] = useState<"all" | "primary">("all");
 
   // 模式专属扩展状态 (A3: 仅保留真实命令使用的状态)
-  const [demSource, setDemSource] = useState<string>("COP30");
+  const [demSource, setDemSource] = useState<string>(
+    () => DEM_RESOURCE_ID_TO_CODE[readPersistedWorkbenchResourceId()] || "COP30",
+  );
   const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(true);
   const [exportSarscape, setExportSarscape] = useState<boolean>(true);
   const [orbitSourceType, setOrbitSourceType] = useState<"current" | "local">("current");
@@ -2960,6 +2998,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       ? byCode
                       : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful"),
                   );
+                  if (!p.batch_id) {
+                    setScenes([]);
+                    setSelectedSceneId(null);
+                    setCheckedSceneIds(new Set());
+                    setAllMatchingSelected(false);
+                    setExcludedSceneIds(new Set());
+                  }
                 }
               }
               const rawViews = await getSourceViews();
@@ -5453,7 +5498,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               lastTriggerErrorRef.current = ssoMsg;
               if (isCurrentSearch() && isCurrentResultContext()) {
                 setInlineToolResult({ ok: false, message: ssoMsg });
-                setTaskOutcomeNotice({ tone: "danger", text: ssoMsg });
+                setTaskOutcomeNotice(null);
               }
               finishSearchBusy();
               return false;
@@ -6014,7 +6059,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     });
               if (isCurrentSearch() && isCurrentResultContext()) {
                 setInlineToolResult({ ok: true, message: summaryMsg });
-                if (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) {
+                if (
+                  (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
+                  isSourceSearchOnly(effectiveResourceId)
+                ) {
                   setTaskOutcomeNotice(null);
                 } else {
                   setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
@@ -6036,6 +6084,41 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setTaskOutcomeNotice({ tone: "danger", text: errMsg });
               setSearchError(errMsg);
             }
+            finishSearchBusy();
+            return false;
+          }
+        }
+
+        const sarProfile = sarFilterProfile(activeResourceId);
+        if (sarProfile) {
+          const sarErrors = validateConditions({
+            relativeOrbit,
+            path,
+            frame,
+            relativeOrbitProfile: sarProfile.relativeOrbit
+              ? resolveEffectiveNumericBounds(sarProfile.relativeOrbit, platforms)
+              : null,
+            pathProfile: sarProfile.path
+              ? resolveEffectiveNumericBounds(sarProfile.path, platforms)
+              : null,
+            frameProfile: sarProfile.frame
+              ? {
+                  ...sarProfile.frame,
+                  ...resolveEffectiveNumericBounds(sarProfile.frame, platforms),
+                }
+              : null,
+            startDate,
+            endDate,
+          });
+          if (sarErrors.length > 0) {
+            const errMsg = sarErrors.map((e) => e.message).join("；");
+            lastTriggerErrorRef.current = errMsg;
+            setSearchError(errMsg);
+            setScenes([]);
+            setSelectedSceneId(null);
+            setCheckedSceneIds(new Set());
+            setAllMatchingSelected(false);
+            setExcludedSceneIds(new Set());
             finishSearchBusy();
             return false;
           }
@@ -6429,6 +6512,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           setInlineToolResult({ ok: true, message: planMsg });
           if (!explicitOverrideOutputDir) {
+            if (!targetDemDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: `geodata-direct-dem-${effectiveDemSource}`,
               sourceBatchRevision: 0,
@@ -6870,6 +6959,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         // 静默切换备用光学数据源并重试
       } else {
         setSearchError(fullErrorText);
+        if (scientificMode === "sar") {
+          setScenes([]);
+          setSelectedSceneId(null);
+          setCheckedSceneIds(new Set());
+          setAllMatchingSelected(false);
+          setExcludedSceneIds(new Set());
+        }
         if (scientificMode === "dem" || scientificMode === "convert") {
           const missing = detectMissingComponentsFromError(err, {
             sourceDatumOrDataset:
@@ -8731,7 +8827,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (isSourceSearchOnly(activeResourceId)) {
           setTaskOutcomeNotice({
             tone: "danger",
-            text: "DLR EnMAP L2A 仅支持公开目录检索；原始影像归档需前往 https://eoweb.dlr.de 登录下载。",
+            text: translate("mapWorkbench.desktop.enmapSearchOnlyNotice"),
           });
           return;
         }
@@ -9360,7 +9456,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isSourceSearchOnly(activeResourceId)) {
         setTaskOutcomeNotice({
           tone: "danger",
-          text: "DLR EnMAP L2A 仅支持公开目录检索；原始影像归档需前往 https://eoweb.dlr.de 登录下载。",
+          text: translate("mapWorkbench.desktop.enmapSearchOnlyNotice"),
         });
         return;
       }
@@ -11491,13 +11587,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [navigate, handleSelectSource],
   );
 
+  const useAgentTopbarAoi =
+    effectivePageRoute === "agent" ||
+    (effectivePageRoute === "history" && Boolean(agentEffectiveAoi));
   const aoiSummaryText = useMemo(() => {
-    const activeAoi = effectivePageRoute === "agent" ? agentEffectiveAoi : workingAoi;
-    const activeLabel = effectivePageRoute === "agent" ? agentEffectiveAoiLabel : aoiLabel;
+    const activeAoi = useAgentTopbarAoi ? agentEffectiveAoi : workingAoi;
+    const activeLabel = useAgentTopbarAoi ? agentEffectiveAoiLabel : aoiLabel;
     if (!activeAoi) return null;
     if (activeLabel && activeLabel.trim()) return activeLabel.trim();
     return `${activeAoi.south.toFixed(2)}°~${activeAoi.north.toFixed(2)}°N, ${activeAoi.west.toFixed(2)}°~${activeAoi.east.toFixed(2)}°E`;
-  }, [effectivePageRoute, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
+  }, [useAgentTopbarAoi, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
 
   const [dataCatalogOpen, setDataCatalogOpen] = useState(false);
   const [dataCatalogGeeOnly, setDataCatalogGeeOnly] = useState(false);
@@ -12191,11 +12290,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         onOpenDataCatalog={() => handleOpenDataCatalog()}
         aoiSummary={aoiSummaryText}
         onOpenAoiModal={() => {
-          adminModalCallerRef.current = effectivePageRoute === "agent" ? "agent" : "workbench";
+          adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";
           setShowAdminModal(true);
         }}
         onClearAoi={
-          effectivePageRoute === "agent"
+          useAgentTopbarAoi
             ? (agentEffectiveAoi || agentEffectiveScenes.length > 0 ? handleAgentClearAoi : undefined)
             : (workingAoi || scenes.length > 0 || syncedAgentLayers.length > 0 ? handleClearAoi : undefined)
         }

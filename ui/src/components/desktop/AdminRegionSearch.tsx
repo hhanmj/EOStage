@@ -579,6 +579,7 @@ export function AdminRegionSearch({
                 : t("mapWorkbench.conditions.adminSearchPlaceholder")
             }
             value={draft ?? displayValue}
+            title={draft === null && workingAoi && displayValue ? displayValue : undefined}
             onFocus={() => {
               setDraft((value) => value ?? (workingAoi ? aoiLabel : ""));
               setNotice(null);
@@ -611,7 +612,7 @@ export function AdminRegionSearch({
               scheduleSearch(event.currentTarget.value, true);
             }}
             className={cn(
-              "h-9 w-full rounded-[8px] border border-sp-line bg-sp-card pl-7 text-xs leading-normal text-sp-text placeholder:text-sp-text-muted outline-none focus:border-sp-accent focus:ring-1 focus:ring-sp-accent",
+              "h-9 w-full truncate rounded-[8px] border border-sp-line bg-sp-card pl-7 text-xs leading-normal text-sp-text placeholder:text-sp-text-muted outline-none focus:border-sp-accent focus:ring-1 focus:ring-sp-accent",
               showSearchingSpinner || (hasInlineUndo !== hasInlineClear)
                 ? "pr-7"
                 : hasInlineUndo && hasInlineClear

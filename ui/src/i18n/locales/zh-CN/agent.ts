@@ -633,6 +633,7 @@ export const agent = {
     enableSwipeBtn: "开启左右卷帘对比",
   },
   workPanel: {
+    runsLabel: "对话运行",
     emptyNoDownloads: "本次运行未发起下载任务",
   },
   homeStarters: {
