@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eostage.local/contracts/v3/agent-landsat-availability.v1.schema.json",
+  "title": "EOStage Agent Landsat availability v1",
+  "$defs": {
+    "satellite": {
+      "type": "string",
+      "enum": ["landsat_4", "landsat_5", "landsat_7", "landsat_8", "landsat_9"]
+    },
+    "providerId": {
+      "type": "string",
+      "enum": ["microsoft.planetary-computer", "usgs.eros.m2m"]
+    },
+    "errorCode": {
+      "type": "string",
+      "enum": [
+        "MISSING_WORKING_AOI",
+        "INVALID_DATE_RANGE",
+        "DATE_RANGE_TOO_LARGE",
+        "INVALID_CLOUD_COVER",
+        "INVALID_SATELLITE",
+        "USGS_CREDENTIALS_REQUIRED",
+        "GEE_ACCOUNT_REQUIRED_NO_APPROXIMATION",
+        "UNSUPPORTED_MODE_IN_P0",
+        "RATE_LIMITED_429",
+        "REQUEST_CANCELLED",
+        "PROVIDER_UNAVAILABLE"
+      ]
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "group_by", "output", "start_date", "end_date", "satellites"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["archive_scenes", "clear_observations"]
+        },
+        "group_by": {
+          "type": "string",
+          "enum": ["year", "wrs2"]
+        },
+        "output": {
+          "type": "string",
+          "enum": ["json", "csv", "geotiff"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["auto", "microsoft.planetary-computer", "usgs.eros.m2m"]
+        },
+        "start_date": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "end_date": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "satellites": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/satellite" }
+        },
+        "max_cloud_cover": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "yearlyRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["year", "by_satellite", "total_scenes"],
+      "properties": {
+        "year": {
+          "type": "integer",
+          "minimum": 1972,
+          "maximum": 2100
+        },
+        "by_satellite": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["landsat_4", "landsat_5", "landsat_7", "landsat_8", "landsat_9"],
+          "properties": {
+            "landsat_4": { "type": "integer", "minimum": 0 },
+            "landsat_5": { "type": "integer", "minimum": 0 },
+            "landsat_7": { "type": "integer", "minimum": 0 },
+            "landsat_8": { "type": "integer", "minimum": 0 },
+            "landsat_9": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "total_scenes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "success": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ok",
+        "mode",
+        "group_by",
+        "metric",
+        "metric_definition",
+        "is_derived_statistics",
+        "is_clear_observation_count",
+        "provider_id",
+        "collection_ids",
+        "date_range",
+        "cloud_cover_lte",
+        "satellites",
+        "yearly_series",
+        "summary"
+      ],
+      "properties": {
+        "ok": { "const": true },
+        "mode": { "const": "archive_scenes" },
+        "group_by": { "const": "year" },
+        "metric": { "const": "archive_scene_count" },
+        "metric_definition": { "type": "string", "minLength": 1 },
+        "is_derived_statistics": { "const": true },
+        "is_clear_observation_count": { "const": false },
+        "provider_id": { "$ref": "#/$defs/providerId" },
+        "collection_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "date_range": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["start_date", "end_date", "inclusive_end_date"],
+          "properties": {
+            "start_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+            "end_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+            "inclusive_end_date": { "const": true }
+          }
+        },
+        "cloud_cover_lte": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "satellites": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/satellite" }
+        },
+        "yearly_series": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/yearlyRow" }
+        },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "total_scenes",
+            "active_years",
+            "peak_year",
+            "peak_year_scenes",
+            "zero_scene_years",
+            "queried_cell_count",
+            "pruned_cell_count"
+          ],
+          "properties": {
+            "total_scenes": { "type": "integer", "minimum": 0 },
+            "active_years": { "type": "integer", "minimum": 0 },
+            "peak_year": { "type": ["integer", "null"] },
+            "peak_year_scenes": { "type": "integer", "minimum": 0 },
+            "zero_scene_years": {
+              "type": "array",
+              "items": { "type": "integer" }
+            },
+            "queried_cell_count": { "type": "integer", "minimum": 0 },
+            "pruned_cell_count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "csv_content": { "type": ["string", "null"] }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "code", "message", "retryable"],
+      "properties": {
+        "ok": { "const": false },
+        "code": { "$ref": "#/$defs/errorCode" },
+        "message": { "type": "string", "minLength": 1 },
+        "retryable": { "type": "boolean" },
+        "required_account": {
+          "type": ["string", "null"],
+          "enum": ["usgs_m2m", "gee", null]
+        }
+      }
+    }
+  }
+}
