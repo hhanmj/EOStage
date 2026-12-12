@@ -6063,6 +6063,22 @@ pub async fn application_experiment_project_get(
 }
 
 #[tauri::command]
+pub async fn application_experiment_project_query(
+    window: tauri::WebviewWindow,
+    query: insar_application_service::ExperimentProjectQuery,
+) -> Result<insar_application_service::ExperimentProjectSnapshot, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .experiment_project_query(&query)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_experiment_project_add_task(
     window: tauri::WebviewWindow,
     task_id: String,
@@ -6108,6 +6124,27 @@ pub async fn application_experiment_project_export(
             .map(std::path::PathBuf::from);
         app.state::<ApplicationServiceState>()
             .experiment_project_export(dir_opt)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_experiment_project_export_selected(
+    window: tauri::WebviewWindow,
+    export_dir: Option<String>,
+    item_ids: Vec<String>,
+) -> Result<insar_application_service::ExperimentProjectExportResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir_opt = export_dir
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from);
+        app.state::<ApplicationServiceState>()
+            .experiment_project_export_selected(dir_opt, &item_ids)
             .map_err(application_error)
     })
     .await
@@ -10287,6 +10324,21 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "application_experiment_project_query" => {
+            let arg_query: insar_application_service::ExperimentProjectQuery =
+                extract_cdp_arg(args, "query", "query")?;
+            match tauri::async_runtime::block_on(application_experiment_project_query(
+                window.clone(),
+                arg_query,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "application_experiment_project_add_task" => {
             let arg_task_id: String = extract_cdp_arg(args, "task_id", "taskId")?;
             match tauri::async_runtime::block_on(application_experiment_project_add_task(
@@ -10320,6 +10372,22 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(application_experiment_project_export(
                 window.clone(),
                 arg_export_dir,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_experiment_project_export_selected" => {
+            let arg_export_dir: Option<String> = extract_cdp_arg(args, "export_dir", "exportDir")?;
+            let arg_item_ids: Vec<String> = extract_cdp_arg(args, "item_ids", "itemIds")?;
+            match tauri::async_runtime::block_on(application_experiment_project_export_selected(
+                window.clone(),
+                arg_export_dir,
+                arg_item_ids,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

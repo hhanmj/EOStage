@@ -1761,9 +1761,11 @@ export type DesktopApplicationBridge = {
     y: number,
   ): Promise<{ data_base64: string; content_type: string } | null>;
   experimentProjectGet?(): Promise<any>;
+  experimentProjectQuery?(query: unknown): Promise<any>;
   experimentProjectAddTask?(taskId: string): Promise<any>;
   experimentProjectRemoveItem?(itemId: string): Promise<any>;
   experimentProjectExport?(exportDir?: string | null): Promise<any>;
+  experimentProjectExportSelected?(itemIds: string[], exportDir?: string | null): Promise<any>;
   desktopOnboardingStateGet?(): Promise<{ completed: boolean; returning_user?: boolean }>;
   desktopOnboardingStateSet?(completed: boolean): Promise<{ completed: boolean }>;
   desktopActiveResourceGet?(): Promise<string | null>;

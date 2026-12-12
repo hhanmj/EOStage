@@ -39,7 +39,8 @@ pub use dem_plan::{
     resolve_dem_export_options_from_flags, DemDeliverable, DemExportOptions,
 };
 pub use experiment_projects::{
-    ExperimentProjectExportResult, ExperimentProjectItemView, ExperimentProjectSnapshot,
+    ExperimentProjectExportResult, ExperimentProjectItemView, ExperimentProjectQuery,
+    ExperimentProjectSnapshot,
 };
 pub use optical_derived::{
     provider_network_policy_from_settings, read_network_policy_for_store_path,

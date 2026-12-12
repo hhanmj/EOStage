@@ -12511,6 +12511,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
               <DownloadCenterPage
                 tasks={c1Tasks}
+                aoiGeojson={workingGeometry}
                 onOpenFolder={handleOpenTaskOutput}
                 onHistoricalMutationApplied={() => taskOverviewSource.refreshNow()}
                 newTaskPolicy={sarDownloadPolicy ? { concurrency: sarDownloadPolicy.max_concurrent_items,

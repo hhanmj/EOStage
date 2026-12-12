@@ -4491,6 +4491,16 @@ impl ApplicationServiceState {
         self.service.experiment_project_get()
     }
 
+    pub fn experiment_project_query(
+        &self,
+        query: &insar_application_service::ExperimentProjectQuery,
+    ) -> Result<
+        insar_application_service::ExperimentProjectSnapshot,
+        insar_application_service::ApplicationServiceError,
+    > {
+        self.service.experiment_project_query(query)
+    }
+
     pub fn experiment_project_add_task(
         &self,
         task_id: &str,
@@ -4519,6 +4529,18 @@ impl ApplicationServiceState {
         insar_application_service::ApplicationServiceError,
     > {
         self.service.experiment_project_export(export_dir)
+    }
+
+    pub fn experiment_project_export_selected(
+        &self,
+        export_dir: Option<std::path::PathBuf>,
+        item_ids: &[String],
+    ) -> Result<
+        insar_application_service::ExperimentProjectExportResult,
+        insar_application_service::ApplicationServiceError,
+    > {
+        self.service
+            .experiment_project_export_selected(export_dir, item_ids)
     }
 
     pub fn nisar_remote_subset_capability(

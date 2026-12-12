@@ -34,7 +34,16 @@ pub struct ExperimentProjectItemRecord {
     pub provenance_path: Option<String>,
     pub size_bytes: u64,
     pub sha256: String,
+    /// Legacy field. Historical rows stored the active study AOI here; new
+    /// rows keep this null and store artifact coverage separately.
     pub bbox_json: Option<String>,
+    pub source_item_id: Option<String>,
+    pub source_acquisition_datetime: Option<String>,
+    pub source_footprint_geojson: Option<String>,
+    /// WGS84 artifact coverage read from a trusted provenance sidecar.
+    pub artifact_bbox_json: Option<String>,
+    /// unknown | artifact_bbox | legacy_aoi_bbox
+    pub coverage_status: String,
     pub license_id: String,
     pub added_at: String,
 }
@@ -53,12 +62,48 @@ pub struct ExperimentProjectUpsertItem {
     pub size_bytes: u64,
     pub sha256: String,
     pub bbox_json: Option<String>,
+    pub source_item_id: Option<String>,
+    pub source_acquisition_datetime: Option<String>,
+    pub source_footprint_geojson: Option<String>,
+    pub artifact_bbox_json: Option<String>,
+    pub coverage_status: String,
     pub license_id: String,
     pub timestamp: String,
 }
 
 pub struct ExperimentProjectStore {
     connection: Connection,
+}
+
+fn ensure_item_column(
+    connection: &Connection,
+    name: &str,
+    definition: &str,
+) -> Result<(), StoreError> {
+    let exists = {
+        let mut statement = connection
+            .prepare("PRAGMA table_info(experiment_project_items)")
+            .map_err(StoreError::Database)?;
+        let mut rows = statement.query([]).map_err(StoreError::Database)?;
+        let mut found = false;
+        while let Some(row) = rows.next().map_err(StoreError::Database)? {
+            if row.get::<_, String>(1).map_err(StoreError::Database)? == name {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if exists {
+        return Ok(());
+    }
+    connection
+        .execute(
+            &format!("ALTER TABLE experiment_project_items ADD COLUMN {name} {definition}"),
+            [],
+        )
+        .map_err(StoreError::Database)?;
+    Ok(())
 }
 
 impl ExperimentProjectStore {
@@ -101,12 +146,35 @@ impl ExperimentProjectStore {
                      size_bytes INTEGER NOT NULL,
                      sha256 TEXT NOT NULL,
                      bbox_json TEXT,
+                     source_item_id TEXT,
+                     source_acquisition_datetime TEXT,
+                     source_footprint_geojson TEXT,
+                     artifact_bbox_json TEXT,
+                     coverage_status TEXT NOT NULL DEFAULT 'unknown'
+                         CHECK(coverage_status IN ('unknown', 'artifact_bbox', 'legacy_aoi_bbox')),
                      license_id TEXT NOT NULL,
                      added_at TEXT NOT NULL,
                      UNIQUE(project_id, task_id)
                  ) STRICT;
                  CREATE INDEX IF NOT EXISTS idx_experiment_project_items_project
                      ON experiment_project_items(project_id, added_at, item_id);",
+            )
+            .map_err(StoreError::Database)?;
+        ensure_item_column(&connection, "source_item_id", "TEXT")?;
+        ensure_item_column(&connection, "source_acquisition_datetime", "TEXT")?;
+        ensure_item_column(&connection, "source_footprint_geojson", "TEXT")?;
+        ensure_item_column(&connection, "artifact_bbox_json", "TEXT")?;
+        ensure_item_column(
+            &connection,
+            "coverage_status",
+            "TEXT NOT NULL DEFAULT 'unknown' CHECK(coverage_status IN ('unknown', 'artifact_bbox', 'legacy_aoi_bbox'))",
+        )?;
+        connection
+            .execute(
+                "UPDATE experiment_project_items
+                 SET coverage_status = 'legacy_aoi_bbox'
+                 WHERE coverage_status = 'unknown' AND bbox_json IS NOT NULL",
+                [],
             )
             .map_err(StoreError::Database)?;
         Ok(Self { connection })
@@ -168,6 +236,16 @@ impl ExperimentProjectStore {
                 "experiment project item requires non-empty task_id and primary_artifact_path",
             ));
         }
+        if !matches!(
+            input.coverage_status.as_str(),
+            "unknown" | "artifact_bbox" | "legacy_aoi_bbox"
+        ) || (input.coverage_status == "artifact_bbox") != input.artifact_bbox_json.is_some()
+            || (input.coverage_status != "legacy_aoi_bbox" && input.bbox_json.is_some())
+        {
+            return Err(StoreError::invalid(
+                "experiment project item coverage status does not match artifact bbox",
+            ));
+        }
         let size_i64 = i64::try_from(input.size_bytes).map_err(|_| {
             StoreError::invalid("experiment project item size exceeds SQLite INTEGER range")
         })?;
@@ -198,8 +276,13 @@ impl ExperimentProjectStore {
                      size_bytes = ?8,
                      sha256 = ?9,
                      bbox_json = ?10,
-                     license_id = ?11,
-                     added_at = ?12
+                     source_item_id = ?11,
+                     source_acquisition_datetime = ?12,
+                     source_footprint_geojson = ?13,
+                     artifact_bbox_json = ?14,
+                     coverage_status = ?15,
+                     license_id = ?16,
+                     added_at = ?17
                  WHERE item_id = ?1",
                 params![
                     existing_id,
@@ -212,6 +295,11 @@ impl ExperimentProjectStore {
                     size_i64,
                     input.sha256,
                     input.bbox_json,
+                    input.source_item_id,
+                    input.source_acquisition_datetime,
+                    input.source_footprint_geojson,
+                    input.artifact_bbox_json,
+                    input.coverage_status,
                     input.license_id,
                     input.timestamp,
                 ],
@@ -232,8 +320,10 @@ impl ExperimentProjectStore {
                 "INSERT INTO experiment_project_items (
                      item_id, project_id, task_id, provider_id, dataset_id, task_type,
                      output_root, primary_artifact_path, provenance_path, size_bytes,
-                     sha256, bbox_json, license_id, added_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     sha256, bbox_json, source_item_id, source_acquisition_datetime,
+                     source_footprint_geojson, artifact_bbox_json, coverage_status,
+                     license_id, added_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     input.item_id,
                     input.project_id,
@@ -247,6 +337,11 @@ impl ExperimentProjectStore {
                     size_i64,
                     input.sha256,
                     input.bbox_json,
+                    input.source_item_id,
+                    input.source_acquisition_datetime,
+                    input.source_footprint_geojson,
+                    input.artifact_bbox_json,
+                    input.coverage_status,
                     input.license_id,
                     input.timestamp,
                 ],
@@ -343,7 +438,9 @@ fn load_project_and_items_tx(
         .prepare(
             "SELECT item_id, project_id, task_id, provider_id, dataset_id, task_type,
                     output_root, primary_artifact_path, provenance_path, size_bytes,
-                    sha256, bbox_json, license_id, added_at
+                    sha256, bbox_json, source_item_id, source_acquisition_datetime,
+                    source_footprint_geojson, artifact_bbox_json, coverage_status,
+                    license_id, added_at
              FROM experiment_project_items
              WHERE project_id = ?1
              ORDER BY added_at ASC, item_id ASC",
@@ -369,8 +466,13 @@ fn load_project_and_items_tx(
             size_bytes,
             sha256: row.get(10).map_err(StoreError::Database)?,
             bbox_json: row.get(11).map_err(StoreError::Database)?,
-            license_id: row.get(12).map_err(StoreError::Database)?,
-            added_at: row.get(13).map_err(StoreError::Database)?,
+            source_item_id: row.get(12).map_err(StoreError::Database)?,
+            source_acquisition_datetime: row.get(13).map_err(StoreError::Database)?,
+            source_footprint_geojson: row.get(14).map_err(StoreError::Database)?,
+            artifact_bbox_json: row.get(15).map_err(StoreError::Database)?,
+            coverage_status: row.get(16).map_err(StoreError::Database)?,
+            license_id: row.get(17).map_err(StoreError::Database)?,
+            added_at: row.get(18).map_err(StoreError::Database)?,
         });
     }
     Ok((project, items))
@@ -413,6 +515,11 @@ mod tests {
                     size_bytes: 128 + i as u64,
                     sha256: format!("sha-{i:064}"),
                     bbox_json: None,
+                    source_item_id: None,
+                    source_acquisition_datetime: None,
+                    source_footprint_geojson: None,
+                    artifact_bbox_json: None,
+                    coverage_status: "unknown".to_owned(),
                     license_id: "CC-BY-4.0 / Open".to_owned(),
                     timestamp: format!("2026-11-14T00:00:{i:02}Z"),
                 })
@@ -435,6 +542,11 @@ mod tests {
                 size_bytes: 256,
                 sha256: "updated-sha".to_owned(),
                 bbox_json: None,
+                source_item_id: None,
+                source_acquisition_datetime: None,
+                source_footprint_geojson: None,
+                artifact_bbox_json: None,
+                coverage_status: "unknown".to_owned(),
                 license_id: "CC BY-NC-SA 4.0".to_owned(),
                 timestamp: "2026-11-14T01:00:00Z".to_owned(),
             })
@@ -458,6 +570,11 @@ mod tests {
             size_bytes: 100,
             sha256: "overflow".to_owned(),
             bbox_json: None,
+            source_item_id: None,
+            source_acquisition_datetime: None,
+            source_footprint_geojson: None,
+            artifact_bbox_json: None,
+            coverage_status: "unknown".to_owned(),
             license_id: "CC-BY-4.0 / Open".to_owned(),
             timestamp: "2026-11-14T01:01:00Z".to_owned(),
         });
@@ -472,6 +589,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after_remove.len(), MAX_EXPERIMENT_PROJECT_ITEMS - 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_aoi_bbox_is_marked_and_never_promoted_to_artifact_coverage() {
+        let dir = std::env::temp_dir().join(format!(
+            "insar-store-exp-proj-legacy-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path =
+            ExperimentProjectStore::sibling_path_for_task_store(&dir.join("tasks.sqlite3"));
+        {
+            let connection = Connection::open(&db_path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE experiment_projects (
+                         project_id TEXT PRIMARY KEY,
+                         title TEXT NOT NULL,
+                         aoi_display_name TEXT,
+                         aoi_bbox_json TEXT,
+                         aoi_geojson TEXT,
+                         created_at TEXT NOT NULL,
+                         updated_at TEXT NOT NULL
+                     ) STRICT;
+                     CREATE TABLE experiment_project_items (
+                         item_id TEXT PRIMARY KEY,
+                         project_id TEXT NOT NULL,
+                         task_id TEXT NOT NULL,
+                         provider_id TEXT NOT NULL,
+                         dataset_id TEXT NOT NULL,
+                         task_type TEXT,
+                         output_root TEXT NOT NULL,
+                         primary_artifact_path TEXT NOT NULL,
+                         provenance_path TEXT,
+                         size_bytes INTEGER NOT NULL,
+                         sha256 TEXT NOT NULL,
+                         bbox_json TEXT,
+                         license_id TEXT NOT NULL,
+                         added_at TEXT NOT NULL,
+                         UNIQUE(project_id, task_id)
+                     ) STRICT;
+                     INSERT INTO experiment_projects VALUES
+                         ('default', '默认实验工程', 'study', '[117.15,31.80,117.28,31.88]', NULL,
+                          '2026-11-14T00:00:00Z', '2026-11-14T00:00:00Z');
+                     INSERT INTO experiment_project_items VALUES
+                         ('item-0', 'default', 'task-0', 'MPC', 'sentinel-2-l2a', NULL,
+                          '/tmp/out', '/tmp/out/scene.tif', NULL, 128, 'sha', '[117.15,31.80,117.28,31.88]',
+                          'CC-BY-4.0 / Open', '2026-11-14T00:00:00Z');",
+                )
+                .unwrap();
+        }
+
+        let mut store = ExperimentProjectStore::open(&db_path).unwrap();
+        let (_, items) = store.load_or_init_default("2026-11-14T00:01:00Z").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].coverage_status, "legacy_aoi_bbox");
+        assert!(items[0].artifact_bbox_json.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

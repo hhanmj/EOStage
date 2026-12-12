@@ -4034,6 +4034,9 @@ export function createTauriDesktopShellBridge(
       experimentProjectGet: async (): Promise<any> => {
         return tauriInvoke("application_experiment_project_get");
       },
+      experimentProjectQuery: async (query: unknown): Promise<any> => {
+        return tauriInvoke("application_experiment_project_query", { query });
+      },
       experimentProjectAddTask: async (taskId: string): Promise<any> => {
         return tauriInvoke("application_experiment_project_add_task", { taskId });
       },
@@ -4042,6 +4045,15 @@ export function createTauriDesktopShellBridge(
       },
       experimentProjectExport: async (exportDir?: string | null): Promise<any> => {
         return tauriInvoke("application_experiment_project_export", {
+          exportDir: exportDir ?? null,
+        });
+      },
+      experimentProjectExportSelected: async (
+        itemIds: string[],
+        exportDir?: string | null,
+      ): Promise<any> => {
+        return tauriInvoke("application_experiment_project_export_selected", {
+          itemIds,
           exportDir: exportDir ?? null,
         });
       },
