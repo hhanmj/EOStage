@@ -490,6 +490,7 @@ export const shell: Messages["shell"] = {
     noNotifications: "No new notifications",
     unread: "Unread",
     windowControls: "Window controls (native Windows)",
+    macosWindowControls: "Window controls",
     minimize: "Minimize",
     maximizeRestore: "Maximize / Restore",
     closeWindow: "Close window",

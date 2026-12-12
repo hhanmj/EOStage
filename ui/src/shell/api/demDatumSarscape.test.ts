@@ -11,7 +11,12 @@ import {
 } from "../../components/desktop/downloadFilterLogic.ts";
 import { humanTaskLabel } from "./taskCardNaming.ts";
 import { taskPageToSceneItems } from "./sceneProgress.ts";
-import { classifyDetailTaskKind } from "../../components/desktop/taskDetailLogic.ts";
+import {
+  classifyDetailTaskKind,
+  computeTaskDetailDeliveredBytes,
+  isDemRawDownloadOnly,
+  resolveTaskDetailProviderLabel,
+} from "../../components/desktop/taskDetailLogic.ts";
 import {
   mapCoreTaskSummaryToStoreTaskSummary,
   projectHistoryTaskSummaryToApplicationTask,
@@ -177,4 +182,119 @@ test("Major-1: history projection preserves operation and classifies compat.dem 
     provider_id: "compat.dem",
   });
   assert.notEqual(nullDatasetCompatDem.title, "SAR 影像");
+});
+
+test("Major-1: TaskDetailView DEM helpers resolve real provider, sum deliverables bytes, and detect raw-only DEM", () => {
+  const providerResolved = resolveTaskDetailProviderLabel(
+    {
+      provider: "compat.dem",
+      source_provider_id: "compat.dem",
+      data_channel: "COPERNICUS_AWS",
+      dataset: "COP30",
+      category: "dem_convert",
+      name: "Copernicus DEM 30m (GLO-30)",
+    },
+    "dem",
+    "未知",
+    "未知渠道",
+  );
+  assert.equal(providerResolved, "Copernicus AWS 公开 COG");
+
+  const datasetFallback = resolveTaskDetailProviderLabel(
+    {
+      provider: "compat.dem",
+      source_provider_id: "compat.dem",
+      data_channel: "",
+      dataset: "COP30",
+      category: "dem_convert",
+      name: "Copernicus DEM 30m (GLO-30)",
+    },
+    "dem",
+    "未知",
+    "未知渠道",
+  );
+  assert.notEqual(datasetFallback, "未知渠道");
+  assert.equal(datasetFallback, "Copernicus DEM 30m (GLO-30)");
+
+  const totalBytes = computeTaskDetailDeliveredBytes(
+    { bytes_reported: true, done_bytes: 158000 },
+    "dem",
+    [
+      {
+        bytes_completed: 158000,
+        destination: "/tmp/dem.tif",
+        item: {
+          metadata: {
+            dem_deliverables: [
+              { role: "raw_dem", path: "/tmp/dem.tif", size_bytes: 158000 },
+              { role: "ellipsoid_dem", path: "/tmp/dem_ellipsoid.tif", size_bytes: 158000 },
+              { role: "sarscape_dem", path: "/tmp/dem_dem", size_bytes: 159000 },
+              { role: "sarscape_hdr", path: "/tmp/dem_dem.hdr", size_bytes: 700 },
+              { role: "sarscape_sml", path: "/tmp/dem_dem.sml", size_bytes: 800 },
+            ],
+          },
+        },
+      },
+    ],
+  );
+  assert.equal(totalBytes, 476500);
+
+  assert.equal(
+    isDemRawDownloadOnly(
+      { frozen_search_params: { auto_convert_ellipsoid: false, export_sarscape: false } },
+      [],
+    ),
+    true,
+  );
+  assert.equal(
+    isDemRawDownloadOnly(
+      { frozen_search_params: { auto_convert_ellipsoid: true, export_sarscape: false } },
+      [],
+    ),
+    false,
+  );
+  assert.equal(
+    isDemRawDownloadOnly(
+      { frozen_search_params: {} },
+      [
+        {
+          bytes_completed: 158000,
+          destination: "/tmp/dem.tif",
+          item: {
+            metadata: {
+              dem_deliverables: [{ role: "raw_dem", path: "/tmp/dem.tif", size_bytes: 158000 }],
+            },
+          },
+        },
+      ],
+    ),
+    true,
+  );
+});
+
+test("computeTaskDetailDeliveredBytes deduplicates identical deliverable paths across antimeridian window items", () => {
+  const sharedDeliverables = [
+    { role: "raw_dem", path: "/tmp/dem/antimeridian_merged.tif", size_bytes: 158000 },
+    { role: "ellipsoid_dem", path: "/tmp/dem/antimeridian_merged_ellipsoid.tif", size_bytes: 158000 },
+    { role: "sarscape_dem", path: "/tmp/dem/antimeridian_merged_dem", size_bytes: 159000 },
+    { role: "sarscape_hdr", path: "/tmp/dem/antimeridian_merged_dem.hdr", size_bytes: 700 },
+    { role: "sarscape_sml", path: "/tmp/dem/antimeridian_merged_dem.sml", size_bytes: 800 },
+  ];
+  const totalBytes = computeTaskDetailDeliveredBytes(
+    { bytes_reported: true, done_bytes: 158000 },
+    "dem",
+    [
+      {
+        bytes_completed: 79000,
+        destination: "/tmp/dem/antimeridian_merged.tif",
+        item: { metadata: { dem_deliverables: sharedDeliverables } },
+      },
+      {
+        bytes_completed: 79000,
+        destination: "/tmp/dem/antimeridian_merged.tif",
+        item: { metadata: { dem_deliverables: sharedDeliverables } },
+      },
+    ],
+  );
+  assert.equal(totalBytes, 476500);
 });

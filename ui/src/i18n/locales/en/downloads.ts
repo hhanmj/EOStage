@@ -122,6 +122,7 @@ export const downloads: Messages["downloads"] = {
     taskName: "Task name",
     taskType: "Task type",
     demTask: "DEM conversion task",
+    demDownloadTask: "DEM download task",
     sceneTask: "Scene download task",
     gacosTask: "GACOS atmospheric delay request",
     orbitTask: "Precise orbit (POEORB)",

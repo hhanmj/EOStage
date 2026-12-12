@@ -474,7 +474,7 @@ export const shared: Messages["shared"] = {
   shellRoutes: {
     agent: "チャット",
     history: "すべてのチャット",
-    workbench: "地図ワークベンチ",
+    workbench: "マップワークベンチ",
     downloads: "ダウンロードセンター",
     plugins: "プラグインとスキル",
     settings: "設定",

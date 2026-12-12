@@ -488,6 +488,7 @@ export const shell = {
     noNotifications: "暂无新通知",
     unread: "未读",
     windowControls: "窗口控制（Windows 原生）",
+    macosWindowControls: "窗口控制",
     minimize: "最小化",
     maximizeRestore: "最大化 / 还原",
     closeWindow: "关闭窗口",

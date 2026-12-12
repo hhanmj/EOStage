@@ -35,7 +35,7 @@ test("full product name inserts break opportunities after underscores without tr
   assert.equal(view.container.querySelectorAll("wbr").length, scene.file_name!.split("_").length - 1);
 });
 
-test("dot-delimited HLS product name inserts break opportunities after dots and wraps safely", () => {
+test("dot-delimited HLS and long product names use middle-ellipsis truncation preserving start and suffix", () => {
   const hlsId = "HLS.S30.T51SUA.2025165T024529.v2.0";
   const view = render(<ProductName value={hlsId} />);
   assert.equal(view.container.textContent, hlsId);
@@ -52,8 +52,29 @@ test("dot-delimited HLS product name inserts break opportunities after dots and 
   const rowView = render(<CatalogResultRow scene={hlsScene} family="optical" />);
   const nameEl = rowView.getByTestId("product-name");
   assert.equal(nameEl.textContent, hlsId);
+  assert.equal(nameEl.getAttribute("title"), hlsId);
+  assert.equal(nameEl.className.includes("min-w-0 flex-1"), true);
   assert.equal(nameEl.className.includes("truncate"), false);
-  assert.equal(nameEl.className.includes("[overflow-wrap:anywhere]"), true);
+  const tailSpan = nameEl.querySelector("span.shrink-0");
+  assert.ok(tailSpan, "MiddleTruncateText must pin a shrink-0 tail span");
+  assert.ok(tailSpan.textContent?.endsWith(".v2.0"), `expected suffix .v2.0, got ${tailSpan.textContent}`);
+  cleanup();
+
+  for (const ext of [".zip", ".tif", ".h5"]) {
+    const longFile = `NISAR_L1_PR_RSLC_012_045_A_008_20250101T000000_20250101T000030_D00400_N_F_J_001${ext}`;
+    const extRow = render(
+      <CatalogResultRow
+        scene={{ ...scene, scene_id: longFile, file_name: longFile }}
+        family="sar"
+      />,
+    );
+    const extNameEl = extRow.getByTestId("product-name");
+    assert.equal(extNameEl.textContent, longFile);
+    assert.equal(extNameEl.getAttribute("title"), longFile);
+    const extTail = extNameEl.querySelector("span.shrink-0");
+    assert.ok(extTail?.textContent?.endsWith(ext), `expected suffix ${ext}, got ${extTail?.textContent}`);
+    cleanup();
+  }
 });
 
 test("row hover calls the map highlight callback and preserves the download action", () => {

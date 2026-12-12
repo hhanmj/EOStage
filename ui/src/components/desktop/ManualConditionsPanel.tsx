@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Checkbox } from "@/components/ui/checkbox";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { useI18n } from "@/i18n";
 import { StableButtonLabel } from "@/components/ui/button";
 import { TIANDITU_TOKEN_CONSOLE_URL } from "@/lib/mapRuntimeCredentials";
@@ -5927,9 +5928,12 @@ export function ManualConditionsPanel({
                             {outputs.map((item) => (
                               <div key={`${item.role}:${item.path}`} className="flex items-center justify-between gap-2 min-w-0">
                                 <span className="text-sp-text-muted shrink-0">{roleLabel(item.role)}</span>
-                                <span className="font-mono text-sp-text truncate" title={item.path}>
-                                  {item.path}
-                                </span>
+                                <MiddleTruncateText
+                                  text={item.path}
+                                  suffixLength={14}
+                                  className="min-w-0 flex-1 justify-end text-right font-mono text-sp-text"
+                                  title={item.path}
+                                />
                               </div>
                             ))}
                           </div>

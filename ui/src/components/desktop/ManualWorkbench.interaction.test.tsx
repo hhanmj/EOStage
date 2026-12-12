@@ -1625,3 +1625,61 @@ test("splitter drag cleans up body cursor, userSelect, and listeners on blur, lo
   act(() => { window.dispatchEvent(new window.MouseEvent("pointermove", { clientX: 440 })); });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
 });
+
+test("Major-2: workbench sumbar uses semantic sp-surface token and maintains identical row structure for 0 vs N selected", () => {
+  const sampleScene = {
+    product_key: "s1-sumbar-1",
+    product_id: "s1-sumbar-1",
+    provider: "ASF",
+    dataset: "SENTINEL-1",
+    file_name: "S1A_IW_SLC__1SDV_20250101T100000.SAFE",
+    scene_id: "s1-sumbar-1",
+    platform: "Sentinel-1",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV+VH",
+    acquisition_datetime: "2025-01-01T10:00:00Z",
+    absolute_orbit: 50000,
+    relative_orbit: 40,
+    path: 40,
+    frame: 100,
+    orbit_direction: "ASCENDING",
+    has_url: true,
+    download_url: "https://example.com/s1.zip",
+    file_size_remote: 4_200_000_000,
+    footprint_bbox: { west: -118.4, south: 33.9, east: -118.1, north: 34.1 },
+    footprint_geojson: null,
+    assets: [],
+  };
+
+  const view = render(
+    <Harness
+      width={1280}
+      scenes={[sampleScene as any]}
+      resultTotalCount={1}
+      checkedSceneIds={new Set()}
+      selectedSceneId={null}
+      onSendToAgent={() => {}}
+    />,
+  );
+  const sumbarZero = view.getByTestId("workbench-sumbar");
+  assert.ok(sumbarZero.className.includes("bg-sp-surface"));
+  assert.equal(sumbarZero.className.includes("bg-[#fafafa]"), false);
+  assert.equal(sumbarZero.className.includes("dark:bg-[#141416]"), false);
+  assert.equal(sumbarZero.children.length, 2);
+
+  view.rerender(
+    <Harness
+      width={1280}
+      scenes={[sampleScene as any]}
+      resultTotalCount={1}
+      checkedSceneIds={new Set(["s1-sumbar-1"])}
+      selectedSceneId="s1-sumbar-1"
+      onSendToAgent={() => {}}
+    />,
+  );
+  const sumbarSelected = view.getByTestId("workbench-sumbar");
+  assert.equal(sumbarSelected.children.length, 2);
+  assert.equal(sumbarSelected.className, sumbarZero.className);
+  view.unmount();
+});

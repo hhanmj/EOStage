@@ -1718,9 +1718,13 @@ export function ManualWorkbench({
         )}
         style={{ width: columnLayout.widths.results }}
       >
-        {/* 顶部统计与操作条 (.sumbar — EOStage 42px 紧凑工具栏，窄屏允许温和换行不裁切核心操作) */}
-        <div className="min-h-[42px] py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 xl:px-3.5 border-b border-sp-line bg-[#fafafa] dark:bg-[#141416] min-w-0">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+        {/* 顶部统计与操作条 (.sumbar — 固定两行稳定高度，避免勾选首景时 1 行跳 2 行的垂直 CLS) */}
+        <div
+          data-testid="workbench-sumbar"
+          className="shrink-0 flex flex-col gap-1.5 px-2.5 xl:px-3.5 py-2 border-b border-sp-line bg-sp-surface min-w-0"
+        >
+          <div className="flex items-center justify-between gap-2 min-h-[28px] min-w-0">
+          <div className="flex items-center gap-x-2 min-w-0 overflow-hidden">
             {activeResourceId === "atmospheric.gacos.ztd.v1" ? (
               <span className="text-[13px] font-semibold text-sp-text tracking-tight whitespace-nowrap shrink-0">
                 {L.gacos.batchPreviewHeading}
@@ -1807,12 +1811,22 @@ export function ManualWorkbench({
                 }}
                 aria-label={t("mapWorkbench.map.title")}
                 title={t("mapWorkbench.map.title")}
-                className="h-8 px-2.5 rounded-sp-sm bg-sp-surface text-sp-text text-xs font-semibold border border-sp-line hover:bg-sp-hover shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                className="h-7 px-2.5 rounded-sp-sm bg-sp-surface text-sp-text text-xs font-semibold border border-sp-line hover:bg-sp-hover shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <MapIcon className="w-3.5 h-3.5 text-sp-text-secondary shrink-0" />
                 <span>{t("mapWorkbench.map.title")}</span>
               </button>
             )}
+          </div>
+          </div>
+
+          {( (isNisarSource && onOpenNisarSubsetWorkspace) ||
+            ((activeSourceFamily === "optical" || scientificMode === "optical") &&
+              canBatchOpticalAoiClip &&
+              onOpenBatchOpticalAoiClip) ||
+            onSendToAgent ||
+            activeResourceId !== "atmospheric.gacos.ztd.v1" ) && (
+          <div className="flex flex-wrap items-center justify-end gap-1.5 min-h-[32px]">
             {isNisarSource && onOpenNisarSubsetWorkspace && (
               <button
                 type="button"
@@ -1933,6 +1947,7 @@ export function ManualWorkbench({
             </button>
             )}
           </div>
+          )}
         </div>
 
         {counts.overCeiling && (
@@ -2005,7 +2020,7 @@ export function ManualWorkbench({
         {/* 排序表头 (.sorthead) */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" &&
           !((scientificMode === "dem" || activeSourceFamily === "dem") && scenes.length === 0) && (
-        <div className="min-h-9 py-1 shrink-0 flex flex-wrap items-center gap-1.5 px-3 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary">
+        <div className="min-h-9 py-1 shrink-0 flex flex-wrap items-center gap-1 px-2.5 xl:px-3 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary">
           {/* 三态全选复选框 */}
           <button
             type="button"

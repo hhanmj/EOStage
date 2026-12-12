@@ -29,6 +29,7 @@ import {
 } from "@/lib/catalogProductInfo";
 import { canSceneShowMapPreview } from "@/hooks/useWorkbenchMapPreview";
 import { cn } from "@/lib/utils";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { useI18n } from "@/i18n";
 import type { SceneRow } from "@/lib/bridge";
 import type { RowTaskState, RowAction, ApplicationTask } from "@/shell/api/types";
@@ -324,10 +325,10 @@ export function CatalogResultRow({
           <div className="flex items-start justify-between gap-x-2 min-w-0">
             <div
               data-testid="product-name"
-              className="min-w-0 flex-1 line-clamp-1 font-mono text-xs leading-5 break-words [overflow-wrap:anywhere] text-sp-text"
+              className="min-w-0 flex-1 font-mono text-xs leading-5 text-sp-text"
               title={displayTitle}
             >
-              <ProductName value={displayTitle} />
+              <MiddleTruncateText text={displayTitle} className="w-full" title={displayTitle} />
             </div>
 
             {/* 右侧状态徽章与操作按钮 */}

@@ -62,6 +62,7 @@ import { hasPendingNisarRecovery } from "@/lib/sourceOperationCoordination";
 import { FrozenProductPreview } from "@/components/FrozenProductPreview";
 import {
   classifyDetailTaskKind,
+  computeTaskDetailDeliveredBytes,
   demDeliverableRoleI18nKey,
   extractDemDeliverables,
   extractPathBasename,
@@ -70,7 +71,9 @@ import {
   formatTaskDuration,
   hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
+  isDemRawDownloadOnly,
   middleTruncateFilename,
+  resolveTaskDetailProviderLabel,
 } from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
 import { failureReasonLine, taskCardSizeLine, pauseReasonLine } from "@/shell/api/taskCardLogic";
@@ -1014,7 +1017,6 @@ export function DesktopDownloadDrawer({
                   : null;
               })()}
               showTimestamps={isPage}
-              onBack={() => setSelectedTaskDetail(null)}
               onOpenFolder={onOpenFolder}
               onResume={() => handleResume(selectedTaskDetail.task_id)}
               onConfigureAccount={onConfigureAccount}
@@ -2124,16 +2126,10 @@ export function TaskDetailView({
     return { completed, failed, skipped: 0, total: totalItemCount };
   }, [isGacos, gacosStatus, isGacosSubmitted, pageItems, isPageTruncated, totalItemCount, task]);
 
-  const totalDeliveredBytes = useMemo(() => {
-    if (task.bytes_reported !== false && task.done_bytes > 0) {
-      return task.done_bytes;
-    }
-    if (pageItems.length > 0) {
-      const sum = pageItems.reduce((acc, entry) => acc + (entry.bytes_completed ?? 0), 0);
-      if (sum > 0) return sum;
-    }
-    return task.bytes_reported === false ? null : task.done_bytes;
-  }, [task.bytes_reported, task.done_bytes, pageItems]);
+  const totalDeliveredBytes = useMemo(
+    () => computeTaskDetailDeliveredBytes(task, detailKind, pageItems),
+    [task, detailKind, pageItems],
+  );
 
   const showNetworkBytes =
     detailKind === "dem" ||
@@ -2160,11 +2156,12 @@ export function TaskDetailView({
   const bboxLabel = formatTaskBbox(effectiveBbox);
 
   const domainLabel = t(classifyTaskDomain(task).labelKey);
-  const resolvedProviderLabel =
-    providerLabel ||
-    normalizeTaskProviderLabel(task.source_provider_id) ||
-    task.source_provider_id ||
-    t("downloads.detail.unknown");
+  const resolvedProviderLabel = resolveTaskDetailProviderLabel(
+    task,
+    detailKind,
+    t("downloads.detail.unknown"),
+    t("downloads.row.unknownChannel"),
+  );
 
   const hasFailedPageItems = useMemo(
     () => pageItems.some((e) => e.status === "failed"),
@@ -2240,13 +2237,19 @@ export function TaskDetailView({
     URL.revokeObjectURL(url);
   };
 
+  const demRawDownloadOnly = useMemo(
+    () => (detailKind === "dem" ? isDemRawDownloadOnly(task, pageItems) : false),
+    [detailKind, task, pageItems],
+  );
   const taskTypeLabelKey =
     detailKind === "gacos"
       ? "downloads.detail.gacosTask"
       : detailKind === "orbit"
         ? "downloads.detail.orbitTask"
         : detailKind === "dem"
-          ? "downloads.detail.demTask"
+          ? demRawDownloadOnly
+            ? "downloads.detail.demDownloadTask"
+            : "downloads.detail.demTask"
           : "downloads.detail.sceneTask";
 
   const gacosMeta = useMemo(() => {
@@ -2915,7 +2918,7 @@ export function TaskDetailView({
           {pageLoading && pageItems.length === 0 ? (
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
           ) : pageItems.length > 0 ? (
-            <div className="space-y-2 max-h-64 overflow-y-auto">
+            <div className="space-y-2">
               {pageItems.map((entry) => {
                 const deliverables = extractDemDeliverables({
                   metadata: (entry.item as { metadata?: Record<string, unknown> | null }).metadata,

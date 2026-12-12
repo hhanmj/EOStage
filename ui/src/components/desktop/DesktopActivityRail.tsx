@@ -1678,10 +1678,10 @@ export function DesktopActivityRail({
                                 )
                           )}
                         >
-                          <span className="flex min-w-0 items-center gap-2.5 truncate">
+                          <span className="flex shrink-0 items-center gap-2.5">
                             <Layers className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                             {isExpandedView && (
-                              <span data-rail-fade="" className="truncate">
+                              <span data-rail-fade="" className="shrink-0 whitespace-nowrap">
                                 {t("shell.titlebar.dataCatalog")}
                               </span>
                             )}

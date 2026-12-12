@@ -498,7 +498,7 @@ export function DesktopTitlebar({
           <div
             className="ml-1 mr-2 flex items-center gap-[7px] shrink-0"
             style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-            aria-label={t("shell.titlebar.windowControls")}
+            aria-label={t("shell.titlebar.macosWindowControls")}
           >
             <button
               type="button"
@@ -1255,7 +1255,7 @@ export function DesktopTitlebar({
           <div
             className="ml-1 flex h-full items-center"
             style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-            aria-label={t("shell.titlebar.windowControls")}
+            aria-label={t("shell.titlebar.macosWindowControls")}
           >
             <button
               type="button"
