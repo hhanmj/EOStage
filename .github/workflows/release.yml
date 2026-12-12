@@ -22,3 +22,98 @@ jobs:
       - name: Verify frontend build
         working-directory: ui
         run: npm ci && npm run check && npm run build:tauri
+
+  build-windows-installer:
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-rust-release"
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain*') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST"
+          cache-on-failure: true
+          cache-workspace-crates: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install reviewed CMake
+        run: python -m pip install --disable-pip-version-check cmake==3.31.6
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.14.1"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build Windows NSIS installer
+        shell: powershell
+        run: |
+          # Enter the Visual Studio developer shell (sets VsDevShell,
+          # CMAKE_GENERATOR=NMake Makefiles and HDF5_PLUGIN_PRELOAD for this
+          # process and every child it spawns) before invoking Tauri, which
+          # shells out to cargo.
+          . .\scripts\initialize_windows_native_build.ps1
+          # Invoke the local Tauri CLI directly from the repository root:
+          # the CLI resolves src-tauri/tauri.conf.json relative to the current
+          # directory, so running from ui/ would panic in app_paths. Tauri
+          # runs beforeBuildCommand (the frontend bundle) itself, so the
+          # frontend is built exactly once. Args after -- go to cargo.
+          & .\ui\node_modules\.bin\tauri.cmd build --bundles nsis -- --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "tauri build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: powershell
+        run: |
+          # The workspace root owns the target directory, so Tauri writes the
+          # NSIS bundle here, not under src-tauri/target.
+          $bundleDir = "target/release/bundle/nsis"
+          if (-not (Test-Path -LiteralPath $bundleDir -PathType Container)) {
+            throw "Tauri bundle directory not found: $bundleDir"
+          }
+          $config = Get-Content -LiteralPath "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $installerPath = Join-Path $bundleDir "EOStage_$($config.version)_x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            $listing = (Get-ChildItem -LiteralPath $bundleDir -File | ForEach-Object Name) -join ", "
+            throw "Expected NSIS installer not found in $bundleDir. Contents: $listing"
+          }
+          $expectedName = Split-Path -Leaf $installerPath
+          $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLower()
+          # sha256sum-compatible layout, UTF-8 without BOM, LF line endings.
+          $sums = "$hash  $expectedName`n"
+          [System.IO.File]::WriteAllText("SHA256SUMS.txt", $sums, (New-Object System.Text.UTF8Encoding($false)))
+          # Publish the exact artifact path for the upload step (fail-closed:
+          # only this exact file is ever uploaded). UTF-8 without BOM + LF +
+          # forward slashes so the runner parses GITHUB_ENV correctly.
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_ENV,
+            "EOSTAGE_INSTALLER=$($installerPath -replace '\\', '/')`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          Write-Host "Installer: $installerPath"
+          Get-Content -LiteralPath "SHA256SUMS.txt"
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-windows-installer
+          path: |
+            ${{ env.EOSTAGE_INSTALLER }}
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

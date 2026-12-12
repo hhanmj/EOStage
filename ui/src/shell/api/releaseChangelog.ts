@@ -15,6 +15,20 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.1.1-beta.1",
+    date: "2026-12-12",
+    title: "EOStage Beta 新功能与稳定性增强",
+    highlights: [
+      "接入 Bhoonidhi、OPERA RTC-S1、MPC S1 RTC 精正射影像与 GEM 活动断层参考层等新数据源。",
+      "新增统一 GIS 图层管理器与纯 2D/3D 地球底图切换，内置免费 3D 地形与研究区绘制。",
+      "智能体新增安全本地文件工具、导出预览与严格数据准备工具，支持免登录使用官方免费模型。",
+      "DEM 交付解耦：WGS84 椭球高转换与 SARscape 导出相互独立，并完整展示全部交付物详情。",
+      "高对比度深浅色主题体系升级与界面工艺细节打磨，全面消除布局偏移（CLS），完成日文（ja）全量本地化。",
+      "下载链路加固：实时代理感知与恢复、Range 停滞自愈、批次末尾尾部重试与跨页目录预检。",
+      "Windows 品牌统一并无缝兼容旧版数据目录；修复 SAR Path/Frame 区间输入等稳定性问题。",
+    ],
+  },
+  {
     version: "0.1.0-beta.1",
     date: "2026-12-03",
     title: "EOStage Beta 功能概览",

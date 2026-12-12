@@ -52,14 +52,14 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
       checkAppUpdate: async () => {
         updateChecks += 1;
         return {
-          current_version: "0.1.0-beta.1",
+          current_version: "0.1.1-beta.1",
           latest_version: "v0.2.0",
           has_update: true,
           release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
           release_notes: "New features",
           checked_at: "2026-11-30T09:00:00Z",
           status: "update_available",
-          message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.1），可前往下载安装。",
+          message_zh: "发现新版本 v0.2.0（当前 0.1.1-beta.1），可前往下载安装。",
         };
       },
       openExternalUrl: async (url: string) => {
@@ -217,7 +217,7 @@ test("AboutEOStageModal invalidates in-flight update checks across close and reo
 
   await act(async () => {
     resolveStaleCheck({
-      current_version: "0.1.0-beta.1",
+      current_version: "0.1.1-beta.1",
       latest_version: "v9.9.9",
       has_update: true,
       release_url: "https://github.com/hhanmj/EOStage/releases/tag/v9.9.9",
@@ -285,7 +285,7 @@ test("AboutEOStageModal renders one-click download button when an update is foun
   const startedUpdates: string[] = [];
   let closed = 0;
   const mockResult = {
-    current_version: "0.1.0-beta.1",
+    current_version: "0.1.1-beta.1",
     latest_version: "v0.2.0-beta.1",
     has_update: true,
     release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0-beta.1",

@@ -97,9 +97,10 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     clearTestDesktopShellBridge();
   });
 
-  await suite.test("#1 releaseChangelog 仅包含真实 0.1.0-beta.1 首版说明", () => {
-    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 1);
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.0-beta.1");
+  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.1-beta.1 与 0.1.0-beta.1 版本说明", () => {
+    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 2);
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.1-beta.1");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.0-beta.1");
     assert.equal(
       RELEASE_CHANGELOG_ENTRIES.some(
         (e) => e.version.startsWith("2026.11.") || e.version === "2.1.0" || e.version === "2.0.0"
