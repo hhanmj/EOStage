@@ -40,6 +40,14 @@ jobs:
           cache-on-failure: true
           cache-workspace-crates: true
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install reviewed CMake
+        run: python -m pip install --disable-pip-version-check cmake==3.31.6
+
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
@@ -51,40 +59,59 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      - name: Build Tauri frontend bundle
-        working-directory: ui
-        run: npm run build:tauri
-
-      - name: Initialize Windows native build environment
-        shell: powershell
-        run: .\scripts\initialize_windows_native_build.ps1
-
       - name: Build Windows NSIS installer
-        working-directory: ui
-        run: npx tauri build --bundles nsis
+        shell: powershell
+        run: |
+          # Enter the Visual Studio developer shell (sets VsDevShell,
+          # CMAKE_GENERATOR=NMake Makefiles and HDF5_PLUGIN_PRELOAD for this
+          # process and every child it spawns) before invoking Tauri, which
+          # shells out to cargo.
+          . .\scripts\initialize_windows_native_build.ps1
+          Push-Location ui
+          try {
+            # Tauri runs beforeBuildCommand (the frontend bundle) itself, so
+            # the frontend is built exactly once. Args after -- go to cargo.
+            npx tauri build --bundles nsis -- --locked
+          }
+          finally {
+            Pop-Location
+          }
 
       - name: Generate SHA256SUMS.txt
         shell: powershell
         run: |
-          $bundleDir = "src-tauri/target/release/bundle/nsis"
+          # The workspace root owns the target directory, so Tauri writes the
+          # NSIS bundle here, not under src-tauri/target.
+          $bundleDir = "target/release/bundle/nsis"
           if (-not (Test-Path -LiteralPath $bundleDir -PathType Container)) {
             throw "Tauri bundle directory not found: $bundleDir"
           }
-          $installer = Get-ChildItem -LiteralPath $bundleDir -Filter "EOStage_*_x64-setup.exe" -File | Select-Object -First 1
-          if (-not $installer) {
-            throw "NSIS installer not found in $bundleDir"
+          $config = Get-Content -LiteralPath "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $expectedName = "EOStage_$($config.version)_x64-setup.exe"
+          $installerPath = Join-Path $bundleDir $expectedName
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+            $found = Get-ChildItem -LiteralPath $bundleDir -Filter "EOStage_*_x64-setup.exe" -File |
+              Select-Object -First 1
+            if (-not $found) {
+              $listing = (Get-ChildItem -LiteralPath $bundleDir -File | ForEach-Object Name) -join ", "
+              throw "NSIS installer not found in $bundleDir. Contents: $listing"
+            }
+            $installerPath = $found.FullName
+            $expectedName = $found.Name
           }
-          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLower()
-          "$hash  $($installer.Name)" | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
-          Write-Host "Installer: $($installer.FullName)"
-          Get-Content -LiteralPath SHA256SUMS.txt
+          $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLower()
+          # sha256sum-compatible layout, UTF-8 without BOM, LF line endings.
+          $sums = "$hash  $expectedName`n"
+          [System.IO.File]::WriteAllText("SHA256SUMS.txt", $sums, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Installer: $installerPath"
+          Get-Content -LiteralPath "SHA256SUMS.txt"
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: eostage-windows-installer
           path: |
-            src-tauri/target/release/bundle/nsis/EOStage_*_x64-setup.exe
+            target/release/bundle/nsis/EOStage_*_x64-setup.exe
             SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
