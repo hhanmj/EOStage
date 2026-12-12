@@ -67,14 +67,14 @@ jobs:
           # process and every child it spawns) before invoking Tauri, which
           # shells out to cargo.
           . .\scripts\initialize_windows_native_build.ps1
-          Push-Location ui
-          try {
-            # Tauri runs beforeBuildCommand (the frontend bundle) itself, so
-            # the frontend is built exactly once. Args after -- go to cargo.
-            npx tauri build --bundles nsis -- --locked
-          }
-          finally {
-            Pop-Location
+          # Invoke the local Tauri CLI directly from the repository root:
+          # the CLI resolves src-tauri/tauri.conf.json relative to the current
+          # directory, so running from ui/ would panic in app_paths. Tauri
+          # runs beforeBuildCommand (the frontend bundle) itself, so the
+          # frontend is built exactly once. Args after -- go to cargo.
+          & .\ui\node_modules\.bin\tauri.cmd build --bundles nsis -- --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "tauri build failed with exit code $LASTEXITCODE"
           }
 
       - name: Generate SHA256SUMS.txt
@@ -87,22 +87,19 @@ jobs:
             throw "Tauri bundle directory not found: $bundleDir"
           }
           $config = Get-Content -LiteralPath "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
-          $expectedName = "EOStage_$($config.version)_x64-setup.exe"
-          $installerPath = Join-Path $bundleDir $expectedName
+          $installerPath = Join-Path $bundleDir "EOStage_$($config.version)_x64-setup.exe"
           if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
-            $found = Get-ChildItem -LiteralPath $bundleDir -Filter "EOStage_*_x64-setup.exe" -File |
-              Select-Object -First 1
-            if (-not $found) {
-              $listing = (Get-ChildItem -LiteralPath $bundleDir -File | ForEach-Object Name) -join ", "
-              throw "NSIS installer not found in $bundleDir. Contents: $listing"
-            }
-            $installerPath = $found.FullName
-            $expectedName = $found.Name
+            $listing = (Get-ChildItem -LiteralPath $bundleDir -File | ForEach-Object Name) -join ", "
+            throw "Expected NSIS installer not found in $bundleDir. Contents: $listing"
           }
+          $expectedName = Split-Path -Leaf $installerPath
           $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLower()
           # sha256sum-compatible layout, UTF-8 without BOM, LF line endings.
           $sums = "$hash  $expectedName`n"
           [System.IO.File]::WriteAllText("SHA256SUMS.txt", $sums, (New-Object System.Text.UTF8Encoding($false)))
+          # Publish the exact artifact path for the upload step (fail-closed:
+          # only this exact file is ever uploaded).
+          "EOSTAGE_INSTALLER=$installerPath" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "Installer: $installerPath"
           Get-Content -LiteralPath "SHA256SUMS.txt"
 
@@ -111,7 +108,7 @@ jobs:
         with:
           name: eostage-windows-installer
           path: |
-            target/release/bundle/nsis/EOStage_*_x64-setup.exe
+            ${{ env.EOSTAGE_INSTALLER }}
             SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
