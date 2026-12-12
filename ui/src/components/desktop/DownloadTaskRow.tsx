@@ -494,6 +494,12 @@ export function DownloadTaskRow({
 
   const isGacosWebform = isGacosWebformTask(task);
   const isGacosSubmitted = isGacosSubmissionConfirmed(task);
+  const isOrbitTask =
+    task.auxiliary_kind === "AUX_POEORB" ||
+    task.auxiliary_kind === "AUX_RESORB" ||
+    task.source_provider_id === "orbit.sentinel-1.poeorb.v1" ||
+    task.dataset === "POEORB" ||
+    task.dataset === "RESORB";
   const isHistoryRow = isTaskHistoryRow(task);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
@@ -506,12 +512,23 @@ export function DownloadTaskRow({
   const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
   const dataType =
-    badgeMeta.label === "精密轨道 POEORB" && badgeMeta.label === displayTitle
+    badgeMeta.label === "精密轨道 POEORB" && Boolean(task.source_task_id)
       ? t("downloads.row.companionOrbitBadge")
       : isGacosWebform && badgeMeta.label === displayTitle
         ? t("downloads.row.gacosTypeBadge")
         : badgeMeta.label;
-  const showProductBadge = Boolean(dataType && dataType !== "—" && dataType !== displayTitle && dataType !== domainLabel);
+  const hasDuplicateOrbitTitle =
+    isOrbitTask &&
+    badgeMeta.label === "精密轨道 POEORB" &&
+    !task.source_task_id &&
+    (displayTitle.includes("POEORB") || displayTitle.includes("精密轨道"));
+  const showProductBadge = Boolean(
+    dataType &&
+      dataType !== "—" &&
+      dataType !== displayTitle &&
+      dataType !== domainLabel &&
+      !hasDuplicateOrbitTitle,
+  );
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
   const singleSceneName =
@@ -582,7 +599,13 @@ export function DownloadTaskRow({
     line2Parts.push({ text: task.dataset });
   }
   if (isGacosWebform) {
-    line2Parts.push({ text: t("downloads.row.gacosSubmittedEmail") });
+    if (isGacosSubmitted) {
+      line2Parts.push({ text: t("downloads.row.gacosSubmittedEmail") });
+    } else if (task.status === "failed") {
+      line2Parts.push({ text: t("downloads.row.gacosRequestFailed") });
+    } else {
+      line2Parts.push({ text: t("downloads.row.gacosPendingSubmission") });
+    }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
       const done =
@@ -593,13 +616,13 @@ export function DownloadTaskRow({
             : 0;
       line2Parts.push({
         text:
-          task.items_unit === "files"
+          task.items_unit === "files" || isOrbitTask
             ? t("downloads.row.fileCount", { done, total: task.items_count })
             : t("downloads.row.sceneCount", { done, total: task.items_count }),
       });
     }
     const sizeText = taskCardSizeLine(task, formatBytes);
-    const showFinalSize = !isDem || task.status === "completed";
+    const showFinalSize = (!isDem || task.status === "completed") && (!isOrbitTask || hasTotalBytes);
     if (showFinalSize && sizeText) line2Parts.push({ text: sizeText });
     if (typeof task.network_bytes_received === "number" || isDem) {
       line2Parts.push({

@@ -290,6 +290,10 @@ import {
 } from "@/shell/api/stopAllLogic";
 import { taskListSignature } from "@/shell/api/taskListSignature";
 import { subscribeChannelsChanged, notifyChannelsChanged } from "@/shell/api/agentChannelsEvents";
+import {
+  getPreferredActiveResourceId,
+  setPreferredActiveResourceId,
+} from "@/lib/bridge";
 import { getDesktopShellBridge, type LocalPmTilesInfo } from "@/lib/desktopShellBridge";
 import type {
   AgentSessionSummary,
@@ -574,8 +578,10 @@ import {
   cleanStaleFilterValues,
   isNisarLogicalResourceId,
   isNisarSBandResourceId,
+  resolveEffectiveNumericBounds,
   resolveNisarProductLevel,
 } from "@/shell/api/sarFilterProfile";
+import { validateConditions } from "@/shell/api/manualConditionsLogic";
 import { mergeRowStates } from "@/shell/api/rowStateSync";
 import { withCreatePending, withoutCreatePending } from "@/shell/api/creatingFeedback";
 import {
@@ -597,6 +603,17 @@ export interface DesktopWorkbenchProps {
 const SIDEBAR_EXPANDED_KEY = "eostage.shell.sidebarExpanded";
 const SIDEBAR_WIDTH_KEY = "eostage.shell.sidebarWidth";
 const SHELL_FONT_SIZE_KEY = "eostage.shell.fontSize";
+const WORKBENCH_ACTIVE_RESOURCE_KEY = "eostage.workbench.activeResourceId";
+
+function readPersistedWorkbenchResourceId(): string {
+  if (typeof window === "undefined") return "science.sentinel-1.standard.v1";
+  try {
+    const saved = window.localStorage.getItem(WORKBENCH_ACTIVE_RESOURCE_KEY);
+    return saved && saved.trim() ? saved.trim() : "science.sentinel-1.standard.v1";
+  } catch {
+    return "science.sentinel-1.standard.v1";
+  }
+}
 
 // DEM_RESOURCE_ID_TO_CODE / DEM_CODE_TO_RESOURCE_ID imported from @/lib/demSources
 
@@ -890,7 +907,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     navigate(fallback);
   }, [navigate]);
 
-  const [scientificMode, setScientificMode] = useState<ScientificMode>("sar");
+  const [scientificMode, setScientificMode] = useState<ScientificMode>(() =>
+    DEM_RESOURCE_ID_TO_CODE[readPersistedWorkbenchResourceId()] ? "dem" : "sar",
+  );
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
 
   // 切片 5: DEV 门控的 hash 参数直达助手栏状态
@@ -1346,11 +1365,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [route, agentPanelOpen]);
 
   // 3. C1 契约数据源身份与多源视图 (注册表 ID 作为唯一身份)
-  const [activeResourceId, setActiveResourceId] = useState<string>("science.sentinel-1.standard.v1");
+  const [activeResourceId, setActiveResourceId] = useState<string>(() =>
+    readPersistedWorkbenchResourceId(),
+  );
   const activeResourceIdRef = useRef(activeResourceId);
   activeResourceIdRef.current = activeResourceId;
+  const startupTargetResourceIdRef = useRef<string>(readPersistedWorkbenchResourceId());
   const lastImageResourceIdRef = useRef<string>("science.sentinel-1.standard.v1");
   const [availableSources, setAvailableSources] = useState<SourceDescriptor[]>([]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(WORKBENCH_ACTIVE_RESOURCE_KEY, activeResourceId);
+    } catch {
+      // Ignore storage write errors in restricted environments.
+    }
+    void setPreferredActiveResourceId(activeResourceId).catch(() => {});
+  }, [activeResourceId]);
+  useEffect(() => {
+    if (availableSources.length === 0) return;
+    const exists =
+      availableSources.some((s) => s.resource_id === activeResourceId) ||
+      Boolean(CATALOG_METADATA_REGISTRY[activeResourceId]) ||
+      Boolean(DEM_RESOURCE_ID_TO_CODE[activeResourceId]);
+    if (!exists) {
+      setActiveResourceId("science.sentinel-1.standard.v1");
+      setSensor("science.sentinel-1.standard.v1");
+      setProductType("SLC");
+      setScientificMode("sar");
+    }
+  }, [availableSources, activeResourceId]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
   const agentKnownSourceViewsRef = useRef<SourceView[]>([]);
@@ -1407,15 +1451,43 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   });
 
   // 4. 科学检索参数
-  const [sensor, setSensor] = useState<string>("science.sentinel-1.standard.v1");
-  const [productType, setProductType] = useState<string>("SLC");
-  const [startDate, setStartDate] = useState<string>(() => defaultRecentDateRange().start);
-  const [endDate, setEndDate] = useState<string>(() => defaultRecentDateRange().end);
+  const [sensor, setSensor] = useState<string>(() => readPersistedWorkbenchResourceId());
+  const [productType, setProductType] = useState<string>(() =>
+    readPersistedWorkbenchResourceId() === "science.sentinel-1.standard.v1" ? "SLC" : "",
+  );
+  const [startDate, setStartDate] = useState<string>(() => {
+    const modern = defaultRecentDateRange();
+    return resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: modern,
+      savedPreHistorical: null,
+      fallbackModern: modern,
+    }).next.start;
+  });
+  const [endDate, setEndDate] = useState<string>(() => {
+    const modern = defaultRecentDateRange();
+    return resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: modern,
+      savedPreHistorical: null,
+      fallbackModern: modern,
+    }).next.end;
+  });
   const startDateRef = useRef<string>(startDate);
   const endDateRef = useRef<string>(endDate);
   startDateRef.current = startDate;
   endDateRef.current = endDate;
-  const preHistoricalDateRangeRef = useRef<DateRange | null>(null);
+  const preHistoricalDateRangeRef = useRef<DateRange | null>(
+    resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: defaultRecentDateRange(),
+      savedPreHistorical: null,
+      fallbackModern: defaultRecentDateRange(),
+    }).nextSavedPreHistorical,
+  );
   const agentTimeRange = useMemo(() => ({ start: startDate, end: endDate }), [startDate, endDate]);
   const agentSourceNames = useMemo(
     () =>
@@ -1435,8 +1507,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [_burstStrategy, setBurstStrategy] = useState<"all" | "primary">("all");
 
   // 模式专属扩展状态 (A3: 仅保留真实命令使用的状态)
-  const [demSource, setDemSource] = useState<string>("COP30");
-  const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(true);
+  const [demSource, setDemSource] = useState<string>(
+    () => DEM_RESOURCE_ID_TO_CODE[readPersistedWorkbenchResourceId()] || "COP30",
+  );
+  const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(() => {
+    const id = readPersistedWorkbenchResourceId();
+    return DEM_RESOURCE_ID_TO_CODE[id]
+      ? !id.includes("ellipsoidal") && id !== "dem.nisar-dem.v1"
+      : true;
+  });
   const [exportSarscape, setExportSarscape] = useState<boolean>(true);
   const [orbitSourceType, setOrbitSourceType] = useState<"current" | "local">("current");
   const [localSlcPath, setLocalSlcPath] = useState<string>("");
@@ -2589,6 +2668,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     scientificModeRef.current = nextMode;
   }, []);
 
+  const resetStaleBatchForResource = useCallback((resourceId: string) => {
+    const currView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
+    if (currView?.batch_id) {
+      clearedSourceBatchesRef.current.set(
+        resourceId,
+        `${currView.batch_id}:${currView.revision ?? 0}`,
+      );
+    }
+    const nextViews = sourceViewsRef.current.filter((view) => view.resource_id !== resourceId);
+    sourceViewsRef.current = nextViews;
+    setSourceViews(nextViews);
+    if (loadingBatchRef.current?.resourceId === resourceId) {
+      loadingBatchRef.current = null;
+      setLoadingBatch(null);
+    }
+    if (activeResourceIdRef.current === resourceId) {
+      displayedBatchRef.current = null;
+      checkedScenesRef.current.clear();
+      setScenes([]);
+      setBatchTotalCount(0);
+      setBatchDelivery(null);
+      setRowStates(new Map());
+      setSelectedSceneId(null);
+      setCheckedSceneIds(new Set());
+      setAllMatchingSelected(false);
+      setExcludedSceneIds(new Set());
+      setLoadingMore(false);
+      setLoadMoreError(null);
+    }
+  }, []);
+
   const handleClearResults = useCallback(() => {
     const currView = sourceViewsRef.current.find((view) => view.resource_id === activeResourceId);
     if (currView?.batch_id) {
@@ -2960,6 +3070,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       ? byCode
                       : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful"),
                   );
+                  if (!p.batch_id) {
+                    resetStaleBatchForResource(p.resource_id);
+                  }
                 }
               }
               const rawViews = await getSourceViews();
@@ -3074,14 +3187,52 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       createStartupEffect({
         listSources,
         getSourceViews,
+        getPreferredActiveResourceId: async () => {
+          const fromBridge = await getPreferredActiveResourceId().catch(() => null);
+          return fromBridge || readPersistedWorkbenchResourceId();
+        },
+        onRestoreActiveResourceId: (restoredId) => {
+          if (sourceSwitchGenerationRef.current !== 0 || modeSwitchGenerationRef.current !== 0) {
+            return;
+          }
+          startupTargetResourceIdRef.current = restoredId;
+          activeResourceIdRef.current = restoredId;
+          setActiveResourceId(restoredId);
+          setSensor(restoredId);
+          const mappedDem = DEM_RESOURCE_ID_TO_CODE[restoredId];
+          if (mappedDem) {
+            setScientificMode("dem");
+            setDemSource(mappedDem);
+            setAutoConvertEllipsoid(!restoredId.includes("ellipsoidal") && restoredId !== "dem.nisar-dem.v1");
+            setProductType("");
+          } else {
+            setScientificMode("sar");
+            setProductType(restoredId === "science.sentinel-1.standard.v1" ? "SLC" : "");
+          }
+          const modernFallback = defaultRecentDateRange();
+          const dateResolution = resolveDateWindowOnResourceSwitch({
+            prevResourceId: "science.sentinel-1.standard.v1",
+            nextResourceId: restoredId,
+            current: { start: startDateRef.current, end: endDateRef.current },
+            savedPreHistorical: preHistoricalDateRangeRef.current,
+            fallbackModern: modernFallback,
+          });
+          preHistoricalDateRangeRef.current = dateResolution.nextSavedPreHistorical;
+          if (dateResolution.changed) {
+            startDateRef.current = dateResolution.next.start;
+            endDateRef.current = dateResolution.next.end;
+            setStartDate(dateResolution.next.start);
+            setEndDate(dateResolution.next.end);
+          }
+        },
         getBatchPage: async (batchId, revision, page, pageSize) => {
           const generation = loadMoreGenerationRef.current;
-          if (sourceSwitchGenerationRef.current !== 0 || activeResourceIdRef.current !== "science.sentinel-1.standard.v1") {
+          if (sourceSwitchGenerationRef.current !== 0 || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
             throw new Error("Startup batch view changed");
           }
           const result = await getBatchPage(batchId, revision, page, pageSize);
           if (sourceSwitchGenerationRef.current !== 0 || loadMoreGenerationRef.current !== generation
-            || activeResourceIdRef.current !== "science.sentinel-1.standard.v1") {
+            || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
             throw new Error("Startup batch view changed");
           }
           return result;
@@ -5453,7 +5604,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               lastTriggerErrorRef.current = ssoMsg;
               if (isCurrentSearch() && isCurrentResultContext()) {
                 setInlineToolResult({ ok: false, message: ssoMsg });
-                setTaskOutcomeNotice({ tone: "danger", text: ssoMsg });
+                setTaskOutcomeNotice(null);
               }
               finishSearchBusy();
               return false;
@@ -6014,7 +6165,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     });
               if (isCurrentSearch() && isCurrentResultContext()) {
                 setInlineToolResult({ ok: true, message: summaryMsg });
-                if (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) {
+                if (
+                  (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
+                  isSourceSearchOnly(effectiveResourceId)
+                ) {
                   setTaskOutcomeNotice(null);
                 } else {
                   setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
@@ -6036,6 +6190,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setTaskOutcomeNotice({ tone: "danger", text: errMsg });
               setSearchError(errMsg);
             }
+            finishSearchBusy();
+            return false;
+          }
+        }
+
+        const sarProfile = sarFilterProfile(activeResourceId);
+        if (sarProfile) {
+          const sarErrors = validateConditions({
+            relativeOrbit,
+            path,
+            frame,
+            relativeOrbitProfile: sarProfile.relativeOrbit
+              ? resolveEffectiveNumericBounds(sarProfile.relativeOrbit, platforms)
+              : null,
+            pathProfile: sarProfile.path
+              ? resolveEffectiveNumericBounds(sarProfile.path, platforms)
+              : null,
+            frameProfile: sarProfile.frame
+              ? {
+                  ...sarProfile.frame,
+                  ...resolveEffectiveNumericBounds(sarProfile.frame, platforms),
+                }
+              : null,
+            startDate,
+            endDate,
+          });
+          if (sarErrors.length > 0) {
+            const errMsg = sarErrors.map((e) => e.message).join("；");
+            lastTriggerErrorRef.current = errMsg;
+            resetStaleBatchForResource(activeResourceId);
+            setSearchError(errMsg);
             finishSearchBusy();
             return false;
           }
@@ -6429,6 +6614,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           setInlineToolResult({ ok: true, message: planMsg });
           if (!explicitOverrideOutputDir) {
+            if (!targetDemDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: `geodata-direct-dem-${effectiveDemSource}`,
               sourceBatchRevision: 0,
@@ -6869,6 +7060,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isOpticalFailover && trySilentOpticalFallback(activeResourceId)) {
         // 静默切换备用光学数据源并重试
       } else {
+        if (scientificMode === "sar") {
+          resetStaleBatchForResource(activeResourceId);
+        }
         setSearchError(fullErrorText);
         if (scientificMode === "dem" || scientificMode === "convert") {
           const missing = detectMissingComponentsFromError(err, {
@@ -8731,7 +8925,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (isSourceSearchOnly(activeResourceId)) {
           setTaskOutcomeNotice({
             tone: "danger",
-            text: "DLR EnMAP L2A 仅支持公开目录检索；原始影像归档需前往 https://eoweb.dlr.de 登录下载。",
+            text: translate("mapWorkbench.desktop.enmapSearchOnlyNotice"),
           });
           return;
         }
@@ -9360,7 +9554,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isSourceSearchOnly(activeResourceId)) {
         setTaskOutcomeNotice({
           tone: "danger",
-          text: "DLR EnMAP L2A 仅支持公开目录检索；原始影像归档需前往 https://eoweb.dlr.de 登录下载。",
+          text: translate("mapWorkbench.desktop.enmapSearchOnlyNotice"),
         });
         return;
       }
@@ -11491,13 +11685,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [navigate, handleSelectSource],
   );
 
+  const useAgentTopbarAoi =
+    effectivePageRoute === "agent" || effectivePageRoute === "history";
   const aoiSummaryText = useMemo(() => {
-    const activeAoi = effectivePageRoute === "agent" ? agentEffectiveAoi : workingAoi;
-    const activeLabel = effectivePageRoute === "agent" ? agentEffectiveAoiLabel : aoiLabel;
+    const activeAoi = useAgentTopbarAoi ? agentEffectiveAoi : workingAoi;
+    const activeLabel = useAgentTopbarAoi ? agentEffectiveAoiLabel : aoiLabel;
     if (!activeAoi) return null;
     if (activeLabel && activeLabel.trim()) return activeLabel.trim();
     return `${activeAoi.south.toFixed(2)}°~${activeAoi.north.toFixed(2)}°N, ${activeAoi.west.toFixed(2)}°~${activeAoi.east.toFixed(2)}°E`;
-  }, [effectivePageRoute, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
+  }, [useAgentTopbarAoi, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
 
   const [dataCatalogOpen, setDataCatalogOpen] = useState(false);
   const [dataCatalogGeeOnly, setDataCatalogGeeOnly] = useState(false);
@@ -12191,11 +12387,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         onOpenDataCatalog={() => handleOpenDataCatalog()}
         aoiSummary={aoiSummaryText}
         onOpenAoiModal={() => {
-          adminModalCallerRef.current = effectivePageRoute === "agent" ? "agent" : "workbench";
+          adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";
           setShowAdminModal(true);
         }}
         onClearAoi={
-          effectivePageRoute === "agent"
+          useAgentTopbarAoi
             ? (agentEffectiveAoi || agentEffectiveScenes.length > 0 ? handleAgentClearAoi : undefined)
             : (workingAoi || scenes.length > 0 || syncedAgentLayers.length > 0 ? handleClearAoi : undefined)
         }

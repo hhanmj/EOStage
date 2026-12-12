@@ -113,6 +113,7 @@ export function AgentWorkPanel({ work, tasks, onOpenTask }: AgentWorkPanelProps)
               </button>
             ))}
           </div>
+          <span className="shrink-0 text-xs text-sp-text-muted">{t("agent.workPanel.runsLabel")}</span>
         </div>
 
         {/* EOStage Segmented Progress Bar (分段式运行状态条) */}

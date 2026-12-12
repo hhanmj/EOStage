@@ -642,6 +642,7 @@ export const agent: Messages["agent"] = {
     enableSwipeBtn: "Open Split-Screen Swipe",
   },
   workPanel: {
+    runsLabel: "Agent runs",
     emptyNoDownloads: "No download tasks started in this run",
   },
   homeStarters: {
