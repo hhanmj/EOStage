@@ -162,8 +162,10 @@ SAR、光学、高程、60 年历史影像与 Google Earth Engine 目录全部�
 - [x] **GeoAgent 与扩展中心**：自然语言检索与本地空间分析上地图，支持技能包、MCP 连接器与 `.zip` 插件
 - [x] **隐私与多语言**：默认零遥测、凭据纯本地存储，支持简体中文、英文与日文（Windows & macOS）
 - [ ] **云端 InSAR 处理与形变查看**：接入 ASF HyP3 按需干涉处理与 MintPy 形变速率/单点时序上地图（推进中）
-- [ ] **三维地球与卫星过境态势台**：卫星轨道追踪、晨昏线与历史足迹联动视图（推进中）
-- [ ] **更多前沿观测数据源接入**：SWOT、ICESat-2 / GEDI、UAVSAR、OPERA RTC-S1、活动断层参考层与 ALOS-4 / ESA Biomass
+- [ ] **三维地球与卫星过境态势台**：卫星轨道追踪、晨昏线与历史足迹联动视图（推进中；已交付 2D/3D 底图切换与免费地形）
+- [x] **应用内自动更新与签名校验**
+- [x] **新数据源：** OPERA RTC-S1、MPC S1 RTC、GEM 活动断层与 Bhoonidhi
+- [ ] **其余前沿观测数据源：** SWOT、ICESat-2 / GEDI、UAVSAR 与 ALOS-4 / ESA Biomass
 - [ ] **本地数据资产库与复现包导出**：按研究区管理已落盘数据，导出带血缘清单的可复现数据包（STAC / RO-Crate）
 - [ ] **Linux 桌面端适配与安装包**
 - [ ] **应用内自动更新与签名校验**
@@ -236,7 +238,7 @@ npm --prefix ui run tauri:dev
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.0-beta.1},
+  version = {0.1.1-beta.1},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}

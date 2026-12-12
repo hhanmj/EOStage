@@ -22,3 +22,69 @@ jobs:
       - name: Verify frontend build
         working-directory: ui
         run: npm ci && npm run check && npm run build:tauri
+
+  build-windows-installer:
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-rust-release"
+          key: ${{ runner.os }}-${{ hashFiles('rust-toolchain*') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST"
+          cache-on-failure: true
+          cache-workspace-crates: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.14.1"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build Tauri frontend bundle
+        working-directory: ui
+        run: npm run build:tauri
+
+      - name: Initialize Windows native build environment
+        shell: powershell
+        run: .\scripts\initialize_windows_native_build.ps1
+
+      - name: Build Windows NSIS installer
+        working-directory: ui
+        run: npx tauri build --bundles nsis
+
+      - name: Generate SHA256SUMS.txt
+        shell: powershell
+        run: |
+          $bundleDir = "src-tauri/target/release/bundle/nsis"
+          if (-not (Test-Path -LiteralPath $bundleDir -PathType Container)) {
+            throw "Tauri bundle directory not found: $bundleDir"
+          }
+          $installer = Get-ChildItem -LiteralPath $bundleDir -Filter "EOStage_*_x64-setup.exe" -File | Select-Object -First 1
+          if (-not $installer) {
+            throw "NSIS installer not found in $bundleDir"
+          }
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($installer.Name)" | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
+          Write-Host "Installer: $($installer.FullName)"
+          Get-Content -LiteralPath SHA256SUMS.txt
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-windows-installer
+          path: |
+            src-tauri/target/release/bundle/nsis/EOStage_*_x64-setup.exe
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
