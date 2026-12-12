@@ -1589,7 +1589,7 @@ function triggerCsvDownload(csv: string, filename = "eostage-table.csv"): boolea
 
 function isUnbrokenIdentifierCell(raw: string): boolean {
   const trimmed = raw.trim().replace(/^`+|`+$/g, "");
-  return trimmed.length > 0 && trimmed.length <= 64 && /^[A-Za-z0-9_./:-]+$/.test(trimmed);
+  return trimmed.length > 0 && /^[A-Za-z0-9_./:-]+$/.test(trimmed);
 }
 
 function MarkdownTableContent({

@@ -218,6 +218,8 @@ export const downloads: Messages["downloads"] = {
     dataChannelTitle: "データチャネル（ネットワークプロキシではありません）",
     unknownChannel: "不明なチャネル",
     gacosSubmittedEmail: "申請済み · メールで非同期配信",
+    gacosPendingSubmission: "申請待ち · メール配信",
+    gacosRequestFailed: "申請未完了",
     gacosTypeBadge: "大気遅延",
     companionOrbitBadge: "随伴精密軌道",
     subsetAoiDelivery: "{label}（AOI 切り抜き配信）",

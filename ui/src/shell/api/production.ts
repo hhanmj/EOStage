@@ -384,7 +384,13 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
         ? `${formatBytes(summary.bytes_per_second)}/s`
         : undefined,
     items_count: summary.selected_count,
-    ...(isExpandedAssetBatch ? { items_unit: "files" as const } : {}),
+    ...(isExpandedAssetBatch ||
+    summary.auxiliary_kind === "AUX_POEORB" ||
+    summary.auxiliary_kind === "AUX_RESORB" ||
+    summary.provider_id === "sentinel1.orbit" ||
+    summary.task_id.toLowerCase().endsWith("-orbit")
+      ? { items_unit: "files" as const }
+      : {}),
     completed_items_count: summary.completed_count,
     failed_items_count: summary.failed_count,
     created_at: summary.created_at,

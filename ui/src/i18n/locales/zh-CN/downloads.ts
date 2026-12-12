@@ -216,6 +216,8 @@ export const downloads = {
     dataChannelTitle: "数据渠道（不是网络代理）",
     unknownChannel: "未知渠道",
     gacosSubmittedEmail: "已提交申请 · 邮件异步交付",
+    gacosPendingSubmission: "待提交申请 · 邮件异步交付",
+    gacosRequestFailed: "申请未完成",
     gacosTypeBadge: "大气延迟",
     companionOrbitBadge: "伴随精轨",
     subsetAoiDelivery: "{label}（AOI 裁剪交付）",

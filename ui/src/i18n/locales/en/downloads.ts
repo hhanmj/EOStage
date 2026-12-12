@@ -221,6 +221,8 @@ export const downloads: Messages["downloads"] = {
     dataChannelTitle: "Data channel (not network proxy)",
     unknownChannel: "Unknown channel",
     gacosSubmittedEmail: "Submitted · Delivered via email",
+    gacosPendingSubmission: "Pending submission · Email delivery",
+    gacosRequestFailed: "Request incomplete",
     gacosTypeBadge: "Atmospheric Delay",
     companionOrbitBadge: "Companion Orbit",
     subsetAoiDelivery: "{label} (AOI Subset Delivery)",

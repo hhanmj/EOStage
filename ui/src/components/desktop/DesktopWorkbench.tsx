@@ -290,6 +290,10 @@ import {
 } from "@/shell/api/stopAllLogic";
 import { taskListSignature } from "@/shell/api/taskListSignature";
 import { subscribeChannelsChanged, notifyChannelsChanged } from "@/shell/api/agentChannelsEvents";
+import {
+  getPreferredActiveResourceId,
+  setPreferredActiveResourceId,
+} from "@/lib/bridge";
 import { getDesktopShellBridge, type LocalPmTilesInfo } from "@/lib/desktopShellBridge";
 import type {
   AgentSessionSummary,
@@ -1366,6 +1370,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
   const activeResourceIdRef = useRef(activeResourceId);
   activeResourceIdRef.current = activeResourceId;
+  const startupTargetResourceIdRef = useRef<string>(readPersistedWorkbenchResourceId());
   const lastImageResourceIdRef = useRef<string>("science.sentinel-1.standard.v1");
   const [availableSources, setAvailableSources] = useState<SourceDescriptor[]>([]);
   useEffect(() => {
@@ -1375,6 +1380,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     } catch {
       // Ignore storage write errors in restricted environments.
     }
+    void setPreferredActiveResourceId(activeResourceId).catch(() => {});
   }, [activeResourceId]);
   useEffect(() => {
     if (availableSources.length === 0) return;
@@ -1384,6 +1390,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       Boolean(DEM_RESOURCE_ID_TO_CODE[activeResourceId]);
     if (!exists) {
       setActiveResourceId("science.sentinel-1.standard.v1");
+      setSensor("science.sentinel-1.standard.v1");
+      setProductType("SLC");
       setScientificMode("sar");
     }
   }, [availableSources, activeResourceId]);
@@ -1443,8 +1451,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   });
 
   // 4. 科学检索参数
-  const [sensor, setSensor] = useState<string>("science.sentinel-1.standard.v1");
-  const [productType, setProductType] = useState<string>("SLC");
+  const [sensor, setSensor] = useState<string>(() => readPersistedWorkbenchResourceId());
+  const [productType, setProductType] = useState<string>(() =>
+    readPersistedWorkbenchResourceId() === "science.sentinel-1.standard.v1" ? "SLC" : "",
+  );
   const [startDate, setStartDate] = useState<string>(() => defaultRecentDateRange().start);
   const [endDate, setEndDate] = useState<string>(() => defaultRecentDateRange().end);
   const startDateRef = useRef<string>(startDate);
@@ -1474,7 +1484,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [demSource, setDemSource] = useState<string>(
     () => DEM_RESOURCE_ID_TO_CODE[readPersistedWorkbenchResourceId()] || "COP30",
   );
-  const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(true);
+  const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(() => {
+    const id = readPersistedWorkbenchResourceId();
+    return DEM_RESOURCE_ID_TO_CODE[id]
+      ? !id.includes("ellipsoidal") && id !== "dem.nisar-dem.v1"
+      : true;
+  });
   const [exportSarscape, setExportSarscape] = useState<boolean>(true);
   const [orbitSourceType, setOrbitSourceType] = useState<"current" | "local">("current");
   const [localSlcPath, setLocalSlcPath] = useState<string>("");
@@ -2627,6 +2642,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     scientificModeRef.current = nextMode;
   }, []);
 
+  const resetStaleBatchForResource = useCallback((resourceId: string) => {
+    const currView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
+    if (currView?.batch_id) {
+      clearedSourceBatchesRef.current.set(
+        resourceId,
+        `${currView.batch_id}:${currView.revision ?? 0}`,
+      );
+    }
+    const nextViews = sourceViewsRef.current.filter((view) => view.resource_id !== resourceId);
+    sourceViewsRef.current = nextViews;
+    setSourceViews(nextViews);
+    if (loadingBatchRef.current?.resourceId === resourceId) {
+      loadingBatchRef.current = null;
+      setLoadingBatch(null);
+    }
+    if (activeResourceIdRef.current === resourceId) {
+      displayedBatchRef.current = null;
+      checkedScenesRef.current.clear();
+      setScenes([]);
+      setBatchTotalCount(0);
+      setBatchDelivery(null);
+      setRowStates(new Map());
+      setSelectedSceneId(null);
+      setCheckedSceneIds(new Set());
+      setAllMatchingSelected(false);
+      setExcludedSceneIds(new Set());
+      setLoadingMore(false);
+      setLoadMoreError(null);
+    }
+  }, []);
+
   const handleClearResults = useCallback(() => {
     const currView = sourceViewsRef.current.find((view) => view.resource_id === activeResourceId);
     if (currView?.batch_id) {
@@ -2999,11 +3045,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful"),
                   );
                   if (!p.batch_id) {
-                    setScenes([]);
-                    setSelectedSceneId(null);
-                    setCheckedSceneIds(new Set());
-                    setAllMatchingSelected(false);
-                    setExcludedSceneIds(new Set());
+                    resetStaleBatchForResource(p.resource_id);
                   }
                 }
               }
@@ -3119,14 +3161,34 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       createStartupEffect({
         listSources,
         getSourceViews,
+        getPreferredActiveResourceId: async () => {
+          const fromBridge = await getPreferredActiveResourceId().catch(() => null);
+          return fromBridge || readPersistedWorkbenchResourceId();
+        },
+        onRestoreActiveResourceId: (restoredId) => {
+          startupTargetResourceIdRef.current = restoredId;
+          activeResourceIdRef.current = restoredId;
+          setActiveResourceId(restoredId);
+          setSensor(restoredId);
+          const mappedDem = DEM_RESOURCE_ID_TO_CODE[restoredId];
+          if (mappedDem) {
+            setScientificMode("dem");
+            setDemSource(mappedDem);
+            setAutoConvertEllipsoid(!restoredId.includes("ellipsoidal") && restoredId !== "dem.nisar-dem.v1");
+            setProductType("");
+          } else {
+            setScientificMode("sar");
+            setProductType(restoredId === "science.sentinel-1.standard.v1" ? "SLC" : "");
+          }
+        },
         getBatchPage: async (batchId, revision, page, pageSize) => {
           const generation = loadMoreGenerationRef.current;
-          if (sourceSwitchGenerationRef.current !== 0 || activeResourceIdRef.current !== "science.sentinel-1.standard.v1") {
+          if (sourceSwitchGenerationRef.current !== 0 || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
             throw new Error("Startup batch view changed");
           }
           const result = await getBatchPage(batchId, revision, page, pageSize);
           if (sourceSwitchGenerationRef.current !== 0 || loadMoreGenerationRef.current !== generation
-            || activeResourceIdRef.current !== "science.sentinel-1.standard.v1") {
+            || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
             throw new Error("Startup batch view changed");
           }
           return result;
@@ -6113,12 +6175,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           if (sarErrors.length > 0) {
             const errMsg = sarErrors.map((e) => e.message).join("；");
             lastTriggerErrorRef.current = errMsg;
+            resetStaleBatchForResource(activeResourceId);
             setSearchError(errMsg);
-            setScenes([]);
-            setSelectedSceneId(null);
-            setCheckedSceneIds(new Set());
-            setAllMatchingSelected(false);
-            setExcludedSceneIds(new Set());
             finishSearchBusy();
             return false;
           }
@@ -6958,14 +7016,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isOpticalFailover && trySilentOpticalFallback(activeResourceId)) {
         // 静默切换备用光学数据源并重试
       } else {
-        setSearchError(fullErrorText);
         if (scientificMode === "sar") {
-          setScenes([]);
-          setSelectedSceneId(null);
-          setCheckedSceneIds(new Set());
-          setAllMatchingSelected(false);
-          setExcludedSceneIds(new Set());
+          resetStaleBatchForResource(activeResourceId);
         }
+        setSearchError(fullErrorText);
         if (scientificMode === "dem" || scientificMode === "convert") {
           const missing = detectMissingComponentsFromError(err, {
             sourceDatumOrDataset:
@@ -11588,8 +11642,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const useAgentTopbarAoi =
-    effectivePageRoute === "agent" ||
-    (effectivePageRoute === "history" && Boolean(agentEffectiveAoi));
+    effectivePageRoute === "agent" || effectivePageRoute === "history";
   const aoiSummaryText = useMemo(() => {
     const activeAoi = useAgentTopbarAoi ? agentEffectiveAoi : workingAoi;
     const activeLabel = useAgentTopbarAoi ? agentEffectiveAoiLabel : aoiLabel;
