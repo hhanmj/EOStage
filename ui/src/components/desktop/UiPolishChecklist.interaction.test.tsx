@@ -12,6 +12,7 @@ import { WaybackPanel } from "./WaybackPanel";
 import { StorageSettingsTab } from "../../shell/components/settings/StorageSettingsTab";
 import { createStartupEffect } from "../../shell/api/startupLoad";
 import { mapStoreTaskSummaryToApplicationTask } from "../../shell/api/production";
+import { resolveDateWindowOnResourceSwitch } from "../../lib/resourceSwitchDateWindow";
 import catalogRegistry from "../../lib/dataSourceCatalogRegistry.json" with { type: "json" };
 import type { AgentWorkItem } from "../../lib/generated/v3-contracts.ts";
 import type { ApplicationTask } from "../../shell/api/types.ts";
@@ -322,4 +323,84 @@ test("createStartupEffect restores non-Sentinel-1 active resource and loads its 
   assert.equal(restoredId, "science.landsat.c2-l2.v1");
   assert.deepEqual(loadedBatches, ["batch-landsat-1"]);
   cleanupStartup();
+});
+
+test("startup restoration does not overwrite subsequent user source/mode selection and resolves historical date windows", async () => {
+  // 1. User switches source/mode while listSources is still pending
+  let activeResource = "science.sentinel-1.standard.v1";
+  let sourceSwitchGeneration = 0;
+  let resolveSources!: (v: any[]) => void;
+  const listSourcesPromise = new Promise<any[]>((resolve) => {
+    resolveSources = resolve;
+  });
+
+  const run = createStartupEffect({
+    listSources: () => listSourcesPromise,
+    getSourceViews: async () => [
+      { resource_id: "science.landsat.c2-l2.v1", batch_id: "batch-landsat-stale", revision: 1, item_count: 1 } as any,
+    ],
+    getPreferredActiveResourceId: async () => "science.landsat.c2-l2.v1",
+    onRestoreActiveResourceId: (id) => {
+      if (sourceSwitchGeneration !== 0) return;
+      activeResource = id;
+    },
+    getBatchPage: async () => {
+      if (sourceSwitchGeneration !== 0) {
+        throw new Error("Startup batch view changed");
+      }
+      return { batch_id: "batch-landsat-stale", total_count: 1, scenes: [], rows: [] };
+    },
+    getWorkingAoi: async () => null,
+    getCredentialStatus: async () => null,
+    getSarDownloadPolicySettings: async () => ({ ok: false }),
+    getDemTaskSettings: async () => ({ ok: false }),
+    isDesktopHost: () => false,
+    setAvailableSources: () => {},
+    setSourceViews: () => {},
+    setScenes: () => {},
+    setRowStates: () => {},
+    setWorkingGeometry: () => {},
+    setWorkingAoiState: () => {},
+    setAoiLabel: () => {},
+    setCreds: () => {},
+    setStorageRootPath: () => {},
+    setSarDownloadPolicy: () => {},
+    setDemConcurrency: () => {},
+  });
+
+  const cleanupStartup = run();
+  // Simulate user switching to COP30 DEM before startup listSources resolves
+  sourceSwitchGeneration += 1;
+  activeResource = "dem.cop30.v1";
+  resolveSources([
+    { resource_id: "science.sentinel-1.standard.v1", display_name_zh: "Sentinel-1", family: "sar" },
+    { resource_id: "science.landsat.c2-l2.v1", display_name_zh: "Landsat C2 L2", family: "optical" },
+  ]);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(activeResource, "dem.cop30.v1");
+  cleanupStartup();
+
+  // 2. Restoring a historical dataset resolves its archive date window and preserves modern fallback
+  const modernWindow = { start: "2026-09-12", end: "2026-12-12" };
+  const declassRestore = resolveDateWindowOnResourceSwitch({
+    prevResourceId: "science.sentinel-1.standard.v1",
+    nextResourceId: "science.usgs.declass.v1",
+    current: modernWindow,
+    savedPreHistorical: null,
+    fallbackModern: modernWindow,
+  });
+  assert.equal(declassRestore.changed, true);
+  assert.ok(declassRestore.next.end <= "1984-12-31");
+  assert.deepEqual(declassRestore.nextSavedPreHistorical, modernWindow);
+
+  const irsRestore = resolveDateWindowOnResourceSwitch({
+    prevResourceId: "science.sentinel-1.standard.v1",
+    nextResourceId: "science.isro.irs1a.liss.v1",
+    current: modernWindow,
+    savedPreHistorical: null,
+    fallbackModern: modernWindow,
+  });
+  assert.equal(irsRestore.changed, true);
+  assert.ok(irsRestore.next.start >= "1988-01-01" && irsRestore.next.end <= "1996-12-31");
+  assert.deepEqual(irsRestore.nextSavedPreHistorical, modernWindow);
 });

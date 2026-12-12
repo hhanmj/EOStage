@@ -1455,13 +1455,39 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [productType, setProductType] = useState<string>(() =>
     readPersistedWorkbenchResourceId() === "science.sentinel-1.standard.v1" ? "SLC" : "",
   );
-  const [startDate, setStartDate] = useState<string>(() => defaultRecentDateRange().start);
-  const [endDate, setEndDate] = useState<string>(() => defaultRecentDateRange().end);
+  const [startDate, setStartDate] = useState<string>(() => {
+    const modern = defaultRecentDateRange();
+    return resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: modern,
+      savedPreHistorical: null,
+      fallbackModern: modern,
+    }).next.start;
+  });
+  const [endDate, setEndDate] = useState<string>(() => {
+    const modern = defaultRecentDateRange();
+    return resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: modern,
+      savedPreHistorical: null,
+      fallbackModern: modern,
+    }).next.end;
+  });
   const startDateRef = useRef<string>(startDate);
   const endDateRef = useRef<string>(endDate);
   startDateRef.current = startDate;
   endDateRef.current = endDate;
-  const preHistoricalDateRangeRef = useRef<DateRange | null>(null);
+  const preHistoricalDateRangeRef = useRef<DateRange | null>(
+    resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: defaultRecentDateRange(),
+      savedPreHistorical: null,
+      fallbackModern: defaultRecentDateRange(),
+    }).nextSavedPreHistorical,
+  );
   const agentTimeRange = useMemo(() => ({ start: startDate, end: endDate }), [startDate, endDate]);
   const agentSourceNames = useMemo(
     () =>
@@ -3166,6 +3192,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return fromBridge || readPersistedWorkbenchResourceId();
         },
         onRestoreActiveResourceId: (restoredId) => {
+          if (sourceSwitchGenerationRef.current !== 0 || modeSwitchGenerationRef.current !== 0) {
+            return;
+          }
           startupTargetResourceIdRef.current = restoredId;
           activeResourceIdRef.current = restoredId;
           setActiveResourceId(restoredId);
@@ -3179,6 +3208,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           } else {
             setScientificMode("sar");
             setProductType(restoredId === "science.sentinel-1.standard.v1" ? "SLC" : "");
+          }
+          const modernFallback = defaultRecentDateRange();
+          const dateResolution = resolveDateWindowOnResourceSwitch({
+            prevResourceId: "science.sentinel-1.standard.v1",
+            nextResourceId: restoredId,
+            current: { start: startDateRef.current, end: endDateRef.current },
+            savedPreHistorical: preHistoricalDateRangeRef.current,
+            fallbackModern: modernFallback,
+          });
+          preHistoricalDateRangeRef.current = dateResolution.nextSavedPreHistorical;
+          if (dateResolution.changed) {
+            startDateRef.current = dateResolution.next.start;
+            endDateRef.current = dateResolution.next.end;
+            setStartDate(dateResolution.next.start);
+            setEndDate(dateResolution.next.end);
           }
         },
         getBatchPage: async (batchId, revision, page, pageSize) => {
