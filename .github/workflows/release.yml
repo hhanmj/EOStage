@@ -98,8 +98,13 @@ jobs:
           $sums = "$hash  $expectedName`n"
           [System.IO.File]::WriteAllText("SHA256SUMS.txt", $sums, (New-Object System.Text.UTF8Encoding($false)))
           # Publish the exact artifact path for the upload step (fail-closed:
-          # only this exact file is ever uploaded).
-          "EOSTAGE_INSTALLER=$installerPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # only this exact file is ever uploaded). UTF-8 without BOM + LF +
+          # forward slashes so the runner parses GITHUB_ENV correctly.
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_ENV,
+            "EOSTAGE_INSTALLER=$($installerPath -replace '\\', '/')`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
           Write-Host "Installer: $installerPath"
           Get-Content -LiteralPath "SHA256SUMS.txt"
 
