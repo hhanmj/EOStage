@@ -298,30 +298,18 @@ impl RuntimeRootInputs {
             push_product(&mut gis_candidates, &mut grid_candidates, &self.user_root);
         }
 
-        if let Some(selected_gis_root) = gis_candidates
+        for candidate_gis in gis_candidates
             .iter()
-            .find(|dir| {
-                dir.join("manifest.json").is_file() && validate_gis_runtime_dir(dir).is_ok()
-            })
-            .cloned()
+            .filter(|dir| dir.join("manifest.json").is_file())
         {
-            let sibling_grid = selected_gis_root.parent().map(|p| p.join("vertical-grids"));
-            let child_grid = selected_gis_root.join("vertical-grids");
-            let selected_grid_root = sibling_grid
-                .filter(|dir| dir.join("manifest.json").is_file())
-                .or_else(|| {
-                    child_grid
-                        .join("manifest.json")
-                        .is_file()
-                        .then_some(child_grid)
-                })
-                .or_else(|| {
-                    grid_candidates
-                        .into_iter()
-                        .find(|dir| dir.join("manifest.json").is_file())
-                })
-                .unwrap_or_else(|| super::vertical_grid_root_for_runtime(&selected_gis_root));
-            return Some((selected_gis_root, selected_grid_root));
+            if validate_gis_runtime_dir(candidate_gis).is_err() {
+                continue;
+            }
+            if let Ok(selected_grid_root) =
+                validate_and_select_grid_root(candidate_gis, &grid_candidates)
+            {
+                return Some((candidate_gis.clone(), selected_grid_root));
+            }
         }
 
         if let Some(legacy_root) = self.readonly_legacy_root() {
@@ -334,6 +322,45 @@ impl RuntimeRootInputs {
 
         None
     }
+}
+
+/// Validate adjacent vertical-grid directories for a selected GIS root and
+/// return the validated vertical-grid root. Any existing adjacent (`sibling`
+/// or `child`) grid directory must pass [`validate_vertical_grid_dir`] (fail
+/// closed on tampered payloads or corrupt/missing manifests). If no adjacent
+/// grid directory exists, existing fallback candidates are validated in order;
+/// if no grid directory exists anywhere, returns the default expected path.
+pub fn validate_and_select_grid_root(
+    selected_gis_root: &Path,
+    extra_candidates: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let sibling_grid = selected_gis_root.parent().map(|p| p.join("vertical-grids"));
+    let child_grid = selected_gis_root.join("vertical-grids");
+
+    let mut chosen: Option<PathBuf> = None;
+    for adj in [sibling_grid.as_ref(), Some(&child_grid)]
+        .into_iter()
+        .flatten()
+    {
+        if adj.is_dir() {
+            validate_vertical_grid_dir(adj)?;
+            if chosen.is_none() {
+                chosen = Some(adj.clone());
+            }
+        }
+    }
+    if let Some(dir) = chosen {
+        return Ok(dir);
+    }
+
+    for cand in extra_candidates {
+        if cand.is_dir() {
+            validate_vertical_grid_dir(cand)?;
+            return Ok(cand.clone());
+        }
+    }
+
+    Ok(super::vertical_grid_root_for_runtime(selected_gis_root))
 }
 
 fn default_legacy_runtime_roots(user_root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
@@ -489,6 +516,7 @@ pub fn validate_legacy_runtime_root(root: &Path) -> Result<(), String> {
     })
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FileChangeToken {
     path: PathBuf,
@@ -498,6 +526,7 @@ struct FileChangeToken {
     identity_lo: u64,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_VALIDATION_CACHE_ENTRIES: usize = 32;
 type Fingerprint = Vec<FileChangeToken>;
 type ValidationCache = BTreeMap<PathBuf, (Fingerprint, Result<(), String>)>;
@@ -510,30 +539,45 @@ fn cached_validate(
     watched: &[PathBuf],
     validate: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let fp_before = tree_fingerprint(watched);
-    let key = resolve_lossless(key_root).unwrap_or_else(|| key_root.to_path_buf());
-    let cache = slot.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached, result)) = guard.get(&key) {
-            if *cached == fp_before {
-                return result.clone();
+    // Only Unix provides a stable kernel-maintained inode + ctime token via std
+    // MetadataExt. On non-Unix targets (including Windows), bypass positive
+    // caching so timestamp-preserving same-size replacements can never reuse a
+    // stale validation result.
+    #[cfg(not(unix))]
+    {
+        let _ = (slot, key_root, watched);
+        return validate();
+    }
+
+    #[cfg(unix)]
+    {
+        let fp_before = tree_fingerprint(watched);
+        let key = resolve_lossless(key_root).unwrap_or_else(|| key_root.to_path_buf());
+        let cache = slot.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached, result)) = guard.get(&key) {
+                if *cached == fp_before {
+                    return result.clone();
+                }
             }
         }
-    }
-    let result = validate();
-    let fp_after = tree_fingerprint(watched);
-    if fp_before == fp_after {
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= MAX_VALIDATION_CACHE_ENTRIES && !guard.contains_key(&key) {
-                guard.clear();
+        let result = validate();
+        let fp_after = tree_fingerprint(watched);
+        if fp_before == fp_after {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= MAX_VALIDATION_CACHE_ENTRIES && !guard.contains_key(&key) {
+                    guard.clear();
+                }
+                guard.insert(key, (fp_after, result.clone()));
             }
-            guard.insert(key, (fp_after, result.clone()));
         }
+        result
     }
-    result
 }
 
+#[cfg(unix)]
 fn tree_fingerprint(roots: &[PathBuf]) -> Fingerprint {
+    use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();
     let mut stack = roots.to_vec();
     while let Some(current) = stack.pop() {
@@ -544,33 +588,13 @@ fn tree_fingerprint(roots: &[PathBuf]) -> Fingerprint {
             let path = entry.path();
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_dir() => stack.push(path),
-                Ok(meta) => {
-                    #[cfg(unix)]
-                    let (identity_hi, identity_lo) = {
-                        use std::os::unix::fs::MetadataExt;
-                        (
-                            meta.dev() ^ meta.ino().rotate_left(13),
-                            (meta.ctime() as u64).rotate_left(17) ^ (meta.ctime_nsec() as u64),
-                        )
-                    };
-                    #[cfg(windows)]
-                    let (identity_hi, identity_lo) = {
-                        use std::os::windows::fs::MetadataExt;
-                        (
-                            meta.creation_time() ^ (u64::from(meta.file_attributes()) << 32),
-                            meta.last_write_time(),
-                        )
-                    };
-                    #[cfg(not(any(unix, windows)))]
-                    let (identity_hi, identity_lo) = (0u64, 0u64);
-                    out.push(FileChangeToken {
-                        path,
-                        len: meta.len(),
-                        modified: meta.modified().ok(),
-                        identity_hi,
-                        identity_lo,
-                    });
-                }
+                Ok(meta) => out.push(FileChangeToken {
+                    path,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    identity_hi: meta.dev() ^ meta.ino().rotate_left(13),
+                    identity_lo: (meta.ctime() as u64).rotate_left(17) ^ (meta.ctime_nsec() as u64),
+                }),
                 Err(_) => out.push(FileChangeToken {
                     path,
                     len: u64::MAX,
@@ -985,10 +1009,31 @@ mod tests {
             executable: Some(base.join("app/EOStage")),
             current_dir: Some(base.join("work")),
             user_root: empty_user,
-            legacy_roots: vec![legacy_root],
+            legacy_roots: vec![legacy_root.clone()],
         };
         assert_eq!(env_inputs.discover_gis_product_roots(), None);
         assert!(!LazyNativeGisEngine::discover_product_with(&env_inputs).is_discovered());
+
+        // 3. Round-2 NM1: valid current GIS + same-size tampered adjacent vertical-grid payload -> rejected
+        let valid_gis_bad_grid_user = base.join("appdata-bad-grid/EOStage");
+        write_valid_gis_dir(&valid_gis_bad_grid_user, &host_runtime_id());
+        write_valid_grid_dir(&valid_gis_bad_grid_user);
+        let mut tampered_tif = b"II\x2a\x00\x08\x00\x00\x00EGM96_GRID_BYTES".to_vec();
+        *tampered_tif.last_mut().unwrap() = b'!';
+        fs::write(
+            valid_gis_bad_grid_user.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"),
+            &tampered_tif,
+        )
+        .unwrap();
+        let bad_grid_inputs = RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: valid_gis_bad_grid_user,
+            legacy_roots: vec![legacy_root],
+        };
+        assert_eq!(bad_grid_inputs.discover_gis_product_roots(), None);
+        assert!(!LazyNativeGisEngine::discover_product_with(&bad_grid_inputs).is_discovered());
 
         let _ = fs::remove_dir_all(&base);
     }

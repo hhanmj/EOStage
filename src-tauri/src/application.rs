@@ -6216,9 +6216,19 @@ fn is_macos_app_bundle_readonly_dir(dir: &std::path::Path) -> bool {
             == Some("Contents")
 }
 
-pub fn discover_runtime_root() -> std::path::PathBuf {
-    let inputs = insar_gis::RuntimeRootInputs::from_process();
-    discover_runtime_root_opt_with(&inputs).unwrap_or_else(|| inputs.user_root.clone())
+pub fn discover_runtime_root() -> Result<std::path::PathBuf, String> {
+    discover_runtime_root_result_with(&insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn discover_runtime_root_result_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> Result<std::path::PathBuf, String> {
+    discover_runtime_root_opt_with(inputs).ok_or_else(|| {
+        format!(
+            "RUNTIME_ROOT_LEGACY_ALIAS: 当前组件目录 {} 与旧版本只读目录重叠，拒绝访问",
+            inputs.user_root.display()
+        )
+    })
 }
 
 pub(crate) fn discover_runtime_root_opt_with(
@@ -6329,6 +6339,122 @@ fn merge_runtime_component_reports(
     }
 }
 
+fn disabled_alias_runtime_components_report() -> RuntimeComponentsReport {
+    let current_exe = std::env::current_exe().ok();
+    let core_bytes = current_exe
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+    let detail = "当前组件目录与旧版本只读目录重叠，已拒绝读取";
+    let missing_item = |id: &str, name: &str, kind: &str, install_root: &str, caps: Vec<String>| {
+        RuntimeComponentItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            version: "未就绪".to_string(),
+            install_root: install_root.to_string(),
+            status: "missing".to_string(),
+            file_count: 0,
+            total_bytes: 0,
+            verified: false,
+            detail: detail.to_string(),
+            capabilities: caps,
+        }
+    };
+    RuntimeComponentsReport {
+        ok: true,
+        install_root: String::new(),
+        manifest_found: false,
+        app_version: app_version.clone(),
+        host_platform: current_host_platform_tag(),
+        components: vec![
+            RuntimeComponentItem {
+                id: "eostage-core".to_string(),
+                name: "EOStage 主程序与核心服务".to_string(),
+                kind: "application".to_string(),
+                version: app_version,
+                install_root: ".".to_string(),
+                status: "ready".to_string(),
+                file_count: 1,
+                total_bytes: core_bytes,
+                verified: true,
+                detail: format!("Tauri 宿主与 Rust 核心服务 (PID {})", std::process::id()),
+                capabilities: vec![
+                    "desktop-ui".into(),
+                    "workspace".into(),
+                    "settings".into(),
+                    "credential-keyring".into(),
+                    "catalogue".into(),
+                    "task-store".into(),
+                    "download-orchestration".into(),
+                ],
+            },
+            missing_item(
+                "native-gis-runtime",
+                "Native GIS 高级地理信息引擎",
+                "runtime",
+                "runtime/gis",
+                vec![
+                    "dem-gdal-proj".into(),
+                    "gtiff".into(),
+                    "envi".into(),
+                    "sarscape-output".into(),
+                ],
+            ),
+            missing_item(
+                "vertical-grid-egm96",
+                "EGM96 大地水准面高程基准数据",
+                "scientific_resource",
+                "runtime/vertical-grids",
+                vec!["egm96".into()],
+            ),
+            missing_item(
+                "vertical-grid-egm2008",
+                "EGM2008 2.5分高精度全球大地水准面",
+                "scientific_resource",
+                "runtime/vertical-grids",
+                vec!["egm2008".into()],
+            ),
+            missing_item(
+                "whitebox-cli",
+                "WhiteboxTools 地形与水文地貌分析引擎",
+                "scientific_runtime",
+                "runtime/whitebox-cli",
+                vec![
+                    "hydrology-breach-fill".into(),
+                    "d8-flow-accumulation".into(),
+                    "stream-network-extraction".into(),
+                    "geomorphometry-terrain-analysis".into(),
+                ],
+            ),
+            missing_item(
+                "duckdb-cli",
+                "DuckDB Spatial 空间 SQL 与 GeoParquet 分析引擎",
+                "scientific_runtime",
+                "runtime/duckdb-cli",
+                vec![
+                    "spatial-sql".into(),
+                    "geoparquet-online-query".into(),
+                    "st-read-gdal-vector".into(),
+                ],
+            ),
+            missing_item(
+                "rustgis-cli",
+                "RustGIS 高性能无头空间分析与 MCP 引擎",
+                "scientific_runtime",
+                "runtime/rustgis-cli",
+                vec![
+                    "headless-gis-algorithms".into(),
+                    "mcp-stdio-tools".into(),
+                    "raster-vector-hydrology".into(),
+                ],
+            ),
+        ],
+    }
+}
+
 pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
     inspect_runtime_components_with(&insar_gis::RuntimeRootInputs::from_process())
 }
@@ -6336,14 +6462,10 @@ pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
 pub(crate) fn inspect_runtime_components_with(
     inputs: &insar_gis::RuntimeRootInputs,
 ) -> Result<RuntimeComponentsReport, String> {
-    let Some(root) = discover_runtime_root_opt_with(inputs) else {
+    let Ok(root) = discover_runtime_root_result_with(inputs) else {
         // Current/legacy alias with no separate non-legacy anchor: fail closed
-        // identically to GIS engine discovery (all optional components missing).
-        let empty = std::env::temp_dir().join(format!(
-            ".eostage-aliased-runtime-disabled-{}",
-            std::process::id()
-        ));
-        return inspect_runtime_components_at(&empty);
+        // directly in memory without probing any filesystem path.
+        return Ok(disabled_alias_runtime_components_report());
     };
     let mut report = inspect_runtime_components_at(&root)?;
     if !inputs.is_legacy_path(&root) {
@@ -9192,7 +9314,7 @@ pub fn fetch_extension_registry(
     registry_url: Option<String>,
 ) -> Result<ExtensionRegistryReport, String> {
     if matches!(registry_url.as_deref().map(str::trim), Some("local")) {
-        let local_hub = discover_runtime_root().join("_hub_dist/registry.json");
+        let local_hub = discover_runtime_root()?.join("_hub_dist/registry.json");
         if !local_hub.is_file() {
             return Err(format!(
                 "REGISTRY_LOCAL_NOT_FOUND: 本地扩展清单 {} 不存在",
@@ -9257,8 +9379,10 @@ pub fn fetch_extension_registry(
         Some(triple) => triple,
         None => {
             if targets_gitcode || resolved_source == DEFAULT_EXTENSION_REGISTRY_URL {
-                let local_hub = discover_runtime_root().join("_hub_dist/registry.json");
-                if local_hub.is_file() {
+                let local_hub = discover_runtime_root()
+                    .ok()
+                    .map(|r| r.join("_hub_dist/registry.json"));
+                if let Some(local_hub) = local_hub.filter(|p| p.is_file()) {
                     let local_str = local_hub.to_string_lossy().to_string();
                     match read_text_from_source(&local_str, MAX_REGISTRY_BYTES) {
                         Ok(raw) => {
@@ -10907,7 +11031,9 @@ pub fn discover_runtime_plugins_dir() -> std::path::PathBuf {
             return cand_ws;
         }
     }
-    let rt_root = discover_runtime_root();
+    let Ok(rt_root) = discover_runtime_root() else {
+        return std::path::PathBuf::new();
+    };
     let cand1 = rt_root.join("runtime").join("plugins");
     if cand1.is_dir() {
         return cand1;
@@ -13930,8 +14056,8 @@ mod extension_hub_and_component_install_tests {
         // Verify local sentinel fails honestly when _hub_dist is missing
         let missing_err = fetch_extension_registry(Some("local".to_string()));
         if !discover_runtime_root()
-            .join("_hub_dist/registry.json")
-            .is_file()
+            .ok()
+            .is_some_and(|r| r.join("_hub_dist/registry.json").is_file())
         {
             assert!(missing_err
                 .unwrap_err()
@@ -14861,7 +14987,9 @@ mod extension_hub_and_component_install_tests {
 
     #[test]
     fn real_workspace_runtime_and_hub_dist_registry_are_detected_and_verified() {
-        let root = discover_runtime_root();
+        let Ok(root) = discover_runtime_root() else {
+            return;
+        };
         if root.join("runtime/vertical-grids/manifest.json").is_file() {
             let report = inspect_runtime_components_at(&root).expect("inspect real runtime");
             for expected_id in [
@@ -17216,6 +17344,29 @@ mod extension_hub_and_component_install_tests {
             legacy_roots: vec![legacy_root.clone()],
         };
 
+        // Round-2 NM1: valid current GIS + same-size tampered current EGM96 grid ->
+        // inspect reports vertical-grid-egm96 partial AND engine/geodata fail closed (not discovered).
+        let mut tampered_tif = b"II\x2a\x00\x08\x00\x00\x00LEGACY_EGM96_TIF".to_vec();
+        *tampered_tif.last_mut().unwrap() = b'!';
+        std::fs::write(
+            user_root.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"),
+            &tampered_tif,
+        )
+        .unwrap();
+        let bad_cur_grid_report = inspect_runtime_components_with(&inputs).unwrap();
+        let bad_cur_egm96 = bad_cur_grid_report
+            .components
+            .iter()
+            .find(|c| c.id == "vertical-grid-egm96")
+            .unwrap();
+        assert_eq!(bad_cur_egm96.status, "partial");
+        assert!(!bad_cur_egm96.verified);
+        assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+        assert!(!crate::geodata_tools::discover_native_gis_engine_with(&inputs).is_discovered());
+
+        // Restore valid grid before testing GIS tamper
+        write_host_valid_legacy_runtime_fixture(&user_root);
+
         // NM1: tamper current root GDAL payload (same size) -> inspect partial, engine & geodata unavailable
         let mut tampered = b"LEGACY_GDAL_DYLIB_FIXTURE_BYTES".to_vec();
         tampered[0] = b'X';
@@ -17298,7 +17449,9 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(res.files_removed, 0);
         assert_eq!(std::fs::read(&wbt_bin).unwrap(), wbt_bytes);
 
-        // NM5: current/legacy alias fails closed uniformly across inspect, engine, geodata, and writes
+        // NM5 + Round-2 NM2 & NM3: current/legacy alias fails closed uniformly across
+        // discover_runtime_root_result_with, inspect (pure in-memory, immune to predictable
+        // /tmp decoy dirs), engine, geodata, and writes.
         let alias_inputs = insar_gis::RuntimeRootInputs {
             env_override: None,
             executable: Some(base.join("app/EOStage")),
@@ -17307,7 +17460,20 @@ mod extension_hub_and_component_install_tests {
             legacy_roots: vec![legacy_1.clone()],
         };
         assert_eq!(discover_runtime_root_opt_with(&alias_inputs), None);
+        assert!(discover_runtime_root_result_with(&alias_inputs)
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+        // Pre-populate the old predictable temp path with a valid fixture to prove NM3 is closed
+        let predictable_decoy = std::env::temp_dir().join(format!(
+            ".eostage-aliased-runtime-disabled-{}",
+            std::process::id()
+        ));
+        write_host_valid_legacy_runtime_fixture(&predictable_decoy);
         let alias_report = inspect_runtime_components_with(&alias_inputs).unwrap();
+        let _ = std::fs::remove_dir_all(&predictable_decoy);
+        assert!(alias_report.install_root.is_empty());
+        assert!(!alias_report.manifest_found);
         for cid in ["native-gis-runtime", "vertical-grid-egm96"] {
             let item = alias_report
                 .components

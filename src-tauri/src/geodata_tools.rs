@@ -137,35 +137,19 @@ pub(crate) fn discover_native_gis_engine_with(
     if discovered.is_discovered() {
         return discovered;
     }
-    let user_grids = (!inputs.user_root_aliases_legacy())
-        .then(|| inputs.user_root.join("runtime/vertical-grids"));
+    let user_grids: Vec<PathBuf> = (!inputs.user_root_aliases_legacy())
+        .then(|| inputs.user_root.join("runtime/vertical-grids"))
+        .into_iter()
+        .collect();
     for cand in non_legacy_dev_gis_candidates(inputs) {
         if cand.join("manifest.json").is_file()
             && insar_gis::validate_gis_runtime_dir(&cand).is_ok()
         {
-            let sibling_grids = cand
-                .parent()
-                .map(|p| p.join("vertical-grids"))
-                .filter(|p| p.join("manifest.json").is_file());
-            let child_grids = cand.join("vertical-grids");
-            let selected_grids = sibling_grids
-                .or_else(|| {
-                    child_grids
-                        .join("manifest.json")
-                        .is_file()
-                        .then_some(child_grids)
-                })
-                .or_else(|| {
-                    user_grids
-                        .as_ref()
-                        .filter(|p| p.join("manifest.json").is_file())
-                        .cloned()
-                });
-            let res = match selected_grids {
-                Some(grids) => LazyNativeGisEngine::from_product_roots(&cand, grids),
-                None => LazyNativeGisEngine::from_product_root(&cand),
+            let Ok(selected_grids) = insar_gis::validate_and_select_grid_root(&cand, &user_grids)
+            else {
+                continue;
             };
-            if let Ok(engine) = res {
+            if let Ok(engine) = LazyNativeGisEngine::from_product_roots(&cand, selected_grids) {
                 return engine;
             }
         }
@@ -18610,7 +18594,7 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "whitebox_run" | "whitebox" => {
-            let rt_root = crate::application::discover_runtime_root();
+            let rt_root = crate::application::discover_runtime_root()?;
             let exe = crate::application::resolve_component_binary(
                 &rt_root.join("runtime/whitebox-cli"),
                 &["whitebox_tools"],
@@ -18654,7 +18638,7 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "duckdb_sql" | "duckdb" => {
-            let rt_root = crate::application::discover_runtime_root();
+            let rt_root = crate::application::discover_runtime_root()?;
             let exe = crate::application::resolve_component_binary(
                 &rt_root.join("runtime/duckdb-cli"),
                 &["duckdb"],
@@ -31591,7 +31575,7 @@ fn execute_overture_maps_query(
 
         if tool_name_eq(req, "export_geojson") {
             preflight_safe_output_file(&geojson_dest, "OVERTURE_GEOJSON")?;
-            let rt_root = crate::application::discover_runtime_root();
+            let rt_root = crate::application::discover_runtime_root()?;
             let exe = crate::application::resolve_component_binary(
                 &rt_root.join("runtime/duckdb-cli"),
                 &["duckdb"],
@@ -32448,13 +32432,15 @@ files = [\n\
         assert!(shp_path.is_file());
 
         // 4. WhiteboxTools CLI & DuckDB Spatial SQL execution if installed in runtime
-        let rt_root = crate::application::discover_runtime_root();
-        if crate::application::resolve_component_binary(
-            &rt_root.join("runtime/whitebox-cli"),
-            &["whitebox_tools"],
-        )
-        .is_some()
-        {
+        let rt_root_opt = crate::application::discover_runtime_root().ok();
+        if let Some(rt_root) = rt_root_opt.as_ref().filter(|r| {
+            crate::application::resolve_component_binary(
+                &r.join("runtime/whitebox-cli"),
+                &["whitebox_tools"],
+            )
+            .is_some()
+        }) {
+            let _ = rt_root;
             let wbt = execute_open_geodata_query(
                 &dir,
                 &OpenGeodataQueryRequest {
@@ -32486,12 +32472,10 @@ files = [\n\
             assert!(wbt["stdout"].as_str().unwrap().contains("WhiteboxTools"));
         }
 
-        if crate::application::resolve_component_binary(
-            &rt_root.join("runtime/duckdb-cli"),
-            &["duckdb"],
-        )
-        .is_some()
-        {
+        if rt_root_opt.as_ref().is_some_and(|r| {
+            crate::application::resolve_component_binary(&r.join("runtime/duckdb-cli"), &["duckdb"])
+                .is_some()
+        }) {
             let ddb = execute_open_geodata_query(
                 &dir,
                 &OpenGeodataQueryRequest {

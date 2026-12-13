@@ -420,9 +420,16 @@ fn parse_mpc_s1_rtc_request_inner(
 pub(crate) fn validate_mpc_s1_rtc_request_stateless(
     req: &OpenGeodataQueryRequest,
 ) -> Result<ParsedMpcS1RtcRequest, String> {
+    validate_mpc_s1_rtc_request_stateless_with(req, &insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn validate_mpc_s1_rtc_request_stateless_with(
+    req: &OpenGeodataQueryRequest,
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> Result<ParsedMpcS1RtcRequest, String> {
     let parsed = parse_mpc_s1_rtc_request_inner(req)?;
     if parsed.requested_delivery == MpcS1RtcDeliveryMode::Crop
-        && !discover_native_gis_engine().is_discovered()
+        && !crate::geodata_tools::discover_native_gis_engine_with(inputs).is_discovered()
     {
         return Err(
             "GIS_ENGINE_UNAVAILABLE: 未检测到内置 GDAL 引擎，无法执行 Sentinel-1 RTC /vsicurl/ 按 AOI 裁剪"
@@ -1994,22 +2001,30 @@ mod tests {
         );
 
         // 8. Pre-approval stateless validation catches GIS_ENGINE_UNAVAILABLE on crop when runtime is absent
-        if !discover_native_gis_engine().is_discovered() {
-            let preflight_crop_err =
-                preflight_validate_open_geodata_request(&OpenGeodataQueryRequest {
-                    dataset: "mpc_s1_rtc".into(),
-                    tool_name: Some("crop".into()),
-                    bbox: Some([-122.3, 37.6, -122.2, 37.7]),
-                    osm_tag: Some("S1A_IW_GRDH_1SDV_20250115T020657_rtc".into()),
-                    output_path: Some(crop_out.to_string_lossy().into_owned()),
-                    ..Default::default()
-                })
-                .unwrap_err();
-            assert!(
-                preflight_crop_err.contains("GIS_ENGINE_UNAVAILABLE"),
-                "{preflight_crop_err}"
-            );
-        }
+        //    (inject isolated RuntimeRootInputs so this test does not depend on runner HOME).
+        let isolated_no_runtime = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(app_dir.join("app/EOStage")),
+            current_dir: Some(app_dir.join("work")),
+            user_root: app_dir.join("empty-user-root/EOStage"),
+            legacy_roots: Vec::new(),
+        };
+        let preflight_crop_err = validate_mpc_s1_rtc_request_stateless_with(
+            &OpenGeodataQueryRequest {
+                dataset: "mpc_s1_rtc".into(),
+                tool_name: Some("crop".into()),
+                bbox: Some([-122.3, 37.6, -122.2, 37.7]),
+                osm_tag: Some("S1A_IW_GRDH_1SDV_20250115T020657_rtc".into()),
+                output_path: Some(crop_out.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &isolated_no_runtime,
+        )
+        .unwrap_err();
+        assert!(
+            preflight_crop_err.contains("GIS_ENGINE_UNAVAILABLE"),
+            "{preflight_crop_err}"
+        );
     }
 
     #[test]

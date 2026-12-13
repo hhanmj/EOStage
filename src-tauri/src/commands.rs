@@ -5823,7 +5823,9 @@ pub async fn application_external_gis_inspect(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_INSPECT_FAILED", err)
+        })?;
         crate::external_gis_bridge::inspect_external_gis_toolchains(
             &rt_root,
             &app_data,
@@ -5847,7 +5849,9 @@ pub async fn application_external_gis_save_prefs(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_SAVE_PREFS_FAILED", err)
+        })?;
         crate::external_gis_bridge::save_external_gis_prefs(&app_data, &prefs).map_err(|err| {
             ShellError::application_service_with_context("V3_EXTERNAL_GIS_SAVE_PREFS_FAILED", err)
         })?;
@@ -5870,7 +5874,9 @@ pub async fn application_external_gis_execute(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_EXECUTE_FAILED", err)
+        })?;
         crate::external_gis_bridge::execute_external_gis_action(&rt_root, &app_data, &request)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_EXTERNAL_GIS_EXECUTE_FAILED", err)
@@ -5890,7 +5896,9 @@ pub async fn application_conda_install_geo_package(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_CONDA_INSTALL_FAILED", err)
+        })?;
         crate::external_gis_bridge::install_conda_geo_package(&rt_root, &app_data, &request)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_CONDA_INSTALL_FAILED", err)

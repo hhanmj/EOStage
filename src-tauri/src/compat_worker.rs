@@ -693,7 +693,7 @@ fn resolve_component() -> Result<VerifiedComponent, &'static str> {
     } else if let Some(res_dir) = macos_resources_dir {
         res_dir
     } else if cfg!(debug_assertions) {
-        crate::application::discover_runtime_root()
+        crate::application::discover_runtime_root().unwrap_or(exe_dir)
     } else {
         exe_dir
     };

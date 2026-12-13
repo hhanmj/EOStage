@@ -3024,7 +3024,9 @@ impl DesktopGeeAgentService {
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(ErrorClass::Internal);
         };
-        let rt_root = crate::application::discover_runtime_root();
+        let Ok(rt_root) = crate::application::discover_runtime_root() else {
+            return Err(ErrorClass::Internal);
+        };
         match tool_id {
             "gis_toolchains_status" => {
                 let probe_versions = input

@@ -61,9 +61,10 @@ pub use runtime::{
     RuntimeFileManifest, SubprocessScratchBudget, SubprocessScratchOutcome, SUPPORTED_GIS_DRIVERS,
 };
 pub use runtime_roots::{
-    has_any_runtime_component, resolve_lossless, runtime_id_matches_host, validate_gis_runtime_dir,
-    validate_legacy_runtime_root, validate_vertical_grid_dir, validate_vertical_grid_model,
-    RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS, LEGACY_HOME_RUNTIME_BRANDS,
+    has_any_runtime_component, resolve_lossless, runtime_id_matches_host,
+    validate_and_select_grid_root, validate_gis_runtime_dir, validate_legacy_runtime_root,
+    validate_vertical_grid_dir, validate_vertical_grid_model, RuntimeRootInputs,
+    LEGACY_APPDATA_RUNTIME_BRANDS, LEGACY_HOME_RUNTIME_BRANDS,
 };
 pub use vector::import_vector;
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
@@ -2274,6 +2275,40 @@ mod tests {
             .unwrap();
         };
 
+        let write_valid_grids = |product: &std::path::Path| {
+            let vg = product.join("runtime/vertical-grids");
+            fs::create_dir_all(vg.join("egm96")).unwrap();
+            let tif = b"II\x2a\x00\x08\x00\x00\x00EGM96_TEST_GRID";
+            fs::write(vg.join("egm96/us_nga_egm96_15.tif"), tif).unwrap();
+            let sha = format!("{:x}", Sha256::digest(tif));
+            fs::write(
+                vg.join("manifest.json"),
+                serde_json::to_vec(&json!([{
+                    "grid_id": "us_nga_egm96_15",
+                    "model": "EGM96",
+                    "vertical_crs": "EPSG:5773",
+                    "target_vertical_crs": "EPSG:5773",
+                    "source_horizontal_crs": "EPSG:4326",
+                    "source_vertical_crs": "EPSG:4979",
+                    "target_horizontal_crs": "EPSG:4326",
+                    "direction": "bidirectional",
+                    "filename": "egm96/us_nga_egm96_15.tif",
+                    "version": "1.0.0",
+                    "source": "test-fixture",
+                    "sha256": sha,
+                    "expected_bytes": tif.len() as u64,
+                    "coverage": "global",
+                    "resolution": "15m",
+                    "license": "Public Domain",
+                    "bundled": true,
+                    "production_admitted": true,
+                    "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
         let exe_dir = root.join("readonly_app");
         let exe_path = exe_dir.join("EOStage.exe");
         let user_root = root.join("user_local_app_data/EOStage");
@@ -2281,12 +2316,7 @@ mod tests {
         fs::create_dir_all(&exe_dir).unwrap();
         fs::write(&exe_path, b"").unwrap();
         write_valid_gis(&user_root);
-        fs::create_dir_all(user_root.join("runtime/vertical-grids")).unwrap();
-        fs::write(
-            user_root.join("runtime/vertical-grids/manifest.json"),
-            b"[]",
-        )
-        .unwrap();
+        write_valid_grids(&user_root);
 
         // 1. Exe dir has no runtime/gis -> falls back cleanly to user_root/runtime/gis
         let (gis_1, grid_1) = super::discovered_product_roots_with_candidates(
@@ -2311,8 +2341,7 @@ mod tests {
 
         // 3. INSAR_GIS_RUNTIME_ROOT override preserves highest priority when present
         write_valid_gis(&env_root);
-        fs::create_dir_all(env_root.join("runtime/vertical-grids")).unwrap();
-        fs::write(env_root.join("runtime/vertical-grids/manifest.json"), b"[]").unwrap();
+        write_valid_grids(&env_root);
         let (gis_3, grid_3) = super::discovered_product_roots_with_candidates(
             Some(&env_root),
             Some(&exe_path),
