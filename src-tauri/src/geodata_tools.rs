@@ -110,28 +110,36 @@ pub struct OpenGeodataQueryRequest {
     pub custom_headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
+fn non_legacy_dev_gis_candidates(inputs: &insar_gis::RuntimeRootInputs) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(env_root) = inputs.non_legacy_env_override() {
+        candidates.push(env_root.to_path_buf());
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    if let Some(exe) = inputs.executable.as_deref() {
+        for dir in exe.parent().into_iter().flat_map(|p| p.ancestors()).take(7) {
+            candidates.push(dir.join("runtime").join("gis"));
+            candidates.push(dir.join("Resources").join("runtime").join("gis"));
+        }
+    }
+    candidates.retain(|c| !inputs.is_legacy_path(c));
+    candidates
+}
+
 pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
-    let discovered = LazyNativeGisEngine::discover_product();
+    discover_native_gis_engine_with(&insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn discover_native_gis_engine_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> LazyNativeGisEngine {
+    let discovered = LazyNativeGisEngine::discover_product_with(inputs);
     if discovered.is_discovered() {
         return discovered;
     }
-    let mut candidates = Vec::new();
-    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
-        candidates.push(PathBuf::from(env_root));
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..7 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("runtime").join("gis"));
-                candidates.push(dir.join("Resources").join("runtime").join("gis"));
-                cur = dir.parent();
-            }
-        }
-    }
-    let user_grids = insar_gis::default_user_runtime_root().join("runtime/vertical-grids");
-    for cand in candidates {
+    let user_grids = (!inputs.is_legacy_path(&inputs.user_root))
+        .then(|| inputs.user_root.join("runtime/vertical-grids"));
+    for cand in non_legacy_dev_gis_candidates(inputs) {
         if cand.join("manifest.json").is_file() {
             let sibling_grids = cand
                 .parent()
@@ -147,9 +155,9 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
                 })
                 .or_else(|| {
                     user_grids
-                        .join("manifest.json")
-                        .is_file()
-                        .then_some(user_grids.clone())
+                        .as_ref()
+                        .filter(|p| p.join("manifest.json").is_file())
+                        .cloned()
                 });
             let res = match selected_grids {
                 Some(grids) => LazyNativeGisEngine::from_product_roots(&cand, grids),
@@ -164,26 +172,17 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
 }
 
 pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
-    let discovered = LazyNativeGisEngine::discover_product_for_coordinate();
+    discover_native_gis_engine_for_coordinate_with(&insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn discover_native_gis_engine_for_coordinate_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> LazyNativeGisEngine {
+    let discovered = LazyNativeGisEngine::discover_product_for_coordinate_with(inputs);
     if discovered.is_discovered() {
         return discovered;
     }
-    let mut candidates = Vec::new();
-    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
-        candidates.push(PathBuf::from(env_root));
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..7 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("runtime").join("gis"));
-                candidates.push(dir.join("Resources").join("runtime").join("gis"));
-                cur = dir.parent();
-            }
-        }
-    }
-    for candidate in candidates {
+    for candidate in non_legacy_dev_gis_candidates(inputs) {
         if candidate.join("manifest.json").is_file() {
             if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
                 return engine;
@@ -40573,10 +40572,12 @@ files = [\n\
             &[0],
         ]
         .concat();
-        // Zero quantization entries + valid DC/AC Huffman + 1x1 scan passes structural check
-        // so GDAL's decode defense layer (`verify_xyz_tile_decodable`) is exercised.
-        let mut bad_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
-        bad_jpeg.extend(std::iter::repeat_n(0u8, 64));
+        // Reserved JPEG marker 0xC8 (JPG) + valid DQT/DHT/SOF0/SOS/EOI passes structural check
+        // so GDAL/libjpeg's decode defense layer (`verify_xyz_tile_decodable`) is exercised and rejects it.
+        let mut bad_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC8, 0x00, 0x02, 0xFF, 0xDB, 0x00, 0x43, 0x00,
+        ];
+        bad_jpeg.extend(std::iter::repeat_n(1u8, 64));
         bad_jpeg.extend_from_slice(&[
             0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
             0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,

@@ -1,0 +1,1018 @@
+//! Shared runtime-root resolution for the desktop host and the GIS engine.
+//!
+//! Both application component inspection and `NativeGisEngine` /
+//! `LazyNativeGisEngine` discovery resolve through [`RuntimeRootInputs`], so
+//! the "current root has any component" gate, non-legacy precedence, and
+//! read-only legacy fallback cannot diverge. A legacy brand root is only ever
+//! read after full manifest/payload closure validation: it is never returned
+//! as a writable root and is never an install/uninstall target.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+/// Brand folders under the user's home directory that earlier releases used as
+/// the runtime product root (`<home>/<brand>/runtime/...`), newest brand first.
+pub const LEGACY_HOME_RUNTIME_BRANDS: &[&str] =
+    &["EOStage", "ScenePort", "InSAR Studio", "insar-studio"];
+
+/// Earlier brand folders beside the current app-data root
+/// (`<app_data_base>/<brand>/runtime/...`), newest brand first.
+pub const LEGACY_APPDATA_RUNTIME_BRANDS: &[&str] = &["ScenePort", "InSAR Studio", "insar-studio"];
+
+/// The single component-presence predicate shared by every discovery stack.
+/// An empty `runtime/` directory is NOT treated as an installed component.
+pub fn has_any_runtime_component(root: &Path) -> bool {
+    root.join("components-manifest.json").is_file()
+        || [
+            "gis",
+            "vertical-grids",
+            "compat-worker",
+            "whitebox-cli",
+            "duckdb-cli",
+            "rustgis-cli",
+        ]
+        .iter()
+        .any(|name| root.join("runtime").join(name).is_dir())
+}
+
+/// Injectable discovery inputs; production builds them from the process.
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeRootInputs {
+    pub env_override: Option<PathBuf>,
+    pub executable: Option<PathBuf>,
+    pub current_dir: Option<PathBuf>,
+    /// Current per-user runtime root: the only writable default.
+    pub user_root: PathBuf,
+    /// Candidate legacy brand roots, read-only, newest brand first.
+    pub legacy_roots: Vec<PathBuf>,
+}
+
+impl RuntimeRootInputs {
+    pub fn from_process() -> Self {
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let user_root = super::default_user_runtime_root();
+        let legacy_roots = default_legacy_runtime_roots(&user_root, home.as_deref());
+        Self {
+            env_override: std::env::var_os("INSAR_GIS_RUNTIME_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            executable: std::env::current_exe().ok(),
+            current_dir: std::env::current_dir().ok(),
+            user_root,
+            legacy_roots,
+        }
+    }
+
+    /// Whether `path` is canonically a legacy root or inside one.
+    /// Fails closed when `path` itself cannot be resolved (e.g. relative tail
+    /// with `..`, dangling symlink, or inaccessible ancestor).
+    pub fn is_legacy_path(&self, path: &Path) -> bool {
+        let Some(canon_path) = resolve_lossless(path) else {
+            return true;
+        };
+        self.legacy_roots.iter().any(|legacy| {
+            let legacy_resolved = resolve_lossless(legacy);
+            let legacy_ref = legacy_resolved.as_deref().unwrap_or(legacy);
+            path_starts_with_platform(&canon_path, legacy_ref)
+        })
+    }
+
+    /// Explicit `INSAR_GIS_RUNTIME_ROOT` only when it does not resolve to a
+    /// legacy brand root.
+    pub fn non_legacy_env_override(&self) -> Option<&Path> {
+        self.env_override
+            .as_deref()
+            .filter(|path| !self.is_legacy_path(path))
+    }
+
+    /// Normalized product root from a non-legacy `INSAR_GIS_RUNTIME_ROOT`
+    /// override, matching historical `application::discover_runtime_root`
+    /// semantics while blocking legacy overrides.
+    pub fn env_product_root(&self) -> Option<PathBuf> {
+        let env = self.non_legacy_env_override()?;
+        if env.file_name() == Some(OsStr::new("gis"))
+            && env.parent().and_then(Path::file_name) == Some(OsStr::new("runtime"))
+        {
+            if let Some(product) = env.parent().and_then(Path::parent) {
+                if !self.is_legacy_path(product) && has_any_runtime_component(product) {
+                    return Some(product.to_path_buf());
+                }
+            }
+        }
+        if has_any_runtime_component(env) || env.join("manifest.json").is_file() {
+            return Some(env.to_path_buf());
+        }
+        None
+    }
+
+    /// Non-legacy `exe` and `cwd` ancestor anchor roots (`depth` levels;
+    /// optionally checking `Resources` before each ancestor).
+    pub fn non_legacy_ancestors(&self, depth: usize, include_resources: bool) -> Vec<PathBuf> {
+        let mut anchors = Vec::new();
+        let exe_dir = self.executable.as_deref().and_then(Path::parent);
+        for base in [exe_dir, self.current_dir.as_deref()].into_iter().flatten() {
+            for ancestor in base.ancestors().take(depth) {
+                if include_resources {
+                    let res = ancestor.join("Resources");
+                    if !self.is_legacy_path(&res) {
+                        push_unique(&mut anchors, res);
+                    }
+                }
+                if !self.is_legacy_path(ancestor) {
+                    push_unique(&mut anchors, ancestor.to_path_buf());
+                }
+            }
+        }
+        anchors
+    }
+
+    fn has_non_legacy_external_component(&self) -> bool {
+        if let Some(env) = self.non_legacy_env_override() {
+            if env.join("manifest.json").is_file()
+                || has_any_runtime_component(env)
+                || self
+                    .env_product_root()
+                    .is_some_and(|p| has_any_runtime_component(&p))
+            {
+                return true;
+            }
+        }
+        self.non_legacy_ancestors(7, true)
+            .iter()
+            .any(|anchor| has_any_runtime_component(anchor))
+    }
+
+    /// The validated read-only legacy root, selected ONLY when the current
+    /// user root and every non-legacy anchor have zero runtime components.
+    pub fn readonly_legacy_root(&self) -> Option<PathBuf> {
+        if has_any_runtime_component(&self.user_root)
+            || self.is_legacy_path(&self.user_root)
+            || self.has_non_legacy_external_component()
+        {
+            return None;
+        }
+        self.legacy_roots
+            .iter()
+            .find(|root| validate_legacy_runtime_root(root).is_ok())
+            .cloned()
+    }
+
+    /// Canonical current user root as a write target, or `Err` when it cannot
+    /// be resolved or overlaps any legacy root in either direction (fail-closed).
+    pub fn writable_user_root(&self) -> Result<PathBuf, String> {
+        let Some(canon_user) = resolve_lossless(&self.user_root) else {
+            return Err(format!(
+                "RUNTIME_ROOT_UNRESOLVABLE: 当前组件目录 {} 无法解析为规范路径，拒绝写入",
+                self.user_root.display()
+            ));
+        };
+        for legacy in &self.legacy_roots {
+            let Some(canon_legacy) = resolve_lossless(legacy) else {
+                return Err(format!(
+                    "RUNTIME_ROOT_LEGACY_UNRESOLVABLE: 旧版本只读目录 {} 无法解析为规范路径，拒绝写入",
+                    legacy.display()
+                ));
+            };
+            if path_starts_with_platform(&canon_user, &canon_legacy)
+                || path_starts_with_platform(&canon_legacy, &canon_user)
+            {
+                return Err(format!(
+                    "RUNTIME_ROOT_LEGACY_ALIAS: 当前组件目录 {} 与旧版本只读目录 {} 重叠，拒绝写入",
+                    canon_user.display(),
+                    canon_legacy.display()
+                ));
+            }
+        }
+        Ok(canon_user)
+    }
+
+    /// Shared GIS + vertical-grid root discovery for `NativeGisEngine` and
+    /// `LazyNativeGisEngine`. Preserves non-legacy env/exe/user precedence,
+    /// rejects legacy env/exe overrides, and falls back to a validated
+    /// whole-root legacy install only when current and non-legacy anchors have
+    /// zero components.
+    pub fn discover_gis_product_roots(&self) -> Option<(PathBuf, PathBuf)> {
+        let mut gis_candidates = Vec::new();
+        let mut grid_candidates = Vec::new();
+        let push_product = |gis: &mut Vec<PathBuf>, grids: &mut Vec<PathBuf>, root: &Path| {
+            if !self.is_legacy_path(root) {
+                push_unique(gis, root.join("runtime/gis"));
+                push_unique(grids, root.join("runtime/vertical-grids"));
+                push_unique(grids, root.join("runtime/gis/vertical-grids"));
+            }
+        };
+
+        if let Some(env_path) = self.non_legacy_env_override() {
+            if env_path.file_name() == Some(OsStr::new("gis")) {
+                push_unique(&mut gis_candidates, env_path.to_path_buf());
+                if let Some(parent) = env_path.parent() {
+                    push_unique(&mut grid_candidates, parent.join("vertical-grids"));
+                }
+                push_unique(&mut grid_candidates, env_path.join("vertical-grids"));
+            } else {
+                push_product(&mut gis_candidates, &mut grid_candidates, env_path);
+                push_unique(&mut gis_candidates, env_path.to_path_buf());
+                push_unique(&mut grid_candidates, env_path.join("vertical-grids"));
+            }
+        }
+
+        if let Some(exe_path) = self.executable.as_deref() {
+            if let Some((exe_gis, exe_grids)) =
+                super::discovered_product_roots_for_executable(exe_path)
+            {
+                if !self.is_legacy_path(&exe_gis) {
+                    push_unique(&mut gis_candidates, exe_gis);
+                }
+                if !self.is_legacy_path(&exe_grids) {
+                    push_unique(&mut grid_candidates, exe_grids);
+                }
+            }
+            if let Some(product_root) = exe_path.parent() {
+                if !self.is_legacy_path(product_root) {
+                    push_unique(
+                        &mut grid_candidates,
+                        product_root.join("runtime/vertical-grids"),
+                    );
+                    push_unique(
+                        &mut grid_candidates,
+                        product_root.join("runtime/gis/vertical-grids"),
+                    );
+                }
+                if product_root.file_name() == Some(OsStr::new("MacOS")) {
+                    if let Some(contents) = product_root.parent() {
+                        push_product(
+                            &mut gis_candidates,
+                            &mut grid_candidates,
+                            &contents.join("Resources"),
+                        );
+                    }
+                }
+            }
+        }
+
+        push_product(&mut gis_candidates, &mut grid_candidates, &self.user_root);
+
+        if let Some(selected_gis_root) = gis_candidates
+            .iter()
+            .find(|dir| dir.join("manifest.json").is_file())
+            .cloned()
+        {
+            let sibling_grid = selected_gis_root.parent().map(|p| p.join("vertical-grids"));
+            let child_grid = selected_gis_root.join("vertical-grids");
+            let selected_grid_root = sibling_grid
+                .filter(|dir| dir.join("manifest.json").is_file())
+                .or_else(|| {
+                    child_grid
+                        .join("manifest.json")
+                        .is_file()
+                        .then_some(child_grid)
+                })
+                .or_else(|| {
+                    grid_candidates
+                        .into_iter()
+                        .find(|dir| dir.join("manifest.json").is_file())
+                })
+                .unwrap_or_else(|| super::vertical_grid_root_for_runtime(&selected_gis_root));
+            return Some((selected_gis_root, selected_grid_root));
+        }
+
+        if let Some(legacy_root) = self.readonly_legacy_root() {
+            let legacy_gis = legacy_root.join("runtime/gis");
+            if legacy_gis.join("manifest.json").is_file() {
+                let legacy_grids = super::vertical_grid_root_for_runtime(&legacy_gis);
+                return Some((legacy_gis, legacy_grids));
+            }
+        }
+
+        None
+    }
+}
+
+fn default_legacy_runtime_roots(user_root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(h) = home {
+        push_unique(&mut roots, h.join("EOStage"));
+    }
+    let app_base = user_root.parent();
+    for brand in LEGACY_APPDATA_RUNTIME_BRANDS {
+        if let Some(base) = app_base {
+            push_unique(&mut roots, base.join(brand));
+        }
+        if let Some(h) = home {
+            push_unique(&mut roots, h.join(brand));
+        }
+    }
+    roots
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+/// Canonicalize the nearest existing ancestor and re-append the remainder, so
+/// not-yet-created paths still resolve through symlinked parents. Fails closed
+/// on dangling symlinks, relative paths without an existing root, or `..` in
+/// nonexistent suffixes.
+pub fn resolve_lossless(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            return Some(
+                rest.iter()
+                    .rev()
+                    .fold(canonical, |acc, part| acc.join(part)),
+            );
+        }
+        if std::fs::symlink_metadata(current).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+        rest.push(current.file_name()?.to_os_string());
+        cursor = current.parent().filter(|p| !p.as_os_str().is_empty());
+    }
+    None
+}
+
+fn path_starts_with_platform(path: &Path, prefix: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let mut p_it = path.components();
+        for pre in prefix.components() {
+            let Some(cur) = p_it.next() else {
+                return false;
+            };
+            if cur != pre {
+                match (cur.as_os_str().to_str(), pre.as_os_str().to_str()) {
+                    (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+/// Full manifest closure + host runtime-ID validation for a `runtime/gis`
+/// directory. Shared by legacy-root validation and desktop component
+/// inspection so readiness cannot disagree with engine validation.
+pub fn validate_gis_runtime_dir(gis_dir: &Path) -> Result<super::NativeGisRuntimeIdentity, String> {
+    let identity =
+        super::NativeGisRuntimeIdentity::from_product_root(gis_dir).map_err(|e| e.to_string())?;
+    if !runtime_id_matches_host(identity.runtime_id()) {
+        return Err(format!(
+            "runtime {} does not match host {}-{}",
+            identity.runtime_id(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    }
+    cached_validate(&VALIDATED_GIS, gis_dir, &[gis_dir.to_path_buf()], || {
+        super::runtime::validate_manifest(gis_dir, identity.manifest()).map_err(|e| e.to_string())
+    })
+    .map(|()| identity)
+}
+
+/// Full closure check for a legacy root: GIS manifest identity, host runtime
+/// ID, exact file set/size/SHA-256/proj.db/data, and every existing
+/// vertical-grid directory's manifest with all bundled payloads ready.
+pub fn validate_legacy_runtime_root(root: &Path) -> Result<(), String> {
+    let gis = root.join("runtime/gis");
+    let grid_dirs = [
+        root.join("runtime/vertical-grids"),
+        gis.join("vertical-grids"),
+    ];
+    let watched: Vec<PathBuf> = std::iter::once(gis.clone())
+        .chain(grid_dirs.iter().cloned())
+        .filter(|d| d.is_dir())
+        .collect();
+    if watched.is_empty() {
+        return Err("legacy root has no GIS or vertical-grid component".into());
+    }
+    cached_validate(&VALIDATED_LEGACY, root, &watched, || {
+        if gis.is_dir() {
+            validate_gis_runtime_dir(&gis)?;
+        }
+        for dir in grid_dirs.iter().filter(|d| d.is_dir()) {
+            if !dir.join("manifest.json").is_file() {
+                return Err(format!("{} has no manifest.json", dir.display()));
+            }
+            let registry = super::VerticalGridRegistry::load(dir).map_err(|e| e.to_string())?;
+            let bundled: Vec<_> = registry.entries().filter(|e| e.bundled).collect();
+            if bundled.is_empty() {
+                return Err(format!("{} declares no bundled grid", dir.display()));
+            }
+            for entry in bundled {
+                if registry.readiness(&entry.model) != super::VerticalGridReadiness::Ready {
+                    return Err(format!("legacy vertical grid {} is not ready", entry.model));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+type Fingerprint = Vec<(PathBuf, u64, Option<SystemTime>, u64)>;
+type ValidationCache = BTreeMap<PathBuf, (Fingerprint, Result<(), String>)>;
+static VALIDATED_GIS: OnceLock<Mutex<ValidationCache>> = OnceLock::new();
+static VALIDATED_LEGACY: OnceLock<Mutex<ValidationCache>> = OnceLock::new();
+
+fn cached_validate(
+    slot: &OnceLock<Mutex<ValidationCache>>,
+    key_root: &Path,
+    watched: &[PathBuf],
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let fingerprint = tree_fingerprint(watched);
+    let key = resolve_lossless(key_root).unwrap_or_else(|| key_root.to_path_buf());
+    let cache = slot.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached, result)) = guard.get(&key) {
+            if *cached == fingerprint {
+                return result.clone();
+            }
+        }
+    }
+    let result = validate();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (fingerprint, result.clone()));
+    }
+    result
+}
+
+fn tree_fingerprint(roots: &[PathBuf]) -> Fingerprint {
+    let mut out = Vec::new();
+    let mut stack = roots.to_vec();
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => stack.push(path),
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    let extra = {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.ino()
+                            ^ (meta.ctime() as u64).rotate_left(17)
+                            ^ (meta.ctime_nsec() as u64)
+                    };
+                    #[cfg(not(unix))]
+                    let extra = 0u64;
+                    out.push((path, meta.len(), meta.modified().ok(), extra));
+                }
+                Err(_) => out.push((path, u64::MAX, None, u64::MAX)),
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Positive host evidence: the runtime ID's OS and architecture tokens must
+/// name exactly the host OS and architecture; unknown IDs are rejected.
+pub fn runtime_id_matches_host(runtime_id: &str) -> bool {
+    const OS: &[(&str, &[&str])] = &[
+        ("macos", &["macos", "darwin", "apple", "osx"]),
+        ("windows", &["windows", "win64", "win32", "win"]),
+        ("linux", &["linux"]),
+    ];
+    const ARCH: &[(&str, &[&str])] = &[
+        ("aarch64", &["aarch64", "arm64"]),
+        ("x86_64", &["x86_64", "amd64", "x64", "win64"]),
+    ];
+    let lower = runtime_id.to_ascii_lowercase();
+    let pick = |table: &[(&'static str, &[&str])]| {
+        let mut found: Vec<&'static str> = lower
+            .split('-')
+            .filter_map(|t| {
+                table
+                    .iter()
+                    .find(|(_, al)| al.contains(&t))
+                    .map(|(n, _)| *n)
+            })
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    pick(OS) == [std::env::consts::OS] && pick(ARCH) == [std::env::consts::ARCH]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LazyNativeGisEngine, NativeGisEngine};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-runtime-roots-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test root");
+        dir
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        format!("{:x}", h.finalize())
+    }
+
+    fn host_runtime_id() -> String {
+        format!(
+            "insar-gis-runtime-1.0.0-{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    }
+
+    fn foreign_runtime_id() -> &'static str {
+        if std::env::consts::OS == "windows" {
+            "insar-gis-runtime-1.0.0-linux-aarch64"
+        } else {
+            "insar-gis-runtime-1.0.0-windows-x86_64"
+        }
+    }
+
+    fn write_valid_gis_dir(product_root: &Path, runtime_id: &str) -> PathBuf {
+        let gis = product_root.join("runtime/gis");
+        let bin = gis.join("bin");
+        let proj = gis.join("share/proj");
+        let gdal = gis.join("share/gdal");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&gdal).unwrap();
+
+        let gdal_bytes = b"FAKE_GDAL_SHARED_LIB_PAYLOAD_BYTES";
+        let proj_bytes = b"FAKE_PROJ_SHARED_LIB_PAYLOAD_BYTES";
+        let proj_db_bytes = b"SQLite format 3\0PROJ_DB_FIXTURE";
+        let gdal_data_bytes = b"GDAL_DATA_FIXTURE";
+
+        fs::write(bin.join("libgdal.bin"), gdal_bytes).unwrap();
+        fs::write(bin.join("libproj.bin"), proj_bytes).unwrap();
+        fs::write(proj.join("proj.db"), proj_db_bytes).unwrap();
+        fs::write(gdal.join("pcs.csv"), gdal_data_bytes).unwrap();
+
+        let manifest = json!({
+            "schema_version": 1,
+            "runtime_id": runtime_id,
+            "gdal_version": "3.10.0",
+            "proj_version": "9.5.0",
+            "gdal_library": "bin/libgdal.bin",
+            "proj_library": "bin/libproj.bin",
+            "gdal_data_dir": "share/gdal",
+            "proj_data_dir": "share/proj",
+            "drivers": ["GTiff", "ENVI"],
+            "proj_network": "disabled",
+            "files": [
+                {
+                    "relative_path": "bin/libgdal.bin",
+                    "bytes": gdal_bytes.len(),
+                    "sha256": sha256_hex(gdal_bytes)
+                },
+                {
+                    "relative_path": "bin/libproj.bin",
+                    "bytes": proj_bytes.len(),
+                    "sha256": sha256_hex(proj_bytes)
+                },
+                {
+                    "relative_path": "share/proj/proj.db",
+                    "bytes": proj_db_bytes.len(),
+                    "sha256": sha256_hex(proj_db_bytes)
+                },
+                {
+                    "relative_path": "share/gdal/pcs.csv",
+                    "bytes": gdal_data_bytes.len(),
+                    "sha256": sha256_hex(gdal_data_bytes)
+                }
+            ]
+        });
+        fs::write(
+            gis.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        gis
+    }
+
+    fn write_valid_grid_dir(product_root: &Path) -> PathBuf {
+        let vg = product_root.join("runtime/vertical-grids");
+        fs::create_dir_all(vg.join("egm96")).unwrap();
+        let tif = b"II\x2a\x00\x08\x00\x00\x00EGM96_GRID_BYTES";
+        fs::write(vg.join("egm96/us_nga_egm96_15.tif"), tif).unwrap();
+        let manifest = json!([{
+            "grid_id": "us_nga_egm96_15",
+            "model": "EGM96",
+            "vertical_crs": "EPSG:5773",
+            "target_vertical_crs": "EPSG:5773",
+            "source_horizontal_crs": "EPSG:4326",
+            "source_vertical_crs": "EPSG:4979",
+            "target_horizontal_crs": "EPSG:4326",
+            "direction": "bidirectional",
+            "filename": "egm96/us_nga_egm96_15.tif",
+            "version": "1.0.0",
+            "source": "test-fixture",
+            "sha256": sha256_hex(tif),
+            "expected_bytes": tif.len() as u64,
+            "coverage": "global",
+            "resolution": "15m",
+            "license": "Public Domain",
+            "bundled": true,
+            "production_admitted": true,
+            "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+        }]);
+        fs::write(
+            vg.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        vg
+    }
+
+    #[test]
+    fn empty_current_root_and_empty_runtime_dir_select_validated_legacy() {
+        let base = temp_root("empty-current-legacy");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        fs::create_dir_all(user_root.join("runtime")).unwrap();
+        let legacy_gis = write_valid_gis_dir(&legacy_root, &host_runtime_id());
+        let legacy_grids = write_valid_grid_dir(&legacy_root);
+
+        assert!(
+            !has_any_runtime_component(&user_root),
+            "empty runtime/ dir must not count as an installed component"
+        );
+
+        let inputs = RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+
+        assert_eq!(inputs.readonly_legacy_root(), Some(legacy_root.clone()));
+        let (gis, grids) = inputs
+            .discover_gis_product_roots()
+            .expect("legacy GIS and grids should be discovered");
+        assert_eq!(gis, legacy_gis);
+        assert_eq!(grids, legacy_grids);
+
+        let lazy = LazyNativeGisEngine::discover_product_with(&inputs);
+        assert!(lazy.is_discovered());
+        assert_eq!(
+            lazy.runtime_identity().map(|id| id.root()),
+            Some(legacy_gis.as_path())
+        );
+        assert_eq!(lazy.vertical_grid_root(), Some(legacy_grids.as_path()));
+
+        // Real NativeGisEngine::discover_product_with reaches dynamic-library load
+        // against the selected legacy root (not the "unavailable" early exit).
+        let err = NativeGisEngine::discover_product_result_with(&inputs)
+            .err()
+            .expect("fake dylib bytes cannot dlopen");
+        assert!(
+            !err.to_string()
+                .contains("product-owned native GIS runtime is unavailable"),
+            "NativeGisEngine must select legacy and attempt runtime load, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn current_root_with_any_component_suppresses_legacy_in_all_entry_points() {
+        let base = temp_root("current-wins");
+        let legacy_root = base.join("home/EOStage");
+        write_valid_gis_dir(&legacy_root, &host_runtime_id());
+        write_valid_grid_dir(&legacy_root);
+
+        let component_markers: &[&str] = &[
+            "components-manifest.json",
+            "runtime/vertical-grids",
+            "runtime/whitebox-cli",
+            "runtime/duckdb-cli",
+            "runtime/rustgis-cli",
+            "runtime/compat-worker",
+        ];
+
+        for (idx, marker) in component_markers.iter().enumerate() {
+            let user_root = base.join(format!("appdata-{idx}/EOStage"));
+            let marker_path = user_root.join(marker);
+            if marker.ends_with(".json") {
+                fs::create_dir_all(&user_root).unwrap();
+                fs::write(&marker_path, b"{}").unwrap();
+            } else {
+                fs::create_dir_all(&marker_path).unwrap();
+            }
+            assert!(has_any_runtime_component(&user_root), "marker {marker}");
+
+            let inputs = RuntimeRootInputs {
+                env_override: None,
+                executable: Some(base.join("app/EOStage")),
+                current_dir: Some(base.join("work")),
+                user_root,
+                legacy_roots: vec![legacy_root.clone()],
+            };
+
+            assert_eq!(
+                inputs.readonly_legacy_root(),
+                None,
+                "legacy must be ignored when current has {marker}"
+            );
+            assert_eq!(
+                inputs.discover_gis_product_roots(),
+                None,
+                "GIS discovery must ignore legacy when current has {marker}"
+            );
+            assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+            assert!(!NativeGisEngine::discover_product_with(&inputs).is_available());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_hash_missing_payload_corrupt_grid_and_foreign_platform_reject_legacy() {
+        let base = temp_root("reject-corrupt-legacy");
+        let user_root = base.join("appdata/EOStage");
+        fs::create_dir_all(&user_root).unwrap();
+
+        let check_rejected = |legacy_root: &Path, label: &str| {
+            let inputs = RuntimeRootInputs {
+                env_override: None,
+                executable: None,
+                current_dir: None,
+                user_root: user_root.clone(),
+                legacy_roots: vec![legacy_root.to_path_buf()],
+            };
+            assert!(
+                validate_legacy_runtime_root(legacy_root).is_err(),
+                "{label}: validate_legacy_runtime_root must fail"
+            );
+            assert_eq!(
+                inputs.readonly_legacy_root(),
+                None,
+                "{label}: readonly_legacy_root must be None"
+            );
+            assert_eq!(
+                inputs.discover_gis_product_roots(),
+                None,
+                "{label}: discover_gis_product_roots must be None"
+            );
+            assert!(
+                !LazyNativeGisEngine::discover_product_with(&inputs).is_discovered(),
+                "{label}: lazy engine must stay unavailable"
+            );
+        };
+
+        // 1. Same-size tampered hash
+        let bad_hash = base.join("legacy-bad-hash");
+        write_valid_gis_dir(&bad_hash, &host_runtime_id());
+        let mut tampered = b"FAKE_GDAL_SHARED_LIB_PAYLOAD_BYTES".to_vec();
+        tampered[0] = b'X';
+        fs::write(bad_hash.join("runtime/gis/bin/libgdal.bin"), &tampered).unwrap();
+        check_rejected(&bad_hash, "same-size hash tamper");
+
+        // 2. Missing payload
+        let missing_payload = base.join("legacy-missing-payload");
+        write_valid_gis_dir(&missing_payload, &host_runtime_id());
+        fs::remove_file(missing_payload.join("runtime/gis/share/proj/proj.db")).unwrap();
+        check_rejected(&missing_payload, "missing proj.db");
+
+        // 3. Extra unexpected file outside manifest
+        let extra_file = base.join("legacy-extra-file");
+        write_valid_gis_dir(&extra_file, &host_runtime_id());
+        fs::write(extra_file.join("runtime/gis/bin/rogue.bin"), b"rogue").unwrap();
+        check_rejected(&extra_file, "extra unmanifested file");
+
+        // 4. Foreign platform runtime ID
+        let foreign = base.join("legacy-foreign");
+        write_valid_gis_dir(&foreign, foreign_runtime_id());
+        check_rejected(&foreign, "foreign platform");
+
+        // 5. Unknown runtime ID lacking positive OS/arch tokens
+        let unknown_id = base.join("legacy-unknown-id");
+        write_valid_gis_dir(&unknown_id, "custom-runtime-1.0.0");
+        check_rejected(&unknown_id, "unknown runtime id");
+
+        // 6. Malformed vertical-grid manifest with missing payload
+        let bad_grid_manifest = base.join("legacy-bad-grid-manifest");
+        write_valid_gis_dir(&bad_grid_manifest, &host_runtime_id());
+        fs::create_dir_all(bad_grid_manifest.join("runtime/vertical-grids")).unwrap();
+        fs::write(
+            bad_grid_manifest.join("runtime/vertical-grids/manifest.json"),
+            br#"[{"filename":"egm96/missing.tif"}]"#,
+        )
+        .unwrap();
+        check_rejected(&bad_grid_manifest, "malformed grid manifest");
+
+        // 7. Tampered vertical-grid payload hash
+        let bad_grid_hash = base.join("legacy-bad-grid-hash");
+        write_valid_gis_dir(&bad_grid_hash, &host_runtime_id());
+        write_valid_grid_dir(&bad_grid_hash);
+        fs::write(
+            bad_grid_hash.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"),
+            b"II\x2a\x00\x08\x00\x00\x00TAMPERED_BYTES",
+        )
+        .unwrap();
+        check_rejected(&bad_grid_hash, "tampered grid hash");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn env_cwd_exe_legacy_cannot_override_current_and_non_legacy_env_beats_legacy() {
+        let base = temp_root("env-cwd-exe-precedence");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        let alt_env_root = base.join("alt-env");
+
+        fs::create_dir_all(&user_root).unwrap();
+        let legacy_gis = write_valid_gis_dir(&legacy_root, &host_runtime_id());
+        let alt_gis = write_valid_gis_dir(&alt_env_root, &host_runtime_id());
+        let alt_grids = write_valid_grid_dir(&alt_env_root);
+
+        // 1. Empty current + valid non-legacy env + valid legacy -> non-legacy env wins
+        let inputs_alt = RuntimeRootInputs {
+            env_override: Some(alt_env_root.clone()),
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+        assert_eq!(inputs_alt.readonly_legacy_root(), None);
+        assert_eq!(
+            inputs_alt.discover_gis_product_roots(),
+            Some((alt_gis, alt_grids))
+        );
+
+        // 2. Populated current (non-GIS component) + legacy env/cwd/exe -> legacy completely ignored
+        fs::create_dir_all(user_root.join("runtime/vertical-grids")).unwrap();
+        let inputs_legacy_overrides = RuntimeRootInputs {
+            env_override: Some(legacy_gis.clone()),
+            executable: Some(legacy_root.join("EOStage")),
+            current_dir: Some(legacy_root.clone()),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+        assert_eq!(inputs_legacy_overrides.non_legacy_env_override(), None);
+        assert_eq!(inputs_legacy_overrides.env_product_root(), None);
+        assert_eq!(inputs_legacy_overrides.readonly_legacy_root(), None);
+        assert_eq!(inputs_legacy_overrides.discover_gis_product_roots(), None);
+        assert!(
+            !LazyNativeGisEngine::discover_product_with(&inputs_legacy_overrides).is_discovered()
+        );
+
+        // 3. Corrupt legacy via env override cannot bypass full validation
+        let empty_user = base.join("appdata-empty/EOStage");
+        fs::create_dir_all(&empty_user).unwrap();
+        fs::remove_file(legacy_gis.join("share/proj/proj.db")).unwrap();
+        let inputs_corrupt_env = RuntimeRootInputs {
+            env_override: Some(legacy_gis),
+            executable: Some(legacy_root.join("EOStage")),
+            current_dir: Some(legacy_root.clone()),
+            user_root: empty_user,
+            legacy_roots: vec![legacy_root],
+        };
+        assert_eq!(inputs_corrupt_env.discover_gis_product_roots(), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn writable_user_root_returns_canonical_current_and_fails_closed_on_aliases() {
+        let base = temp_root("writable-alias");
+        let home = base.join("home");
+        let legacy_root = home.join("EOStage");
+        let safe_user = base.join("appdata/EOStage");
+        fs::create_dir_all(&legacy_root).unwrap();
+        fs::create_dir_all(&safe_user).unwrap();
+
+        // Normal safe current root returns canonical path
+        let ok_inputs = RuntimeRootInputs {
+            user_root: safe_user.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            ok_inputs.writable_user_root().expect("safe root writable"),
+            fs::canonicalize(&safe_user).unwrap()
+        );
+
+        // Direct alias (e.g. XDG_DATA_HOME=$HOME -> user_root == $HOME/EOStage)
+        let direct_alias = RuntimeRootInputs {
+            user_root: legacy_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+            ..Default::default()
+        };
+        assert!(direct_alias
+            .writable_user_root()
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+        // Child inside legacy
+        let child_alias = RuntimeRootInputs {
+            user_root: legacy_root.join("nested"),
+            legacy_roots: vec![legacy_root.clone()],
+            ..Default::default()
+        };
+        assert!(child_alias
+            .writable_user_root()
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+        // Parent containing legacy (e.g. user_root == $HOME)
+        let parent_alias = RuntimeRootInputs {
+            user_root: home.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+            ..Default::default()
+        };
+        assert!(parent_alias
+            .writable_user_root()
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+        // Unresolvable parent-dir traversal tail fails closed
+        let traversal = RuntimeRootInputs {
+            user_root: base.join("nonexistent/../home/EOStage"),
+            legacy_roots: vec![legacy_root.clone()],
+            ..Default::default()
+        };
+        assert!(traversal
+            .writable_user_root()
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_UNRESOLVABLE"));
+
+        #[cfg(unix)]
+        {
+            // Symlink to legacy fails closed
+            let link_to_legacy = base.join("link-legacy");
+            std::os::unix::fs::symlink(&legacy_root, &link_to_legacy).unwrap();
+            let sym_alias = RuntimeRootInputs {
+                user_root: link_to_legacy,
+                legacy_roots: vec![legacy_root.clone()],
+                ..Default::default()
+            };
+            assert!(sym_alias
+                .writable_user_root()
+                .unwrap_err()
+                .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+            // Symlink to safe non-legacy returns canonical target
+            let link_to_safe = base.join("link-safe");
+            std::os::unix::fs::symlink(&safe_user, &link_to_safe).unwrap();
+            let sym_safe = RuntimeRootInputs {
+                user_root: link_to_safe,
+                legacy_roots: vec![legacy_root.clone()],
+                ..Default::default()
+            };
+            assert_eq!(
+                sym_safe.writable_user_root().unwrap(),
+                fs::canonicalize(&safe_user).unwrap()
+            );
+
+            // Dangling symlink fails closed
+            let dangling = base.join("dangling-link");
+            std::os::unix::fs::symlink(base.join("does-not-exist"), &dangling).unwrap();
+            let sym_dangling = RuntimeRootInputs {
+                user_root: dangling,
+                legacy_roots: vec![legacy_root],
+                ..Default::default()
+            };
+            assert!(sym_dangling
+                .writable_user_root()
+                .unwrap_err()
+                .contains("RUNTIME_ROOT_UNRESOLVABLE"));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

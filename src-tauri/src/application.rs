@@ -3488,7 +3488,14 @@ impl ApplicationServiceState {
     /// Hot-refresh the product-owned Native GIS runtime and capability
     /// observations in-process after on-demand installation without restarting.
     pub fn refresh_native_gis_runtime(&self) -> bool {
-        self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product())
+        self.refresh_native_gis_runtime_for(&insar_gis::RuntimeRootInputs::from_process())
+    }
+
+    pub(crate) fn refresh_native_gis_runtime_for(
+        &self,
+        inputs: &insar_gis::RuntimeRootInputs,
+    ) -> bool {
+        self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product_with(inputs))
     }
 
     pub(crate) fn refresh_native_gis_runtime_with(&self, fresh: LazyNativeGisEngine) -> bool {
@@ -6199,17 +6206,6 @@ fn is_directory_writable(dir: &std::path::Path) -> bool {
     }
 }
 
-fn has_any_installed_runtime_component(root: &std::path::Path) -> bool {
-    root.join("components-manifest.json").is_file()
-        || root.join("runtime/gis/manifest.json").is_file()
-        || root.join("runtime/gis").is_dir()
-        || root.join("runtime/vertical-grids").is_dir()
-        || root.join("runtime/compat-worker").is_dir()
-        || root.join("runtime/whitebox-cli").is_dir()
-        || root.join("runtime/duckdb-cli").is_dir()
-        || root.join("runtime/rustgis-cli").is_dir()
-}
-
 fn is_macos_app_bundle_readonly_dir(dir: &std::path::Path) -> bool {
     let name = dir.file_name().and_then(|s| s.to_str());
     matches!(name, Some("MacOS" | "Resources"))
@@ -6221,78 +6217,72 @@ fn is_macos_app_bundle_readonly_dir(dir: &std::path::Path) -> bool {
 }
 
 pub fn discover_runtime_root() -> std::path::PathBuf {
-    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
-        let env_path = std::path::PathBuf::from(env_root);
-        if env_path.file_name().and_then(|s| s.to_str()) == Some("gis") {
-            if let Some(product_root) = env_path.parent().and_then(|p| p.parent()) {
-                if product_root.join("runtime").is_dir() {
-                    return product_root.to_path_buf();
-                }
-            }
-        }
-        if env_path.join("runtime").is_dir() || env_path.join("components-manifest.json").is_file()
-        {
-            return env_path;
+    discover_runtime_root_with(&insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn discover_runtime_root_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> std::path::PathBuf {
+    if let Some(env_root) = inputs.env_product_root() {
+        return env_root;
+    }
+
+    for anchor in inputs.non_legacy_ancestors(7, true) {
+        if insar_gis::has_any_runtime_component(&anchor) {
+            return anchor;
         }
     }
 
-    let current_exe = std::env::current_exe().ok();
-    let exe_dir = current_exe
-        .as_ref()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-    let current_dir = std::env::current_dir().ok();
-
-    for base in [exe_dir.as_ref(), current_dir.as_ref()]
-        .into_iter()
-        .flatten()
+    if !inputs.is_legacy_path(&inputs.user_root)
+        && insar_gis::has_any_runtime_component(&inputs.user_root)
     {
-        for ancestor in base.ancestors().take(7) {
-            let macos_resources = ancestor.join("Resources");
-            if has_any_installed_runtime_component(&macos_resources) {
-                return macos_resources;
-            }
-            if has_any_installed_runtime_component(ancestor) {
-                return ancestor.to_path_buf();
-            }
-        }
+        return inputs.user_root.clone();
+    }
+
+    if let Some(legacy_root) = inputs.readonly_legacy_root() {
+        return legacy_root;
     }
 
     // Preserve workspace/dev root discovery for tests & local _hub_dist even when
-    // runtime/gis is not built locally yet.
-    for base in [exe_dir.as_ref(), current_dir.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        for ancestor in base.ancestors().take(5) {
-            if ancestor
-                .join("packaging/component_manifest.v3.json")
-                .is_file()
-            {
-                return ancestor.to_path_buf();
-            }
+    // runtime components are not built locally yet.
+    for anchor in inputs.non_legacy_ancestors(5, false) {
+        if anchor
+            .join("packaging/component_manifest.v3.json")
+            .is_file()
+        {
+            return anchor;
         }
     }
 
-    let user_root = insar_gis::default_user_runtime_root();
-    if has_any_installed_runtime_component(&user_root) {
-        return user_root;
-    }
-
-    if let Some(dir) = exe_dir.as_ref() {
-        if !is_macos_app_bundle_readonly_dir(dir) && is_directory_writable(dir) {
-            return dir.clone();
+    if let Some(dir) = inputs.executable.as_deref().and_then(Path::parent) {
+        if !inputs.is_legacy_path(dir)
+            && !is_macos_app_bundle_readonly_dir(dir)
+            && is_directory_writable(dir)
+        {
+            return dir.to_path_buf();
         }
     }
 
-    user_root
+    inputs.user_root.clone()
 }
 
-pub fn discover_writable_runtime_root() -> std::path::PathBuf {
-    let primary = discover_runtime_root();
-    if !is_macos_app_bundle_readonly_dir(&primary) && is_directory_writable(&primary) {
-        return primary;
+pub fn discover_writable_runtime_root() -> Result<std::path::PathBuf, String> {
+    discover_writable_runtime_root_with(&insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn discover_writable_runtime_root_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> Result<std::path::PathBuf, String> {
+    let canonical_user_root = inputs.writable_user_root()?;
+    if is_macos_app_bundle_readonly_dir(&canonical_user_root)
+        || !is_directory_writable(&canonical_user_root)
+    {
+        return Err(format!(
+            "RUNTIME_ROOT_NOT_WRITABLE: 当前组件目录 {} 不可写，拒绝写入",
+            canonical_user_root.display()
+        ));
     }
-    insar_gis::default_user_runtime_root()
+    Ok(canonical_user_root)
 }
 
 /// Resolve an installed native component executable across Windows (`.exe`),
@@ -6336,11 +6326,19 @@ fn merge_runtime_component_reports(
 }
 
 pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
-    let root = discover_runtime_root();
+    inspect_runtime_components_with(&insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn inspect_runtime_components_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> Result<RuntimeComponentsReport, String> {
+    let root = discover_runtime_root_with(inputs);
     let mut report = inspect_runtime_components_at(&root)?;
-    let user_root = insar_gis::default_user_runtime_root();
-    if user_root != root {
-        if let Ok(user_report) = inspect_runtime_components_at(&user_root) {
+    if !inputs.is_legacy_path(&root)
+        && !inputs.is_legacy_path(&inputs.user_root)
+        && inputs.user_root != root
+    {
+        if let Ok(user_report) = inspect_runtime_components_at(&inputs.user_root) {
             merge_runtime_component_reports(&mut report, &user_report);
         }
     }
@@ -6416,22 +6414,26 @@ pub fn inspect_runtime_components_at(
                     }
                 }
                 let all_present = expected_files > 0 && existing_files == expected_files;
+                let closure_check = insar_gis::validate_gis_runtime_dir(&gis_dir);
+                let is_ready = all_present && closure_check.is_ok();
                 components.push(RuntimeComponentItem {
                     id: "native-gis-runtime".to_string(),
                     name: "Native GIS 高级地理信息引擎".to_string(),
                     kind: "runtime".to_string(),
                     version: identity.runtime_id().to_string(),
                     install_root: "runtime/gis".to_string(),
-                    status: if all_present {
+                    status: if is_ready {
                         "ready".to_string()
                     } else {
                         "partial".to_string()
                     },
                     file_count: existing_files,
                     total_bytes: bytes_sum,
-                    verified: all_present,
-                    detail: if all_present {
+                    verified: is_ready,
+                    detail: if is_ready {
                         format!("包含 GDAL/PROJ 私有动态库与投影定义 ({existing_files} 个文件)")
+                    } else if let Err(reason) = closure_check {
+                        format!("运行时完整性校验未通过: {reason}")
                     } else {
                         format!("运行时文件不完整: 已找到 {existing_files}/{expected_files} 个文件")
                     },
@@ -9543,7 +9545,16 @@ fn download_component_with_plan(
 pub fn install_runtime_component(
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
-    let root = discover_writable_runtime_root();
+    let root = discover_writable_runtime_root()?;
+    install_runtime_component_at(&root, request)
+}
+
+#[cfg(test)]
+pub(crate) fn install_runtime_component_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+    request: &RuntimeComponentInstallRequest,
+) -> Result<RuntimeComponentInstallResult, String> {
+    let root = discover_writable_runtime_root_with(inputs)?;
     install_runtime_component_at(&root, request)
 }
 
@@ -10607,6 +10618,13 @@ pub fn uninstall_runtime_component_at(
 pub fn uninstall_runtime_component(
     component_id: &str,
 ) -> Result<RuntimeComponentUninstallResult, String> {
+    uninstall_runtime_component_with(&insar_gis::RuntimeRootInputs::from_process(), component_id)
+}
+
+pub(crate) fn uninstall_runtime_component_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+    component_id: &str,
+) -> Result<RuntimeComponentUninstallResult, String> {
     let component_id = component_id.trim();
     if !matches!(
         component_id,
@@ -10622,16 +10640,26 @@ pub fn uninstall_runtime_component(
         ));
     }
 
-    let raw_roots = [
-        discover_writable_runtime_root(),
-        discover_runtime_root(),
-        insar_gis::default_user_runtime_root(),
-    ];
-    let mut unique_roots: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    for root in raw_roots {
-        let canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        if !unique_roots.iter().any(|(c, _)| *c == canon) {
-            unique_roots.push((canon, root));
+    let writable_user = inputs.writable_user_root()?;
+    let discovered = discover_runtime_root_with(inputs);
+    let mut preserved_in_legacy = false;
+    let mut mutable_roots: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        vec![(writable_user.clone(), writable_user)];
+
+    if inputs.is_legacy_path(&discovered) {
+        let has_in_legacy = inspect_runtime_components_at(&discovered)
+            .ok()
+            .is_some_and(|r| {
+                r.components
+                    .iter()
+                    .any(|c| c.id == component_id && c.status != "missing")
+            });
+        if has_in_legacy {
+            preserved_in_legacy = true;
+        }
+    } else if let Some(canon) = insar_gis::resolve_lossless(&discovered) {
+        if !mutable_roots.iter().any(|(c, _)| *c == canon) {
+            mutable_roots.push((canon, discovered));
         }
     }
 
@@ -10640,7 +10668,7 @@ pub fn uninstall_runtime_component(
     let mut readonly_blocked = false;
     let mut errors: Vec<String> = Vec::new();
 
-    for (_, root) in unique_roots {
+    for (_, root) in mutable_roots {
         let has_at_root = inspect_runtime_components_at(&root).ok().is_some_and(|r| {
             r.components
                 .iter()
@@ -10665,12 +10693,32 @@ pub fn uninstall_runtime_component(
         return Err(errors.join("；"));
     }
 
-    let final_report = inspect_runtime_components()?;
+    let final_root = discover_runtime_root_with(inputs);
+    let final_report = inspect_runtime_components_with(inputs)?;
     if final_report
         .components
         .iter()
         .any(|c| c.id == component_id && c.status != "missing")
     {
+        if preserved_in_legacy || inputs.is_legacy_path(&final_root) {
+            return Ok(RuntimeComponentUninstallResult {
+                ok: true,
+                component_id: component_id.to_string(),
+                bytes_freed: total_bytes,
+                files_removed: total_files,
+                status: "preserved-readonly".to_string(),
+                detail: if total_files > 0 {
+                    format!(
+                        "已清理当前目录 {total_files} 个文件（释放 {:.2} MB），旧版本只读目录中的组件已原样保留",
+                        total_bytes as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!(
+                        "组件 {component_id} 仅存在于旧版本只读目录，按兼容策略原样保留，未执行删除"
+                    )
+                },
+            });
+        }
         if readonly_blocked {
             return Err(format!(
                 "RUNTIME_COMPONENT_READONLY_BUNDLE: 组件 {component_id} 位于只读应用目录内，无法卸载"
@@ -16628,5 +16676,465 @@ mod extension_hub_and_component_install_tests {
             "convert=true without native GIS must fail explicitly, got: {err}"
         );
         let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    fn write_host_valid_legacy_runtime_fixture(root: &std::path::Path) {
+        let gis = root.join("runtime/gis");
+        std::fs::create_dir_all(gis.join("bin")).unwrap();
+        std::fs::create_dir_all(gis.join("share/proj")).unwrap();
+        std::fs::create_dir_all(gis.join("share/gdal")).unwrap();
+
+        let gdal_bytes = b"LEGACY_GDAL_DYLIB_FIXTURE_BYTES";
+        let proj_bytes = b"LEGACY_PROJ_DYLIB_FIXTURE_BYTES";
+        let proj_db_bytes = b"SQLite format 3\0LEGACY_PROJ_DB";
+        let gdal_data_bytes = b"LEGACY_GDAL_DATA";
+        std::fs::write(gis.join("bin/libgdal.bin"), gdal_bytes).unwrap();
+        std::fs::write(gis.join("bin/libproj.bin"), proj_bytes).unwrap();
+        std::fs::write(gis.join("share/proj/proj.db"), proj_db_bytes).unwrap();
+        std::fs::write(gis.join("share/gdal/pcs.csv"), gdal_data_bytes).unwrap();
+
+        let sha = |b: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(b);
+            format!("{:x}", h.finalize())
+        };
+        let runtime_id = format!(
+            "insar-gis-runtime-1.0.0-{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let gis_manifest = serde_json::json!({
+            "schema_version": 1,
+            "runtime_id": runtime_id,
+            "gdal_version": "3.10.0",
+            "proj_version": "9.5.0",
+            "gdal_library": "bin/libgdal.bin",
+            "proj_library": "bin/libproj.bin",
+            "gdal_data_dir": "share/gdal",
+            "proj_data_dir": "share/proj",
+            "drivers": ["GTiff", "ENVI"],
+            "proj_network": "disabled",
+            "files": [
+                { "relative_path": "bin/libgdal.bin", "bytes": gdal_bytes.len(), "sha256": sha(gdal_bytes) },
+                { "relative_path": "bin/libproj.bin", "bytes": proj_bytes.len(), "sha256": sha(proj_bytes) },
+                { "relative_path": "share/proj/proj.db", "bytes": proj_db_bytes.len(), "sha256": sha(proj_db_bytes) },
+                { "relative_path": "share/gdal/pcs.csv", "bytes": gdal_data_bytes.len(), "sha256": sha(gdal_data_bytes) }
+            ]
+        });
+        std::fs::write(
+            gis.join("manifest.json"),
+            serde_json::to_vec_pretty(&gis_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let vg = root.join("runtime/vertical-grids");
+        std::fs::create_dir_all(vg.join("egm96")).unwrap();
+        let tif = b"II\x2a\x00\x08\x00\x00\x00LEGACY_EGM96_TIF";
+        std::fs::write(vg.join("egm96/us_nga_egm96_15.tif"), tif).unwrap();
+        let vg_manifest = serde_json::json!([{
+            "grid_id": "us_nga_egm96_15",
+            "model": "EGM96",
+            "vertical_crs": "EPSG:5773",
+            "target_vertical_crs": "EPSG:5773",
+            "source_horizontal_crs": "EPSG:4326",
+            "source_vertical_crs": "EPSG:4979",
+            "target_horizontal_crs": "EPSG:4326",
+            "direction": "bidirectional",
+            "filename": "egm96/us_nga_egm96_15.tif",
+            "version": "1.0.0",
+            "source": "test-fixture",
+            "sha256": sha(tif),
+            "expected_bytes": tif.len() as u64,
+            "coverage": "global",
+            "resolution": "15m",
+            "license": "Public Domain",
+            "bundled": true,
+            "production_admitted": true,
+            "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+        }]);
+        std::fs::write(
+            vg.join("manifest.json"),
+            serde_json::to_vec_pretty(&vg_manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn build_minimal_egm96_zip(path: &std::path::Path, tif_bytes: &[u8]) {
+        let mut h = Sha256::new();
+        h.update(tif_bytes);
+        let tif_sha = format!("{:x}", h.finalize());
+        let manifest = serde_json::json!([{
+            "grid_id": "us_nga_egm96_15",
+            "model": "EGM96",
+            "vertical_crs": "EPSG:5773",
+            "target_vertical_crs": "EPSG:5773",
+            "source_horizontal_crs": "EPSG:4326",
+            "source_vertical_crs": "EPSG:4979",
+            "target_horizontal_crs": "EPSG:4326",
+            "direction": "bidirectional",
+            "filename": "egm96/us_nga_egm96_15.tif",
+            "version": "1.0.0",
+            "source": "test-fixture",
+            "sha256": tif_sha,
+            "expected_bytes": tif_bytes.len() as u64,
+            "coverage": "global",
+            "resolution": "15m",
+            "license": "Public Domain",
+            "bundled": true,
+            "production_admitted": true,
+            "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+        }]);
+        let file = std::fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("egm96/us_nga_egm96_15.tif", opts).unwrap();
+        z.write_all(tif_bytes).unwrap();
+        z.start_file("manifest.json", opts).unwrap();
+        z.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn legacy_readonly_fallback_aligns_inspect_engine_and_geodata_tools() {
+        let base = temp_test_root("legacy-inspect-engine-align");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        std::fs::create_dir_all(user_root.join("runtime")).unwrap();
+        write_host_valid_legacy_runtime_fixture(&legacy_root);
+
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+
+        assert_eq!(discover_runtime_root_with(&inputs), legacy_root);
+        let report = inspect_runtime_components_with(&inputs).expect("inspect legacy");
+        let gis_item = report
+            .components
+            .iter()
+            .find(|c| c.id == "native-gis-runtime")
+            .unwrap();
+        assert_eq!(gis_item.status, "ready", "detail: {}", gis_item.detail);
+        assert!(gis_item.verified);
+        let egm96_item = report
+            .components
+            .iter()
+            .find(|c| c.id == "vertical-grid-egm96")
+            .unwrap();
+        assert_eq!(egm96_item.status, "ready");
+        assert!(egm96_item.verified);
+
+        let engine = LazyNativeGisEngine::discover_product_with(&inputs);
+        assert!(engine.is_discovered());
+        assert_eq!(
+            engine.runtime_identity().map(|i| i.root()),
+            Some(legacy_root.join("runtime/gis").as_path())
+        );
+        assert_eq!(
+            engine.vertical_grid_root(),
+            Some(legacy_root.join("runtime/vertical-grids").as_path())
+        );
+
+        let geodata_engine = crate::geodata_tools::discover_native_gis_engine_with(&inputs);
+        assert!(geodata_engine.is_discovered());
+        assert_eq!(
+            geodata_engine.runtime_identity().map(|i| i.root()),
+            Some(legacy_root.join("runtime/gis").as_path())
+        );
+
+        // Tampering a legacy GIS file (same length) makes BOTH fallback and direct inspect reject it
+        let mut tampered = b"LEGACY_GDAL_DYLIB_FIXTURE_BYTES".to_vec();
+        tampered[0] = b'Z';
+        std::fs::write(legacy_root.join("runtime/gis/bin/libgdal.bin"), &tampered).unwrap();
+
+        let direct = inspect_runtime_components_at(&legacy_root).unwrap();
+        let direct_gis = direct
+            .components
+            .iter()
+            .find(|c| c.id == "native-gis-runtime")
+            .unwrap();
+        assert_eq!(direct_gis.status, "partial");
+        assert!(!direct_gis.verified);
+
+        let after_tamper = inspect_runtime_components_with(&inputs).unwrap();
+        let after_gis = after_tamper
+            .components
+            .iter()
+            .find(|c| c.id == "native-gis-runtime")
+            .unwrap();
+        assert_eq!(after_gis.status, "missing");
+        assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn current_component_and_legacy_env_cwd_exe_never_bypass_priority() {
+        let base = temp_test_root("legacy-priority-env-cwd-exe");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        write_host_valid_legacy_runtime_fixture(&legacy_root);
+        // Populate current root with a non-GIS component only
+        std::fs::create_dir_all(user_root.join("runtime/whitebox-cli")).unwrap();
+
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: Some(legacy_root.join("runtime/gis")),
+            executable: Some(legacy_root.join("EOStage")),
+            current_dir: Some(legacy_root.clone()),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+
+        assert_eq!(discover_runtime_root_with(&inputs), user_root);
+        let report = inspect_runtime_components_with(&inputs).unwrap();
+        let gis_item = report
+            .components
+            .iter()
+            .find(|c| c.id == "native-gis-runtime")
+            .unwrap();
+        assert_eq!(gis_item.status, "missing");
+        assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+        assert!(!crate::geodata_tools::discover_native_gis_engine_with(&inputs).is_discovered());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn writable_root_install_and_uninstall_never_mutate_legacy_and_report_preserved_readonly() {
+        let base = temp_test_root("legacy-readonly-write-uninstall");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        std::fs::create_dir_all(&user_root).unwrap();
+        write_host_valid_legacy_runtime_fixture(&legacy_root);
+
+        let legacy_gdal_before =
+            std::fs::read(legacy_root.join("runtime/gis/bin/libgdal.bin")).unwrap();
+        let legacy_tif_before =
+            std::fs::read(legacy_root.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"))
+                .unwrap();
+
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: Some(legacy_root.join("runtime/gis")),
+            executable: Some(legacy_root.join("EOStage")),
+            current_dir: Some(legacy_root.clone()),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+
+        // 1. Writable root returns canonical current user root, NEVER legacy
+        let writable = discover_writable_runtime_root_with(&inputs).expect("writable current root");
+        assert_eq!(writable, std::fs::canonicalize(&user_root).unwrap());
+
+        // 2. Alias fails closed before any write
+        let alias_inputs = insar_gis::RuntimeRootInputs {
+            user_root: legacy_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+            ..Default::default()
+        };
+        assert!(discover_writable_runtime_root_with(&alias_inputs)
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+        assert!(
+            uninstall_runtime_component_with(&alias_inputs, "native-gis-runtime")
+                .unwrap_err()
+                .contains("RUNTIME_ROOT_LEGACY_ALIAS")
+        );
+
+        // 3. Unwritable current root returns Err and never falls back to writable legacy
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = base.join("readonly-appdata");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_inputs = insar_gis::RuntimeRootInputs {
+                user_root: ro_dir.join("EOStage"),
+                legacy_roots: vec![legacy_root.clone()],
+                ..Default::default()
+            };
+            let ro_err = discover_writable_runtime_root_with(&ro_inputs).unwrap_err();
+            assert!(ro_err.contains("RUNTIME_ROOT_NOT_WRITABLE"), "{ro_err}");
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 4. Legacy-only uninstall preserves legacy bytes and reports truthful preserved-readonly
+        let legacy_uninstall =
+            uninstall_runtime_component_with(&inputs, "native-gis-runtime").unwrap();
+        assert!(legacy_uninstall.ok);
+        assert_eq!(legacy_uninstall.status, "preserved-readonly");
+        assert_eq!(legacy_uninstall.files_removed, 0);
+        assert_eq!(legacy_uninstall.bytes_freed, 0);
+        assert_eq!(
+            std::fs::read(legacy_root.join("runtime/gis/bin/libgdal.bin")).unwrap(),
+            legacy_gdal_before
+        );
+
+        // 5. Real install writes ONLY to current user root, leaves legacy untouched, and supersedes legacy
+        let zip_path = base.join("egm96-current.zip");
+        let current_tif = b"II\x2a\x00\x08\x00\x00\x00CURRENT_EGM96_TIF";
+        build_minimal_egm96_zip(&zip_path, current_tif);
+        let installed = install_runtime_component_with(
+            &inputs,
+            &RuntimeComponentInstallRequest {
+                component_id: "vertical-grid-egm96".to_string(),
+                source: zip_path.to_string_lossy().to_string(),
+                expected_sha256: None,
+            },
+        )
+        .expect("install into current user root");
+        assert!(installed.ok);
+        assert_eq!(installed.status, "ready");
+        assert_eq!(
+            std::fs::read(user_root.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"))
+                .unwrap(),
+            current_tif
+        );
+        assert_eq!(
+            std::fs::read(legacy_root.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"))
+                .unwrap(),
+            legacy_tif_before
+        );
+        assert_eq!(discover_runtime_root_with(&inputs), user_root);
+
+        // 6. Uninstalling EGM96 deletes ONLY current user root's copy; fallback exposes legacy as preserved-readonly
+        let after_uninstall =
+            uninstall_runtime_component_with(&inputs, "vertical-grid-egm96").unwrap();
+        assert!(after_uninstall.ok);
+        assert!(after_uninstall.files_removed > 0);
+        assert_eq!(after_uninstall.status, "preserved-readonly");
+        assert!(!user_root
+            .join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif")
+            .exists());
+        assert_eq!(
+            std::fs::read(legacy_root.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"))
+                .unwrap(),
+            legacy_tif_before
+        );
+        assert_eq!(
+            std::fs::read(legacy_root.join("runtime/gis/bin/libgdal.bin")).unwrap(),
+            legacy_gdal_before
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hot_refresh_and_dem_convert_use_selected_root_and_fail_closed_when_suppressed() {
+        let base = temp_test_root("legacy-hot-refresh-dem");
+        let state_root = base.join("state");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        let work_dir = base.join("dem-work");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::create_dir_all(&user_root).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        write_host_valid_legacy_runtime_fixture(&legacy_root);
+
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+
+        let initial_lazy = LazyNativeGisEngine::unavailable();
+        let initial_obs = native_gis_capability_observations(&initial_lazy);
+        let state =
+            ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
+                state_root.join("tasks.sqlite3"),
+                initial_obs,
+                initial_lazy,
+            );
+
+        // 1. Hot-refresh discovers the validated legacy root and marks DEM conversion executable
+        assert!(state.refresh_native_gis_runtime_for(&inputs));
+        let cap_legacy = state
+            .effective_capability("capability.dem.user-local.convert.v1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cap_legacy.projection.state,
+            insar_core::EffectiveCapabilityState::Executable
+        );
+        let active_engine = state
+            .native_gis_runtime
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            active_engine.runtime_identity().map(|id| id.root()),
+            Some(legacy_root.join("runtime/gis").as_path())
+        );
+        assert_eq!(
+            active_engine.vertical_grid_root(),
+            Some(legacy_root.join("runtime/vertical-grids").as_path())
+        );
+
+        // DEM conversion path sees the discovered legacy engine (reaches input validation rather than GIS_ENGINE_UNAVAILABLE)
+        let missing_input = work_dir.join("nonexistent_dem.tif");
+        let out_when_discovered = work_dir.join("out-discovered");
+        let err_discovered = native_dem_convert(
+            &active_engine,
+            &serde_json::json!({
+                "input_path": missing_input,
+                "output_root": out_when_discovered,
+                "source_vertical_datum": "EGM96",
+                "convert_to_wgs84_ellipsoid": true,
+                "export_sarscape": false,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err_discovered.starts_with("NATIVE_DEM_INVALID_PAYLOAD:"),
+            "discovered legacy engine must pass GIS availability gate, got: {err_discovered}"
+        );
+        assert!(!out_when_discovered.exists());
+
+        // 2. Installing any non-GIS component in current user root suppresses legacy on hot-refresh
+        std::fs::create_dir_all(user_root.join("runtime/whitebox-cli")).unwrap();
+        assert!(!state.refresh_native_gis_runtime_for(&inputs));
+        let cap_suppressed = state
+            .effective_capability("capability.dem.user-local.convert.v1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            cap_suppressed.projection.state,
+            insar_core::EffectiveCapabilityState::Executable
+        );
+
+        let suppressed_engine = state
+            .native_gis_runtime
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .clone();
+        let out_when_suppressed = work_dir.join("out-suppressed");
+        let err_suppressed = native_dem_convert(
+            &suppressed_engine,
+            &serde_json::json!({
+                "input_path": missing_input,
+                "output_root": out_when_suppressed,
+                "source_vertical_datum": "EGM96",
+                "convert_to_wgs84_ellipsoid": true,
+                "export_sarscape": false,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err_suppressed.starts_with("GIS_ENGINE_UNAVAILABLE:"),
+            "suppressed legacy must fail closed with GIS_ENGINE_UNAVAILABLE, got: {err_suppressed}"
+        );
+        assert!(!out_when_suppressed.exists());
+
+        state.service.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

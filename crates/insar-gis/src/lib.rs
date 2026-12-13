@@ -19,6 +19,7 @@ pub mod mapgis;
 pub mod optical_clip;
 mod raster;
 mod runtime;
+pub mod runtime_roots;
 pub mod stream_ops;
 mod vector;
 pub mod vector_ops;
@@ -58,6 +59,11 @@ pub use vector_ops::VectorProcessRequest;
 pub use runtime::{
     apply_no_window, measure_directory_usage, NativeGisRuntimeIdentity, NativeGisRuntimeManifest,
     RuntimeFileManifest, SubprocessScratchBudget, SubprocessScratchOutcome, SUPPORTED_GIS_DRIVERS,
+};
+pub use runtime_roots::{
+    has_any_runtime_component, resolve_lossless, runtime_id_matches_host, validate_gis_runtime_dir,
+    validate_legacy_runtime_root, RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS,
+    LEGACY_HOME_RUNTIME_BRANDS,
 };
 pub use vector::import_vector;
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
@@ -232,11 +238,22 @@ impl NativeGisEngine {
     /// PATH/system Python/GDAL probing is permitted here; absence is represented
     /// by an unavailable engine so callers can return a stable typed error.
     pub fn discover_product() -> Self {
-        let Some((runtime_root, vertical_grid_root)) = discovered_product_roots() else {
-            return Self::unavailable();
+        Self::discover_product_with(&RuntimeRootInputs::from_process())
+    }
+
+    pub fn discover_product_with(inputs: &RuntimeRootInputs) -> Self {
+        Self::discover_product_result_with(inputs).unwrap_or_else(|_| Self::unavailable())
+    }
+
+    pub(crate) fn discover_product_result_with(
+        inputs: &RuntimeRootInputs,
+    ) -> Result<Self, NativeGisError> {
+        let Some((runtime_root, vertical_grid_root)) = inputs.discover_gis_product_roots() else {
+            return Err(NativeGisError::unavailable(
+                "product-owned native GIS runtime is unavailable",
+            ));
         };
         Self::from_product_roots(runtime_root, vertical_grid_root)
-            .unwrap_or_else(|_| Self::unavailable())
     }
 
     pub fn runtime_root(&self) -> Option<&Path> {
@@ -941,14 +958,22 @@ impl LazyNativeGisEngine {
     }
 
     pub fn discover_product_for_coordinate() -> Self {
-        let Some((runtime_root, _)) = discovered_product_roots() else {
+        Self::discover_product_for_coordinate_with(&RuntimeRootInputs::from_process())
+    }
+
+    pub fn discover_product_for_coordinate_with(inputs: &RuntimeRootInputs) -> Self {
+        let Some((runtime_root, _)) = inputs.discover_gis_product_roots() else {
             return Self::unavailable();
         };
         Self::from_product_root_for_coordinate(runtime_root).unwrap_or_else(|_| Self::unavailable())
     }
 
     pub fn discover_product() -> Self {
-        let Some((runtime_root, vertical_grid_root)) = discovered_product_roots() else {
+        Self::discover_product_with(&RuntimeRootInputs::from_process())
+    }
+
+    pub fn discover_product_with(inputs: &RuntimeRootInputs) -> Self {
+        let Some((runtime_root, vertical_grid_root)) = inputs.discover_gis_product_roots() else {
             return Self::unavailable();
         };
         Self::from_product_roots(runtime_root, vertical_grid_root)
@@ -965,6 +990,10 @@ impl LazyNativeGisEngine {
 
     pub fn runtime_identity(&self) -> Option<&NativeGisRuntimeIdentity> {
         self.identity.as_ref()
+    }
+
+    pub fn vertical_grid_root(&self) -> Option<&Path> {
+        self.vertical_grid_root.as_deref()
     }
 
     fn engine(&self) -> Result<&NativeGisEngine, NativeGisError> {
@@ -1520,128 +1549,20 @@ pub fn default_user_runtime_root() -> std::path::PathBuf {
     base.join("EOStage")
 }
 
-fn discovered_product_roots() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let env_override = std::env::var_os("INSAR_GIS_RUNTIME_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
-    let executable_path = std::env::current_exe().ok();
-    let user_data_root = default_user_runtime_root();
-    discovered_product_roots_with_candidates(
-        env_override.as_deref(),
-        executable_path.as_deref(),
-        Some(&user_data_root),
-    )
-}
-
-fn push_unique_path(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
-    if !list.iter().any(|existing| existing == &path) {
-        list.push(path);
-    }
-}
-
+#[cfg(test)]
 fn discovered_product_roots_with_candidates(
     env_override: Option<&Path>,
     executable_path: Option<&Path>,
     user_data_root: Option<&Path>,
 ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let mut gis_candidates: Vec<std::path::PathBuf> = Vec::new();
-    let mut grid_candidates: Vec<std::path::PathBuf> = Vec::new();
-
-    if let Some(env_path) = env_override {
-        if env_path.file_name() == Some(std::ffi::OsStr::new("gis")) {
-            push_unique_path(&mut gis_candidates, env_path.to_path_buf());
-            if let Some(parent) = env_path.parent() {
-                push_unique_path(&mut grid_candidates, parent.join("vertical-grids"));
-            }
-            push_unique_path(&mut grid_candidates, env_path.join("vertical-grids"));
-        } else {
-            push_unique_path(&mut gis_candidates, env_path.join("runtime/gis"));
-            push_unique_path(&mut gis_candidates, env_path.to_path_buf());
-            push_unique_path(
-                &mut grid_candidates,
-                env_path.join("runtime/vertical-grids"),
-            );
-            push_unique_path(
-                &mut grid_candidates,
-                env_path.join("runtime/gis/vertical-grids"),
-            );
-            push_unique_path(&mut grid_candidates, env_path.join("vertical-grids"));
-        }
+    RuntimeRootInputs {
+        env_override: env_override.map(Path::to_path_buf),
+        executable: executable_path.map(Path::to_path_buf),
+        current_dir: None,
+        user_root: user_data_root.map(Path::to_path_buf).unwrap_or_default(),
+        legacy_roots: Vec::new(),
     }
-
-    if let Some(exe_path) = executable_path {
-        if let Some((exe_gis, exe_grids)) = discovered_product_roots_for_executable(exe_path) {
-            push_unique_path(&mut gis_candidates, exe_gis);
-            push_unique_path(&mut grid_candidates, exe_grids);
-        }
-        if let Some(product_root) = exe_path.parent() {
-            push_unique_path(
-                &mut grid_candidates,
-                product_root.join("runtime/vertical-grids"),
-            );
-            push_unique_path(
-                &mut grid_candidates,
-                product_root.join("runtime/gis/vertical-grids"),
-            );
-            if product_root.file_name() == Some(std::ffi::OsStr::new("MacOS")) {
-                if let Some(contents) = product_root.parent() {
-                    push_unique_path(&mut gis_candidates, contents.join("Resources/runtime/gis"));
-                    push_unique_path(
-                        &mut grid_candidates,
-                        contents.join("Resources/runtime/vertical-grids"),
-                    );
-                    push_unique_path(
-                        &mut grid_candidates,
-                        contents.join("Resources/runtime/gis/vertical-grids"),
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some(user_root) = user_data_root {
-        push_unique_path(&mut gis_candidates, user_root.join("runtime/gis"));
-        push_unique_path(
-            &mut grid_candidates,
-            user_root.join("runtime/vertical-grids"),
-        );
-        push_unique_path(
-            &mut grid_candidates,
-            user_root.join("runtime/gis/vertical-grids"),
-        );
-    }
-
-    if gis_candidates.is_empty() {
-        return None;
-    }
-
-    let selected_gis_root = gis_candidates
-        .iter()
-        .find(|dir| dir.join("manifest.json").is_file())
-        .cloned()
-        .unwrap_or_else(|| gis_candidates[0].clone());
-
-    let sibling_grid = selected_gis_root
-        .parent()
-        .map(|parent| parent.join("vertical-grids"));
-    let child_grid = selected_gis_root.join("vertical-grids");
-    let selected_grid_root = sibling_grid
-        .filter(|dir| dir.join("manifest.json").is_file())
-        .or_else(|| {
-            if child_grid.join("manifest.json").is_file() {
-                Some(child_grid)
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            grid_candidates
-                .into_iter()
-                .find(|dir| dir.join("manifest.json").is_file())
-        })
-        .unwrap_or_else(|| vertical_grid_root_for_runtime(&selected_gis_root));
-
-    Some((selected_gis_root, selected_grid_root))
+    .discover_gis_product_roots()
 }
 
 fn discovered_product_roots_for_executable(
