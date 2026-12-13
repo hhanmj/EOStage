@@ -9,9 +9,11 @@ import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { registerTestDesktopShellBridge, clearTestDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "@/test-utils/workbenchDesktopBridge";
+import { persistModelEnabled } from "@/lib/channelPreferences";
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
-import type { AgentChannelView } from "@/lib/generated/v3-contracts";
+import type { AgentChannelView, AgentSendContext } from "@/lib/generated/v3-contracts";
 import { I18nProvider } from "@/i18n";
+import { act, waitFor } from "@testing-library/react";
 import { AgentModelPicker } from "./AgentModelPicker";
 import {
   saveSessionModelSelection,
@@ -518,4 +520,434 @@ test("switching back to an old conversation restores its model instead of the la
   } finally {
     clearTestDesktopShellBridge();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Review follow-ups: first-visit hydration, disabled-model send boundary,
+// preview-independent slider, stale badge suppression, hover timer, bounds.
+// ---------------------------------------------------------------------------
+
+const channelA: AgentChannelView = {
+  id: "chan-a",
+  protocol: "chat_completions",
+  base_url: "https://a.example.invalid/v1",
+  model: "a1",
+  models: [
+    { id: "a1", input_types: ["text"], reasoning_levels: [{ level: "low", value: "low" }, { level: "high", value: "high" }] },
+  ],
+  key_ready: true,
+  is_default: true,
+};
+const channelB: AgentChannelView = {
+  id: "chan-b",
+  protocol: "chat_completions",
+  base_url: "https://b.example.invalid/v1",
+  model: "b1",
+  models: [
+    { id: "b1", input_types: ["text"], reasoning_levels: [{ level: "low", value: "low" }, { level: "high", value: "high" }] },
+  ],
+  key_ready: true,
+  is_default: false,
+};
+
+test("first visit to a persisted conversation publishes its stored choice, not an uninitialized null", async () => {
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "leaflet") {
+        return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (
+        url.endsWith("/DesktopAgentWorkbench.tsx") ||
+        url.endsWith("/WorkbenchMap.tsx") ||
+        url.endsWith("/reactLeafletBoundaryStub.tsx") ||
+        url.endsWith("/leafletBoundaryStub.ts")
+      ) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), {
+            loader: url.endsWith(".ts") ? "ts" : "tsx",
+            format: "esm",
+            jsx: "automatic",
+          }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopAgentWorkbench } = await import("./DesktopAgentWorkbench");
+  hooks.deregister();
+
+  const contexts: Array<{ sid: string; text: string; ctx?: AgentSendContext }> = [];
+  let seq = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  const agent = {
+    channelsGet: async () => [channelA, channelB],
+    channelsModels: async () => ["a1", "b1"],
+    channelsProbeDraft: async () => ({ result: { ok: true, code: null, status: 200, model_count: 1 }, models: [] }),
+    channelsSave: async () => [channelA, channelB],
+    sessionsList: async () => [
+      { session_id: "sess-one", title: "one", created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z", run_ids: [] },
+      { session_id: "sess-two", title: "two", created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z", run_ids: [] },
+    ],
+    sessionsCreate: async () => ({
+      session_id: `sess-new-${++seq}`,
+      title: "hi",
+      created_at: "2026-11-19T01:00:00Z",
+      updated_at: "2026-11-19T01:00:00Z",
+      run_ids: [],
+    }),
+    sessionsSend: async (sid: string, text: string, ctx?: AgentSendContext) => {
+      contexts.push({ sid, text, ctx });
+      return { run_id: `run-${++seq}`, queued: false };
+    },
+    send: async (sid: string, text: string, ctx?: AgentSendContext) => {
+      contexts.push({ sid, text, ctx });
+      return `run-${++seq}`;
+    },
+    streamPoll: async () => ({ events: [], cursor: 0 }),
+    runsList: async () => [],
+    sessionWork: async () => [],
+    permissionModeGet: async () => ({
+      effective: "confirm_changes",
+      session_override: null,
+      global_default: "confirm_changes",
+    }),
+  } as unknown as DesktopAgentBridge;
+  registerTestDesktopShellBridge({ ...base, agent });
+
+  try {
+    saveSessionModelSelection("sess-one", { channel_id: "chan-a", model_id: "a1", reasoning_level: null });
+    saveSessionModelSelection("sess-two", { channel_id: "chan-b", model_id: "b1", reasoning_level: null });
+
+    const view = render(
+      <I18nProvider>
+        <DesktopAgentWorkbench openSessionId="sess-one" />
+      </I18nProvider>,
+    );
+    await waitFor(() => assert.ok(view.getByTestId("agent-model-picker-trigger")));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1"),
+    );
+
+    // First visit to sess-two: its persisted choice must be published and sent.
+    view.rerender(
+      <I18nProvider>
+        <DesktopAgentWorkbench openSessionId="sess-two" />
+      </I18nProvider>,
+    );
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "b1"),
+    );
+    const input = view.getByRole("textbox", { name: "科学需求输入框" });
+    fireEvent.change(input, { target: { value: "hello from two" } });
+    fireEvent.click(view.getByRole("button", { name: "发送" }));
+    await waitFor(() => assert.equal(contexts.length, 1));
+    assert.deepEqual(contexts[0].ctx?.model, {
+      channel_id: "chan-b",
+      model_id: "b1",
+    }, "the first visit must send the conversation's own persisted model");
+    assert.deepEqual(
+      JSON.parse(window.localStorage.getItem("eostage.agent.sessionModelSelections.v1") ?? "{}")["sess-two"],
+      { channel_id: "chan-b", model_id: "b1", reasoning_level: null },
+      "a restore must not overwrite the persisted choice",
+    );
+
+    // Remount (restart-like) keeps the same behavior.
+    cleanup();
+    const remounted = render(
+      <I18nProvider>
+        <DesktopAgentWorkbench openSessionId="sess-two" />
+      </I18nProvider>,
+    );
+    await waitFor(() =>
+      assert.equal(remounted.getByTestId("agent-model-picker-label").textContent, "b1"),
+    );
+    const input2 = remounted.getByRole("textbox", { name: "科学需求输入框" });
+    fireEvent.change(input2, { target: { value: "hello again" } });
+    fireEvent.click(remounted.getByRole("button", { name: "发送" }));
+    await waitFor(() => assert.equal(contexts.length, 2));
+    assert.deepEqual(contexts[1].ctx?.model, { channel_id: "chan-b", model_id: "b1" });
+
+    // A conversation remembering a removed provider is stale: send is blocked.
+    saveSessionModelSelection("sess-stale", { channel_id: "gone", model_id: "gone-model" });
+    cleanup();
+    const staleView = render(
+      <I18nProvider>
+        <DesktopAgentWorkbench openSessionId="sess-stale" />
+      </I18nProvider>,
+    );
+    await waitFor(() => assert.ok(staleView.getByTestId("agent-model-picker-trigger")));
+    await waitFor(() =>
+      assert.equal(staleView.getByTestId("agent-model-picker-label").textContent, "gone-model"),
+    );
+    assert.ok(staleView.getByTestId("composer-model-stale-hint"));
+    const staleInput = staleView.getByRole("textbox", { name: "科学需求输入框" });
+    fireEvent.change(staleInput, { target: { value: "should not send" } });
+    fireEvent.click(staleView.getByRole("button", { name: "发送" }));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(contexts.length, 2, "a stale remembered model must never be sent");
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("a disabled remembered free model blocks send until the user switches", async () => {
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "leaflet") {
+        return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (
+        url.endsWith("/DesktopAgentWorkbench.tsx") ||
+        url.endsWith("/WorkbenchMap.tsx") ||
+        url.endsWith("/reactLeafletBoundaryStub.tsx") ||
+        url.endsWith("/leafletBoundaryStub.ts")
+      ) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), {
+            loader: url.endsWith(".ts") ? "ts" : "tsx",
+            format: "esm",
+            jsx: "automatic",
+          }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopAgentWorkbench } = await import("./DesktopAgentWorkbench");
+  hooks.deregister();
+
+  const guest: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "free1",
+    models: [
+      { id: "free1", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free2", input_types: ["text"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  saveSessionModelSelection("sess-guest", { channel_id: "eostage-official", model_id: "free1", reasoning_level: null });
+
+  const contexts: Array<AgentSendContext | null | undefined> = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  const agent = {
+    channelsGet: async () => [guest],
+    channelsModels: async () => ["free1", "free2"],
+    channelsProbeDraft: async () => ({ result: { ok: true, code: null, status: 200, model_count: 1 }, models: [] }),
+    channelsSave: async () => [guest],
+    sessionsList: async () => [{ session_id: "sess-guest", title: "guest", created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z", run_ids: [] }],
+    sessionsCreate: async () => ({ session_id: "sess-x", title: "hi", created_at: "2026-11-19T01:00:00Z", updated_at: "2026-11-19T01:00:00Z", run_ids: [] }),
+    sessionsSend: async (_sid: string, _text: string, ctx?: AgentSendContext) => {
+      contexts.push(ctx ?? null);
+      return { run_id: "run-1", queued: false };
+    },
+    send: async (_sid: string, _text: string, ctx?: AgentSendContext) => {
+      contexts.push(ctx ?? null);
+      return "run-1";
+    },
+    streamPoll: async () => ({ events: [], cursor: 0 }),
+    runsList: async () => [],
+    sessionWork: async () => [],
+    permissionModeGet: async () => ({
+      effective: "confirm_changes",
+      session_override: null,
+      global_default: "confirm_changes",
+    }),
+  } as unknown as DesktopAgentBridge;
+  registerTestDesktopShellBridge({ ...base, agent });
+
+  try {
+    const view = render(
+      <I18nProvider>
+        <DesktopAgentWorkbench openSessionId="sess-guest" />
+      </I18nProvider>,
+    );
+    await waitFor(() => assert.ok(view.getByTestId("agent-model-picker-trigger")));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free1"),
+    );
+
+    // Disable free1 through the real preference event.
+    await persistModelEnabled("eostage-official", "free1", false);
+    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+    await waitFor(() => assert.ok(view.getByTestId("model-picker-model-stale-banner")));
+    assert.ok(view.getByTestId("composer-model-stale-hint"));
+    assert.equal(
+      (view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled,
+      true,
+      "send must stay disabled while the remembered model is disabled",
+    );
+
+    const input = view.getByRole("textbox", { name: "科学需求输入框" });
+    fireEvent.change(input, { target: { value: "should not send free1" } });
+    fireEvent.click(view.getByRole("button", { name: "发送" }));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(contexts.length, 0, "a disabled remembered model must never be sent");
+
+    // Re-enable free1: recovery clears and the remembered model sends again.
+    await persistModelEnabled("eostage-official", "free1", true);
+    await waitFor(() =>
+      assert.equal(view.queryByTestId("model-picker-model-stale-banner"), null),
+    );
+    fireEvent.change(input, { target: { value: "send after re-enable" } });
+    fireEvent.click(view.getByRole("button", { name: "发送" }));
+    await waitFor(() => assert.equal(contexts.length, 1));
+    assert.deepEqual(contexts[0]?.model, { channel_id: "eostage-official", model_id: "free1" });
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("previewing another provider never takes over the reasoning slider or Ctrl+T", async () => {
+  saveSessionModelSelection("slider-session", {
+    channel_id: "chan-a",
+    model_id: "a1",
+    reasoning_level: "high",
+  });
+  const view = render(
+    <AgentModelPicker channels={[channelA, channelB]} sessionId="slider-session" ready={true} />,
+  );
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1 · high");
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-chan-b"));
+  fireEvent.mouseEnter(officialButton);
+  assert.ok(view.getByTestId("model-picker-model-b1"));
+  assert.equal(view.getByTestId("reasoning-intensity-label").textContent, "高", "the slider stays on the selected model");
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1 · high");
+
+  fireEvent.keyDown(document, { key: "t", ctrlKey: true });
+  await waitFor(() =>
+    assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1 · low"),
+  );
+});
+
+test("a stale identity never inherits another model's Free badge", async () => {
+  const guestWithAnotherFree: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "free2",
+    models: [
+      { id: "free1", input_types: ["text"], reasoning_levels: [], is_free: false },
+      { id: "free2", input_types: ["text"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  saveSessionModelSelection("stale-free-session", {
+    channel_id: "eostage-official",
+    model_id: "retired-free",
+    reasoning_level: null,
+  });
+  const staleView = render(
+    <AgentModelPicker channels={[guestWithAnotherFree]} sessionId="stale-free-session" ready={true} />,
+  );
+  assert.equal(staleView.getByTestId("agent-model-picker-label").textContent, "retired-free");
+  assert.equal(staleView.queryByTestId("agent-model-picker-free-badge"), null,
+    "a stale identity must not show another model's Free badge",
+  );
+  cleanup();
+
+  // Logged-out paid remembered model: no Free badge either.
+  saveSessionModelSelection("paid-session", {
+    channel_id: "eostage-official",
+    model_id: "paid-model",
+    reasoning_level: null,
+  });
+  const paidView = render(
+    <AgentModelPicker
+      channels={[guestWithAnotherFree]}
+      sessionId="paid-session"
+      ready={true}
+    />,
+  );
+  assert.equal(paidView.getByTestId("agent-model-picker-label").textContent, "paid-model");
+  assert.equal(paidView.queryByTestId("agent-model-picker-free-badge"), null);
+});
+
+test("a quick Tab away, hover-then-close, Escape, and rapid open/close never leak the popover", async () => {
+  const view = render(
+    <AgentModelPicker channels={[channelA, channelB]} sessionId="hover-timer" ready={true} />,
+  );
+  const trigger = view.getByTestId("agent-model-picker-trigger");
+  const other = document.createElement("button");
+  document.body.appendChild(other);
+
+  // Quick Tab away before the hover timer fires.
+  act(() => trigger.focus());
+  fireEvent.mouseEnter(trigger);
+  act(() => other.focus());
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "blur must cancel the hover timer");
+
+  // Hover then a closeNonce bump (typing) cancels the pending open.
+  fireEvent.mouseEnter(trigger);
+  view.rerender(
+    <AgentModelPicker channels={[channelA, channelB]} sessionId="hover-timer" ready={true} closeNonce={1} />,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null, "closeNonce must cancel the hover timer");
+
+  // Escape closes an open picker and a later hover stays closed.
+  fireEvent.mouseEnter(trigger);
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.ok(view.getByTestId("agent-model-picker-popover"));
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+  // A fresh hover after Escape legitimately opens again; Escape closes it.
+  fireEvent.mouseEnter(trigger);
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.ok(view.getByTestId("agent-model-picker-popover"), "a fresh hover opens the picker");
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+
+  // Rapid open/close does not leave a stale menu.
+  fireEvent.click(trigger);
+  fireEvent.keyDown(document, { key: "Escape" });
+  fireEvent.click(trigger);
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+  other.remove();
+});
+
+test("a narrow right-side chat pane keeps the picker inside the viewport", async () => {
+  mockPickerLayout(
+    { top: 600, bottom: 626, left: 940, right: 1000, width: 60, height: 26, x: 940, y: 600 },
+    { top: 0, bottom: 800, left: 640, right: 1024, width: 384, height: 800, x: 640, y: 0 },
+  );
+  const view = render(
+    <section className="chat">
+      <AgentModelPicker channels={[channelA, channelB]} sessionId="narrow-pane" ready={true} />
+    </section>,
+  );
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
+  const left = parseInt(popover.style.left, 10);
+  const channelsPane = view.getByTestId("model-picker-channels-pane");
+  const modelsPane = view.getByTestId("model-picker-models-pane");
+  const panesWidth =
+    channelsPane.getBoundingClientRect().width + modelsPane.getBoundingClientRect().width +
+    (channelsPane.nextElementSibling ? 8 : 0);
+  assert.ok(left >= 640 + 8, `picker must stay right of the chat pane edge, got left=${left}`);
+  assert.ok(
+    left + panesWidth <= 1024 - 12,
+    `picker must fit inside the viewport (left=${left}, width=${panesWidth})`,
+  );
 });

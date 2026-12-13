@@ -150,6 +150,7 @@ export function AgentModelPicker({
     bottom: number | null;
     maxHeight: number;
     clampedShift: number;
+    paneWidth: number;
   }>({
     fixed: false,
     side: "up",
@@ -158,6 +159,7 @@ export function AgentModelPicker({
     bottom: null,
     maxHeight: 420,
     clampedShift: 0,
+    paneWidth: 0,
   });
   const memoryRef = useRef(memory);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -167,6 +169,11 @@ export function AgentModelPicker({
   const channelButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
   const prevCloseNonceRef = useRef(closeNonce);
+  const openRef = useRef(false);
+  const readyRef = useRef(ready);
+  const hoverArmedRef = useRef(false);
+  openRef.current = open;
+  readyRef.current = ready;
   const sessionKey = sessionId || GLOBAL_SESSION;
   const prevSessionKeyRef = useRef(sessionKey);
   const mountedRef = useRef(true);
@@ -244,6 +251,7 @@ export function AgentModelPicker({
         bottom: null,
         maxHeight: 420,
         clampedShift: 0,
+        paneWidth: 0,
       });
       return;
     }
@@ -257,6 +265,7 @@ export function AgentModelPicker({
         bottom: null,
         maxHeight: 420,
         clampedShift: 0,
+        paneWidth: 0,
       });
       return;
     }
@@ -266,15 +275,21 @@ export function AgentModelPicker({
     const topInset = 52;
     const chatPane = triggerEl.closest("section.chat");
     const chatPaneLeft = chatPane ? Math.round(chatPane.getBoundingClientRect().left) : 0;
+    const chatPaneRight = chatPane ? Math.round(chatPane.getBoundingClientRect().right) : vw;
     const safeLeft = Math.max(safeMargin, chatPaneLeft > 0 ? chatPaneLeft + 8 : safeMargin);
-    const popoverWidth = Math.min(
-      channelsPaneOpen ? (compact ? 426 : 496) : compact ? 260 : 300,
-      Math.max(240, vw - safeMargin * 2),
-    );
+    const nominalWidth = channelsPaneOpen ? (compact ? 426 : 496) : compact ? 260 : 300;
+    const popoverWidth = Math.min(nominalWidth, Math.max(240, vw - safeMargin * 2));
     const naturalLeft = rect.right - popoverWidth;
-    const maxLeft = Math.max(safeLeft, vw - safeMargin - popoverWidth);
+    // Prefer staying inside the chat pane; when the pane is too narrow for the
+    // full picker, fall back to viewport-bound positioning and shrink the
+    // panes to the actual available space instead of overflowing the window.
+    const fitsInChat = chatPaneRight - safeLeft >= popoverWidth + 8;
+    const maxLeft = fitsInChat
+      ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
+      : Math.max(safeLeft, vw - safeMargin - popoverWidth);
     const clampedLeft = Math.round(Math.min(maxLeft, Math.max(safeLeft, naturalLeft)));
     const clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
+    const paneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - clampedLeft));
 
     const spaceAbove = rect.top - topInset - 8;
     const spaceBelow = vh - rect.bottom - safeMargin - 8;
@@ -294,15 +309,18 @@ export function AgentModelPicker({
       bottom: side === "up" ? Math.max(safeMargin, Math.round(vh - rect.top + 8)) : null,
       maxHeight,
       clampedShift,
+      paneWidth,
     });
   }, [channelsPaneOpen, compact]);
 
   useEffect(() => {
     if (closeNonce !== prevCloseNonceRef.current) {
       prevCloseNonceRef.current = closeNonce;
+      hoverArmedRef.current = false;
+      cancelHoverOpen();
       setOpen(false);
     }
-  }, [closeNonce]);
+  }, [cancelHoverOpen, closeNonce]);
 
   useEffect(() => {
     const bump = () => setPrefRevision((prev) => prev + 1);
@@ -343,6 +361,7 @@ export function AgentModelPicker({
   const requested = Object.prototype.hasOwnProperty.call(memory, sessionKey)
     ? memory[sessionKey]
     : null;
+  const enabledChannelsRef = useRef<AgentChannelView[]>([]);
 
   const { groups, enabledChannels } = useMemo(() => {
     const disabledProviders = loadDisabledProviders();
@@ -364,6 +383,7 @@ export function AgentModelPicker({
     }));
     return { groups: filteredGroups, enabledChannels: activeChannels };
   }, [channels, prefRevision, open]);
+  enabledChannelsRef.current = enabledChannels;
 
   // One source of truth for what will actually be sent. A stale remembered
   // choice resolves to null here and is shown as a recovery prompt; it is
@@ -431,8 +451,10 @@ export function AgentModelPicker({
   const displayLabel = fullLabel || t("shared.channelModels.selectModel");
   const activeModelMeta = useMemo(
     () =>
+      // A stale identity must not inherit another model's capability or
+      // billing badge: its own metadata is unknown, so badges are suppressed.
       health.status === "stale"
-        ? resolveActiveModelMeta(enabledChannels, health.staleIdentity)
+        ? {}
         : ready
           ? resolveActiveModelMeta(enabledChannels, displaySelection, { preferVision })
           : {},
@@ -463,15 +485,22 @@ export function AgentModelPicker({
   }, [activeGroup, modelSearch]);
 
   // Resolve the model controlled by the bottom Reasoning Intensity Slider from
-  // the same single source of truth used for checkmarks and the trigger.
+  // the selected provider/model only: a previewed provider must never take
+  // over the slider or the Ctrl+T shortcut.
+  const sliderTargetGroup = useMemo(
+    () =>
+      health.status === "stale" || !displaySelection
+        ? null
+        : groups.find((g) => g.channel.id === displaySelection.channel_id) ?? null,
+    [displaySelection, groups, health],
+  );
   const sliderTargetModel: AgentChannelModel | null = useMemo(() => {
-    if (health.status === "stale" || !activeGroup || activeGroup.models.length === 0) return null;
-    if (displaySelection && displaySelection.channel_id === activeGroup.channel.id) {
-      const matched = activeGroup.models.find((m) => m.id === displaySelection.model_id);
-      if (matched) return matched;
-    }
-    return activeGroup.models[0];
-  }, [activeGroup, displaySelection, health]);
+    if (!sliderTargetGroup) return null;
+    return (
+      sliderTargetGroup.models.find((m) => m.id === displaySelection?.model_id) ??
+      null
+    );
+  }, [displaySelection, sliderTargetGroup]);
 
   const remember = useCallback(
     (next: AgentModelSelection | null) => {
@@ -511,13 +540,31 @@ export function AgentModelPicker({
     choose(selection ?? null, false);
   }, [health, choose, requested, selection]);
 
-  // Keep parent dispatch routing synchronized with the displayed pill whenever switching sessions or clicking "New Chat".
+  // Keep parent dispatch routing synchronized with the displayed pill whenever
+  // switching conversations. The target conversation is hydrated synchronously
+  // first: a first visit must never publish an uninitialized null over the
+  // conversation's persisted choice. Restoring a conversation is not an
+  // explicit choice, so a stale hydration publishes nothing and the parent
+  // detects recovery from its own read.
   useEffect(() => {
     if (prevSessionKeyRef.current !== sessionKey) {
       prevSessionKeyRef.current = sessionKey;
-      if (health.status !== "stale") onChange?.(selection);
+      hoverArmedRef.current = false;
+      cancelHoverOpen();
+      if (!Object.prototype.hasOwnProperty.call(memoryRef.current, sessionKey)) {
+        const stored = readSessionModelSelection(sessionKey);
+        memoryRef.current = { ...memoryRef.current, [sessionKey]: stored };
+        setMemory(memoryRef.current);
+      }
+      const hydrated = memoryRef.current[sessionKey] ?? null;
+      const hydratedHealth = resolveSelectionHealth(enabledChannelsRef.current, hydrated, {
+        preferVision,
+      });
+      if (hydratedHealth.status === "valid") {
+        onChange?.(hydratedHealth.selection);
+      }
     }
-  }, [health, onChange, selection, sessionKey]);
+  }, [cancelHoverOpen, onChange, preferVision, sessionKey]);
 
   const previewChannel = useCallback(
     (channelId: string) => {
@@ -534,6 +581,7 @@ export function AgentModelPicker({
 
   const openWithProviderList = useCallback(() => {
     cancelHoverOpen();
+    hoverArmedRef.current = false;
     setModelSearch("");
     setChannelsPaneOpen(true);
     setOpen(true);
@@ -562,11 +610,15 @@ export function AgentModelPicker({
 
   const handleTriggerEnter = useCallback(() => {
     if (open || !ready) return;
+    hoverArmedRef.current = true;
     cancelHoverOpen();
     if (typeof window === "undefined") return;
     hoverOpenTimerRef.current = window.setTimeout(() => {
       hoverOpenTimerRef.current = null;
       if (!mountedRef.current) return;
+      // Recheck eligibility when the timer fires: hover/focus may have moved on.
+      if (openRef.current || !readyRef.current || !hoverArmedRef.current) return;
+      hoverArmedRef.current = false;
       openWithProviderList();
     }, HOVER_OPEN_DELAY_MS);
   }, [cancelHoverOpen, open, openWithProviderList, ready]);
@@ -582,17 +634,17 @@ export function AgentModelPicker({
   );
 
   const handleCycleReasoningLevel = useCallback(() => {
-    const targetGroup = activeGroup;
+    const targetGroup = sliderTargetGroup;
     const targetModel = sliderTargetModel;
     if (!targetGroup || !targetModel) return;
     const levels = targetModel.reasoning_levels ?? [];
     if (levels.length === 0) return;
 
     const currentLevel =
-      selection &&
-      selection.channel_id === targetGroup.channel.id &&
-      selection.model_id === targetModel.id
-        ? selection.reasoning_level
+      displaySelection &&
+      displaySelection.channel_id === targetGroup.channel.id &&
+      displaySelection.model_id === targetModel.id
+        ? displaySelection.reasoning_level
         : null;
     const currentIdx = levels.findIndex((item) => item.level === currentLevel);
     const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % levels.length : 0;
@@ -600,7 +652,7 @@ export function AgentModelPicker({
     if (nextLevel) {
       handleSelectReasoningLevel(targetGroup.channel.id, targetModel, nextLevel);
     }
-  }, [activeGroup, handleSelectReasoningLevel, selection, sliderTargetModel]);
+  }, [displaySelection, handleSelectReasoningLevel, sliderTargetModel, sliderTargetGroup]);
 
   // Global Ctrl+T shortcut to cycle reasoning intensity on the active model
   useEffect(() => {
@@ -613,7 +665,7 @@ export function AgentModelPicker({
         !event.shiftKey &&
         event.key.toLowerCase() === "t"
       ) {
-        const targetGroup = activeGroup ?? groups[0];
+        const targetGroup = sliderTargetGroup ?? groups[0];
         const targetModel = sliderTargetModel;
         const levels = targetModel?.reasoning_levels ?? [];
         if (!targetGroup || !targetModel || levels.length === 0) return;
@@ -623,7 +675,7 @@ export function AgentModelPicker({
     };
     document.addEventListener("keydown", onGlobalKeyDown);
     return () => document.removeEventListener("keydown", onGlobalKeyDown);
-  }, [activeGroup, enabledChannels.length, groups, handleCycleReasoningLevel, ready, sliderTargetModel]);
+  }, [enabledChannels.length, groups, handleCycleReasoningLevel, ready, sliderTargetGroup, sliderTargetModel]);
 
   const close = useCallback(() => {
     cancelHoverOpen();
@@ -665,6 +717,8 @@ export function AgentModelPicker({
       if (
         ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) &&
         menuRef.current &&
+        (menuRef.current.contains(document.activeElement) ||
+          document.activeElement === triggerRef.current) &&
         document.activeElement !== searchInputRef.current
       ) {
         event.preventDefault();
@@ -717,9 +771,9 @@ export function AgentModelPicker({
 
   const activeSliderLevel =
     displaySelection &&
-    activeGroup &&
+    sliderTargetGroup &&
     sliderTargetModel &&
-    displaySelection.channel_id === activeGroup.channel.id &&
+    displaySelection.channel_id === sliderTargetGroup.channel.id &&
     displaySelection.model_id === sliderTargetModel.id
       ? displaySelection.reasoning_level
       : null;
@@ -728,6 +782,16 @@ export function AgentModelPicker({
     popoverLayout.fixed && typeof document !== "undefined"
       ? (document.querySelector(".sp-modern") ?? document.body)
       : null;
+
+  // When the chat pane is too narrow for the full picker, both panes shrink
+  // proportionally to the available width (viewport-bound positioning).
+  const paneGap = compact ? 6 : 8;
+  const channelsPaneWidth = popoverLayout.paneWidth
+    ? Math.max(140, Math.round(((popoverLayout.paneWidth - paneGap) * (compact ? 168 : 196)) / (compact ? 426 : 496)))
+    : undefined;
+  const modelsPaneWidth = popoverLayout.paneWidth
+    ? popoverLayout.paneWidth - paneGap - (channelsPaneWidth ?? 0)
+    : undefined;
 
   const guestFreeCatalogEmpty =
     groups.length === 0 &&
@@ -764,7 +828,7 @@ export function AgentModelPicker({
       {channelsPaneOpen && (
       <div
         data-testid="model-picker-channels-pane"
-        style={{ height: `${paneHeight}px` }}
+        style={{ height: `${paneHeight}px`, width: channelsPaneWidth ? `${channelsPaneWidth}px` : undefined }}
         className={cn(
           "flex shrink-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
           compact ? "w-[168px]" : "w-[196px]"
@@ -864,7 +928,7 @@ export function AgentModelPicker({
             <div
               ref={modelsPaneRef}
               data-testid="model-picker-models-pane"
-              style={{ height: `${paneHeight}px` }}
+              style={{ height: `${paneHeight}px`, width: modelsPaneWidth ? `${modelsPaneWidth}px` : undefined }}
               className={cn(
                 "flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
                 compact ? "w-[252px]" : "w-[292px]"
@@ -1119,8 +1183,15 @@ export function AgentModelPicker({
         aria-expanded={open}
         onClick={handleToggleOpen}
         onMouseEnter={handleTriggerEnter}
-        onMouseLeave={cancelHoverOpen}
+        onMouseLeave={() => {
+          hoverArmedRef.current = false;
+          cancelHoverOpen();
+        }}
         onFocus={handleTriggerEnter}
+        onBlur={() => {
+          hoverArmedRef.current = false;
+          cancelHoverOpen();
+        }}
         className={cn(
           "flex h-[26px] max-w-full min-w-0 items-center gap-1 rounded-[6px] px-2 text-[12.5px] text-[#71717a] transition-colors hover:bg-[#f4f4f5] hover:text-[#18181b] cursor-pointer outline-none dark:text-[#a1a1aa] dark:hover:bg-[#27272a] dark:hover:text-white",
           open && "bg-[#f4f4f5] text-[#18181b] dark:bg-[#27272a] dark:text-white",
