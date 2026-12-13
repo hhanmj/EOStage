@@ -278,16 +278,19 @@ export function AgentModelPicker({
     const chatPaneRight = chatPane ? Math.round(chatPane.getBoundingClientRect().right) : vw;
     const safeLeft = Math.max(safeMargin, chatPaneLeft > 0 ? chatPaneLeft + 8 : safeMargin);
     const nominalWidth = channelsPaneOpen ? (compact ? 426 : 496) : compact ? 260 : 300;
-    const popoverWidth = Math.min(nominalWidth, Math.max(240, vw - safeMargin * 2));
+    const minPickerWidth = compact ? 260 : 300;
+    const popoverWidth = Math.min(nominalWidth, Math.max(minPickerWidth, vw - safeMargin * 2));
     const naturalLeft = rect.right - popoverWidth;
-    // Prefer staying inside the chat pane; when the pane is too narrow for the
-    // full picker, fall back to viewport-bound positioning and shrink the
-    // panes to the actual available space instead of overflowing the window.
-    const fitsInChat = chatPaneRight - safeLeft >= popoverWidth + 8;
-    const maxLeft = fitsInChat
+    // Prefer staying inside the chat pane. When the pane cannot hold even the
+    // minimum picker, position viewport-bound: shift left into the viewport
+    // instead of overflowing the right edge or squeezing panes below minimum.
+    const availableInChat = chatPaneRight - safeLeft;
+    const chatFitsMinimum = availableInChat >= minPickerWidth;
+    const maxLeft = chatFitsMinimum
       ? Math.max(safeLeft, Math.min(chatPaneRight - 8 - popoverWidth, vw - safeMargin - popoverWidth))
-      : Math.max(safeLeft, vw - safeMargin - popoverWidth);
-    const clampedLeft = Math.round(Math.min(maxLeft, Math.max(safeLeft, naturalLeft)));
+      : Math.max(safeMargin, vw - safeMargin - popoverWidth);
+    const lowerLeft = chatFitsMinimum ? safeLeft : safeMargin;
+    const clampedLeft = Math.round(Math.min(maxLeft, Math.max(lowerLeft, naturalLeft)));
     const clampedShift = Math.max(0, Math.round(clampedLeft - naturalLeft));
     const paneWidth = Math.max(240, Math.min(nominalWidth, vw - safeMargin - clampedLeft));
 
@@ -784,13 +787,16 @@ export function AgentModelPicker({
       : null;
 
   // When the chat pane is too narrow for the full picker, both panes shrink
-  // proportionally to the available width (viewport-bound positioning).
+  // proportionally to the available width (viewport-bound positioning). When
+  // the provider pane is collapsed, the model pane takes the full width.
   const paneGap = compact ? 6 : 8;
-  const channelsPaneWidth = popoverLayout.paneWidth
+  const channelsPaneWidth = channelsPaneOpen && popoverLayout.paneWidth
     ? Math.max(140, Math.round(((popoverLayout.paneWidth - paneGap) * (compact ? 168 : 196)) / (compact ? 426 : 496)))
     : undefined;
   const modelsPaneWidth = popoverLayout.paneWidth
-    ? popoverLayout.paneWidth - paneGap - (channelsPaneWidth ?? 0)
+    ? channelsPaneOpen
+      ? popoverLayout.paneWidth - paneGap - (channelsPaneWidth ?? 0)
+      : popoverLayout.paneWidth
     : undefined;
 
   const guestFreeCatalogEmpty =

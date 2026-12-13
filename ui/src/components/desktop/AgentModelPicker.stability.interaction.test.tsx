@@ -555,6 +555,16 @@ test("first visit to a persisted conversation publishes its stored choice, not a
     `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
+      if (
+        specifier === "react-leaflet" ||
+        specifier === "@/components/map/leafletBindings" ||
+        specifier.includes("leafletBindings")
+      ) {
+        return {
+          url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
+          shortCircuit: true,
+        };
+      }
       if (specifier === "leaflet") {
         return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
       }
@@ -702,6 +712,16 @@ test("a disabled remembered free model blocks send until the user switches", asy
     `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
+      if (
+        specifier === "react-leaflet" ||
+        specifier === "@/components/map/leafletBindings" ||
+        specifier.includes("leafletBindings")
+      ) {
+        return {
+          url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
+          shortCircuit: true,
+        };
+      }
       if (specifier === "leaflet") {
         return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
       }
@@ -942,12 +962,270 @@ test("a narrow right-side chat pane keeps the picker inside the viewport", async
   const left = parseInt(popover.style.left, 10);
   const channelsPane = view.getByTestId("model-picker-channels-pane");
   const modelsPane = view.getByTestId("model-picker-models-pane");
-  const panesWidth =
-    channelsPane.getBoundingClientRect().width + modelsPane.getBoundingClientRect().width +
-    (channelsPane.nextElementSibling ? 8 : 0);
+  // Assert the actual inline pane widths (jsdom measures zero rects).
+  const channelsWidth = parseInt(channelsPane.style.width, 10);
+  const modelsWidth = parseInt(modelsPane.style.width, 10);
+  const gap = channelsPane.nextElementSibling ? 8 : 0;
   assert.ok(left >= 640 + 8, `picker must stay right of the chat pane edge, got left=${left}`);
   assert.ok(
-    left + panesWidth <= 1024 - 12,
-    `picker must fit inside the viewport (left=${left}, width=${panesWidth})`,
+    left + channelsWidth + gap + modelsWidth <= 1024 - 12,
+    `picker must fit inside the viewport (left=${left}, channels=${channelsWidth}, models=${modelsWidth})`,
   );
+  assert.ok(channelsWidth >= 140 && modelsWidth >= 180, "both panes keep usable widths");
+});
+
+test("a pane narrower than the minimum picker shifts viewport-bound instead of overflowing", async () => {
+  mockPickerLayout(
+    { top: 600, bottom: 626, left: 940, right: 1000, width: 60, height: 26, x: 940, y: 600 },
+    { top: 0, bottom: 800, left: 800, right: 1024, width: 224, height: 800, x: 800, y: 0 },
+  );
+  const view = render(
+    <section className="chat">
+      <AgentModelPicker channels={[channelA, channelB]} sessionId="narrower-pane" ready={true} />
+    </section>,
+  );
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const popover = await waitFor(() => view.getByTestId("agent-model-picker-popover"));
+  const left = parseInt(popover.style.left, 10);
+  const channelsPane = view.getByTestId("model-picker-channels-pane");
+  const modelsPane = view.getByTestId("model-picker-models-pane");
+  const channelsWidth = parseInt(channelsPane.style.width, 10);
+  const modelsWidth = parseInt(modelsPane.style.width, 10);
+  const gap = channelsPane.nextElementSibling ? 8 : 0;
+  // The chat pane cannot hold the picker: position viewport-bound (shifted
+  // left into the viewport) with the full pane widths, never overflowing.
+  assert.ok(left < 800 + 8, `picker must shift viewport-bound, got left=${left}`);
+  assert.ok(left >= 12, `picker must stay inside the viewport, got left=${left}`);
+  assert.ok(
+    left + channelsWidth + gap + modelsWidth <= 1024 - 12,
+    `picker must fit inside the viewport (left=${left}, channels=${channelsWidth}, models=${modelsWidth})`,
+  );
+  assert.ok(modelsWidth >= 280, `the model pane keeps its full width, got ${modelsWidth}`);
+});
+
+test("collapsing the provider pane gives the model pane the full width", async () => {
+  mockPickerLayout(
+    { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
+    { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
+  );
+  const view = render(
+    <section className="chat">
+      <AgentModelPicker channels={[channelA, channelB]} sessionId="collapse-width" ready={true} />
+    </section>,
+  );
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  const channelsPane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
+  const modelsPane = view.getByTestId("model-picker-models-pane");
+  const splitChannels = parseInt(channelsPane.style.width, 10);
+  const splitModels = parseInt(modelsPane.style.width, 10);
+  assert.ok(splitChannels >= 140 && splitModels >= 180, "both panes keep usable widths while open");
+
+  // Collapse: the model pane must take the full available width, not the
+  // width left after subtracting the hidden provider pane.
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const collapsedModels = await waitFor(() =>
+    parseInt(view.getByTestId("model-picker-models-pane").style.width, 10),
+  );
+  assert.ok(
+    collapsedModels >= 280 && collapsedModels > splitModels,
+    `collapsing must give the model pane its full width (split=${splitModels}, collapsed=${collapsedModels})`,
+  );
+  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
+
+  // Expand again restores the split widths.
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const expandedModels = await waitFor(() =>
+    parseInt(view.getByTestId("model-picker-models-pane").style.width, 10),
+  );
+  assert.ok(expandedModels < collapsedModels, "expanding restores the split model pane width");
+  assert.ok(view.getByTestId("model-picker-channels-pane"));
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 regression: composer health must follow the CURRENT session across
+// transitions on the same mounted Workbench (no stale lock leaking).
+// ---------------------------------------------------------------------------
+
+async function mountWorkbenchBridge() {
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        specifier === "react-leaflet" ||
+        specifier === "@/components/map/leafletBindings" ||
+        specifier.includes("leafletBindings")
+      ) {
+        return {
+          url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
+          shortCircuit: true,
+        };
+      }
+      if (specifier === "leaflet") {
+        return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (
+        url.endsWith("/DesktopAgentWorkbench.tsx") ||
+        url.endsWith("/WorkbenchMap.tsx") ||
+        url.endsWith("/reactLeafletBoundaryStub.tsx") ||
+        url.endsWith("/leafletBoundaryStub.ts")
+      ) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), {
+            loader: url.endsWith(".ts") ? "ts" : "tsx",
+            format: "esm",
+            jsx: "automatic",
+          }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopAgentWorkbench } = await import("./DesktopAgentWorkbench");
+  hooks.deregister();
+
+  const contexts: Array<{ sid: string; text: string; ctx?: AgentSendContext }> = [];
+  let seq = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  const agent = {
+    channelsGet: async () => [channelA, channelB],
+    channelsModels: async () => ["a1", "b1"],
+    channelsProbeDraft: async () => ({ result: { ok: true, code: null, status: 200, model_count: 1 }, models: [] }),
+    channelsSave: async () => [channelA, channelB],
+    sessionsList: async () => [
+      { session_id: "sess-stale", title: "stale", created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z", run_ids: [] },
+      { session_id: "sess-default", title: "default", created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z", run_ids: [] },
+      { session_id: "sess-valid", title: "valid", created_at: "2026-11-19T00:00:00Z", updated_at: "2026-11-19T00:00:00Z", run_ids: [] },
+    ],
+    sessionsCreate: async () => ({
+      session_id: `sess-new-${++seq}`,
+      title: "hi",
+      created_at: "2026-11-19T01:00:00Z",
+      updated_at: "2026-11-19T01:00:00Z",
+      run_ids: [],
+    }),
+    sessionsSend: async (sid: string, text: string, ctx?: AgentSendContext) => {
+      contexts.push({ sid, text, ctx });
+      return { run_id: `run-${++seq}`, queued: false };
+    },
+    send: async (sid: string, text: string, ctx?: AgentSendContext) => {
+      contexts.push({ sid, text, ctx });
+      return `run-${++seq}`;
+    },
+    streamPoll: async () => ({ events: [], cursor: 0 }),
+    runsList: async () => [],
+    sessionWork: async () => [],
+    permissionModeGet: async () => ({
+      effective: "confirm_changes",
+      session_override: null,
+      global_default: "confirm_changes",
+    }),
+  } as unknown as DesktopAgentBridge;
+  registerTestDesktopShellBridge({ ...base, agent });
+  return {
+    contexts,
+    renderSession: (sessionId: string | null) =>
+      render(
+        <I18nProvider>
+          <DesktopAgentWorkbench openSessionId={sessionId} />
+        </I18nProvider>,
+      ),
+    rerenderSession: (view: ReturnType<typeof render>, sessionId: string | null) =>
+      view.rerender(
+        <I18nProvider>
+          <DesktopAgentWorkbench openSessionId={sessionId} />
+        </I18nProvider>,
+      ),
+  };
+}
+
+test("a stale session's send lock never leaks into a healthy default conversation", async () => {
+  saveSessionModelSelection("sess-stale", { channel_id: "gone", model_id: "gone-model", reasoning_level: null });
+  const harness = await mountWorkbenchBridge();
+  try {
+    const view = harness.renderSession("sess-stale");
+    await waitFor(() => assert.ok(view.getByTestId("agent-model-picker-trigger")));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gone-model"),
+    );
+    assert.ok(view.getByTestId("composer-model-stale-hint"), "the stale session warns");
+    assert.equal(
+      (view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled,
+      true,
+      "the stale session cannot send",
+    );
+
+    // Same mounted Workbench: switch to a healthy conversation with no stored
+    // selection — its backend default must send normally.
+    harness.rerenderSession(view, "sess-default");
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1"),
+    );
+    await waitFor(() =>
+      assert.equal(
+        view.queryByTestId("composer-model-stale-hint"),
+        null,
+        "the healthy conversation must not inherit the stale session's send lock",
+      ),
+    );
+    const input = view.getByRole("textbox", { name: "科学需求输入框" });
+    fireEvent.change(input, { target: { value: "healthy default conversation" } });
+    await waitFor(() =>
+      assert.equal(
+        (view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled,
+        false,
+        "the healthy conversation can send",
+      ),
+    );
+    fireEvent.click(view.getByRole("button", { name: "发送" }));
+    await waitFor(() => assert.equal(harness.contexts.length, 1));
+    assert.equal(harness.contexts[0].ctx?.model, undefined, "the default conversation sends the backend default");
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("switching from a valid conversation to a stale one updates composer health immediately", async () => {
+  saveSessionModelSelection("sess-stale", { channel_id: "gone", model_id: "gone-model", reasoning_level: null });
+  saveSessionModelSelection("sess-valid", { channel_id: "chan-a", model_id: "a1", reasoning_level: null });
+  const harness = await mountWorkbenchBridge();
+  try {
+    const view = harness.renderSession("sess-valid");
+    await waitFor(() => assert.ok(view.getByTestId("agent-model-picker-trigger")));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1"),
+    );
+    await waitFor(() =>
+      assert.equal(
+        view.queryByTestId("composer-model-stale-hint"),
+        null,
+        "the valid session does not warn once channels settle",
+      ),
+    );
+
+    harness.rerenderSession(view, "sess-stale");
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gone-model"),
+    );
+    assert.ok(
+      await waitFor(() => view.getByTestId("composer-model-stale-hint")),
+      "the stale session must warn immediately on the same mounted Workbench",
+    );
+    assert.equal(
+      (view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled,
+      true,
+    );
+    const input = view.getByRole("textbox", { name: "科学需求输入框" });
+    fireEvent.change(input, { target: { value: "must not send" } });
+    fireEvent.click(view.getByRole("button", { name: "发送" }));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(harness.contexts.length, 0, "the stale session never sends");
+  } finally {
+    clearTestDesktopShellBridge();
+  }
 });

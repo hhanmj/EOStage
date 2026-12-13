@@ -2503,6 +2503,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
     setInputTextState(rememberedDraft);
     const sessionKey = activeSessionId || "__global__";
     modelSelectionRef.current = readSessionModelSelection(activeSessionId);
+    // The ref now holds the CURRENT session's initialized selection; recompute
+    // composer health immediately so a stale previous session cannot leak a
+    // send lock into a healthy default/no-entry conversation (and vice versa).
+    setModelSelectionVersion((v) => v + 1);
   }, [activeSessionId]);
 
   // 10. 滚动跟随与跳至最新 (基线 4b-2)
