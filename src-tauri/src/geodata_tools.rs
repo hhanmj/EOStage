@@ -137,10 +137,12 @@ pub(crate) fn discover_native_gis_engine_with(
     if discovered.is_discovered() {
         return discovered;
     }
-    let user_grids = (!inputs.is_legacy_path(&inputs.user_root))
+    let user_grids = (!inputs.user_root_aliases_legacy())
         .then(|| inputs.user_root.join("runtime/vertical-grids"));
     for cand in non_legacy_dev_gis_candidates(inputs) {
-        if cand.join("manifest.json").is_file() {
+        if cand.join("manifest.json").is_file()
+            && insar_gis::validate_gis_runtime_dir(&cand).is_ok()
+        {
             let sibling_grids = cand
                 .parent()
                 .map(|p| p.join("vertical-grids"))
@@ -183,7 +185,9 @@ pub(crate) fn discover_native_gis_engine_for_coordinate_with(
         return discovered;
     }
     for candidate in non_legacy_dev_gis_candidates(inputs) {
-        if candidate.join("manifest.json").is_file() {
+        if candidate.join("manifest.json").is_file()
+            && insar_gis::validate_gis_runtime_dir(&candidate).is_ok()
+        {
             if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
                 return engine;
             }

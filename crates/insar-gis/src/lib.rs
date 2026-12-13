@@ -62,8 +62,8 @@ pub use runtime::{
 };
 pub use runtime_roots::{
     has_any_runtime_component, resolve_lossless, runtime_id_matches_host, validate_gis_runtime_dir,
-    validate_legacy_runtime_root, RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS,
-    LEGACY_HOME_RUNTIME_BRANDS,
+    validate_legacy_runtime_root, validate_vertical_grid_dir, validate_vertical_grid_model,
+    RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS, LEGACY_HOME_RUNTIME_BRANDS,
 };
 pub use vector::import_vector;
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
@@ -2222,11 +2222,57 @@ mod tests {
 
     #[test]
     fn product_discovery_supports_user_root_fallback_and_cross_dir_vertical_grids() {
+        use sha2::{Digest, Sha256};
+
         let root = std::env::temp_dir().join(format!(
             "insar-studio-cross-dir-discovery-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
+
+        let write_valid_gis = |product: &std::path::Path| {
+            let gis = product.join("runtime/gis");
+            fs::create_dir_all(gis.join("bin")).unwrap();
+            fs::create_dir_all(gis.join("share/proj")).unwrap();
+            fs::create_dir_all(gis.join("share/gdal")).unwrap();
+            let gdal = b"TEST_GDAL_LIB";
+            let proj = b"TEST_PROJ_LIB";
+            let proj_db = b"SQLite format 3\0PROJ_DB";
+            let pcs = b"PCS_CSV";
+            fs::write(gis.join("bin/libgdal.bin"), gdal).unwrap();
+            fs::write(gis.join("bin/libproj.bin"), proj).unwrap();
+            fs::write(gis.join("share/proj/proj.db"), proj_db).unwrap();
+            fs::write(gis.join("share/gdal/pcs.csv"), pcs).unwrap();
+            let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+            let runtime_id = format!(
+                "insar-gis-runtime-1.0.0-{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            fs::write(
+                gis.join("manifest.json"),
+                serde_json::to_vec(&json!({
+                    "schema_version": 1,
+                    "runtime_id": runtime_id,
+                    "gdal_version": "3.10.0",
+                    "proj_version": "9.5.0",
+                    "gdal_library": "bin/libgdal.bin",
+                    "proj_library": "bin/libproj.bin",
+                    "gdal_data_dir": "share/gdal",
+                    "proj_data_dir": "share/proj",
+                    "drivers": ["GTiff", "ENVI"],
+                    "proj_network": "disabled",
+                    "files": [
+                        { "relative_path": "bin/libgdal.bin", "bytes": gdal.len(), "sha256": sha(gdal) },
+                        { "relative_path": "bin/libproj.bin", "bytes": proj.len(), "sha256": sha(proj) },
+                        { "relative_path": "share/proj/proj.db", "bytes": proj_db.len(), "sha256": sha(proj_db) },
+                        { "relative_path": "share/gdal/pcs.csv", "bytes": pcs.len(), "sha256": sha(pcs) }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
 
         let exe_dir = root.join("readonly_app");
         let exe_path = exe_dir.join("EOStage.exe");
@@ -2234,8 +2280,7 @@ mod tests {
         let env_root = root.join("env_override");
         fs::create_dir_all(&exe_dir).unwrap();
         fs::write(&exe_path, b"").unwrap();
-        fs::create_dir_all(user_root.join("runtime/gis")).unwrap();
-        fs::write(user_root.join("runtime/gis/manifest.json"), b"{}").unwrap();
+        write_valid_gis(&user_root);
         fs::create_dir_all(user_root.join("runtime/vertical-grids")).unwrap();
         fs::write(
             user_root.join("runtime/vertical-grids/manifest.json"),
@@ -2254,8 +2299,7 @@ mod tests {
         assert_eq!(grid_1, user_root.join("runtime/vertical-grids"));
 
         // 2. Exe dir has runtime/gis ONLY, user_root has vertical-grids ONLY -> resolves cross-directory!
-        fs::create_dir_all(exe_dir.join("runtime/gis")).unwrap();
-        fs::write(exe_dir.join("runtime/gis/manifest.json"), b"{}").unwrap();
+        write_valid_gis(&exe_dir);
         let (gis_2, grid_2) = super::discovered_product_roots_with_candidates(
             None,
             Some(&exe_path),
@@ -2266,8 +2310,7 @@ mod tests {
         assert_eq!(grid_2, user_root.join("runtime/vertical-grids"));
 
         // 3. INSAR_GIS_RUNTIME_ROOT override preserves highest priority when present
-        fs::create_dir_all(env_root.join("runtime/gis")).unwrap();
-        fs::write(env_root.join("runtime/gis/manifest.json"), b"{}").unwrap();
+        write_valid_gis(&env_root);
         fs::create_dir_all(env_root.join("runtime/vertical-grids")).unwrap();
         fs::write(env_root.join("runtime/vertical-grids/manifest.json"), b"[]").unwrap();
         let (gis_3, grid_3) = super::discovered_product_roots_with_candidates(

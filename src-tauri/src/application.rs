@@ -6217,41 +6217,45 @@ fn is_macos_app_bundle_readonly_dir(dir: &std::path::Path) -> bool {
 }
 
 pub fn discover_runtime_root() -> std::path::PathBuf {
-    discover_runtime_root_with(&insar_gis::RuntimeRootInputs::from_process())
+    let inputs = insar_gis::RuntimeRootInputs::from_process();
+    discover_runtime_root_opt_with(&inputs).unwrap_or_else(|| inputs.user_root.clone())
 }
 
-pub(crate) fn discover_runtime_root_with(
+pub(crate) fn discover_runtime_root_opt_with(
     inputs: &insar_gis::RuntimeRootInputs,
-) -> std::path::PathBuf {
+) -> Option<std::path::PathBuf> {
     if let Some(env_root) = inputs.env_product_root() {
-        return env_root;
+        return Some(env_root);
     }
 
     for anchor in inputs.non_legacy_ancestors(7, true) {
         if insar_gis::has_any_runtime_component(&anchor) {
-            return anchor;
+            return Some(anchor);
         }
     }
 
-    if !inputs.is_legacy_path(&inputs.user_root)
-        && insar_gis::has_any_runtime_component(&inputs.user_root)
+    if !inputs.user_root_aliases_legacy() && insar_gis::has_any_runtime_component(&inputs.user_root)
     {
-        return inputs.user_root.clone();
+        return Some(inputs.user_root.clone());
     }
 
-    if let Some(legacy_root) = inputs.readonly_legacy_root() {
-        return legacy_root;
-    }
-
-    // Preserve workspace/dev root discovery for tests & local _hub_dist even when
-    // runtime components are not built locally yet.
+    // Preserve workspace/dev root precedence ahead of legacy fallback so a dev
+    // checkout with packaging/component_manifest.v3.json keeps its anchor.
     for anchor in inputs.non_legacy_ancestors(5, false) {
         if anchor
             .join("packaging/component_manifest.v3.json")
             .is_file()
         {
-            return anchor;
+            return Some(anchor);
         }
+    }
+
+    if let Some(legacy_root) = inputs.readonly_legacy_root() {
+        return Some(legacy_root);
+    }
+
+    if inputs.user_root_aliases_legacy() {
+        return None;
     }
 
     if let Some(dir) = inputs.executable.as_deref().and_then(Path::parent) {
@@ -6259,11 +6263,11 @@ pub(crate) fn discover_runtime_root_with(
             && !is_macos_app_bundle_readonly_dir(dir)
             && is_directory_writable(dir)
         {
-            return dir.to_path_buf();
+            return Some(dir.to_path_buf());
         }
     }
 
-    inputs.user_root.clone()
+    Some(inputs.user_root.clone())
 }
 
 pub fn discover_writable_runtime_root() -> Result<std::path::PathBuf, String> {
@@ -6332,14 +6336,28 @@ pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
 pub(crate) fn inspect_runtime_components_with(
     inputs: &insar_gis::RuntimeRootInputs,
 ) -> Result<RuntimeComponentsReport, String> {
-    let root = discover_runtime_root_with(inputs);
+    let Some(root) = discover_runtime_root_opt_with(inputs) else {
+        // Current/legacy alias with no separate non-legacy anchor: fail closed
+        // identically to GIS engine discovery (all optional components missing).
+        let empty = std::env::temp_dir().join(format!(
+            ".eostage-aliased-runtime-disabled-{}",
+            std::process::id()
+        ));
+        return inspect_runtime_components_at(&empty);
+    };
     let mut report = inspect_runtime_components_at(&root)?;
-    if !inputs.is_legacy_path(&root)
-        && !inputs.is_legacy_path(&inputs.user_root)
-        && inputs.user_root != root
-    {
-        if let Ok(user_report) = inspect_runtime_components_at(&inputs.user_root) {
-            merge_runtime_component_reports(&mut report, &user_report);
+    if !inputs.is_legacy_path(&root) {
+        let secondary = if !insar_gis::has_any_runtime_component(&root) {
+            inputs.readonly_component_root()
+        } else if !inputs.user_root_aliases_legacy() {
+            Some(inputs.user_root.clone())
+        } else {
+            None
+        };
+        if let Some(sec_root) = secondary.filter(|p| *p != root) {
+            if let Ok(sec_report) = inspect_runtime_components_at(&sec_root) {
+                merge_runtime_component_reports(&mut report, &sec_report);
+            }
         }
     }
     Ok(report)
@@ -6490,49 +6508,45 @@ pub fn inspect_runtime_components_at(
     } else {
         root.join("runtime/vertical-grids")
     };
-    let vg_registry = insar_gis::VerticalGridRegistry::load(&vg_root).ok();
+    let gis_vg_root = root.join("runtime/gis/vertical-grids");
+    let grid_owner_dir = |file: &std::path::Path| -> &std::path::Path {
+        if file.starts_with(&gis_vg_root) {
+            &gis_vg_root
+        } else {
+            &vg_root
+        }
+    };
 
     let egm96_candidates = [
         vg_root.join("egm96/us_nga_egm96_15.tif"),
         vg_root.join("EGM96.tif"),
-        root.join("runtime/gis/vertical-grids/egm96/us_nga_egm96_15.tif"),
-        root.join("runtime/gis/vertical-grids/EGM96.tif"),
+        gis_vg_root.join("egm96/us_nga_egm96_15.tif"),
+        gis_vg_root.join("EGM96.tif"),
     ];
     if let Some(f) = egm96_candidates.iter().find(|p| p.is_file()) {
         let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-        let manifest_check = vg_registry
-            .as_ref()
-            .filter(|r| r.entries().any(|e| e.model.eq_ignore_ascii_case("EGM96")))
-            .map(|r| r.readiness("EGM96"));
         let is_valid_tif = is_tiff_header(f);
-        let (status, verified, detail) = match manifest_check {
-            Some(insar_gis::VerticalGridReadiness::Ready) if is_valid_tif => (
-                "ready".to_string(),
-                true,
-                format!(
-                    "全球高程基准网格 (15' 栅格, {:.2} MB, SHA-256 已验证)",
-                    size as f64 / 1_048_576.0
+        let (status, verified, detail) =
+            match insar_gis::validate_vertical_grid_model(grid_owner_dir(f), "EGM96") {
+                Ok(()) if is_valid_tif => (
+                    "ready".to_string(),
+                    true,
+                    format!(
+                        "全球高程基准网格 (15' 栅格, {:.2} MB, SHA-256 已验证)",
+                        size as f64 / 1_048_576.0
+                    ),
                 ),
-            ),
-            Some(insar_gis::VerticalGridReadiness::IdentityMismatch) => (
-                "partial".to_string(),
-                false,
-                "EGM96 栅格文件字节数或 SHA-256 与 manifest.json 不匹配".to_string(),
-            ),
-            _ if is_valid_tif && size > 0 => (
-                "ready".to_string(),
-                true,
-                format!(
-                    "全球高程基准网格 (15' 栅格, {:.2} MB)",
-                    size as f64 / 1_048_576.0
+                Ok(()) => (
+                    "partial".to_string(),
+                    false,
+                    "EGM96 栅格文件头无效或文件为空".to_string(),
                 ),
-            ),
-            _ => (
-                "partial".to_string(),
-                false,
-                "EGM96 栅格文件头无效或文件为空".to_string(),
-            ),
-        };
+                Err(reason) => (
+                    "partial".to_string(),
+                    false,
+                    format!("EGM96 清单或完整性校验未通过: {reason}"),
+                ),
+            };
         components.push(RuntimeComponentItem {
             id: "vertical-grid-egm96".to_string(),
             name: "EGM96 大地水准面高程基准数据".to_string(),
@@ -6565,41 +6579,33 @@ pub fn inspect_runtime_components_at(
     let egm2008_candidates = [
         vg_root.join("egm2008/us_nga_egm08_25.tif"),
         vg_root.join("EGM2008.tif"),
-        root.join("runtime/gis/vertical-grids/egm2008/us_nga_egm08_25.tif"),
-        root.join("runtime/gis/vertical-grids/EGM2008.tif"),
+        gis_vg_root.join("egm2008/us_nga_egm08_25.tif"),
+        gis_vg_root.join("EGM2008.tif"),
     ];
     if let Some(f) = egm2008_candidates.iter().find(|p| p.is_file()) {
         let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-        let manifest_check = vg_registry
-            .as_ref()
-            .filter(|r| r.entries().any(|e| e.model.eq_ignore_ascii_case("EGM2008")))
-            .map(|r| r.readiness("EGM2008"));
         let is_valid_tif = is_tiff_header(f);
-        let (status, verified, detail) = match manifest_check {
-            Some(insar_gis::VerticalGridReadiness::Ready) if is_valid_tif => (
-                "ready".to_string(),
-                true,
-                format!(
-                    "高精度大地水准面 ({:.1} MB, SHA-256 已验证)",
-                    size as f64 / 1_048_576.0
+        let (status, verified, detail) =
+            match insar_gis::validate_vertical_grid_model(grid_owner_dir(f), "EGM2008") {
+                Ok(()) if is_valid_tif => (
+                    "ready".to_string(),
+                    true,
+                    format!(
+                        "高精度大地水准面 ({:.1} MB, SHA-256 已验证)",
+                        size as f64 / 1_048_576.0
+                    ),
                 ),
-            ),
-            Some(insar_gis::VerticalGridReadiness::IdentityMismatch) => (
-                "partial".to_string(),
-                false,
-                "EGM2008 栅格文件字节数或 SHA-256 与 manifest.json 不匹配".to_string(),
-            ),
-            _ if is_valid_tif && size > 0 => (
-                "ready".to_string(),
-                true,
-                format!("高精度大地水准面 ({:.1} MB)", size as f64 / 1_048_576.0),
-            ),
-            _ => (
-                "partial".to_string(),
-                false,
-                "EGM2008 栅格文件头无效或文件为空".to_string(),
-            ),
-        };
+                Ok(()) => (
+                    "partial".to_string(),
+                    false,
+                    "EGM2008 栅格文件头无效或文件为空".to_string(),
+                ),
+                Err(reason) => (
+                    "partial".to_string(),
+                    false,
+                    format!("EGM2008 清单或完整性校验未通过: {reason}"),
+                ),
+            };
         components.push(RuntimeComponentItem {
             id: "vertical-grid-egm2008".to_string(),
             name: "EGM2008 2.5分高精度全球大地水准面".to_string(),
@@ -9558,11 +9564,13 @@ pub(crate) fn install_runtime_component_with(
     install_runtime_component_at(&root, request)
 }
 
-pub fn install_runtime_component_at(
+pub(crate) fn install_runtime_component_at(
     root: &std::path::Path,
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
     use sha2::{Digest, Sha256};
+
+    insar_gis::RuntimeRootInputs::from_process().ensure_writable_target_not_legacy(root)?;
 
     let component_id = request.component_id.trim();
     if !matches!(
@@ -10510,10 +10518,11 @@ fn uninstall_vertical_grid_at_dir(
     Ok((files_removed, bytes_freed))
 }
 
-pub fn uninstall_runtime_component_at(
+pub(crate) fn uninstall_runtime_component_at(
     root: &std::path::Path,
     component_id: &str,
 ) -> Result<RuntimeComponentUninstallResult, String> {
+    insar_gis::RuntimeRootInputs::from_process().ensure_writable_target_not_legacy(root)?;
     let component_id = component_id.trim();
     if !matches!(
         component_id,
@@ -10641,25 +10650,24 @@ pub(crate) fn uninstall_runtime_component_with(
     }
 
     let writable_user = inputs.writable_user_root()?;
-    let discovered = discover_runtime_root_with(inputs);
-    let mut preserved_in_legacy = false;
+    let discovered = discover_runtime_root_opt_with(inputs);
+    let preserved_in_any_legacy = inputs.validated_legacy_roots().iter().any(|legacy| {
+        inspect_runtime_components_at(legacy).ok().is_some_and(|r| {
+            r.components
+                .iter()
+                .any(|c| c.id == component_id && c.status != "missing")
+        })
+    });
     let mut mutable_roots: Vec<(std::path::PathBuf, std::path::PathBuf)> =
         vec![(writable_user.clone(), writable_user)];
 
-    if inputs.is_legacy_path(&discovered) {
-        let has_in_legacy = inspect_runtime_components_at(&discovered)
-            .ok()
-            .is_some_and(|r| {
-                r.components
-                    .iter()
-                    .any(|c| c.id == component_id && c.status != "missing")
-            });
-        if has_in_legacy {
-            preserved_in_legacy = true;
-        }
-    } else if let Some(canon) = insar_gis::resolve_lossless(&discovered) {
-        if !mutable_roots.iter().any(|(c, _)| *c == canon) {
-            mutable_roots.push((canon, discovered));
+    if let Some(discovered) = discovered {
+        if !inputs.is_legacy_path(&discovered) {
+            if let Some(canon) = insar_gis::resolve_lossless(&discovered) {
+                if !mutable_roots.iter().any(|(c, _)| *c == canon) {
+                    mutable_roots.push((canon, discovered));
+                }
+            }
         }
     }
 
@@ -10693,32 +10701,35 @@ pub(crate) fn uninstall_runtime_component_with(
         return Err(errors.join("；"));
     }
 
-    let final_root = discover_runtime_root_with(inputs);
+    let final_root = discover_runtime_root_opt_with(inputs);
     let final_report = inspect_runtime_components_with(inputs)?;
-    if final_report
+    let still_present = final_report
         .components
         .iter()
-        .any(|c| c.id == component_id && c.status != "missing")
+        .any(|c| c.id == component_id && c.status != "missing");
+    if preserved_in_any_legacy
+        || (still_present
+            && final_root
+                .as_deref()
+                .is_some_and(|r| inputs.is_legacy_path(r)))
     {
-        if preserved_in_legacy || inputs.is_legacy_path(&final_root) {
-            return Ok(RuntimeComponentUninstallResult {
-                ok: true,
-                component_id: component_id.to_string(),
-                bytes_freed: total_bytes,
-                files_removed: total_files,
-                status: "preserved-readonly".to_string(),
-                detail: if total_files > 0 {
-                    format!(
-                        "已清理当前目录 {total_files} 个文件（释放 {:.2} MB），旧版本只读目录中的组件已原样保留",
-                        total_bytes as f64 / 1_048_576.0
-                    )
-                } else {
-                    format!(
-                        "组件 {component_id} 仅存在于旧版本只读目录，按兼容策略原样保留，未执行删除"
-                    )
-                },
-            });
-        }
+        return Ok(RuntimeComponentUninstallResult {
+            ok: true,
+            component_id: component_id.to_string(),
+            bytes_freed: total_bytes,
+            files_removed: total_files,
+            status: "preserved-readonly".to_string(),
+            detail: if total_files > 0 {
+                format!(
+                    "已清理当前目录 {total_files} 个文件（释放 {:.2} MB），旧版本只读目录中的组件已原样保留",
+                    total_bytes as f64 / 1_048_576.0
+                )
+            } else {
+                format!("组件 {component_id} 位于旧版本只读目录，按兼容策略原样保留，未执行删除")
+            },
+        });
+    }
+    if still_present {
         if readonly_blocked {
             return Err(format!(
                 "RUNTIME_COMPONENT_READONLY_BUNDLE: 组件 {component_id} 位于只读应用目录内，无法卸载"
@@ -14153,7 +14164,31 @@ mod extension_hub_and_component_install_tests {
 
         let root = temp_test_root("loopback-release-install");
 
-        // Build a valid minimal EGM96 ZIP in memory
+        // Build a valid minimal EGM96 ZIP with matching manifest.json in memory
+        let tif_bytes = [b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 2, 3, 4];
+        let tif_sha = format!("{:x}", Sha256::digest(tif_bytes));
+        let manifest_json = serde_json::to_vec(&serde_json::json!([{
+            "grid_id": "us_nga_egm96_15",
+            "model": "EGM96",
+            "vertical_crs": "EPSG:5773",
+            "target_vertical_crs": "EPSG:5773",
+            "source_horizontal_crs": "EPSG:4326",
+            "source_vertical_crs": "EPSG:4979",
+            "target_horizontal_crs": "EPSG:4326",
+            "direction": "bidirectional",
+            "filename": "egm96/us_nga_egm96_15.tif",
+            "version": "1.0.0",
+            "source": "test-fixture",
+            "sha256": tif_sha,
+            "expected_bytes": tif_bytes.len() as u64,
+            "coverage": "global",
+            "resolution": "15m",
+            "license": "Public Domain",
+            "bundled": true,
+            "production_admitted": true,
+            "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+        }]))
+        .unwrap();
         let mut valid_zip_bytes = Vec::new();
         {
             let cursor = std::io::Cursor::new(&mut valid_zip_bytes);
@@ -14161,8 +14196,9 @@ mod extension_hub_and_component_install_tests {
             let opt = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             z.start_file("egm96/us_nga_egm96_15.tif", opt).unwrap();
-            z.write_all(&[b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 2, 3, 4])
-                .unwrap();
+            z.write_all(&tif_bytes).unwrap();
+            z.start_file("manifest.json", opt).unwrap();
+            z.write_all(&manifest_json).unwrap();
             z.finish().unwrap();
         }
         let valid_sha = format!("{:x}", Sha256::digest(&valid_zip_bytes));
@@ -14670,20 +14706,9 @@ mod extension_hub_and_component_install_tests {
             .unwrap();
         assert_eq!(egm96_before.status, "missing");
 
-        // Create a valid minimal TIFF inside a zip archive
+        // Create a valid minimal TIFF + matching manifest.json inside a zip archive
         let zip_path = root.join("egm96-valid.zip");
-        {
-            let file = std::fs::File::create(&zip_path).unwrap();
-            let mut zip = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            zip.start_file("egm96/us_nga_egm96_15.tif", options)
-                .unwrap();
-            // Valid little-endian TIFF header + payload
-            zip.write_all(&[b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 2, 3, 4])
-                .unwrap();
-            zip.finish().unwrap();
-        }
+        build_minimal_egm96_zip(&zip_path, &[b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 2, 3, 4]);
         let zip_bytes = std::fs::read(&zip_path).unwrap();
         let mut hasher = Sha256::new();
         hasher.update(&zip_bytes);
@@ -14896,30 +14921,58 @@ mod extension_hub_and_component_install_tests {
             "{core_err}"
         );
 
-        // Seed both EGM96 and EGM2008 grids with valid TIFF headers + merged manifest.json
+        // Seed both EGM96 and EGM2008 grids with valid TIFF headers + full merged manifest.json
         let vg_dir = root.join("runtime/vertical-grids");
         std::fs::create_dir_all(vg_dir.join("egm96")).unwrap();
         std::fs::create_dir_all(vg_dir.join("egm2008")).unwrap();
-        std::fs::write(
-            vg_dir.join("egm96/us_nga_egm96_15.tif"),
-            b"II\x2a\x00EGM96_PAYLOAD",
-        )
-        .unwrap();
-        std::fs::write(
-            vg_dir.join("egm2008/us_nga_egm08_25.tif"),
-            b"II\x2a\x00EGM2008_PAYLOAD",
-        )
-        .unwrap();
+        let egm96_bytes = b"II\x2a\x00EGM96_PAYLOAD";
+        let egm2008_bytes = b"II\x2a\x00EGM2008_PAYLOAD";
+        std::fs::write(vg_dir.join("egm96/us_nga_egm96_15.tif"), egm96_bytes).unwrap();
+        std::fs::write(vg_dir.join("egm2008/us_nga_egm08_25.tif"), egm2008_bytes).unwrap();
+        let sha96 = format!("{:x}", Sha256::digest(egm96_bytes));
+        let sha2008 = format!("{:x}", Sha256::digest(egm2008_bytes));
         let manifest_entries = serde_json::json!([
             {
                 "grid_id": "egm96-global",
                 "model": "EGM96",
-                "filename": "egm96/us_nga_egm96_15.tif"
+                "vertical_crs": "EPSG:5773",
+                "target_vertical_crs": "EPSG:5773",
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": "egm96/us_nga_egm96_15.tif",
+                "version": "1.0.0",
+                "source": "test-fixture",
+                "sha256": sha96,
+                "expected_bytes": egm96_bytes.len() as u64,
+                "coverage": "global",
+                "resolution": "15m",
+                "license": "Public Domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
             },
             {
                 "grid_id": "egm2008-global",
                 "model": "EGM2008",
-                "filename": "egm2008/us_nga_egm08_25.tif"
+                "vertical_crs": "EPSG:3855",
+                "target_vertical_crs": "EPSG:3855",
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": "egm2008/us_nga_egm08_25.tif",
+                "version": "1.0.0",
+                "source": "test-fixture",
+                "sha256": sha2008,
+                "expected_bytes": egm2008_bytes.len() as u64,
+                "coverage": "global",
+                "resolution": "2.5m",
+                "license": "Public Domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM2008"]
             }
         ]);
         std::fs::write(
@@ -16811,7 +16864,10 @@ mod extension_hub_and_component_install_tests {
             legacy_roots: vec![legacy_root.clone()],
         };
 
-        assert_eq!(discover_runtime_root_with(&inputs), legacy_root);
+        assert_eq!(
+            discover_runtime_root_opt_with(&inputs),
+            Some(legacy_root.clone())
+        );
         let report = inspect_runtime_components_with(&inputs).expect("inspect legacy");
         let gis_item = report
             .components
@@ -16889,7 +16945,10 @@ mod extension_hub_and_component_install_tests {
             legacy_roots: vec![legacy_root.clone()],
         };
 
-        assert_eq!(discover_runtime_root_with(&inputs), user_root);
+        assert_eq!(
+            discover_runtime_root_opt_with(&inputs),
+            Some(user_root.clone())
+        );
         let report = inspect_runtime_components_with(&inputs).unwrap();
         let gis_item = report
             .components
@@ -16998,7 +17057,10 @@ mod extension_hub_and_component_install_tests {
                 .unwrap(),
             legacy_tif_before
         );
-        assert_eq!(discover_runtime_root_with(&inputs), user_root);
+        assert_eq!(
+            discover_runtime_root_opt_with(&inputs),
+            Some(user_root.clone())
+        );
 
         // 6. Uninstalling EGM96 deletes ONLY current user root's copy; fallback exposes legacy as preserved-readonly
         let after_uninstall =
@@ -17135,6 +17197,165 @@ mod extension_hub_and_component_install_tests {
         assert!(!out_when_suppressed.exists());
 
         state.service.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tampered_current_gis_and_corrupt_grid_manifest_align_inspect_engine_and_geodata() {
+        let base = temp_test_root("nm1-nm3-align");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        write_host_valid_legacy_runtime_fixture(&user_root);
+        write_host_valid_legacy_runtime_fixture(&legacy_root);
+
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+
+        // NM1: tamper current root GDAL payload (same size) -> inspect partial, engine & geodata unavailable
+        let mut tampered = b"LEGACY_GDAL_DYLIB_FIXTURE_BYTES".to_vec();
+        tampered[0] = b'X';
+        std::fs::write(user_root.join("runtime/gis/bin/libgdal.bin"), &tampered).unwrap();
+
+        let report = inspect_runtime_components_with(&inputs).unwrap();
+        let gis_item = report
+            .components
+            .iter()
+            .find(|c| c.id == "native-gis-runtime")
+            .unwrap();
+        assert_eq!(gis_item.status, "partial");
+        assert!(!gis_item.verified);
+        let engine = LazyNativeGisEngine::discover_product_with(&inputs);
+        assert!(!engine.is_discovered());
+        assert!(!crate::geodata_tools::discover_native_gis_engine_with(&inputs).is_discovered());
+
+        // NM3: corrupt vertical-grids/manifest.json must NEVER downgrade to TIFF-header ready
+        std::fs::write(
+            user_root.join("runtime/vertical-grids/manifest.json"),
+            b"{not valid json",
+        )
+        .unwrap();
+        let bad_grid_report = inspect_runtime_components_at(&user_root).unwrap();
+        let egm96_item = bad_grid_report
+            .components
+            .iter()
+            .find(|c| c.id == "vertical-grid-egm96")
+            .unwrap();
+        assert_eq!(
+            egm96_item.status, "partial",
+            "detail: {}",
+            egm96_item.detail
+        );
+        assert!(!egm96_item.verified);
+
+        // Missing manifest.json with bare .tif on disk must ALSO never report ready
+        std::fs::remove_file(user_root.join("runtime/vertical-grids/manifest.json")).unwrap();
+        let no_manifest_report = inspect_runtime_components_at(&user_root).unwrap();
+        let egm96_nom = no_manifest_report
+            .components
+            .iter()
+            .find(|c| c.id == "vertical-grid-egm96")
+            .unwrap();
+        assert_eq!(egm96_nom.status, "partial");
+        assert!(!egm96_nom.verified);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_legacy_uninstall_alias_fail_closed_and_dev_packaging_precedence() {
+        let base = temp_test_root("nm4-nm5-m3");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_1 = base.join("home/EOStage");
+        let legacy_2 = base.join("home/ScenePort");
+        std::fs::create_dir_all(&user_root).unwrap();
+        write_host_valid_legacy_runtime_fixture(&legacy_1);
+        write_host_valid_legacy_runtime_fixture(&legacy_2);
+
+        // Plant whitebox-cli ONLY in the second validated legacy root
+        let wbt_dir = legacy_2.join("runtime/whitebox-cli");
+        std::fs::create_dir_all(&wbt_dir).unwrap();
+        let wbt_bin = wbt_dir.join("whitebox_tools");
+        let wbt_bytes = b"\xCF\xFA\xED\xFEWHITEBOX_LEGACY_2";
+        std::fs::write(&wbt_bin, wbt_bytes).unwrap();
+
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_1.clone(), legacy_2.clone()],
+        };
+
+        // NM4: uninstall scans ALL validated legacy roots, not only the first selected root
+        let res = uninstall_runtime_component_with(&inputs, "whitebox-cli").unwrap();
+        assert!(res.ok);
+        assert_eq!(res.status, "preserved-readonly");
+        assert_eq!(res.files_removed, 0);
+        assert_eq!(std::fs::read(&wbt_bin).unwrap(), wbt_bytes);
+
+        // NM5: current/legacy alias fails closed uniformly across inspect, engine, geodata, and writes
+        let alias_inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: legacy_1.clone(),
+            legacy_roots: vec![legacy_1.clone()],
+        };
+        assert_eq!(discover_runtime_root_opt_with(&alias_inputs), None);
+        let alias_report = inspect_runtime_components_with(&alias_inputs).unwrap();
+        for cid in ["native-gis-runtime", "vertical-grid-egm96"] {
+            let item = alias_report
+                .components
+                .iter()
+                .find(|c| c.id == cid)
+                .unwrap();
+            assert_eq!(item.status, "missing", "alias must fail closed for {cid}");
+            assert!(!item.verified);
+        }
+        assert!(!LazyNativeGisEngine::discover_product_with(&alias_inputs).is_discovered());
+        assert!(
+            !crate::geodata_tools::discover_native_gis_engine_with(&alias_inputs).is_discovered()
+        );
+        assert!(discover_writable_runtime_root_with(&alias_inputs)
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+        // m3: dev checkout with packaging/component_manifest.v3.json keeps precedence ahead of legacy,
+        // while inspect still aligns with engine discovery on the validated legacy root
+        let dev_repo = base.join("dev-repo");
+        std::fs::create_dir_all(dev_repo.join("packaging")).unwrap();
+        std::fs::write(dev_repo.join("packaging/component_manifest.v3.json"), b"{}").unwrap();
+        let dev_inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(dev_repo.join("target/debug/eostage")),
+            current_dir: Some(dev_repo.clone()),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_1.clone()],
+        };
+        assert_eq!(discover_runtime_root_opt_with(&dev_inputs), Some(dev_repo));
+        let dev_report = inspect_runtime_components_with(&dev_inputs).unwrap();
+        assert_eq!(
+            dev_report
+                .components
+                .iter()
+                .find(|c| c.id == "native-gis-runtime")
+                .unwrap()
+                .status,
+            "ready"
+        );
+        assert!(LazyNativeGisEngine::discover_product_with(&dev_inputs).is_discovered());
+
+        // m2: direct mutation target guard rejects legacy targets
+        assert!(inputs
+            .ensure_writable_target_not_legacy(&legacy_1)
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
