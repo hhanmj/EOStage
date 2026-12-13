@@ -1275,16 +1275,43 @@ mod tests {
             .unwrap_err()
             .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
 
-        // Unresolvable parent-dir traversal tail fails closed
+        // Parent-dir traversal through a nonexistent segment toward legacy fails closed:
+        // POSIX rejects `..` across a nonexistent directory (RUNTIME_ROOT_UNRESOLVABLE),
+        // while Win32 lexically collapses `nonexistent\..` onto the existing legacy root
+        // before opening (RUNTIME_ROOT_LEGACY_ALIAS).
         let traversal = RuntimeRootInputs {
-            user_root: base.join("nonexistent/../home/EOStage"),
+            user_root: base
+                .join("nonexistent")
+                .join("..")
+                .join("home")
+                .join("EOStage"),
             legacy_roots: vec![legacy_root.clone()],
             ..Default::default()
         };
-        assert!(traversal
-            .writable_user_root()
-            .unwrap_err()
-            .contains("RUNTIME_ROOT_UNRESOLVABLE"));
+        let traversal_err = traversal.writable_user_root().unwrap_err();
+        #[cfg(windows)]
+        assert!(
+            traversal_err.contains("RUNTIME_ROOT_LEGACY_ALIAS"),
+            "unexpected Windows traversal error: {traversal_err}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            traversal_err.contains("RUNTIME_ROOT_UNRESOLVABLE"),
+            "unexpected non-Windows traversal error: {traversal_err}"
+        );
+
+        // Truly unresolvable trailing `..` over a nonexistent ancestor fails closed
+        // with RUNTIME_ROOT_UNRESOLVABLE on all platforms (including Windows).
+        let unresolvable_tail = RuntimeRootInputs {
+            user_root: base.join("nonexistent").join("leaf").join(".."),
+            legacy_roots: vec![legacy_root.clone()],
+            ..Default::default()
+        };
+        let unresolvable_err = unresolvable_tail.writable_user_root().unwrap_err();
+        assert!(
+            unresolvable_err.contains("RUNTIME_ROOT_UNRESOLVABLE"),
+            "unexpected unresolvable tail error: {unresolvable_err}"
+        );
 
         #[cfg(unix)]
         {
