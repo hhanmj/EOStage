@@ -563,7 +563,11 @@ export function AgentModelPicker({
       const hydratedHealth = resolveSelectionHealth(enabledChannelsRef.current, hydrated, {
         preferVision,
       });
-      if (hydratedHealth.status === "valid") {
+      // Publish every healthy resolution — including a conversation with no
+      // explicit choice whose backend default applies — so the composer's
+      // model/context state follows the conversation. A stale hydration
+      // publishes nothing; the parent detects recovery from its own read.
+      if (hydratedHealth.status !== "stale") {
         onChange?.(hydratedHealth.selection);
       }
     }

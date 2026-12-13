@@ -1229,3 +1229,93 @@ test("switching from a valid conversation to a stale one updates composer health
     clearTestDesktopShellBridge();
   }
 });
+
+test("switching to a no-entry conversation publishes its backend default and keeps it unpersisted", async () => {
+  const guest: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "free1",
+    models: [
+      { id: "free1", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free2", input_types: ["text"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  const custom: AgentChannelView = {
+    id: "chan-b",
+    protocol: "chat_completions",
+    base_url: "https://b.example.invalid/v1",
+    model: "b1",
+    models: [{ id: "b1", input_types: ["text"], reasoning_levels: [] }],
+    key_ready: true,
+    is_default: false,
+  };
+  const selections: Array<AgentModelSelection | null> = [];
+  saveSessionModelSelection("sess-explicit", { channel_id: "chan-b", model_id: "b1", reasoning_level: null });
+  const view = render(
+    <AgentModelPicker
+      channels={[guest, custom]}
+      sessionId="sess-explicit"
+      ready={true}
+      onChange={(selection) => selections.push(selection)}
+    />,
+  );
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "b1");
+
+  // Switch to a conversation with no stored choice: the picker must publish
+  // the resolved backend default so the composer's model/context state follows.
+  view.rerender(
+    <AgentModelPicker
+      channels={[guest, custom]}
+      sessionId="sess-noentry"
+      ready={true}
+      onChange={(selection) => selections.push(selection)}
+    />,
+  );
+  await waitFor(() =>
+    assert.deepEqual(selections, [{ channel_id: "eostage-official", model_id: "free1" }]),
+  );
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free1");
+  const stored = JSON.parse(
+    window.localStorage.getItem("eostage.agent.sessionModelSelections.v1") ?? "{}",
+  ) as Record<string, { channel_id: string; model_id: string } | null>;
+  assert.equal(stored["sess-noentry"], undefined, "a healthy default restore must not persist an explicit choice");
+});
+
+test("switching from an explicit conversation to a no-entry one updates composer state without persisting", async () => {
+  saveSessionModelSelection("sess-valid", { channel_id: "chan-b", model_id: "b1", reasoning_level: null });
+  const harness = await mountWorkbenchBridge();
+  try {
+    const view = harness.renderSession("sess-valid");
+    await waitFor(() => assert.ok(view.getByTestId("agent-model-picker-trigger")));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "b1"),
+    );
+
+    // Switch to a conversation with no stored choice: the composer must
+    // follow the resolved backend default (not keep b1), and the restore
+    // must not persist an explicit selection for it.
+    harness.rerenderSession(view, "sess-default");
+    await waitFor(() =>
+      assert.equal(view.getByTestId("agent-model-picker-label").textContent, "a1"),
+    );
+    assert.equal(
+      view.queryByTestId("composer-model-stale-hint"),
+      null,
+      "the no-entry conversation is healthy",
+    );
+    const input = view.getByRole("textbox", { name: "科学需求输入框" });
+    fireEvent.change(input, { target: { value: "no-entry conversation send" } });
+    fireEvent.click(view.getByRole("button", { name: "发送" }));
+    await waitFor(() => assert.equal(harness.contexts.length, 1));
+    assert.equal(harness.contexts[0].ctx?.model, undefined, "the backend default applies");
+    const stored = JSON.parse(
+      window.localStorage.getItem("eostage.agent.sessionModelSelections.v1") ?? "{}",
+    ) as Record<string, { channel_id: string; model_id: string } | null>;
+    assert.equal(stored["sess-default"], undefined, "a healthy default restore must not persist");
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

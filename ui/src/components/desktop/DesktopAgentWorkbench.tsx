@@ -2399,6 +2399,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setModelSelectionVersion((v) => v + 1);
         return;
       }
+      // A conversation with no own entry receiving its resolved backend default
+      // (picker "none" hydration) is a restore, not an explicit choice: keep
+      // storage — and the global default — untouched.
+      if (!remembered && selection) {
+        const resolvedDefault = resolveEffectiveModelSelection(enabledModelChannels, null, {
+          preferVision: hasImageAttachments,
+        });
+        if (
+          resolvedDefault &&
+          selection.channel_id === resolvedDefault.channel_id &&
+          selection.model_id === resolvedDefault.model_id
+        ) {
+          setModelSelectionVersion((v) => v + 1);
+          return;
+        }
+      }
       saveSessionModelSelection(activeSessionId, selection);
       setModelSelectionVersion((v) => v + 1);
     },
