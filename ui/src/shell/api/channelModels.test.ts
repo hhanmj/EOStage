@@ -134,7 +134,7 @@ test("logged-out official groups hide paid models and select free models by defa
   });
 });
 
-test("effective guest selection coerces persisted paid ids and prefers vision for images", () => {
+test("effective guest selection keeps a valid free choice and prefers vision for images", () => {
   const official: AgentChannelView = {
     id: "eostage-official",
     protocol: "chat_completions",
@@ -148,15 +148,10 @@ test("effective guest selection coerces persisted paid ids and prefers vision fo
     key_ready: false,
     is_default: true,
   };
+  // A logged-out paid remembered choice is stale: it resolves to null for a
+  // recovery prompt instead of silently coercing to another model.
   const paid = { channel_id: "eostage-official", model_id: "paid-model" };
-  assert.deepEqual(resolveEffectiveModelSelection([official], paid), {
-    channel_id: "eostage-official",
-    model_id: "free-text",
-  });
-  assert.deepEqual(resolveEffectiveModelSelection([official], paid, { preferVision: true }), {
-    channel_id: "eostage-official",
-    model_id: "free-vision",
-  });
+  assert.equal(resolveEffectiveModelSelection([official], paid), null);
   assert.deepEqual(resolveEffectiveModelSelection([official], {
     channel_id: "eostage-official",
     model_id: "free-text",
@@ -164,10 +159,13 @@ test("effective guest selection coerces persisted paid ids and prefers vision fo
     channel_id: "eostage-official",
     model_id: "free-vision",
   });
-  assert.equal(modelSelectionLabel([official], paid, { preferVision: true }), "free-vision");
+  assert.equal(modelSelectionLabel([official], {
+    channel_id: "eostage-official",
+    model_id: "free-text",
+  }, { preferVision: true }), "free-vision");
 });
 
-test("guest image resolution handles null selection and fails closed without vision", () => {
+test("guest image resolution uses the free default and fails closed without vision", () => {
   const official: AgentChannelView = {
     id: "eostage-official",
     protocol: "chat_completions",
@@ -181,7 +179,10 @@ test("guest image resolution handles null selection and fails closed without vis
     key_ready: false,
     is_default: true,
   };
-  assert.equal(resolveEffectiveModelSelection([official], null), null);
+  assert.deepEqual(resolveEffectiveModelSelection([official], null), {
+    channel_id: "eostage-official",
+    model_id: "free-text",
+  });
   assert.deepEqual(resolveEffectiveModelSelection([official], null, { preferVision: true }), {
     channel_id: "eostage-official",
     model_id: "free-vision",

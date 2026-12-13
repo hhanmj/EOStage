@@ -334,7 +334,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     assert.ok(match2 !== null && Number.parseFloat(match2[1]) >= 8.0, `Expected >=8.0s after remount, got ${secondLabel}`);
   });
 
-  await suite.test("#10 AgentModelPicker 渠道子列表采用顶部对齐（items-start）", () => {
+  await suite.test("#10 AgentModelPicker 渠道子列表固定高度对齐（items-stretch）", () => {
     const view = render(
       <I18nProvider>
         <AgentModelPicker
@@ -366,9 +366,10 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
     const popover = view.getByTestId("agent-model-picker-popover");
-    assert.ok(popover.className.includes("items-start"), "Channel picker outer flex container must use items-start");
+    // Both panes share one fixed height so opening the provider list or
+    // browsing providers never resizes the picker vertically.
+    assert.ok(popover.className.includes("items-stretch"), "Channel picker outer flex container must stretch both fixed-height panes");
     assert.ok(view.queryByTestId("model-picker-channels-pane") !== null);
   });
 

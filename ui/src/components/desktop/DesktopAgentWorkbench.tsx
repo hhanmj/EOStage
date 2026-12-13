@@ -230,9 +230,14 @@ import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import {
   parseStoredModelSelection,
   resolveEffectiveModelSelection,
+  resolveSelectionHealth,
 } from "@/shell/api/channelModels";
 import { setChannelHealth } from "@/shell/api/channelHealth";
 import { AgentComposer } from "./AgentComposer";
+import {
+  readSessionModelSelection,
+  saveSessionModelSelection,
+} from "@/shell/api/agentModelSelectionMemory";
 import { AgentConfirmCard } from "./AgentConfirmCard";
 import { AgentPlanCard } from "./AgentPlanCard";
 import { useAgentActiveSession } from "./agentSessionHooks";
@@ -296,9 +301,6 @@ const fixturePermissionViewFactory = import.meta.env.DEV ? createFixturePermissi
 export const historyFixtureSessionsFactory = fixtureSessionsFactory;
 export const stopAllFixtureFactory = import.meta.env.DEV ? createFixtureStopAllResult__fixture : null;
 
-const AGENT_MODEL_SELECTION_STORAGE_KEY = "eostage.agent.modelSelection";
-const sessionModelSelections: Record<string, AgentModelSelection | null> = {};
-
 const runThinkingStartedAtCache = new Map<string, number>();
 
 function ensureCachedRunStartedAt(runId: string, candidateMs?: number | null): number {
@@ -312,16 +314,6 @@ function ensureCachedRunStartedAt(runId: string, candidateMs?: number | null): n
   const now = Date.now();
   runThinkingStartedAtCache.set(runId, now);
   return now;
-}
-
-function readStoredModelSelection(): AgentModelSelection | null {
-  try {
-    return typeof window !== "undefined"
-      ? parseStoredModelSelection(window.localStorage.getItem(AGENT_MODEL_SELECTION_STORAGE_KEY))
-      : null;
-  } catch {
-    return null;
-  }
 }
 
 export interface DesktopAgentWorkbenchProps {
@@ -2357,18 +2349,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [activeDraftKey]
   );
-  const modelSelectionRef = useRef<AgentModelSelection | null>(readStoredModelSelection());
+  const modelSelectionRef = useRef<AgentModelSelection | null>(readSessionModelSelection(null));
   const [modelSelectionVersion, setModelSelectionVersion] = useState(0);
+  const [modelStale, setModelStale] = useState(false);
   const handleModelSelectionChange = useCallback(
     (selection: AgentModelSelection | null) => {
       modelSelectionRef.current = selection;
-      const key = activeSessionId || "__global__";
-      sessionModelSelections[key] = selection;
-      sessionModelSelections["__global__"] = selection;
+      saveSessionModelSelection(activeSessionId, selection);
       setModelSelectionVersion((v) => v + 1);
     },
     [activeSessionId]
   );
+  useEffect(() => {
+    const health = resolveSelectionHealth(channels, modelSelectionRef.current, {
+      preferVision: sessionHasImages,
+    });
+    setModelStale(health.status === "stale");
+  }, [channels, modelSelectionVersion, activeSessionId, sessionHasImages]);
   const [loadedAttachmentsByKey, setLoadedAttachmentsByKey] = useState<
     Record<string, string | "failed">
   >({});
@@ -2461,12 +2458,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     sessionDraftsRef.current[nextDraftKey] = rememberedDraft;
     setInputTextState(rememberedDraft);
     const sessionKey = activeSessionId || "__global__";
-    modelSelectionRef.current = Object.prototype.hasOwnProperty.call(
-      sessionModelSelections,
-      sessionKey
-    )
-      ? sessionModelSelections[sessionKey]
-      : readStoredModelSelection();
+    modelSelectionRef.current = readSessionModelSelection(activeSessionId);
   }, [activeSessionId]);
 
   // 10. 滚动跟随与跳至最新 (基线 4b-2)
@@ -3085,9 +3077,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             const sessionKey = activeSessionId || "__global__";
             const currentSel = resolveEffectiveModelSelection(
               channels,
-              Object.prototype.hasOwnProperty.call(sessionModelSelections, sessionKey)
-                ? sessionModelSelections[sessionKey]
-                : modelSelectionRef.current ?? readStoredModelSelection()
+              readSessionModelSelection(activeSessionId) ?? modelSelectionRef.current
             );
             const fallbackDefaultCh =
               channels.find((c) => c.is_default && c.key_ready) ??
@@ -4106,12 +4096,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
         lastProcessedWorkspaceSeqRef.current = 0;
         const draftSelection = resolveEffectiveModelSelection(
           channels,
-          Object.prototype.hasOwnProperty.call(sessionModelSelections, "__global__")
-            ? sessionModelSelections["__global__"]
-            : (modelSelectionRef.current ?? readStoredModelSelection()),
+          readSessionModelSelection(null) ?? modelSelectionRef.current,
           { preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image") }
         );
-        sessionModelSelections[created.session_id] = draftSelection;
+        saveSessionModelSelection(created.session_id, draftSelection);
         modelSelectionRef.current = draftSelection;
         if (onSessionCreatedSnapshot) {
           await onSessionCreatedSnapshot(created.session_id);
@@ -4189,15 +4177,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
               }
             : null;
       const activeSessionKey = targetSessionId || "__global__";
+      const rememberedSelection = readSessionModelSelection(targetSessionId);
       const activeModelSelection =
         options && "modelSelectionOverride" in options && options.modelSelectionOverride !== undefined
           ? options.modelSelectionOverride
-          : Object.prototype.hasOwnProperty.call(
-                sessionModelSelections,
-                activeSessionKey
-              )
-            ? sessionModelSelections[activeSessionKey]
-            : modelSelectionRef.current ?? readStoredModelSelection();
+          : rememberedSelection ?? modelSelectionRef.current;
+      const selectionHealth = resolveSelectionHealth(channels, activeModelSelection, {
+        preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image"),
+      });
+      if (selectionHealth.status === "stale") {
+        // Never send with a remembered model that is no longer available;
+        // ask the user to switch models first.
+        setActionError(t("agent.modelStaleRecoveryBlocked"));
+        return;
+      }
       const baseSendContext = buildSendContext(
         resolvedGeometry
           ? {
@@ -4207,9 +4200,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           : null,
         null,
         null,
-        resolveEffectiveModelSelection(channels, activeModelSelection, {
-          preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image"),
-        })
+        selectionHealth.selection ?? null,
       );
       const sendContext =
         wireAttachments.length > 0
@@ -5855,6 +5846,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
+                    modelStale={modelStale}
                     onModelChange={handleModelSelectionChange}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
@@ -7125,6 +7117,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
+                    modelStale={modelStale}
                     onModelChange={handleModelSelectionChange}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}

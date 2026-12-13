@@ -188,6 +188,22 @@ export function resolveModelSelection(
   channels: readonly AgentChannelView[],
   selection: AgentModelSelection | null | undefined,
 ): AgentModelSelection | null {
+  const base = findStrictSelectionBase(channels, selection);
+  if (!base) return null;
+  const level = selection?.reasoning_level;
+  if (level && !base.model.reasoning_levels?.some((item) => item.level === level)) return null;
+  return {
+    channel_id: base.channel.id,
+    model_id: base.model.id,
+    ...(level ? { reasoning_level: level } : {}),
+  };
+}
+
+/** Channel + model exist and are usable, ignoring a stale reasoning level. */
+function findStrictSelectionBase(
+  channels: readonly AgentChannelView[],
+  selection: AgentModelSelection | null | undefined,
+): { channel: AgentChannelView; model: AgentChannelModel } | null {
   if (!selection) return null;
   const channel = channels.find((item) => item.id === selection.channel_id);
   if (!channel) return null;
@@ -195,13 +211,83 @@ export function resolveModelSelection(
   if (!channel.key_ready && !officialGuest) return null;
   const model = channelModels(channel).find((item) => item.id === selection.model_id);
   if (!model || (officialGuest && model.is_free !== true)) return null;
-  const level = selection.reasoning_level;
-  if (level && !model.reasoning_levels?.some((item) => item.level === level)) return null;
+  return { channel, model };
+}
+
+/**
+ * Upgrade a valid guest free selection to a vision-capable free model for
+ * image turns, mirroring the Rust guest routing. Display-only: the stored
+ * choice stays untouched.
+ */
+function visionUpgrade(
+  channels: readonly AgentChannelView[],
+  selection: AgentModelSelection,
+): AgentModelSelection | null {
+  if (!isOfficialChannelId(selection.channel_id)) return null;
+  const channel = channels.find((item) => item.id === selection.channel_id);
+  if (!channel || channel.key_ready) return null;
+  const current = channelModels(channel).find((item) => item.id === selection.model_id);
+  if (!current || current.input_types?.includes("image")) return null;
+  const vision = channelModels(channel).find(
+    (item) => item.is_free === true && item.input_types?.includes("image"),
+  );
+  if (!vision) return null;
   return {
     channel_id: channel.id,
-    model_id: model.id,
-    ...(level ? { reasoning_level: level } : {}),
+    model_id: vision.id,
+    ...(current.reasoning_levels?.some((level) => level.level === selection.reasoning_level)
+      ? { reasoning_level: selection.reasoning_level }
+      : {}),
   };
+}
+
+export type ModelSelectionHealth =
+  | {
+      /** No remembered choice; the guest/backend default applies. */
+      status: "none";
+      selection: AgentModelSelection | null;
+      staleIdentity: null;
+    }
+  | {
+      /** The remembered choice is usable and will be sent. */
+      status: "valid";
+      selection: AgentModelSelection;
+      staleIdentity: null;
+    }
+  | {
+      /**
+       * The remembered choice is missing, disabled, logged-out unavailable, or
+       * removed: keep its identity for a recovery prompt and never silently
+       * substitute another model.
+       */
+      status: "stale";
+      selection: null;
+      staleIdentity: AgentModelSelection;
+    };
+
+/**
+ * One source of truth for "which model will actually be sent": a valid
+ * remembered choice is used as-is, no remembered choice falls back to the
+ * guest/backend default, and an unusable remembered choice resolves to a
+ * stale recovery state instead of a silent coercion.
+ */
+export function resolveSelectionHealth(
+  channels: readonly AgentChannelView[],
+  requested: AgentModelSelection | null | undefined,
+  options: EffectiveModelSelectionOptions = {},
+): ModelSelectionHealth {
+  if (!requested) {
+    return {
+      status: "none",
+      selection: resolveEffectiveModelSelection(channels, null, options),
+      staleIdentity: null,
+    };
+  }
+  const selection = resolveEffectiveModelSelection(channels, requested, options);
+  if (selection) {
+    return { status: "valid", selection, staleIdentity: null };
+  }
+  return { status: "stale", selection: null, staleIdentity: requested };
 }
 
 export function buildModelSelection(
@@ -232,46 +318,49 @@ export function resolveEffectiveModelSelection(
   selection: AgentModelSelection | null | undefined,
   options: EffectiveModelSelectionOptions = {},
 ): AgentModelSelection | null {
-  const resolved = selection ? resolveModelSelection(channels, selection) : null;
   const groups = groupChannelModels(channels);
-  const requestedGroup = selection
-    ? groups.find((group) => group.channel.id === selection.channel_id)
-    : undefined;
-  const targetGroup = resolved
-    ? groups.find((group) => group.channel.id === resolved.channel_id)
-    : requestedGroup ??
+  if (!selection) {
+    const targetGroup =
       groups.find((group) => group.channel.is_default && channelHasUsableModel(group.channel)) ??
-      groups.find((group) => channelHasUsableModel(group.channel)) ??
-      groups[0];
-  if (!targetGroup) return null;
-
-  if (isOfficialChannelId(targetGroup.channel.id) && !targetGroup.channel.key_ready) {
-    // A null selection normally means "use the backend default". Image turns
-    // are the exception: the UI must name the same vision model Rust will use.
-    if (!selection && !options.preferVision) return null;
+      groups.find((group) => channelHasUsableModel(group.channel)) ?? groups[0];
+    if (!targetGroup) return null;
+    if (!isOfficialChannelId(targetGroup.channel.id) || targetGroup.channel.key_ready) {
+      // Preserve custom/logged-in semantics: no selection remains no
+      // selection; the backend default applies.
+      return null;
+    }
     const freeModels = targetGroup.models.filter((model) => model.is_free === true);
-    const selected = resolved
-      ? freeModels.find((model) =>
-          model.id === resolved.model_id &&
-          (!options.preferVision || model.input_types?.includes("image"))
-        )
-      : undefined;
+    // Image turns must name a vision-capable free model; Rust fails closed
+    // without one, so the picker must not offer a text-only fallback.
     const model = options.preferVision
-      ? selected ?? freeModels.find((candidate) => candidate.input_types?.includes("image"))
-      : selected ?? freeModels[0];
+      ? freeModels.find((candidate) => candidate.input_types?.includes("image"))
+      : freeModels[0];
     if (!model) return null;
-    const level = resolved?.model_id === model.id
-      ? resolved.reasoning_level
-      : null;
-    return {
-      channel_id: targetGroup.channel.id,
-      model_id: model.id,
-      ...(level ? { reasoning_level: level } : {}),
-    };
+    return { channel_id: targetGroup.channel.id, model_id: model.id };
   }
 
-  // Preserve custom-channel semantics: no selection remains no selection.
-  return resolved;
+  // A remembered choice must validate strictly: an unavailable remembered
+  // model resolves to the stale recovery state (null), never to a silent
+  // substitution with another channel's model.
+  const base = findStrictSelectionBase(channels, selection);
+  if (!base) return null;
+  const sanitized: AgentModelSelection = {
+    channel_id: base.channel.id,
+    model_id: base.model.id,
+  };
+  if (
+    selection.reasoning_level &&
+    base.model.reasoning_levels?.some((level) => level.level === selection.reasoning_level)
+  ) {
+    sanitized.reasoning_level = selection.reasoning_level;
+  }
+  const upgraded = options.preferVision ? visionUpgrade(channels, sanitized) : null;
+  if (options.preferVision && !upgraded) {
+    // The remembered free model cannot serve this image turn and no
+    // vision-capable free model exists: stale, not a silent downgrade.
+    if (!base.model.input_types?.includes("image")) return null;
+  }
+  return upgraded ?? sanitized;
 }
 
 export function modelSelectionLabel(
