@@ -453,16 +453,43 @@ pub fn validate_gis_runtime_dir(gis_dir: &Path) -> Result<super::NativeGisRuntim
     .map(|()| identity)
 }
 
-/// Full manifest + payload validation for a single vertical-grid model inside
-/// `grid_dir`. Shared by desktop component inspection and legacy validation so
-/// a missing or corrupt manifest never downgrades to header-only readiness.
+fn is_valid_tiff_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    if f.read_exact(&mut header).is_err() {
+        return false;
+    }
+    header == [b'I', b'I', 42, 0] || header == [b'M', b'M', 0, 42]
+}
+
+/// Full manifest + payload + TIFF-header validation for a single vertical-grid
+/// model inside `grid_dir`. Shared by desktop component inspection, engine
+/// discovery, and legacy validation so all readiness paths agree.
 pub fn validate_vertical_grid_model(grid_dir: &Path, model: &str) -> Result<(), String> {
     if !grid_dir.join("manifest.json").is_file() {
         return Err(format!("{} has no manifest.json", grid_dir.display()));
     }
     let registry = super::VerticalGridRegistry::load(grid_dir).map_err(|e| e.to_string())?;
+    let Some(entry) = registry
+        .entries()
+        .find(|e| e.model.eq_ignore_ascii_case(model))
+    else {
+        return Err(format!(
+            "vertical grid {model} is missing or not bundled in manifest.json"
+        ));
+    };
     match registry.readiness(model) {
-        super::VerticalGridReadiness::Ready => Ok(()),
+        super::VerticalGridReadiness::Ready => {
+            if !is_valid_tiff_header(&grid_dir.join(&entry.filename)) {
+                return Err(format!(
+                    "vertical grid {model} payload does not have a valid TIFF header"
+                ));
+            }
+            Ok(())
+        }
         super::VerticalGridReadiness::IdentityMismatch => Err(format!(
             "vertical grid {model} size or SHA-256 does not match manifest.json"
         )),
@@ -472,7 +499,8 @@ pub fn validate_vertical_grid_model(grid_dir: &Path, model: &str) -> Result<(), 
     }
 }
 
-/// Full manifest + bundled payload readiness check for a vertical-grids dir.
+/// Full manifest + bundled payload + TIFF-header readiness check for a
+/// vertical-grids dir.
 pub fn validate_vertical_grid_dir(grid_dir: &Path) -> Result<(), String> {
     if !grid_dir.join("manifest.json").is_file() {
         return Err(format!("{} has no manifest.json", grid_dir.display()));
@@ -484,7 +512,13 @@ pub fn validate_vertical_grid_dir(grid_dir: &Path) -> Result<(), String> {
     }
     for entry in bundled {
         if registry.readiness(&entry.model) != super::VerticalGridReadiness::Ready {
-            return Err(format!("legacy vertical grid {} is not ready", entry.model));
+            return Err(format!("vertical grid {} is not ready", entry.model));
+        }
+        if !is_valid_tiff_header(&grid_dir.join(&entry.filename)) {
+            return Err(format!(
+                "vertical grid {} payload does not have a valid TIFF header",
+                entry.model
+            ));
         }
     }
     Ok(())
@@ -1030,10 +1064,55 @@ mod tests {
             executable: Some(base.join("app/EOStage")),
             current_dir: Some(base.join("work")),
             user_root: valid_gis_bad_grid_user,
-            legacy_roots: vec![legacy_root],
+            legacy_roots: vec![legacy_root.clone()],
         };
         assert_eq!(bad_grid_inputs.discover_gis_product_roots(), None);
         assert!(!LazyNativeGisEngine::discover_product_with(&bad_grid_inputs).is_discovered());
+
+        // 4. Valid manifest hash/size for a non-TIFF grid payload -> rejected
+        let non_tif_user = base.join("appdata-nontif-grid/EOStage");
+        write_valid_gis_dir(&non_tif_user, &host_runtime_id());
+        let non_tif_vg = non_tif_user.join("runtime/vertical-grids");
+        fs::create_dir_all(non_tif_vg.join("egm96")).unwrap();
+        let non_tif_bytes = b"NOT_A_TIFF_HEADER_BUT_HASH_MATCHES";
+        fs::write(non_tif_vg.join("egm96/us_nga_egm96_15.tif"), non_tif_bytes).unwrap();
+        let non_tif_manifest = json!([{
+            "grid_id": "us_nga_egm96_15",
+            "model": "EGM96",
+            "vertical_crs": "EPSG:5773",
+            "target_vertical_crs": "EPSG:5773",
+            "source_horizontal_crs": "EPSG:4326",
+            "source_vertical_crs": "EPSG:4979",
+            "target_horizontal_crs": "EPSG:4326",
+            "direction": "bidirectional",
+            "filename": "egm96/us_nga_egm96_15.tif",
+            "version": "1.0.0",
+            "source": "test-fixture",
+            "sha256": sha256_hex(non_tif_bytes),
+            "expected_bytes": non_tif_bytes.len() as u64,
+            "coverage": "global",
+            "resolution": "15m",
+            "license": "Public Domain",
+            "bundled": true,
+            "production_admitted": true,
+            "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+        }]);
+        fs::write(
+            non_tif_vg.join("manifest.json"),
+            serde_json::to_vec_pretty(&non_tif_manifest).unwrap(),
+        )
+        .unwrap();
+        let non_tif_inputs = RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: non_tif_user.clone(),
+            legacy_roots: vec![legacy_root],
+        };
+        assert!(validate_vertical_grid_dir(&non_tif_vg).is_err());
+        assert!(validate_legacy_runtime_root(&non_tif_user).is_err());
+        assert_eq!(non_tif_inputs.discover_gis_product_roots(), None);
+        assert!(!LazyNativeGisEngine::discover_product_with(&non_tif_inputs).is_discovered());
 
         let _ = fs::remove_dir_all(&base);
     }

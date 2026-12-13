@@ -5420,7 +5420,9 @@ pub async fn application_plugins_status(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::inspect_plugins_status_at(&app_data, &rt_plugins).map_err(|err| {
             ShellError::application_service_with_context("V3_PLUGINS_STATUS_FAILED", err)
         })
@@ -5446,7 +5448,9 @@ pub async fn application_plugin_install(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::install_plugin_package_at(&app_data, &rt_plugins, &request).map_err(
             |err| ShellError::application_service_with_context("V3_PLUGIN_INSTALL_FAILED", err),
         )
@@ -5466,7 +5470,9 @@ pub async fn application_plugin_set_enabled(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::set_plugin_enabled_at(&app_data, &rt_plugins, &plugin_id, enabled)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_PLUGIN_TOGGLE_FAILED", err)
@@ -5486,7 +5492,9 @@ pub async fn application_plugin_uninstall(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::uninstall_plugin_package_at(&app_data, &rt_plugins, &plugin_id).map_err(
             |err| ShellError::application_service_with_context("V3_PLUGIN_UNINSTALL_FAILED", err),
         )
@@ -5505,7 +5513,9 @@ pub async fn application_custom_connector_save(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let mut items = crate::application::load_custom_connectors_at(&app_data);
         if let Some(existing) = items.iter_mut().find(|c| c.id == connector.id) {
             *existing = connector;
@@ -5534,7 +5544,9 @@ pub async fn application_custom_connector_delete(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let items: Vec<_> = crate::application::load_custom_connectors_at(&app_data)
             .into_iter()
             .filter(|c| c.id != connector_id)
@@ -5561,7 +5573,9 @@ pub async fn application_custom_connector_probe_tools(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let connector = crate::application::resolve_connector_for_probe_at(
             &app_data,
             &rt_plugins,
@@ -5592,7 +5606,9 @@ pub async fn application_custom_skill_save(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::save_custom_skill_at(&app_data, &skill).map_err(|err| {
             ShellError::application_service_with_context("V3_SKILL_SAVE_FAILED", err)
         })?;
@@ -5614,7 +5630,9 @@ pub async fn application_custom_skill_delete(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::delete_custom_skill_at(&app_data, &skill_id).map_err(|err| {
             ShellError::application_service_with_context("V3_SKILL_DELETE_FAILED", err)
         })?;
@@ -5637,7 +5655,9 @@ pub async fn application_install_custom_skill_from_url(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let proxy_policy = state.ordinary_proxy_policy();
         crate::application::install_custom_skill_from_url_at(
             &app_data,
@@ -5666,7 +5686,9 @@ pub async fn application_install_custom_skill_from_folder(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::import_custom_skill_folder_at(&app_data, &folder_path).map_err(
             |err| {
                 ShellError::application_service_with_context("V3_SKILL_FOLDER_IMPORT_FAILED", err)

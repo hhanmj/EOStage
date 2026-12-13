@@ -1167,15 +1167,18 @@ impl UnifiedApplication for DesktopGeeAgentService {
             });
         }
         if let Some(dir) = app_data_dir.as_deref() {
-            let rt_plugins = crate::application::discover_runtime_plugins_dir();
-            let connectors = crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
-            if !connectors.is_empty() {
-                let mut mcp_tools = crate::mcp_client::cached_active_extension_tools(&connectors);
-                for td in &mut mcp_tools {
-                    td.description = insar_agent::history::outbound_text(&td.description);
+            if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+                let connectors =
+                    crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
+                if !connectors.is_empty() {
+                    let mut mcp_tools =
+                        crate::mcp_client::cached_active_extension_tools(&connectors);
+                    for td in &mut mcp_tools {
+                        td.description = insar_agent::history::outbound_text(&td.description);
+                    }
+                    mcp_tools.sort_by(|a, b| a.name.cmp(&b.name));
+                    tools.extend(mcp_tools);
                 }
-                mcp_tools.sort_by(|a, b| a.name.cmp(&b.name));
-                tools.extend(mcp_tools);
             }
         }
         tools
@@ -1320,7 +1323,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
     ) -> Option<Result<Value, ErrorClass>> {
         if tool_id.starts_with("mcp__") {
             let dir = self.inner.data_root()?;
-            let rt_plugins = crate::application::discover_runtime_plugins_dir();
+            let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() else {
+                return Some(Err(ErrorClass::Internal));
+            };
             let connectors =
                 crate::application::load_effective_mcp_connectors_at(&dir, &rt_plugins);
             return crate::mcp_client::call_connector_tool(&connectors, tool_id, input).map(Ok);
@@ -1778,35 +1783,38 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         resolved_skills.insert(skill.id.clone(), (0, line));
     }
     if let Some(data_dir) = app_data_dir {
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
-        if let Ok(mut status) = crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
-        {
-            status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
-            for plugin in status.installed_plugins {
-                if !plugin.enabled {
-                    continue;
-                }
-                let mut bundled = plugin.bundled_skills;
-                bundled.sort_by(|a, b| a.id.cmp(&b.id));
-                for skill in bundled {
-                    if disabled_skills.contains(&skill.id) {
+        if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+            if let Ok(mut status) =
+                crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
+            {
+                status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
+                for plugin in status.installed_plugins {
+                    if !plugin.enabled {
                         continue;
                     }
-                    // First plugin (alphabetically by plugin.id) wins among plugins,
-                    // matching resolve_skill_dir_and_source.
-                    if resolved_skills
-                        .get(&skill.id)
-                        .is_some_and(|(prio, _)| *prio >= 1)
-                    {
-                        continue;
+                    let mut bundled = plugin.bundled_skills;
+                    bundled.sort_by(|a, b| a.id.cmp(&b.id));
+                    for skill in bundled {
+                        if disabled_skills.contains(&skill.id) {
+                            continue;
+                        }
+                        // First plugin (alphabetically by plugin.id) wins among plugins,
+                        // matching resolve_skill_dir_and_source.
+                        if resolved_skills
+                            .get(&skill.id)
+                            .is_some_and(|(prio, _)| *prio >= 1)
+                        {
+                            continue;
+                        }
+                        let safe_name = insar_agent::history::outbound_text(skill.name.trim());
+                        let safe_desc =
+                            insar_agent::history::outbound_text(skill.description.trim());
+                        let line = format!(
+                            "- `{}` ({}, resolved_source=plugin:{}): {}\n",
+                            skill.id, safe_name, plugin.id, safe_desc
+                        );
+                        resolved_skills.insert(skill.id, (1, line));
                     }
-                    let safe_name = insar_agent::history::outbound_text(skill.name.trim());
-                    let safe_desc = insar_agent::history::outbound_text(skill.description.trim());
-                    let line = format!(
-                        "- `{}` ({}, resolved_source=plugin:{}): {}\n",
-                        skill.id, safe_name, plugin.id, safe_desc
-                    );
-                    resolved_skills.insert(skill.id, (1, line));
                 }
             }
         }
@@ -2118,29 +2126,31 @@ fn resolve_skill_dir_and_source(
                 )),
             ));
         }
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
-        if let Ok(mut status) = crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
-        {
-            status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
-            for plugin in status.installed_plugins {
-                if !plugin.enabled {
-                    continue;
-                }
-                if let Some(bundled) = plugin.bundled_skills.iter().find(|s| s.id == skill_id) {
-                    let skill_dir = PathBuf::from(&plugin.install_path)
-                        .join("skills")
-                        .join(&bundled.id);
-                    let files = if skill_dir.is_dir() {
-                        collect_relative_skill_files(&skill_dir)
-                    } else {
-                        vec!["SKILL.md".to_owned()]
-                    };
-                    return Some((
-                        skill_dir,
-                        format!("plugin:{}", plugin.id),
-                        files,
-                        (!bundled.prompt.trim().is_empty()).then(|| bundled.prompt.clone()),
-                    ));
+        if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+            if let Ok(mut status) =
+                crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
+            {
+                status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
+                for plugin in status.installed_plugins {
+                    if !plugin.enabled {
+                        continue;
+                    }
+                    if let Some(bundled) = plugin.bundled_skills.iter().find(|s| s.id == skill_id) {
+                        let skill_dir = PathBuf::from(&plugin.install_path)
+                            .join("skills")
+                            .join(&bundled.id);
+                        let files = if skill_dir.is_dir() {
+                            collect_relative_skill_files(&skill_dir)
+                        } else {
+                            vec!["SKILL.md".to_owned()]
+                        };
+                        return Some((
+                            skill_dir,
+                            format!("plugin:{}", plugin.id),
+                            files,
+                            (!bundled.prompt.trim().is_empty()).then(|| bundled.prompt.clone()),
+                        ));
+                    }
                 }
             }
         }
@@ -2205,19 +2215,20 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
         resolve_skill_dir_and_source(app_data_dir, skill_id)
     else {
         if let Some(data_dir) = app_data_dir {
-            let rt_plugins = crate::application::discover_runtime_plugins_dir();
-            let plugins =
-                crate::application::load_installed_plugin_packages_at(data_dir, &rt_plugins);
-            if let Some(disabled_owner) = plugins.iter().find(|plugin| {
-                !plugin.enabled && plugin.bundled_skills.iter().any(|sk| sk.id == skill_id)
-            }) {
-                return json!({
-                    "ok": false,
-                    "skill_id": skill_id,
-                    "plugin_id": disabled_owner.id,
-                    "error": "PLUGIN_DISABLED",
-                    "message": format!("技能 `{skill_id}` 所属插件 `{}` 已停用，请先启用该插件", disabled_owner.name),
-                });
+            if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+                let plugins =
+                    crate::application::load_installed_plugin_packages_at(data_dir, &rt_plugins);
+                if let Some(disabled_owner) = plugins.iter().find(|plugin| {
+                    !plugin.enabled && plugin.bundled_skills.iter().any(|sk| sk.id == skill_id)
+                }) {
+                    return json!({
+                        "ok": false,
+                        "skill_id": skill_id,
+                        "plugin_id": disabled_owner.id,
+                        "error": "PLUGIN_DISABLED",
+                        "message": format!("技能 `{skill_id}` 所属插件 `{}` 已停用，请先启用该插件", disabled_owner.name),
+                    });
+                }
             }
         }
         return json!({

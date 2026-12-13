@@ -110,12 +110,17 @@ pub struct OpenGeodataQueryRequest {
     pub custom_headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
-fn non_legacy_dev_gis_candidates(inputs: &insar_gis::RuntimeRootInputs) -> Vec<PathBuf> {
+fn non_legacy_dev_gis_candidates(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(env_root) = inputs.non_legacy_env_override() {
         candidates.push(env_root.to_path_buf());
     }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    if include_compile_time_workspace {
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    }
     if let Some(exe) = inputs.executable.as_deref() {
         for dir in exe.parent().into_iter().flat_map(|p| p.ancestors()).take(7) {
             candidates.push(dir.join("runtime").join("gis"));
@@ -127,21 +132,28 @@ fn non_legacy_dev_gis_candidates(inputs: &insar_gis::RuntimeRootInputs) -> Vec<P
 }
 
 pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
-    discover_native_gis_engine_with(&insar_gis::RuntimeRootInputs::from_process())
+    discover_native_gis_engine_inner(&insar_gis::RuntimeRootInputs::from_process(), true)
 }
 
 pub(crate) fn discover_native_gis_engine_with(
     inputs: &insar_gis::RuntimeRootInputs,
 ) -> LazyNativeGisEngine {
+    discover_native_gis_engine_inner(inputs, false)
+}
+
+fn discover_native_gis_engine_inner(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> LazyNativeGisEngine {
+    if inputs.user_root_aliases_legacy() {
+        return LazyNativeGisEngine::unavailable();
+    }
     let discovered = LazyNativeGisEngine::discover_product_with(inputs);
     if discovered.is_discovered() {
         return discovered;
     }
-    let user_grids: Vec<PathBuf> = (!inputs.user_root_aliases_legacy())
-        .then(|| inputs.user_root.join("runtime/vertical-grids"))
-        .into_iter()
-        .collect();
-    for cand in non_legacy_dev_gis_candidates(inputs) {
+    let user_grids = vec![inputs.user_root.join("runtime/vertical-grids")];
+    for cand in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
         if cand.join("manifest.json").is_file()
             && insar_gis::validate_gis_runtime_dir(&cand).is_ok()
         {
@@ -158,17 +170,31 @@ pub(crate) fn discover_native_gis_engine_with(
 }
 
 pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
-    discover_native_gis_engine_for_coordinate_with(&insar_gis::RuntimeRootInputs::from_process())
+    discover_native_gis_engine_for_coordinate_inner(
+        &insar_gis::RuntimeRootInputs::from_process(),
+        true,
+    )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn discover_native_gis_engine_for_coordinate_with(
     inputs: &insar_gis::RuntimeRootInputs,
 ) -> LazyNativeGisEngine {
+    discover_native_gis_engine_for_coordinate_inner(inputs, false)
+}
+
+fn discover_native_gis_engine_for_coordinate_inner(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> LazyNativeGisEngine {
+    if inputs.user_root_aliases_legacy() {
+        return LazyNativeGisEngine::unavailable();
+    }
     let discovered = LazyNativeGisEngine::discover_product_for_coordinate_with(inputs);
     if discovered.is_discovered() {
         return discovered;
     }
-    for candidate in non_legacy_dev_gis_candidates(inputs) {
+    for candidate in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
         if candidate.join("manifest.json").is_file()
             && insar_gis::validate_gis_runtime_dir(&candidate).is_ok()
         {

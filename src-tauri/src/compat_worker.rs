@@ -674,28 +674,34 @@ fn resolve_component() -> Result<VerifiedComponent, &'static str> {
         .parent()
         .ok_or("COMPAT_WORKER_MISSING")?
         .to_path_buf();
+    let inputs = insar_gis::RuntimeRootInputs::from_process();
     let macos_resources_dir = exe_dir
         .parent()
         .map(|parent| parent.join("Resources"))
         .filter(|res| {
-            res.join("runtime")
-                .join("compat-worker")
-                .join("component-manifest.json")
-                .is_file()
+            !inputs.is_legacy_path(res)
+                && res
+                    .join("runtime")
+                    .join("compat-worker")
+                    .join("component-manifest.json")
+                    .is_file()
         });
-    let install_root = if exe_dir
-        .join("runtime")
-        .join("compat-worker")
-        .join("component-manifest.json")
-        .is_file()
+    let install_root = if !inputs.is_legacy_path(&exe_dir)
+        && exe_dir
+            .join("runtime")
+            .join("compat-worker")
+            .join("component-manifest.json")
+            .is_file()
     {
         exe_dir
     } else if let Some(res_dir) = macos_resources_dir {
         res_dir
     } else if cfg!(debug_assertions) {
-        crate::application::discover_runtime_root().unwrap_or(exe_dir)
-    } else {
+        crate::application::discover_runtime_root().map_err(|_| "COMPAT_WORKER_MISSING")?
+    } else if !inputs.is_legacy_path(&exe_dir) {
         exe_dir
+    } else {
+        return Err("COMPAT_WORKER_MISSING");
     };
     let test_override = if cfg!(debug_assertions) {
         std::env::var_os(TEST_WORKER_OVERRIDE_ENV).map(PathBuf::from)

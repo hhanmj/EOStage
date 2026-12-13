@@ -6647,21 +6647,15 @@ pub fn inspect_runtime_components_at(
     ];
     if let Some(f) = egm96_candidates.iter().find(|p| p.is_file()) {
         let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-        let is_valid_tif = is_tiff_header(f);
         let (status, verified, detail) =
             match insar_gis::validate_vertical_grid_model(grid_owner_dir(f), "EGM96") {
-                Ok(()) if is_valid_tif => (
+                Ok(()) => (
                     "ready".to_string(),
                     true,
                     format!(
                         "全球高程基准网格 (15' 栅格, {:.2} MB, SHA-256 已验证)",
                         size as f64 / 1_048_576.0
                     ),
-                ),
-                Ok(()) => (
-                    "partial".to_string(),
-                    false,
-                    "EGM96 栅格文件头无效或文件为空".to_string(),
                 ),
                 Err(reason) => (
                     "partial".to_string(),
@@ -6706,21 +6700,15 @@ pub fn inspect_runtime_components_at(
     ];
     if let Some(f) = egm2008_candidates.iter().find(|p| p.is_file()) {
         let size = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-        let is_valid_tif = is_tiff_header(f);
         let (status, verified, detail) =
             match insar_gis::validate_vertical_grid_model(grid_owner_dir(f), "EGM2008") {
-                Ok(()) if is_valid_tif => (
+                Ok(()) => (
                     "ready".to_string(),
                     true,
                     format!(
                         "高精度大地水准面 ({:.1} MB, SHA-256 已验证)",
                         size as f64 / 1_048_576.0
                     ),
-                ),
-                Ok(()) => (
-                    "partial".to_string(),
-                    false,
-                    "EGM2008 栅格文件头无效或文件为空".to_string(),
                 ),
                 Err(reason) => (
                     "partial".to_string(),
@@ -6971,18 +6959,6 @@ pub fn inspect_runtime_components_at(
         host_platform: current_host_platform_tag(),
         components,
     })
-}
-
-fn is_tiff_header(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut header = [0u8; 4];
-    if f.read_exact(&mut header).is_err() {
-        return false;
-    }
-    header == [b'I', b'I', 42, 0] || header == [b'M', b'M', 0, 42]
 }
 
 fn is_pe_executable_header(path: &std::path::Path) -> bool {
@@ -11007,42 +10983,53 @@ pub fn resolve_app_data_dir(state: &ApplicationServiceState) -> std::path::PathB
         .unwrap_or_else(|| std::env::temp_dir().join("eostage-app-data"))
 }
 
-pub fn discover_runtime_plugins_dir() -> std::path::PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
+pub fn discover_runtime_plugins_dir() -> Result<std::path::PathBuf, String> {
+    discover_runtime_plugins_dir_with(&insar_gis::RuntimeRootInputs::from_process(), true)
+}
+
+pub(crate) fn discover_runtime_plugins_dir_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> Result<std::path::PathBuf, String> {
+    // Fail closed first when current user_root aliases legacy and no separate
+    // non-legacy anchor is available.
+    let rt_root = discover_runtime_root_result_with(inputs)?;
+
+    if let Some(exe) = inputs.executable.as_deref() {
         if let Some(exe_dir) = exe.parent() {
-            let exe_plugins = exe_dir.join("runtime").join("plugins");
-            if exe_plugins.is_dir() {
-                return exe_plugins;
-            }
-            let resources_plugins = exe_dir
-                .parent()
-                .map(|p| p.join("Resources").join("runtime").join("plugins"));
-            if let Some(res_dir) = resources_plugins {
-                if res_dir.is_dir() {
-                    return res_dir;
+            for cand in [
+                Some(exe_dir.join("runtime").join("plugins")),
+                exe_dir
+                    .parent()
+                    .map(|p| p.join("Resources").join("runtime").join("plugins")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !inputs.is_legacy_path(&cand) && cand.is_dir() {
+                    return Ok(cand);
                 }
             }
         }
     }
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(workspace_root) = manifest_dir.parent() {
-        let cand_ws = workspace_root.join("runtime").join("plugins");
-        if cand_ws.is_dir() {
-            return cand_ws;
+    if include_compile_time_workspace {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(workspace_root) = manifest_dir.parent() {
+            let cand_ws = workspace_root.join("runtime").join("plugins");
+            if !inputs.is_legacy_path(&cand_ws) && cand_ws.is_dir() {
+                return Ok(cand_ws);
+            }
         }
     }
-    let Ok(rt_root) = discover_runtime_root() else {
-        return std::path::PathBuf::new();
-    };
     let cand1 = rt_root.join("runtime").join("plugins");
     if cand1.is_dir() {
-        return cand1;
+        return Ok(cand1);
     }
     let cand2 = rt_root.join("plugins");
     if cand2.is_dir() {
-        return cand2;
+        return Ok(cand2);
     }
-    cand1
+    Ok(cand1)
 }
 
 fn sanitize_plugin_id(raw: &str) -> String {
@@ -13316,8 +13303,9 @@ pub fn compute_application_usage_statistics(
             .to_string(),
     });
 
-    let rt_plugins_dir = discover_runtime_plugins_dir();
-    let plugins_status = inspect_plugins_status_at(&data_root, &rt_plugins_dir).ok();
+    let plugins_status = discover_runtime_plugins_dir()
+        .ok()
+        .and_then(|dir| inspect_plugins_status_at(&data_root, &dir).ok());
     let installed_plugins_count = plugins_status
         .as_ref()
         .map(|s| s.installed_plugins.len())
@@ -15160,7 +15148,7 @@ mod extension_hub_and_component_install_tests {
     #[test]
     fn plugins_and_skills_disk_persistence_and_zip_install_work() {
         let app_data = temp_test_root("plugins-app-data");
-        let rt_plugins = discover_runtime_plugins_dir();
+        let rt_plugins = discover_runtime_plugins_dir().expect("runtime plugins dir");
 
         // 1. Initial status has 0 installed plugins and >= 6 available plugins from runtime/plugins
         let initial = inspect_plugins_status_at(&app_data, &rt_plugins).expect("initial status");
@@ -15787,7 +15775,7 @@ mod extension_hub_and_component_install_tests {
     #[test]
     fn runtime_gee_plugin_installs_cleanly_and_fake_tauri_mcp_connectors_are_rejected() {
         let app_data = temp_test_root("gee-install-and-no-tauri-mcp");
-        let rt_plugins = discover_runtime_plugins_dir();
+        let rt_plugins = discover_runtime_plugins_dir().expect("runtime plugins dir");
         assert!(
             rt_plugins.join("eostage-gee-plugin/plugin.json").is_file(),
             "runtime/plugins/eostage-gee-plugin/plugin.json must exist at {}",
@@ -17364,6 +17352,51 @@ mod extension_hub_and_component_install_tests {
         assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
         assert!(!crate::geodata_tools::discover_native_gis_engine_with(&inputs).is_discovered());
 
+        // Valid hash/size for a non-TIFF grid payload -> inspect partial AND engine/geodata unavailable
+        let non_tif_bytes = b"NOT_A_TIFF_HEADER_VALID_SHA256";
+        let non_tif_sha = format!("{:x}", Sha256::digest(non_tif_bytes));
+        std::fs::write(
+            user_root.join("runtime/vertical-grids/egm96/us_nga_egm96_15.tif"),
+            non_tif_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            user_root.join("runtime/vertical-grids/manifest.json"),
+            serde_json::to_vec_pretty(&serde_json::json!([{
+                "grid_id": "us_nga_egm96_15",
+                "model": "EGM96",
+                "vertical_crs": "EPSG:5773",
+                "target_vertical_crs": "EPSG:5773",
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": "egm96/us_nga_egm96_15.tif",
+                "version": "1.0.0",
+                "source": "test-fixture",
+                "sha256": non_tif_sha,
+                "expected_bytes": non_tif_bytes.len() as u64,
+                "coverage": "global",
+                "resolution": "15m",
+                "license": "Public Domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": ["WGS84_ELLIPSOIDAL_TO_EGM96"]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let non_tif_report = inspect_runtime_components_with(&inputs).unwrap();
+        let non_tif_egm96 = non_tif_report
+            .components
+            .iter()
+            .find(|c| c.id == "vertical-grid-egm96")
+            .unwrap();
+        assert_eq!(non_tif_egm96.status, "partial");
+        assert!(!non_tif_egm96.verified);
+        assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+        assert!(!crate::geodata_tools::discover_native_gis_engine_with(&inputs).is_discovered());
+
         // Restore valid grid before testing GIS tamper
         write_host_valid_legacy_runtime_fixture(&user_root);
 
@@ -17463,8 +17496,30 @@ mod extension_hub_and_component_install_tests {
         assert!(discover_runtime_root_result_with(&alias_inputs)
             .unwrap_err()
             .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+        // Plugin discovery also fails closed on alias and never falls back to cwd/legacy exe
+        assert!(discover_runtime_plugins_dir_with(&alias_inputs, false)
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+        std::fs::create_dir_all(legacy_1.join("runtime/plugins/decoy")).unwrap();
+        let legacy_exe_plugins_inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(legacy_1.join("EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_1.clone()],
+        };
+        // Populated current user_root with non-GIS component -> legacy exe runtime/plugins must be skipped
+        let isolated_user = base.join("appdata-plugins-check/EOStage");
+        std::fs::create_dir_all(isolated_user.join("runtime/whitebox-cli")).unwrap();
+        let legacy_exe_filtered = insar_gis::RuntimeRootInputs {
+            user_root: isolated_user.clone(),
+            ..legacy_exe_plugins_inputs
+        };
+        let resolved_plugins =
+            discover_runtime_plugins_dir_with(&legacy_exe_filtered, false).unwrap();
+        assert_eq!(resolved_plugins, isolated_user.join("runtime/plugins"));
 
-        // Pre-populate the old predictable temp path with a valid fixture to prove NM3 is closed
+        // Pre-populate the legacy temp path with a valid fixture to prove alias inspect stays pure in-memory
         let predictable_decoy = std::env::temp_dir().join(format!(
             ".eostage-aliased-runtime-disabled-{}",
             std::process::id()
@@ -17486,6 +17541,10 @@ mod extension_hub_and_component_install_tests {
         assert!(!LazyNativeGisEngine::discover_product_with(&alias_inputs).is_discovered());
         assert!(
             !crate::geodata_tools::discover_native_gis_engine_with(&alias_inputs).is_discovered()
+        );
+        assert!(
+            !crate::geodata_tools::discover_native_gis_engine_for_coordinate_with(&alias_inputs)
+                .is_discovered()
         );
         assert!(discover_writable_runtime_root_with(&alias_inputs)
             .unwrap_err()
