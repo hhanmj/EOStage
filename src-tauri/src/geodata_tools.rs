@@ -145,14 +145,14 @@ fn discover_native_gis_engine_inner(
     inputs: &insar_gis::RuntimeRootInputs,
     include_compile_time_workspace: bool,
 ) -> LazyNativeGisEngine {
-    if inputs.user_root_aliases_legacy() {
-        return LazyNativeGisEngine::unavailable();
-    }
     let discovered = LazyNativeGisEngine::discover_product_with(inputs);
     if discovered.is_discovered() {
         return discovered;
     }
-    let user_grids = vec![inputs.user_root.join("runtime/vertical-grids")];
+    let user_grids: Vec<PathBuf> = (!inputs.user_root_aliases_legacy())
+        .then(|| inputs.user_root.join("runtime/vertical-grids"))
+        .into_iter()
+        .collect();
     for cand in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
         if cand.join("manifest.json").is_file()
             && insar_gis::validate_gis_runtime_dir(&cand).is_ok()
@@ -187,9 +187,6 @@ fn discover_native_gis_engine_for_coordinate_inner(
     inputs: &insar_gis::RuntimeRootInputs,
     include_compile_time_workspace: bool,
 ) -> LazyNativeGisEngine {
-    if inputs.user_root_aliases_legacy() {
-        return LazyNativeGisEngine::unavailable();
-    }
     let discovered = LazyNativeGisEngine::discover_product_for_coordinate_with(inputs);
     if discovered.is_discovered() {
         return discovered;

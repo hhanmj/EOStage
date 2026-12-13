@@ -17550,6 +17550,110 @@ mod extension_hub_and_component_install_tests {
             .unwrap_err()
             .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
 
+        // Aliased user_root paired with a separate valid non-legacy env override:
+        // application, Lazy engine, and geodata_tools must ALL resolve the non-legacy
+        // env runtime consistently, while writable user_root still fails closed.
+        let alt_env_root = base.join("alt-non-legacy-env");
+        write_host_valid_legacy_runtime_fixture(&alt_env_root);
+        let alias_with_env_inputs = insar_gis::RuntimeRootInputs {
+            env_override: Some(alt_env_root.join("runtime/gis")),
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: legacy_1.clone(),
+            legacy_roots: vec![legacy_1.clone()],
+        };
+        assert_eq!(
+            discover_runtime_root_opt_with(&alias_with_env_inputs),
+            Some(alt_env_root.clone())
+        );
+        assert_eq!(
+            discover_runtime_root_result_with(&alias_with_env_inputs).unwrap(),
+            alt_env_root
+        );
+        let env_report = inspect_runtime_components_with(&alias_with_env_inputs).unwrap();
+        for cid in ["native-gis-runtime", "vertical-grid-egm96"] {
+            let item = env_report.components.iter().find(|c| c.id == cid).unwrap();
+            assert_eq!(
+                item.status, "ready",
+                "non-legacy env override must stay ready when user_root aliases legacy ({cid})"
+            );
+            assert!(item.verified);
+        }
+        let expected_env_gis = alt_env_root.join("runtime/gis");
+        let expected_env_grids = alt_env_root.join("runtime/vertical-grids");
+        let lazy_env_engine = LazyNativeGisEngine::discover_product_with(&alias_with_env_inputs);
+        assert!(lazy_env_engine.is_discovered());
+        assert_eq!(
+            lazy_env_engine.runtime_identity().map(|id| id.root()),
+            Some(expected_env_gis.as_path())
+        );
+        assert_eq!(
+            lazy_env_engine.vertical_grid_root(),
+            Some(expected_env_grids.as_path())
+        );
+        let geodata_env_engine =
+            crate::geodata_tools::discover_native_gis_engine_with(&alias_with_env_inputs);
+        assert!(geodata_env_engine.is_discovered());
+        assert_eq!(
+            geodata_env_engine.runtime_identity().map(|id| id.root()),
+            Some(expected_env_gis.as_path())
+        );
+        assert_eq!(
+            geodata_env_engine.vertical_grid_root(),
+            Some(expected_env_grids.as_path())
+        );
+        let geodata_env_coord =
+            crate::geodata_tools::discover_native_gis_engine_for_coordinate_with(
+                &alias_with_env_inputs,
+            );
+        assert!(geodata_env_coord.is_discovered());
+        assert_eq!(
+            geodata_env_coord.runtime_identity().map(|id| id.root()),
+            Some(expected_env_gis.as_path())
+        );
+        assert!(discover_writable_runtime_root_with(&alias_with_env_inputs)
+            .unwrap_err()
+            .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+        // Aliased user_root paired with a separate valid non-legacy executable anchor:
+        // application, Lazy engine, and geodata_tools must also agree on the exe runtime.
+        let alt_exe_root = base.join("alt-non-legacy-exe");
+        write_host_valid_legacy_runtime_fixture(&alt_exe_root);
+        let alias_with_exe_inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(alt_exe_root.join("EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: legacy_1.clone(),
+            legacy_roots: vec![legacy_1.clone()],
+        };
+        assert_eq!(
+            discover_runtime_root_opt_with(&alias_with_exe_inputs),
+            Some(alt_exe_root.clone())
+        );
+        let lazy_exe_engine = LazyNativeGisEngine::discover_product_with(&alias_with_exe_inputs);
+        let geodata_exe_engine =
+            crate::geodata_tools::discover_native_gis_engine_with(&alias_with_exe_inputs);
+        let geodata_exe_coord =
+            crate::geodata_tools::discover_native_gis_engine_for_coordinate_with(
+                &alias_with_exe_inputs,
+            );
+        let expected_exe_gis = alt_exe_root.join("runtime/gis");
+        assert!(lazy_exe_engine.is_discovered());
+        assert!(geodata_exe_engine.is_discovered());
+        assert!(geodata_exe_coord.is_discovered());
+        assert_eq!(
+            lazy_exe_engine.runtime_identity().map(|id| id.root()),
+            Some(expected_exe_gis.as_path())
+        );
+        assert_eq!(
+            geodata_exe_engine.runtime_identity().map(|id| id.root()),
+            Some(expected_exe_gis.as_path())
+        );
+        assert_eq!(
+            geodata_exe_coord.runtime_identity().map(|id| id.root()),
+            Some(expected_exe_gis.as_path())
+        );
+
         // m3: dev checkout with packaging/component_manifest.v3.json keeps precedence ahead of legacy,
         // while inspect still aligns with engine discovery on the validated legacy root
         let dev_repo = base.join("dev-repo");
