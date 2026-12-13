@@ -6299,6 +6299,43 @@ pub(crate) fn discover_writable_runtime_root_with(
     Ok(canonical_user_root)
 }
 
+/// Ordered runtime roots consulted by component inspection and CLI component
+/// execution (`whitebox-cli`, `duckdb-cli`).
+///
+/// Returns `[primary]` or `[primary, secondary]` where `secondary` is only
+/// appended when `primary` is non-legacy:
+/// - `inputs.readonly_component_root()` when `primary` has zero components
+///   (e.g. dev repo anchor with `packaging/component_manifest.v3.json`),
+/// - `inputs.user_root` when `primary` has components (e.g. a portable install
+///   with `runtime/gis` beside the executable) and `user_root` does not alias
+///   a legacy root.
+///
+/// Legacy read-only boundaries remain intact: a selected legacy root is never
+/// merged with any other root, and an aliased `user_root` is never appended.
+pub(crate) fn discover_component_execution_roots() -> Result<Vec<std::path::PathBuf>, String> {
+    discover_component_execution_roots_with(&insar_gis::RuntimeRootInputs::from_process())
+}
+
+pub(crate) fn discover_component_execution_roots_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let primary = discover_runtime_root_result_with(inputs)?;
+    let mut roots = vec![primary.clone()];
+    if !inputs.is_legacy_path(&primary) {
+        let secondary = if !insar_gis::has_any_runtime_component(&primary) {
+            inputs.readonly_component_root()
+        } else if !inputs.user_root_aliases_legacy() {
+            Some(inputs.user_root.clone())
+        } else {
+            None
+        };
+        if let Some(sec_root) = secondary.filter(|p| *p != primary) {
+            roots.push(sec_root);
+        }
+    }
+    Ok(roots)
+}
+
 /// Resolve an installed native component executable across Windows (`.exe`),
 /// macOS/Linux (stemless), and nested `bin/` layouts.
 pub(crate) fn resolve_component_binary(
@@ -6315,6 +6352,24 @@ pub(crate) fn resolve_component_binary(
             if cand.is_file() {
                 return Some(cand);
             }
+        }
+    }
+    None
+}
+
+/// Resolve an installed CLI component (`runtime/<runtime_subdir>`) across the
+/// ordered execution roots, returning `(component_dir, executable_path)` so
+/// sibling resources (such as DuckDB's `ext/spatial.duckdb_extension`) resolve
+/// from the exact same component root as the executable.
+pub(crate) fn resolve_component_binary_in_roots(
+    roots: &[std::path::PathBuf],
+    runtime_subdir: &str,
+    stems: &[&str],
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    for root in roots {
+        let comp_dir = root.join("runtime").join(runtime_subdir);
+        if let Some(exe) = resolve_component_binary(&comp_dir, stems) {
+            return Some((comp_dir, exe));
         }
     }
     None
@@ -6462,24 +6517,19 @@ pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
 pub(crate) fn inspect_runtime_components_with(
     inputs: &insar_gis::RuntimeRootInputs,
 ) -> Result<RuntimeComponentsReport, String> {
-    let Ok(root) = discover_runtime_root_result_with(inputs) else {
+    let Ok(roots) = discover_component_execution_roots_with(inputs) else {
         // Current/legacy alias with no separate non-legacy anchor: fail closed
         // directly in memory without probing any filesystem path.
         return Ok(disabled_alias_runtime_components_report());
     };
-    let mut report = inspect_runtime_components_at(&root)?;
-    if !inputs.is_legacy_path(&root) {
-        let secondary = if !insar_gis::has_any_runtime_component(&root) {
-            inputs.readonly_component_root()
-        } else if !inputs.user_root_aliases_legacy() {
-            Some(inputs.user_root.clone())
-        } else {
-            None
-        };
-        if let Some(sec_root) = secondary.filter(|p| *p != root) {
-            if let Ok(sec_report) = inspect_runtime_components_at(&sec_root) {
-                merge_runtime_component_reports(&mut report, &sec_report);
-            }
+    let mut iter = roots.into_iter();
+    let Some(primary) = iter.next() else {
+        return Ok(disabled_alias_runtime_components_report());
+    };
+    let mut report = inspect_runtime_components_at(&primary)?;
+    for sec_root in iter {
+        if let Ok(sec_report) = inspect_runtime_components_at(&sec_root) {
+            merge_runtime_component_reports(&mut report, &sec_report);
         }
     }
     Ok(report)
@@ -17684,6 +17734,134 @@ mod extension_hub_and_component_install_tests {
             .ensure_writable_target_not_legacy(&legacy_1)
             .unwrap_err()
             .contains("RUNTIME_ROOT_LEGACY_ALIAS"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn portable_exe_gis_resolves_user_root_whitebox_and_duckdb_while_preserving_legacy_boundary() {
+        let base = temp_test_root("portable-cli-discovery");
+        let portable_root = base.join("portable-app");
+        let user_root = base.join("appdata/EOStage");
+        let legacy_root = base.join("home/EOStage");
+        std::fs::create_dir_all(&user_root).unwrap();
+
+        // Portable install has runtime/gis beside the executable, but no CLI tools
+        write_host_valid_legacy_runtime_fixture(&portable_root);
+        // Valid legacy root also has whitebox-cli + duckdb-cli; must NOT be merged
+        // when the portable install already has runtime/gis.
+        write_host_valid_legacy_runtime_fixture(&legacy_root);
+        std::fs::create_dir_all(legacy_root.join("runtime/whitebox-cli")).unwrap();
+        std::fs::write(
+            legacy_root.join("runtime/whitebox-cli/whitebox_tools"),
+            b"\xCF\xFA\xED\xFELEGACY_WBT",
+        )
+        .unwrap();
+        std::fs::create_dir_all(legacy_root.join("runtime/duckdb-cli/ext")).unwrap();
+        std::fs::write(
+            legacy_root.join("runtime/duckdb-cli/duckdb"),
+            b"\xCF\xFA\xED\xFELEGACY_DDB",
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension"),
+            b"LEGACY_SPATIAL",
+        )
+        .unwrap();
+
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(portable_root.join("EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: user_root.clone(),
+            legacy_roots: vec![legacy_root.clone()],
+        };
+
+        // 1. Before installing into user_root: portable wins as primary, user_root is
+        //    secondary, legacy is NOT merged so neither whitebox nor duckdb resolves.
+        assert_eq!(
+            discover_runtime_root_opt_with(&inputs),
+            Some(portable_root.clone())
+        );
+        let roots_before = discover_component_execution_roots_with(&inputs).unwrap();
+        assert_eq!(roots_before, vec![portable_root.clone(), user_root.clone()]);
+        assert_eq!(
+            resolve_component_binary_in_roots(&roots_before, "whitebox-cli", &["whitebox_tools"]),
+            None
+        );
+        assert_eq!(
+            resolve_component_binary_in_roots(&roots_before, "duckdb-cli", &["duckdb"]),
+            None
+        );
+
+        // 2. New installs always write to user_root (never portable_root or legacy_root).
+        let writable = discover_writable_runtime_root_with(&inputs).unwrap();
+        assert_eq!(writable, std::fs::canonicalize(&user_root).unwrap());
+        std::fs::create_dir_all(user_root.join("runtime/whitebox-cli")).unwrap();
+        let user_wbt = user_root.join("runtime/whitebox-cli/whitebox_tools");
+        std::fs::write(&user_wbt, b"\xCF\xFA\xED\xFEUSER_WBT").unwrap();
+        std::fs::create_dir_all(user_root.join("runtime/duckdb-cli/ext")).unwrap();
+        let user_ddb = user_root.join("runtime/duckdb-cli/duckdb");
+        let user_spatial = user_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
+        std::fs::write(&user_ddb, b"\xCF\xFA\xED\xFEUSER_DDB").unwrap();
+        std::fs::write(&user_spatial, b"USER_SPATIAL").unwrap();
+
+        // Both inspect AND CLI execution discovery resolve the user-installed binaries
+        // and the sibling DuckDB spatial extension from user_root.
+        let report = inspect_runtime_components_with(&inputs).unwrap();
+        for cid in ["native-gis-runtime", "whitebox-cli", "duckdb-cli"] {
+            let item = report.components.iter().find(|c| c.id == cid).unwrap();
+            assert_eq!(item.status, "ready", "expected {cid} ready");
+        }
+        let roots_after = discover_component_execution_roots_with(&inputs).unwrap();
+        assert_eq!(roots_after, vec![portable_root.clone(), user_root.clone()]);
+        let (wbt_dir, wbt_exe) =
+            resolve_component_binary_in_roots(&roots_after, "whitebox-cli", &["whitebox_tools"])
+                .expect("user-installed whitebox_tools resolved");
+        assert_eq!(wbt_dir, user_root.join("runtime/whitebox-cli"));
+        assert_eq!(wbt_exe, user_wbt);
+        let (ddb_dir, ddb_exe) =
+            resolve_component_binary_in_roots(&roots_after, "duckdb-cli", &["duckdb"])
+                .expect("user-installed duckdb resolved");
+        assert_eq!(ddb_dir, user_root.join("runtime/duckdb-cli"));
+        assert_eq!(ddb_exe, user_ddb);
+        assert_eq!(ddb_dir.join("ext/spatial.duckdb_extension"), user_spatial);
+        assert!(ddb_dir.join("ext/spatial.duckdb_extension").is_file());
+
+        // 3. If user_root aliases legacy_root while portable_root has runtime/gis,
+        //    aliased user_root is NOT appended to execution roots (legacy stays isolated).
+        let aliased_portable = insar_gis::RuntimeRootInputs {
+            user_root: legacy_root.clone(),
+            ..inputs.clone()
+        };
+        let aliased_roots = discover_component_execution_roots_with(&aliased_portable).unwrap();
+        assert_eq!(aliased_roots, vec![portable_root.clone()]);
+        assert_eq!(
+            resolve_component_binary_in_roots(&aliased_roots, "whitebox-cli", &["whitebox_tools"]),
+            None
+        );
+        assert_eq!(
+            resolve_component_binary_in_roots(&aliased_roots, "duckdb-cli", &["duckdb"]),
+            None
+        );
+
+        // 4. Legacy-only fallback (no portable components, empty user_root) returns ONLY
+        //    the validated legacy root and resolves read-only legacy CLI tools without merging.
+        let empty_user = base.join("appdata-empty/EOStage");
+        std::fs::create_dir_all(&empty_user).unwrap();
+        let legacy_only = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("plain-app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root: empty_user,
+            legacy_roots: vec![legacy_root.clone()],
+        };
+        let legacy_roots = discover_component_execution_roots_with(&legacy_only).unwrap();
+        assert_eq!(legacy_roots, vec![legacy_root.clone()]);
+        let (leg_wbt_dir, _) =
+            resolve_component_binary_in_roots(&legacy_roots, "whitebox-cli", &["whitebox_tools"])
+                .expect("read-only legacy whitebox resolved");
+        assert_eq!(leg_wbt_dir, legacy_root.join("runtime/whitebox-cli"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

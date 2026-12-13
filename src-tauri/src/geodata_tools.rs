@@ -18617,15 +18617,18 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "whitebox_run" | "whitebox" => {
-            let rt_root = crate::application::discover_runtime_root()?;
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/whitebox-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (_comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "whitebox-cli",
                 &["whitebox_tools"],
             )
             .ok_or_else(|| {
                 format!(
                     "WHITEBOX_NOT_INSTALLED: 未找到 {}",
-                    rt_root.join("runtime/whitebox-cli/whitebox_tools").display()
+                    rt_roots[0]
+                        .join("runtime/whitebox-cli/whitebox_tools")
+                        .display()
                 )
             })?;
             let mut cmd = std::process::Command::new(&exe);
@@ -18661,18 +18664,19 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "duckdb_sql" | "duckdb" => {
-            let rt_root = crate::application::discover_runtime_root()?;
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/duckdb-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "duckdb-cli",
                 &["duckdb"],
             )
             .ok_or_else(|| {
                 format!(
                     "DUCKDB_NOT_INSTALLED: 未找到 {}",
-                    rt_root.join("runtime/duckdb-cli/duckdb").display()
+                    rt_roots[0].join("runtime/duckdb-cli/duckdb").display()
                 )
             })?;
-            let spatial_ext = rt_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
+            let spatial_ext = comp_dir.join("ext/spatial.duckdb_extension");
             let user_sql = req
                 .sql
                 .as_deref()
@@ -31598,15 +31602,16 @@ fn execute_overture_maps_query(
 
         if tool_name_eq(req, "export_geojson") {
             preflight_safe_output_file(&geojson_dest, "OVERTURE_GEOJSON")?;
-            let rt_root = crate::application::discover_runtime_root()?;
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/duckdb-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "duckdb-cli",
                 &["duckdb"],
             )
             .ok_or_else(|| {
                 format!(
                     "DUCKDB_NOT_INSTALLED: 未找到 {}，无法从 Parquet 导出区域 GeoJSON",
-                    rt_root.join("runtime/duckdb-cli/duckdb").display()
+                    rt_roots[0].join("runtime/duckdb-cli/duckdb").display()
                 )
             })?;
             struct OvertureStageGuard(Option<PathBuf>);
@@ -31634,7 +31639,7 @@ fn execute_overture_maps_query(
             ));
             preflight_safe_output_file(&stage_geojson, "OVERTURE_GEOJSON_STAGE")?;
             let mut stage_guard = OvertureStageGuard(Some(stage_geojson.clone()));
-            let spatial_ext = rt_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
+            let spatial_ext = comp_dir.join("ext/spatial.duckdb_extension");
             let parquet_esc = dest_parquet.to_string_lossy().replace('\'', "''");
             let geo_esc = stage_geojson.to_string_lossy().replace('\'', "''");
             let mut sql = String::new();
@@ -32455,15 +32460,14 @@ files = [\n\
         assert!(shp_path.is_file());
 
         // 4. WhiteboxTools CLI & DuckDB Spatial SQL execution if installed in runtime
-        let rt_root_opt = crate::application::discover_runtime_root().ok();
-        if let Some(rt_root) = rt_root_opt.as_ref().filter(|r| {
-            crate::application::resolve_component_binary(
-                &r.join("runtime/whitebox-cli"),
-                &["whitebox_tools"],
-            )
-            .is_some()
-        }) {
-            let _ = rt_root;
+        let rt_roots = crate::application::discover_component_execution_roots().unwrap_or_default();
+        if crate::application::resolve_component_binary_in_roots(
+            &rt_roots,
+            "whitebox-cli",
+            &["whitebox_tools"],
+        )
+        .is_some()
+        {
             let wbt = execute_open_geodata_query(
                 &dir,
                 &OpenGeodataQueryRequest {
@@ -32495,10 +32499,13 @@ files = [\n\
             assert!(wbt["stdout"].as_str().unwrap().contains("WhiteboxTools"));
         }
 
-        if rt_root_opt.as_ref().is_some_and(|r| {
-            crate::application::resolve_component_binary(&r.join("runtime/duckdb-cli"), &["duckdb"])
-                .is_some()
-        }) {
+        if crate::application::resolve_component_binary_in_roots(
+            &rt_roots,
+            "duckdb-cli",
+            &["duckdb"],
+        )
+        .is_some()
+        {
             let ddb = execute_open_geodata_query(
                 &dir,
                 &OpenGeodataQueryRequest {
