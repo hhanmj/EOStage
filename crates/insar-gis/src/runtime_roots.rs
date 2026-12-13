@@ -580,7 +580,7 @@ fn cached_validate(
     #[cfg(not(unix))]
     {
         let _ = (slot, key_root, watched);
-        return validate();
+        validate()
     }
 
     #[cfg(unix)]
