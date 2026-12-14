@@ -58,6 +58,21 @@ export interface NisarMultiLevelSubsetModalProps {
     estimatedSubsetBytes: number;
     targetSceneIds: string[];
   }) => Promise<void>;
+  /**
+   * Non-RSLC levels (GSLC/GCOV/...) have no V2 Store task path: submit each
+   * scene's remote HDF5 HTTP Range subset as a background job and return
+   * immediately. Must NEVER execute the download inline.
+   */
+  onSubmitBackgroundSubset?: (req: {
+    scene: SceneRow;
+    url: string;
+    productLevel: string;
+    band: "L" | "S";
+    bbox: Bbox;
+    outputDir: string;
+    frequency: string;
+    datasets: string[];
+  }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   onClose: () => void;
   onSubmitted: () => Promise<void> | void;
 }
@@ -143,13 +158,24 @@ function bboxFromGeometryOrMeta(scene: SceneRow): Bbox | null {
       crs: "EPSG:4326",
     };
   }
-  const geom = scene.footprint_geojson as { coordinates?: unknown } | null;
-  const ring = Array.isArray(geom?.coordinates) ? (geom.coordinates[0] as unknown) : null;
-  if (Array.isArray(ring) && ring.length >= 3) {
-    let w = Infinity;
-    let s = Infinity;
-    let e = -Infinity;
-    let n = -Infinity;
+  const geom = scene.footprint_geojson as { type?: string; coordinates?: unknown } | null;
+  // Scan EVERY ring of EVERY polygon (Polygon / MultiPolygon / nested
+  // FeatureCollection rings), not just coordinates[0]: a MultiPolygon
+  // footprint whose second polygon lies west/south of the first would
+  // otherwise produce a too-small bbox and under-estimate the AOI overlap.
+  const rings: number[][][] = [];
+  if (geom?.type === "Polygon" && Array.isArray(geom.coordinates)) {
+    for (const ring of geom.coordinates) if (Array.isArray(ring)) rings.push(ring as number[][]);
+  } else if (geom?.type === "MultiPolygon" && Array.isArray(geom.coordinates)) {
+    for (const poly of geom.coordinates) {
+      if (Array.isArray(poly)) for (const ring of poly) if (Array.isArray(ring)) rings.push(ring as number[][]);
+    }
+  }
+  let w = Infinity;
+  let s = Infinity;
+  let e = -Infinity;
+  let n = -Infinity;
+  for (const ring of rings) {
     for (const pt of ring) {
       if (Array.isArray(pt) && pt.length >= 2) {
         const lon = Number(pt[0]);
@@ -162,9 +188,9 @@ function bboxFromGeometryOrMeta(scene: SceneRow): Bbox | null {
         }
       }
     }
-    if (Number.isFinite(w) && Number.isFinite(s)) {
-      return { west: w, south: s, east: e, north: n, crs: "EPSG:4326" };
-    }
+  }
+  if (Number.isFinite(w) && Number.isFinite(s) && e > w && n > s) {
+    return { west: w, south: s, east: e, north: n, crs: "EPSG:4326" };
   }
   return null;
 }
@@ -240,6 +266,7 @@ export function NisarMultiLevelSubsetModal({
   rslcSelections,
   onPreflightRslcBatch,
   onSubmitRslcBatch,
+  onSubmitBackgroundSubset,
   onClose,
   onSubmitted,
 }: NisarMultiLevelSubsetModalProps) {
@@ -470,101 +497,101 @@ export function NisarMultiLevelSubsetModal({
     setSubmitBusy(true);
     setErrorMsg(null);
     setResultNote(null);
-    let succeeded = 0;
-    let totalSavedBytes = 0;
-    const failures: string[] = [];
 
-    try {
-      if (level === "RSLC" && onSubmitRslcBatch) {
-        try {
-          const totalEst = preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum;
-          recordSubsetSizeEstimate({
-            totalEstimatedBytes: totalEst,
-            sceneEstimates: instantEstimate.perSceneEstimates,
-          });
-          await onSubmitRslcBatch({
-            frequency: frequency === "frequencyB" ? "B" : "A",
-            polarizations: selectedLayers,
-            aoiBbox: editBbox,
-            aoiGeometry: requestedGeometry,
-            outputRoot: cleanOut,
-            estimatedSubsetBytes: totalEst,
-            targetSceneIds: scenes.map((sc) => sc.scene_id),
-          });
-          await Promise.resolve(onSubmitted());
-          onClose();
-        } catch (err) {
-          setErrorMsg(formatBridgeErrorValue(err));
-        }
+    // RSLC must always go through the Store-backed V2 task path (prepare →
+    // confirm → start): task creation returns in milliseconds and all
+    // progress/waiting lives in the Download Center. NEVER fall back to an
+    // inline remote HDF5 download here — that would block the modal for the
+    // whole transfer (the subset-size-proportional stall).
+    if (level === "RSLC") {
+      if (!onSubmitRslcBatch) {
+        setErrorMsg(
+          "当前批次缺少可用的 V2 裁剪任务通道（批次或版本缺失），请重新检索 NISAR RSLC 后再试。",
+        );
+        setSubmitBusy(false);
         return;
       }
-
-      for (const sc of scenes) {
-        const url = extractNisarSubsetDownloadUrl(sc);
-        if (!url) {
-          failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
-          continue;
-        }
-        const estSceneBytes =
-          instantEstimate.perSceneEstimates[sc.scene_id] ||
-          (scenes.length > 0 && (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) > 0
-            ? Math.round((preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) / scenes.length)
-            : 0);
-        if (estSceneBytes > 0) {
-          recordSubsetSizeEstimate({
-            totalEstimatedBytes: estSceneBytes,
-            sceneEstimates: { [sc.scene_id]: estSceneBytes },
-          });
-        }
-        try {
-          const res = (await queryOpenGeodata({
-            dataset: "nisar_hdf5_subset",
-            tool_name: "download",
-            bbox: [editBbox.west, editBbox.south, editBbox.east, editBbox.north],
-            code: sc.scene_id,
-            osm_tag: url,
-            output_path: cleanOut,
-            gee_params: {
-              url,
-              granule_id: sc.scene_id,
-              product_level: level,
-              band,
-              frequency,
-              datasets: selectedLayers,
-            },
-          })) as Record<string, any> | null;
-          if (!res || !res.ok) {
-            throw new Error(formatBridgeErrorValue(res) || "HDF5 裁剪任务未返回成功结果");
-          }
-          if (typeof res.task_id === "string" && res.task_id.trim() && estSceneBytes > 0) {
-            recordSubsetSizeEstimate({
-              taskId: res.task_id.trim(),
-              totalEstimatedBytes: estSceneBytes,
-              sceneEstimates: { [sc.scene_id]: estSceneBytes },
-            });
-          }
-          succeeded += 1;
-          totalSavedBytes += Number(res.downloaded_bytes || 0);
-        } catch (err) {
-          failures.push(`${formatHumanSceneLabel(sc)}: ${formatBridgeErrorValue(err)}`);
-        }
-      }
-
-      if (succeeded > 0) {
+      try {
+        const totalEst = preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum;
+        recordSubsetSizeEstimate({
+          totalEstimatedBytes: totalEst,
+          sceneEstimates: instantEstimate.perSceneEstimates,
+        });
+        await onSubmitRslcBatch({
+          frequency: frequency === "frequencyB" ? "B" : "A",
+          polarizations: selectedLayers,
+          aoiBbox: editBbox,
+          aoiGeometry: requestedGeometry,
+          outputRoot: cleanOut,
+          estimatedSubsetBytes: totalEst,
+          targetSceneIds: scenes.map((sc) => sc.scene_id),
+        });
         await Promise.resolve(onSubmitted());
-        const summaryMsg = `已完成 ${succeeded}/${scenes.length} 景 NISAR ${band}-Band ${level} AOI 在线裁剪（生成 ${formatBytes(totalSavedBytes)}）`;
-        setResultNote(summaryMsg);
-        emitTopToast({ tone: "success", text: summaryMsg });
-        if (failures.length === 0) {
-          onClose();
-        }
+        onClose();
+      } catch (err) {
+        setErrorMsg(formatBridgeErrorValue(err));
+        setSubmitBusy(false);
       }
-      if (failures.length > 0) {
-        setErrorMsg(failures.slice(0, 2).join("；"));
-      }
-    } finally {
-      setSubmitBusy(false);
+      return;
     }
+
+    // Non-RSLC levels (GSLC/GCOV/GUNW/GOFF/ROFF/RIFG) have no V2 Store task
+    // path yet: submit each scene's remote HDF5 HTTP Range subset as a
+    // BACKGROUND job and return immediately. The modal closes; the download
+    // runs off-thread and lands in the Download Center.
+    const queued: string[] = [];
+    const failures: string[] = [];
+    for (const sc of scenes) {
+      const url = extractNisarSubsetDownloadUrl(sc);
+      if (!url) {
+        failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
+        continue;
+      }
+      const estSceneBytes =
+        instantEstimate.perSceneEstimates[sc.scene_id] ||
+        (scenes.length > 0 &&
+        (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) > 0
+          ? Math.round(
+              (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) /
+                scenes.length,
+            )
+          : 0);
+      if (estSceneBytes > 0) {
+        recordSubsetSizeEstimate({
+          totalEstimatedBytes: estSceneBytes,
+          sceneEstimates: { [sc.scene_id]: estSceneBytes },
+        });
+      }
+      try {
+        const res = await onSubmitBackgroundSubset?.({
+          scene: sc,
+          url,
+          productLevel: level,
+          band,
+          bbox: editBbox,
+          outputDir: cleanOut,
+          frequency,
+          datasets: selectedLayers,
+        });
+        if (!res || res.ok !== true || res.queued !== true) {
+          throw new Error(res?.error || "AOI 裁剪任务提交失败");
+        }
+        queued.push(sc.scene_id);
+      } catch (err) {
+        failures.push(`${formatHumanSceneLabel(sc)}: ${formatBridgeErrorValue(err)}`);
+      }
+    }
+
+    if (queued.length > 0) {
+      const summaryMsg = `已创建 ${queued.length}/${scenes.length} 景 NISAR ${band}-Band ${level} AOI 裁剪下载任务（后台执行），请在下载中心查看进度。`;
+      setResultNote(summaryMsg);
+      emitTopToast({ tone: "success", text: summaryMsg });
+      onClose();
+    }
+    if (failures.length > 0) {
+      setErrorMsg(failures.slice(0, 2).join("；"));
+    }
+    setSubmitBusy(false);
   };
 
   return (

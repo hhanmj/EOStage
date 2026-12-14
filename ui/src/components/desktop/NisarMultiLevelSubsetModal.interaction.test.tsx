@@ -194,3 +194,79 @@ test("Item 4: NisarMultiLevelSubsetModal map disables legacy Leaflet attribution
   assert.equal(attrBtn.getAttribute("aria-expanded"), "false");
   assert.equal(view.queryByTestId("aoi-draw-map-attribution-popover"), null);
 });
+
+test("Bug 1: RSLC without a V2 batch callback must NOT fall back to an inline remote download — it fails closed with a clear message", async () => {
+  const scenes = [makeNisarScene(1, {
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_RSLC.h5",
+        file_name: "NISAR_L1_PR_RSLC.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: 2_000_000_000,
+      },
+    ],
+  })];
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => {
+    const text = view.getByTestId("nisar-multilevel-subset-modal").textContent ?? "";
+    assert.ok(
+      text.includes("V2 裁剪任务通道") || text.includes("批次或版本缺失"),
+      `Expected a fail-closed message about the missing V2 batch path, got: ${text}`,
+    );
+  });
+});
+
+test("Bug 1: non-RSLC GSLC submit enqueues background jobs via onSubmitBackgroundSubset and closes the modal immediately (never an inline download)", async () => {
+  const scenes = [makeNisarScene(1, {
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L2_GSLC.h5",
+        file_name: "NISAR_L2_GSLC.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: 2_000_000_000,
+      },
+    ],
+  })];
+  const submitted: Array<{ sceneId: string; url: string }> = [];
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="GSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundSubset={async (req) => {
+        submitted.push({ sceneId: req.scene.scene_id, url: req.url });
+        return { ok: true, queued: true };
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].url, "https://datapool.asf.alaska.edu/NISAR/NISAR_L2_GSLC.h5");
+  const text = view.getByTestId("nisar-multilevel-subset-modal").textContent ?? "";
+  assert.ok(text.includes("已创建") && text.includes("下载中心"), `Expected a Download Center notice, got: ${text}`);
+});

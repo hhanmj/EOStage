@@ -11721,6 +11721,33 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
   return null;
 }
 
+/**
+ * Non-blocking NISAR AOI subset download submission. Returns immediately
+ * ({queued: true}) after the background job is armed; all remote HDF5 HTTP
+ * Range work runs off the calling thread and lands in the Download Center.
+ */
+export async function submitNisarSubsetDownload(request: {
+  url: string;
+  granule_id: string;
+  product_level: string;
+  band: string;
+  bbox_wgs84: [number, number, number, number];
+  output_dir: string;
+  frequency?: string;
+  datasets?: string[];
+}): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof (bridge.application as any).nisarSubsetSubmitBackground === "function"
+    ) {
+      return await (bridge.application as any).nisarSubsetSubmitBackground(request);
+    }
+  }
+  return null;
+}
+
 export async function fetchGeodataPreviewDataUrl(
   url: string,
 ): Promise<{ ok: boolean; data_url?: string; error?: string }> {

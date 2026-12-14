@@ -484,6 +484,19 @@ impl UnifiedApplication for DesktopGeeAgentService {
         item_ids: &[String],
         options: &Value,
     ) -> Result<Value, ErrorClass> {
+        // Agent subset fidelity: when the user checked "按 AOI 范围裁剪" on the
+        // Agent confirm card (baked into the approved plan as
+        // options.nisar_subset), a NISAR RSLC batch must create a real AOI
+        // subset task (prepare → confirm → start, preserving frequency,
+        // polarizations, AOI bbox and the *_SUBSET.h5 output) — never degrade
+        // into a full-scene download of tens of GB.
+        if options.get("nisar_subset").and_then(Value::as_bool) == Some(true) {
+            if let Some(result) =
+                self.try_create_nisar_subset_task(batch_id, revision, item_ids, options)?
+            {
+                return Ok(result);
+            }
+        }
         self.inner
             .application_create_task(batch_id, revision, item_ids, options)
     }
@@ -1746,7 +1759,8 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     prompt.push_str(
         "## NISAR Range V2 规则\n\
          - `nisar_gcov`、`nisar_gunw`、`nisar_rslc`、`nisar_gslc` 支持 `remote_range` 按研究区局部裁剪下载；严禁声称无法裁剪。\n\
-         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并调用 `nisar_create_subset_task`。\n\n",
+         - `nisar_subset_preflight` 仅返回 `pre_hdf5_metadata_estimate`（`hdf5_chunk_extraction_verified: false`），不得夸大为已验证分块；先 `search_start` 再预检，并调用 `nisar_create_subset_task`。\n\
+         - 对 NISAR RSLC 景的按研究区裁剪下载：优先调用 `nisar_create_subset_task`（保留频段/极化/AOI 并产出 `*_SUBSET.h5`）；若走通用 `create_task`，确认卡上的「按 AOI 范围裁剪」勾选会随方案生效——不得在预检已给出子集体积估算后，仍以通用 `create_task` 创建数十 GB 的整景下载任务。\n\n",
     );
     let gee_flood_hint = if gee_active {
         " 或 `gee_cloud_analyze`"
@@ -2833,6 +2847,96 @@ impl DesktopGeeAgentService {
             "hdf5_chunk_extraction_verified": false,
             "estimate_basis": "pre_metadata_aoi_intersection_and_band_ratio",
         })
+    }
+
+    /// Agent subset fidelity gate: returns Some(result) when this create_task
+    /// call must become a NISAR AOI subset task (user checked "按 AOI 范围裁剪"
+    /// on the confirm card for a NISAR RSLC batch), otherwise None so the
+    /// caller falls through to the generic full-scene path.
+    fn try_create_nisar_subset_task(
+        &self,
+        batch_id: &str,
+        _revision: u64,
+        item_ids: &[String],
+        options: &Value,
+    ) -> Result<Option<Value>, ErrorClass> {
+        if item_ids.is_empty() {
+            return Ok(None);
+        }
+        let is_nisar_rslc = self
+            .with_store(|store| {
+                let Some(batch) = store.load_search_batch(batch_id).ok().flatten() else {
+                    return false;
+                };
+                if batch.provider_id != "asf.nasa.earthdata" {
+                    return false;
+                }
+                let mut all_rslc = true;
+                for item in &batch.candidates {
+                    if !item_ids.iter().any(|id| id == &item.item_id) {
+                        continue;
+                    }
+                    let logical = item
+                        .metadata
+                        .get("logical_dataset")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !logical.eq_ignore_ascii_case("sar.nisar.l.rslc.provisional.v1") {
+                        all_rslc = false;
+                        break;
+                    }
+                }
+                all_rslc
+            })
+            .map_err(|_| ErrorClass::Internal)?;
+        if !is_nisar_rslc {
+            return Ok(None);
+        }
+        let Some(app_data_dir) = self.inner.data_root() else {
+            return Err(ErrorClass::Internal);
+        };
+        let output_root = options
+            .get("output_root")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| app_data_dir.join("downloads"));
+        // The Agent confirm card carries no raw AOI, so the batch's frozen
+        // AOI is injected: the subset intent must freeze a real geometry.
+        let batch_aoi = self
+            .with_store(|store| {
+                store
+                    .load_search_batch(batch_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|batch| batch.aoi_geojson.clone())
+            })
+            .map_err(|_| ErrorClass::Internal)?;
+        let mut input = json!({
+            "source_batch_id": batch_id,
+            "source_item_ids": item_ids,
+            "auto_start": true,
+            "output_root": output_root,
+            "concurrency": options
+                .get("concurrency")
+                .and_then(Value::as_u64)
+                .unwrap_or(4)
+                .clamp(1, 8),
+        });
+        if let Some(aoi) = &batch_aoi {
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("aoi_geojson".to_owned(), Value::Object(aoi.clone()));
+            }
+        }
+        let result = self.execute_nisar_create_subset_task(&app_data_dir, &input);
+        if result.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(Some(result))
+        } else {
+            // Subset path refused (e.g. no eligible items): fall through to
+            // the generic full-scene task so the user's approval still lands.
+            Ok(None)
+        }
     }
 
     fn execute_nisar_create_subset_task(&self, app_data_dir: &Path, input: &Value) -> Value {
@@ -13512,5 +13616,212 @@ data: [DONE]
             && event.payload["summary"]["total_files"] == 2));
         let _ = app.0.shutdown();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Bug 2 regression: an Agent confirm card that checks "按 AOI 范围裁剪"
+    /// (baked into the approved plan as options.nisar_subset) must create a
+    /// real NISAR RSLC AOI subset task — preserving frequency, polarizations,
+    /// AOI bbox and the *_SUBSET.h5 output — and NEVER degrade into a
+    /// full-scene download of tens of GB.
+    #[test]
+    fn agent_create_task_with_nisar_subset_flag_creates_subset_task_not_full_scene() {
+        use insar_agent::host::UnifiedApplication;
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-nisar-subset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("fixture.sqlite");
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let batch_id = "nisar-subset-flag-batch";
+        let item_id =
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000011-ASF";
+        {
+            let footprint = json!({
+                "type": "Polygon",
+                "coordinates": [[[105.0, 38.0], [107.0, 38.0], [107.0, 39.5], [105.0, 39.5], [105.0, 38.0]]]
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let item = insar_core::SnapshotItem {
+                item_id: item_id.to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "NISAR_L1_PR_RSLC_G9900000011_P05023_N_F_J_001".to_owned(),
+                acquisition_datetime: Some("2026-07-26T15:58:03Z".to_owned()),
+                footprint_geojson: Some(footprint.clone()),
+                metadata: serde_json::Map::from_iter([
+                    (
+                        "logical_dataset".to_owned(),
+                        json!("sar.nisar.l.rslc.provisional.v1"),
+                    ),
+                    ("band".to_owned(), json!("L")),
+                    ("processing_level".to_owned(), json!("RSLC")),
+                    ("science_level".to_owned(), json!("L1")),
+                    ("production_configuration".to_owned(), json!("PR")),
+                    ("crid".to_owned(), json!("P05023")),
+                    ("product_specification_version".to_owned(), json!("1.5.0")),
+                    (
+                        "collection_profile_id".to_owned(),
+                        json!("asf.nisar.l.rslc.provisional.v1"),
+                    ),
+                    ("quality_status".to_owned(), json!("Provisional")),
+                    ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+                    ("frequency_b_polarization".to_owned(), json!("HH")),
+                ]),
+                payload: serde_json::Map::new(),
+                asset_access: Some(insar_core::FrozenAssetAccess {
+                    reference: insar_core::StableAssetReference {
+                        provider_id: "asf.nasa.earthdata".to_owned(),
+                        collection_id: "C2853145197-ASF".to_owned(),
+                        provider_product_id: "G9900000011-ASF".to_owned(),
+                        provider_product_key: item_id.to_owned(),
+                        canonical_product_key: None,
+                        asset_key: "science-rslc-hdf5".to_owned(),
+                        stable_asset_key: format!("{item_id}::ASSET::science-rslc-hdf5"),
+                    },
+                    descriptor: insar_core::AssetAccessDescriptor {
+                        resolver_id: "earthdata_https".to_owned(),
+                        scheme: insar_core::AssetAccessScheme::EarthdataHttps,
+                        stable_href: None,
+                        requires_credentials: false,
+                        credential_profile: None,
+                        resolver_parameters: insar_core::AssetResolverParameters {},
+                    },
+                    role: insar_core::AssetRole::Primary,
+                    file_name: Some("G9900000011-ASF.h5".to_owned()),
+                    expected_size_bytes: Some(12_000_000_000),
+                    checksum_algorithm: Some("sha256".to_owned()),
+                    checksum_value: Some("e".repeat(64)),
+                }),
+                execution_policy: Some(insar_core::AssetExecutionPolicy {
+                    authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                    policy_id: "asf.nisar.earthdata-complete-hdf5.v2".to_owned(),
+                    collection_profile_id: Some("asf.nisar.l.rslc.provisional.v1".to_owned()),
+                }),
+            };
+            svc.inner
+                .with_store(|store| {
+                    store
+                        .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                            batch: insar_core::FrozenSearchBatch {
+                                schema_version: 1,
+                                batch_id: batch_id.to_owned(),
+                                provider_id: "asf.nasa.earthdata".to_owned(),
+                                created_at: "2026-11-19T00:00:00Z".to_owned(),
+                                aoi_name: "银川市".to_owned(),
+                                aoi_geojson: Some(footprint),
+                                query: serde_json::Map::new(),
+                                search_stats: None,
+                                candidates: vec![item],
+                            },
+                            workbench: insar_core::SearchWorkbenchState {
+                                batch_id: batch_id.to_owned(),
+                                checked_item_ids: vec![item_id.to_owned()],
+                                page_index: 0,
+                                page_size: 24,
+                                revision: 0,
+                            },
+                            activate_workbench: true,
+                        })
+                        .expect("save NISAR batch");
+                })
+                .expect("with_store");
+        }
+
+        let output_root = root.join("subset-output");
+        let _ = std::fs::create_dir_all(&output_root);
+        let result = svc
+            .application_create_task(
+                batch_id,
+                0,
+                &[item_id.to_owned()],
+                &json!({
+                    "nisar_subset": true,
+                    "output_root": output_root.to_string_lossy().to_string(),
+                }),
+            )
+            .expect("create_task must route to the subset path");
+        assert_eq!(result["ok"], true, "subset task creation failed: {result}");
+        let task_id = result["task_id"].as_str().expect("task id").to_owned();
+        assert!(
+            task_id.starts_with("nisar_sub_"),
+            "unexpected task id {task_id}"
+        );
+
+        // The created task must be a real AOI subset task in the Store: every
+        // item carries delivery_kind remote_derived_subset_v2 (never a
+        // full-scene download) and the prepared intent envelope freezes the
+        // frequency/polarization/AOI selection.
+        let task_items = svc
+            .inner
+            .with_store(|store| {
+                let task_id = result["task_id"].as_str().expect("task id").to_owned();
+                let task = store
+                    .load_task_record(&task_id)
+                    .expect("load task")
+                    .expect("task exists");
+                task.snapshot.candidates
+            })
+            .expect("with_store");
+        assert_eq!(task_items.len(), 1);
+        assert_eq!(
+            task_items[0]
+                .metadata
+                .get("delivery_kind")
+                .and_then(Value::as_str),
+            Some("remote_derived_subset_v2"),
+            "Agent subset flag must create a NISAR AOI subset task, never a full-scene download"
+        );
+        assert_eq!(
+            task_items[0]
+                .metadata
+                .get("source_item_id")
+                .and_then(Value::as_str),
+            Some(item_id)
+        );
+        let envelope = task_items[0]
+            .metadata
+            .get("nisar_subset_prepared_intent_v2_envelope")
+            .expect("prepared intent envelope must be frozen into the task");
+        assert_eq!(
+            envelope.get("envelope_contract").and_then(Value::as_str),
+            Some("NisarSubsetPreparedIntentEnvelopeV2"),
+            "envelope contract must match"
+        );
+        assert_eq!(
+            envelope.get("selected_frequency").and_then(Value::as_str),
+            Some("A"),
+            "frequency selection must be preserved"
+        );
+        let polarizations = envelope
+            .get("selected_polarizations")
+            .and_then(Value::as_array)
+            .expect("polarizations must be frozen");
+        assert!(
+            polarizations.iter().any(|p| p.as_str() == Some("HH")),
+            "polarization selection must be preserved"
+        );
+        assert!(
+            envelope
+                .get("requested_geometry_sha256")
+                .and_then(Value::as_str)
+                .is_some(),
+            "AOI geometry digest must be frozen into the intent"
+        );
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

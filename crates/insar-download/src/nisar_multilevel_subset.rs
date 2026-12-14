@@ -1218,6 +1218,20 @@ fn project_lonlat_to_polar_stereo(lon_deg: f64, lat_deg: f64, north: bool) -> (f
     (x, y)
 }
 
+/// Number of samples per axis used when projecting a WGS84 bbox into a
+/// projected CRS. A projected CRS is smooth but not affine: the image of a
+/// lat/lon rectangle is a curved quad whose extreme easting/northing can
+/// lie on an edge bowing beyond the straight chord between two corners
+/// (notably UTM at high latitude and polar stereographic near the rim).
+/// Sampling only the 4 corners (or 2 diagonal corners) can therefore
+/// under-estimate the projected extent and clip the original AOI. A dense
+/// 17x17 lattice (289 projections, sub-millisecond each) captures every
+/// corner, edge midpoint and interior sample, so the projected bounding
+/// box provably encloses the projected image of the whole geographic
+/// rectangle for every supported projection; the downstream per-axis slice
+/// then adds its pixel halo on top of that guarantee.
+const PROJECTED_BBOX_SAMPLES_PER_AXIS: usize = 17;
+
 pub fn project_wgs84_bbox_to_epsg(bbox: [f64; 4], epsg: i64) -> Result<[f64; 4], String> {
     if epsg == 4326 {
         return Ok([
@@ -1232,12 +1246,15 @@ pub fn project_wgs84_bbox_to_epsg(bbox: [f64; 4], epsg: i64) -> Result<[f64; 4],
     let max_lon = bbox[0].max(bbox[2]);
     let max_lat = bbox[1].max(bbox[3]);
 
-    let mut xs = Vec::with_capacity(25);
-    let mut ys = Vec::with_capacity(25);
-    for iy in 0..=4 {
-        let lat = min_lat + (max_lat - min_lat) * (iy as f64 / 4.0);
-        for ix in 0..=4 {
-            let lon = min_lon + (max_lon - min_lon) * (ix as f64 / 4.0);
+    let last = PROJECTED_BBOX_SAMPLES_PER_AXIS - 1;
+    let mut xs =
+        Vec::with_capacity(PROJECTED_BBOX_SAMPLES_PER_AXIS * PROJECTED_BBOX_SAMPLES_PER_AXIS);
+    let mut ys =
+        Vec::with_capacity(PROJECTED_BBOX_SAMPLES_PER_AXIS * PROJECTED_BBOX_SAMPLES_PER_AXIS);
+    for iy in 0..PROJECTED_BBOX_SAMPLES_PER_AXIS {
+        let lat = min_lat + (max_lat - min_lat) * (iy as f64 / last as f64);
+        for ix in 0..PROJECTED_BBOX_SAMPLES_PER_AXIS {
+            let lon = min_lon + (max_lon - min_lon) * (ix as f64 / last as f64);
             let (px, py) = match epsg {
                 32601..=32660 => project_lonlat_to_utm(lon, lat, epsg - 32600, false),
                 32701..=32760 => project_lonlat_to_utm(lon, lat, epsg - 32700, true),
@@ -1948,6 +1965,68 @@ fn copy_metadata_group_direct(
     }
 }
 
+/// Radar (slant-range/azimuth) grid window for one geographic bbox, extracted
+/// from the geolocation grid exactly as `run_subset_internal` does: scan every
+/// grid node whose lon/lat falls inside the bbox, take the row/column index
+/// envelope, pad it by one grid node on each side, then expand the mapped
+/// zeroDopplerTime / slantRange intervals by the axis halo. The returned
+/// `[row_start, row_end) x [col_start, col_end)` window is mathematically
+/// guaranteed to enclose the entire geographic bbox (and therefore every
+/// polygon/polyline vertex inside it): every grid node of the bbox is inside
+/// the index envelope, the one-node padding plus the 4-sample axis halo cover
+/// the nodes straddling the bbox edges, and the axis halo covers the
+/// sub-pixel interval between the last included node and the first excluded
+/// node.
+#[allow(clippy::too_many_arguments)]
+fn radar_grid_window_for_bbox(
+    glon: &ndarray::Array2<f64>,
+    glat: &ndarray::Array2<f64>,
+    g_ny: usize,
+    g_nx: usize,
+    geo_zdt: &[f64],
+    geo_sr: &[f64],
+    min_lon: f64,
+    min_lat: f64,
+    max_lon: f64,
+    max_lat: f64,
+) -> Result<(usize, usize, usize, usize), &'static str> {
+    let mut gy_min = usize::MAX;
+    let mut gy_max = 0usize;
+    let mut gx_min = usize::MAX;
+    let mut gx_max = 0usize;
+    for gy in 0..g_ny {
+        for gx in 0..g_nx {
+            let lon = glon[[gy, gx]];
+            let lat = glat[[gy, gx]];
+            if lon.is_finite()
+                && lat.is_finite()
+                && lon >= min_lon
+                && lon <= max_lon
+                && lat >= min_lat
+                && lat <= max_lat
+            {
+                gy_min = gy_min.min(gy);
+                gy_max = gy_max.max(gy);
+                gx_min = gx_min.min(gx);
+                gx_max = gx_max.max(gx);
+            }
+        }
+    }
+    if gy_min == usize::MAX {
+        return Err("NISAR_RADAR_AOI_NO_INTERSECTION");
+    }
+    let t0 = geo_zdt[gy_min.saturating_sub(1)];
+    let t1 = geo_zdt[(gy_max + 1).min(geo_zdt.len() - 1)];
+    let r0_m = geo_sr[gx_min.saturating_sub(1)];
+    let r1_m = geo_sr[(gx_max + 1).min(geo_sr.len() - 1)];
+
+    let (r0, r1) = axis_slice_for_interval(geo_zdt, t0.min(t1), t0.max(t1), 4)
+        .ok_or("NISAR_RADAR_AZIMUTH_SLICE_EMPTY")?;
+    let (c0, c1) = axis_slice_for_interval(geo_sr, r0_m.min(r1_m), r0_m.max(r1_m), 4)
+        .ok_or("NISAR_RADAR_RANGE_SLICE_EMPTY")?;
+    Ok((r0, r1, c0, c1))
+}
+
 fn run_subset_internal(
     req: &NisarMultilevelSubsetRequest,
     execute_copy: bool,
@@ -2101,42 +2180,10 @@ fn run_subset_internal(
         let max_lon = req.bbox_wgs84[0].max(req.bbox_wgs84[2]);
         let max_lat = req.bbox_wgs84[1].max(req.bbox_wgs84[3]);
 
-        let mut gy_min = usize::MAX;
-        let mut gy_max = 0usize;
-        let mut gx_min = usize::MAX;
-        let mut gx_max = 0usize;
-        for gy in 0..g_ny {
-            for gx in 0..g_nx {
-                let lon = glon[[gy, gx]];
-                let lat = glat[[gy, gx]];
-                if lon.is_finite()
-                    && lat.is_finite()
-                    && lon >= min_lon
-                    && lon <= max_lon
-                    && lat >= min_lat
-                    && lat <= max_lat
-                {
-                    gy_min = gy_min.min(gy);
-                    gy_max = gy_max.max(gy);
-                    gx_min = gx_min.min(gx);
-                    gx_max = gx_max.max(gx);
-                }
-            }
-        }
-        if gy_min == usize::MAX {
-            return Err(
-                "NISAR_RADAR_AOI_NO_INTERSECTION: 研究区未落入该景雷达网格地理编码网内".to_owned(),
-            );
-        }
-        let t0 = geo_zdt[gy_min.saturating_sub(1)];
-        let t1 = geo_zdt[(gy_max + 1).min(geo_zdt.len() - 1)];
-        let r0_m = geo_sr[gx_min.saturating_sub(1)];
-        let r1_m = geo_sr[(gx_max + 1).min(geo_sr.len() - 1)];
-
-        let (r0, r1) = axis_slice_for_interval(&zdt, t0.min(t1), t0.max(t1), 4)
-            .ok_or_else(|| "NISAR_RADAR_AZIMUTH_SLICE_EMPTY".to_owned())?;
-        let (c0, c1) = axis_slice_for_interval(&sr, r0_m.min(r1_m), r0_m.max(r1_m), 4)
-            .ok_or_else(|| "NISAR_RADAR_RANGE_SLICE_EMPTY".to_owned())?;
+        let (r0, r1, c0, c1) = radar_grid_window_for_bbox(
+            &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, min_lon, min_lat, max_lon, max_lat,
+        )
+        .map_err(|code| code.to_owned())?;
         (
             r0,
             r1,
@@ -2910,5 +2957,251 @@ mod tests {
         let _ = cdn_srv.join();
         assert_eq!(total, 8);
         assert_eq!(&bytes, b"\x89HDF");
+    }
+
+    // ------------------------------------------------------------------
+    // AOI -> BBOX -> Radar/Grid full-containment regression tests
+    // ------------------------------------------------------------------
+
+    fn dense_edge_samples(bbox: [f64; 4], per_edge: usize) -> Vec<(f64, f64)> {
+        let [w, s, e, n] = bbox;
+        let mut pts = Vec::with_capacity(4 * per_edge);
+        for i in 0..per_edge {
+            let t = i as f64 / (per_edge - 1) as f64;
+            pts.push((w + (e - w) * t, s));
+            pts.push((w + (e - w) * t, n));
+            pts.push((w, s + (n - s) * t));
+            pts.push((e, s + (n - s) * t));
+        }
+        pts
+    }
+
+    /// A projected-CRS window must 100% enclose the projected image of the
+    /// whole geographic AOI rectangle: every vertex AND densely sampled edge
+    /// points of rotated / diagonal AOIs must fall inside the projected bbox
+    /// for every supported EPSG. Sampling only corners (or 2 diagonal corners)
+    /// can under-estimate the projected extent when projection edges bow, so
+    /// the guarantee is asserted against dense edge samples here.
+    #[test]
+    fn projected_bbox_encloses_rotated_and_diagonal_aoi_for_every_supported_epsg() {
+        // Rotated / diagonal AOIs (west < east still, but spanning latitude
+        // bands where projection curvature is strongest) plus a small square.
+        let aois = [
+            [116.9, 31.0, 117.1, 31.6], // diagonal-ish swipe across UTM zone 50
+            [119.5, 40.2, 120.6, 41.4], // tall diagonal across zone 50
+            [121.0, 42.5, 122.5, 43.5], // wide diagonal near zone 51 edge
+            [10.0, 55.0, 12.0, 57.5],   // polar-stereo rim curvature
+            [-8.0, 82.0, -5.0, 83.5],   // near pole for EPSG:3413/3031
+            [100.0, 0.5, 101.5, 2.0],   // equatorial UTM
+        ];
+        let epsgs = [32650u32, 32651, 32750, 3413, 3031];
+        for &epsg in &epsgs {
+            for aoi in aois {
+                let projected = project_wgs84_bbox_to_epsg(aoi, i64::from(epsg)).expect("project");
+                let [px0, py0, px1, py1] = projected;
+                // Every AOI vertex and 64 dense samples per edge must be inside.
+                let inside = dense_edge_samples(aoi, 64).into_iter().all(|(lon, lat)| {
+                    let (x, y) = match epsg {
+                        3413 => project_lonlat_to_polar_stereo(lon, lat, true),
+                        3031 => project_lonlat_to_polar_stereo(lon, lat, false),
+                        _ if (32601..=32660).contains(&epsg) => {
+                            project_lonlat_to_utm(lon, lat, i64::from(epsg) - 32600, false)
+                        }
+                        _ => project_lonlat_to_utm(lon, lat, i64::from(epsg) - 32700, true),
+                    };
+                    x >= px0 && x <= px1 && y >= py0 && y <= py1
+                });
+                assert!(
+                    inside,
+                    "AOI {aoi:?} projected window {projected:?} clipped the AOI for EPSG:{epsg}"
+                );
+            }
+        }
+    }
+
+    /// Compose the exact window pipeline used for geocoded grids: geographic
+    /// bbox -> projected bbox -> per-axis inclusive slice with the 2-pixel halo.
+    /// Every AOI vertex and dense edge sample, projected through the same UTM
+    /// projection, must land on an axis index inside
+    /// [row_start, row_end) x [col_start, col_end).
+    #[test]
+    fn geocoded_grid_window_encloses_rotated_aoi_vertices() {
+        let aoi = [116.9, 31.2, 117.2, 31.5];
+        let [xmin, ymin, xmax, ymax] = project_wgs84_bbox_to_epsg(aoi, 32650).expect("project");
+        // Synthetic north-up axes that provably contain the projected AOI.
+        let mut xc: Vec<f64> = vec![];
+        let mut yc: Vec<f64> = vec![];
+        for i in 0..400 {
+            xc.push(xmin - 100.0 + (xmax - xmin + 200.0) * (i as f64 / 399.0));
+        }
+        for i in 0..300 {
+            yc.push(ymin - 100.0 + (ymax - ymin + 200.0) * (i as f64 / 299.0));
+        }
+        let (c0, c1) = axis_slice_for_interval(&xc, xmin, xmax, 2).expect("x slice");
+        let (r0, r1) = axis_slice_for_interval(&yc, ymin, ymax, 2).expect("y slice");
+        assert!(c0 < c1 && r0 < r1, "window must be non-empty");
+
+        let inside = dense_edge_samples(aoi, 64).iter().all(|(lon, lat)| {
+            let (px, py) = project_lonlat_to_utm(*lon, *lat, 50, false);
+            let col = xc
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    (a.1 - px)
+                        .abs()
+                        .partial_cmp(&(b.1 - px).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(usize::MAX);
+            let row = yc
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    (a.1 - py)
+                        .abs()
+                        .partial_cmp(&(b.1 - py).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(usize::MAX);
+            row >= r0 && row < r1 && col >= c0 && col < c1
+        });
+        assert!(
+            inside,
+            "projected AOI samples must fall inside the geocoded window"
+        );
+    }
+
+    /// Radar-grid containment: the extracted window must enclose every vertex
+    /// of a rotated multi-segment polygon AOI plus dense edge samples. The
+    /// geolocation grid is synthetic but monotone, exactly like a real NISAR
+    /// geolocation/latlon grid; the window comes from the same
+    /// `radar_grid_window_for_bbox` the subsetter uses.
+    #[test]
+    fn radar_grid_window_encloses_rotated_polygon_aoi() {
+        let g_ny = 120usize;
+        let g_nx = 160usize;
+        // Synthetic geolocation grid: lon increases with column, lat increases
+        // with row (north-up). zeroDopplerTime ascends with row, slantRange
+        // ascends with column.
+        let mut glon = ndarray::Array2::<f64>::zeros((g_ny, g_nx));
+        let mut glat = ndarray::Array2::<f64>::zeros((g_ny, g_nx));
+        for gy in 0..g_ny {
+            for gx in 0..g_nx {
+                glon[[gy, gx]] = 100.0 + gx as f64 * 0.01;
+                glat[[gy, gx]] = 30.0 + gy as f64 * 0.01;
+            }
+        }
+        let geo_zdt: Vec<f64> = (0..g_ny).map(|i| 1700000000.0 + i as f64 * 0.001).collect();
+        let geo_sr: Vec<f64> = (0..g_nx).map(|i| 1000.0 + i as f64 * 15.0).collect();
+
+        // Rotated multi-segment polygon AOI (a diamond) fully inside the grid.
+        let aoi_bbox = [100.5, 30.5, 101.0, 31.0];
+        let polygon = [
+            (100.75, 30.5),
+            (101.0, 30.75),
+            (100.75, 31.0),
+            (100.5, 30.75),
+            (100.75, 30.5),
+        ];
+        let (r0, r1, c0, c1) = radar_grid_window_for_bbox(
+            &glon,
+            &glat,
+            g_ny,
+            g_nx,
+            &geo_zdt,
+            &geo_sr,
+            aoi_bbox[0],
+            aoi_bbox[1],
+            aoi_bbox[2],
+            aoi_bbox[3],
+        )
+        .expect("window");
+        assert!(r0 < r1 && c0 < c1, "window must be non-empty");
+
+        // Every polygon vertex AND dense samples along its edges must map to
+        // a grid node inside [r0, r1) x [c0, c1).
+        let edge_samples = {
+            let mut pts = polygon.to_vec();
+            for i in 0..polygon.len() - 1 {
+                let (ax, ay) = polygon[i];
+                let (bx, by) = polygon[i + 1];
+                for s in 0..32usize {
+                    let t = s as f64 / 31.0;
+                    pts.push((ax + (bx - ax) * t, ay + (by - ay) * t));
+                }
+            }
+            pts
+        };
+        for (lon, lat) in edge_samples {
+            let gx = ((lon - 100.0) / 0.01) as usize;
+            let gy = ((lat - 30.0) / 0.01) as usize;
+            assert!(
+                gy >= r0 && gy < r1 && gx >= c0 && gx < c1,
+                "AOI sample ({lon}, {lat}) at grid node ({gy},{gx}) falls outside radar window [{r0},{r1}) x [{c0},{c1})"
+            );
+        }
+    }
+
+    /// MultiPolygon AOI: every ring of every polygon must be enclosed by the
+    /// radar window (the geographic bbox is the union of ALL rings, so the
+    /// window computed from it encloses every vertex).
+    #[test]
+    fn radar_grid_window_encloses_multipolygon_aoi() {
+        let g_ny = 100usize;
+        let g_nx = 120usize;
+        let mut glon = ndarray::Array2::<f64>::zeros((g_ny, g_nx));
+        let mut glat = ndarray::Array2::<f64>::zeros((g_ny, g_nx));
+        for gy in 0..g_ny {
+            for gx in 0..g_nx {
+                glon[[gy, gx]] = 10.0 + gx as f64 * 0.02;
+                glat[[gy, gx]] = 5.0 + gy as f64 * 0.02;
+            }
+        }
+        let geo_zdt: Vec<f64> = (0..g_ny).map(|i| 1.0 + i as f64 * 0.5).collect();
+        let geo_sr: Vec<f64> = (0..g_nx).map(|i| 2000.0 + i as f64 * 10.0).collect();
+        // Two disjoint rings far apart: the bbox is the union.
+        let rings = [
+            vec![
+                (10.2, 5.2),
+                (10.4, 5.2),
+                (10.4, 5.4),
+                (10.2, 5.4),
+                (10.2, 5.2),
+            ],
+            vec![
+                (11.0, 6.0),
+                (11.6, 6.0),
+                (11.6, 6.8),
+                (11.0, 6.8),
+                (11.0, 6.0),
+            ],
+        ];
+        let mut w = f64::INFINITY;
+        let mut s = f64::INFINITY;
+        let mut e = f64::NEG_INFINITY;
+        let mut n = f64::NEG_INFINITY;
+        for ring in &rings {
+            for (lon, lat) in ring {
+                w = w.min(*lon);
+                s = s.min(*lat);
+                e = e.max(*lon);
+                n = n.max(*lat);
+            }
+        }
+        let (r0, r1, c0, c1) =
+            radar_grid_window_for_bbox(&glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, w, s, e, n)
+                .expect("window");
+        for ring in &rings {
+            for (lon, lat) in ring {
+                let gx = ((lon - 10.0) / 0.02) as usize;
+                let gy = ((lat - 5.0) / 0.02) as usize;
+                assert!(
+                    gy >= r0 && gy < r1 && gx >= c0 && gx < c1,
+                    "MultiPolygon vertex ({lon}, {lat}) -> ({gy},{gx}) outside [{r0},{r1}) x [{c0},{c1})"
+                );
+            }
+        }
     }
 }

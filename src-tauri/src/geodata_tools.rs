@@ -28781,6 +28781,75 @@ fn scan_local_slc_dates_in_directory(dir: &Path) -> Result<Value, String> {
     }))
 }
 
+/// Submit one NISAR HDF5 AOI subset download for BACKGROUND execution and
+/// return immediately. Task-creation entry points must never run remote HDF5
+/// HTTP Range reads, metadata probes, or the subset writer inline: the modal
+/// would block for the whole transfer. Instead the work is detached onto its
+/// own thread; the caller gets `{queued: true}` in milliseconds and tracks
+/// progress/result in the Download Center (the job records its external
+/// download task when it lands, exactly like every other geodata download).
+pub fn submit_nisar_subset_download_background(
+    app: &tauri::AppHandle,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    request: &insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest,
+) -> Result<serde_json::Value, String> {
+    use tauri::Emitter;
+    let granule_id_worker = request.granule_id.clone();
+    let granule_id_return = request.granule_id.clone();
+    let level = request.product_level.clone();
+    let band = request.band.clone();
+    let output_root = request.output_dir.clone();
+    let bbox_wgs84 = request.bbox_wgs84;
+    let app = app.clone();
+    let service = service.clone();
+    let request = request.clone();
+    let started = std::time::Instant::now();
+    tauri::async_runtime::spawn(async move {
+        let result =
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset(&request) {
+                Ok(res) => {
+                    let mut value =
+                        serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}));
+                    let synthetic_request = OpenGeodataQueryRequest {
+                        dataset: "nisar_hdf5_subset".to_owned(),
+                        code: Some(granule_id_worker.clone()),
+                        bbox: Some(bbox_wgs84),
+                        ..Default::default()
+                    };
+                    maybe_record_geodata_download_task_on_service(
+                        &service,
+                        &synthetic_request,
+                        &mut value,
+                        started.elapsed(),
+                    );
+                    let _ = app.emit("nisar:subset-download-done", &value);
+                    value
+                }
+                Err(err) => {
+                    let failure = serde_json::json!({
+                        "ok": false,
+                        "dataset": "nisar_hdf5_subset",
+                        "granule_id": granule_id_worker,
+                        "error": err,
+                    });
+                    let _ = app.emit("nisar:subset-download-done", &failure);
+                    failure
+                }
+            };
+        let _ = result;
+    });
+    Ok(serde_json::json!({
+        "ok": true,
+        "queued": true,
+        "dataset": "nisar_hdf5_subset",
+        "granule_id": granule_id_return,
+        "product_level": level,
+        "band": band,
+        "output_root": output_root.to_string_lossy().to_string(),
+        "note_zh": "AOI 裁剪下载任务已提交后台执行，可在下载中心查看进度",
+    }))
+}
+
 pub fn maybe_record_geodata_download_task(
     state: &crate::application::ApplicationServiceState,
     request: &OpenGeodataQueryRequest,

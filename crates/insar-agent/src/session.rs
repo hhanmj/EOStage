@@ -13693,6 +13693,18 @@ where
                     }
                     _ => None,
                 };
+                // Honor the confirm card's NISAR subset choice: bake it into
+                // the plan so execution routes NISAR RSLC batches to the
+                // subset task path instead of a silent full-scene download.
+                let rewritten = if approved {
+                    match plan::rewrite_nisar_subset(&intent, &snapshot) {
+                        Ok(Some(rewritten)) => Some(rewritten),
+                        Ok(None) => rewritten,
+                        Err(_) => return Err(HostError::Invalid),
+                    }
+                } else {
+                    rewritten
+                };
                 let approval = AgentApprovalRow {
                     approval_id: format!("approval-{plan_id}"),
                     plan_id: plan_id.to_owned(),
