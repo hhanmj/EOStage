@@ -80,6 +80,25 @@ export function resolvePlanHeaderStatus(statuses: readonly string[]): string {
   if (statuses.length > 0 && statuses.every((status) => status === "done" || status === "approved" || status === "completed")) {
     return "completed";
   }
+  if (
+    statuses.length > 0 &&
+    statuses.every(
+      (status) =>
+        status === "done" ||
+        status === "approved" ||
+        status === "completed" ||
+        status === "cancelled" ||
+        status === "canceled" ||
+        status === "interrupted"
+    ) &&
+    statuses.some(
+      (status) => status === "cancelled" || status === "canceled" || status === "interrupted"
+    )
+  ) {
+    // 终止态优先于 pending 兜底：已停止的计划不能被头部展示为等待执行；
+    // 中断比取消更具信息量，混合时以中断为准。
+    return statuses.some((status) => status === "interrupted") ? "interrupted" : "cancelled";
+  }
   return "pending";
 }
 

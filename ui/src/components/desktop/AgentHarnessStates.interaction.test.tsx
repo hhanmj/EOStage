@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import {
+  CirclePause,
   Check,
   CircleAlert,
   CircleSlash,
@@ -106,6 +107,47 @@ test("tool and status registries keep identity glyphs separate from lifecycle gl
   assert.equal(resolvePlanHeaderStatus(["pending", "done"]), "pending");
   assert.equal(resolvePlanHeaderStatus(["done", "approved"]), "completed");
   assert.equal(resolvePlanHeaderStatus(["done", "failed"]), "failed");
+  assert.equal(resolvePlanHeaderStatus(["cancelled", "cancelled"]), "cancelled");
+  assert.equal(resolvePlanHeaderStatus(["interrupted", "interrupted"]), "interrupted");
+  assert.equal(resolvePlanHeaderStatus(["cancelled", "interrupted"]), "interrupted");
+  assert.equal(resolvePlanHeaderStatus(["done", "cancelled"]), "cancelled");
+  assert.equal(resolvePlanHeaderStatus(["done", "interrupted"]), "interrupted");
+});
+
+test("plan header reports cancelled and interrupted terminal states instead of pending", () => {
+  const base: StreamPlanCardItem = {
+    kind: "plan_card",
+    seq: 1,
+    run_id: "run-plan",
+    plan_id: "plan-stop",
+    plan_hash: "hash-stop",
+    max_tier: 1,
+    steps: [{ tool_id: "search_start", label_zh: "检索影像", tier: 1, status: "pending" }],
+  };
+  const cases = [
+    { progressStatus: "cancelled", headerStatus: "cancelled", icon: "circle-slash", label: "已取消" },
+    { progressStatus: "interrupted", headerStatus: "interrupted", icon: "circle-pause", label: "已中断" },
+  ] as const;
+
+  for (const entry of cases) {
+    const view = render(
+      <AgentPlanCard item={base} progressStatus={entry.progressStatus} />
+    );
+    const header = view.getByTestId("eo-plan-card").querySelector("[data-agent-status]");
+    assert.equal(header?.getAttribute("data-agent-status"), entry.headerStatus);
+    assert.ok(header?.querySelector(`svg.lucide-${entry.icon}`));
+    assert.equal(header?.getAttribute("aria-label"), entry.label);
+    cleanup();
+  }
+
+  // 未受影响的运行态与失败态回归确认
+  const running = render(
+    <AgentPlanCard item={base} progressStatus="running" />
+  );
+  assert.equal(
+    running.getByTestId("eo-plan-card").querySelector("[data-agent-status]")?.getAttribute("data-agent-status"),
+    "running"
+  );
 });
 
 test("tool rows distinguish generic tools, bounded local commands, and failed state with full-detail access", () => {
