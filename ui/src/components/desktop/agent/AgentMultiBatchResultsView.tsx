@@ -34,6 +34,7 @@ import {
   type AgentSessionBatchEntry,
 } from "@/shell/api/agentSessionWorkspace";
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
+import { isUnconfirmedStackLabel } from "@/shell/api/mapLinkLogic";
 import {
   DEFAULT_SORT_STATE,
   extractSceneMagnitude,
@@ -226,7 +227,7 @@ export function AgentUnifiedResultsDeck({
   onCollapseSplit,
   className,
 }: AgentUnifiedResultsDeckProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const activeBatchResourceId = useMemo(() => {
     if (activeFilter !== "all") {
       return batches.find((b) => b.batchId === activeFilter)?.resourceId ?? null;
@@ -358,7 +359,7 @@ export function AgentUnifiedResultsDeck({
   const sortedGroups = useMemo(() => {
     if (!stackGrouped || !hasStackableScenes) return [];
     return groupScenesByStack(sortedScenes, { sortByStackSize: true });
-  }, [sortedScenes, stackGrouped, hasStackableScenes]);
+  }, [sortedScenes, stackGrouped, hasStackableScenes, locale]);
 
   useEffect(() => {
     if (!locateRequest?.sceneId) return;
@@ -711,7 +712,9 @@ export function AgentUnifiedResultsDeck({
                     <span className="shrink-0 rounded-full bg-sp-hover px-2 py-0.5 text-xs font-medium text-sp-text-secondary tabular-nums">
                       {group.confirmed
                         ? t("mapWorkbench.results.frameGroupCount", { count: group.items.length })
-                        : "未确认同幅"}
+                        : isUnconfirmedStackLabel(group.label)
+                          ? ""
+                          : t("mapWorkbench.results.unconfirmedStack")}
                     </span>
                   </button>
                   {onToggleCheckScene && (

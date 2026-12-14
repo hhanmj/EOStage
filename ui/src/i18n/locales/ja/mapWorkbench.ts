@@ -187,6 +187,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     selectGroup: "このグループを選択",
     unselectGroup: "選択を解除",
     frameGroupCount: "{count} シーン",
+    unconfirmedStack: "未確認の同フレーム",
+
     checkedNone: "0 件選択済み",
     checkedKnown: "{checked} 件選択済み（{size}）",
     checkedPartialUnknown: "{checked} 件選択済み（{size}、ほか {unknown} 件はサイズ不明）",
