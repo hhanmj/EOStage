@@ -2047,6 +2047,383 @@ fn finite_sar_unknown_total_is_marked_incomplete_and_continues_past_250_in_unifi
 }
 
 #[test]
+fn unified_sar_continuation_uses_expanding_limit_when_coverage_order_is_not_time_order() {
+    let db = TempStore::new();
+    let make_products = |count: usize, prefix: &str| -> Vec<insar_core::SarProduct> {
+        (0..count)
+            .map(|idx| {
+                let acquisition = if idx < 249 {
+                    format!("2020-01-{:02}T00:00:00Z", (idx % 28) + 1)
+                } else if idx == 249 {
+                    "2016-01-01T00:00:00Z".to_owned()
+                } else {
+                    format!("2017-{:02}-01T00:00:00Z", idx - 249)
+                };
+                serde_json::from_value(json!({
+                    "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::{prefix}-{idx:03}"),
+                    "product_id": format!("{prefix}-{idx:03}"),
+                    "scene_id": format!("{prefix}-{idx:03}"),
+                    "provider": "asf.catalog",
+                    "dataset": "SENTINEL-1",
+                    "platform": "Sentinel-1A",
+                    "processing_level": "SLC",
+                    "beam_mode": "IW",
+                    "polarization": "VV+VH",
+                    "flight_direction": "ASCENDING",
+                    "look_direction": "RIGHT",
+                    "relative_orbit": 84,
+                    "frame": 97,
+                    "acquisition_start": acquisition,
+                    "footprint_geojson": aoi(),
+                    "file_name": format!("{prefix}-{idx:03}.zip"),
+                    "download_url": format!("https://datapool.asf.alaska.edu/{prefix}-{idx:03}.zip"),
+                    "file_size_remote": 1024
+                }))
+                .unwrap()
+            })
+            .collect()
+    };
+    let all = make_products(261, "S1A-COVERAGE");
+    let first = all[..250].to_vec();
+
+    struct CoverageOrderAsf {
+        calls: AtomicU64,
+        first: Vec<insar_core::SarProduct>,
+        all: Vec<insar_core::SarProduct>,
+    }
+    impl LiveAsfSearch for CoverageOrderAsf {
+        fn search(
+            &self,
+            _: &AsfRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            panic!("SAR route must use search_sar")
+        }
+
+        fn search_sar(
+            &self,
+            request: &insar_core::SarRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<insar_core::SarRemoteSearchResponse> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            let products = if call == 0 {
+                self.first.clone()
+            } else if request.query.max_results.unwrap_or(0) >= 500 {
+                self.all.clone()
+            } else {
+                self.first.clone()
+            };
+            let returned = u64::try_from(products.len()).unwrap();
+            let requested = request.query.max_results.unwrap_or(250).max(1);
+            let unique = if call == 0 { 261 } else { returned };
+            let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
+                "requested_limit": requested,
+                "query_limit": requested,
+                "candidate_count": unique,
+                "returned_count": returned,
+                "source": "ASF_BATCH",
+                "matched_count": null,
+                "fetched_record_count": unique,
+                "mapped_record_count": unique,
+                "unique_provider_product_count": unique,
+                "truncated": returned < unique
+            }))
+            .unwrap();
+            Ok(insar_core::SarRemoteSearchResponse {
+                products,
+                errors: vec![],
+                stats,
+            })
+        }
+    }
+
+    let asf = Arc::new(CoverageOrderAsf {
+        calls: AtomicU64::new(0),
+        first,
+        all,
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let unified_req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-continue-coverage-order",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2016-01-01T00:00:00Z",
+            "end": "2026-01-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(unified_req).unwrap();
+    let terminal = wait_terminal(&service, "unified-continue-coverage-order");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert_eq!(terminal.items_kept, 261, "{terminal:?}");
+    assert_eq!(asf.calls.load(Ordering::Acquire), 2);
+
+    let batch = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(batch.candidates.len(), 261);
+    let stats = batch.search_stats.unwrap();
+    assert_eq!(stats.frozen_candidate_count, 261);
+    assert!(!stats.truncated);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn unified_sar_continuation_budget_stops_pathological_provider_with_incomplete_result() {
+    let db = TempStore::new();
+    fn make_product(call: u64, idx: usize) -> insar_core::SarProduct {
+        serde_json::from_value(json!({
+            "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::MINT-{call}-{idx}"),
+            "product_id": format!("MINT-{call}-{idx}"),
+            "scene_id": format!("MINT-{call}-{idx}"),
+            "provider": "asf.catalog",
+            "dataset": "SENTINEL-1",
+            "platform": "Sentinel-1A",
+            "processing_level": "SLC",
+            "beam_mode": "IW",
+            "polarization": "VV+VH",
+            "flight_direction": "ASCENDING",
+            "look_direction": "RIGHT",
+            "relative_orbit": 84,
+            "frame": 97,
+            "acquisition_start": "2026-01-01T00:00:00Z",
+            "footprint_geojson": aoi(),
+            "file_name": format!("MINT-{call}-{idx}.zip"),
+            "download_url": format!("https://datapool.asf.alaska.edu/MINT-{call}-{idx}.zip"),
+            "file_size_remote": 1024
+        }))
+        .unwrap()
+    }
+
+    struct MintingAsf {
+        calls: AtomicU64,
+    }
+    impl LiveAsfSearch for MintingAsf {
+        fn search(
+            &self,
+            _: &AsfRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            panic!("SAR route must use search_sar")
+        }
+
+        fn search_sar(
+            &self,
+            request: &insar_core::SarRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<insar_core::SarRemoteSearchResponse> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            let products = if call == 0 {
+                (0..250).map(|idx| make_product(call, idx)).collect()
+            } else {
+                vec![make_product(call, 0)]
+            };
+            let returned = u64::try_from(products.len()).unwrap();
+            let requested = request.query.max_results.unwrap_or(250).max(1);
+            let total_count = (call != 0).then_some(1);
+            let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
+                "requested_limit": requested,
+                "query_limit": requested,
+                "total_count": total_count,
+                "candidate_count": if call == 0 { 251 } else { 1 },
+                "returned_count": returned,
+                "source": "ASF_BATCH",
+                "matched_count": total_count,
+                "fetched_record_count": if call == 0 { 251 } else { 1 },
+                "mapped_record_count": if call == 0 { 251 } else { 1 },
+                "unique_provider_product_count": if call == 0 { 251 } else { 1 },
+                "truncated": true
+            }))
+            .unwrap();
+            Ok(insar_core::SarRemoteSearchResponse {
+                products,
+                errors: vec![],
+                stats,
+            })
+        }
+    }
+
+    let asf = Arc::new(MintingAsf {
+        calls: AtomicU64::new(0),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let unified_req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-continuation-budget",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2016-01-01T00:00:00Z",
+            "end": "2026-01-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(unified_req).unwrap();
+    let terminal = wait_terminal(&service, "unified-continuation-budget");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert_eq!(terminal.items_kept, 258, "{terminal:?}");
+    assert!(terminal.possibly_incomplete, "{terminal:?}");
+    assert!(terminal.message_zh.contains("可能不完整"), "{terminal:?}");
+    assert_eq!(asf.calls.load(Ordering::Acquire), 9);
+
+    let batch = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(batch.candidates.len(), 258);
+    let stats = batch.search_stats.unwrap();
+    assert_eq!(stats.frozen_candidate_count, 258);
+    assert!(stats.truncated);
+    service.shutdown().unwrap();
+}
+
+/// Regression: an expanded continuation page ranked by coverage ranking can
+/// surface identities absent from the frozen first page, so the union of
+/// frozen rows and newly ranked rows may exceed `continuation_cap`. The page
+/// must succeed cleanly at exactly `continuation_cap` rows (the staging append
+/// must not be rejected with "staging candidate limit exceeded") and must
+/// preserve the incomplete/truncated indicator for the discarded identities.
+#[test]
+fn unified_sar_continuation_bounds_expanded_page_at_cap_with_incomplete_flag() {
+    let db = TempStore::new();
+    fn make_product(call: u64, idx: usize) -> insar_core::SarProduct {
+        serde_json::from_value(json!({
+            "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::CAP-{call}-{idx}"),
+            "product_id": format!("CAP-{call}-{idx}"),
+            "scene_id": format!("CAP-{call}-{idx}"),
+            "provider": "asf.catalog",
+            "dataset": "SENTINEL-1",
+            "platform": "Sentinel-1A",
+            "processing_level": "SLC",
+            "beam_mode": "IW",
+            "polarization": "VV+VH",
+            "flight_direction": "ASCENDING",
+            "look_direction": "RIGHT",
+            "relative_orbit": 84,
+            "frame": 97,
+            "acquisition_start": "2026-01-01T00:00:00Z",
+            "footprint_geojson": aoi(),
+            "file_name": format!("CAP-{call}-{idx}.zip"),
+            "download_url": format!("https://datapool.asf.alaska.edu/CAP-{call}-{idx}.zip"),
+            "file_size_remote": 1024
+        }))
+        .unwrap()
+    }
+
+    // First page freezes 250 rows; the expanded continuation call returns a
+    // fully disjoint ranked set of 2000 new identities, so the union
+    // (250 + 2000) exceeds `SAR_BACKGROUND_CONTINUATION_CAP` (2000).
+    struct CapOverflowAsf {
+        calls: AtomicU64,
+    }
+    impl LiveAsfSearch for CapOverflowAsf {
+        fn search(
+            &self,
+            _: &AsfRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            panic!("SAR route must use search_sar")
+        }
+
+        fn search_sar(
+            &self,
+            request: &insar_core::SarRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<insar_core::SarRemoteSearchResponse> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            let products: Vec<insar_core::SarProduct> = if call == 0 {
+                (0..250).map(|idx| make_product(call, idx)).collect()
+            } else {
+                (0..2000).map(|idx| make_product(call, idx)).collect()
+            };
+            let returned = u64::try_from(products.len()).unwrap();
+            let requested = request.query.max_results.unwrap_or(250).max(1);
+            let unique = if call == 0 { 250 } else { 2250 };
+            let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
+                "requested_limit": requested,
+                "query_limit": requested,
+                "candidate_count": unique,
+                "returned_count": returned,
+                "source": "ASF_BATCH",
+                "matched_count": null,
+                "fetched_record_count": unique,
+                "mapped_record_count": unique,
+                "unique_provider_product_count": unique,
+                "truncated": returned < unique
+            }))
+            .unwrap();
+            Ok(insar_core::SarRemoteSearchResponse {
+                products,
+                errors: vec![],
+                stats,
+            })
+        }
+    }
+
+    let asf = Arc::new(CapOverflowAsf {
+        calls: AtomicU64::new(0),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let unified_req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-continuation-cap-overflow",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2016-01-01T00:00:00Z",
+            "end": "2026-01-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(unified_req).unwrap();
+    let terminal = wait_terminal(&service, "unified-continuation-cap-overflow");
+    // The overflow page must not fail the batch; it must land Done at the cap.
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert_eq!(terminal.error, None, "{terminal:?}");
+    assert_eq!(terminal.items_kept, 2000, "{terminal:?}");
+    assert!(terminal.possibly_incomplete, "{terminal:?}");
+    assert!(terminal.message_zh.contains("可能不完整"), "{terminal:?}");
+    assert_eq!(asf.calls.load(Ordering::Acquire), 2);
+
+    let batch = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(batch.candidates.len(), 2000);
+    let stats = batch.search_stats.unwrap();
+    assert_eq!(stats.frozen_candidate_count, 2000);
+    assert!(stats.truncated);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn unified_sar_truncated_reuse_with_unknown_total_preserves_truncated_flag() {
     let db = TempStore::new();
     let q: insar_core::SarSearchQuery = serde_json::from_value(json!({
