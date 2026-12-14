@@ -28831,6 +28831,11 @@ pub fn submit_nisar_subset_download_background(
             bbox: Some(bbox_wgs84),
             output_root: request.output_dir.clone(),
             estimated_bytes: estimated_bytes.max(1),
+            frequencies: request
+                .frequencies
+                .clone()
+                .unwrap_or_else(|| request.frequency.iter().cloned().collect()),
+            datasets: request.datasets.clone().unwrap_or_default(),
         };
         match service.record_pending_external_download_task(&pending_request) {
             Ok(recorded) => (recorded.task_id, recorded.already_recorded),
@@ -28902,6 +28907,8 @@ pub fn submit_nisar_subset_download_background(
                                 bbox: Some(request.bbox_wgs84),
                                 output_root: request.output_dir.clone(),
                                 estimated_bytes: estimated_bytes.max(1),
+                                frequencies: Vec::new(),
+                                datasets: Vec::new(),
                             },
                             &pending_task_id_for_job,
                             &saved,
@@ -29002,6 +29009,166 @@ pub fn submit_nisar_subset_download_background(
         "task_id": pending_task_id,
         "note_zh": "AOI 裁剪下载任务已创建并在下载中心排队，可在下载中心查看实时进度",
     }))
+}
+
+/// Submit all scenes from one modal request as ONE Store-tracked multi-item
+/// task. Scene transfers run sequentially on the blocking pool.
+pub fn submit_nisar_subset_download_batch_background(
+    app: &tauri::AppHandle,
+    service: &std::sync::Arc<insar_application_service::ApplicationService>,
+    requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
+) -> Result<serde_json::Value, String> {
+    use tauri::Emitter;
+    if requests.is_empty() || requests.len() > 250 {
+        return Err("NISAR_SUBSET_BATCH_INVALID: expected 1..=250 scenes".to_owned());
+    }
+    let output_root = requests[0].output_dir.clone();
+    if requests
+        .iter()
+        .any(|request| request.output_dir != output_root)
+    {
+        return Err("NISAR_SUBSET_BATCH_OUTPUT_ROOT_MISMATCH".to_owned());
+    }
+    let pending = requests
+        .iter()
+        .map(
+            |request| insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: request.granule_id.clone(),
+                display_name: format!("{} {} AOI 子集", request.granule_id, request.product_level),
+                acquisition_datetime: None,
+                bbox: Some(request.bbox_wgs84),
+                output_root: request.output_dir.clone(),
+                estimated_bytes: request.estimated_subset_bytes.unwrap_or(0).max(1),
+                frequencies: request
+                    .frequencies
+                    .clone()
+                    .unwrap_or_else(|| request.frequency.iter().cloned().collect()),
+                datasets: request.datasets.clone().unwrap_or_default(),
+            },
+        )
+        .collect::<Vec<_>>();
+    let (task_id, already_recorded) = {
+        let recorded = service
+            .record_pending_external_download_batch(&pending)
+            .map_err(|error| format!("NISAR_SUBSET_TASK_RECORD_FAILED: {error}"))?;
+        (recorded.task_id, recorded.already_recorded)
+    };
+    if already_recorded {
+        return Ok(
+            serde_json::json!({"ok": true, "queued": true, "already_recorded": true, "task_id": task_id, "total_items": requests.len()}),
+        );
+    }
+    let app = app.clone();
+    let service = service.clone();
+    let requests = requests.to_vec();
+    let total_items = requests.len();
+    let task_id_for_job = task_id.clone();
+    let started = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let service_for_cancel = service.clone();
+        let mut results = Vec::with_capacity(requests.len());
+        let mut completed_paths = Vec::new();
+        for request in &requests {
+            if service.pending_external_download_task_cancelled(&task_id_for_job) {
+                results.push(insar_core::DownloadItemResult {
+                    task_id: task_id_for_job.clone(),
+                    item_id: request.granule_id.clone(),
+                    outcome: insar_core::DownloadOutcome::Cancelled,
+                    destination: request.output_dir.clone(),
+                    bytes_written: 0,
+                    attempt_count: 0,
+                    failure: None,
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        .replace("+00:00", "Z"),
+                });
+                continue;
+            }
+            let cancel_service = service_for_cancel.clone();
+            let cancel_task = task_id_for_job.clone();
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_until(
+                request,
+                move || cancel_service.pending_external_download_task_cancelled(&cancel_task),
+            ) {
+                Ok(result) => {
+                    completed_paths.push(result.output_path.clone());
+                    results.push(insar_core::DownloadItemResult {
+                        task_id: task_id_for_job.clone(),
+                        item_id: request.granule_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Completed,
+                        destination: result.output_path,
+                        bytes_written: result.output_bytes.max(1),
+                        attempt_count: 1,
+                        failure: None,
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    });
+                }
+                Err(error) => {
+                    let clean_id: String = request
+                        .granule_id
+                        .chars()
+                        .map(|ch| {
+                            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                                ch
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let _ = std::fs::remove_file(
+                        request
+                            .output_dir
+                            .join(format!("{clean_id}_SUBSET.h5.part")),
+                    );
+                    let _ = std::fs::remove_file(
+                        request.output_dir.join(format!("{clean_id}_SUBSET.h5")),
+                    );
+                    results.push(insar_core::DownloadItemResult {
+                        task_id: task_id_for_job.clone(),
+                        item_id: request.granule_id.clone(),
+                        outcome: insar_core::DownloadOutcome::Failed,
+                        destination: request.output_dir.clone(),
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: Some(insar_core::DownloadFailure {
+                            code: "NISAR_SUBSET_BACKGROUND_FAILED".to_owned(),
+                            reason_zh: error,
+                            retryable: true,
+                        }),
+                        finished_at: chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                            .replace("+00:00", "Z"),
+                    });
+                }
+            }
+            let _ = app.emit("nisar:subset-download-done", serde_json::json!({
+                "ok": true, "dataset": "nisar_hdf5_subset", "task_id": task_id_for_job,
+                "granule_id": request.granule_id, "completed": results.len(), "total": requests.len(),
+            }));
+        }
+        match service.finalize_pending_external_download_batch(
+            &task_id_for_job,
+            &results,
+            started.elapsed().as_millis() as u64,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                for path in completed_paths {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Err(error) => {
+                let _ = app.emit("nisar:subset-download-done", serde_json::json!({"ok": false, "task_id": task_id_for_job, "error": format!("NISAR_SUBSET_FINALIZE_FAILED: {error}")}));
+            }
+        }
+    });
+    Ok(
+        serde_json::json!({"ok": true, "queued": true, "task_id": task_id, "total_items": total_items, "dataset": "nisar_hdf5_subset"}),
+    )
 }
 
 pub fn maybe_record_geodata_download_task(

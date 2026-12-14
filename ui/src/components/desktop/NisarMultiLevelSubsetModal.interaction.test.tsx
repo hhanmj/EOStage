@@ -371,3 +371,37 @@ test("M3/m3: DesktopWorkbench bridges estimated bytes and preflight sends every 
   const modal = readFileSync(new URL("./NisarMultiLevelSubsetModal.tsx", import.meta.url), "utf8");
   assert.match(modal, /frequencies:\s*selectedFrequencies/);
 });
+
+
+test("non-RSLC two-scene submit calls the batch bridge exactly once", async () => {
+  const scenes = [1, 2].map((index) => makeNisarScene(index, {
+    assets: [{ role: "data", url: `https://example.test/NISAR_L2_GSLC_${index}.h5`, file_name: `NISAR_L2_GSLC_${index}.h5`, media_type: "application/x-hdf5", size_bytes: 2_000_000_000 }],
+  }));
+  let batchCalls = 0;
+  let submittedCount = 0;
+  let singleCalls = 0;
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="GSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundBatchSubset={async ({ requests }) => {
+        batchCalls += 1;
+        submittedCount = requests.length;
+        return { ok: true, queued: true };
+      }}
+      onSubmitBackgroundSubset={async () => { singleCalls += 1; return { ok: true, queued: true }; }}
+      onClose={() => { closed += 1; }}
+      onSubmitted={() => {}}
+    />,
+  );
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(batchCalls, 1);
+  assert.equal(submittedCount, 2);
+  assert.equal(singleCalls, 0);
+});

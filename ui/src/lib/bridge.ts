@@ -11756,6 +11756,16 @@ export async function submitNisarSubsetDownload(request: {
   return null;
 }
 
+export async function submitNisarSubsetDownloadBatch(requests: Parameters<typeof submitNisarSubsetDownload>[0][]): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof (bridge?.application as any)?.nisarSubsetSubmitBackgroundBatch === "function") {
+      return await (bridge.application as any).nisarSubsetSubmitBackgroundBatch({ requests });
+    }
+  }
+  return null;
+}
+
 export async function fetchGeodataPreviewDataUrl(
   url: string,
 ): Promise<{ ok: boolean; data_url?: string; error?: string }> {

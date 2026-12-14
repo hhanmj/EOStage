@@ -1909,6 +1909,8 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             bbox: Some([116.9, 31.2, 117.2, 31.5]),
             output_root: output_root.clone(),
             estimated_bytes: 158_000_000,
+            frequencies: Vec::new(),
+            datasets: Vec::new(),
         })
         .expect("pending external task must be created");
 
@@ -1964,18 +1966,24 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             bbox: Some([116.9, 31.2, 117.2, 31.5]),
             output_root: output_root.clone(),
             estimated_bytes: 158_000_000,
+            frequencies: Vec::new(),
+            datasets: Vec::new(),
         })
         .expect("duplicate submit must reuse the pending row");
     assert!(duplicate.already_recorded);
     assert_eq!(duplicate.task_id, recorded.task_id);
     assert_eq!(
+        service.task_overview().unwrap().queue.len(),
+        1,
+        "double submit must not create a second task row"
+    );
+    assert!(
         TaskStore::open(&database.0)
             .unwrap()
             .load_scheduler_tasks()
             .unwrap()
-            .len(),
-        1,
-        "double submit must not create a second task row"
+            .is_empty(),
+        "the detached external job must exclusively own this task row"
     );
 
     // Finalizing lands the real bytes in place (no duplicate row).
@@ -1992,6 +2000,8 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
                 bbox: Some([116.9, 31.2, 117.2, 31.5]),
                 output_root: output_root.clone(),
                 estimated_bytes: 158_000_000,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2015,6 +2025,100 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
 }
 
 #[test]
+fn pending_subset_deduplication_includes_aoi_frequency_and_layers() {
+    let database = TempStore::new("bg-dedup-subset-identity");
+    let service = fixture_service(&database.0);
+    let output_root = std::env::temp_dir().join("nisar-bg-dedup-output");
+    let _ = std::fs::create_dir_all(&output_root);
+    let submit = |bbox, frequencies: &[&str], datasets: &[&str]| {
+        service
+            .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: "NISAR_DEDUP_IDENTITY".to_owned(),
+                display_name: "NISAR dedup identity".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some(bbox),
+                output_root: output_root.clone(),
+                estimated_bytes: 1_000,
+                frequencies: frequencies
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect(),
+                datasets: datasets.iter().map(|value| (*value).to_owned()).collect(),
+            })
+            .unwrap()
+    };
+    let first = submit([116.9, 31.2, 117.2, 31.5], &["A"], &["HH"]);
+    assert!(!first.already_recorded);
+    let duplicate = submit([116.9, 31.2, 117.2, 31.5], &["frequencyA"], &["HH"]);
+    assert!(duplicate.already_recorded);
+    assert_eq!(duplicate.task_id, first.task_id);
+    let different_aoi = submit([117.3, 31.2, 117.6, 31.5], &["A"], &["HH"]);
+    assert!(!different_aoi.already_recorded);
+    assert_ne!(different_aoi.task_id, first.task_id);
+    let different_frequency = submit([116.9, 31.2, 117.2, 31.5], &["B"], &["HH"]);
+    assert!(!different_frequency.already_recorded);
+    assert_ne!(different_frequency.task_id, first.task_id);
+    let different_layers = submit([116.9, 31.2, 117.2, 31.5], &["A"], &["HH", "HV"]);
+    assert!(!different_layers.already_recorded);
+    assert_ne!(different_layers.task_id, first.task_id);
+    assert_eq!(service.task_overview().unwrap().queue.len(), 4);
+}
+
+#[test]
+fn two_scene_background_submission_creates_one_two_item_task() {
+    let database = TempStore::new("bg-two-scene-one-task");
+    let service = fixture_service(&database.0);
+    let output_root = std::env::temp_dir().join("nisar-bg-two-scene-output");
+    let requests = (0..2)
+        .map(|index| PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: format!("NISAR_TWO_SCENE_{index}"),
+            display_name: format!("NISAR scene {index}"),
+            acquisition_datetime: None,
+            bbox: Some([116.9, 31.2, 117.2, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 1_000,
+            frequencies: vec!["A".to_owned()],
+            datasets: vec!["HH".to_owned()],
+        })
+        .collect::<Vec<_>>();
+    let recorded = service
+        .record_pending_external_download_batch(&requests)
+        .unwrap();
+    assert!(!recorded.already_recorded);
+    let store = TaskStore::open(&database.0).unwrap();
+    let task = store.load_task_record(&recorded.task_id).unwrap().unwrap();
+    assert_eq!(task.snapshot.candidates.len(), 2);
+    assert_eq!(task.runtime.selected_item_ids.len(), 2);
+    assert_eq!(service.task_overview().unwrap().queue.len(), 1);
+    let duplicate = service
+        .record_pending_external_download_batch(&requests)
+        .unwrap();
+    assert!(duplicate.already_recorded);
+    assert_eq!(duplicate.task_id, recorded.task_id);
+    let results = (0..2)
+        .map(|index| insar_core::DownloadItemResult {
+            task_id: recorded.task_id.clone(),
+            item_id: format!("NISAR_TWO_SCENE_{index}"),
+            outcome: insar_core::DownloadOutcome::Completed,
+            destination: output_root.join(format!("scene-{index}.h5")),
+            bytes_written: 100,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-01T00:00:00Z".to_owned(),
+        })
+        .collect::<Vec<_>>();
+    assert!(service
+        .finalize_pending_external_download_batch(&recorded.task_id, &results, 100)
+        .unwrap());
+    let completed = store.load_task_record(&recorded.task_id).unwrap().unwrap();
+    assert_eq!(completed.runtime.status, TaskLifecycleStatus::Completed);
+}
+
+#[test]
 fn background_download_error_marks_store_row_failed_with_message() {
     let database = TempStore::new("bg-error-failed");
     let service = fixture_service(&database.0);
@@ -2030,6 +2134,8 @@ fn background_download_error_marks_store_row_failed_with_message() {
             bbox: Some([116.9, 31.2, 117.2, 31.5]),
             output_root: output_root.clone(),
             estimated_bytes: 158_000_000,
+            frequencies: Vec::new(),
+            datasets: Vec::new(),
         })
         .expect("pending task must be created");
     // A failed background download must mark the Store row Failed with the
@@ -2089,6 +2195,8 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
             bbox: Some([116.9, 31.2, 117.2, 31.5]),
             output_root: output_root.clone(),
             estimated_bytes: 158_000_000,
+            frequencies: Vec::new(),
+            datasets: Vec::new(),
         })
         .expect("pending task must be created");
     // Simulate the user cancelling the row in Download Center.
@@ -2125,6 +2233,8 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
                 bbox: Some([116.9, 31.2, 117.2, 31.5]),
                 output_root: output_root.clone(),
                 estimated_bytes: 158_000_000,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2169,6 +2279,8 @@ fn startup_recovery_marks_stale_pending_external_rows_failed() {
                 bbox: Some([116.9, 31.2, 117.2, 31.5]),
                 output_root: output_root.clone(),
                 estimated_bytes: 158_000_000,
+                frequencies: Vec::new(),
+                datasets: Vec::new(),
             })
             .expect("stale pending task must be created");
     }

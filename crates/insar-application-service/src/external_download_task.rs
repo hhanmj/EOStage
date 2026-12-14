@@ -50,6 +50,13 @@ pub struct PendingExternalDownloadTaskRequest {
     pub bbox: Option<[f64; 4]>,
     pub output_root: PathBuf,
     pub estimated_bytes: u64,
+    /// Selected frequency groups; empty retains the legacy single-frequency
+    /// background-subset identity.
+    #[serde(default)]
+    pub frequencies: Vec<String>,
+    /// Selected science layers/polarizations.
+    #[serde(default)]
+    pub datasets: Vec<String>,
 }
 
 fn sanitize_scalar(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -329,10 +336,13 @@ impl ApplicationService {
         );
         metadata.insert("provider".to_owned(), Value::String(provider_label));
         metadata.insert("size_bytes".to_owned(), json!(request.estimated_bytes));
+        metadata.insert("subset_frequencies".to_owned(), json!(request.frequencies));
+        metadata.insert("subset_datasets".to_owned(), json!(request.datasets));
         metadata.insert(
             "subset_execution_mode".to_owned(),
             Value::String("http_range".to_owned()),
         );
+        metadata.insert("external_background_download".to_owned(), Value::Bool(true));
         metadata.insert(
             "nisar_subset_transfer_mode".to_owned(),
             Value::String("remote_range".to_owned()),
@@ -432,6 +442,177 @@ impl ApplicationService {
                 output_root: recorded.output_root,
                 already_recorded: recorded.already_recorded,
             })
+        })
+    }
+
+    /// Record one multi-item visible task for a non-RSLC subset batch.
+    pub fn record_pending_external_download_batch(
+        &self,
+        requests: &[PendingExternalDownloadTaskRequest],
+    ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
+        if requests.is_empty() || requests.len() > 250 {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "pending external batch must contain 1..=250 items".to_owned(),
+            });
+        }
+        let output_root = &requests[0].output_root;
+        if !output_root.is_absolute()
+            || output_root
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            || requests
+                .iter()
+                .any(|request| &request.output_root != output_root || request.estimated_bytes == 0)
+        {
+            return Err(ApplicationServiceError::InvalidRequest { reason: "pending external batch requires one absolute output root and positive estimates".to_owned() });
+        }
+        self.startup()?;
+        let clean_dataset = sanitize_scalar(&requests[0].dataset, "open_geodata", 48);
+        let provider_id = format!("open_geodata.{clean_dataset}");
+        let now_sec = Utc::now()
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+            .replace("+00:00", "Z");
+        let batch_id = format!("geodata-batch-{}", Uuid::new_v4().simple());
+        let task_id = format!(
+            "geodata-{}-{}",
+            clean_dataset,
+            &Uuid::new_v4().simple().to_string()[..12]
+        );
+        let mut candidates = Vec::with_capacity(requests.len());
+        let mut item_ids = Vec::with_capacity(requests.len());
+        let mut items = Vec::with_capacity(requests.len());
+        for request in requests {
+            if sanitize_scalar(&request.dataset, "open_geodata", 48) != clean_dataset {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "pending external batch datasets must match".to_owned(),
+                });
+            }
+            let item_id = canonical_external_item_id(&request.item_id, &clean_dataset);
+            let polygon = build_bbox_polygon_geojson(request.bbox);
+            let mut metadata = Map::new();
+            metadata.insert("dataset".to_owned(), Value::String(clean_dataset.clone()));
+            metadata.insert(
+                "logical_dataset".to_owned(),
+                Value::String(clean_dataset.clone()),
+            );
+            metadata.insert(
+                "product_family".to_owned(),
+                Value::String("OPEN_GEODATA".to_owned()),
+            );
+            metadata.insert(
+                "provider".to_owned(),
+                Value::String(request.provider_label.clone()),
+            );
+            metadata.insert("size_bytes".to_owned(), json!(request.estimated_bytes));
+            metadata.insert(
+                "estimated_subset_bytes".to_owned(),
+                json!(request.estimated_bytes),
+            );
+            metadata.insert("subset_frequencies".to_owned(), json!(request.frequencies));
+            metadata.insert("subset_datasets".to_owned(), json!(request.datasets));
+            metadata.insert(
+                "subset_execution_mode".to_owned(),
+                Value::String("http_range".to_owned()),
+            );
+            metadata.insert("external_background_download".to_owned(), Value::Bool(true));
+            metadata.insert(
+                "nisar_subset_transfer_mode".to_owned(),
+                Value::String("remote_range".to_owned()),
+            );
+            if let Some(bbox) = request.bbox {
+                metadata.insert("bbox".to_owned(), json!(bbox));
+            }
+            candidates.push(SnapshotItem {
+                item_id: item_id.clone(),
+                provider_id: provider_id.clone(),
+                display_name: request.display_name.clone(),
+                acquisition_datetime: request.acquisition_datetime.clone(),
+                footprint_geojson: Some(polygon.clone()),
+                metadata,
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            });
+            item_ids.push(item_id.clone());
+            items.push((item_id, request.estimated_bytes, request.bbox));
+        }
+        let mut query = Map::new();
+        query.insert("dataset".to_owned(), Value::String(clean_dataset.clone()));
+        query.insert("logical_dataset".to_owned(), Value::String(clean_dataset));
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: batch_id.clone(),
+            provider_id: provider_id.clone(),
+            created_at: now_sec.clone(),
+            aoi_name: "研究区范围".to_owned(),
+            aoi_geojson: Some(build_bbox_polygon_geojson(requests[0].bbox)),
+            query,
+            search_stats: None,
+            candidates,
+        };
+        let batch_request = StoreSearchBatchRequest {
+            batch,
+            workbench: SearchWorkbenchState {
+                batch_id: batch_id.clone(),
+                checked_item_ids: item_ids.clone(),
+                page_index: 0,
+                page_size: requests.len() as u64,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        let create_request = StoreCreateTaskRequest {
+            task_id: task_id.clone(),
+            batch_id,
+            selected_item_ids: item_ids.clone(),
+            checked_item_ids: item_ids,
+            page_index: 0,
+            page_size: requests.len() as u64,
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: now_sec.clone(),
+        };
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let recorded = store.record_pending_external_download_batch_atomic(
+                &provider_id,
+                output_root,
+                &items,
+                &batch_request,
+                &create_request,
+                &now_sec,
+            )?;
+            Ok(RecordedExternalDownloadTask {
+                task_id: recorded.task_id,
+                revision: recorded.revision,
+                output_root: recorded.output_root,
+                already_recorded: recorded.already_recorded,
+            })
+        })
+    }
+
+    pub fn finalize_pending_external_download_batch(
+        &self,
+        task_id: &str,
+        results: &[insar_core::DownloadItemResult],
+        _elapsed_millis: u64,
+    ) -> Result<bool, ApplicationServiceError> {
+        self.startup()?;
+        let now_sec = Utc::now()
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+            .replace("+00:00", "Z");
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            Ok(store
+                .finalize_external_download_batch_atomic(task_id, results, &now_sec)?
+                .is_some())
         })
     }
 

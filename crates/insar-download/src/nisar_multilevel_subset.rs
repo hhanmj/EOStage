@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hdf5::types::VarLenUnicode;
+use hdf5::types::{FixedAscii, VarLenUnicode};
 use hdf5::{File as H5File, Group as H5Group};
 use hdf5_sys::h5::{haddr_t, herr_t, hsize_t};
 use hdf5_sys::h5a::{H5Aclose, H5Acreate2, H5Aget_space, H5Aget_type, H5Aopen, H5Aread, H5Awrite};
@@ -1964,39 +1964,63 @@ fn collect_targeted_datasets(
     }
 }
 
-fn copy_metadata_group_direct(
-    src_root: &H5Group,
-    dst_root: &H5Group,
-    group_rel: &str,
-    max_elems: usize,
+fn copy_metadata_group_recursive(
+    source: &H5Group,
+    destination: &H5Group,
+    relative_path: &str,
+    max_elements: usize,
 ) {
-    let Ok(src_g) = src_root.group(group_rel) else {
+    let Ok(source_group) = source.group(relative_path) else {
         return;
     };
-    let Ok(dst_g) = ensure_group_path(dst_root, group_rel) else {
+    let Ok(destination_group) = ensure_group_path(destination, relative_path) else {
         return;
     };
-    if let Ok(attrs) = src_g.attr_names() {
-        copy_object_attributes(src_g.id(), dst_g.id(), &attrs);
+    if let Ok(attributes) = source_group.attr_names() {
+        copy_object_attributes(source_group.id(), destination_group.id(), &attributes);
     }
-    let Ok(members) = src_g.member_names() else {
+    let Ok(members) = source_group.member_names() else {
         return;
     };
-    for m in members {
-        if let Ok(ds) = src_g.dataset(&m) {
-            let elems: usize = ds.shape().iter().product::<usize>().max(1);
-            if elems <= max_elems {
-                let _ = copy_dataset_hyperslab_raw(&ds, &dst_g, &m, None);
+    for member in members {
+        let child_path = format!("{relative_path}/{member}");
+        if source_group.group(&member).is_ok() {
+            copy_metadata_group_recursive(source, destination, &child_path, max_elements);
+        } else if let Ok(dataset) = source_group.dataset(&member) {
+            let elements = dataset.shape().iter().product::<usize>();
+            if elements <= max_elements {
+                let _ = copy_dataset_hyperslab_raw(&dataset, &destination_group, &member, None);
             }
         }
     }
+}
+
+fn write_fixed_ascii_list(group: &H5Group, name: &str, values: &[String]) -> Result<(), String> {
+    if group.link_exists(name) {
+        group
+            .unlink(name)
+            .map_err(|error| format!("HDF5_LIST_UNLINK_FAILED: {error}"))?;
+    }
+    let encoded = values
+        .iter()
+        .map(|value| FixedAscii::<2>::from_ascii(value.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
+    group
+        .new_dataset::<FixedAscii<2>>()
+        .shape([values.len()])
+        .create(name)
+        .and_then(|dataset| dataset.write_raw(&encoded))
+        .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+    Ok(())
 }
 
 /// Radar (slant-range/azimuth) grid window for one geographic bbox, extracted
 /// from the geolocation grid exactly as `run_subset_internal` does: scan every
 /// grid node whose lon/lat falls inside the bbox, take the row/column index
 /// envelope, pad it by one grid node on each side, then expand the mapped
-/// zeroDopplerTime / slantRange intervals by the axis halo. The returned
+/// zeroDopplerTime / slantRange intervals by the axis halo, then maps those
+/// physical bounds onto the full-resolution science axes. The returned
 /// `[row_start, row_end) x [col_start, col_end)` window conservatively covers
 /// every sampled grid node whose lon/lat falls inside the bbox. One-node
 /// padding plus the axis halo cover nodes straddling the AOI edges; offline
@@ -2009,6 +2033,8 @@ fn radar_grid_window_for_bbox(
     g_nx: usize,
     geo_zdt: &[f64],
     geo_sr: &[f64],
+    zdt: &[f64],
+    sr: &[f64],
     min_lon: f64,
     min_lat: f64,
     max_lon: f64,
@@ -2044,9 +2070,12 @@ fn radar_grid_window_for_bbox(
     let r0_m = geo_sr[gx_min.saturating_sub(1)];
     let r1_m = geo_sr[(gx_max + 1).min(geo_sr.len() - 1)];
 
-    let (r0, r1) = axis_slice_for_interval(geo_zdt, t0.min(t1), t0.max(t1), 4)
+    // Geolocation axes may be coarser than the science swath. Map the
+    // geolocation-derived physical bounds onto the FULL-resolution science
+    // axes before slicing; returning geolocation indices would clip the AOI.
+    let (r0, r1) = axis_slice_for_interval(zdt, t0.min(t1), t0.max(t1), 4)
         .ok_or("NISAR_RADAR_AZIMUTH_SLICE_EMPTY")?;
-    let (c0, c1) = axis_slice_for_interval(geo_sr, r0_m.min(r1_m), r0_m.max(r1_m), 4)
+    let (c0, c1) = axis_slice_for_interval(sr, r0_m.min(r1_m), r0_m.max(r1_m), 4)
         .ok_or("NISAR_RADAR_RANGE_SLICE_EMPTY")?;
     Ok((r0, r1, c0, c1))
 }
@@ -2264,14 +2293,12 @@ fn run_subset_internal(
         let max_lat = req.bbox_wgs84[1].max(req.bbox_wgs84[3]);
 
         let (r0, r1, c0, c1) = radar_grid_window_for_bbox(
-            &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, min_lon, min_lat, max_lon, max_lat,
+            &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, &zdt, &sr, min_lon, min_lat, max_lon,
+            max_lat,
         )
         .map_err(|code| code.to_owned())?;
-        // Radar-grid row/col windows are index-space windows derived from the
-        // SHARED geolocation grid; every selected frequency's swath grids
-        // share the same indices, so one window covers all frequency groups.
-        let _ = &zdt;
-        let _ = &sr;
+        // The geolocation-derived physical bounds were mapped onto the
+        // full-resolution science axes, so one window covers all frequencies.
         (
             r0,
             r1,
@@ -2400,12 +2427,19 @@ fn run_subset_internal(
             .create_group("science")
             .and_then(|g| g.create_group(&band_name))
             .map_err(|err| format!("HDF5_SUBSET_ROOT_CREATE_FAILED: {err}"))?;
-        copy_metadata_group_direct(&sci_band_grp, &dst_band_grp, "identification", 4096);
+        copy_metadata_group_recursive(&sci_band_grp, &dst_band_grp, "identification", 4096);
 
         let dst_level_grp = dst_band_grp
             .create_group(&level)
             .map_err(|err| format!("HDF5_SUBSET_LEVEL_CREATE_FAILED: {err}"))?;
-        copy_metadata_group_direct(&level_grp, &dst_level_grp, "metadata/orbit", 65_536);
+        for metadata_group in [
+            "metadata/orbit",
+            "metadata/processingInformation",
+            "metadata/geolocation",
+            "metadata/geolocationGrid",
+        ] {
+            copy_metadata_group_recursive(&level_grp, &dst_level_grp, metadata_group, 1_048_576);
+        }
 
         let container_name = if is_geocoded { "grids" } else { "swaths" };
         // Write EVERY selected frequency group into the same *_SUBSET.h5
@@ -2416,6 +2450,33 @@ fn run_subset_internal(
                 ensure_group_path(&dst_level_grp, &format!("{container_name}/{freq_name}"))?;
             if let Ok(freq_attrs) = freq_grp.attr_names() {
                 copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs);
+            }
+            if !is_geocoded {
+                if let Ok(dataset) = freq_grp.dataset("zeroDopplerTime") {
+                    copy_dataset_hyperslab_raw(
+                        &dataset,
+                        &dst_freq_grp,
+                        "zeroDopplerTime",
+                        Some(&[(row_start, row_end)]),
+                    )?;
+                }
+            }
+            let written_polarizations = sliced_2d
+                .iter()
+                .filter_map(|path| path.split('/').next())
+                .filter(|name| {
+                    matches!(*name, "HH" | "HV" | "VH" | "VV" | "RH" | "RV" | "LH" | "LV")
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if !written_polarizations.is_empty() {
+                write_fixed_ascii_list(
+                    &dst_freq_grp,
+                    "listOfPolarizations",
+                    &written_polarizations
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )?;
             }
 
             if is_geocoded {
@@ -2513,6 +2574,17 @@ fn run_subset_internal(
                 ));
             }
         }
+
+        let identification = ensure_group_path(&dst_band_grp, "identification")
+            .map_err(|error| format!("HDF5_IDENTIFICATION_CREATE_FAILED: {error}"))?;
+        write_fixed_ascii_list(
+            &identification,
+            "listOfFrequencies",
+            &per_freq_datasets
+                .iter()
+                .map(|(frequency, _, _, _)| frequency.trim_start_matches("frequency").to_owned())
+                .collect::<Vec<_>>(),
+        )?;
 
         let prov = ensure_group_path(&dst_level_grp, "metadata/subsetProvenance")?;
         if let Ok(ds) = prov.new_dataset::<f64>().shape([4]).create("aoiBboxWgs84") {
@@ -2792,9 +2864,31 @@ mod tests {
             let ident = ssar.create_group("identification").unwrap();
             let ds_id = ident.new_dataset::<u32>().create("trackNumber").unwrap();
             ds_id.write_scalar(&42u32).unwrap();
+            let freq_list = ident
+                .new_dataset::<FixedAscii<2>>()
+                .shape([2])
+                .create("listOfFrequencies")
+                .unwrap();
+            freq_list
+                .write_raw(&[
+                    FixedAscii::<2>::from_ascii("A").unwrap(),
+                    FixedAscii::<2>::from_ascii("B").unwrap(),
+                ])
+                .unwrap();
             let gslc = ssar.create_group("GSLC").unwrap();
             let grids = gslc.create_group("grids").unwrap();
             let fa = grids.create_group("frequencyA").unwrap();
+            let pol_list = fa
+                .new_dataset::<FixedAscii<2>>()
+                .shape([2])
+                .create("listOfPolarizations")
+                .unwrap();
+            pol_list
+                .write_raw(&[
+                    FixedAscii::<2>::from_ascii("HH").unwrap(),
+                    FixedAscii::<2>::from_ascii("HV").unwrap(),
+                ])
+                .unwrap();
             let ds_proj = fa.new_dataset::<i32>().create("projection").unwrap();
             ds_proj.write_scalar(&32650i32).unwrap();
             let ds_x = fa
@@ -2834,6 +2928,32 @@ mod tests {
                 .write_scalar(&7i32)
                 .unwrap();
             ds_hh.write(&grid_vals).unwrap();
+            let processing = gslc
+                .create_group("metadata/processingInformation/parameters/frequencyA")
+                .unwrap();
+            let doppler = processing
+                .new_dataset::<f32>()
+                .shape([2, 2])
+                .create("dopplerCentroid")
+                .unwrap();
+            doppler
+                .write(&ndarray::Array2::from_elem((2, 2), 1.25_f32))
+                .unwrap();
+            let geo_grid = gslc.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([2])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&[1.0_f64, 2.0])
+                .unwrap();
+            let geo = gslc.create_group("metadata/geolocation").unwrap();
+            geo.new_dataset::<f64>()
+                .shape([2])
+                .create("coordinateX")
+                .unwrap()
+                .write(&[3.0_f64, 4.0])
+                .unwrap();
         }
 
         let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
@@ -2906,6 +3026,43 @@ mod tests {
         assert_eq!(
             out_arr[[0, 0]],
             grid_vals[[res.row_range[0], res.col_range[0]]]
+        );
+        let doppler = out_h5.dataset("/science/SSAR/GSLC/metadata/processingInformation/parameters/frequencyA/dopplerCentroid").unwrap();
+        assert_eq!(
+            doppler.read_2d::<f32>().unwrap(),
+            ndarray::Array2::from_elem((2, 2), 1.25_f32)
+        );
+        assert_eq!(
+            out_h5
+                .dataset("/science/SSAR/GSLC/metadata/geolocationGrid/zeroDopplerTime")
+                .unwrap()
+                .read_1d::<f64>()
+                .unwrap(),
+            ndarray::Array1::from_vec(vec![1.0, 2.0])
+        );
+        assert_eq!(
+            out_h5
+                .dataset("/science/SSAR/GSLC/metadata/geolocation/coordinateX")
+                .unwrap()
+                .read_1d::<f64>()
+                .unwrap(),
+            ndarray::Array1::from_vec(vec![3.0, 4.0])
+        );
+        assert_eq!(
+            out_h5
+                .dataset("/science/SSAR/GSLC/grids/frequencyA/listOfPolarizations")
+                .unwrap()
+                .read_raw::<FixedAscii<2>>()
+                .unwrap(),
+            vec![FixedAscii::<2>::from_ascii("HH").unwrap()]
+        );
+        assert_eq!(
+            out_h5
+                .dataset("/science/SSAR/identification/listOfFrequencies")
+                .unwrap()
+                .read_raw::<FixedAscii<2>>()
+                .unwrap(),
+            vec![FixedAscii::<2>::from_ascii("A").unwrap()]
         );
 
         let _ = fs::remove_dir_all(&tmp);
@@ -3285,6 +3442,8 @@ mod tests {
             g_nx,
             &geo_zdt,
             &geo_sr,
+            &geo_zdt,
+            &geo_sr,
             aoi_bbox[0],
             aoi_bbox[1],
             aoi_bbox[2],
@@ -3315,6 +3474,44 @@ mod tests {
                 "AOI sample ({lon}, {lat}) at grid node ({gy},{gx}) falls outside radar window [{r0},{r1}) x [{c0},{c1})"
             );
         }
+    }
+
+    #[test]
+    fn radar_window_maps_coarse_geolocation_bounds_to_full_resolution_science_axes() {
+        let g_ny = 12usize;
+        let g_nx = 14usize;
+        let mut glon = ndarray::Array2::<f64>::zeros((g_ny, g_nx));
+        let mut glat = ndarray::Array2::<f64>::zeros((g_ny, g_nx));
+        for gy in 0..g_ny {
+            for gx in 0..g_nx {
+                glon[[gy, gx]] = 100.0 + gx as f64 * 0.01;
+                glat[[gy, gx]] = 30.0 + gy as f64 * 0.01;
+            }
+        }
+        let geo_zdt: Vec<f64> = (0..g_ny).map(|i| i as f64 * 10.0).collect();
+        let geo_sr: Vec<f64> = (0..g_nx).map(|i| i as f64 * 10.0).collect();
+        let zdt: Vec<f64> = (0..120).map(|i| i as f64).collect();
+        let sr: Vec<f64> = (0..140).map(|i| i as f64).collect();
+        let bbox = [100.04, 30.04, 100.08, 30.08];
+        let (r0, r1, c0, c1) = radar_grid_window_for_bbox(
+            &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, &zdt, &sr, bbox[0], bbox[1], bbox[2],
+            bbox[3],
+        )
+        .expect("coarse geolocation must map onto science axes");
+        for lon in [bbox[0], bbox[2]] {
+            for lat in [bbox[1], bbox[3]] {
+                let science_col = ((lon - 100.0) * 1_000.0) as usize;
+                let science_row = ((lat - 30.0) * 1_000.0) as usize;
+                assert!(
+                    science_row >= r0 && science_row < r1 && science_col >= c0 && science_col < c1,
+                    "science coordinate ({science_row},{science_col}) outside mapped window [{r0},{r1}) x [{c0},{c1})"
+                );
+            }
+        }
+        assert!(
+            r1 - r0 > 10 && c1 - c0 > 10,
+            "window must use science resolution"
+        );
     }
 
     /// MultiPolygon AOI: every ring of every polygon must be enclosed by the
@@ -3363,9 +3560,10 @@ mod tests {
                 n = n.max(*lat);
             }
         }
-        let (r0, r1, c0, c1) =
-            radar_grid_window_for_bbox(&glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, w, s, e, n)
-                .expect("window");
+        let (r0, r1, c0, c1) = radar_grid_window_for_bbox(
+            &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, &geo_zdt, &geo_sr, w, s, e, n,
+        )
+        .expect("window");
         for ring in &rings {
             for (lon, lat) in ring {
                 let gx = ((lon - 10.0) / 0.02) as usize;
@@ -3376,6 +3574,186 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rslc_subset_copies_required_metadata_and_rewrites_selection_lists() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "eostage_rslc_metadata_audit_{}_{}",
+            std::process::id(),
+            VFD_SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.h5");
+        let ny = 32usize;
+        let nx = 24usize;
+        let g_ny = 8usize;
+        let g_nx = 6usize;
+        {
+            let file = H5File::create(&source).unwrap();
+            let lsar = file.create_group("science/LSAR").unwrap();
+            let identification = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(
+                &identification,
+                "listOfFrequencies",
+                &["A".to_owned(), "B".to_owned()],
+            )
+            .unwrap();
+            let rslc = lsar.create_group("RSLC").unwrap();
+            let swaths = rslc.create_group("swaths").unwrap();
+            swaths
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(
+                    &(0..ny)
+                        .map(|index| index as f64 * 0.001)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            for frequency in ["frequencyA", "frequencyB"] {
+                let group = swaths.create_group(frequency).unwrap();
+                write_fixed_ascii_list(
+                    &group,
+                    "listOfPolarizations",
+                    &["HH".to_owned(), "HV".to_owned()],
+                )
+                .unwrap();
+                group
+                    .new_dataset::<f64>()
+                    .shape([nx])
+                    .create("slantRange")
+                    .unwrap()
+                    .write(
+                        &(0..nx)
+                            .map(|index| 1_000.0 + index as f64 * 10.0)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                group
+                    .new_dataset::<TestCplx32>()
+                    .chunk((8, 8))
+                    .shape((ny, nx))
+                    .create("HH")
+                    .unwrap()
+                    .write(&ndarray::Array2::from_elem(
+                        (ny, nx),
+                        TestCplx32 { r: 1.0, i: 2.0 },
+                    ))
+                    .unwrap();
+            }
+            let processing = rslc
+                .create_group("metadata/processingInformation/parameters/frequencyA")
+                .unwrap();
+            processing
+                .new_dataset::<f32>()
+                .shape([2, 2])
+                .create("dopplerCentroid")
+                .unwrap()
+                .write(&ndarray::Array2::from_elem((2, 2), 3.5_f32))
+                .unwrap();
+            let geo_grid = rslc.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([g_ny])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(
+                    &(0..g_ny)
+                        .map(|index| index as f64 * 0.004)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([g_nx])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..g_nx)
+                        .map(|index| 1_000.0 + index as f64 * 40.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let lon =
+                ndarray::Array2::from_shape_fn((g_ny, g_nx), |(_, gx)| 100.0 + gx as f64 * 0.04);
+            let lat =
+                ndarray::Array2::from_shape_fn((g_ny, g_nx), |(gy, _)| 30.0 + gy as f64 * 0.04);
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, g_ny, g_nx])
+                .create("coordinateX")
+                .unwrap()
+                .write(&lon.insert_axis(ndarray::Axis(0)))
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, g_ny, g_nx])
+                .create("coordinateY")
+                .unwrap()
+                .write(&lat.insert_axis(ndarray::Axis(0)))
+                .unwrap();
+            rslc.create_group("metadata/geolocation")
+                .unwrap()
+                .new_dataset::<f64>()
+                .shape([2])
+                .create("coordinateX")
+                .unwrap()
+                .write(&[7.0_f64, 8.0])
+                .unwrap();
+        }
+        let bytes = Arc::new(fs::read(&source).unwrap());
+        let (url, _, server) = spawn_range_http_server(bytes);
+        let request = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_RSLC_METADATA_AUDIT".to_owned(),
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [100.17, 30.17, 100.21, 30.21],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let result = execute_remote_nisar_subset(&request).unwrap();
+        let _ = server.join();
+        let output = H5File::open(&result.output_path).unwrap();
+        assert_eq!(output.dataset("/science/LSAR/RSLC/metadata/processingInformation/parameters/frequencyA/dopplerCentroid").unwrap().read_2d::<f32>().unwrap(), ndarray::Array2::from_elem((2, 2), 3.5_f32));
+        assert_eq!(
+            output
+                .dataset("/science/LSAR/RSLC/metadata/geolocationGrid/coordinateX")
+                .unwrap()
+                .shape(),
+            vec![1, g_ny, g_nx]
+        );
+        assert_eq!(
+            output
+                .dataset("/science/LSAR/RSLC/metadata/geolocation/coordinateX")
+                .unwrap()
+                .read_1d::<f64>()
+                .unwrap(),
+            ndarray::Array1::from_vec(vec![7.0, 8.0])
+        );
+        assert_eq!(
+            output
+                .dataset("/science/LSAR/RSLC/swaths/frequencyA/listOfPolarizations")
+                .unwrap()
+                .read_raw::<FixedAscii<2>>()
+                .unwrap(),
+            vec![FixedAscii::<2>::from_ascii("HH").unwrap()]
+        );
+        assert_eq!(
+            output
+                .dataset("/science/LSAR/identification/listOfFrequencies")
+                .unwrap()
+                .read_raw::<FixedAscii<2>>()
+                .unwrap(),
+            vec![FixedAscii::<2>::from_ascii("A").unwrap()]
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     /// Dual-frequency subsetting (frequencyA + frequencyB) writes BOTH
@@ -3475,6 +3853,30 @@ mod tests {
         let res = execute_remote_nisar_subset(&req).expect("dual-frequency subset must succeed");
         let _ = srv.join();
         assert!(res.output_path.exists());
+        let output = H5File::open(&res.output_path).unwrap();
+        assert_eq!(
+            output
+                .dataset("/science/SSAR/identification/listOfFrequencies")
+                .unwrap()
+                .read_raw::<FixedAscii<2>>()
+                .unwrap(),
+            vec![
+                FixedAscii::<2>::from_ascii("A").unwrap(),
+                FixedAscii::<2>::from_ascii("B").unwrap(),
+            ]
+        );
+        for frequency in ["frequencyA", "frequencyB"] {
+            assert_eq!(
+                output
+                    .dataset(&format!(
+                        "/science/SSAR/GSLC/grids/{frequency}/listOfPolarizations"
+                    ))
+                    .unwrap()
+                    .read_raw::<FixedAscii<2>>()
+                    .unwrap(),
+                vec![FixedAscii::<2>::from_ascii("HH").unwrap()]
+            );
+        }
         assert!(
             res.copied_datasets
                 .iter()

@@ -2401,6 +2401,7 @@ fn run_desktop_with_application_service(
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,
             commands::application_nisar_subset_submit_background,
+            commands::application_nisar_subset_submit_background_batch,
             commands::geodata_fetch_preview_data_url,
             commands::inspect_local_pmtiles,
             commands::read_local_pmtiles_tile,

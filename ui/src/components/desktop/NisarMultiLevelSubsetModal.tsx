@@ -30,6 +30,18 @@ import {
 } from "@/lib/storagePathValidation";
 import type { SceneRow } from "@/shell/api/types";
 
+export interface NisarBackgroundSubsetRequest {
+  scene: SceneRow;
+  url: string;
+  productLevel: string;
+  band: "L" | "S";
+  bbox: Bbox;
+  outputDir: string;
+  frequencies: ("frequencyA" | "frequencyB")[];
+  datasets: string[];
+  estimatedSubsetBytes: number;
+}
+
 export interface NisarMultiLevelSubsetModalProps {
   productLevel: string;
   band: "L" | "S";
@@ -64,17 +76,8 @@ export interface NisarMultiLevelSubsetModalProps {
    * scene's remote HDF5 HTTP Range subset as a background job and return
    * immediately. Must NEVER execute the download inline.
    */
-  onSubmitBackgroundSubset?: (req: {
-    scene: SceneRow;
-    url: string;
-    productLevel: string;
-    band: "L" | "S";
-    bbox: Bbox;
-    outputDir: string;
-    frequencies: ("frequencyA" | "frequencyB")[];
-    datasets: string[];
-    estimatedSubsetBytes: number;
-  }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
+  onSubmitBackgroundSubset?: (req: NisarBackgroundSubsetRequest) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
+  onSubmitBackgroundBatchSubset?: (req: { requests: NisarBackgroundSubsetRequest[] }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   onClose: () => void;
   onSubmitted: () => Promise<void> | void;
 }
@@ -269,6 +272,7 @@ export function NisarMultiLevelSubsetModal({
   onPreflightRslcBatch,
   onSubmitRslcBatch,
   onSubmitBackgroundSubset,
+  onSubmitBackgroundBatchSubset,
   onClose,
   onSubmitted,
 }: NisarMultiLevelSubsetModalProps) {
@@ -594,7 +598,7 @@ export function NisarMultiLevelSubsetModal({
     // path yet: submit each scene's remote HDF5 HTTP Range subset as a
     // BACKGROUND job and return immediately. The modal closes; the download
     // runs off-thread and lands in the Download Center.
-    const queued: string[] = [];
+    const requests: NisarBackgroundSubsetRequest[] = [];
     const failures: string[] = [];
     for (const sc of scenes) {
       const url = extractNisarSubsetDownloadUrl(sc);
@@ -617,24 +621,40 @@ export function NisarMultiLevelSubsetModal({
           sceneEstimates: { [sc.scene_id]: estSceneBytes },
         });
       }
+      requests.push({
+        scene: sc,
+        url,
+        productLevel: level,
+        band,
+        bbox: editBbox,
+        outputDir: cleanOut,
+        frequencies: selectedFrequencies,
+        datasets: selectedLayers,
+        estimatedSubsetBytes: estSceneBytes,
+      });
+    }
+    let queued: string[] = [];
+    if (onSubmitBackgroundBatchSubset) {
       try {
-        const res = await onSubmitBackgroundSubset?.({
-          scene: sc,
-          url,
-          productLevel: level,
-          band,
-          bbox: editBbox,
-          outputDir: cleanOut,
-          frequencies: selectedFrequencies,
-          datasets: selectedLayers,
-          estimatedSubsetBytes: estSceneBytes,
-        });
+        const res = await onSubmitBackgroundBatchSubset({ requests });
         if (!res || res.ok !== true || res.queued !== true) {
           throw new Error(res?.error || "AOI 裁剪任务提交失败");
         }
-        queued.push(sc.scene_id);
+        queued = requests.map((request) => request.scene.scene_id);
       } catch (err) {
-        failures.push(`${formatHumanSceneLabel(sc)}: ${formatBridgeErrorValue(err)}`);
+        failures.push(formatBridgeErrorValue(err));
+      }
+    } else {
+      for (const request of requests) {
+        try {
+          const res = await onSubmitBackgroundSubset?.(request);
+          if (!res || res.ok !== true || res.queued !== true) {
+            throw new Error(res?.error || "AOI 裁剪任务提交失败");
+          }
+          queued.push(request.scene.scene_id);
+        } catch (err) {
+          failures.push(`${formatHumanSceneLabel(request.scene)}: ${formatBridgeErrorValue(err)}`);
+        }
       }
     }
 

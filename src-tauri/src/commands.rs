@@ -5990,6 +5990,37 @@ pub async fn application_mapgis_convert(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct NisarSubsetBackgroundBatchRequest {
+    pub requests: Vec<insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest>,
+}
+
+#[tauri::command]
+pub async fn application_nisar_subset_submit_background_batch(
+    window: tauri::WebviewWindow,
+    request: NisarSubsetBackgroundBatchRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let service = window
+        .app_handle()
+        .state::<ApplicationServiceState>()
+        .agent_application()
+        .0;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::submit_nisar_subset_download_batch_background(
+            &app,
+            &service,
+            &request.requests,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_NISAR_SUBSET_BATCH_SUBMIT_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 /// Non-blocking NISAR AOI subset download submission: validates the request,
 /// detaches the remote HDF5 HTTP Range subset work onto its own background
 /// task, and returns `{queued: true}` in milliseconds so the calling modal can

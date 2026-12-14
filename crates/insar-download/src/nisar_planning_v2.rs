@@ -885,13 +885,18 @@ impl NisarSubsetPhysicalExecutionPlanV2 {
             .dataset_mappings
             .iter()
             .map(|mapping| mapping.polarization.clone())
-            .collect::<Vec<_>>();
+            .collect::<std::collections::BTreeSet<_>>();
         let expected_paths = self
             .dataset_mappings
             .iter()
             .map(|mapping| mapping.source_dataset_path.clone())
             .collect::<Vec<_>>();
-        if expected_polarizations != self.selected_polarizations
+        if expected_polarizations
+            != self
+                .selected_polarizations
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
             || expected_paths != self.exact_selected_science_dataset_paths
             || self.dataset_mappings.iter().any(|mapping| {
                 mapping.dataset_shape.contains(&0)
@@ -7976,9 +7981,35 @@ fn validate_inventory_against_frozen_plan_v2(
     let actual = inventory
         .selected_science()
         .iter()
-        .map(|science| science.polarization().to_owned())
-        .collect::<Vec<_>>();
-    if actual != frozen_plan.selected_polarizations
+        .map(|science| {
+            (
+                science.frequency().clone(),
+                science.polarization().to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let requested = if frozen_plan.selected_frequencies.is_empty() {
+        vec![frozen_plan.selected_frequency.clone()]
+    } else {
+        frozen_plan.selected_frequencies.clone()
+    };
+    let expected = requested
+        .iter()
+        .flat_map(|frequency| {
+            frozen_plan
+                .selected_polarizations
+                .iter()
+                .map(|polarization| (frequency.clone(), polarization.clone()))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let primary_complete = frozen_plan
+        .selected_polarizations
+        .iter()
+        .all(|polarization| {
+            actual.contains(&(frozen_plan.selected_frequency.clone(), polarization.clone()))
+        });
+    if !primary_complete
+        || !actual.is_subset(&expected)
         || inventory.evidence().prepared_intent_sha256() != frozen_plan.prepared_intent_sha256
         || inventory.evidence().evidence_sha256()
             != frozen_plan.source_dependency_graph.evidence_sha256
