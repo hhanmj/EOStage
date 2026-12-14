@@ -12768,7 +12768,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           )}
 
           {workbenchMountReady && (
-            <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden flex-col", effectivePageRoute !== "workbench" && "hidden")}>
+            <div
+              data-testid="map-workbench-page"
+              className={cn("flex flex-1 min-w-0 h-full overflow-hidden flex-col", (route === "settings" || effectivePageRoute !== "workbench") && "hidden")}
+            >
               {/* Failover Banner */}
               {failoverBanner && (
                 <div
@@ -12806,6 +12809,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               )}
 
               <ManualWorkbench
+              isVisible={route === "workbench"}
               hideMultiProviderSelector
               forceExpandSearchSignal={tourExpandSearchSignal}
               onConditionRemoved={handleConditionRemoved}

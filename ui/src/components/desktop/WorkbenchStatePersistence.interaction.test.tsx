@@ -140,7 +140,9 @@ function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string 
   const base = createWorkbenchTestDesktopShellBridge();
   const search = deferred<SearchProgress>();
   let views = [view("batch-1")];
+  let agentBatchId: string | null = null;
   let bypassCache: boolean | undefined;
+  let sourceViewReads = 0;
   const batchReads: string[] = [];
 
   registerTestDesktopShellBridge({
@@ -163,7 +165,10 @@ function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string 
       unified: {
         ...base.application.unified,
         listSources: async () => [source()],
-        sourceViews: async () => views,
+        sourceViews: async () => {
+          sourceViewReads += 1;
+          return views;
+        },
         searchStart: async (_request, searchOptions) => {
           bypassCache = searchOptions?.bypassCache;
           if (options.deferSearch) return search.promise;
@@ -176,7 +181,7 @@ function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string 
         },
         batchPage: async (batchId, revision, page, pageSize) => {
           batchReads.push(batchId);
-          const firstItem = batchId === "batch-2" ? 3 : 1;
+          const firstItem = batchId === "batch-2" ? 3 : batchId === "batch-agent" ? 9 : 1;
           return {
             batch_id: batchId,
             revision,
@@ -197,6 +202,13 @@ function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string 
     setViews: (next: SourceView[]) => {
       views = next;
     },
+    simulateAgentSearchOnSameResource: () => {
+      // Agent batches are deliberately absent from sourceViews, matching the
+      // backend's search_start_isolated(update_source_view = false) contract.
+      agentBatchId = "batch-agent";
+    },
+    getAgentBatchId: () => agentBatchId,
+    getSourceViewReads: () => sourceViewReads,
     getBypassCache: () => bypassCache,
   };
 }
@@ -285,6 +297,66 @@ for (const trigger of ["search", "refresh"] as const) {
     assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
   });
 }
+
+test("Map Workbench stays hidden under Settings from every source route and Esc still closes Settings", async () => {
+  installBridge();
+  const rendered = await renderWorkbench();
+  const page = rendered.getByTestId("map-workbench-page");
+  assert.equal(page.classList.contains("hidden"), false);
+
+  const openSettings = async () => {
+    fireEvent.click(rendered.getByTestId("rail-open-settings-btn"));
+    await waitFor(() => assert.equal(window.location.hash, "#/settings"));
+    assert.ok(rendered.getByRole("dialog"));
+    assert.equal(page.classList.contains("hidden"), true);
+  };
+  const closeSettings = async (expectedHash: string) => {
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => assert.equal(window.location.hash, expectedHash));
+  };
+
+  await openSettings();
+  await closeSettings("#/workbench");
+  await waitFor(() => assert.equal(page.classList.contains("hidden"), false));
+
+  fireEvent.click(rendered.getByRole("button", { name: "新对话" }));
+  await waitFor(() => assert.equal(window.location.hash, "#/agent"));
+  await openSettings();
+  await closeSettings("#/agent");
+  assert.equal(page.classList.contains("hidden"), true);
+
+  fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
+  await waitFor(() => assert.equal(window.location.hash, "#/downloads"));
+  await openSettings();
+  await closeSettings("#/downloads");
+  assert.equal(page.classList.contains("hidden"), true);
+
+  fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
+  await waitFor(() => assert.equal(window.location.hash, "#/workbench"));
+  await waitFor(() => assert.equal(page.classList.contains("hidden"), false));
+});
+
+test("an Agent search on the same resource never replaces Map Workbench results or clears its checked scenes", async () => {
+  const bridge = installBridge();
+  const rendered = await renderWorkbench();
+  fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
+  await waitFor(() => assert.ok(rendered.container.querySelector('[data-scene-id="s1-item-3"]')));
+  fireEvent.click(row(rendered, "s1-item-3").getByRole("button", { name: "勾选" }));
+  const batchTwoReads = bridge.batchReads.filter((batchId) => batchId === "batch-2").length;
+  const sourceViewReads = bridge.getSourceViewReads();
+
+  fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+  bridge.simulateAgentSearchOnSameResource();
+  assert.equal(bridge.getAgentBatchId(), "batch-agent");
+  fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
+  await waitFor(() => assert.ok(bridge.getSourceViewReads() > sourceViewReads));
+
+  assert.equal(bridge.batchReads.includes("batch-agent"), false);
+  assert.equal(bridge.batchReads.filter((batchId) => batchId === "batch-2").length, batchTwoReads);
+  assert.equal(rendered.container.querySelector('[data-scene-id="s1-item-1"]'), null);
+  assert.ok(row(rendered, "s1-item-3").getByRole("button", { name: "取消勾选" }));
+});
 
 test("returning to Map Workbench loads a newer completed source view and intentionally replaces old-batch selection", async () => {
   const bridge = installBridge();

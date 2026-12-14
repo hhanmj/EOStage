@@ -194,13 +194,14 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,BB==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
   const [drawnAoi, setDrawnAoi] = useState<unknown>(null);
   return <div style={{ width: 1000, height: 600 }}>
     <WorkbenchMap
+      isVisible={isVisible}
       bbox={currentBbox} aoiBbox={currentBbox} aoiGeometry={aoi as any} aoiName="Test AOI"
       scenes={sceneList} selectedSceneId={selected}
       onSceneSelect={(id) => { setSelected(id); onSelection?.(id); }}
@@ -568,6 +569,37 @@ test("3D polygon Enter finishes and Escape cancels while restoring map interacti
   assert.equal(view.getByTestId("drawn-aoi").getAttribute("data-draw-active"), "false");
   assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
   assert.equal(globe.state.dragPan, true);
+});
+
+test("hidden workbench ignores polygon and rectangle keyboard/pointer completion", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
+
+  fireEvent.click(view.getByTestId("map-tool-btn-draw-polygon"));
+  act(() => {
+    for (const point of [{ x: 110, y: 30 }, { x: 118, y: 30 }, { x: 118, y: 32 }]) {
+      globe.handlers.get("click")?.({ point, originalEvent: { detail: 1 } });
+    }
+  });
+  assert.ok((globe.sources.get("globe-draw-preview") as any).data.features.length > 0);
+  view.rerender(<Harness globe={globe} isVisible={false} />);
+  const hiddenPolygonPreviewCount = (globe.sources.get("globe-draw-preview") as any).data.features.length;
+  act(() => window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" })));
+  assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
+  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, hiddenPolygonPreviewCount);
+
+  view.rerender(<Harness globe={globe} isVisible />);
+  globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
+  fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
+  act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
+  act(() => globe.handlers.get("mousemove")?.({ point: { x: 118, y: 32 } }));
+  view.rerender(<Harness globe={globe} isVisible={false} />);
+  act(() => window.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true })));
+  act(() => window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" })));
+  assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
 });
 
 test("switching modes mid-draw restores interactions and starts 3D without a stale preview", async () => {

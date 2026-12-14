@@ -189,6 +189,8 @@ export function formatSourceSearchFailureReason(
 }
 
 export interface ManualWorkbenchProps {
+  /** False while another shell route owns the viewport; hidden workbench listeners must stay inert. */
+  isVisible?: boolean;
   layoutWidth?: number;
   onContainerRef?: (node: HTMLDivElement | null) => void;
   mapFootprintControls?: (selectScene: (sceneId: string) => void) => React.ReactNode;
@@ -371,6 +373,7 @@ export interface ManualWorkbenchProps {
 }
 
 export function ManualWorkbench({
+  isVisible = true,
   layoutWidth,
   onContainerRef,
   mapFootprintControls,
@@ -752,7 +755,7 @@ export function ManualWorkbench({
   }, [searching, columns.collapsed.results, columns.collapsed.search, containerWidth, expandColumn]);
 
   React.useEffect(() => {
-    if (panelMode !== "overlay") return;
+    if (!isVisible || panelMode !== "overlay") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         // 偏好设置打开时让位，否则捕获阶段的 stopPropagation 会吞掉设置弹窗的 Esc
@@ -764,7 +767,7 @@ export function ManualWorkbench({
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [panelMode]);
+  }, [isVisible, panelMode]);
 
   const cleanupSplitterDragRef = React.useRef<(() => void) | null>(null);
 
@@ -1363,6 +1366,7 @@ export function ManualWorkbench({
 
   const renderWorkbenchMap = () => (
     <WorkbenchMap
+      isVisible={isVisible}
       declutter
       chrome="panel"
       resizeSuspended={resizeSuspended || Boolean(draggingSplitter)}
