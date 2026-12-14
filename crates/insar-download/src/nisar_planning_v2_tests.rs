@@ -203,6 +203,22 @@ fn prepared_intent_for_source_request(
     polarizations: &[&str],
     requested_geometry: Value,
 ) -> NisarSubsetPreparedIntentV2 {
+    prepared_intent_for_source_request_with_frequencies(
+        source_request,
+        frequency.clone(),
+        vec![frequency],
+        polarizations,
+        requested_geometry,
+    )
+}
+
+fn prepared_intent_for_source_request_with_frequencies(
+    source_request: &insar_core::NisarSubsetRequestManifestV1,
+    frequency: NisarSubsetFrequency,
+    selected_frequencies: Vec<NisarSubsetFrequency>,
+    polarizations: &[&str],
+    requested_geometry: Value,
+) -> NisarSubsetPreparedIntentV2 {
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: "asf.nasa.earthdata".to_owned(),
@@ -248,7 +264,8 @@ fn prepared_intent_for_source_request(
         .unwrap()
         .clone(),
         requested_geometry: requested_geometry.as_object().unwrap().clone(),
-        selected_frequency: frequency,
+        selected_frequency: frequency.clone(),
+        selected_frequencies,
         selected_polarizations: polarizations
             .iter()
             .map(|polarization| (*polarization).to_owned())
@@ -304,6 +321,7 @@ fn prepared_sband_intent(source_path: &Path) -> NisarSubsetPreparedIntentV2 {
         .unwrap()
         .clone(),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["RH".to_owned()],
     })
     .unwrap()
@@ -1970,8 +1988,35 @@ fn writer_v2_sband_a_rh_promotes_ssar_hdf5_without_lsar_alias() {
 
 #[test]
 fn writer_v2_a_hh_promotes_one_client_derived_hdf5() {
-    let (case, intent, bootstrap, source_path) =
-        concrete_fixture("writer-v2-a-hh", NisarSubsetFrequency::A, &["HH"]);
+    let (case, intent, bootstrap, source_path) = concrete_fixture_with_source_mutation(
+        "writer-v2-a-hh",
+        NisarSubsetFrequency::A,
+        &["HH"],
+        |file| {
+            let identification = file.group("/science/LSAR/identification").unwrap();
+            let list = identification
+                .new_dataset::<hdf5::types::FixedAscii<2>>()
+                .shape([2])
+                .create("listOfFrequencies")
+                .unwrap();
+            list.write_raw(&[
+                hdf5::types::FixedAscii::<2>::from_ascii("A").unwrap(),
+                hdf5::types::FixedAscii::<2>::from_ascii("B").unwrap(),
+            ])
+            .unwrap();
+            let swath = file.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            let list = swath
+                .new_dataset::<hdf5::types::FixedAscii<2>>()
+                .shape([2])
+                .create("listOfPolarizations")
+                .unwrap();
+            list.write_raw(&[
+                hdf5::types::FixedAscii::<2>::from_ascii("HH").unwrap(),
+                hdf5::types::FixedAscii::<2>::from_ascii("HV").unwrap(),
+            ])
+            .unwrap();
+        },
+    );
     let mut work = work(&case, &intent);
     let completed = plan_and_freeze_nisar_subset_v2_with(
         &work,
@@ -2030,6 +2075,26 @@ fn writer_v2_a_hh_promotes_one_client_derived_hdf5() {
         .dataset("/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/HH",)
         .is_ok());
     assert_eq!(result.manifest().selected_polarizations(), ["HH"]);
+    assert!(artifact.dataset("/science/LSAR/RSLC/metadata/processingInformation/parameters/frequencyA/dopplerCentroid").is_ok());
+    assert!(artifact
+        .dataset("/science/LSAR/RSLC/metadata/geolocationGrid/coordinateX")
+        .is_ok());
+    assert_eq!(
+        artifact
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/listOfPolarizations")
+            .unwrap()
+            .read_raw::<hdf5::types::FixedAscii<2>>()
+            .unwrap(),
+        vec![hdf5::types::FixedAscii::<2>::from_ascii("HH").unwrap()]
+    );
+    assert_eq!(
+        artifact
+            .dataset("/science/LSAR/identification/listOfFrequencies")
+            .unwrap()
+            .read_raw::<hdf5::types::FixedAscii<2>>()
+            .unwrap(),
+        vec![hdf5::types::FixedAscii::<2>::from_ascii("A").unwrap()]
+    );
     assert_eq!(result.manifest().output_authority(), "client_derived");
     assert_eq!(result.manifest().quality_status(), "PROVISIONAL");
 }
@@ -6018,6 +6083,71 @@ fn ledger_rejects_the_257th_request_before_any_over_cap_copy_attempt() {
 }
 
 #[test]
+fn dual_frequency_production_planning_includes_both_science_groups() {
+    let (case, _, bootstrap, source_path) = concrete_fixture(
+        "dual-frequency-production-plan",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let intent = prepared_intent_for_source_request_with_frequencies(
+        &case.request,
+        NisarSubsetFrequency::A,
+        vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+        &["HH"],
+        json!({
+            "type": "Polygon",
+            "coordinates": [[[36.1, 9.1], [36.9, 9.1], [36.9, 9.9], [36.1, 9.9], [36.1, 9.1]]]
+        }),
+    );
+    let mut work = work(&case, &intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .expect("dual-frequency production planning must not reject frequencyB");
+    embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan()).unwrap();
+    let plan = completed.frozen_plan();
+    assert_eq!(
+        plan.selected_frequencies,
+        [NisarSubsetFrequency::A, NisarSubsetFrequency::B]
+    );
+    let science_paths = plan
+        .required_dependencies
+        .items
+        .iter()
+        .filter(|item| item.kind == insar_core::NisarSubsetDependencyKindV2::SelectedScienceDataset)
+        .map(|item| item.source_path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        science_paths,
+        [
+            "/science/LSAR/RSLC/swaths/frequencyA/HH",
+            "/science/LSAR/RSLC/swaths/frequencyB/HH",
+        ]
+        .into_iter()
+        .collect()
+    );
+    let physical = completed.physical_execution_plan();
+    assert_eq!(
+        physical
+            .dataset_mappings()
+            .iter()
+            .map(|mapping| mapping.source_dataset_path())
+            .collect::<std::collections::BTreeSet<_>>(),
+        science_paths
+    );
+    assert!(source_path.exists());
+    assert!(
+        physical
+            .estimated_execution_transfer_response_bytes()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
 fn concrete_bootstrap_records_actual_ranges_and_freezes_store_ack_for_a_multi_and_b() {
     for (label, frequency, polarizations) in [
         (
@@ -6071,6 +6201,20 @@ fn concrete_bootstrap_records_actual_ranges_and_freezes_store_ack_for_a_multi_an
         assert_eq!(stats.science_response_body_bytes(), 0);
         assert!(stats.total_planning_response_body_bytes() <= stats.source_size());
         assert!(completed.frozen_plan().transfer_estimate.is_none());
+        // M2: the truthful planned subset bytes come from the PHYSICAL plan's
+        // execution transfer ranges (what the worker now publishes as
+        // total_bytes) — nonzero, and strictly below the full-scene archive
+        // size (never the 45.5 GB full archive).
+        let planned_bytes = completed
+            .physical_execution_plan()
+            .estimated_execution_transfer_response_bytes()
+            .expect("physical plan must expose planned execution transfer bytes");
+        assert!(planned_bytes > 0, "planned subset bytes must be nonzero");
+        assert!(
+            planned_bytes < stats.source_size(),
+            "planned subset bytes ({planned_bytes}) must be below the full-scene archive size ({})",
+            stats.source_size()
+        );
         assert!(completed.frozen_plan().derived_estimate.is_none());
         assert!(completed
             .frozen_plan()
@@ -8063,7 +8207,7 @@ fn ssar_real_sparse_progressive_catalog_replay() {
 
     let selected_paths = selected_science_paths_from_selection(
         NisarScienceRoot::Ssar,
-        &NisarSubsetFrequency::A,
+        &[NisarSubsetFrequency::A],
         &["VH".to_owned(), "VV".to_owned()],
     );
     let catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
@@ -8096,7 +8240,7 @@ fn ssar_real_sparse_physical_mapping_probe() {
     let science_root = science_root_for_identity(&intent.source_product_identity).unwrap();
     let selected_paths = selected_science_paths_from_selection(
         science_root,
-        &intent.selected_frequency,
+        &selected_frequencies(&intent.selected_frequency, &intent.selected_frequencies),
         &intent.selected_polarizations,
     );
     let catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
@@ -9836,7 +9980,8 @@ fn route_prepared_intent(
         .as_object()
         .unwrap()
         .clone(),
-        selected_frequency: frequency,
+        selected_frequency: frequency.clone(),
+        selected_frequencies: vec![frequency],
         selected_polarizations: polarizations
             .iter()
             .map(|polarization| (*polarization).to_owned())

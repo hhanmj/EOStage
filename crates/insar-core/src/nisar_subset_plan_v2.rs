@@ -320,6 +320,10 @@ pub struct NisarSubsetPreparedIntentV2 {
     pub requested_geometry: NisarSubsetGeometryV2,
     pub effective_geometry: NisarSubsetGeometryV2,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency writes both into one
+    /// `*_SUBSET.h5`; empty falls back to the single primary frequency).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub transfer_mode: NisarSubsetTransferModeV2,
     pub quality_status: NisarSubsetQualityStatusV2,
@@ -339,6 +343,9 @@ pub struct NisarSubsetPreparedIntentBuildInputV2 {
     pub source_footprint: Map<String, Value>,
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency writes both into one
+    /// `*_SUBSET.h5`). Empty defaults to the single primary frequency.
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
 }
 
@@ -364,6 +371,10 @@ pub struct NisarSubsetPlanV2 {
     pub requested_geometry: NisarSubsetGeometryV2,
     pub effective_geometry: NisarSubsetGeometryV2,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency; empty falls back to the
+    /// single primary frequency).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub source_dependency_graph: NisarSubsetSourceDependencyGraphV2,
     pub required_dependencies: NisarSubsetDependencyClosureV2,
@@ -389,6 +400,7 @@ pub struct NisarSubsetPlanDraftV2 {
     pub source_footprint: Map<String, Value>,
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub source_dependency_graph: NisarSubsetSourceDependencyGraphV2,
     pub source_estimate: Option<NisarSubsetByteEstimateV2>,
@@ -430,6 +442,27 @@ impl NisarSubsetPreparedIntentV2 {
             &input.selected_frequency,
             &selected_polarizations,
         )?;
+        // Dual-frequency normalization: empty falls back to the single
+        // primary frequency; the primary must stay the first entry.
+        let mut selected_frequencies = input.selected_frequencies;
+        if selected_frequencies.is_empty() {
+            selected_frequencies = vec![input.selected_frequency.clone()];
+        }
+        if selected_frequencies[0] != input.selected_frequency
+            || selected_frequencies.iter().any(|frequency| {
+                !matches!(frequency, NisarSubsetFrequency::A | NisarSubsetFrequency::B)
+            })
+        {
+            return Err(NisarSubsetPlanV2Error::ContractInvalid(
+                "selected frequencies must start with the primary frequency and only contain A/B"
+                    .to_owned(),
+            ));
+        }
+        // Single-frequency intents retain the legacy serialized shape/digest;
+        // only dual-frequency intents persist an explicit frequency set.
+        if selected_frequencies.len() == 1 {
+            selected_frequencies.clear();
+        }
         let geometry = derive_nisar_subset_geometry_authority_v2(
             &input.source_footprint,
             &input.requested_geometry,
@@ -445,6 +478,7 @@ impl NisarSubsetPreparedIntentV2 {
             requested_geometry: geometry.requested_geometry,
             effective_geometry: geometry.effective_geometry,
             selected_frequency: input.selected_frequency,
+            selected_frequencies,
             selected_polarizations,
             transfer_mode: NisarSubsetTransferModeV2::RemoteRange,
             quality_status: NisarSubsetQualityStatusV2::Provisional,
@@ -487,6 +521,18 @@ impl NisarSubsetPreparedIntentV2 {
             &self.selected_frequency,
             &self.selected_polarizations,
         )?;
+        // Dual-frequency integrity (mirrors the prepared intent).
+        if (!self.selected_frequencies.is_empty()
+            && self.selected_frequencies[0] != self.selected_frequency)
+            || self.selected_frequencies.iter().any(|frequency| {
+                !matches!(frequency, NisarSubsetFrequency::A | NisarSubsetFrequency::B)
+            })
+        {
+            return Err(NisarSubsetPlanV2Error::ContractInvalid(
+                "selected frequencies must start with the primary frequency and only contain A/B"
+                    .to_owned(),
+            ));
+        }
         if self.transfer_mode != NisarSubsetTransferModeV2::RemoteRange
             || self.quality_status != NisarSubsetQualityStatusV2::Provisional
             || self.source_product_identity.quality_status != self.quality_status
@@ -548,6 +594,8 @@ impl NisarSubsetPreparedIntentV2 {
             requested_geometry_sha256: &'a str,
             effective_geometry_sha256: &'a str,
             selected_frequency: &'a NisarSubsetFrequency,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            selected_frequencies: Option<&'a [NisarSubsetFrequency]>,
             selected_polarizations: &'a [String],
             transfer_mode: NisarSubsetTransferModeV2,
             quality_status: NisarSubsetQualityStatusV2,
@@ -566,6 +614,8 @@ impl NisarSubsetPreparedIntentV2 {
             requested_geometry_sha256: &self.canonical_geometry_digest.requested_sha256,
             effective_geometry_sha256: &self.canonical_geometry_digest.effective_sha256,
             selected_frequency: &self.selected_frequency,
+            selected_frequencies: (!self.selected_frequencies.is_empty())
+                .then_some(self.selected_frequencies.as_slice()),
             selected_polarizations: &self.selected_polarizations,
             transfer_mode: self.transfer_mode,
             quality_status: self.quality_status,
@@ -600,6 +650,7 @@ impl NisarSubsetPlanV2 {
             source_footprint,
             requested_geometry,
             selected_frequency,
+            selected_frequencies,
             selected_polarizations,
             source_dependency_graph,
             source_estimate,
@@ -615,6 +666,7 @@ impl NisarSubsetPlanV2 {
                 source_footprint,
                 requested_geometry,
                 selected_frequency,
+                selected_frequencies,
                 selected_polarizations,
             })?;
         Self::build_from_prepared_intent(
@@ -639,6 +691,7 @@ impl NisarSubsetPlanV2 {
             source_dependency_graph,
             &prepared_intent.source_product_identity,
             &prepared_intent.selected_frequency,
+            &prepared_intent.selected_frequencies,
             &prepared_intent.selected_polarizations,
         )?;
         validate_estimate("source_estimate", metadata.source_estimate.as_ref())?;
@@ -658,6 +711,7 @@ impl NisarSubsetPlanV2 {
             requested_geometry: prepared_intent.requested_geometry,
             effective_geometry: prepared_intent.effective_geometry,
             selected_frequency: prepared_intent.selected_frequency,
+            selected_frequencies: prepared_intent.selected_frequencies,
             selected_polarizations: prepared_intent.selected_polarizations,
             source_dependency_graph: dependency.source_dependency_graph,
             required_dependencies: dependency.required_dependencies,
@@ -707,6 +761,7 @@ impl NisarSubsetPlanV2 {
             self.source_dependency_graph.clone(),
             &self.source_product_identity,
             &self.selected_frequency,
+            &self.selected_frequencies,
             &self.selected_polarizations,
         )?;
         if dependency.source_dependency_graph != self.source_dependency_graph
@@ -813,6 +868,7 @@ impl NisarSubsetPlanV2 {
             requested_geometry: self.requested_geometry.clone(),
             effective_geometry: self.effective_geometry.clone(),
             selected_frequency: self.selected_frequency.clone(),
+            selected_frequencies: self.selected_frequencies.clone(),
             selected_polarizations: self.selected_polarizations.clone(),
             transfer_mode: self.transfer_mode,
             quality_status: self.source_product_identity.quality_status,
@@ -866,6 +922,8 @@ impl NisarSubsetPlanV2 {
             requested_geometry_sha256: &'a str,
             effective_geometry_sha256: &'a str,
             selected_frequency: &'a NisarSubsetFrequency,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            selected_frequencies: Option<&'a [NisarSubsetFrequency]>,
             selected_polarizations: &'a [String],
             required_dependencies: &'a NisarSubsetDependencyClosureV2,
             transfer_mode: NisarSubsetTransferModeV2,
@@ -882,6 +940,8 @@ impl NisarSubsetPlanV2 {
             requested_geometry_sha256: &self.canonical_geometry_digest.requested_sha256,
             effective_geometry_sha256: &self.canonical_geometry_digest.effective_sha256,
             selected_frequency: &self.selected_frequency,
+            selected_frequencies: (!self.selected_frequencies.is_empty())
+                .then_some(self.selected_frequencies.as_slice()),
             selected_polarizations: &self.selected_polarizations,
             required_dependencies: &self.required_dependencies,
             transfer_mode: self.transfer_mode,
@@ -1405,12 +1465,29 @@ pub fn derive_nisar_subset_dependency_closure_v2(
     frequency: &NisarSubsetFrequency,
     polarizations: &[String],
 ) -> Result<NisarSubsetDependencyClosureV2, NisarSubsetPlanV2Error> {
+    derive_nisar_subset_dependency_closure_for_frequencies_v2(
+        source_graph,
+        frequency,
+        std::slice::from_ref(frequency),
+        polarizations,
+    )
+}
+
+/// Derive the canonical closure for every requested frequency that is present
+/// in the authoritative graph. The primary frequency remains mandatory.
+pub fn derive_nisar_subset_dependency_closure_for_frequencies_v2(
+    source_graph: &NisarSubsetSourceDependencyGraphV2,
+    frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
+    polarizations: &[String],
+) -> Result<NisarSubsetDependencyClosureV2, NisarSubsetPlanV2Error> {
     let canonical_graph = normalize_source_dependency_graph(source_graph.clone())?;
     let swaths_root = dependency_graph_swaths_root(&canonical_graph)?;
     derive_dependency_closure_from_canonical_graph(
         &canonical_graph,
         swaths_root,
         frequency,
+        frequencies,
         polarizations,
     )
 }
@@ -1419,6 +1496,7 @@ fn derive_nisar_subset_dependency_authority_v2(
     source_graph: NisarSubsetSourceDependencyGraphV2,
     source_identity: &NisarSubsetSourceProductIdentityV2,
     frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
     polarizations: &[String],
 ) -> Result<NisarSubsetDependencyAuthorityV2, NisarSubsetPlanV2Error> {
     let source_dependency_graph = normalize_source_dependency_graph(source_graph)?;
@@ -1427,6 +1505,7 @@ fn derive_nisar_subset_dependency_authority_v2(
         &source_dependency_graph,
         swaths_root,
         frequency,
+        frequencies,
         polarizations,
     )?;
     Ok(NisarSubsetDependencyAuthorityV2 {
@@ -1629,8 +1708,14 @@ fn derive_dependency_closure_from_canonical_graph(
     graph: &NisarSubsetSourceDependencyGraphV2,
     swaths_root: &str,
     frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
     polarizations: &[String],
 ) -> Result<NisarSubsetDependencyClosureV2, NisarSubsetPlanV2Error> {
+    let frequencies = if frequencies.is_empty() {
+        std::slice::from_ref(frequency)
+    } else {
+        frequencies
+    };
     let polarizations = normalize_polarizations(polarizations.to_vec())?;
     let nodes = graph
         .nodes
@@ -1640,20 +1725,36 @@ fn derive_dependency_closure_from_canonical_graph(
     let mut reached = BTreeSet::new();
     let mut required_by = BTreeMap::<String, BTreeSet<String>>::new();
     let mut queue = VecDeque::new();
-    for polarization in &polarizations {
-        let path = science_dataset_path(swaths_root, frequency, polarization);
-        if nodes.get(path.as_str()) != Some(&NisarSubsetSourceDependencyNodeKindV2::ScienceDataset)
-        {
-            return Err(NisarSubsetPlanV2Error::DependencyClosureInvalid(format!(
-                "selected science dataset is absent from authoritative evidence: {path}"
-            )));
+    let mut present_frequencies = BTreeSet::new();
+    for selected_frequency in frequencies {
+        for polarization in &polarizations {
+            let path = science_dataset_path(swaths_root, selected_frequency, polarization);
+            let Some(kind) = nodes.get(path.as_str()) else {
+                if selected_frequency == frequency {
+                    return Err(NisarSubsetPlanV2Error::DependencyClosureInvalid(format!(
+                        "selected science dataset is absent from authoritative evidence: {path}"
+                    )));
+                }
+                continue;
+            };
+            if *kind != NisarSubsetSourceDependencyNodeKindV2::ScienceDataset {
+                return Err(NisarSubsetPlanV2Error::DependencyClosureInvalid(format!(
+                    "selected science dataset is absent from authoritative evidence: {path}"
+                )));
+            }
+            present_frequencies.insert(selected_frequency.clone());
+            reached.insert(path.clone());
+            required_by.entry(path.clone()).or_default().insert(format!(
+                "selection:frequency{}:{polarization}",
+                frequency_name(selected_frequency)
+            ));
+            queue.push_back(path);
         }
-        reached.insert(path.clone());
-        required_by.entry(path.clone()).or_default().insert(format!(
-            "selection:frequency{}:{polarization}",
-            frequency_name(frequency)
+    }
+    if !present_frequencies.contains(frequency) {
+        return Err(NisarSubsetPlanV2Error::DependencyClosureInvalid(
+            "primary selected science dataset is absent from authoritative evidence".to_owned(),
         ));
-        queue.push_back(path);
     }
     while let Some(path) = queue.pop_front() {
         for edge in graph
@@ -1699,6 +1800,7 @@ fn derive_dependency_closure_from_canonical_graph(
         },
         swaths_root,
         frequency,
+        &present_frequencies.into_iter().collect::<Vec<_>>(),
         &polarizations,
     )
 }
@@ -1743,6 +1845,7 @@ fn normalize_dependency_closure(
     mut closure: NisarSubsetDependencyClosureV2,
     swaths_root: &str,
     frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
     polarizations: &[String],
 ) -> Result<NisarSubsetDependencyClosureV2, NisarSubsetPlanV2Error> {
     if closure.closure_algorithm != NISAR_SUBSET_PLAN_V2_DEPENDENCY_ALGORITHM
@@ -1793,9 +1896,13 @@ fn normalize_dependency_closure(
         ));
     }
 
-    let expected_science = polarizations
+    let expected_science = frequencies
         .iter()
-        .map(|polarization| science_dataset_path(swaths_root, frequency, polarization))
+        .flat_map(|selected_frequency| {
+            polarizations.iter().map(move |polarization| {
+                science_dataset_path(swaths_root, selected_frequency, polarization)
+            })
+        })
         .collect::<BTreeSet<_>>();
     let actual_science = closure
         .items
@@ -1808,14 +1915,18 @@ fn normalize_dependency_closure(
             "selected science dataset closure does not match the polarization set".to_owned(),
         ));
     }
-    let expected_mask = validity_mask_dataset_path(swaths_root, frequency);
+    let primary_mask = validity_mask_dataset_path(swaths_root, frequency);
     let actual_masks = closure
         .items
         .iter()
         .filter(|item| item.kind == NisarSubsetDependencyKindV2::ValidityMask)
-        .map(|item| item.source_path.as_str())
-        .collect::<Vec<_>>();
-    if actual_masks != [expected_mask.as_str()] {
+        .map(|item| item.source_path.clone())
+        .collect::<BTreeSet<_>>();
+    let allowed_masks = frequencies
+        .iter()
+        .map(|selected_frequency| validity_mask_dataset_path(swaths_root, selected_frequency))
+        .collect::<BTreeSet<_>>();
+    if !actual_masks.contains(&primary_mask) || !actual_masks.is_subset(&allowed_masks) {
         return Err(NisarSubsetPlanV2Error::DependencyClosureInvalid(
             "validity-mask closure does not match the selected frequency".to_owned(),
         ));

@@ -1074,6 +1074,15 @@ fn v2_prepared_intent(
     frequency: NisarSubsetFrequency,
     selected_polarizations: &[&str],
 ) -> NisarSubsetPreparedIntentV2 {
+    v2_prepared_intent_with_set(case, frequency, selected_polarizations, &[])
+}
+
+fn v2_prepared_intent_with_set(
+    case: &ReadyCase,
+    frequency: NisarSubsetFrequency,
+    selected_polarizations: &[&str],
+    selected_frequencies: &[NisarSubsetFrequency],
+) -> NisarSubsetPreparedIntentV2 {
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: "asf.nasa.earthdata".to_owned(),
@@ -1132,6 +1141,7 @@ fn v2_prepared_intent(
         .unwrap()
         .clone(),
         selected_frequency: frequency,
+        selected_frequencies: selected_frequencies.to_vec(),
         selected_polarizations: selected_polarizations
             .iter()
             .map(|polarization| (*polarization).to_owned())
@@ -2650,6 +2660,32 @@ fn official_multi_frequency_inventory_omits_unselected_science_payload() {
 }
 
 #[test]
+fn dual_frequency_v2_inventory_includes_both_science_groups() {
+    let case = ready_case("dual-frequency-v2-inventory");
+    let intent = v2_prepared_intent_with_set(
+        &case,
+        NisarSubsetFrequency::A,
+        &["HH"],
+        &[NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+    );
+    let inventory = NisarSubsetVerifiedMetadataInventoryV2::from_verified_offline_metadata_hdf5(
+        &intent,
+        v2_source_validator(&case.source_path),
+        &case.source_path,
+        &|| false,
+    )
+    .unwrap();
+    assert!(inventory
+        .selected_science()
+        .iter()
+        .any(|science| science.source_path() == SCIENCE_PATH));
+    assert!(inventory
+        .selected_science()
+        .iter()
+        .any(|science| science.source_path() == B_HH_PATH));
+}
+
+#[test]
 fn selected_frequency_b_hv_writes_science_and_frequency_level_mask() {
     let case = ready_case_with_selection(
         "frequency-b-hv",
@@ -3221,13 +3257,44 @@ fn every_approved_frequency_and_polarization_writes_end_to_end() {
             B_MASK_PATH,
         ),
     ] {
-        let case = ready_case_with_selection(
+        let case = ready_case_with_selection_and_source_mutation(
             &format!("approved-polarization-{label}"),
             1,
-            frequency,
+            frequency.clone(),
             polarization,
             science_path,
             mask_path,
+            false,
+            |file| {
+                let identification = file.group("/science/LSAR/identification").unwrap();
+                let lists = identification
+                    .new_dataset::<hdf5::types::FixedAscii<2>>()
+                    .shape([2])
+                    .create("listOfFrequencies")
+                    .unwrap();
+                lists
+                    .write_raw(&[
+                        hdf5::types::FixedAscii::<2>::from_ascii("A").unwrap(),
+                        hdf5::types::FixedAscii::<2>::from_ascii("B").unwrap(),
+                    ])
+                    .unwrap();
+                for frequency in ["frequencyA", "frequencyB"] {
+                    let group = file
+                        .group(&format!("/science/LSAR/RSLC/swaths/{frequency}"))
+                        .unwrap();
+                    let lists = group
+                        .new_dataset::<hdf5::types::FixedAscii<2>>()
+                        .shape([2])
+                        .create("listOfPolarizations")
+                        .unwrap();
+                    lists
+                        .write_raw(&[
+                            hdf5::types::FixedAscii::<2>::from_ascii("HH").unwrap(),
+                            hdf5::types::FixedAscii::<2>::from_ascii("HV").unwrap(),
+                        ])
+                        .unwrap();
+                }
+            },
         );
         let output_root = case._root.0.join("output");
         let result = writer(&output_root)
@@ -3249,6 +3316,30 @@ fn every_approved_frequency_and_polarization_writes_end_to_end() {
             }
         );
         assert!(output.dataset(&derived_science).is_ok());
+        let frequency_label = match case.request.request.frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        let polarizations = output
+            .dataset(&format!(
+                "/science/LSAR/RSLC/swaths/frequency{frequency_label}/listOfPolarizations"
+            ))
+            .unwrap()
+            .read_raw::<hdf5::types::FixedAscii<2>>()
+            .unwrap();
+        assert_eq!(
+            polarizations,
+            vec![hdf5::types::FixedAscii::<2>::from_ascii(polarization).unwrap()]
+        );
+        let frequencies = output
+            .dataset("/science/LSAR/identification/listOfFrequencies")
+            .unwrap()
+            .read_raw::<hdf5::types::FixedAscii<2>>()
+            .unwrap();
+        assert_eq!(
+            frequencies,
+            vec![hdf5::types::FixedAscii::<2>::from_ascii(frequency_label).unwrap()]
+        );
     }
 }
 

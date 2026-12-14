@@ -368,6 +368,7 @@ fn prepare_request() -> NisarPrepareSubsetIntentV2Request {
         expected_workbench_revision: 0,
         subset_draft_geometry: draft_geometry(),
         selected_frequency: "A".to_owned(),
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HV".to_owned(), "HH".to_owned()],
     }
 }
@@ -960,6 +961,7 @@ fn confirmation_rejects_relative_root_and_prepared_intent_tamper_or_mismatch() {
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: expected.requested_geometry.canonical_geojson.clone(),
             selected_frequency: expected.selected_frequency.clone(),
+            selected_frequencies: expected.selected_frequencies.clone(),
             selected_polarizations: expected.selected_polarizations.clone(),
         },
     )
@@ -1024,6 +1026,7 @@ fn request_schema_separates_user_draft_from_exact_prepared_intent() {
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: draft_geometry(),
             selected_frequency: insar_core::NisarSubsetFrequency::A,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
         },
     )

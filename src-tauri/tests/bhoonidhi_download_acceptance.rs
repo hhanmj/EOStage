@@ -685,6 +685,7 @@ fn native_sband_remote_subset_completion() {
             expected_workbench_revision: workbench.revision,
             subset_draft_geometry: subset_geometry,
             selected_frequency: selected_frequency.clone(),
+            selected_frequencies: Vec::new(),
             selected_polarizations: selected_polarizations.clone(),
         },
     ))

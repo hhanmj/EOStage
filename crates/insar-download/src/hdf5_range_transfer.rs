@@ -2340,14 +2340,14 @@ pub(crate) struct NisarPlanningPhysicalRangeCatalogV2 {
 }
 
 #[cfg(feature = "nisar-subset-production")]
-fn selected_science_frequency_label_v2(
+fn selected_science_frequency_labels_v2(
     selected_science_paths: &[String],
     science_root: NisarScienceRoot,
-) -> Result<&'static str, Hdf5RangeTransferError> {
+) -> Result<Vec<&'static str>, Hdf5RangeTransferError> {
     let swaths_path = science_root.swaths_path();
     let frequency_a_prefix = format!("{swaths_path}/frequencyA/");
     let frequency_b_prefix = format!("{swaths_path}/frequencyB/");
-    let mut selected_frequency = None;
+    let mut labels = Vec::new();
     for path in selected_science_paths {
         let frequency = if path.starts_with(&frequency_a_prefix) {
             "A"
@@ -2356,13 +2356,15 @@ fn selected_science_frequency_label_v2(
         } else {
             return Err(Hdf5RangeTransferError::RangeInvalid);
         };
-        match selected_frequency {
-            None => selected_frequency = Some(frequency),
-            Some(existing) if existing == frequency => {}
-            Some(_) => return Err(Hdf5RangeTransferError::RangeInvalid),
+        if !labels.contains(&frequency) {
+            labels.push(frequency);
         }
     }
-    selected_frequency.ok_or(Hdf5RangeTransferError::RangeInvalid)
+    if labels.is_empty() {
+        return Err(Hdf5RangeTransferError::RangeInvalid);
+    }
+    labels.sort_unstable();
+    Ok(labels)
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -2372,8 +2374,8 @@ pub(crate) fn inspect_nisar_planning_physical_ranges_v2(
     science_root: NisarScienceRoot,
 ) -> Result<NisarPlanningPhysicalRangeCatalogV2, Hdf5RangeTransferError> {
     let geolocation_prefix = science_root.geolocation_path();
-    let selected_frequency =
-        selected_science_frequency_label_v2(selected_science_paths, science_root)?;
+    let selected_frequencies =
+        selected_science_frequency_labels_v2(selected_science_paths, science_root)?;
 
     let source_size = std::fs::metadata(source_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
@@ -2443,10 +2445,14 @@ pub(crate) fn inspect_nisar_planning_physical_ranges_v2(
         &mut geolocation_ranges,
         science_root,
     )?;
-    for path in [
-        science_root.zero_doppler_time_path(),
-        science_root.slant_range_path(selected_frequency),
-    ] {
+    for path in std::iter::once(science_root.zero_doppler_time_path())
+        .chain(
+            selected_frequencies
+                .iter()
+                .map(|frequency| science_root.slant_range_path(frequency)),
+        )
+        .collect::<Vec<_>>()
+    {
         let dataset = file
             .dataset(&path)
             .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;

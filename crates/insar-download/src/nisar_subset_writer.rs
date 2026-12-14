@@ -34,7 +34,7 @@ use hdf5_sys::h5s::{
 use hdf5_sys::h5t::{H5Tclose, H5Tdecode2, H5Tencode, H5Topen2};
 use hdf5_sys::h5z::{H5Z_FILTER_DEFLATE, H5Z_FILTER_FLETCHER32, H5Z_FILTER_SHUFFLE};
 use insar_core::{
-    derive_nisar_subset_dependency_closure_v2, NisarSubsetActualExtentV1,
+    derive_nisar_subset_dependency_closure_for_frequencies_v2, NisarSubsetActualExtentV1,
     NisarSubsetArtifactManifestV1, NisarSubsetCheckStatus, NisarSubsetChecksumAlgorithm,
     NisarSubsetDependencyEvidenceAuthorityV2, NisarSubsetDependencyRelationV2,
     NisarSubsetFrequency, NisarSubsetLogicalWindowV1, NisarSubsetPreparedIntentV2,
@@ -1117,6 +1117,7 @@ enum SourceDatasetActionV1 {
     FrequencySlantRange,
     FrequencyValidSamples,
     DerivedIdentification,
+    DerivedSelectionList,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1140,6 +1141,8 @@ struct SourceMetadataDatasetBindingV1 {
     datatype_encoded: Vec<u8>,
     #[serde(skip)]
     value: Option<Arc<[u8]>>,
+    #[serde(skip)]
+    derived_string_list: Option<Vec<String>>,
 }
 
 /// Immutable selection authority used by the shared HDF5 scanner for V2.
@@ -1150,6 +1153,8 @@ struct SourceMetadataDatasetBindingV1 {
 pub struct NisarSubsetMetadataSelectionV2 {
     prepared_intent_sha256: String,
     selected_frequency: NisarSubsetFrequency,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    selected_frequencies: Vec<NisarSubsetFrequency>,
     selected_polarizations: Vec<String>,
 }
 
@@ -1163,6 +1168,7 @@ impl NisarSubsetMetadataSelectionV2 {
         Ok(Self {
             prepared_intent_sha256: prepared_intent.canonical_intent_sha256.clone(),
             selected_frequency: prepared_intent.selected_frequency.clone(),
+            selected_frequencies: prepared_intent.selected_frequencies.clone(),
             selected_polarizations: prepared_intent.selected_polarizations.clone(),
         })
     }
@@ -1173,6 +1179,14 @@ impl NisarSubsetMetadataSelectionV2 {
 
     pub fn selected_frequency(&self) -> &NisarSubsetFrequency {
         &self.selected_frequency
+    }
+
+    pub fn selected_frequencies(&self) -> Vec<NisarSubsetFrequency> {
+        if self.selected_frequencies.is_empty() {
+            vec![self.selected_frequency.clone()]
+        } else {
+            self.selected_frequencies.clone()
+        }
     }
 
     pub fn selected_polarizations(&self) -> &[String] {
@@ -1502,11 +1516,39 @@ impl SourceMetadataSelection {
         prepared_intent: &NisarSubsetPreparedIntentV2,
     ) -> Result<Self, NisarSubsetWriteError> {
         let frequency = prepared_intent.selected_frequency.clone();
-        let frequency_label = frequency_label(&frequency).to_owned();
         let science_root =
             NisarScienceRoot::from_source_identity(&prepared_intent.source_product_identity)
                 .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-        let root = format!("{}/frequency{frequency_label}", science_root.swaths_path());
+        // Dual-frequency: selected_science covers EVERY selected frequency
+        // group's polarizations so the dependency graph, execution ranges and
+        // writer copy all groups into the single *_SUBSET.h5 (a granule
+        // missing a group simply has no datasets to enumerate there).
+        let mut selected_science: Vec<NisarSubsetVerifiedSelectedScienceV2> = Vec::new();
+        let mut mask_paths: Vec<String> = Vec::new();
+        let mut required_mask_paths: Vec<String> = Vec::new();
+        let mut frequency_labels: Vec<String> = Vec::new();
+        let mut frequencies = prepared_intent.selected_frequencies.clone();
+        if frequencies.is_empty() {
+            frequencies.push(prepared_intent.selected_frequency.clone());
+        }
+        for frequency in frequencies {
+            let label = frequency_label(&frequency);
+            if !frequency_labels.iter().any(|existing| existing == label) {
+                frequency_labels.push(label.to_owned());
+            }
+            let root = format!("{}/frequency{label}", science_root.swaths_path());
+            for polarization in &prepared_intent.selected_polarizations {
+                selected_science.push(NisarSubsetVerifiedSelectedScienceV2 {
+                    frequency: frequency.clone(),
+                    polarization: polarization.clone(),
+                    source_path: format!("{root}/{polarization}"),
+                });
+            }
+            mask_paths.push(format!("{root}/inputDataExceptionMask"));
+            if frequency == prepared_intent.selected_frequency {
+                required_mask_paths.push(format!("{root}/inputDataExceptionMask"));
+            }
+        }
         Ok(Self {
             expected_file_name: prepared_intent.source_asset_identity.file_name.clone(),
             product_specification_version: prepared_intent
@@ -1515,18 +1557,10 @@ impl SourceMetadataSelection {
                 .clone(),
             primary_frequency: frequency.clone(),
             science_root,
-            selected_frequency_labels: vec![frequency_label],
-            selected_science: prepared_intent
-                .selected_polarizations
-                .iter()
-                .map(|polarization| NisarSubsetVerifiedSelectedScienceV2 {
-                    frequency: frequency.clone(),
-                    polarization: polarization.clone(),
-                    source_path: format!("{root}/{polarization}"),
-                })
-                .collect(),
-            mask_paths: vec![format!("{root}/inputDataExceptionMask")],
-            required_mask_paths: vec![format!("{root}/inputDataExceptionMask")],
+            selected_frequency_labels: frequency_labels,
+            selected_science,
+            mask_paths,
+            required_mask_paths,
         })
     }
 }
@@ -2003,6 +2037,16 @@ fn verified_dataset_kind(
         SourceDatasetActionV1::DerivedIdentification => {
             NisarSubsetVerifiedMetadataDatasetKindV2::IdentificationMetadata
         }
+        SourceDatasetActionV1::DerivedSelectionList => {
+            if binding
+                .path
+                .starts_with(&science_root.identification_path())
+            {
+                NisarSubsetVerifiedMetadataDatasetKindV2::IdentificationMetadata
+            } else {
+                NisarSubsetVerifiedMetadataDatasetKindV2::OtherMetadata
+            }
+        }
         SourceDatasetActionV1::PreserveExact => {
             let identification_path = science_root.identification_path();
             let orbit_path = science_root.orbit_path();
@@ -2050,19 +2094,19 @@ pub enum NisarSubsetSourceDependencyGraphBuildErrorV2 {
     GraphInvalid,
 }
 
-fn metadata_path_is_selected_or_shared(path: &str, selected: &NisarSubsetFrequency) -> bool {
+fn metadata_path_is_selected_or_shared(path: &str, selected: &[NisarSubsetFrequency]) -> bool {
     let mut frequency_a = false;
     let mut frequency_b = false;
     for component in path.split('/') {
         frequency_a |= component == "frequencyA";
         frequency_b |= component == "frequencyB";
     }
-    matches!(
-        (frequency_a, frequency_b, selected),
-        (false, false, _)
-            | (true, false, NisarSubsetFrequency::A)
-            | (false, true, NisarSubsetFrequency::B)
-    )
+    match (frequency_a, frequency_b) {
+        (false, false) => true,
+        (true, false) => selected.contains(&NisarSubsetFrequency::A),
+        (false, true) => selected.contains(&NisarSubsetFrequency::B),
+        (true, true) => false,
+    }
 }
 
 /// Builds the sole production V2 dependency graph from a sealed inventory.
@@ -2078,6 +2122,7 @@ pub fn build_nisar_subset_source_dependency_graph_v2(
     use NisarSubsetVerifiedMetadataDatasetKindV2 as InventoryKind;
 
     let selection = inventory.selection();
+    let selected_frequencies = selection.selected_frequencies();
     let evidence = inventory.evidence();
     let expected_evidence_sha256 = verified_metadata_evidence_sha256(
         evidence.inventory_sha256(),
@@ -2113,17 +2158,48 @@ pub fn build_nisar_subset_source_dependency_graph_v2(
     if inventory.selected_science().is_empty() {
         return Err(NisarSubsetSourceDependencyGraphBuildErrorV2::SelectionMismatch);
     }
-    let frequency = frequency_label(selection.selected_frequency());
-    let frequency_root = format!("{}/frequency{frequency}", science_root.swaths_path());
-    let expected_science = selection
-        .selected_polarizations()
+    let actual_frequencies = inventory
+        .selected_science()
         .iter()
-        .map(|polarization| {
+        .map(|science| science.frequency().clone())
+        .collect::<BTreeSet<_>>();
+    if !actual_frequencies.contains(selection.selected_frequency())
+        || !actual_frequencies.is_subset(
+            &selection
+                .selected_frequencies()
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+        )
+    {
+        return Err(NisarSubsetSourceDependencyGraphBuildErrorV2::SelectionMismatch);
+    }
+    let frequency_roots = actual_frequencies
+        .iter()
+        .map(|frequency| {
             (
-                selection.selected_frequency().clone(),
-                polarization.clone(),
-                format!("{frequency_root}/{polarization}"),
+                frequency.clone(),
+                format!(
+                    "{}/frequency{}",
+                    science_root.swaths_path(),
+                    frequency_label(frequency)
+                ),
             )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let expected_science = actual_frequencies
+        .iter()
+        .flat_map(|frequency| {
+            selection
+                .selected_polarizations()
+                .iter()
+                .map(|polarization| {
+                    (
+                        frequency.clone(),
+                        polarization.clone(),
+                        format!("{}/{polarization}", frequency_roots[frequency]),
+                    )
+                })
         })
         .collect::<BTreeSet<_>>();
     let actual_science = inventory
@@ -2167,28 +2243,38 @@ pub fn build_nisar_subset_source_dependency_graph_v2(
         nodes.insert(path.clone(), NodeKind::ScienceDataset);
     }
 
-    let exact_mask_path = format!("{frequency_root}/inputDataExceptionMask");
-    match datasets.get(exact_mask_path.as_str()) {
-        Some(dataset) if dataset.kind() == InventoryKind::ValidityMask => {}
-        _ => {
-            return Err(
-                NisarSubsetSourceDependencyGraphBuildErrorV2::MissingDependency(exact_mask_path),
-            );
+    for (frequency, frequency_root) in &frequency_roots {
+        let exact_mask_path = format!("{frequency_root}/inputDataExceptionMask");
+        match datasets.get(exact_mask_path.as_str()) {
+            Some(dataset) if dataset.kind() == InventoryKind::ValidityMask => {}
+            _ if frequency == selection.selected_frequency() => {
+                return Err(
+                    NisarSubsetSourceDependencyGraphBuildErrorV2::MissingDependency(
+                        exact_mask_path,
+                    ),
+                );
+            }
+            _ => continue,
         }
+        direct_dependencies.push((
+            exact_mask_path,
+            NodeKind::ValidityMask,
+            Relation::ValidityMask,
+        ));
     }
-    direct_dependencies.push((
-        exact_mask_path,
-        NodeKind::ValidityMask,
-        Relation::ValidityMask,
-    ));
 
     let geolocation_path = science_root.geolocation_path();
-    for path in [
-        science_root.zero_doppler_time_path(),
-        format!("{frequency_root}/slantRange"),
-        format!("{geolocation_path}/coordinateX"),
-        format!("{geolocation_path}/coordinateY"),
-    ] {
+    for path in std::iter::once(science_root.zero_doppler_time_path())
+        .chain(
+            frequency_roots
+                .values()
+                .map(|root| format!("{root}/slantRange")),
+        )
+        .chain([
+            format!("{geolocation_path}/coordinateX"),
+            format!("{geolocation_path}/coordinateY"),
+        ])
+    {
         match datasets.get(path.as_str()) {
             Some(dataset) if dataset.kind() == InventoryKind::Coordinate => {}
             _ => {
@@ -2233,10 +2319,7 @@ pub fn build_nisar_subset_source_dependency_graph_v2(
                 ));
             }
             InventoryKind::ProcessingMetadata | InventoryKind::ProvenanceMetadata
-                if metadata_path_is_selected_or_shared(
-                    dataset.path(),
-                    selection.selected_frequency(),
-                ) =>
+                if metadata_path_is_selected_or_shared(dataset.path(), &selected_frequencies) =>
             {
                 provenance_count += 1;
                 direct_dependencies.push((
@@ -2250,10 +2333,7 @@ pub fn build_nisar_subset_source_dependency_graph_v2(
             | InventoryKind::AttitudeMetadata
             | InventoryKind::CalibrationMetadata
             | InventoryKind::GeolocationMetadata
-                if metadata_path_is_selected_or_shared(
-                    dataset.path(),
-                    selection.selected_frequency(),
-                ) =>
+                if metadata_path_is_selected_or_shared(dataset.path(), &selected_frequencies) =>
             {
                 other_scientific_count += 1;
                 direct_dependencies.push((
@@ -2263,10 +2343,7 @@ pub fn build_nisar_subset_source_dependency_graph_v2(
                 ));
             }
             InventoryKind::OtherMetadata
-                if metadata_path_is_selected_or_shared(
-                    dataset.path(),
-                    selection.selected_frequency(),
-                ) =>
+                if metadata_path_is_selected_or_shared(dataset.path(), &selected_frequencies) =>
             {
                 other_scientific_count += 1;
                 direct_dependencies.push((
@@ -2405,6 +2482,7 @@ fn validate_nisar_subset_source_dependency_graph_v2(
     use NisarSubsetSourceDependencyNodeKindV2 as NodeKind;
     use NisarSubsetVerifiedMetadataDatasetKindV2 as InventoryKind;
 
+    let selected_frequencies = inventory.selection().selected_frequencies();
     if graph.evidence_authority != inventory.evidence().evidence_authority()
         || graph.evidence_sha256 != inventory.evidence().evidence_sha256()
     {
@@ -2452,16 +2530,12 @@ fn validate_nisar_subset_source_dependency_graph_v2(
                 matches!(
                     dataset.kind(),
                     InventoryKind::ProcessingMetadata | InventoryKind::ProvenanceMetadata
-                ) && metadata_path_is_selected_or_shared(
-                    dataset.path(),
-                    inventory.selection().selected_frequency(),
-                )
+                ) && metadata_path_is_selected_or_shared(dataset.path(), &selected_frequencies)
             }
             NodeKind::OtherScientificDependency => match dataset.kind() {
-                InventoryKind::OtherMetadata => metadata_path_is_selected_or_shared(
-                    dataset.path(),
-                    inventory.selection().selected_frequency(),
-                ),
+                InventoryKind::OtherMetadata => {
+                    metadata_path_is_selected_or_shared(dataset.path(), &selected_frequencies)
+                }
                 InventoryKind::ValidSamples
                 | InventoryKind::OrbitMetadata
                 | InventoryKind::AttitudeMetadata
@@ -2523,9 +2597,10 @@ fn validate_nisar_subset_source_dependency_graph_v2(
         }
     }
 
-    derive_nisar_subset_dependency_closure_v2(
+    derive_nisar_subset_dependency_closure_for_frequencies_v2(
         graph,
         inventory.selection().selected_frequency(),
+        &selected_frequencies,
         inventory.selection().selected_polarizations(),
     )
     .map_err(|_| NisarSubsetSourceDependencyGraphBuildErrorV2::GraphInvalid)?;
@@ -3692,7 +3767,12 @@ fn capture_v2_writer_metadata_closure(
     }
     let dataset_bindings = dataset_bindings
         .into_iter()
-        .filter(|binding| binding.action == SourceDatasetActionV1::PreserveExact)
+        .filter(|binding| {
+            matches!(
+                binding.action,
+                SourceDatasetActionV1::PreserveExact | SourceDatasetActionV1::DerivedSelectionList
+            )
+        })
         .collect::<Vec<_>>();
     if group_bindings.is_empty() || dataset_bindings.is_empty() {
         return Err(NisarSubsetWriteError::WriterBinding);
@@ -5336,15 +5416,19 @@ fn write_v2_candidate(
         let parent = file
             .group(parent_path)
             .map_err(|_| NisarSubsetWriteError::Persistence)?;
-        let dataset = create_raw_dataset_like(
-            &parent,
-            name,
-            binding,
-            binding
-                .value
-                .as_deref()
-                .ok_or(NisarSubsetWriteError::WriterBinding)?,
-        )?;
+        let dataset = if binding.action == SourceDatasetActionV1::DerivedSelectionList {
+            write_derived_selection_list(&parent, name, binding)?
+        } else {
+            create_raw_dataset_like(
+                &parent,
+                name,
+                binding,
+                binding
+                    .value
+                    .as_deref()
+                    .ok_or(NisarSubsetWriteError::WriterBinding)?,
+            )?
+        };
         copy_attributes(&dataset, &binding.attributes)?;
     }
     restore_dimension_scale_graph(&file, &metadata.dataset_bindings, cancelled)?;
@@ -6034,11 +6118,19 @@ fn validate_v2_metadata_closure(
         let equal =
             hdf5::sync::sync(|| unsafe { hdf5_sys::h5t::H5Tequal(decoded_id, datatype.id()) });
         hdf5::sync::sync(|| unsafe { H5Tclose(decoded_id) });
-        let expected_shape = binding
-            .shape
-            .iter()
-            .map(|value| usize::try_from(*value).unwrap_or(usize::MAX))
-            .collect::<Vec<_>>();
+        let expected_shape = if binding.action == SourceDatasetActionV1::DerivedSelectionList {
+            vec![binding
+                .derived_string_list
+                .as_ref()
+                .map(|values| values.len())
+                .unwrap_or_default()]
+        } else {
+            binding
+                .shape
+                .iter()
+                .map(|value| usize::try_from(*value).unwrap_or(usize::MAX))
+                .collect::<Vec<_>>()
+        };
         if equal != 1
             || dataset.shape() != expected_shape
             || source_filter_bindings(&dataset)
@@ -6047,13 +6139,22 @@ fn validate_v2_metadata_closure(
             || read_attribute_bindings(&dataset)
                 .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
                 != binding.attributes
-            || hash_dataset_values(&dataset, &|| false)
-                .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
-                != binding
-                    .value
-                    .as_deref()
-                    .map(sha256_bytes)
-                    .ok_or(NisarSubsetWriteError::PostWriteScienceValidation)?
+            || if binding.action == SourceDatasetActionV1::DerivedSelectionList {
+                hash_dataset_values(&dataset, &|| false)
+                    .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
+                    != sha256_bytes(
+                        &derived_selection_list_bytes(binding)
+                            .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?,
+                    )
+            } else {
+                hash_dataset_values(&dataset, &|| false)
+                    .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
+                    != binding
+                        .value
+                        .as_deref()
+                        .map(sha256_bytes)
+                        .ok_or(NisarSubsetWriteError::PostWriteScienceValidation)?
+            }
             || read_dimension_scale_graph(&dataset)
                 .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
                 != (
@@ -7809,6 +7910,9 @@ fn write_source_standard_dataset(
         SourceDatasetActionV1::DerivedIdentification => {
             write_derived_identification(&parent, name, binding, request, metadata, materials)?
         }
+        SourceDatasetActionV1::DerivedSelectionList => {
+            write_derived_selection_list(&parent, name, binding)?
+        }
     };
     copy_attributes(&dataset, &binding.attributes)?;
     Ok(())
@@ -8214,6 +8318,77 @@ fn derive_valid_samples(
         output.push(clipped_end - sample_start);
     }
     Ok(output)
+}
+
+fn derived_selection_list(
+    selection: &SourceMetadataSelection,
+    path: &str,
+) -> Result<Vec<String>, NisarSubsetWriteError> {
+    if path
+        == format!(
+            "{}/listOfFrequencies",
+            selection.science_root.identification_path()
+        )
+    {
+        return Ok(selection.selected_frequency_labels.clone());
+    }
+    let prefix = format!("{}/frequency", selection.science_root.swaths_path());
+    let (frequency, name) = path
+        .strip_prefix(&prefix)
+        .and_then(|value| value.split_once('/'))
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    if name != "listOfPolarizations"
+        || !selection
+            .selected_frequency_labels
+            .iter()
+            .any(|selected| selected == frequency)
+    {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    Ok(selection
+        .selected_science
+        .iter()
+        .filter(|science| frequency_label(&science.frequency) == frequency)
+        .map(|science| science.polarization.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+fn derived_selection_list_bytes(
+    binding: &SourceMetadataDatasetBindingV1,
+) -> Result<Vec<u8>, NisarSubsetWriteError> {
+    let values = binding
+        .derived_string_list
+        .as_ref()
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    let TypeDescriptor::FixedAscii(capacity) = &binding.datatype else {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    };
+    let mut bytes = Vec::with_capacity(values.len().saturating_mul(*capacity));
+    for value in values {
+        if value.len() > *capacity || !value.is_ascii() {
+            return Err(NisarSubsetWriteError::MetadataInvalid);
+        }
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.resize(bytes.len() + *capacity - value.len(), 0);
+    }
+    Ok(bytes)
+}
+
+fn write_derived_selection_list(
+    parent: &Group,
+    name: &str,
+    binding: &SourceMetadataDatasetBindingV1,
+) -> Result<Dataset, NisarSubsetWriteError> {
+    let values = binding
+        .derived_string_list
+        .as_ref()
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    let bytes = derived_selection_list_bytes(binding)?;
+    let mut derived = binding.clone();
+    derived.shape = vec![values.len() as u64];
+    create_raw_dataset_like(parent, name, &derived, &bytes)
 }
 
 fn write_derived_identification(
@@ -9081,6 +9256,15 @@ fn validate_source_inventory(
                 }
             }
             SourceDatasetActionV1::DerivedIdentification => {}
+            SourceDatasetActionV1::DerivedSelectionList => {
+                let expected = derived_selection_list_bytes(binding)?;
+                if hash_dataset_values(&dataset, &|| false)
+                    .map_err(|_| NisarSubsetWriteError::ValidationFailed)?
+                    != sha256_bytes(&expected)
+                {
+                    return Err(NisarSubsetWriteError::ValidationFailed);
+                }
+            }
         }
     }
     Ok(())
@@ -9091,6 +9275,11 @@ fn expected_output_shape(
     materials: &[DerivedWindowMaterial],
 ) -> Result<Vec<usize>, NisarSubsetWriteError> {
     match binding.action {
+        SourceDatasetActionV1::DerivedSelectionList => Ok(vec![binding
+            .derived_string_list
+            .as_ref()
+            .map(|values| values.len())
+            .unwrap_or_default()]),
         SourceDatasetActionV1::PreserveExact | SourceDatasetActionV1::DerivedIdentification => {
             binding
                 .shape
@@ -12278,6 +12467,11 @@ fn bind_source_dataset(
         None
     };
     let value_sha256 = value.as_ref().map(|value| sha256_bytes(value));
+    let derived_string_list = if action == SourceDatasetActionV1::DerivedSelectionList {
+        Some(derived_selection_list(selection, path)?)
+    } else {
+        None
+    };
     Ok(Some(SourceMetadataDatasetBindingV1 {
         path: path.to_owned(),
         datatype_sha256: {
@@ -12315,6 +12509,7 @@ fn bind_source_dataset(
             encode_datatype(&datatype)?
         },
         value,
+        derived_string_list,
     }))
 }
 
@@ -12350,7 +12545,7 @@ fn classify_source_dataset(
         }
     }
     let frequency_prefix = format!("{swaths_path}/frequency");
-    if let Some((frequency, _)) = path
+    if let Some((frequency, name)) = path
         .strip_prefix(&frequency_prefix)
         .and_then(|value| value.split_once('/'))
     {
@@ -12360,7 +12555,11 @@ fn classify_source_dataset(
             .any(|selected| selected == frequency)
             && is_allowed_swath_metadata_path(path, selection.science_root)
         {
-            return Ok(Some(SourceDatasetActionV1::PreserveExact));
+            return Ok(Some(if name == "listOfPolarizations" {
+                SourceDatasetActionV1::DerivedSelectionList
+            } else {
+                SourceDatasetActionV1::PreserveExact
+            }));
         }
         // The official source can contain multiple frequencies and
         // polarizations. A dataset-level Request emits only its selected
@@ -12370,6 +12569,9 @@ fn classify_source_dataset(
         return Ok(None);
     }
     let identification_path = selection.science_root.identification_path();
+    if path == format!("{identification_path}/listOfFrequencies") {
+        return Ok(Some(SourceDatasetActionV1::DerivedSelectionList));
+    }
     if [
         "boundingPolygon",
         "granuleId",

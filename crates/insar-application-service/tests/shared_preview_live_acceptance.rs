@@ -259,6 +259,7 @@ fn verify_nisar_preview_after_task_creation(
             expected_workbench_revision: revision,
             subset_draft_geometry: batch.aoi_geojson.clone().unwrap(),
             selected_frequency: "A".into(),
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".into()],
         })
         .unwrap_or_else(|error| panic!("preview subset prepare failed: {}", error.code()));

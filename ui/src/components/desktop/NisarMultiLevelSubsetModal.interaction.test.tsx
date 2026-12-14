@@ -1,5 +1,6 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import React from "react";
 import { waitFor } from "@testing-library/react";
@@ -193,4 +194,214 @@ test("Item 4: NisarMultiLevelSubsetModal map disables legacy Leaflet attribution
   fireEvent.click(attrBtn);
   assert.equal(attrBtn.getAttribute("aria-expanded"), "false");
   assert.equal(view.queryByTestId("aoi-draw-map-attribution-popover"), null);
+});
+
+test("Bug 1: RSLC without a V2 batch callback must NOT fall back to an inline remote download — it fails closed with a clear message", async () => {
+  const scenes = [makeNisarScene(1, {
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_RSLC.h5",
+        file_name: "NISAR_L1_PR_RSLC.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: 2_000_000_000,
+      },
+    ],
+  })];
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => {
+    const text = view.getByTestId("nisar-multilevel-subset-modal").textContent ?? "";
+    assert.ok(
+      text.includes("V2 裁剪任务通道") || text.includes("批次或版本缺失"),
+      `Expected a fail-closed message about the missing V2 batch path, got: ${text}`,
+    );
+  });
+});
+
+test("Bug 1: non-RSLC GSLC submit enqueues background jobs via onSubmitBackgroundSubset and closes the modal immediately (never an inline download)", async () => {
+  const scenes = [makeNisarScene(1, {
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L2_GSLC.h5",
+        file_name: "NISAR_L2_GSLC.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: 2_000_000_000,
+      },
+    ],
+  })];
+  const submitted: Array<{ sceneId: string; url: string; estimatedBytes: number; frequencies: string[] }> = [];
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="GSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundSubset={async (req) => {
+        submitted.push({ sceneId: req.scene.scene_id, url: req.url, estimatedBytes: req.estimatedSubsetBytes, frequencies: req.frequencies });
+        return { ok: true, queued: true };
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].url, "https://datapool.asf.alaska.edu/NISAR/NISAR_L2_GSLC.h5");
+  assert.ok(submitted[0].estimatedBytes > 0, "modal must bridge its estimated subset bytes");
+  assert.deepEqual(submitted[0].frequencies, ["frequencyA"]);
+  const text = view.getByTestId("nisar-multilevel-subset-modal").textContent ?? "";
+  assert.ok(text.includes("已创建") && text.includes("下载中心"), `Expected a Download Center notice, got: ${text}`);
+});
+
+test("Bug 2: dual-frequency default (A+B) + HH-only default polarization", () => {
+  const scenes = [makeNisarScene(1)];
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[
+        { frequency: "A", polarizations: ["HH", "HV"] },
+        { frequency: "B", polarizations: ["HH"] },
+      ]}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  // Both frequencies checked by default (owner-approved Option A)
+  const freqA = view.getByTestId("nisar-multilevel-frequency-frequencyA") as HTMLInputElement;
+  const freqB = view.getByTestId("nisar-multilevel-frequency-frequencyB") as HTMLInputElement;
+  assert.strictEqual(freqA.checked, true, "frequencyA must default to checked");
+  assert.strictEqual(freqB.checked, true, "frequencyB must default to checked");
+
+  // HH-only default polarization (not HH+HV)
+  const hh = view.getByTestId("nisar-multilevel-submit-btn")?.parentElement;
+  const labels = Array.from(view.container.querySelectorAll("label"));
+  const hhLabel = labels.find((l) => l.textContent?.includes("HH 同极化") || l.textContent?.startsWith("HH "))!;
+  const hhInput = hhLabel.querySelector("input[type=checkbox]") as HTMLInputElement;
+  const hvLabel = labels.find((l) => l.textContent?.includes("HV"))!;
+  const hvInput = hvLabel.querySelector("input[type=checkbox]") as HTMLInputElement;
+  assert.strictEqual(hhInput.checked, true, "HH must be the default polarization");
+  assert.strictEqual(hvInput.checked, false, "HV must NOT be default");
+});
+
+
+test("m1: the last remaining frequency cannot be unchecked", () => {
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[makeNisarScene(1)]}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH"] }]}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  const frequency = view.getByTestId("nisar-multilevel-frequency-frequencyA") as HTMLInputElement;
+  assert.equal(frequency.checked, true);
+  fireEvent.click(frequency);
+  assert.equal(frequency.checked, true, "at least one frequency must remain selected");
+});
+
+test("M5: dual-frequency RSLC uses the V2 callback and never the V1 background path", async () => {
+  const submitted: Array<{ frequencies: string[] }> = [];
+  let backgroundCalls = 0;
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[makeNisarScene(1)]}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[
+        { frequency: "A", polarizations: ["HH"] },
+        { frequency: "B", polarizations: ["HH"] },
+      ]}
+      onSubmitRslcBatch={async (request) => {
+        submitted.push({ frequencies: request.frequencies ?? [] });
+        return { ok: true };
+      }}
+      onSubmitBackgroundSubset={async () => {
+        backgroundCalls += 1;
+        return { ok: true, queued: true };
+      }}
+      onClose={() => { closed += 1; }}
+      onSubmitted={() => {}}
+    />,
+  );
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.deepEqual(submitted, [{ frequencies: ["A", "B"] }]);
+  assert.equal(backgroundCalls, 0, "RSLC must never bypass the Store-backed V2 lifecycle");
+});
+
+test("M3/m3: DesktopWorkbench bridges estimated bytes and preflight sends every selected frequency", () => {
+  const desktop = readFileSync(new URL("./DesktopWorkbench.tsx", import.meta.url), "utf8");
+  assert.match(desktop, /estimated_subset_bytes:\s*req\.estimatedSubsetBytes/);
+  const modal = readFileSync(new URL("./NisarMultiLevelSubsetModal.tsx", import.meta.url), "utf8");
+  assert.match(modal, /frequencies:\s*selectedFrequencies/);
+});
+
+
+test("non-RSLC two-scene submit calls the batch bridge exactly once", async () => {
+  const scenes = [1, 2].map((index) => makeNisarScene(index, {
+    assets: [{ role: "data", url: `https://example.test/NISAR_L2_GSLC_${index}.h5`, file_name: `NISAR_L2_GSLC_${index}.h5`, media_type: "application/x-hdf5", size_bytes: 2_000_000_000 }],
+  }));
+  let batchCalls = 0;
+  let submittedCount = 0;
+  let singleCalls = 0;
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="GSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundBatchSubset={async ({ requests }) => {
+        batchCalls += 1;
+        submittedCount = requests.length;
+        return { ok: true, queued: true };
+      }}
+      onSubmitBackgroundSubset={async () => { singleCalls += 1; return { ok: true, queued: true }; }}
+      onClose={() => { closed += 1; }}
+      onSubmitted={() => {}}
+    />,
+  );
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(batchCalls, 1);
+  assert.equal(submittedCount, 2);
+  assert.equal(singleCalls, 0);
 });
