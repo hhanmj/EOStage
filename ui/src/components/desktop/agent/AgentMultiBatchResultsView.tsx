@@ -227,7 +227,7 @@ export function AgentUnifiedResultsDeck({
   onCollapseSplit,
   className,
 }: AgentUnifiedResultsDeckProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const activeBatchResourceId = useMemo(() => {
     if (activeFilter !== "all") {
       return batches.find((b) => b.batchId === activeFilter)?.resourceId ?? null;
@@ -359,7 +359,7 @@ export function AgentUnifiedResultsDeck({
   const sortedGroups = useMemo(() => {
     if (!stackGrouped || !hasStackableScenes) return [];
     return groupScenesByStack(sortedScenes, { sortByStackSize: true });
-  }, [sortedScenes, stackGrouped, hasStackableScenes]);
+  }, [sortedScenes, stackGrouped, hasStackableScenes, locale]);
 
   useEffect(() => {
     if (!locateRequest?.sceneId) return;

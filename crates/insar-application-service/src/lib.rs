@@ -21871,7 +21871,10 @@ mod tests {
         assert_eq!(frozen.metadata["burst"]["full_burst_id"], "141_301495_IW3");
         // 同幅归组消费方可直接读取的顶层 Burst 标识投影
         assert_eq!(frozen.metadata["full_burst_id"], "141_301495_IW3");
-        assert_eq!(frozen.metadata["native_metadata"]["burst"]["full_id"], "141_301495_IW3");
+        assert_eq!(
+            frozen.metadata["native_metadata"]["burst"]["full_id"],
+            "141_301495_IW3"
+        );
         assert_eq!(frozen.metadata["burst"]["relative_burst_id"], 301_495);
         assert_eq!(frozen.metadata["burst"]["absolute_burst_id"], 5_714_273);
         assert_eq!(frozen.metadata["burst"]["subswath"], "IW3");

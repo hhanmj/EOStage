@@ -1210,7 +1210,7 @@ export function ManualWorkbench({
   const groupedSarStacks = useMemo(() => {
     if (!groupByStack || !supportsStackGrouping) return null;
     return groupScenesByStack(sortedScenes, { sortByStackSize: true });
-  }, [groupByStack, supportsStackGrouping, sortedScenes]);
+  }, [groupByStack, supportsStackGrouping, sortedScenes, locale]);
 
   const showToggleAllStacks = Boolean(groupedSarStacks && groupedSarStacks.length > 1);
   const allSarStacksCollapsed = Boolean(

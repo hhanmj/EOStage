@@ -10,6 +10,7 @@ import React, { useState } from "react";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { ManualWorkbench, type ManualWorkbenchProps } from "./ManualWorkbench";
+import { I18nProvider, useI18n } from "../../i18n";
 import { MANUAL_COLUMNS_STORAGE_KEY } from "./manualColumnState";
 import type { Bbox } from "../../lib/bridge";
 
@@ -1632,6 +1633,142 @@ test("unconfirmed same-frame groups render the unconfirmed indicator exactly onc
     assert.equal(occurrences, 1, "group header must show 未确认同幅 exactly once, never twice");
     assert.ok(text.includes("ASC"), "header keeps the honest orbit prefix");
   }
+  view.unmount();
+});
+
+test("m1: group titles refresh immediately when the UI language switches", async () => {
+  function LocaleHarness({ scenes }: { scenes: ManualWorkbenchProps["scenes"] }) {
+    return (
+      <I18nProvider>
+        <LocaleSwitch target="ja" />
+        <LocaleSwitch target="zh-CN" />
+        <ManualWorkbench
+          {...({
+            scientificMode: "sar",
+            onScientificModeChange: () => {},
+            onResetParams: () => {},
+            availableSources: [{ resource_id: "science.sentinel-1.standard.v1", display_name_zh: "Sentinel-1", family: "sar" } as ManualWorkbenchProps["availableSources"][number]],
+            activeResourceId: "science.sentinel-1.standard.v1",
+            onSelectSource: () => {},
+            productType: "",
+            onProductTypeChange: () => {},
+            workingAoi: bbox,
+            workingGeometry: geometry,
+            aoiLabel: "AOI",
+            onReplaceAoi: () => {},
+            onImportVectorSuccess: () => {},
+            startDate: null,
+            endDate: null,
+            onStartDateChange: () => {},
+            onEndDateChange: () => {},
+            orbitDirection: "ascending",
+            onOrbitDirectionChange: () => {},
+            relativeOrbit: null,
+            onRelativeOrbitChange: () => {},
+            frame: null,
+            onFrameChange: () => {},
+            searching: false,
+            onTriggerSearch: () => {},
+            frozenSearchRequest: {
+              resource_id: "science.sentinel-1.standard.v1",
+              aoi: geometry,
+              aoi_name: "AOI",
+              time_range: null,
+              filters: { dataset: "SENTINEL-1", flight_direction: "ASCENDING" },
+              request_id: "request-locale-test",
+            },
+            scenes,
+            resultTotalCount: scenes.length,
+            selectedSceneId: null,
+            onSelectScene: () => {},
+            checkedSceneIds: new Set(),
+            onToggleCheckScene: () => {},
+            onToggleCheckAll: () => {},
+            onDownloadChecked: () => {},
+            downloadBusy: false,
+            drawMode: "rect",
+            drawActive: false,
+            onDrawModeChange: () => {},
+            onDrawActiveChange: () => {},
+            onClearLayers: () => {},
+            onRectDraw: () => {},
+            onPolygonDraw: () => {},
+            onPointDraw: () => {},
+            mapLayerKey: "arcgisSatellite",
+            onLayerChange: () => {},
+          } as ManualWorkbenchProps)}
+          layoutWidth={1440}
+          onContainerRef={() => {}}
+          mapFootprintControls={() => null}
+        />
+      </I18nProvider>
+    );
+  }
+
+  function LocaleSwitch({ target = "ja" }: { target?: "ja" | "zh-CN" }) {
+    const { setLocale } = useI18n();
+    return (
+      <button type="button" data-testid={`switch-locale-${target}`} onClick={() => setLocale(target)}>
+        switch
+      </button>
+    );
+  }
+
+  const mixedScenes: ManualWorkbenchProps["scenes"] = [
+    {
+      scene_id: "s1-confirmed-a",
+      file_name: "S1A_IW_SLC_G1_A.zip",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2024-04-08T10:01:32Z",
+      absolute_orbit: null,
+      relative_orbit: 84,
+      path: 84,
+      frame: 88,
+      orbit_direction: "ascending",
+      file_size_remote: 1024,
+      has_url: true,
+    },
+    {
+      scene_id: "s1-unconfirmed-locale",
+      file_name: "S1A_IW_SLC_UNC.zip",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2024-03-27T10:01:32Z",
+      absolute_orbit: null,
+      relative_orbit: 85,
+      path: 85,
+      frame: null,
+      orbit_direction: "ascending",
+      file_size_remote: 1024,
+      has_url: true,
+    },
+  ];
+
+  const view = render(<LocaleHarness scenes={mixedScenes} />);
+  fireEvent.click(view.getByTestId("toggle-sar-stack-grouping"));
+
+  const unconfirmedHeader = view.container.querySelector('[data-testid="sar-stack-group-unconfirmed:s1-unconfirmed-locale"]');
+  assert.ok(unconfirmedHeader, "unconfirmed group header must render");
+  assert.ok(
+    (unconfirmedHeader.textContent ?? "").includes("未确认同幅"),
+    "group title must render in the default Chinese before the language switch"
+  );
+
+  fireEvent.click(view.getByTestId("switch-locale-ja"));
+  assert.ok(
+    (unconfirmedHeader.textContent ?? "").includes("未確認の同フレーム"),
+    "group title must refresh immediately after switching to Japanese"
+  );
+  assert.ok(
+    !(unconfirmedHeader.textContent ?? "").includes("未确认同幅"),
+    "no stale Chinese title may remain after the language switch"
+  );
+  fireEvent.click(view.getByTestId("switch-locale-zh-CN"));
   view.unmount();
 });
 

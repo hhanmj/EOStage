@@ -8,6 +8,7 @@ import {
   unconfirmedStackLabel,
 } from "./mapLinkLogic.ts";
 import { groupScenesByStack, sceneStackGroupKey } from "./resultGrouping.ts";
+import { resolveResultListCapabilities } from "./resultListContract.ts";
 
 function makeScene(overrides: Partial<SceneRow>): SceneRow {
   return {
@@ -162,7 +163,7 @@ test("OPERA RTC-S1 / CSLC-S1 scenes group by canonical OPERA burst id", () => {
   assert.equal(groups[0].items.length, 2);
   assert.equal(groups[0].key, sceneStackGroupKey(scenes[0]));
   assert.equal(groups[0].key, sceneStackGroupKey(scenes[1]));
-  assert.equal(describeSceneStack(scenes[0]).groupLabel, "ASC · P40 · T040_084321_IW1");
+  assert.equal(describeSceneStack(scenes[0]).groupLabel, "ASC · P40 · 040_084321_IW1");
 });
 
 test("OPERA DISP-S1 scenes group by canonical frame id parsed from granule id", () => {
@@ -254,4 +255,159 @@ test("genuinely unknown-frame scenes stay unconfirmed with a single clean indica
   const bare = describeSceneStack({ scene_id: "y" });
   assert.ok(isUnconfirmedStackLabel(bare.groupLabel));
   assert.equal(bare.groupLabel.split(unconfirmedStackLabel()).length - 1, 1);
+});
+
+test("M2: OPERA burst confirms grouping via embedded track when numeric orbit is absent", () => {
+  const scenes: SceneRow[] = [
+    makeScene({
+      scene_id: "OPERA_L2_RTC-S1_V1_20261101-T040-084321-IW1",
+      file_name: "opera_l2_rtc-s1_v1_20261101-t040-084321_iw1.nc",
+      dataset: "OPERA_L2_RTC-S1_V1",
+      platform: "Sentinel-1C",
+      orbit_direction: "ASCENDING",
+      relative_orbit: null,
+      path: null,
+      native_metadata: { burst_id: "T040-084321-IW1" },
+    }),
+    makeScene({
+      scene_id: "OPERA_L2_RTC-S1_V1_20261020-T040-084321-IW1",
+      file_name: "opera_l2_rtc-s1_v1_20261020-t040-084321_iw1.nc",
+      dataset: "OPERA_L2_RTC-S1_V1",
+      platform: "Sentinel-1C",
+      orbit_direction: "ASCENDING",
+      relative_orbit: null,
+      path: null,
+      native_metadata: { OPERA_BURST_ID: "T040-084321-IW1" },
+    }),
+  ] as SceneRow[];
+
+  assert.equal(stackKey(scenes[0]), stackKey(scenes[1]));
+  assert.ok(stackKey(scenes[0]));
+  const groups = groupScenesByStack(scenes);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].confirmed, true);
+  assert.equal(describeSceneStack(scenes[0]).groupLabel, "ASC · P40 · 040_084321_IW1");
+});
+
+test("M2: OPERA DISP frame id confirms grouping without a redundant numeric path", () => {
+  const scene = makeScene({
+    scene_id: "OPERA_L3_DISP-S1_IW_F11116_VV_20261101",
+    file_name: "OPERA_L3_DISP-S1_IW_F11116_VV_20261101.nc",
+    dataset: "OPERA_L3_DISP-S1_V1",
+    platform: "Sentinel-1B",
+    orbit_direction: "DESCENDING",
+    relative_orbit: null,
+    path: null,
+  });
+  assert.equal(stackKey(scene), "SAR:S1:DESC:OPERA:F:11116");
+  assert.equal(describeSceneStack(scene).groupLabel, "F11116");
+});
+
+test("M3: T prefix and leading-zero drift never split identical burst units", () => {
+  const base = {
+    dataset: "OPERA_L2_RTC-S1_V1",
+    platform: "Sentinel-1C",
+    orbit_direction: "ASCENDING",
+    relative_orbit: 40,
+  };
+  const withT = makeScene({ ...base, scene_id: "a", full_burst_id: "T040-084321-IW1" });
+  const plain = makeScene({ ...base, scene_id: "b", full_burst_id: "040_084321_IW1" });
+  const unpadded = makeScene({ ...base, scene_id: "c", full_burst_id: "40_084321_IW1" });
+  assert.equal(stackKey(withT), stackKey(plain));
+  assert.equal(stackKey(plain), stackKey(unpadded));
+});
+
+test("M3: OPERA F01234 and numeric 1234 canonicalize to the same frame key", () => {
+  const base = {
+    dataset: "OPERA_L3_DISP-S1_V1",
+    platform: "Sentinel-1B",
+    orbit_direction: "DESCENDING",
+    relative_orbit: 70,
+  };
+  const fPrefixed = makeScene({ ...base, scene_id: "a", asf_frame: "F01234" });
+  const numeric = makeScene({ ...base, scene_id: "b", frame: 1234 });
+  assert.equal(stackKey(fPrefixed), stackKey(numeric));
+});
+
+test("M4: single-pol OPERA burst VV and VH stay separate; dual-pol classic S1 SLC stays consistent", () => {
+  const vv = makeScene({
+    scene_id: "opera-burst-vv",
+    dataset: "OPERA_L2_RTC-S1_V1",
+    platform: "Sentinel-1C",
+    orbit_direction: "ASCENDING",
+    relative_orbit: 40,
+    polarization: "VV",
+    native_metadata: { burst_id: "T040_084321_IW1" },
+  });
+  const vh = makeScene({
+    scene_id: "opera-burst-vh",
+    dataset: "OPERA_L2_RTC-S1_V1",
+    platform: "Sentinel-1C",
+    orbit_direction: "ASCENDING",
+    relative_orbit: 40,
+    polarization: "VH",
+    native_metadata: { burst_id: "T040_084321_IW1" },
+  });
+  const dual1 = makeScene({
+    scene_id: "s1-dual-1",
+    dataset: "SENTINEL-1",
+    platform: "Sentinel-1A",
+    orbit_direction: "ASCENDING",
+    relative_orbit: 84,
+    frame: 100,
+    polarization: "VV+VH",
+  });
+  const dual2 = makeScene({
+    scene_id: "s1-dual-2",
+    dataset: "SENTINEL-1",
+    platform: "Sentinel-1A",
+    orbit_direction: "ASCENDING",
+    relative_orbit: 84,
+    frame: 100,
+    polarization: "VV",
+  });
+
+  assert.notEqual(stackKey(vv), stackKey(vh));
+  assert.equal(stackKey(dual1), stackKey(dual2));
+  const groups = groupScenesByStack([vv, vh, dual1, dual2]);
+  assert.equal(groups.length, 3);
+  assert.ok(describeSceneStack(vv).groupLabel.includes("VV"));
+  assert.ok(describeSceneStack(vh).groupLabel.includes("VH"));
+});
+
+test("M1: datasets whose backend projects no spatial key hide the same-frame toggle", () => {
+  const noKeyScenes: SceneRow[] = [
+    makeScene({
+      scene_id: "no-key-scene",
+      dataset: "SAR",
+      platform: "Sentinel-1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 40,
+      frame: null,
+    }),
+  ] as SceneRow[];
+  for (const rid of [
+    "science.aria.s1-gunw.v1",
+    "science.aws.sentinel-1-grd.v1",
+    "science.mpc.sentinel-1-rtc.v1",
+    "science.isro.eos04.mrs-l2b.v1",
+  ]) {
+    const caps = resolveResultListCapabilities({ resourceId: rid, scenes: noKeyScenes });
+    assert.equal(caps.supportsStackGrouping, false, `${rid} must hide the grouping toggle`);
+  }
+
+  // 后端实际投影出真实空间键时仍允许归组（防御性）
+  const withKey = resolveResultListCapabilities({
+    resourceId: "science.aria.s1-gunw.v1",
+    scenes: [
+      makeScene({
+        scene_id: "has-key",
+        dataset: "SAR",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 40,
+        frame: 100,
+      }),
+    ],
+  });
+  assert.equal(withKey.supportsStackGrouping, true);
 });
