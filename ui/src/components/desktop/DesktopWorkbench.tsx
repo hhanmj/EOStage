@@ -8948,7 +8948,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       || activeResourceId.includes("landsat")
       || activeResourceId.startsWith("science.hls.");
     const isGeeProvider = !isOpticalGranule && getActiveDatasetProvider(activeResourceId) === "gee";
-    if (!isAgentIsolatedCall && isNisarLBandMultiRoute) {
+    if (!isAgentIsolatedCall && isNisarLBandMultiRoute && action === "download") {
       if (isSourceSearchOnly(activeResourceId)) {
         setTaskOutcomeNotice({
           tone: "danger",
