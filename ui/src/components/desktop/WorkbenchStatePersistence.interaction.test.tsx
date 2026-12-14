@@ -7,7 +7,7 @@ import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
-import { waitFor, within } from "@testing-library/react";
+import { act, waitFor, within } from "@testing-library/react";
 import {
   clearTestDesktopShellBridge,
   registerTestDesktopShellBridge,
@@ -139,6 +139,9 @@ function deferred<T>() {
 function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string } = {}) {
   const base = createWorkbenchTestDesktopShellBridge();
   const search = deferred<SearchProgress>();
+  const sourceViews = deferred<SourceView[]>();
+  let deferSourceViews = false;
+  let deferredSourceViewCalls = 0;
   let views = [view("batch-1")];
   let agentBatchId: string | null = null;
   let bypassCache: boolean | undefined;
@@ -167,6 +170,11 @@ function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string 
         listSources: async () => [source()],
         sourceViews: async () => {
           sourceViewReads += 1;
+          if (deferSourceViews) {
+            deferSourceViews = false;
+            deferredSourceViewCalls += 1;
+            return sourceViews.promise;
+          }
           return views;
         },
         searchStart: async (_request, searchOptions) => {
@@ -208,6 +216,11 @@ function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string 
       agentBatchId = "batch-agent";
     },
     getAgentBatchId: () => agentBatchId,
+    deferNextSourceViews: () => {
+      deferSourceViews = true;
+    },
+    getDeferredSourceViewCalls: () => deferredSourceViewCalls,
+    resolveDeferredSourceViews: (next: SourceView[]) => sourceViews.resolve(next),
     getSourceViewReads: () => sourceViewReads,
     getBypassCache: () => bypassCache,
   };
@@ -334,6 +347,31 @@ test("Map Workbench stays hidden under Settings from every source route and Esc 
   fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
   await waitFor(() => assert.equal(window.location.hash, "#/workbench"));
   await waitFor(() => assert.equal(page.classList.contains("hidden"), false));
+});
+
+test("a slow route-return source-view read cannot overwrite a newer completed search or its selection", async () => {
+  const bridge = installBridge();
+  const rendered = await renderWorkbench();
+  fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+
+  bridge.deferNextSourceViews();
+  fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
+  await waitFor(() => assert.equal(bridge.getDeferredSourceViewCalls(), 1));
+
+  fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
+  await waitFor(() => assert.ok(rendered.container.querySelector('[data-scene-id="s1-item-3"]')));
+  fireEvent.click(row(rendered, "s1-item-3").getByRole("button", { name: "勾选" }));
+  const oldBatchReads = bridge.batchReads.filter((batchId) => batchId === "batch-1").length;
+
+  await act(async () => {
+    bridge.resolveDeferredSourceViews([view("batch-1")]);
+    await Promise.resolve();
+  });
+
+  assert.equal(bridge.batchReads.filter((batchId) => batchId === "batch-1").length, oldBatchReads);
+  assert.equal(rendered.container.querySelector('[data-scene-id="s1-item-1"]'), null);
+  assert.ok(row(rendered, "s1-item-3").getByRole("button", { name: "取消勾选" }));
 });
 
 test("an Agent search on the same resource never replaces Map Workbench results or clears its checked scenes", async () => {

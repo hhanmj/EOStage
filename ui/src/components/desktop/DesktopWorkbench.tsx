@@ -11112,10 +11112,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const resourceId = activeResourceIdRef.current;
     const loadView = async (batch: { batch_id: string; revision: number }) => {
       const generation = sourceSwitchGenerationRef.current;
+      const searchGeneration = searchRunTokenRef.current;
       const page = await getBatchPage(batch.batch_id, batch.revision, 0, RESULT_PAGE_SIZE);
       if (
         cancelled ||
         generation !== sourceSwitchGenerationRef.current ||
+        searchGeneration !== searchRunTokenRef.current ||
         activeResourceIdRef.current !== resourceId
       ) {
         return;
@@ -11126,9 +11128,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
 
     void (async () => {
+      const searchGeneration = searchRunTokenRef.current;
       try {
-        const rawViews = await getSourceViews();
-        if (cancelled || activeResourceIdRef.current !== resourceId) return;
+        const rawViews = await getSourceViews({ fresh: true });
+        if (
+          cancelled ||
+          activeResourceIdRef.current !== resourceId ||
+          searchGeneration !== searchRunTokenRef.current
+        ) return;
         const previousBatch = batchFor(resourceId);
         const views = filterVisibleSourceViews(rawViews);
         const nextView = views.find((view) => view.resource_id === resourceId);
@@ -11152,7 +11159,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (!sourceViewChanged && !displayedBatchMissing && scenesRef.current.length > 0) return;
         await loadView(nextBatch);
       } catch {
-        if (cancelled || activeResourceIdRef.current !== resourceId) return;
+        if (
+          cancelled ||
+          activeResourceIdRef.current !== resourceId ||
+          searchGeneration !== searchRunTokenRef.current
+        ) return;
         const current = batchFor(resourceId);
         if (!current?.batch_id || nonBatchScenesActiveRef.current) return;
         if (displayedBatchRef.current === current.batch_id && scenesRef.current.length > 0) return;
