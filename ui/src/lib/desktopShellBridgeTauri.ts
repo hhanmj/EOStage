@@ -83,6 +83,7 @@ import type {
   DesktopCredentialStatus,
   DesktopCredentialStatusResult,
   DesktopCreateDownloadTaskRequest,
+  DesktopCreateAsfFullSceneTaskRequest,
   DesktopCreateTaskFromWorkbenchRequest,
   DesktopAppendTaskFromWorkbenchRequest,
   DesktopAppendTaskFromSourceBatchRequest,
@@ -750,6 +751,7 @@ type ApplicationCommand =
   | "application_start_newly_confirmed_task"
   | "application_update_search_workbench"
   | "application_create_download_task"
+  | "application_create_asf_full_scene_task"
   | "application_append_download_task"
   | "application_create_task_from_workbench"
   | "application_append_task_from_workbench"
@@ -4741,6 +4743,8 @@ export function createTauriDesktopShellBridge(
         coreSnapshot("application_update_search_workbench", { request }),
       createDownloadTask: (request: DesktopCreateDownloadTaskRequest) =>
         coreSnapshot("application_create_download_task", { request }),
+      createAsfFullSceneTask: (request: DesktopCreateAsfFullSceneTaskRequest) =>
+        dependencies.invoke("application_create_asf_full_scene_task", { request }) as Promise<import("./generated/v3-contracts.ts").TaskRef>,
       appendDownloadTask: (request: DesktopAppendDownloadTaskRequest) =>
         coreSnapshot("application_append_download_task", { request }),
       updateDownloadTask: (request: DesktopUpdateDownloadTaskRequest) =>

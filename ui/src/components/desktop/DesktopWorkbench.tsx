@@ -303,6 +303,7 @@ import type {
   UnifiedSearchRequest,
 } from "@/lib/generated/v3-contracts";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
+import { asfFullSceneTaskItemFromScene } from "@/lib/asfFullSceneTask";
 import {
   listSources,
   getSourceViews,
@@ -388,6 +389,7 @@ import {
   getRuntimeComponents,
   openApplicationTaskOutput,
   queryOpenGeodata,
+  createApplicationAsfFullSceneTask,
   isTauriDesktopHost,
   getNisarRemoteSubsetCapability,
   getApplicationEffectiveCapability,
@@ -8946,6 +8948,51 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       || activeResourceId.includes("landsat")
       || activeResourceId.startsWith("science.hls.");
     const isGeeProvider = !isOpticalGranule && getActiveDatasetProvider(activeResourceId) === "gee";
+    if (!isAgentIsolatedCall && isNisarLBandMultiRoute) {
+      if (isSourceSearchOnly(activeResourceId)) {
+        setTaskOutcomeNotice({
+          tone: "danger",
+          text: translate("mapWorkbench.desktop.enmapSearchOnlyNotice"),
+        });
+        return;
+      }
+      const toolOpts = getWorkbenchToolOptions();
+      const directOut =
+        nonTemporaryOutputDir(toolOpts.openGeodataOutputDir) ||
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath);
+      if (!directOut) {
+        pendingStorageResumeRef.current = { type: "row", itemId };
+        setStorageRequiredPrompt(true);
+        return;
+      }
+      const frozenSnapAoi = completedRowSnap?.workingAoi ?? workingAoi ?? null;
+      const frozenSnapGeom = completedRowSnap?.workingGeometry ?? workingGeometry ?? null;
+      setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
+        sourceBatchId: `geodata-direct-${activeResourceId}`,
+        sourceBatchRevision: 0,
+        selectionScope: "exact_item",
+        selectedProductIds: [itemId],
+        frozenResourceId: activeResourceId,
+        frozenAoiBbox: frozenSnapAoi ? { ...frozenSnapAoi } : null,
+        frozenAoiGeometry: frozenSnapGeom ? structuredClone(frozenSnapGeom) : null,
+        frozenSelectedScenes: rowSceneLookup ? [rowSceneLookup] : [],
+        acquisition: {
+          kind: "generic_sar",
+          frozenParameters: {
+            asf_full_scene: true,
+            dataset_label: humanPreparationTitle(activeResourceId),
+            product_level: rowNisarLevel || undefined,
+            resource_id: activeResourceId,
+          },
+        },
+        destinationPrefill: directOut,
+        layout: "direct",
+        taskPolicy: sarDownloadPolicy?.mode || "default",
+        concurrency: sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
+      }));
+      return;
+    }
     if (!isAgentIsolatedCall && (dedicatedDataset || activeResourceId === "auxiliary.xyz-tiles.v1" || isGeeProvider)) {
       if (action === "download") {
         if (isSourceSearchOnly(activeResourceId)) {
@@ -9576,6 +9623,58 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       || activeResourceId.includes("landsat")
       || activeResourceId.startsWith("science.hls.");
     const isGeeProvider = !isOpticalGranule && getActiveDatasetProvider(activeResourceId) === "gee";
+    if (isNisarLBandMultiRoute) {
+      const selectedIds = Array.from(checkedSceneIds);
+      if (selectedIds.length === 0) return;
+      const frozenCheckedRows = selectedIds
+        .map((id) => scenes.find((scene) => scene.scene_id === id || scene.product_key === id) ?? checkedScenesRef.current.get(id))
+        .filter((scene): scene is SceneRow => Boolean(scene));
+      if (frozenCheckedRows.length !== selectedIds.length) {
+        setTaskOutcomeNotice({ tone: "danger", text: translate("mapWorkbench.desktop.selectionMetadataUnavailable") });
+        return;
+      }
+      const toolOpts = getWorkbenchToolOptions();
+      const fallbackOut =
+        nonTemporaryOutputDir(toolOpts.openGeodataOutputDir) ||
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath);
+      if (!fallbackOut) {
+        pendingStorageResumeRef.current = { type: "checked" };
+        setStorageRequiredPrompt(true);
+        return;
+      }
+      const checkedSnapAoi = checkedCompletedSnap?.workingAoi ?? workingAoi ?? null;
+      const checkedSnapGeom = checkedCompletedSnap?.workingGeometry ?? workingGeometry ?? null;
+      const selectedSizeSum = frozenCheckedRows.reduce(
+        (sum, scene) => sum + (typeof scene.file_size_remote === "number" && scene.file_size_remote > 0 ? scene.file_size_remote : 0),
+        0,
+      );
+      setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
+        sourceBatchId: `geodata-direct-${activeResourceId}`,
+        sourceBatchRevision: 0,
+        selectionScope: "checked",
+        selectedProductIds: selectedIds,
+        frozenResourceId: activeResourceId,
+        frozenAoiBbox: checkedSnapAoi ? { ...checkedSnapAoi } : null,
+        frozenAoiGeometry: checkedSnapGeom ? structuredClone(checkedSnapGeom) : null,
+        frozenSelectedScenes: frozenCheckedRows,
+        acquisition: {
+          kind: "generic_sar",
+          frozenParameters: {
+            asf_full_scene: true,
+            dataset_label: humanPreparationTitle(activeResourceId),
+            product_level: checkedNisarLevel || undefined,
+            estimated_total_bytes: selectedSizeSum,
+            resource_id: activeResourceId,
+          },
+        },
+        destinationPrefill: fallbackOut,
+        layout: "direct",
+        taskPolicy: sarDownloadPolicy?.mode || "default",
+        concurrency: sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
+      }));
+      return;
+    }
     if (dedicatedDataset || activeResourceId === "auxiliary.xyz-tiles.v1" || isGeeProvider) {
       if (isSourceSearchOnly(activeResourceId)) {
         setTaskOutcomeNotice({
@@ -13438,7 +13537,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           }}
           onConfirm={async (confirmed) => {
-            if (confirmed.acquisition.frozenParameters?.dedicated_geodata === true) {
+            if (
+              confirmed.acquisition.frozenParameters?.dedicated_geodata === true ||
+              confirmed.acquisition.frozenParameters?.asf_full_scene === true
+            ) {
               const frozen = confirmed.acquisition.frozenParameters;
               const dedicatedAction = typeof frozen?.dedicated_action === "string"
                 ? frozen.dedicated_action
@@ -13562,6 +13664,96 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
                 return;
               }
+              if (frozen?.asf_full_scene === true) {
+                const selectedScenes = (downloadConfirmationDraft?.frozenSelectedScenes ?? []).filter(
+                  (scene) => targetIds.includes(scene.scene_id) || targetIds.includes(scene.product_key ?? ""),
+                );
+                const items = selectedScenes
+                  .map(asfFullSceneTaskItemFromScene)
+                  .filter((item): item is NonNullable<typeof item> => Boolean(item));
+                if (items.length !== targetIds.length) {
+                  setTaskOutcomeNotice({
+                    tone: "danger",
+                    text: translate("mapWorkbench.desktop.selectionMetadataUnavailable"),
+                  });
+                  return;
+                }
+                const prepId = `prep-asf-full-scene-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+                const taskId = `task-ui-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`;
+                const createdAt = new Date().toISOString();
+                const request = {
+                  task_id: taskId,
+                  resource_id: typeof frozen?.resource_id === "string" ? frozen.resource_id : activeResourceIdRef.current,
+                  aoi_name: aoiLabel || translate("mapWorkbench.desktop.mapSelectedExtent"),
+                  aoi_geojson: (downloadConfirmationDraft?.frozenAoiGeometry ?? null) as Record<string, unknown> | null,
+                  output_root: cleanOut,
+                  layout: confirmed.layout,
+                  concurrency: confirmed.concurrency,
+                  created_at: createdAt,
+                  items,
+                };
+                const frozenResourceId = request.resource_id;
+                const preparationSourceGeneration = sourceSwitchGenerationRef.current;
+                const runAsfFullScenePreparation = async () => {
+                  setPendingDownloadPreparations((prev) => {
+                    const preparation: DesktopPendingDownloadPreparation = {
+                      id: prepId,
+                      title: humanPreparationTitle(frozenResourceId),
+                      count: items.length,
+                      outputRoot: cleanOut,
+                      status: "preparing",
+                      error: undefined,
+                      onRetry: () => runAsfFullScenePreparation(),
+                    };
+                    return prev.some((item) => item.id === prepId)
+                      ? prev.map((item) => item.id === prepId ? preparation : item)
+                      : [preparation, ...prev];
+                  });
+                  setDownloadDrawerOpen(true);
+                  setDownloadBusy(true);
+                  try {
+                    const taskRef = await createApplicationAsfFullSceneTask(request);
+                    await taskOverviewSource.refreshNow().catch(() => {});
+                    setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                    const notice = createTaskOutcomeNotice(taskRef);
+                    if (notice) setTaskOutcomeNotice(notice);
+                    if (confirmed.selectionScope === "checked") {
+                      setCheckedSceneIds((prev) => {
+                        const next = new Set(prev);
+                        for (const id of targetIds) next.delete(id);
+                        return next;
+                      });
+                    }
+                  } catch (cause) {
+                    const message = formatBridgeErrorValue(cause);
+                    const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
+                    setPendingDownloadPreparations((prev) =>
+                      prev.map((item) =>
+                        item.id === prepId
+                          ? {
+                              ...item,
+                              status: "failed",
+                              error: message,
+                              ...(accountAction.actionAccountId ? { actionAccountId: accountAction.actionAccountId } : {}),
+                              ...(accountAction.actionLabel ? { actionLabel: accountAction.actionLabel } : {}),
+                            }
+                          : item,
+                      ),
+                    );
+                    if (
+                      message &&
+                      sourceSwitchGenerationRef.current === preparationSourceGeneration &&
+                      activeResourceIdRef.current === frozenResourceId
+                    ) {
+                      setTaskOutcomeNotice({ tone: "danger", text: message });
+                    }
+                  } finally {
+                    setDownloadBusy(false);
+                  }
+                };
+                await runAsfFullScenePreparation();
+                return;
+              }
               if (targetIds.length === 0) return;
               const prepId = `prep-geodata-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
               const confirmSearchToken = searchRunTokenRef.current;
@@ -13653,7 +13845,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 } catch (cause) {
                   const message = cause instanceof Error && cause.message.trim()
                     ? cause.message
-                    : translate("mapWorkbench.desktop.actionFailed");
+                    : formatBridgeErrorValue(cause);
                   const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
                   setPendingDownloadPreparations((prev) =>
                     prev.map((item) =>

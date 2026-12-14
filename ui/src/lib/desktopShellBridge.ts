@@ -1418,6 +1418,31 @@ export type DesktopDownloadLayout =
   | "sentinel_orbit_aux_poeorb"
   | "sar_dataset_processing";
 
+export type DesktopAsfFullSceneTaskItem = {
+  item_id: string;
+  download_url: string;
+  file_name: string;
+  file_size_bytes: number;
+  acquisition_datetime?: string | null;
+  footprint_geojson?: Record<string, unknown> | null;
+  product_type: string;
+  release_tier: string;
+  short_name: string;
+  collection_concept_id?: string | null;
+};
+
+export type DesktopCreateAsfFullSceneTaskRequest = {
+  task_id: string;
+  resource_id: string;
+  aoi_name: string;
+  aoi_geojson?: Record<string, unknown> | null;
+  output_root: string;
+  layout: DesktopDownloadLayout;
+  concurrency: number;
+  created_at: string;
+  items: DesktopAsfFullSceneTaskItem[];
+};
+
 export type DesktopCreateDownloadTaskRequest = {
   task_id: string;
   batch_id: string;
@@ -2041,6 +2066,9 @@ export type DesktopApplicationBridge = {
   createDownloadTask(
     request: DesktopCreateDownloadTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
+  createAsfFullSceneTask?(
+    request: DesktopCreateAsfFullSceneTaskRequest,
+  ): Promise<import("./generated/v3-contracts.ts").TaskRef>;
   appendDownloadTask(
     request: DesktopAppendDownloadTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;

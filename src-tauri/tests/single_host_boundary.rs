@@ -460,6 +460,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_start_newly_confirmed_task",
         "application_update_search_workbench",
         "application_create_task",
+        "application_create_asf_full_scene_task",
         "application_preview_all_match_task",
         "application_create_all_match_task",
         "application_create_download_task",

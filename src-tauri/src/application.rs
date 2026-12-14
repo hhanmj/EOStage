@@ -4704,6 +4704,13 @@ impl ApplicationServiceState {
         self.service.create_all_match_task(request)
     }
 
+    pub fn create_asf_full_scene_task(
+        &self,
+        request: insar_application_service::CreateAsfFullSceneTaskRequest,
+    ) -> Result<insar_core::TaskRef, insar_core::TypedError> {
+        self.service.create_asf_full_scene_task(request)
+    }
+
     pub fn create_download_task(
         &self,
         request: &StoreCreateTaskRequest,

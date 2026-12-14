@@ -12,7 +12,7 @@ import {
   sourceSummary,
   aoiSummary,
   timeSummary,
-sarSourceOptions,
+  sarSourceOptions,
   toolResultLine,
   orbitDownloadResultLine,
   demStartResultLine,

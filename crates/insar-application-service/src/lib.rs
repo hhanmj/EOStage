@@ -8,6 +8,7 @@ mod account_sessions;
 mod admin_boundaries;
 mod administrative_boundary_contracts;
 mod agent_tools;
+pub mod asf_full_scene_task;
 mod boundary_service;
 mod capability_services;
 mod catalogue_intent;
@@ -84,6 +85,7 @@ pub use administrative_boundary_contracts::{
     GlobalBoundaryResolved,
 };
 pub use agent_tools::AgentApplication;
+pub use asf_full_scene_task::{AsfFullSceneTaskItem, CreateAsfFullSceneTaskRequest};
 pub use capability_services::{
     ApplicationAoiBundleFile, ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest,
 };

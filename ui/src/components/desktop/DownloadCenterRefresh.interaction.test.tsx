@@ -258,8 +258,10 @@ test("W5-8 R1 - 下载中心外部任务刷新与修订冲突单次重试交互�
       assert.ok(view.getByRole("alert").textContent?.includes("NASA Earthdata"));
 
       assert.ok(view.getByRole("button", { name: "关闭" }));
-      fireEvent.click(view.getByRole("button", { name: "重试" }));
-      assert.equal(retryCount, 1);
+      const retryButton = view.getByRole("button", { name: "重试" });
+      fireEvent.click(retryButton);
+      fireEvent.click(retryButton);
+      assert.equal(retryCount, 1, "rapid double-click must not submit twice");
       assert.ok(view.queryByRole("alert") === null);
       assert.ok(view.getByText("正在创建下载任务…"));
       assert.equal(view.queryByRole("button", { name: "重试" }), null);

@@ -26,6 +26,7 @@ import {
   type DesktopSentinel2MapPreviewRequest,
   type DesktopPreviewAssetRequest,
   type DesktopCreateDownloadTaskRequest,
+  type DesktopCreateAsfFullSceneTaskRequest,
   type DesktopCreateTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromSourceBatchRequest,
@@ -3265,6 +3266,16 @@ export async function createApplicationDownloadTask(
   request: DesktopCreateDownloadTaskRequest,
 ) {
   return getDesktopShellBridge().application.createDownloadTask(request);
+}
+
+export async function createApplicationAsfFullSceneTask(
+  request: DesktopCreateAsfFullSceneTaskRequest,
+): Promise<import("./generated/v3-contracts.ts").TaskRef> {
+  const create = getDesktopShellBridge().application.createAsfFullSceneTask;
+  if (!create) {
+    throw { code: "V3_APPLICATION_UNAVAILABLE", message_zh: "当前桌面版本不支持 NISAR 完整场景队列下载" };
+  }
+  return create(request);
 }
 
 export async function appendApplicationDownloadTask(

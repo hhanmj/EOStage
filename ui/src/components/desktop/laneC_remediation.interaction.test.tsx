@@ -838,7 +838,6 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
         onPickLocalSlc={() => {}}
         localDemPath=""
         onPickLocalDem={() => {}}
-        lastSearchText=""
         searching={false}
         searchError={null}
         inlineToolResult={null}
@@ -896,7 +895,6 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
       onPickLocalSlc={() => {}}
       localDemPath="/data/raw_dem.tif"
       onPickLocalDem={() => {}}
-      lastSearchText=""
       searching={false}
       searchError={null}
       inlineToolResult={null}
@@ -2681,8 +2679,8 @@ test("[REDLINE-4] DesktopWorkbench NISAR GCOV/AOI-A confirmation freezes level &
   const uiSrcDir = path.resolve(__dir, "../..");
   const scopedSource = (modUrl: string) =>
     fs.readFileSync(fileURLToPath(modUrl), "utf8").replaceAll(
-      "@/lib/bridge",
-      path.resolve(uiSrcDir, "lib/bridge.ts"),
+      '"@/lib/bridge"',
+      `"${path.resolve(uiSrcDir, "lib/bridge.ts")}"`,
     );
   const hooks = registerHooks({
     load(url, context, nextLoad) {
@@ -2748,6 +2746,7 @@ test("[REDLINE-4] DesktopWorkbench NISAR GCOV/AOI-A confirmation freezes level &
     display_name: "AOI-A",
   };
   const capturedDownloads: Array<Record<string, unknown>> = [];
+  const capturedStoreTasks: Array<Record<string, unknown>> = [];
   const geodataCalls: Array<Record<string, unknown>> = [];
   const searchStartCalls: Array<unknown> = [];
   const base = createWorkbenchTestDesktopShellBridge();
@@ -2782,6 +2781,16 @@ test("[REDLINE-4] DesktopWorkbench NISAR GCOV/AOI-A confirmation freezes level &
           rows: [],
         }),
       },
+      createAsfFullSceneTask: async (request: Record<string, unknown>) => {
+        capturedStoreTasks.push(request);
+        return {
+          task_id: "task-nisar-frozen-1",
+          revision: 0,
+          created: true,
+          status: "queued",
+          warning: null,
+        };
+      },
       openGeodataQuery: async (req: Record<string, unknown>) => {
         geodataCalls.push(req);
         const ds = String(req.dataset || "");
@@ -2800,6 +2809,9 @@ test("[REDLINE-4] DesktopWorkbench NISAR GCOV/AOI-A confirmation freezes level &
                 datetime: "2026-06-15T00:00:00Z",
                 product_level: "GCOV",
                 product_type: "NISAR_GCOV",
+                release_tier: "validated",
+                short_name: "NISAR_L2_GCOV_V1",
+                collection_concept_id: "C3622241360-ASF",
                 href: "https://datapool.asf.alaska.edu/GCOV/NISAR_L2_PR_GCOV_001.h5",
                 size_bytes: 1024,
                 bbox: [117.1, 31.7, 117.3, 31.9],
@@ -2927,18 +2939,18 @@ test("[REDLINE-4] DesktopWorkbench NISAR GCOV/AOI-A confirmation freezes level &
     await act(async () => {
       fireEvent.click(confirmBtn);
     });
-    await waitFor(() => assert.equal(capturedDownloads.length, 1, "download must dispatch once"));
-    const dlReq = capturedDownloads[0];
+    await waitFor(() => assert.equal(capturedStoreTasks.length, 1, "one Store task must dispatch once"));
+    assert.equal(capturedDownloads.length, 0, "NISAR must not use synchronous geodata transfer");
+    const storeReq = capturedStoreTasks[0];
+    const geometry = storeReq.aoi_geojson as { coordinates?: number[][][] };
     assert.deepEqual(
-      dlReq.bbox,
-      [117.1, 31.7, 117.3, 31.9],
-      `download MUST use frozen AOI-A bbox, got: ${JSON.stringify(dlReq.bbox)}`,
+      geometry.coordinates?.[0]?.[0],
+      [117.1, 31.7],
+      `Store task MUST use frozen AOI-A geometry, got: ${JSON.stringify(storeReq.aoi_geojson)}`,
     );
-    const kw = String(dlReq.keyword || "");
-    assert.ok(
-      kw.includes("GCOV") && !kw.includes("GUNW"),
-      `download MUST use frozen GCOV level rather than drifted GUNW, got keyword: ${kw}`,
-    );
+    const items = storeReq.items as Array<{ product_type?: string }>;
+    assert.equal(items.length, 1);
+    assert.equal(items[0].product_type, "GCOV", "Store task must keep frozen GCOV rather than drifted GUNW");
   } finally {
     if (origScrollIntoView === undefined) {
       delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
@@ -2958,8 +2970,8 @@ test("[REDLINE-4] DesktopWorkbench GEE chunked download suppresses top toasts af
   const uiSrcDir = path.resolve(__dir, "../..");
   const scopedSource = (modUrl: string) =>
     fs.readFileSync(fileURLToPath(modUrl), "utf8").replaceAll(
-      "@/lib/bridge",
-      path.resolve(uiSrcDir, "lib/bridge.ts"),
+      '"@/lib/bridge"',
+      `"${path.resolve(uiSrcDir, "lib/bridge.ts")}"`,
     );
   const hooks = registerHooks({
     load(url, context, nextLoad) {
@@ -3147,8 +3159,8 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
   const uiSrcDir = path.resolve(__dir, "../..");
   const scopedSource = (modUrl: string) =>
     fs.readFileSync(fileURLToPath(modUrl), "utf8").replaceAll(
-      "@/lib/bridge",
-      path.resolve(uiSrcDir, "lib/bridge.ts"),
+      '"@/lib/bridge"',
+      `"${path.resolve(uiSrcDir, "lib/bridge.ts")}"`,
     );
   const hooks = registerHooks({
     load(url, context, nextLoad) {
@@ -3165,11 +3177,11 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
   const { DesktopWorkbench } = await import("./DesktopWorkbench");
   hooks.deregister();
 
-  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
-  const nisarSource: SourceDescriptor = {
-    resource_id: nisarResourceId,
-    group_id: "nisar",
-    display_name_zh: "NISAR L-Band",
+  const operaResourceId = "science.opera.disp-s1.v1";
+  const operaSource: SourceDescriptor = {
+    resource_id: operaResourceId,
+    group_id: "opera",
+    display_name_zh: "OPERA DISP-S1",
     family: "sar",
     search_mode: "sar",
     filter_schema_id: null,
@@ -3205,7 +3217,7 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
       }) as never,
       unified: {
         ...base.application.unified,
-        listSources: async () => [nisarSource],
+        listSources: async () => [operaSource],
         sourceViews: async () => [],
         batchPage: async () => ({
           batch_id: "b-0",
@@ -3222,19 +3234,19 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
         const isDownload =
           String(req.tool_name || "") === "download" ||
           String(req.keyword || "").includes("|download");
-        if (ds === "nisar_products" && !isDownload) {
+        if (ds === "opera_disp_s1" && !isDownload) {
           return {
             ok: true,
-            dataset: "nisar_products",
+            dataset: "opera_disp_s1",
             count: 1,
             items: [
               {
-                id: "NISAR_L2_PR_EMPTY_ID_001",
-                title: "NISAR_L2_PR_EMPTY_ID_001",
+                id: "OPERA_L3_DISP-S1_V1_001",
+                title: "OPERA_L3_DISP-S1_V1_001",
                 datetime: "2026-06-15T00:00:00Z",
-                product_level: "GCOV",
-                product_type: "NISAR_GCOV",
-                href: "https://datapool.asf.alaska.edu/GCOV/NISAR_L2_PR_EMPTY_ID_001.h5",
+                product_level: "DISP-S1",
+                product_type: "DISP-S1",
+                href: "https://datapool.asf.alaska.edu/OPERA/OPERA_L3_DISP-S1_V1_001.tif",
                 size_bytes: 1024,
                 bbox: [117.1, 31.7, 117.3, 31.9],
               },
@@ -3245,8 +3257,8 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
           return {
             ok: true,
             dataset: req.dataset,
-            target_item_id: req.osm_tag || "NISAR_L2_PR_EMPTY_ID_001",
-            downloaded_file: "/opt/eostage_test/nisar_out/NISAR_L2_PR_EMPTY_ID_001.h5",
+            target_item_id: req.osm_tag || "OPERA_L3_DISP-S1_V1_001",
+            downloaded_file: "/opt/eostage_test/nisar_out/OPERA_L3_DISP-S1_V1_001.tif",
             downloaded_bytes: 1024,
             task_recorded: true,
             task_id: "   ",
@@ -3266,7 +3278,6 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
     setCurrentLocale("zh-CN");
     updateWorkbenchToolOptions({
       openGeodataOutputDir: "/opt/eostage_test/nisar_out",
-      nisarProductLevel: "GCOV",
     });
     window.location.hash = "#/workbench";
     const view = render(
@@ -3278,12 +3289,12 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
     const sourceSelect = await waitFor(() => {
       const el = view
         .getByTestId("manual-workbench")
-        .querySelector(`select:has(option[value="${nisarResourceId}"])`);
-      assert.ok(el, "NISAR source select must mount");
+        .querySelector(`select:has(option[value="${operaResourceId}"])`);
+      assert.ok(el, "OPERA source select must mount");
       return el as HTMLSelectElement;
     });
     await act(async () => {
-      fireEvent.change(sourceSelect, { target: { value: nisarResourceId } });
+      fireEvent.change(sourceSelect, { target: { value: operaResourceId } });
     });
 
     await waitFor(() => {
@@ -3303,9 +3314,9 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
 
     const rowDlBtn = await waitFor(() => {
       const btn = view.container.querySelector(
-        '[data-scene-id="NISAR_L2_PR_EMPTY_ID_001"] button[aria-label="下载"]',
+        '[data-scene-id="OPERA_L3_DISP-S1_V1_001"] button[aria-label="下载"]',
       );
-      assert.ok(btn, "NISAR row download button must mount");
+      assert.ok(btn, "OPERA row download button must mount");
       return btn as HTMLButtonElement;
     });
     await act(async () => {
@@ -3333,7 +3344,7 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
     });
     const completedBadge = view
       .getByTestId("manual-workbench")
-      .querySelector('[data-scene-id="NISAR_L2_PR_EMPTY_ID_001"] .workbench-row-status--completed');
+      .querySelector('[data-scene-id="OPERA_L3_DISP-S1_V1_001"] .workbench-row-status--completed');
     assert.ok(
       completedBadge === null,
       "empty task_id must NOT promote row into recorded completed state",
@@ -3845,7 +3856,7 @@ test("R8 UI: XYZ PMTiles suppresses stale post-await attach and notices after so
   }
 });
 
-test("R9 Major-6: late unrecorded frozen geodata download resolving after source switch must NOT overwrite taskOutcomeNotice", async () => {
+test("R9 Major-6: late NISAR Store task failure after source switch must NOT overwrite taskOutcomeNotice", async () => {
   const fs = await import("node:fs");
   const { fileURLToPath } = await import("node:url");
   const { registerHooks } = await import("node:module");
@@ -3874,7 +3885,7 @@ test("R9 Major-6: late unrecorded frozen geodata download resolving after source
     coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
   };
 
-  let resolveLateDownload: ((v: any) => void) | null = null;
+  let settleLateTask: ((value: unknown, error?: unknown) => void) | null = null;
   const base = createWorkbenchTestDesktopShellBridge();
   registerTestDesktopShellBridge({
     ...base,
@@ -3940,32 +3951,34 @@ test("R9 Major-6: late unrecorded frozen geodata download resolving after source
           rows: [],
         }),
       },
+      createAsfFullSceneTask: async () => await new Promise((resolve, reject) => {
+        settleLateTask = (value, error) => error ? reject(error) : resolve(value);
+      }),
       openGeodataQuery: async (req: Record<string, unknown>) => {
         const isDownload =
           String(req.tool_name || "") === "download" ||
           String(req.keyword || "").includes("|download");
-        if (!isDownload) {
-          return {
-            ok: true,
-            dataset: req.dataset,
-            count: 1,
-            items: [
-              {
-                id: "NISAR_L2_R9_001",
-                title: "NISAR_L2_R9_001",
-                datetime: "2026-06-15T00:00:00Z",
-                product_level: "GCOV",
-                product_type: "NISAR_GCOV",
-                href: "https://datapool.asf.alaska.edu/GCOV/NISAR_L2_R9_001.h5",
-                size_bytes: 1024,
-                bbox: [117.1, 31.7, 117.3, 31.9],
-              },
-            ],
-          };
-        }
-        return await new Promise((resolve) => {
-          resolveLateDownload = resolve;
-        });
+        if (isDownload) throw new Error("NISAR must not use synchronous geodata transfer");
+        return {
+          ok: true,
+          dataset: req.dataset,
+          count: 1,
+          items: [
+            {
+              id: "NISAR_L2_R9_001",
+              title: "NISAR_L2_R9_001",
+              datetime: "2026-06-15T00:00:00Z",
+              product_level: "GCOV",
+              product_type: "NISAR_GCOV",
+              release_tier: "validated",
+              short_name: "NISAR_L2_GCOV_V1",
+              collection_concept_id: "C3622241360-ASF",
+              href: "https://datapool.asf.alaska.edu/GCOV/NISAR_L2_R9_001.h5",
+              size_bytes: 1024,
+              bbox: [117.1, 31.7, 117.3, 31.9],
+            },
+          ],
+        };
       },
     } as typeof base.application,
   });
@@ -4037,32 +4050,23 @@ test("R9 Major-6: late unrecorded frozen geodata download resolving after source
       fireEvent.click(confirmBtn);
     });
     await waitFor(() => {
-      assert.ok(resolveLateDownload !== null, "NISAR frozen download must be in-flight");
+      assert.ok(settleLateTask !== null, "NISAR Store task creation must be in-flight");
     });
 
-    // Switch source to Sentinel-1 BEFORE late unrecorded NISAR response settles
+    // Switch source to Sentinel-1 BEFORE the late NISAR task failure settles
     await act(async () => {
       fireEvent.change(sourceSelect, { target: { value: s1ResourceId } });
     });
     await act(async () => {
-      resolveLateDownload?.({
-        ok: true,
-        dataset: "nisar",
-        target_item_id: "NISAR_L2_R9_001",
-        downloaded_file: "/opt/eostage_test/nisar_out/LATE_UNRECORDED.h5",
-        downloaded_bytes: 1024,
-        task_recorded: false,
-        task_record_error: "late db write failed",
-        items: [],
-      });
+      settleLateTask?.(null, new Error("LATE_NISAR_TASK_FAILURE"));
       await new Promise((r) => setTimeout(r, 30));
     });
 
     const workbenchText = view.getByTestId("manual-workbench").textContent || "";
     assert.equal(
-      workbenchText.includes("LATE_UNRECORDED.h5"),
+      workbenchText.includes("LATE_NISAR_TASK_FAILURE"),
       false,
-      `late unrecorded download after source switch must NOT leak taskOutcomeNotice into Sentinel-1 view: ${workbenchText}`,
+      `late NISAR task failure after source switch must NOT leak taskOutcomeNotice into Sentinel-1 view: ${workbenchText}`,
     );
   } finally {
     if (origScrollIntoView === undefined) {
