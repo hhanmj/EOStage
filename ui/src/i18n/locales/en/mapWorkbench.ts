@@ -189,6 +189,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     selectGroup: "Select group",
     unselectGroup: "Deselect group",
     frameGroupCount: "{count} in frame",
+    unconfirmedStack: "Unconfirmed same-frame",
+
     checkedNone: "0 selected",
     checkedKnown: "{checked} selected ({size})",
     checkedPartialUnknown: "{checked} selected ({size}, {unknown} with unknown size)",

@@ -21056,6 +21056,15 @@ fn map_sar_product(product: SarProduct) -> Result<SnapshotItem, ApplicationServi
         metadata.insert("assets".to_owned(), assets);
     }
     if let Some((burst, native_metadata)) = frozen_burst_metadata {
+        // Burst 原生标识同时投影到顶层元数据，供同幅归组等消费方直接读取
+        // （`SarBurstSelection` 嵌套结构不作为唯一真源）。
+        for (key, source_key) in [("full_burst_id", "full_burst_id"), ("burst_id", "burst_id")] {
+            if let Some(value) = burst.get(source_key).and_then(Value::as_str) {
+                if !value.is_empty() {
+                    metadata.insert(key.to_owned(), Value::String(value.to_owned()));
+                }
+            }
+        }
         metadata.insert("burst".to_owned(), burst);
         metadata.insert("native_metadata".to_owned(), native_metadata);
     }
@@ -21860,6 +21869,9 @@ mod tests {
 
         assert_eq!(frozen.metadata["burst"], expected_burst);
         assert_eq!(frozen.metadata["burst"]["full_burst_id"], "141_301495_IW3");
+        // 同幅归组消费方可直接读取的顶层 Burst 标识投影
+        assert_eq!(frozen.metadata["full_burst_id"], "141_301495_IW3");
+        assert_eq!(frozen.metadata["native_metadata"]["burst"]["full_id"], "141_301495_IW3");
         assert_eq!(frozen.metadata["burst"]["relative_burst_id"], 301_495);
         assert_eq!(frozen.metadata["burst"]["absolute_burst_id"], 5_714_273);
         assert_eq!(frozen.metadata["burst"]["subswath"], "IW3");

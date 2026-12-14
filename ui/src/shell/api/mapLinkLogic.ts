@@ -1,6 +1,7 @@
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
 import { sceneProductKey } from "../../lib/sarProduct.ts";
 import { RESULT_PAGE_SIZE } from "./batchDeliveryLogic.ts";
+import { t } from "../../i18n/index.ts";
 
 /**
  * 获取场景在地图内部使用的身份标识（与 WorkbenchMap 保持完全一致）。
@@ -56,6 +57,141 @@ function recordObject(val: unknown): Record<string, unknown> | null {
   return val && typeof val === "object" && !Array.isArray(val)
     ? (val as Record<string, unknown>)
     : null;
+}
+
+/** Canonical ASF / OPERA burst id, e.g. `157_335412_IW2` / `T040-084321-IW1`. */
+const BURST_ID_TEXT_PATTERN = /^(?:T)?(\d{3})[_-](\d{6})[_-](IW|EW|SM|WV)(\d)$/i;
+/** OPERA burst id without its 3-digit track prefix (ASF burst scene ids). */
+const BURST_ID_WITHOUT_TRACK_PATTERN = /^(\d{6})[_-](IW|EW|SM|WV)(\d)$/i;
+/** OPERA Frame id segment inside granule ids such as `OPERA_L3_DISP-S1_IW_F11116_VV_...`. */
+const OPERA_FRAME_SEGMENT_PATTERN = /^F(\d{4,5})$/;
+
+function isOperaContext(row: StackableRowInput, meta: Record<string, unknown> | null): boolean {
+  const hints = [row.dataset, row.platform, row.scene_id, row.file_name, row.product_id, row.product_name]
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    .join(" ")
+    .toUpperCase();
+  const metaText = strField(meta, ["dataset", "resource_id", "collection_short_name"]) ?? "";
+  return hints.includes("OPERA") || metaText.toUpperCase().includes("OPERA");
+}
+
+/** Normalize a provider burst id to the canonical `TRACK_BURST_BEAM` text form. */
+function canonicalBurstText(raw: string, trackHint: string | null | undefined): string | null {
+  const value = raw.trim().replace(/[-\s]+/g, "_").toUpperCase();
+  const full = BURST_ID_TEXT_PATTERN.exec(value);
+  if (full) {
+    const prefix = value.startsWith("T") ? "T" : "";
+    return `${prefix}${full[1]}_${full[2]}_${full[3]}${full[4]}`;
+  }
+  const partial = BURST_ID_WITHOUT_TRACK_PATTERN.exec(value);
+  if (partial) {
+    const track = (trackHint ?? "").trim();
+    const trackDigits = /^\d{1,3}$/.test(track) ? track.padStart(3, "0") : null;
+    return trackDigits ? `${trackDigits}_${partial[1]}_${partial[2]}${partial[3]}` : null;
+  }
+  return null;
+}
+
+/** 从 scene_id / file_name 中解析 OPERA Frame 号（按 `_` / `-` 分段找 `Fxxxxx`）。 */
+function parseOperaFrameFromName(upper: string): string | null {
+  for (const segment of upper.split(/[_-]/)) {
+    const frame = OPERA_FRAME_SEGMENT_PATTERN.exec(segment);
+    if (frame) return frame[1];
+  }
+  return null;
+}
+
+/**
+ * 解析原生同幅空间单元（Frame 或 Burst）：
+ * - 顶层行字段、`native_metadata`、`properties` 中的权威字段优先；
+ * - Burst 产品的嵌套 `burst` 对象（`burst.full_id` 等）与 OPERA `OPERA_BURST_ID` 属性；
+ * - 仍无权威字段时，从 scene_id / file_name / product_id 解析
+ *   ASF `Txxx_xxxxxx_IWx` / `xxx_xxxxxx_IWx` 与 OPERA `Txxx-xxxxxx-IWx`、`Fxxxxx` 标识，
+ *   绝不凭空编造缺失的图幅号。
+ */
+function extractSarSpatialUnit(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): { kind: "F" | "B"; value: string } | null {
+  if (typeof row.frame === "number" && Number.isFinite(row.frame)) {
+    return { kind: "F", value: String(Math.trunc(row.frame)) };
+  }
+  const trackHint =
+    (typeof row.relative_orbit === "number" && Number.isFinite(row.relative_orbit)
+      ? String(Math.trunc(row.relative_orbit))
+      : null) ??
+    (typeof row.path === "number" && Number.isFinite(row.path) ? String(Math.trunc(row.path)) : null) ??
+    strField(meta, ["relative_orbit", "track", "trackNumber"]);
+
+  const rawAsfFrame =
+    (row.asf_frame !== undefined && row.asf_frame !== null ? String(row.asf_frame).trim() : "") ||
+    strField(meta, ["asf_frame", "frame_number", "frameNumber", "frame", "frame_id"]) ||
+    strField(props, ["asf_frame", "frame_number", "frameNumber", "frame", "Frame", "frame_id"]);
+  if (rawAsfFrame) {
+    const operaBurst = canonicalBurstText(rawAsfFrame, trackHint);
+    if (operaBurst) return { kind: "B", value: operaBurst };
+    // Frame 标识统一为纯数字（`F` 前缀由分组标题渲染），如 OPERA `F11116` -> `11116`。
+    const frameDigits = /^F?(\d{1,5})$/i.exec(rawAsfFrame.trim());
+    return { kind: "F", value: frameDigits ? frameDigits[1] : rawAsfFrame };
+  }
+
+  const nestedBurst = (obj: unknown): string | null => {
+    const record = recordObject(obj);
+    if (!record) return null;
+    return (
+      strField(record, ["full_id", "full_burst_id", "fullBurstID", "burst_id", "burstId", "id"]) ??
+      null
+    );
+  };
+  const metaBurst = recordObject(meta?.burst);
+  const propsBurst = recordObject(props?.burst);
+  const nestedBurstId =
+    nestedBurst(recordObject(meta?.native_metadata)?.burst) ??
+    nestedBurst(metaBurst) ??
+    nestedBurst(propsBurst);
+
+  const rawBurst =
+    (typeof row.full_burst_id === "string" && row.full_burst_id.trim()) ||
+    (typeof row.burst_id === "string" && row.burst_id.trim()) ||
+    nestedBurstId ||
+    strField(meta, ["full_burst_id", "fullBurstID", "OPERA_BURST_ID", "opera_burst_id", "burst_id", "burstId"]) ||
+    strField(props, ["full_burst_id", "fullBurstID", "OPERA_BURST_ID", "opera_burst_id", "burst_id", "burstId"]);
+  if (rawBurst) {
+    const canonical = canonicalBurstText(rawBurst, trackHint);
+    if (canonical) return { kind: "B", value: canonical };
+    return { kind: "B", value: rawBurst.trim().replace(/[-\s]+/g, "_").toUpperCase() };
+  }
+
+  const nameHints = [row.scene_id, row.file_name, row.product_id, row.product_name].filter(
+    (s): s is string => typeof s === "string" && s.trim().length > 0,
+  );
+  const joinedNames = nameHints.join(" ").toUpperCase();
+  const opera = isOperaContext(row, meta);
+  const burstProduct = /BURST/i.test(`${row.dataset ?? ""} ${joinedNames}`);
+  if (opera || burstProduct) {
+    for (const name of nameHints) {
+      const upper = name.trim().toUpperCase().replace(/[-\s]+/g, "_");
+      const burstName = /(?:T)?(\d{3})[_-](\d{6})[_-](IW|EW|SM|WV)(\d)/i.exec(upper);
+      if (burstName) {
+        return { kind: "B", value: burstName[0].replace(/[-\s]+/g, "_") };
+      }
+      if (burstProduct && trackHint) {
+        const partial = /(\d{6})[_-](IW|EW|SM|WV)(\d)/i.exec(upper);
+        if (partial) {
+          return {
+            kind: "B",
+            value: `${trackHint.trim().padStart(3, "0")}_${partial[1]}_${partial[2]}${partial[3]}`,
+          };
+        }
+      }
+      if (opera) {
+        const frame = parseOperaFrameFromName(upper);
+        if (frame) return { kind: "F", value: frame };
+      }
+    }
+  }
+  return null;
 }
 
 function extractMgrsTile(row: StackableRowInput, meta: Record<string, unknown> | null): string | null {
@@ -174,33 +310,6 @@ function normalizeSarMissionFamily(
   return raw || null;
 }
 
-function extractSarSpatialUnit(
-  row: StackableRowInput,
-  meta: Record<string, unknown> | null,
-  props: Record<string, unknown> | null,
-): { kind: "F" | "B"; value: string } | null {
-  if (typeof row.frame === "number" && Number.isFinite(row.frame)) {
-    return { kind: "F", value: String(Math.trunc(row.frame)) };
-  }
-  const rawAsfFrame =
-    (row.asf_frame !== undefined && row.asf_frame !== null ? String(row.asf_frame).trim() : "") ||
-    strField(meta, ["asf_frame", "frame_number", "frameNumber", "frame"]) ||
-    strField(props, ["asf_frame", "frame_number", "frameNumber", "frame", "Frame"]);
-  if (rawAsfFrame) {
-    return { kind: "F", value: rawAsfFrame };
-  }
-
-  const rawBurst =
-    (typeof row.full_burst_id === "string" && row.full_burst_id.trim()) ||
-    (typeof row.burst_id === "string" && row.burst_id.trim()) ||
-    strField(meta, ["full_burst_id", "fullBurstID", "burst_id", "burstId"]) ||
-    strField(props, ["full_burst_id", "fullBurstID", "burst_id", "burstId"]);
-  if (rawBurst) {
-    return { kind: "B", value: rawBurst };
-  }
-  return null;
-}
-
 function extractSarGeometrySuffix(
   row: StackableRowInput,
   meta: Record<string, unknown> | null,
@@ -288,8 +397,9 @@ export function describeSceneStack(row: StackableRowInput): {
           shortTag: `P${orbit}/F${unit.value}`,
         };
       }
+      // Burst：标题直接展示可读 Burst ID（如 `157_335412_IW2`、`T040_084321_IW1`），不叠 `B` 前缀。
       return {
-        groupLabel: `${compactPrefix} · B${unit.value}${coverageTag}`,
+        groupLabel: `${compactPrefix} · ${unit.value}${coverageTag}`,
         shortTag: `P${orbit}/${unit.value}`,
       };
     }
@@ -298,12 +408,26 @@ export function describeSceneStack(row: StackableRowInput): {
     if (opticalFallback) return opticalFallback;
 
     return {
-      groupLabel: `${compactPrefix} · 未确认同幅`,
+      groupLabel: `${compactPrefix} · ${unconfirmedStackLabel()}`,
       shortTag: "",
     };
   }
 
-  return describeOpticalStack(row, meta) ?? { groupLabel: "未确认同幅", shortTag: "" };
+  return describeOpticalStack(row, meta) ?? { groupLabel: unconfirmedStackLabel(), shortTag: "" };
+}
+
+/** 同幅未确认标记文案（zh-CN / en / ja 单一真源）。 */
+export function unconfirmedStackLabel(): string {
+  return t("mapWorkbench.results.unconfirmedStack");
+}
+
+/** 分组标题是否已自带「未确认同幅」标记（用于避免徽章与标题重复渲染）。 */
+export function isUnconfirmedStackLabel(label: string | null | undefined): boolean {
+  if (!label) return false;
+  return (
+    label === unconfirmedStackLabel() ||
+    label.endsWith(` · ${unconfirmedStackLabel()}`)
+  );
 }
 
 function describeOpticalStack(

@@ -1585,6 +1585,56 @@ test("Issue #2 stack grouping renders icon-only expand/collapse-all button in qu
   singleGroupView.unmount();
 });
 
+test("unconfirmed same-frame groups render the unconfirmed indicator exactly once (never duplicated)", async () => {
+  const unconfirmedScenes: ManualWorkbenchProps["scenes"] = [
+    {
+      scene_id: "s1-unconfirmed-a",
+      file_name: "S1A_IW_SLC_UNC_A.zip",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2024-04-08T10:01:32Z",
+      absolute_orbit: null,
+      relative_orbit: 84,
+      path: 84,
+      frame: null,
+      orbit_direction: "ascending",
+      file_size_remote: 1024,
+      has_url: true,
+    },
+    {
+      scene_id: "s1-unconfirmed-b",
+      file_name: "S1B_IW_SLC_UNC_B.zip",
+      platform: "Sentinel-1B",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2024-03-27T10:01:32Z",
+      absolute_orbit: null,
+      relative_orbit: 84,
+      path: 84,
+      frame: null,
+      orbit_direction: "ascending",
+      file_size_remote: 1024,
+      has_url: true,
+    },
+  ];
+
+  const view = render(<Harness scenes={unconfirmedScenes} resultTotalCount={2} />);
+  fireEvent.click(view.getByTestId("toggle-sar-stack-grouping"));
+
+  const headers = view.container.querySelectorAll('[data-testid^="sar-stack-group-"]');
+  assert.equal(headers.length, 2, "each unconfirmed scene stays in its own group");
+  for (const header of headers) {
+    const text = header.textContent ?? "";
+    const occurrences = text.split("未确认同幅").length - 1;
+    assert.equal(occurrences, 1, "group header must show 未确认同幅 exactly once, never twice");
+    assert.ok(text.includes("ASC"), "header keeps the honest orbit prefix");
+  }
+  view.unmount();
+});
+
 test("splitter drag cleans up body cursor, userSelect, and listeners on blur, lostpointercapture, pointercancel, and unmount", async () => {
   const view = render(<Harness />);
   const splitter = view.getByRole("separator", { name: "调整检索与地图宽度" });
