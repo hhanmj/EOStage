@@ -137,6 +137,7 @@ export const agent = {
   confirm: {
     aria: "确认卡",
     title: "确认加入下载队列",
+    pending: "待确认",
     autoExecuted: "已自动执行",
     approved: "已批准",
     rejected: "已拒绝",
@@ -446,6 +447,8 @@ export const agent = {
     collapseRailAria: "收起执行过程",
     locateOnMap: "定位地图",
     viewOnMap: "在地图查看",
+    localControlledScope: "本机受控执行",
+    failedCount: "{count} 项失败",
   },
   exportedFile: {
     title: "导出文件",
@@ -570,6 +573,7 @@ export const agent = {
     rejected: "已拒绝",
     expired: "已失效",
     failure: "失败",
+    unknown: "状态未知",
   },
   gee: {
     timelineTick: "GEE 云端计算",
