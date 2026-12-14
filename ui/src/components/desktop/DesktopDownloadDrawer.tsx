@@ -155,6 +155,7 @@ export interface DesktopPendingDownloadPreparation {
   outputRoot: string;
   status: "preparing" | "failed";
   error?: string | null;
+  onRetry?: () => void | Promise<void>;
   actionAccountId?: AccountId | null;
   actionLabel?: string | null;
 }
@@ -1097,13 +1098,25 @@ export function DesktopDownloadDrawer({
                               {t("mapWorkbench.desktop.creatingTaskGeneric")}
                             </span>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() => onDismissPreparation?.(prep.id)}
-                              className="rounded-sp-sm px-2 py-1 text-[13px] text-sp-text-muted hover:bg-sp-hover hover:text-sp-text"
-                            >
-                              {t("mapWorkbench.results.close")}
-                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {prep.onRetry && (
+                                <button
+                                  type="button"
+                                  data-testid="prep-retry-btn"
+                                  onClick={() => void prep.onRetry?.()}
+                                  className="rounded-sp-sm px-2 py-1 text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover"
+                                >
+                                  {t("downloads.task.retry")}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onDismissPreparation?.(prep.id)}
+                                className="rounded-sp-sm px-2 py-1 text-[13px] text-sp-text-muted hover:bg-sp-hover hover:text-sp-text"
+                              >
+                                {t("mapWorkbench.results.close")}
+                              </button>
+                            </div>
                           )}
                         </div>
                         <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted">

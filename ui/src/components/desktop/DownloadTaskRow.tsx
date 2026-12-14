@@ -33,6 +33,7 @@ import {
   isGacosWebformTask,
   isTaskFallbackEligible,
   isTaskHistoryRow,
+  isTaskInQueue,
   taskOutputDir,
 } from "../../shell/api/taskLogic.ts";
 import {
@@ -953,7 +954,7 @@ export function DownloadTaskRow({
             <StatusBadge status={task.status} category={task.category} />
           )}
 
-          {!compact && !isGacosWebform && !isHistoryRow && onTogglePriority && (
+          {!compact && isTaskInQueue(task.status) && !isHistoryRow && onTogglePriority && (
               <button
                 type="button"
                 onClick={() => void runAction(onTogglePriority)}

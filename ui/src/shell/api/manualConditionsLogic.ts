@@ -513,28 +513,6 @@ export function sarSourceOptions(
     }));
 }
 
-/**
- * 缓存结果摘要
- */
-export function lastSearchSummary(
-  searchedAt?: string | null,
-  itemCount?: number | null,
-  _now: Date = new Date()
-): string {
-  if (!searchedAt || typeof searchedAt !== "string" || !searchedAt.trim()) {
-    return "";
-  }
-  const d = new Date(searchedAt);
-  if (isNaN(d.getTime())) {
-    return "";
-  }
-
-  if (typeof itemCount === "number" && Number.isFinite(itemCount)) {
-    return t("mapWorkbench.helpers.lastSearchWithCount", { items: itemCount });
-  }
-  return t("mapWorkbench.helpers.lastSearch");
-}
-
 function formatToolResultError(
   result: Record<string, unknown> | null | undefined,
   fallback: string,

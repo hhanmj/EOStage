@@ -465,6 +465,16 @@ test("W5-3b (h) 错误码映射与 createTaskErrorText", async (t) => {
     assert.strictEqual(createTaskErrorText("other"), "任务创建失败");
   });
 
+  await t.test("createTaskErrorText preserves a sanitized backend reason for unknown typed codes", () => {
+    assert.strictEqual(
+      createTaskErrorText({
+        code: "NISAR_DOWNLOAD_LINK_EXPIRED",
+        message_zh: "NISAR 下载链接已过期，请重新检索后重试",
+      }),
+      "NISAR 下载链接已过期，请重新检索后重试"
+    );
+  });
+
   await t.test("createTaskOutcomeNotice: 任务创建失败呈现 danger 通知，沿用未完成任务呈现 neutral 通知，正常新建返回 null", () => {
     // 1. STORAGE_ROOT_NOT_WRITABLE 带路径
     const errWithPath = {

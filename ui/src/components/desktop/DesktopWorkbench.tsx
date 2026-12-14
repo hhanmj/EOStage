@@ -7446,6 +7446,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideResourceId,
     opticalDelivery,
     reacquireRequested,
+    preparationId,
   }: {
     batchId: string;
     revision: number;
@@ -7465,6 +7466,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideResourceId?: string | null;
     opticalDelivery?: OpticalConfirmationDelivery;
     reacquireRequested?: boolean;
+    preparationId?: string;
   }) => {
     const generation = sourceSwitchGenerationRef.current;
     const originAgentSessionId =
@@ -7529,9 +7531,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       && isMpcSentinel2Resource
       && !hasExplicitEarthSearchProvider;
     const prepId =
-      itemId && !useOpticalBandDelivery && !useMpcSafeArchive
+      preparationId ?? (itemId && !useOpticalBandDelivery && !useMpcSafeArchive
         ? null
-        : `prep-batch-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        : `prep-batch-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
     const prepCount = scope === "all_matching" ? (admissibleCount ?? 1) : (itemIds.length || 1);
     if (itemId) {
       setCreatingItemIds((prev) => withCreatePending(prev, itemId));
@@ -7540,16 +7542,40 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setBatchCreating(true);
     }
     if (prepId) {
-      setPendingDownloadPreparations((prev) => [
-        {
+      const retryRequest = {
+        batchId,
+        revision,
+        itemIds,
+        outputRoot,
+        concurrency,
+        layout,
+        includePreciseOrbit,
+        includeDem,
+        demConvertToWgs84Ellipsoid,
+        demExportSarscape,
+        includeGacos,
+        scope,
+        excludedItemIds,
+        selectionDigest,
+        admissibleCount,
+        overrideResourceId: currentResourceId,
+        opticalDelivery,
+        reacquireRequested,
+        preparationId: prepId,
+      };
+      setPendingDownloadPreparations((prev) => {
+        const preparation: DesktopPendingDownloadPreparation = {
           id: prepId,
           title: humanPreparationTitle(currentResourceId),
           count: prepCount,
           outputRoot,
           status: "preparing",
-        },
-        ...prev,
-      ]);
+          onRetry: () => executeDownloadTask(retryRequest),
+        };
+        return preparationId
+          ? prev.map((item) => item.id === prepId ? preparation : item)
+          : [preparation, ...prev];
+      });
     }
     let stopOpticalObserver: (() => void) | null = null;
     try {
@@ -13547,99 +13573,106 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const frozenResourceId =
                 frozenGeoSnapshot?.resourceId ||
                 (typeof frozen?.resource_id === "string" ? frozen.resource_id : activeResourceIdRef.current);
-              setPendingDownloadPreparations((prev) => [
-                {
-                  id: prepId,
-                  title: humanPreparationTitle(
-                    frozenGeoSnapshot?.resourceId || activeResourceIdRef.current,
-                  ),
-                  count: targetIds.length,
-                  outputRoot: cleanOut,
-                  status: "preparing",
-                },
-                ...prev,
-              ]);
-              setDownloadDrawerOpen(true);
-              setDownloadBusy(true);
-              try {
-                const succeededIds: string[] = [];
-                const failedIds: string[] = [];
-                const failureReasons: string[] = [];
-                for (const id of targetIds) {
-                  if (!frozenGeoSnapshot && batchSourceGen !== sourceSwitchGenerationRef.current) break;
-                  lastTriggerErrorRef.current = null;
-                  const itemOk = await handleTriggerSearch({
-                    forceDownload: true,
-                    targetItemId: id,
-                    overrideOutputDir: cleanOut,
-                    frozenGeodataSnapshot: frozenGeoSnapshot,
-                  });
-                  if (itemOk) {
-                    succeededIds.push(id);
-                  } else {
-                    failedIds.push(id);
-                    const concreteErr = (lastTriggerErrorRef.current as string | null)?.trim();
-                    if (concreteErr && !failureReasons.includes(concreteErr)) {
-                      failureReasons.push(concreteErr);
+              const runGeodataPreparation = async () => {
+                setPendingDownloadPreparations((prev) => {
+                  const preparation: DesktopPendingDownloadPreparation = {
+                    id: prepId,
+                    title: humanPreparationTitle(
+                      frozenGeoSnapshot?.resourceId || activeResourceIdRef.current,
+                    ),
+                    count: targetIds.length,
+                    outputRoot: cleanOut,
+                    status: "preparing",
+                    error: undefined,
+                    onRetry: () => runGeodataPreparation(),
+                  };
+                  return prev.some((item) => item.id === prepId)
+                    ? prev.map((item) => item.id === prepId ? preparation : item)
+                    : [preparation, ...prev];
+                });
+                setDownloadDrawerOpen(true);
+                setDownloadBusy(true);
+                try {
+                  const succeededIds: string[] = [];
+                  const failedIds: string[] = [];
+                  const failureReasons: string[] = [];
+                  for (const id of targetIds) {
+                    if (!frozenGeoSnapshot && batchSourceGen !== sourceSwitchGenerationRef.current) break;
+                    lastTriggerErrorRef.current = null;
+                    const itemOk = await handleTriggerSearch({
+                      forceDownload: true,
+                      targetItemId: id,
+                      overrideOutputDir: cleanOut,
+                      frozenGeodataSnapshot: frozenGeoSnapshot,
+                    });
+                    if (itemOk) {
+                      succeededIds.push(id);
+                    } else {
+                      failedIds.push(id);
+                      const concreteErr = (lastTriggerErrorRef.current as string | null)?.trim();
+                      if (concreteErr && !failureReasons.includes(concreteErr)) {
+                        failureReasons.push(concreteErr);
+                      }
                     }
                   }
-                }
-                await taskOverviewSource.refreshNow().catch(() => {});
-                if (
-                  searchRunTokenRef.current === confirmSearchToken &&
-                  batchSourceGen === sourceSwitchGenerationRef.current &&
-                  confirmModeGen === modeSwitchGenerationRef.current &&
-                  succeededIds.length > 0
-                ) {
-                  setCheckedSceneIds((prev) => {
-                    const next = new Set(prev);
-                    for (const id of succeededIds) next.delete(id);
-                    return next;
-                  });
-                }
-                if (failedIds.length > 0) {
-                  const errMsg =
-                    failureReasons.length > 0
-                      ? failureReasons.join("；")
-                      : translate("mapWorkbench.desktop.actionFailed");
-                  const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
+                  await taskOverviewSource.refreshNow().catch(() => {});
+                  if (
+                    searchRunTokenRef.current === confirmSearchToken &&
+                    batchSourceGen === sourceSwitchGenerationRef.current &&
+                    confirmModeGen === modeSwitchGenerationRef.current &&
+                    succeededIds.length > 0
+                  ) {
+                    setCheckedSceneIds((prev) => {
+                      const next = new Set(prev);
+                      for (const id of succeededIds) next.delete(id);
+                      return next;
+                    });
+                  }
+                  if (failedIds.length > 0) {
+                    const errMsg =
+                      failureReasons.length > 0
+                        ? failureReasons.join("；")
+                        : translate("mapWorkbench.desktop.actionFailed");
+                    const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
+                    setPendingDownloadPreparations((prev) =>
+                      prev.map((item) =>
+                        item.id === prepId
+                          ? {
+                              ...item,
+                              status: "failed",
+                              error: errMsg,
+                              ...(accountAction.actionAccountId ? { actionAccountId: accountAction.actionAccountId } : {}),
+                              ...(accountAction.actionLabel ? { actionLabel: accountAction.actionLabel } : {}),
+                            }
+                          : item,
+                      ),
+                    );
+                  } else {
+                    setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                  }
+                } catch (cause) {
+                  const message = cause instanceof Error && cause.message.trim()
+                    ? cause.message
+                    : translate("mapWorkbench.desktop.actionFailed");
+                  const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
                   setPendingDownloadPreparations((prev) =>
                     prev.map((item) =>
                       item.id === prepId
                         ? {
                             ...item,
                             status: "failed",
-                            error: errMsg,
+                            error: message,
                             ...(accountAction.actionAccountId ? { actionAccountId: accountAction.actionAccountId } : {}),
                             ...(accountAction.actionLabel ? { actionLabel: accountAction.actionLabel } : {}),
                           }
                         : item,
                     ),
                   );
-                } else {
-                  setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
+                } finally {
+                  setDownloadBusy(false);
                 }
-              } catch (cause) {
-                const message = cause instanceof Error && cause.message.trim()
-                  ? cause.message
-                  : translate("mapWorkbench.desktop.actionFailed");
-                const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
-                setPendingDownloadPreparations((prev) =>
-                  prev.map((item) =>
-                    item.id === prepId
-                      ? {
-                          ...item,
-                          status: "failed",
-                          error: message,
-                          ...(accountAction.actionAccountId ? { actionAccountId: accountAction.actionAccountId } : {}),
-                          ...(accountAction.actionLabel ? { actionLabel: accountAction.actionLabel } : {}),
-                        }
-                      : item,
-                  ),
-                );
-              } finally {
-                setDownloadBusy(false);
-              }
+              };
+              await runGeodataPreparation();
               return;
             }
             const { itemIds, skipIds } = await resolveDownloadIdsAfterDuplicatePolicy(

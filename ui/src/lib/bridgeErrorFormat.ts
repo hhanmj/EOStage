@@ -177,7 +177,7 @@ export function formatBridgeErrorValue(
   const sourceLocale = getCurrentLocale() === DEFAULT_LOCALE;
   if (error && typeof error === "object") {
     const value = error as Record<string, unknown>;
-    const message = value.error ?? value.message;
+    const message = value.error ?? value.message ?? value.message_zh;
     const code = value.code;
     const codeText = code == null ? "" : String(code);
     const contextValue = typeof value.context === "string" ? value.context.trim() : "";

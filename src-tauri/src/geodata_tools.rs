@@ -8599,6 +8599,53 @@ pub(crate) fn resolve_gee_bearer_token(
 }
 
 pub const MAX_SCIENCE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+// NISAR L-band full scenes are routinely 26–27 GB. Keep the conservative
+// generic science cap for other datasets while allowing the verified NISAR
+// full-scene route to stream large HDF5 products without loading them in memory.
+const MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
+fn science_download_max_bytes(dataset: &str, short_name: &str) -> u64 {
+    let dataset = dataset.trim().to_ascii_lowercase();
+    if matches!(dataset.as_str(), "nisar_products" | "nisar_asf_cmr")
+        || short_name.trim().to_ascii_uppercase().starts_with("NISAR_")
+    {
+        MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES
+    } else {
+        MAX_SCIENCE_DOWNLOAD_BYTES
+    }
+}
+
+#[cfg(test)]
+mod nisar_full_scene_download_tests {
+    use super::{science_download_max_bytes, MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES};
+
+    #[test]
+    fn nisar_full_scene_sizes_are_not_rejected_by_the_generic_science_cap() {
+        for short_name in [
+            "NISAR_L1_RSLC_V1",
+            "NISAR_L1_RSLC_PROVISIONAL_V1",
+            "NISAR_L2_GSLC_V1",
+            "NISAR_L2_GCOV_V1",
+            "NISAR_L3_GUNW_V1",
+        ] {
+            let cap = science_download_max_bytes("nisar_products", short_name);
+            assert!(
+                26_000_000_000_u64 <= cap,
+                "26 GB {short_name} scene exceeded the NISAR cap"
+            );
+            assert!(
+                26_800_000_000_u64 <= cap,
+                "26.8 GB {short_name} scene exceeded the NISAR cap"
+            );
+            assert_eq!(cap, MAX_NISAR_FULL_SCENE_DOWNLOAD_BYTES);
+        }
+        assert_eq!(
+            science_download_max_bytes("opera_disp_s1", "OPERA_L3_DISP-S1_V1"),
+            20 * 1024 * 1024 * 1024
+        );
+    }
+}
+
 const MAX_JSON_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -23620,7 +23667,7 @@ pub fn execute_open_geodata_query_with_progress(
                     let written = stream_http_to_validated_dest(
                         resp,
                         &fpath,
-                        MAX_SCIENCE_DOWNLOAD_BYTES,
+                        science_download_max_bytes(&dataset, short_name),
                         &format!("EARTHDATA_SCIENCE_DOWNLOAD ({short_name}/{item_id})"),
                         |f| {
                             validate_science_artifact_open_file(f, ext)

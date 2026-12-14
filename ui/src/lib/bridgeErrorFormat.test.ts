@@ -414,6 +414,26 @@ test("an over-large DEM range is refused with the real numbers and no automatic 
   );
 });
 
+test("NISAR full-scene download failures preserve the actionable backend reason", () => {
+  const message = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    error: "Tauri application service operation failed",
+    context:
+      "EARTHDATA_SCIENCE_DOWNLOAD (NISAR_L1_RSLC_V1/NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743): PAYLOAD_TOO_LARGE (Content-Length 26800000000 bytes 超过上限 21474836480 bytes)",
+  });
+  assert.match(message, /PAYLOAD_TOO_LARGE/);
+  assert.match(message, /26800000000/);
+  assert.doesNotMatch(message, /Tauri application service operation failed|操作失败，请稍后重试/);
+
+  const authMessage = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    error: "Tauri application service operation failed",
+    context: "EARTHDATA_AUTH_REQUIRED: 下载 NASA NISAR 原始科学影像需先登录 NASA Earthdata 账号",
+  });
+  assert.match(authMessage, /EARTHDATA_AUTH_REQUIRED/);
+  assert.match(authMessage, /NASA Earthdata/);
+});
+
 test("V3_OPEN_GEODATA_QUERY_FAILED surfaces actionable GEE diagnostics while redacting URLs, tokens, and emails", () => {
   const verify403 = formatBridgeError({
     code: "V3_OPEN_GEODATA_QUERY_FAILED",

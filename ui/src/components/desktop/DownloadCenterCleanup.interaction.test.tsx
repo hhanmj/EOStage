@@ -199,34 +199,39 @@ test("DownloadTaskRow hides directory & folder button and shows details button f
   assert.ok(gacosView.getByRole("button", { name: "查看详情" }) !== null);
   cleanup();
 
-  const completedSar = makeParentSarTask();
-  const historyRowView = render(
-    <I18nProvider>
-      <DownloadTaskRow
-        task={completedSar}
-        onViewDetails={() => {}}
-        onOpenFolder={() => {}}
-        onTogglePriority={() => {}}
-      />
-    </I18nProvider>,
-  );
-  assert.ok(historyRowView.queryByRole("button", { name: "置顶任务" }) === null);
-  fireEvent.click(historyRowView.getByRole("button", { name: "展开分景进度" }));
-  assert.ok(historyRowView.queryByTestId("download-catalog-bundle-bar") === null);
-  assert.ok(historyRowView.queryByTestId("deliver-external-gis-btn") === null);
-  assert.ok(historyRowView.queryByTestId("raster-pixel-probe") === null);
-  cleanup();
+  for (const status of ["completed", "failed", "cancelled", "interrupted"] as const) {
+    const historyRowView = render(
+      <I18nProvider>
+        <DownloadTaskRow
+          task={makeParentSarTask({ status })}
+          onViewDetails={() => {}}
+          onOpenFolder={() => {}}
+          onTogglePriority={() => {}}
+        />
+      </I18nProvider>,
+    );
+    assert.ok(historyRowView.queryByRole("button", { name: "置顶任务" }) === null, status);
+    if (status === "completed") {
+      fireEvent.click(historyRowView.getByRole("button", { name: "展开分景进度" }));
+      assert.ok(historyRowView.queryByTestId("download-catalog-bundle-bar") === null);
+      assert.ok(historyRowView.queryByTestId("deliver-external-gis-btn") === null);
+      assert.ok(historyRowView.queryByTestId("raster-pixel-probe") === null);
+    }
+    cleanup();
+  }
 
-  const activeSar = makeParentSarTask({ status: "running" });
-  const queueRowView = render(
-    <I18nProvider>
-      <DownloadTaskRow
-        task={activeSar}
-        onTogglePriority={() => {}}
-      />
-    </I18nProvider>,
-  );
-  assert.ok(queueRowView.getByRole("button", { name: "置顶任务" }) !== null);
+  for (const status of ["queued", "running", "paused"] as const) {
+    const queueRowView = render(
+      <I18nProvider>
+        <DownloadTaskRow
+          task={makeParentSarTask({ status })}
+          onTogglePriority={() => {}}
+        />
+      </I18nProvider>,
+    );
+    assert.ok(queueRowView.getByRole("button", { name: "置顶任务" }) !== null, status);
+    cleanup();
+  }
 });
 
 test("TaskDetailView renders type-specific detail views without unknownTypeSafetyRejected or demNotSupported", async () => {
