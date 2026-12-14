@@ -26,6 +26,7 @@ import {
   type DesktopSentinel2MapPreviewRequest,
   type DesktopPreviewAssetRequest,
   type DesktopCreateDownloadTaskRequest,
+  type DesktopCreateAsfFullSceneTaskRequest,
   type DesktopCreateTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromSourceBatchRequest,
@@ -3265,6 +3266,16 @@ export async function createApplicationDownloadTask(
   request: DesktopCreateDownloadTaskRequest,
 ) {
   return getDesktopShellBridge().application.createDownloadTask(request);
+}
+
+export async function createApplicationAsfFullSceneTask(
+  request: DesktopCreateAsfFullSceneTaskRequest,
+): Promise<import("./generated/v3-contracts.ts").TaskRef> {
+  const create = getDesktopShellBridge().application.createAsfFullSceneTask;
+  if (!create) {
+    throw { code: "V3_APPLICATION_UNAVAILABLE", message_zh: "当前桌面版本不支持 NISAR 完整场景队列下载" };
+  }
+  return create(request);
 }
 
 export async function appendApplicationDownloadTask(
@@ -11721,7 +11732,18 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
     if (bridge?.application && typeof (bridge.application as any).openGeodataQuery === "function") {
-      return await (bridge.application as any).openGeodataQuery(request);
+      try {
+        return await (bridge.application as any).openGeodataQuery(request);
+      } catch (error) {
+        const record = error && typeof error === "object"
+          ? error as Record<string, unknown>
+          : null;
+        return {
+          ok: false,
+          code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_QUERY_FAILED",
+          error: formatBridgeErrorValue(error),
+        };
+      }
     }
   }
   return null;

@@ -2562,6 +2562,7 @@ fn run_desktop_with_application_service(
             commands::application_start_newly_confirmed_task,
             commands::application_update_search_workbench,
             commands::application_create_task,
+            commands::application_create_asf_full_scene_task,
             commands::application_preview_all_match_task,
             commands::application_create_all_match_task,
             commands::application_create_download_task,

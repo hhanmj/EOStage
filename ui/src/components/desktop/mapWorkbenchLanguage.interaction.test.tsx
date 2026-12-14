@@ -218,9 +218,8 @@ test("Switching locale live from zh-CN to ja updates mounted ManualWorkbench mem
   }
 
   assert.ok((view.getByTestId("btn-start-search").textContent || "").includes("検索"));
-  assert.ok(bodyText.includes("キャッシュ 0 件"));
-  const cachedStatusEl = view.getByText("キャッシュ 0 件");
-  assert.equal(cachedStatusEl.getAttribute("title"), "キャッシュ 0 件");
+  assert.equal(bodyText.includes("キャッシュ"), false);
+  assert.equal(bodyText.includes("已缓存"), false);
   assert.ok(bodyText.includes("今回の条件"));
   assert.ok(bodyText.includes("0 件選択済み"));
   assert.ok(bodyText.includes("並べ替え"));

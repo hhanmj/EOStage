@@ -2699,6 +2699,33 @@ pub async fn application_create_task(
 }
 
 #[tauri::command]
+pub async fn application_create_asf_full_scene_task(
+    window: tauri::WebviewWindow,
+    request: insar_application_service::CreateAsfFullSceneTaskRequest,
+) -> Result<insar_core::TaskRef, insar_core::TypedError> {
+    validate_application_window(&window).map_err(|error| insar_core::TypedError {
+        code: error.code.to_owned(),
+        message_zh: "窗口未授权".to_owned(),
+        retryable: false,
+        needs_account: None,
+        needs_user_confirmation: false,
+    })?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_asf_full_scene_task(request)
+    })
+    .await
+    .map_err(|_| insar_core::TypedError {
+        code: "V3_APPLICATION_UNAVAILABLE".to_owned(),
+        message_zh: "任务服务暂不可用".to_owned(),
+        retryable: true,
+        needs_account: None,
+        needs_user_confirmation: false,
+    })?
+}
+
+#[tauri::command]
 pub async fn application_preview_all_match_task(
     window: tauri::WebviewWindow,
     request: insar_application_service::BatchAllMatchPreviewRequest,
@@ -8369,6 +8396,21 @@ pub fn dispatch_macos_cdp_command(
                 arg_revision,
                 arg_item_ids,
                 arg_options,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_create_asf_full_scene_task" => {
+            let arg_request: insar_application_service::CreateAsfFullSceneTaskRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_create_asf_full_scene_task(
+                window.clone(),
+                arg_request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

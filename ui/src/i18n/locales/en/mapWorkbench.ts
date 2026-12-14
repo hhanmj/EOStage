@@ -530,8 +530,6 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     days_other: "{days} days",
     staleDaysAgo: "{days}d ago",
     pastDate: "{month}/{day} {time}",
-    lastSearchWithCount: "{items} cached",
-    lastSearch: "Cached results",
     demPlanningFailed: "DEM planning failed",
     orbitMatchFailed: "Orbit matching failed",
     conversionFailed: "Elevation conversion failed",

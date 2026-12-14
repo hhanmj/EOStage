@@ -52,7 +52,6 @@ import {
   toggleGroup,
   sourceSummary,
   timeSummary,
-  lastSearchSummary,
   quickRange,
   validateConditions,
   groupOrbitTitle,
@@ -1732,11 +1731,6 @@ export function ManualConditionsPanel({
       ),
     [workingAoi, toolOptions.gacosDatesText, toolOptions.gacosUtcHour, toolOptions.gacosUtcMinute]
   );
-
-  const lastSearchText = useMemo(() => {
-    if (!activeSourceView?.searched_at) return "";
-    return lastSearchSummary(activeSourceView.searched_at, activeSourceView.item_count, new Date());
-  }, [activeSourceView, locale]);
 
   const handleQuick = (kind: QuickRangeKind) => {
     const range = quickRange(kind, new Date());
@@ -6337,9 +6331,7 @@ export function ManualConditionsPanel({
                     : ""
                   : scientificMode === "convert"
                     ? ""
-                    : lastSearchText && scientificMode === "sar"
-                      ? lastSearchText
-                      : filterSpec.timeMode !== "none" && filterSpec.timeMode !== "discrete_dates"
+                    : filterSpec.timeMode !== "none" && filterSpec.timeMode !== "discrete_dates"
                         ? timeInfo
                         : "";
           return (

@@ -527,8 +527,6 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     days_other: "{days} 日",
     staleDaysAgo: "{days}日前",
     pastDate: "{month}月{day}日 {time}",
-    lastSearchWithCount: "キャッシュ {items} 件",
-    lastSearch: "キャッシュあり",
     demPlanningFailed: "DEM の計画に失敗しました",
     orbitMatchFailed: "軌道の照合に失敗しました",
     conversionFailed: "標高変換に失敗しました",

@@ -222,7 +222,54 @@ test("W5-8 R1 - 下载中心外部任务刷新与修订冲突单次重试交互�
   );
 
   await suite.test(
-    "3. Landsat 官方原始归档长标题准备卡完整保留标题且不在状态胶囊重复拼接",
+    "3. 创建失败卡显示真实原因，重试复用原卡片并恢复创建中状态",
+    async () => {
+      let retryCount = 0;
+      const Harness = () => {
+        const [preparations, setPreparations] = useState<React.ComponentProps<typeof DownloadCenterPage>["pendingPreparations"]>([
+          {
+            id: "prep-nisar-failed",
+            title: "NISAR L 波段 RSLC",
+            count: 2,
+            outputRoot: "E:\\GAMMA_test\\L_Band",
+            status: "failed",
+            error: "EARTHDATA_AUTH_REQUIRED: 请先登录 NASA Earthdata 账号",
+            onRetry: () => {
+              retryCount += 1;
+              setPreparations([{
+                id: "prep-nisar-failed",
+                title: "NISAR L 波段 RSLC",
+                count: 2,
+                outputRoot: "E:\\GAMMA_test\\L_Band",
+                status: "preparing",
+              }]);
+            },
+          },
+        ]);
+        return (
+          <DownloadCenterPage
+            pendingPreparations={preparations}
+            onDismissPreparation={(id) => setPreparations((prev) => prev?.filter((item) => item.id !== id))}
+          />
+        );
+      };
+      const view = render(<Harness />);
+      assert.ok(view.getByRole("alert").textContent?.includes("EARTHDATA_AUTH_REQUIRED"));
+      assert.ok(view.getByRole("alert").textContent?.includes("NASA Earthdata"));
+
+      assert.ok(view.getByRole("button", { name: "关闭" }));
+      const retryButton = view.getByRole("button", { name: "重试" });
+      fireEvent.click(retryButton);
+      fireEvent.click(retryButton);
+      assert.equal(retryCount, 1, "rapid double-click must not submit twice");
+      assert.ok(view.queryByRole("alert") === null);
+      assert.ok(view.getByText("正在创建下载任务…"));
+      assert.equal(view.queryByRole("button", { name: "重试" }), null);
+    }
+  );
+
+  await suite.test(
+    "4. Landsat 官方原始归档长标题准备卡完整保留标题且不在状态胶囊重复拼接",
     async () => {
       __resetFixtureState();
       const longTitle = "Landsat C2 L2 · 官方原始归档 (.tar)";

@@ -155,6 +155,7 @@ export interface DesktopPendingDownloadPreparation {
   outputRoot: string;
   status: "preparing" | "failed";
   error?: string | null;
+  onRetry?: () => void | Promise<void>;
   actionAccountId?: AccountId | null;
   actionLabel?: string | null;
 }
@@ -233,6 +234,8 @@ export function DesktopDownloadDrawer({
   const isPage = variant === "page";
   const [internalTasks, setInternalTasks] = useState<ApplicationTask[]>([]);
   const [selectedTaskDetail, setSelectedTaskDetail] = useState<ApplicationTask | null>(null);
+  const retryingPreparationIdsRef = useRef(new Set<string>());
+  const [retryingPreparationIds, setRetryingPreparationIds] = useState<Set<string>>(new Set());
 
   // 对话框状态
   const [fallbackConfirmTask, setFallbackConfirmTask] = useState<ApplicationTask | null>(null);
@@ -243,6 +246,18 @@ export function DesktopDownloadDrawer({
   const fallbackPresentationEpochRef = useRef(0);
   const fallbackDialogTaskRef = useRef<ApplicationTask | null>(null);
   const suppressGateClearCloseRef = useRef(false);
+
+  const retryPreparation = async (preparation: DesktopPendingDownloadPreparation) => {
+    if (!preparation.onRetry || retryingPreparationIdsRef.current.has(preparation.id)) return;
+    retryingPreparationIdsRef.current.add(preparation.id);
+    setRetryingPreparationIds(new Set(retryingPreparationIdsRef.current));
+    try {
+      await preparation.onRetry();
+    } finally {
+      retryingPreparationIdsRef.current.delete(preparation.id);
+      setRetryingPreparationIds(new Set(retryingPreparationIdsRef.current));
+    }
+  };
 
   const fallbackLoading = fallbackGate?.pending ?? false;
   const fallbackError = fallbackGate?.error ?? null;
@@ -1097,13 +1112,26 @@ export function DesktopDownloadDrawer({
                               {t("mapWorkbench.desktop.creatingTaskGeneric")}
                             </span>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() => onDismissPreparation?.(prep.id)}
-                              className="rounded-sp-sm px-2 py-1 text-[13px] text-sp-text-muted hover:bg-sp-hover hover:text-sp-text"
-                            >
-                              {t("mapWorkbench.results.close")}
-                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {prep.onRetry && (
+                                <button
+                                  type="button"
+                                  data-testid="prep-retry-btn"
+                                  disabled={retryingPreparationIds.has(prep.id)}
+                                  onClick={() => void retryPreparation(prep)}
+                                  className="rounded-sp-sm px-2 py-1 text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed"
+                                >
+                                  {t("downloads.task.retry")}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onDismissPreparation?.(prep.id)}
+                                className="rounded-sp-sm px-2 py-1 text-[13px] text-sp-text-muted hover:bg-sp-hover hover:text-sp-text"
+                              >
+                                {t("mapWorkbench.results.close")}
+                              </button>
+                            </div>
                           )}
                         </div>
                         <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted">

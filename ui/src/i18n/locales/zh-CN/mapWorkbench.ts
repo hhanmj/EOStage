@@ -525,8 +525,6 @@ export const mapWorkbench = {
     days_other: "{days} 天",
     staleDaysAgo: "{days} 天前",
     pastDate: "{month}月{day}日 {time}",
-    lastSearchWithCount: "已缓存 {items} 景",
-    lastSearch: "有缓存结果",
     demPlanningFailed: "DEM 规划失败",
     orbitMatchFailed: "轨道匹配失败",
     conversionFailed: "高程转换失败",

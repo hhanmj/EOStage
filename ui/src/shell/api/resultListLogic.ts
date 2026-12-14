@@ -9,6 +9,7 @@ import type { RowTaskState, ApplicationTask, TaskFailureSummary } from "./types.
 import { formatBytes, extractCloudCover } from "./rowProjection.ts";
 import { preferCodeExplanation, explainActionError, explainDownloadCode } from "./errorExplanations.ts";
 import { RESULT_PAGE_SIZE } from "./batchDeliveryLogic.ts";
+import { formatBridgeErrorValue } from "../../lib/bridgeErrorFormat.ts";
 
 export type SortKey = "date" | "relativeOrbit" | "frame" | "size" | "cloud" | "source" | "magnitude";
 export type SortDir = "asc" | "desc";
@@ -783,5 +784,7 @@ export function createTaskErrorText(
   if (code === "V3_STORE_PARTIAL_ACTIVE_TASK_OVERLAP") {
     return t("mapWorkbench.results.partialActiveTaskOverlap");
   }
+  const detailed = formatBridgeErrorValue(err);
+  if (detailed !== t("errors.bridgeText.generic")) return detailed;
   return explainActionError(err, t("mapWorkbench.results.taskCreationFailed"));
 }
