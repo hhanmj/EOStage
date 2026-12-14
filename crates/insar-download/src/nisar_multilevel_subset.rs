@@ -13,7 +13,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -420,6 +422,7 @@ struct HttpRangeSession {
     requests_count: AtomicU64,
     bytes_fetched: AtomicU64,
     last_error: Mutex<Option<String>>,
+    cancel: Option<CancelCheck>,
 }
 
 static VFD_DRIVER_ID: OnceLock<Result<hid_t, String>> = OnceLock::new();
@@ -623,7 +626,10 @@ fn ensure_http_range_vfd_id() -> Result<hid_t, String> {
 // ============================================================================
 
 impl HttpRangeSession {
-    fn open(url: &str) -> Result<Arc<Self>, String> {
+    fn open(url: &str, cancel: Option<CancelCheck>) -> Result<Arc<Self>, String> {
+        if cancel.as_ref().is_some_and(|check| check()) {
+            return Err("NISAR_SUBSET_CANCELLED".to_owned());
+        }
         let parsed = Url::parse(url).map_err(|err| format!("INVALID_REMOTE_HDF5_URL: {err}"))?;
         let is_loopback = crate::redirect_policy::is_loopback_url(&parsed);
         let is_bhoonidhi = crate::redirect_policy::is_bhoonidhi_host(&parsed);
@@ -689,6 +695,7 @@ impl HttpRangeSession {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            cancel,
         };
 
         // Initial prefix fetch establishes Content-Range total_size & seeds HDF5 superblock + prefix.
@@ -859,10 +866,16 @@ impl HttpRangeSession {
     }
 
     fn fetch_range_raw(&self, start: u64, end_inclusive: u64) -> Result<(u64, Vec<u8>), String> {
+        if self.cancel.as_ref().is_some_and(|check| check()) {
+            return Err("NISAR_SUBSET_CANCELLED".to_owned());
+        }
         let range_hdr = format!("bytes={start}-{end_inclusive}");
         let mut token_gen: u64 = 0;
 
         for attempt in 0..6 {
+            if self.cancel.as_ref().is_some_and(|check| check()) {
+                return Err("NISAR_SUBSET_CANCELLED".to_owned());
+            }
             self.pace_if_bhoonidhi();
             let mut target_url = match &self.auth {
                 RangeAuthMode::Earthdata {
@@ -1090,9 +1103,12 @@ impl HttpRangeSession {
     }
 }
 
-fn open_remote_hdf5(url: &str) -> Result<(H5File, Arc<HttpRangeSession>, String), String> {
+fn open_remote_hdf5(
+    url: &str,
+    cancel: Option<CancelCheck>,
+) -> Result<(H5File, Arc<HttpRangeSession>, String), String> {
     let driver_id = ensure_http_range_vfd_id()?;
-    let session = HttpRangeSession::open(url)?;
+    let session = HttpRangeSession::open(url, cancel)?;
     let key = format!(
         "vfd-key-{}-{}",
         std::process::id(),
@@ -1236,11 +1252,10 @@ fn project_lonlat_to_polar_stereo(lon_deg: f64, lat_deg: f64, north: bool) -> (f
 /// (notably UTM at high latitude and polar stereographic near the rim).
 /// Sampling only the 4 corners (or 2 diagonal corners) can therefore
 /// under-estimate the projected extent and clip the original AOI. A dense
-/// 17x17 lattice (289 projections, sub-millisecond each) captures every
-/// corner, edge midpoint and interior sample, so the projected bounding
-/// box provably encloses the projected image of the whole geographic
-/// rectangle for every supported projection; the downstream per-axis slice
-/// then adds its pixel halo on top of that guarantee.
+/// 17x17 lattice (289 projections, sub-millisecond each) captures corners,
+/// edge midpoints and interior samples and conservatively pads the projected
+/// extent. Regression tests verify containment for the supported EPSGs and
+/// rotated/diagonal AOIs; the downstream per-axis slice adds its pixel halo.
 const PROJECTED_BBOX_SAMPLES_PER_AXIS: usize = 17;
 
 pub fn project_wgs84_bbox_to_epsg(bbox: [f64; 4], epsg: i64) -> Result<[f64; 4], String> {
@@ -1982,13 +1997,10 @@ fn copy_metadata_group_direct(
 /// grid node whose lon/lat falls inside the bbox, take the row/column index
 /// envelope, pad it by one grid node on each side, then expand the mapped
 /// zeroDopplerTime / slantRange intervals by the axis halo. The returned
-/// `[row_start, row_end) x [col_start, col_end)` window is mathematically
-/// guaranteed to enclose the entire geographic bbox (and therefore every
-/// polygon/polyline vertex inside it): every grid node of the bbox is inside
-/// the index envelope, the one-node padding plus the 4-sample axis halo cover
-/// the nodes straddling the bbox edges, and the axis halo covers the
-/// sub-pixel interval between the last included node and the first excluded
-/// node.
+/// `[row_start, row_end) x [col_start, col_end)` window conservatively covers
+/// every sampled grid node whose lon/lat falls inside the bbox. One-node
+/// padding plus the axis halo cover nodes straddling the AOI edges; offline
+/// regression tests verify containment for rotated and diagonal AOIs.
 #[allow(clippy::too_many_arguments)]
 fn radar_grid_window_for_bbox(
     glon: &ndarray::Array2<f64>,
@@ -2042,6 +2054,7 @@ fn radar_grid_window_for_bbox(
 fn run_subset_internal(
     req: &NisarMultilevelSubsetRequest,
     execute_copy: bool,
+    cancel: Option<CancelCheck>,
 ) -> Result<
     (
         Option<NisarMultilevelSubsetPreflight>,
@@ -2058,7 +2071,7 @@ fn run_subset_internal(
     }
     let is_geocoded = is_geocoded_grid_level(&level);
 
-    let (src_file, session, session_key) = open_remote_hdf5(&req.url)?;
+    let (src_file, session, session_key) = open_remote_hdf5(&req.url, cancel.clone())?;
     let _guard = RemoteHdf5Guard {
         file: Some(src_file),
         session: Arc::clone(&session),
@@ -2315,7 +2328,9 @@ fn run_subset_internal(
     let total_pixels = (ny as u64).saturating_mul(nx as u64).max(1);
     let sub_pixels = (sub_h as u64).saturating_mul(sub_w as u64);
     let area_ratio = (sub_pixels as f64 / total_pixels as f64).clamp(0.002, 1.0);
-    let est_bytes = ((session.total_size as f64) * area_ratio * 1.12).round() as u64;
+    let frequency_weight = 1.0 + (resolved_frequencies.len().saturating_sub(1) as f64) / 8.0;
+    let est_bytes =
+        ((session.total_size as f64) * area_ratio * frequency_weight * 1.12).round() as u64;
     let frequency_all: String = per_freq_datasets
         .iter()
         .map(|(name, _, _, _)| name.as_str())
@@ -2467,6 +2482,9 @@ fn run_subset_internal(
             }
 
             for rel in sliced_2d {
+                if cancel.as_ref().is_some_and(|check| check()) {
+                    return Err("NISAR_SUBSET_CANCELLED".to_owned());
+                }
                 let parts: Vec<&str> = rel.rsplitn(2, '/').collect();
                 let (parent_rel, ds_name) = if parts.len() == 2 {
                     (parts[1], parts[0])
@@ -2521,6 +2539,10 @@ fn run_subset_internal(
         let _ = out_file.flush();
     }
 
+    if cancel.as_ref().is_some_and(|check| check()) {
+        let _ = fs::remove_file(&part_path);
+        return Err("NISAR_SUBSET_CANCELLED".to_owned());
+    }
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
     }
@@ -2555,14 +2577,32 @@ fn run_subset_internal(
 pub fn preflight_remote_nisar_subset(
     req: &NisarMultilevelSubsetRequest,
 ) -> Result<NisarMultilevelSubsetPreflight, String> {
-    let (pre, _) = run_subset_internal(req, false)?;
+    let (pre, _) = run_subset_internal(req, false, None)?;
     pre.ok_or_else(|| "NISAR_PREFLIGHT_EMPTY".to_owned())
 }
 
 pub fn execute_remote_nisar_subset(
     req: &NisarMultilevelSubsetRequest,
 ) -> Result<NisarMultilevelSubsetResult, String> {
-    let (_, res) = run_subset_internal(req, true)?;
+    let (_, res) = run_subset_internal(req, true, None)?;
+    res.ok_or_else(|| "NISAR_SUBSET_EMPTY".to_owned())
+}
+
+/// Execute with a cooperative cancellation flag checked at bounded HTTP/HDF5 intervals.
+pub fn execute_remote_nisar_subset_with_cancel(
+    req: &NisarMultilevelSubsetRequest,
+    cancel: Arc<AtomicBool>,
+) -> Result<NisarMultilevelSubsetResult, String> {
+    execute_remote_nisar_subset_until(req, move || cancel.load(Ordering::Relaxed))
+}
+
+/// Execute with a cooperative cancellation predicate, checked at bounded
+/// HTTP-Range and HDF5 dataset boundaries.
+pub fn execute_remote_nisar_subset_until(
+    req: &NisarMultilevelSubsetRequest,
+    is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<NisarMultilevelSubsetResult, String> {
+    let (_, res) = run_subset_internal(req, true, Some(Arc::new(is_cancelled)))?;
     res.ok_or_else(|| "NISAR_SUBSET_EMPTY".to_owned())
 }
 
@@ -2682,6 +2722,30 @@ mod tests {
             served,
             handle,
         )
+    }
+
+    #[test]
+    fn cancellation_flag_stops_before_any_remote_request() {
+        let output = std::env::temp_dir().join(format!(
+            "eostage_cancel_before_transfer_{}",
+            std::process::id()
+        ));
+        let req = NisarMultilevelSubsetRequest {
+            url: "http://127.0.0.1:1/never-requested.h5".to_owned(),
+            granule_id: "CANCEL".to_owned(),
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [0.0, 0.0, 1.0, 1.0],
+            output_dir: output,
+            frequency: None,
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let err = execute_remote_nisar_subset_with_cancel(&req, Arc::new(AtomicBool::new(true)))
+            .unwrap_err();
+        assert_eq!(err, "NISAR_SUBSET_CANCELLED");
+        assert!(!req.output_dir.exists());
     }
 
     #[test]
@@ -2971,7 +3035,8 @@ mod tests {
                 );
             }
         });
-        let err = match HttpRangeSession::open(&format!("http://127.0.0.1:{port}/granule.h5")) {
+        let err = match HttpRangeSession::open(&format!("http://127.0.0.1:{port}/granule.h5"), None)
+        {
             Ok(_) => panic!("unauthorized external redirect must fail"),
             Err(err) => err,
         };
@@ -3055,6 +3120,7 @@ mod tests {
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            cancel: None,
         };
         let (total, bytes) = edl_session
             .fetch_range_raw(0, 3)

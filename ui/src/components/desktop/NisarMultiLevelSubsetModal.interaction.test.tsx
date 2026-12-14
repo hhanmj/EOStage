@@ -1,5 +1,6 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import React from "react";
 import { waitFor } from "@testing-library/react";
@@ -242,7 +243,7 @@ test("Bug 1: non-RSLC GSLC submit enqueues background jobs via onSubmitBackgroun
       },
     ],
   })];
-  const submitted: Array<{ sceneId: string; url: string }> = [];
+  const submitted: Array<{ sceneId: string; url: string; estimatedBytes: number; frequencies: string[] }> = [];
   let closed = 0;
   const view = render(
     <NisarMultiLevelSubsetModal
@@ -253,7 +254,7 @@ test("Bug 1: non-RSLC GSLC submit enqueues background jobs via onSubmitBackgroun
       aoiLabel="研究区"
       initialOutputRoot="/data/eostage-test-output"
       onSubmitBackgroundSubset={async (req) => {
-        submitted.push({ sceneId: req.scene.scene_id, url: req.url });
+        submitted.push({ sceneId: req.scene.scene_id, url: req.url, estimatedBytes: req.estimatedSubsetBytes, frequencies: req.frequencies });
         return { ok: true, queued: true };
       }}
       onClose={() => {
@@ -267,6 +268,8 @@ test("Bug 1: non-RSLC GSLC submit enqueues background jobs via onSubmitBackgroun
   await waitFor(() => assert.equal(closed, 1));
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].url, "https://datapool.asf.alaska.edu/NISAR/NISAR_L2_GSLC.h5");
+  assert.ok(submitted[0].estimatedBytes > 0, "modal must bridge its estimated subset bytes");
+  assert.deepEqual(submitted[0].frequencies, ["frequencyA"]);
   const text = view.getByTestId("nisar-multilevel-subset-modal").textContent ?? "";
   assert.ok(text.includes("已创建") && text.includes("下载中心"), `Expected a Download Center notice, got: ${text}`);
 });
@@ -305,4 +308,66 @@ test("Bug 2: dual-frequency default (A+B) + HH-only default polarization", () =>
   const hvInput = hvLabel.querySelector("input[type=checkbox]") as HTMLInputElement;
   assert.strictEqual(hhInput.checked, true, "HH must be the default polarization");
   assert.strictEqual(hvInput.checked, false, "HV must NOT be default");
+});
+
+
+test("m1: the last remaining frequency cannot be unchecked", () => {
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[makeNisarScene(1)]}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH"] }]}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  const frequency = view.getByTestId("nisar-multilevel-frequency-frequencyA") as HTMLInputElement;
+  assert.equal(frequency.checked, true);
+  fireEvent.click(frequency);
+  assert.equal(frequency.checked, true, "at least one frequency must remain selected");
+});
+
+test("M5: dual-frequency RSLC uses the V2 callback and never the V1 background path", async () => {
+  const submitted: Array<{ frequencies: string[] }> = [];
+  let backgroundCalls = 0;
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[makeNisarScene(1)]}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[
+        { frequency: "A", polarizations: ["HH"] },
+        { frequency: "B", polarizations: ["HH"] },
+      ]}
+      onSubmitRslcBatch={async (request) => {
+        submitted.push({ frequencies: request.frequencies ?? [] });
+        return { ok: true };
+      }}
+      onSubmitBackgroundSubset={async () => {
+        backgroundCalls += 1;
+        return { ok: true, queued: true };
+      }}
+      onClose={() => { closed += 1; }}
+      onSubmitted={() => {}}
+    />,
+  );
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.deepEqual(submitted, [{ frequencies: ["A", "B"] }]);
+  assert.equal(backgroundCalls, 0, "RSLC must never bypass the Store-backed V2 lifecycle");
+});
+
+test("M3/m3: DesktopWorkbench bridges estimated bytes and preflight sends every selected frequency", () => {
+  const desktop = readFileSync(new URL("./DesktopWorkbench.tsx", import.meta.url), "utf8");
+  assert.match(desktop, /estimated_subset_bytes:\s*req\.estimatedSubsetBytes/);
+  const modal = readFileSync(new URL("./NisarMultiLevelSubsetModal.tsx", import.meta.url), "utf8");
+  assert.match(modal, /frequencies:\s*selectedFrequencies/);
 });

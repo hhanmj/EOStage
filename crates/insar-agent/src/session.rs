@@ -13696,8 +13696,12 @@ where
                 // Honor the confirm card's NISAR subset choice: bake it into
                 // the plan so execution routes NISAR RSLC batches to the
                 // subset task path instead of a silent full-scene download.
+                // Compose with the output-dir rewrite (when the card also
+                // chose a directory) so options.output_root and
+                // card_snapshot.output_dir survive both rewrites.
                 let rewritten = if approved {
-                    match plan::rewrite_nisar_subset(&intent, &snapshot) {
+                    let base = rewritten.as_ref().unwrap_or(&intent);
+                    match plan::rewrite_nisar_subset(base, &snapshot) {
                         Ok(Some(rewritten)) => Some(rewritten),
                         Ok(None) => rewritten,
                         Err(_) => return Err(HostError::Invalid),

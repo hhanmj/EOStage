@@ -1301,6 +1301,7 @@ export type DesktopNisarPrepareSubsetBatchV2Request = {
   expected_workbench_revision: number;
   subset_draft_geometry: DesktopJsonObject;
   selected_frequency: "A" | "B";
+  selected_frequencies?: ("A" | "B")[];
   selected_polarizations: string[];
 };
 

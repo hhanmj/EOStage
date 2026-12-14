@@ -530,6 +530,26 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     }
 }
 
+#[cfg(all(test, feature = "nisar-subset-production"))]
+mod planned_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn planned_total_bytes_publishes_real_subset_estimate_before_transfer() {
+        let mut rows = Vec::new();
+        let planned = 158_000_000_u64;
+        let mut sink = |row| rows.push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new("task", "item", &mut sink);
+            reporter.report_planned_total_bytes(planned);
+        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_bytes, Some(planned));
+        assert_eq!(rows[0].bytes_completed, 0);
+        assert_eq!(rows[0].status, DownloadItemStatus::Active);
+    }
+}
+
 #[cfg(test)]
 type NisarSubsetV2ScienceRetryBackoff = Arc<dyn Fn(u32, Option<u16>) -> Duration + Send + Sync>;
 
@@ -1536,18 +1556,6 @@ impl ProductionDownloadWorker {
             }
         };
         progress_reporter.flush();
-        // Truthful Range V2 progress: the Download Center's item total_bytes
-        // must reflect the planned SUBSET transfer bytes from the frozen
-        // plan, never the full-scene archive size (tens of GB). Published
-        // before any science byte moves.
-        if let Some(planned) = completed
-            .frozen_plan()
-            .transfer_estimate
-            .as_ref()
-            .map(|estimate| estimate.bytes)
-        {
-            progress_reporter.report_planned_total_bytes(planned);
-        }
         if let Some(evidence) = self.live_evidence.as_deref() {
             let observations = bootstrap.take_range_failure_observations();
             if record_nisar_v2_range_failure_evidence(evidence, &observations).is_err() {
@@ -1587,6 +1595,18 @@ impl ProductionDownloadWorker {
             return nisar_v2_stopped_result(&work, destination, &control);
         }
         let physical = completed.physical_execution_plan().clone();
+        // Truthful Range V2 progress: publish metadata bytes already observed
+        // plus the REAL remaining planned subset execution ranges as the
+        // item's total_bytes — never the full-scene archive size. Published
+        // before any science byte moves.
+        if let Ok(planned_bytes) = physical.estimated_execution_transfer_response_bytes() {
+            // `observed_bytes` already includes metadata/planning responses;
+            // the physical estimate covers the remaining execution ranges.
+            // Their sum is the honest end-to-end transfer total.
+            progress_reporter.report_planned_total_bytes(
+                planned_bytes.saturating_add(progress_reporter.observed_bytes),
+            );
+        }
         // Issue #8 slice 6: a frozen plan, including one frozen before output
         // admission existed, is admitted again before any science request.
         if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output(

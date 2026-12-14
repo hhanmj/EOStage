@@ -288,6 +288,7 @@ fn prepared_intent_with_authority(
         source_footprint,
         requested_geometry,
         selected_frequency,
+        selected_frequencies: Vec::new(),
         selected_polarizations,
     })
     .unwrap()

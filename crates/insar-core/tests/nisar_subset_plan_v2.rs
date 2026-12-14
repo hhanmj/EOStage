@@ -156,6 +156,7 @@ fn draft(
         source_footprint,
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HV".to_owned(), "HH".to_owned(), "HH".to_owned()],
         source_dependency_graph: dependency_graph(),
         source_estimate: Some(NisarSubsetByteEstimateV2 {
@@ -187,6 +188,7 @@ fn prepared_intent(
         source_footprint,
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HV".to_owned(), "HH".to_owned(), "HH".to_owned()],
     })
     .unwrap()
@@ -559,6 +561,7 @@ fn circular_sband_polarizations_are_canonical_subset_values() {
         source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
         requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["RV".to_owned(), "RH".to_owned()],
     })
     .expect("circular S-band polarization vocabulary is valid");
@@ -1204,6 +1207,7 @@ fn prepared_intent_digest_binds_source_geometry_frequency_and_polarizations() {
         source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
         requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
     };
     source_change
@@ -1241,6 +1245,7 @@ fn prepared_intent_digest_binds_source_geometry_frequency_and_polarizations() {
         source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
         requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HH".to_owned()],
     };
     frequency_a_input
@@ -1282,6 +1287,7 @@ fn prepared_intent_antimeridian_fails_closed() {
             source_footprint: rectangle(-10.0, -10.0, 10.0, 10.0),
             requested_geometry: crossing,
             selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".to_owned()],
         }),
         Err(NisarSubsetPlanV2Error::AntimeridianUnsupported {
@@ -1325,4 +1331,37 @@ fn final_plan_is_exactly_bound_to_prepared_intent_while_warnings_are_not_intent_
         tampered.validate(),
         Err(NisarSubsetPlanV2Error::IdentityMismatch(_))
     ));
+}
+
+#[test]
+fn legacy_single_frequency_json_remains_valid_and_dual_frequency_is_bound() {
+    let legacy = prepared_intent(
+        rectangle(0.0, 0.0, 10.0, 10.0),
+        rectangle(2.0, 2.0, 8.0, 8.0),
+    );
+    assert!(legacy.selected_frequencies.is_empty());
+    let legacy_json = legacy.canonical_json().unwrap();
+    assert!(!legacy_json.contains("selected_frequencies"));
+    let restored: NisarSubsetPreparedIntentV2 = serde_json::from_str(&legacy_json).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(restored.canonical_json().unwrap(), legacy_json);
+
+    let mut input = NisarSubsetPreparedIntentBuildInputV2 {
+        source_product_identity: product_identity(),
+        source_asset_identity: asset_identity(),
+        source_capability: source_capability(),
+        source_footprint: rectangle(0.0, 0.0, 10.0, 10.0),
+        requested_geometry: rectangle(2.0, 2.0, 8.0, 8.0),
+        selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
+        selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
+    };
+    let single = NisarSubsetPreparedIntentV2::build(input.clone()).unwrap();
+    input.selected_frequencies = vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B];
+    let dual = NisarSubsetPreparedIntentV2::build(input).unwrap();
+    dual.validate().unwrap();
+    assert_ne!(dual.canonical_intent_sha256, single.canonical_intent_sha256);
+    let restored: NisarSubsetPreparedIntentV2 =
+        serde_json::from_str(&dual.canonical_json().unwrap()).unwrap();
+    assert_eq!(restored, dual);
 }

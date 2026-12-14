@@ -248,7 +248,8 @@ fn prepared_intent_for_source_request(
         .unwrap()
         .clone(),
         requested_geometry: requested_geometry.as_object().unwrap().clone(),
-        selected_frequency: frequency,
+        selected_frequency: frequency.clone(),
+        selected_frequencies: vec![frequency],
         selected_polarizations: polarizations
             .iter()
             .map(|polarization| (*polarization).to_owned())
@@ -304,6 +305,7 @@ fn prepared_sband_intent(source_path: &Path) -> NisarSubsetPreparedIntentV2 {
         .unwrap()
         .clone(),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["RH".to_owned()],
     })
     .unwrap()
@@ -6071,6 +6073,20 @@ fn concrete_bootstrap_records_actual_ranges_and_freezes_store_ack_for_a_multi_an
         assert_eq!(stats.science_response_body_bytes(), 0);
         assert!(stats.total_planning_response_body_bytes() <= stats.source_size());
         assert!(completed.frozen_plan().transfer_estimate.is_none());
+        // M2: the truthful planned subset bytes come from the PHYSICAL plan's
+        // execution transfer ranges (what the worker now publishes as
+        // total_bytes) — nonzero, and strictly below the full-scene archive
+        // size (never the 45.5 GB full archive).
+        let planned_bytes = completed
+            .physical_execution_plan()
+            .estimated_execution_transfer_response_bytes()
+            .expect("physical plan must expose planned execution transfer bytes");
+        assert!(planned_bytes > 0, "planned subset bytes must be nonzero");
+        assert!(
+            planned_bytes < stats.source_size(),
+            "planned subset bytes ({planned_bytes}) must be below the full-scene archive size ({})",
+            stats.source_size()
+        );
         assert!(completed.frozen_plan().derived_estimate.is_none());
         assert!(completed
             .frozen_plan()
@@ -8063,7 +8079,7 @@ fn ssar_real_sparse_progressive_catalog_replay() {
 
     let selected_paths = selected_science_paths_from_selection(
         NisarScienceRoot::Ssar,
-        &NisarSubsetFrequency::A,
+        &[NisarSubsetFrequency::A],
         &["VH".to_owned(), "VV".to_owned()],
     );
     let catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
@@ -8096,7 +8112,7 @@ fn ssar_real_sparse_physical_mapping_probe() {
     let science_root = science_root_for_identity(&intent.source_product_identity).unwrap();
     let selected_paths = selected_science_paths_from_selection(
         science_root,
-        &intent.selected_frequency,
+        &selected_frequencies(&intent.selected_frequency, &intent.selected_frequencies),
         &intent.selected_polarizations,
     );
     let catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
@@ -9836,7 +9852,8 @@ fn route_prepared_intent(
         .as_object()
         .unwrap()
         .clone(),
-        selected_frequency: frequency,
+        selected_frequency: frequency.clone(),
+        selected_frequencies: vec![frequency],
         selected_polarizations: polarizations
             .iter()
             .map(|polarization| (*polarization).to_owned())

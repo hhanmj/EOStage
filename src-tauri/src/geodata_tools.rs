@@ -27850,10 +27850,23 @@ pub fn execute_open_geodata_query_with_progress(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("L")
                 .to_ascii_uppercase();
-            let frequency = gp
+            let mut frequency = gp
                 .and_then(|v| v["frequency"].as_str())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
+            let frequencies = gp
+                .and_then(|v| v["frequencies"].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|freqs| !freqs.is_empty());
+            if frequencies.is_some() {
+                frequency = None;
+            }
             let datasets = gp
                 .and_then(|v| v["datasets"].as_array())
                 .map(|arr| {
@@ -27883,7 +27896,7 @@ pub fn execute_open_geodata_query_with_progress(
                 frequency,
                 datasets,
                 estimated_subset_bytes: None,
-                frequencies: None,
+                frequencies,
             };
             if tool_name_eq(req, "preflight") {
                 let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset(&sub_req)?;
@@ -28808,7 +28821,7 @@ pub fn submit_nisar_subset_download_background(
     let request = request.clone();
     // Create a VISIBLE queued Download Center row immediately so users can
     // track live progress / cancel / inspect the job long before completion.
-    let pending_task_id = {
+    let (pending_task_id, already_recorded) = {
         let pending_request = insar_application_service::PendingExternalDownloadTaskRequest {
             dataset: "nisar_hdf5_subset".to_owned(),
             provider_label: "NISAR_SUBSET".to_owned(),
@@ -28820,7 +28833,7 @@ pub fn submit_nisar_subset_download_background(
             estimated_bytes: estimated_bytes.max(1),
         };
         match service.record_pending_external_download_task(&pending_request) {
-            Ok(recorded) => recorded.task_id,
+            Ok(recorded) => (recorded.task_id, recorded.already_recorded),
             Err(err) => {
                 return Err(format!(
                     "NISAR_SUBSET_TASK_RECORD_FAILED: 无法创建可见的后台下载任务 ({err})"
@@ -28828,22 +28841,55 @@ pub fn submit_nisar_subset_download_background(
             }
         }
     };
+    if already_recorded {
+        return Ok(serde_json::json!({
+            "ok": true, "queued": true, "already_recorded": true,
+            "dataset": "nisar_hdf5_subset", "granule_id": granule_id_return,
+            "task_id": pending_task_id,
+        }));
+    }
     let started = std::time::Instant::now();
     let pending_task_id_for_job = pending_task_id.clone();
-    tauri::async_runtime::spawn(async move {
+    // M4: the blocking HTTP-Range download + HDF5 writer runs on the blocking
+    // pool so concurrent large subsets never starve the tokio async runtime.
+    tauri::async_runtime::spawn_blocking(move || {
+        // Cancellation check before the transfer starts: a user who cancels
+        // the visible row in Download Center before the job picks it up
+        // must not start a transfer at all.
+        if service.pending_external_download_task_cancelled(&pending_task_id_for_job) {
+            let failure = serde_json::json!({
+                "ok": false,
+                "dataset": "nisar_hdf5_subset",
+                "granule_id": granule_id_worker,
+                "error": "NISAR_SUBSET_CANCELLED_BEFORE_TRANSFER",
+                "message": "任务已在下载中心取消，未发起任何字节传输。",
+            });
+            let _ = app.emit("nisar:subset-download-done", &failure);
+            return;
+        }
+        let service_for_cancel = service.clone();
+        let task_id_for_cancel = pending_task_id_for_job.clone();
         let result =
-            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset(&request) {
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_until(
+                &request,
+                move || {
+                    service_for_cancel.pending_external_download_task_cancelled(&task_id_for_cancel)
+                },
+            ) {
                 Ok(res) => {
                     let value =
                         serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}));
                     // Finalize the SAME pending task in place with the real
                     // completed bytes (never a duplicate Download Center row).
+                    // Finalize errors are surfaced, never swallowed; a task
+                    // cancelled mid-transfer is NOT resurrected to Completed —
+                    // its partial file is removed instead.
                     let saved = value
                         .get("output_path")
                         .and_then(serde_json::Value::as_str)
                         .map(std::path::PathBuf::from);
                     if let Some(saved) = saved {
-                        let _ = service.finalize_pending_external_download_task(
+                        match service.finalize_pending_external_download_task(
                             &insar_application_service::PendingExternalDownloadTaskRequest {
                                 dataset: "nisar_hdf5_subset".to_owned(),
                                 provider_label: "NISAR_SUBSET".to_owned(),
@@ -28865,12 +28911,74 @@ pub fn submit_nisar_subset_download_background(
                                 .unwrap_or(0)
                                 .max(1),
                             started.elapsed().as_millis().max(1) as u64,
-                        );
+                        ) {
+                            Ok(Some(_finalized)) => {}
+                            Ok(None) => {
+                                // Cancelled/stopped mid-transfer: remove the
+                                // partial file and never resurrect the row.
+                                let _ = std::fs::remove_file(&saved);
+                                let failure = serde_json::json!({
+                                    "ok": false,
+                                    "dataset": "nisar_hdf5_subset",
+                                    "granule_id": granule_id_worker,
+                                    "error": "NISAR_SUBSET_CANCELLED_DURING_TRANSFER",
+                                    "message": "任务已在下载中心取消，已清理未完成的临时文件。",
+                                });
+                                let _ = app.emit("nisar:subset-download-done", &failure);
+                            }
+                            Err(err) => {
+                                // Finalize failed: persist the failure on the row
+                                // and surface it (never a stuck Queued row).
+                                let _ = service.mark_pending_external_download_task_failed(
+                                    &pending_task_id_for_job,
+                                    &request.granule_id,
+                                    "NISAR_SUBSET_FINALIZE_FAILED",
+                                    &format!("任务结果回写失败：{err}"),
+                                );
+                                let failure = serde_json::json!({
+                                    "ok": false,
+                                    "dataset": "nisar_hdf5_subset",
+                                    "granule_id": granule_id_worker,
+                                    "error": "NISAR_SUBSET_FINALIZE_FAILED",
+                                    "message": format!("任务结果回写失败：{err}"),
+                                });
+                                let _ = app.emit("nisar:subset-download-done", &failure);
+                            }
+                        }
                     }
                     let _ = app.emit("nisar:subset-download-done", &value);
                     value
                 }
                 Err(err) => {
+                    let clean_id: String = request
+                        .granule_id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let _ = std::fs::remove_file(
+                        request
+                            .output_dir
+                            .join(format!("{clean_id}_SUBSET.h5.part")),
+                    );
+                    let _ = std::fs::remove_file(
+                        request.output_dir.join(format!("{clean_id}_SUBSET.h5")),
+                    );
+                    // Persist the failure onto the Store row so Download Center
+                    // shows it cleanly (never a stuck Queued row).
+                    if !service.pending_external_download_task_cancelled(&pending_task_id_for_job) {
+                        let _ = service.mark_pending_external_download_task_failed(
+                            &pending_task_id_for_job,
+                            &request.granule_id,
+                            "NISAR_SUBSET_BACKGROUND_FAILED",
+                            &err,
+                        );
+                    }
                     let failure = serde_json::json!({
                         "ok": false,
                         "dataset": "nisar_hdf5_subset",

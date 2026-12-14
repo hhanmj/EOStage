@@ -2119,9 +2119,18 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetLocalHdf5MetadataBootstrapV2 
         let (science_root, selected_paths) = selected_science_paths(prepared_intent)?;
         let source_hdf5 = crate::hdf5_file::open(&self.source_path)
             .map_err(|_| NisarSubsetPlanningErrorV2::BootstrapFailed)?;
-        if selected_paths
+        let primary_label = match prepared_intent.selected_frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        if prepared_intent
+            .selected_polarizations
             .iter()
-            .any(|path| source_hdf5.dataset(path).is_err())
+            .any(|polarization| {
+                source_hdf5
+                    .dataset(&science_root.selected_science_path(primary_label, polarization))
+                    .is_err()
+            })
         {
             return Err(NisarSubsetPlanningErrorV2::SelectedScienceMissing);
         }
@@ -2254,7 +2263,10 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetLocalHdf5MetadataBootstrapV2 
             .ok_or(NisarSubsetPlanningErrorV2::PlanningWorkspaceMissing)?;
         let selected_paths = selected_science_paths_from_selection(
             science_root,
-            &frozen_plan.selected_frequency,
+            &selected_frequencies(
+                &frozen_plan.selected_frequency,
+                &frozen_plan.selected_frequencies,
+            ),
             &frozen_plan.selected_polarizations,
         );
         let catalog = inspect_nisar_planning_physical_ranges_v2(
@@ -2440,7 +2452,10 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetLocalHdf5MetadataBootstrapV2 
             .validate_for_science_root(science_root)?;
         let selected_paths = selected_science_paths_from_selection(
             science_root,
-            &frozen_plan.selected_frequency,
+            &selected_frequencies(
+                &frozen_plan.selected_frequency,
+                &frozen_plan.selected_frequencies,
+            ),
             &frozen_plan.selected_polarizations,
         );
         let catalog = inspect_nisar_planning_physical_ranges_v2(
@@ -4028,7 +4043,10 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
         }
         let selected_paths = selected_science_paths_from_selection(
             science_root,
-            &prepared_intent.selected_frequency,
+            &selected_frequencies(
+                &prepared_intent.selected_frequency,
+                &prepared_intent.selected_frequencies,
+            ),
             &prepared_intent.selected_polarizations,
         );
         let catalog = inspect_nisar_planning_physical_ranges_v2(
@@ -6869,6 +6887,7 @@ fn validate_plan_binding(
         || plan.canonical_geometry_digest.requested_sha256 != intent.requested_geometry_sha256
         || plan.canonical_geometry_digest.effective_sha256 != intent.effective_geometry_sha256
         || plan.selected_frequency != intent.selected_frequency
+        || plan.selected_frequencies != intent.selected_frequencies
         || plan.selected_polarizations != intent.selected_polarizations
         || plan.transfer_mode != intent.transfer_mode
         || plan.provenance.derived_identity_authority != intent.derived_identity_authority
@@ -8071,25 +8090,39 @@ fn selected_science_paths(
         science_root,
         selected_science_paths_from_selection(
             science_root,
-            &intent.selected_frequency,
+            &selected_frequencies(&intent.selected_frequency, &intent.selected_frequencies),
             &intent.selected_polarizations,
         ),
     ))
 }
 
+fn selected_frequencies(
+    primary: &NisarSubsetFrequency,
+    selected: &[NisarSubsetFrequency],
+) -> Vec<NisarSubsetFrequency> {
+    if selected.is_empty() {
+        vec![primary.clone()]
+    } else {
+        selected.to_vec()
+    }
+}
+
 fn selected_science_paths_from_selection(
     science_root: NisarScienceRoot,
-    frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
     polarizations: &[String],
 ) -> Vec<String> {
-    let frequency = match frequency {
-        NisarSubsetFrequency::A => "A",
-        NisarSubsetFrequency::B => "B",
-    };
-    polarizations
-        .iter()
-        .map(|polarization| science_root.selected_science_path(frequency, polarization))
-        .collect()
+    let mut paths = Vec::new();
+    for frequency in frequencies {
+        let label = match frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        for polarization in polarizations {
+            paths.push(science_root.selected_science_path(label, polarization));
+        }
+    }
+    paths
 }
 
 fn complement_ranges(

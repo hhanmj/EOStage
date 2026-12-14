@@ -1509,6 +1509,7 @@ fn nisar_prepared_intent_for(
         source_footprint: nisar_rectangle(0.0, 0.0, 10.0, 10.0),
         requested_geometry: nisar_rectangle(1.0, 1.0, 2.0, 2.0),
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: vec![NisarSubsetFrequency::A.clone()],
         selected_polarizations: vec!["HH".to_owned()],
     })
     .unwrap()

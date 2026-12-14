@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use chrono::{SecondsFormat, Utc};
 use insar_core::{
     DownloadLayout, FrozenSearchBatch, SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest,
-    StoreSearchBatchRequest,
+    StoreSearchBatchRequest, TaskLifecycleStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -164,7 +164,9 @@ impl ApplicationService {
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
 
-            let now_sec = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            let now_sec = Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z");
             let short_uuid = &Uuid::new_v4().simple().to_string()[..12];
             let task_id = format!("geodata-{clean_dataset}-{short_uuid}");
             let batch_id = format!("geodata-batch-{}", Uuid::new_v4().simple());
@@ -337,7 +339,7 @@ impl ApplicationService {
         );
         metadata.insert(
             "estimated_subset_bytes".to_owned(),
-            Value::String(request.estimated_bytes.to_string()),
+            json!(request.estimated_bytes),
         );
         let payload = Map::new();
         let snapshot_item = SnapshotItem {
@@ -367,7 +369,9 @@ impl ApplicationService {
             schema_version: 1,
             batch_id: batch_id.clone(),
             provider_id: provider_id.clone(),
-            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            created_at: Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z"),
             aoi_name: "研究区范围".to_owned(),
             aoi_geojson: Some(polygon),
             query: query_map,
@@ -400,14 +404,18 @@ impl ApplicationService {
             output_root: request.output_root.clone(),
             layout: DownloadLayout::Direct,
             concurrency: 1,
-            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            created_at: Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z"),
         };
         self.with_business_runtime(|runtime| {
             let mut store = runtime
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let now_sec = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            let now_sec = Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z");
             let recorded = store.record_pending_external_download_task_atomic(
                 &provider_id,
                 &request.output_root,
@@ -429,7 +437,9 @@ impl ApplicationService {
 
     /// Finalize a pending background download task once its file landed:
     /// persist the completed result + telemetry and mark the task completed
-    /// in place (never a duplicate Download Center row).
+    /// in place (never a duplicate Download Center row). Returns `Ok(None)`
+    /// when the task row was already cancelled/stopped by the user — the
+    /// caller must then remove the partial file (never resurrect the row).
     pub fn finalize_pending_external_download_task(
         &self,
         request: &PendingExternalDownloadTaskRequest,
@@ -437,7 +447,7 @@ impl ApplicationService {
         saved_file_path: &Path,
         bytes_written: u64,
         elapsed_millis: u64,
-    ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
+    ) -> Result<Option<RecordedExternalDownloadTask>, ApplicationServiceError> {
         self.startup()?;
         let clean_dataset = sanitize_scalar(&request.dataset, "open_geodata", 48);
         let provider_id = format!("open_geodata.{clean_dataset}");
@@ -452,14 +462,18 @@ impl ApplicationService {
             output_root: request.output_root.clone(),
             layout: DownloadLayout::Direct,
             concurrency: 1,
-            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            created_at: Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z"),
         };
         self.with_business_runtime(|runtime| {
             let mut store = runtime
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let now_sec = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            let now_sec = Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z");
             let recorded = store.finalize_external_download_task_atomic(
                 &provider_id,
                 &request.output_root,
@@ -470,12 +484,90 @@ impl ApplicationService {
                 bytes_written,
                 elapsed_millis,
             )?;
-            Ok(RecordedExternalDownloadTask {
+            if recorded.is_none() {
+                // Cancellation won the atomic finalization race. Never leave
+                // a completed-looking file behind for a cancelled task.
+                if let Err(err) = std::fs::remove_file(saved_file_path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(ApplicationServiceError::InvalidRequest {
+                            reason: format!("cancelled subset cleanup failed: {err}"),
+                        });
+                    }
+                }
+            }
+            Ok(recorded.map(|recorded| RecordedExternalDownloadTask {
                 task_id: recorded.task_id,
                 revision: recorded.revision,
                 output_root: recorded.output_root,
                 already_recorded: recorded.already_recorded,
-            })
+            }))
+        })
+    }
+
+    /// Persist a background download failure onto its Store-tracked task row
+    /// so Download Center shows the failure cleanly (never a stuck Queued
+    /// row) with the structured error message.
+    pub fn mark_pending_external_download_task_failed(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        code: &str,
+        reason_zh: &str,
+    ) -> Result<(), ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let now_sec = Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z");
+            store
+                .mark_external_download_task_failed(task_id, item_id, code, reason_zh, &now_sec)?;
+            Ok(())
+        })
+    }
+
+    /// True when the visible background task row was cancelled/stopped by the
+    /// user — the background job checks this before starting a transfer and
+    /// before finalizing so a Download Center cancel is never bypassed.
+    pub fn pending_external_download_task_cancelled(&self, task_id: &str) -> bool {
+        self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            Ok(store
+                .load_task_record(task_id)
+                .ok()
+                .flatten()
+                .is_some_and(|task| {
+                    matches!(
+                        task.runtime.status,
+                        TaskLifecycleStatus::Cancelled | TaskLifecycleStatus::Paused
+                    )
+                }))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Startup recovery: mark orphaned Queued/Running background NISAR subset
+    /// rows (left by a crashed/restarted job) Failed so Download Center never
+    /// shows a permanently stuck pending row.
+    pub fn reconcile_stale_pending_external_download_tasks(
+        &self,
+    ) -> Result<u64, ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let now_sec = Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z");
+            Ok(store.reconcile_stale_external_download_tasks(&now_sec)?)
         })
     }
 

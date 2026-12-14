@@ -1074,6 +1074,15 @@ fn v2_prepared_intent(
     frequency: NisarSubsetFrequency,
     selected_polarizations: &[&str],
 ) -> NisarSubsetPreparedIntentV2 {
+    v2_prepared_intent_with_set(case, frequency, selected_polarizations, &[])
+}
+
+fn v2_prepared_intent_with_set(
+    case: &ReadyCase,
+    frequency: NisarSubsetFrequency,
+    selected_polarizations: &[&str],
+    selected_frequencies: &[NisarSubsetFrequency],
+) -> NisarSubsetPreparedIntentV2 {
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: "asf.nasa.earthdata".to_owned(),
@@ -1132,6 +1141,7 @@ fn v2_prepared_intent(
         .unwrap()
         .clone(),
         selected_frequency: frequency,
+        selected_frequencies: selected_frequencies.to_vec(),
         selected_polarizations: selected_polarizations
             .iter()
             .map(|polarization| (*polarization).to_owned())
@@ -2647,6 +2657,32 @@ fn official_multi_frequency_inventory_omits_unselected_science_payload() {
     assert!(artifact
         .group("/science/LSAR/RSLC/swaths/frequencyB")
         .is_err());
+}
+
+#[test]
+fn dual_frequency_v2_inventory_includes_both_science_groups() {
+    let case = ready_case("dual-frequency-v2-inventory");
+    let intent = v2_prepared_intent_with_set(
+        &case,
+        NisarSubsetFrequency::A,
+        &["HH"],
+        &[NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+    );
+    let inventory = NisarSubsetVerifiedMetadataInventoryV2::from_verified_offline_metadata_hdf5(
+        &intent,
+        v2_source_validator(&case.source_path),
+        &case.source_path,
+        &|| false,
+    )
+    .unwrap();
+    assert!(inventory
+        .selected_science()
+        .iter()
+        .any(|science| science.source_path() == SCIENCE_PATH));
+    assert!(inventory
+        .selected_science()
+        .iter()
+        .any(|science| science.source_path() == B_HH_PATH));
 }
 
 #[test]

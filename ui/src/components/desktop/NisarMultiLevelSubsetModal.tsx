@@ -73,6 +73,7 @@ export interface NisarMultiLevelSubsetModalProps {
     outputDir: string;
     frequencies: ("frequencyA" | "frequencyB")[];
     datasets: string[];
+    estimatedSubsetBytes: number;
   }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   onClose: () => void;
   onSubmitted: () => Promise<void> | void;
@@ -502,6 +503,7 @@ export function NisarMultiLevelSubsetModal({
           product_level: level,
           band,
           frequency: selectedFrequencies[0] === "frequencyB" ? "frequencyB" : "frequencyA",
+          frequencies: selectedFrequencies,
           datasets: selectedLayers,
         },
       })) as Record<string, any> | null;
@@ -551,53 +553,11 @@ export function NisarMultiLevelSubsetModal({
     // progress/waiting lives in the Download Center. NEVER fall back to an
     // inline remote HDF5 download here — that would block the modal for the
     // whole transfer (the subset-size-proportional stall).
-    // RSLC: dual-frequency (frequencyA + frequencyB) subsetting writes BOTH
-    // frequency groups into one *_SUBSET.h5 — the multi-frequency V1 Range
-    // subsetter does that cleanly (and skips a missing frequencyB
-    // gracefully), and each scene's job creates a VISIBLE Store-tracked
-    // queued task row immediately (non-blocking, Download Center live).
-    // Single-frequency RSLC keeps the Store-backed V2 prepared-intent path.
-    if (level === "RSLC" && selectedFrequencies.length > 1) {
-      const queued: string[] = [];
-      const failures: string[] = [];
-      for (const sc of scenes) {
-        const url = extractNisarSubsetDownloadUrl(sc);
-        if (!url) {
-          failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
-          continue;
-        }
-        try {
-          const res = await onSubmitBackgroundSubset?.({
-            scene: sc,
-            url,
-            productLevel: level,
-            band,
-            bbox: editBbox,
-            outputDir: cleanOut,
-            frequencies: selectedFrequencies,
-            datasets: selectedLayers,
-          });
-          if (!res || res.ok !== true || res.queued !== true) {
-            throw new Error(res?.error || "AOI 裁剪任务提交失败");
-          }
-          queued.push(sc.scene_id);
-        } catch (err) {
-          failures.push(`${formatHumanSceneLabel(sc)}: ${formatBridgeErrorValue(err)}`);
-        }
-      }
-      if (queued.length > 0) {
-        const summaryMsg = `已创建 ${queued.length}/${scenes.length} 景 NISAR ${band}-Band ${level} 双频段 AOI 裁剪任务（frequencyA+frequencyB，后台执行），请在下载中心查看进度。`;
-        setResultNote(summaryMsg);
-        emitTopToast({ tone: "success", text: summaryMsg });
-        onClose();
-      }
-      if (failures.length > 0) {
-        setErrorMsg(failures.slice(0, 2).join("；"));
-      }
-      setSubmitBusy(false);
-      return;
-    }
-
+    //
+    // Dual-frequency (frequencyA + frequencyB, the Owner-Option-A default)
+    // ALSO runs through the V2 lifecycle: the prepared intent freezes BOTH
+    // frequency groups and the V2 subsetter writes both into the single
+    // *_SUBSET.h5 (gracefully skipping a granule's missing frequencyB).
     if (level === "RSLC") {
       if (!onSubmitRslcBatch) {
         setErrorMsg(
@@ -613,7 +573,7 @@ export function NisarMultiLevelSubsetModal({
           sceneEstimates: instantEstimate.perSceneEstimates,
         });
         await onSubmitRslcBatch({
-          frequency: selectedFrequencies[0] === "frequencyB" ? "B" : "A",
+          frequencies: selectedFrequencies.map((f) => (f === "frequencyB" ? "B" : "A")),
           polarizations: selectedLayers,
           aoiBbox: editBbox,
           aoiGeometry: requestedGeometry,
@@ -667,6 +627,7 @@ export function NisarMultiLevelSubsetModal({
           outputDir: cleanOut,
           frequencies: selectedFrequencies,
           datasets: selectedLayers,
+          estimatedSubsetBytes: estSceneBytes,
         });
         if (!res || res.ok !== true || res.queued !== true) {
           throw new Error(res?.error || "AOI 裁剪任务提交失败");
@@ -875,6 +836,12 @@ export function NisarMultiLevelSubsetModal({
                           data-testid={`nisar-multilevel-frequency-${freq}`}
                           checked={checked}
                           onChange={(e) => {
+                          if (!e.target.checked) {
+                            // m1: never let the user uncheck the LAST remaining
+                            // frequency — at least one must stay selected so the
+                            // submit never silently degrades to a default.
+                            if (selectedFrequencies.length <= 1) return;
+                          }
                           setSelectedFrequencies((prev) =>
                             e.target.checked
                               ? prev.includes(freq)

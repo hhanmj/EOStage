@@ -399,4 +399,47 @@ mod tests {
         let plain = json!({"title": "card"});
         assert!(rewrite_nisar_subset(&intent, &plain).unwrap().is_none());
     }
+
+    #[test]
+    fn output_dir_and_nisar_subset_rewrites_compose() {
+        // M1: choosing BOTH an output dir and the NISAR subset flag must
+        // keep options.output_root and card_snapshot.output_dir — the two
+        // rewrites compose instead of the second replacing the first.
+        let intent = json!({
+            "steps": [
+                {
+                    "tool_id": "create_task",
+                    "label_zh": "创建下载任务",
+                    "input": { "batch_id": "nisar-batch", "options": { "output_root": "/data/out" } },
+                }
+            ],
+            "card_snapshot": {
+                "title": "NISAR 下载",
+                "output_dir": "/data/old",
+                "output_dir_source": "default"
+            },
+        });
+        let with_dir = rewrite_output_dir(&intent, "/data/chosen").expect("dir rewrite");
+        let composed = rewrite_nisar_subset(&with_dir, &json!({"nisar_subset": true}))
+            .expect("subset rewrite")
+            .expect("the card asked for subsetting");
+        let options = composed["steps"][0]["input"]["options"]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            options.get("output_root").and_then(Value::as_str),
+            Some("/data/chosen"),
+            "the chosen output dir must survive the subset rewrite"
+        );
+        assert_eq!(
+            options.get("nisar_subset").and_then(Value::as_bool),
+            Some(true)
+        );
+        let card = composed["card_snapshot"].as_object().unwrap();
+        assert_eq!(
+            card.get("output_dir").and_then(Value::as_str),
+            Some("/data/chosen"),
+            "card_snapshot.output_dir must be rewritten, not reverted"
+        );
+    }
 }

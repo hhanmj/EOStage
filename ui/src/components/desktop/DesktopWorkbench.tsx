@@ -8237,6 +8237,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         expected_workbench_revision: session.sourceBatchRevision,
         subset_draft_geometry: structuredClone(draft.requestedGeometry) as DesktopJsonObject,
         selected_frequency: draft.selectedFrequency,
+        selected_frequencies: [draft.selectedFrequency],
         selected_polarizations: [...draft.selectedPolarizations],
       });
       if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
@@ -14138,7 +14139,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           onSubmitRslcBatch={
             nisarMultiLevelModalSession.batchId && typeof nisarMultiLevelModalSession.batchRevision === "number"
-              ? async ({ frequency, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
+              ? async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
                   const confirmSearchToken = searchRunTokenRef.current;
                   const confirmSourceGen = sourceSwitchGenerationRef.current;
                   const confirmModeGen = modeSwitchGenerationRef.current;
@@ -14147,7 +14148,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     source_item_ids: targetSceneIds,
                     expected_workbench_revision: nisarMultiLevelModalSession.batchRevision!,
                     subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
-                    selected_frequency: frequency ?? "A",
+                    selected_frequency: subFreqs?.[0] ?? "A",
+                    selected_frequencies: subFreqs ?? ["A"],
                     selected_polarizations: [...subPols],
                   });
                   if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
@@ -14199,6 +14201,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ],
               output_dir: req.outputDir,
               frequencies: req.frequencies,
+              estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
               datasets: req.datasets,
             })) as Record<string, any> | null;
             if (!res || res.ok !== true || res.queued !== true) {

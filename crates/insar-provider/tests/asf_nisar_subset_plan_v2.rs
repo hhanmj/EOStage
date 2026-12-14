@@ -161,6 +161,7 @@ fn draft(requested_geometry: Map<String, Value>) -> AsfNisarSubsetPlanDraftV2 {
     AsfNisarSubsetPlanDraftV2 {
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HV".to_owned(), "HH".to_owned(), "HH".to_owned()],
         source_dependency_graph: dependency_graph(),
         transfer_estimate: None,
@@ -178,6 +179,7 @@ fn provider_prepares_intent_without_dependency_graph_and_preserves_source_projec
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: rectangle(37.0, 10.0, 38.0, 11.0),
             selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HV".to_owned(), "HH".to_owned()],
         },
     )
@@ -203,6 +205,7 @@ fn provider_accepts_catalog_valid_vh_and_a_vv_and_canonicalizes_duplicates() {
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: rectangle(37.0, 10.0, 38.0, 11.0),
             selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["VV".to_owned(), "VH".to_owned(), "VV".to_owned()],
         },
     )
@@ -220,6 +223,7 @@ fn provider_accepts_frequency_b_vv_vh_and_rejects_unsorted_profile() {
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: rectangle(37.0, 10.0, 38.0, 11.0),
             selected_frequency: NisarSubsetFrequency::B,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["VV".to_owned(), "VH".to_owned()],
         },
     )
@@ -256,6 +260,7 @@ fn provider_accepts_frequency_b_vv_vh_and_rejects_unsorted_profile() {
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry: rectangle(37.0, 10.0, 38.0, 11.0),
             selected_frequency: NisarSubsetFrequency::B,
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["VV".to_owned(), "VH".to_owned()],
         },
     )

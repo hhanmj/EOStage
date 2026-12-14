@@ -1502,11 +1502,39 @@ impl SourceMetadataSelection {
         prepared_intent: &NisarSubsetPreparedIntentV2,
     ) -> Result<Self, NisarSubsetWriteError> {
         let frequency = prepared_intent.selected_frequency.clone();
-        let frequency_label = frequency_label(&frequency).to_owned();
         let science_root =
             NisarScienceRoot::from_source_identity(&prepared_intent.source_product_identity)
                 .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-        let root = format!("{}/frequency{frequency_label}", science_root.swaths_path());
+        // Dual-frequency: selected_science covers EVERY selected frequency
+        // group's polarizations so the dependency graph, execution ranges and
+        // writer copy all groups into the single *_SUBSET.h5 (a granule
+        // missing a group simply has no datasets to enumerate there).
+        let mut selected_science: Vec<NisarSubsetVerifiedSelectedScienceV2> = Vec::new();
+        let mut mask_paths: Vec<String> = Vec::new();
+        let mut required_mask_paths: Vec<String> = Vec::new();
+        let mut frequency_labels: Vec<String> = Vec::new();
+        let mut frequencies = prepared_intent.selected_frequencies.clone();
+        if frequencies.is_empty() {
+            frequencies.push(prepared_intent.selected_frequency.clone());
+        }
+        for frequency in frequencies {
+            let label = frequency_label(&frequency);
+            if !frequency_labels.iter().any(|existing| existing == label) {
+                frequency_labels.push(label.to_owned());
+            }
+            let root = format!("{}/frequency{label}", science_root.swaths_path());
+            for polarization in &prepared_intent.selected_polarizations {
+                selected_science.push(NisarSubsetVerifiedSelectedScienceV2 {
+                    frequency: frequency.clone(),
+                    polarization: polarization.clone(),
+                    source_path: format!("{root}/{polarization}"),
+                });
+            }
+            mask_paths.push(format!("{root}/inputDataExceptionMask"));
+            if frequency == prepared_intent.selected_frequency {
+                required_mask_paths.push(format!("{root}/inputDataExceptionMask"));
+            }
+        }
         Ok(Self {
             expected_file_name: prepared_intent.source_asset_identity.file_name.clone(),
             product_specification_version: prepared_intent
@@ -1515,18 +1543,10 @@ impl SourceMetadataSelection {
                 .clone(),
             primary_frequency: frequency.clone(),
             science_root,
-            selected_frequency_labels: vec![frequency_label],
-            selected_science: prepared_intent
-                .selected_polarizations
-                .iter()
-                .map(|polarization| NisarSubsetVerifiedSelectedScienceV2 {
-                    frequency: frequency.clone(),
-                    polarization: polarization.clone(),
-                    source_path: format!("{root}/{polarization}"),
-                })
-                .collect(),
-            mask_paths: vec![format!("{root}/inputDataExceptionMask")],
-            required_mask_paths: vec![format!("{root}/inputDataExceptionMask")],
+            selected_frequency_labels: frequency_labels,
+            selected_science,
+            mask_paths,
+            required_mask_paths,
         })
     }
 }

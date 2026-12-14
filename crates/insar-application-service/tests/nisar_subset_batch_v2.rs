@@ -502,6 +502,7 @@ fn prepare_request(
         expected_workbench_revision: 0,
         subset_draft_geometry: geometry,
         selected_frequency: "A".to_owned(),
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HH".to_owned()],
     }
 }
@@ -607,6 +608,7 @@ fn bhoonidhi_sband_batch_confirm_and_append_preserve_ssar_authority() {
             expected_workbench_revision: 0,
             subset_draft_geometry: requested_geometry,
             selected_frequency: "A".to_owned(),
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["RH".to_owned()],
         })
         .expect("reviewed Bhoonidhi S-band batch prepares");
@@ -930,6 +932,32 @@ fn batch_prepare_uses_exact_core_intersection_and_excludes_no_overlap_items() {
 }
 
 #[test]
+fn dual_frequency_batch_prepare_freezes_both_groups_through_v2() {
+    let database = TempStore::new("prepare-dual-frequency");
+    freeze_source(&database.0);
+    let service = fixture_service(&database.0);
+    let mut request = prepare_request(vec![ITEM_1.to_owned()], rectangle(-1.0, -1.0, 2.0, 2.0));
+    request.selected_frequencies = vec!["A".to_owned(), "B".to_owned()];
+    let prepared = service.prepare_nisar_subset_batch_v2(&request).unwrap();
+    assert_eq!(prepared.intents.len(), 1);
+    assert_eq!(
+        prepared.intents[0].intent.selected_frequencies,
+        vec![
+            insar_core::NisarSubsetFrequency::A,
+            insar_core::NisarSubsetFrequency::B
+        ]
+    );
+    assert_eq!(
+        prepared.intents[0].intent.selected_frequency,
+        insar_core::NisarSubsetFrequency::A
+    );
+    let roundtrip: insar_core::NisarSubsetPreparedIntentV2 =
+        serde_json::from_str(&prepared.intents[0].intent.canonical_json().unwrap()).unwrap();
+    assert_eq!(roundtrip, prepared.intents[0].intent);
+    roundtrip.validate().unwrap();
+}
+
+#[test]
 fn batch_prepare_rejects_duplicate_missing_excess_and_stale_selection() {
     let database = TempStore::new("prepare-invalid");
     freeze_source(&database.0);
@@ -1245,6 +1273,7 @@ fn append_preflight_reports_frequency_and_polarization_exclusions() {
             expected_workbench_revision: 0,
             subset_draft_geometry: rectangle(-1.0, -1.0, 25.0, 25.0),
             selected_frequency: "A".to_owned(),
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HV".to_owned()],
         })
         .unwrap();
@@ -1917,6 +1946,37 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             .and_then(Value::as_str),
         Some("http_range")
     );
+    assert_eq!(
+        task.snapshot.candidates[0]
+            .metadata
+            .get("estimated_subset_bytes")
+            .and_then(Value::as_u64),
+        Some(158_000_000),
+        "estimated_subset_bytes must use the same numeric type as size_bytes"
+    );
+    let duplicate = service
+        .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: "NISAR_L1_PR_RSLC_AOI_SUBSET_001".to_owned(),
+            display_name: "NISAR AOI 子集".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([116.9, 31.2, 117.2, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 158_000_000,
+        })
+        .expect("duplicate submit must reuse the pending row");
+    assert!(duplicate.already_recorded);
+    assert_eq!(duplicate.task_id, recorded.task_id);
+    assert_eq!(
+        TaskStore::open(&database.0)
+            .unwrap()
+            .load_scheduler_tasks()
+            .unwrap()
+            .len(),
+        1,
+        "double submit must not create a second task row"
+    );
 
     // Finalizing lands the real bytes in place (no duplicate row).
     let saved = output_root.join("NISAR_L1_PR_RSLC_AOI_SUBSET_001_SUBSET.h5");
@@ -1939,6 +1999,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             1_200,
         )
         .expect("pending task must finalize in place");
+    let finalized = finalized.expect("task was not cancelled; must finalize");
     assert_eq!(finalized.task_id, recorded.task_id);
     let completed = {
         let store = TaskStore::open(&database.0).unwrap();
@@ -1951,4 +2012,189 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
         completed.runtime.status,
         TaskLifecycleStatus::Completed
     ));
+}
+
+#[test]
+fn background_download_error_marks_store_row_failed_with_message() {
+    let database = TempStore::new("bg-error-failed");
+    let service = fixture_service(&database.0);
+    let output_root = std::env::temp_dir().join("nisar-bg-error-output");
+    let _ = std::fs::create_dir_all(&output_root);
+    let recorded = service
+        .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: "NISAR_BG_ERROR".to_owned(),
+            display_name: "NISAR BG Error".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([116.9, 31.2, 117.2, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 158_000_000,
+        })
+        .expect("pending task must be created");
+    // A failed background download must mark the Store row Failed with the
+    // persisted error message — never leave it stuck Queued.
+    service
+        .mark_pending_external_download_task_failed(
+            &recorded.task_id,
+            "NISAR_BG_ERROR",
+            "NISAR_SUBSET_BACKGROUND_FAILED",
+            "远端 HDF5 裁剪任务执行失败",
+        )
+        .expect("failure must be persisted");
+    let failed = {
+        let store = TaskStore::open(&database.0).unwrap();
+        store
+            .load_task_record(&recorded.task_id)
+            .unwrap()
+            .expect("task row must exist")
+    };
+    assert!(matches!(failed.runtime.status, TaskLifecycleStatus::Failed));
+    let download = TaskStore::open(&database.0)
+        .unwrap()
+        .load_download_snapshot(&recorded.task_id)
+        .unwrap();
+    let result = download
+        .results
+        .iter()
+        .find(|result| result.item_id == "NISAR_BG_ERROR")
+        .expect("persisted failure result");
+    assert_eq!(result.outcome, insar_core::DownloadOutcome::Failed);
+    assert_eq!(
+        result.failure.as_ref().map(|failure| failure.code.as_str()),
+        Some("NISAR_SUBSET_BACKGROUND_FAILED")
+    );
+    assert_eq!(
+        result
+            .failure
+            .as_ref()
+            .map(|failure| failure.reason_zh.as_str()),
+        Some("远端 HDF5 裁剪任务执行失败")
+    );
+}
+
+#[test]
+fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
+    let database = TempStore::new("bg-cancel");
+    let service = fixture_service(&database.0);
+    let output_root = std::env::temp_dir().join("nisar-bg-cancel-output");
+    let _ = std::fs::create_dir_all(&output_root);
+    let recorded = service
+        .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: "NISAR_BG_CANCEL".to_owned(),
+            display_name: "NISAR BG Cancel".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([116.9, 31.2, 117.2, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 158_000_000,
+        })
+        .expect("pending task must be created");
+    // Simulate the user cancelling the row in Download Center.
+    {
+        let current = TaskStore::open(&database.0)
+            .unwrap()
+            .load_task_record(&recorded.task_id)
+            .unwrap()
+            .unwrap();
+        TaskStore::open(&database.0)
+            .unwrap()
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: current.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: format!("{}:cancel", recorded.task_id),
+                occurred_at: "2026-12-01T00:00:00Z".to_owned(),
+            })
+            .unwrap();
+    }
+    let saved = output_root.join("NISAR_BG_CANCEL_SUBSET.h5");
+    std::fs::write(&saved, b"partial-bytes").unwrap();
+    let finalized = service
+        .finalize_pending_external_download_task(
+            &PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: "NISAR_BG_CANCEL".to_owned(),
+                display_name: "NISAR BG Cancel".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([116.9, 31.2, 117.2, 31.5]),
+                output_root: output_root.clone(),
+                estimated_bytes: 158_000_000,
+            },
+            &recorded.task_id,
+            std::path::Path::new(&saved),
+            20_000_000,
+            1_200,
+        )
+        .expect("finalize must succeed even for a cancelled task");
+    assert!(
+        finalized.is_none(),
+        "a user-cancelled task must never be resurrected to Completed"
+    );
+    assert!(
+        !saved.exists(),
+        "the partial file must be removed for a cancelled task"
+    );
+    let store = TaskStore::open(&database.0).unwrap();
+    let task = store
+        .load_task_record(&recorded.task_id)
+        .unwrap()
+        .expect("task row must exist");
+    assert!(matches!(
+        task.runtime.status,
+        TaskLifecycleStatus::Cancelled
+    ));
+}
+
+#[test]
+fn startup_recovery_marks_stale_pending_external_rows_failed() {
+    let database = TempStore::new("bg-startup-recovery");
+    let service = fixture_service(&database.0);
+    let output_root = std::env::temp_dir().join("nisar-bg-recovery-output");
+    let _ = std::fs::create_dir_all(&output_root);
+    // Two orphaned Queued rows (their background jobs died with a crash).
+    for index in 0..2 {
+        service
+            .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: format!("NISAR_BG_STALE_{index}"),
+                display_name: format!("NISAR BG Stale {index}"),
+                acquisition_datetime: None,
+                bbox: Some([116.9, 31.2, 117.2, 31.5]),
+                output_root: output_root.clone(),
+                estimated_bytes: 158_000_000,
+            })
+            .expect("stale pending task must be created");
+    }
+    // A fresh service startup (as after a crash/restart) must reconcile the
+    // orphaned rows to Failed instead of leaving them Queued forever.
+    let recovered_service =
+        ApplicationService::new(ApplicationServiceConfig::business_store(database.0.clone()));
+    recovered_service
+        .reconcile_stale_pending_external_download_tasks()
+        .expect("startup recovery must reconcile stale rows");
+    for task in recovered_service.task_overview().unwrap().queue {
+        assert!(!matches!(
+            task.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        ));
+        if task
+            .dataset_id
+            .as_deref()
+            .map(|d| d.contains("nisar_hdf5_subset"))
+            .unwrap_or(false)
+        {
+            assert!(matches!(task.status, TaskLifecycleStatus::Failed));
+            assert!(task
+                .failure_codes
+                .iter()
+                .any(|code| { code.code.contains("NISAR_SUBSET_BACKGROUND_INTERRUPTED") }));
+        }
+    }
 }

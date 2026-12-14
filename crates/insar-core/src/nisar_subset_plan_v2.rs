@@ -320,6 +320,10 @@ pub struct NisarSubsetPreparedIntentV2 {
     pub requested_geometry: NisarSubsetGeometryV2,
     pub effective_geometry: NisarSubsetGeometryV2,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency writes both into one
+    /// `*_SUBSET.h5`; empty falls back to the single primary frequency).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub transfer_mode: NisarSubsetTransferModeV2,
     pub quality_status: NisarSubsetQualityStatusV2,
@@ -339,6 +343,9 @@ pub struct NisarSubsetPreparedIntentBuildInputV2 {
     pub source_footprint: Map<String, Value>,
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency writes both into one
+    /// `*_SUBSET.h5`). Empty defaults to the single primary frequency.
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
 }
 
@@ -364,6 +371,10 @@ pub struct NisarSubsetPlanV2 {
     pub requested_geometry: NisarSubsetGeometryV2,
     pub effective_geometry: NisarSubsetGeometryV2,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency; empty falls back to the
+    /// single primary frequency).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub source_dependency_graph: NisarSubsetSourceDependencyGraphV2,
     pub required_dependencies: NisarSubsetDependencyClosureV2,
@@ -389,6 +400,7 @@ pub struct NisarSubsetPlanDraftV2 {
     pub source_footprint: Map<String, Value>,
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub source_dependency_graph: NisarSubsetSourceDependencyGraphV2,
     pub source_estimate: Option<NisarSubsetByteEstimateV2>,
@@ -430,6 +442,27 @@ impl NisarSubsetPreparedIntentV2 {
             &input.selected_frequency,
             &selected_polarizations,
         )?;
+        // Dual-frequency normalization: empty falls back to the single
+        // primary frequency; the primary must stay the first entry.
+        let mut selected_frequencies = input.selected_frequencies;
+        if selected_frequencies.is_empty() {
+            selected_frequencies = vec![input.selected_frequency.clone()];
+        }
+        if selected_frequencies[0] != input.selected_frequency
+            || selected_frequencies.iter().any(|frequency| {
+                !matches!(frequency, NisarSubsetFrequency::A | NisarSubsetFrequency::B)
+            })
+        {
+            return Err(NisarSubsetPlanV2Error::ContractInvalid(
+                "selected frequencies must start with the primary frequency and only contain A/B"
+                    .to_owned(),
+            ));
+        }
+        // Single-frequency intents retain the legacy serialized shape/digest;
+        // only dual-frequency intents persist an explicit frequency set.
+        if selected_frequencies.len() == 1 {
+            selected_frequencies.clear();
+        }
         let geometry = derive_nisar_subset_geometry_authority_v2(
             &input.source_footprint,
             &input.requested_geometry,
@@ -445,6 +478,7 @@ impl NisarSubsetPreparedIntentV2 {
             requested_geometry: geometry.requested_geometry,
             effective_geometry: geometry.effective_geometry,
             selected_frequency: input.selected_frequency,
+            selected_frequencies,
             selected_polarizations,
             transfer_mode: NisarSubsetTransferModeV2::RemoteRange,
             quality_status: NisarSubsetQualityStatusV2::Provisional,
@@ -487,6 +521,18 @@ impl NisarSubsetPreparedIntentV2 {
             &self.selected_frequency,
             &self.selected_polarizations,
         )?;
+        // Dual-frequency integrity (mirrors the prepared intent).
+        if (!self.selected_frequencies.is_empty()
+            && self.selected_frequencies[0] != self.selected_frequency)
+            || self.selected_frequencies.iter().any(|frequency| {
+                !matches!(frequency, NisarSubsetFrequency::A | NisarSubsetFrequency::B)
+            })
+        {
+            return Err(NisarSubsetPlanV2Error::ContractInvalid(
+                "selected frequencies must start with the primary frequency and only contain A/B"
+                    .to_owned(),
+            ));
+        }
         if self.transfer_mode != NisarSubsetTransferModeV2::RemoteRange
             || self.quality_status != NisarSubsetQualityStatusV2::Provisional
             || self.source_product_identity.quality_status != self.quality_status
@@ -548,6 +594,8 @@ impl NisarSubsetPreparedIntentV2 {
             requested_geometry_sha256: &'a str,
             effective_geometry_sha256: &'a str,
             selected_frequency: &'a NisarSubsetFrequency,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            selected_frequencies: Option<&'a [NisarSubsetFrequency]>,
             selected_polarizations: &'a [String],
             transfer_mode: NisarSubsetTransferModeV2,
             quality_status: NisarSubsetQualityStatusV2,
@@ -566,6 +614,8 @@ impl NisarSubsetPreparedIntentV2 {
             requested_geometry_sha256: &self.canonical_geometry_digest.requested_sha256,
             effective_geometry_sha256: &self.canonical_geometry_digest.effective_sha256,
             selected_frequency: &self.selected_frequency,
+            selected_frequencies: (!self.selected_frequencies.is_empty())
+                .then_some(self.selected_frequencies.as_slice()),
             selected_polarizations: &self.selected_polarizations,
             transfer_mode: self.transfer_mode,
             quality_status: self.quality_status,
@@ -600,6 +650,7 @@ impl NisarSubsetPlanV2 {
             source_footprint,
             requested_geometry,
             selected_frequency,
+            selected_frequencies,
             selected_polarizations,
             source_dependency_graph,
             source_estimate,
@@ -615,6 +666,7 @@ impl NisarSubsetPlanV2 {
                 source_footprint,
                 requested_geometry,
                 selected_frequency,
+                selected_frequencies,
                 selected_polarizations,
             })?;
         Self::build_from_prepared_intent(
@@ -658,6 +710,7 @@ impl NisarSubsetPlanV2 {
             requested_geometry: prepared_intent.requested_geometry,
             effective_geometry: prepared_intent.effective_geometry,
             selected_frequency: prepared_intent.selected_frequency,
+            selected_frequencies: prepared_intent.selected_frequencies,
             selected_polarizations: prepared_intent.selected_polarizations,
             source_dependency_graph: dependency.source_dependency_graph,
             required_dependencies: dependency.required_dependencies,
@@ -813,6 +866,7 @@ impl NisarSubsetPlanV2 {
             requested_geometry: self.requested_geometry.clone(),
             effective_geometry: self.effective_geometry.clone(),
             selected_frequency: self.selected_frequency.clone(),
+            selected_frequencies: self.selected_frequencies.clone(),
             selected_polarizations: self.selected_polarizations.clone(),
             transfer_mode: self.transfer_mode,
             quality_status: self.source_product_identity.quality_status,
@@ -866,6 +920,8 @@ impl NisarSubsetPlanV2 {
             requested_geometry_sha256: &'a str,
             effective_geometry_sha256: &'a str,
             selected_frequency: &'a NisarSubsetFrequency,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            selected_frequencies: Option<&'a [NisarSubsetFrequency]>,
             selected_polarizations: &'a [String],
             required_dependencies: &'a NisarSubsetDependencyClosureV2,
             transfer_mode: NisarSubsetTransferModeV2,
@@ -882,6 +938,8 @@ impl NisarSubsetPlanV2 {
             requested_geometry_sha256: &self.canonical_geometry_digest.requested_sha256,
             effective_geometry_sha256: &self.canonical_geometry_digest.effective_sha256,
             selected_frequency: &self.selected_frequency,
+            selected_frequencies: (!self.selected_frequencies.is_empty())
+                .then_some(self.selected_frequencies.as_slice()),
             selected_polarizations: &self.selected_polarizations,
             required_dependencies: &self.required_dependencies,
             transfer_mode: self.transfer_mode,

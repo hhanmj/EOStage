@@ -170,6 +170,9 @@ pub struct NisarSubsetGeolocationEvidenceV1 {
 pub struct AsfNisarSubsetPreparedIntentDraftV2 {
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency A+B; empty defaults to the
+    /// single primary frequency).
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
 }
 
@@ -179,6 +182,8 @@ pub struct AsfNisarSubsetPreparedIntentDraftV2 {
 pub struct AsfNisarSubsetPlanDraftV2 {
     pub requested_geometry: Map<String, Value>,
     pub selected_frequency: NisarSubsetFrequency,
+    /// All selected frequency groups (dual-frequency; empty defaults to primary).
+    pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
     pub source_dependency_graph: NisarSubsetSourceDependencyGraphV2,
     pub transfer_estimate: Option<NisarSubsetByteEstimateV2>,
@@ -232,6 +237,7 @@ pub fn prepare_nisar_subset_intent_v2(
         source_footprint: footprint,
         requested_geometry: draft.requested_geometry,
         selected_frequency: draft.selected_frequency,
+        selected_frequencies: draft.selected_frequencies,
         selected_polarizations: draft.selected_polarizations,
     })
     .map_err(plan_v2_error)
@@ -246,6 +252,7 @@ pub fn plan_nisar_subset_v2(
     let AsfNisarSubsetPlanDraftV2 {
         requested_geometry,
         selected_frequency,
+        selected_frequencies,
         selected_polarizations,
         source_dependency_graph,
         transfer_estimate,
@@ -257,6 +264,7 @@ pub fn plan_nisar_subset_v2(
         AsfNisarSubsetPreparedIntentDraftV2 {
             requested_geometry,
             selected_frequency,
+            selected_frequencies,
             selected_polarizations,
         },
     )?;
