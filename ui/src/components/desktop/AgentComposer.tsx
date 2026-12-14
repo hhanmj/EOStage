@@ -58,10 +58,8 @@ import {
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentContextHud } from "./AgentContextHud";
-import {
-  parseStoredModelSelection,
-  resolveActiveModelMeta,
-} from "@/shell/api/channelModels";
+import { resolveActiveModelMeta } from "@/shell/api/channelModels";
+import { readSessionModelSelection } from "@/shell/api/agentModelSelectionMemory";
 import {
   getPerformanceAndUsagePrefs,
   subscribePerformanceAndUsagePrefs,
@@ -113,6 +111,7 @@ export interface AgentComposerProps {
   };
   channels: AgentChannelView[];
   sessionId: string | null;
+  modelStale?: boolean;
   onModelChange?: (selection: AgentModelSelection | null) => void;
   onChannelGoSettings?: () => void;
   onOpenPerfSettings?: () => void;
@@ -195,6 +194,7 @@ export function AgentComposer({
   channelReadiness,
   channels,
   sessionId,
+  modelStale = false,
   onModelChange,
   onChannelGoSettings,
   contextRuns = [],
@@ -250,7 +250,7 @@ export function AgentComposer({
   const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(() => {
     try {
       return typeof window !== "undefined"
-        ? parseStoredModelSelection(window.localStorage.getItem("eostage.agent.modelSelection"))
+        ? readSessionModelSelection(sessionId)
         : null;
     } catch {
       return null;
@@ -538,12 +538,13 @@ export function AgentComposer({
   const effectiveBusyLock = busy && !allowSendWhileBusy;
 
   const canSend =
-    canSendComposer({
+    !modelStale &&
+    (canSendComposer({
       text: value,
       channelReady: channelReadiness.ready,
       busy: effectiveBusyLock,
     }) ||
-    (effectiveAttachments.length > 0 && channelReadiness.ready && !effectiveBusyLock);
+      (effectiveAttachments.length > 0 && channelReadiness.ready && !effectiveBusyLock));
 
   const handleAddFiles = useCallback(
     async (files: File[]) => {
@@ -1051,6 +1052,30 @@ export function AgentComposer({
             )}
           </div>
 
+          {modelStale && (
+            <div
+              data-testid="composer-model-stale-hint"
+              className="mt-1.5 flex items-center justify-between gap-2 rounded-[7px] border border-sp-line bg-sp-warning-bg/70 px-2.5 py-1 text-xs text-sp-warning-text"
+            >
+              <span className="min-w-0 truncate">
+                {t("agent.composer.modelStaleBanner")}
+              </span>
+              {onChannelGoSettings && (
+                <button
+                  type="button"
+                  data-testid="composer-switch-model-btn"
+                  onClick={() => {
+                    if (typeof window !== "undefined") {
+                      window.dispatchEvent(new window.CustomEvent("eostage:agent-open-model-picker"));
+                    }
+                  }}
+                  className="shrink-0 font-medium text-sp-accent hover:underline cursor-pointer"
+                >
+                  {t("agent.composer.modelStaleSwitch")}
+                </button>
+              )}
+            </div>
+          )}
           {!channelReadiness.ready && (Boolean(cleanText.trim()) || triedSubmitWithoutModel) && (
             <div
               data-testid="composer-model-required-hint"

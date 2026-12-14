@@ -409,9 +409,6 @@ test("4. AgentModelPicker always pins EOStage 官方 first above custom default 
   assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gpt-5.4");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-  await waitFor(() => view.getByTestId("model-picker-models-pane"));
-  assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
   const pane = await waitFor(() => view.getByTestId("model-picker-channels-pane"));
   assert.equal(view.queryByTestId("model-picker-default-option"), null);
 
@@ -597,9 +594,6 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    await waitFor(() => view.getByTestId("model-picker-models-pane"));
-    assert.equal(view.queryByTestId("model-picker-channels-pane"), null);
-    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
     await waitFor(() => view.getByTestId("model-picker-channels-pane"));
 
     // Custom channel is initially selected -> sync button must NOT render

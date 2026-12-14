@@ -446,7 +446,7 @@ test("composer sends picked model and level without pseudo default-model row", a
   assert.deepEqual(contexts[2]?.model, { channel_id: "main", model_id: "gpt-default" });
 });
 
-test("logged-out persisted paid model sends a live vision free model with an image", async () => {
+test("logged-out persisted paid model is stale: send is blocked until the user switches", async () => {
   Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
   const guest: AgentChannelView = {
     id: "eostage-official",
@@ -474,22 +474,22 @@ test("logged-out persisted paid model sends a live vision free model with an ima
   });
   const view = render(<DesktopAgentWorkbench openSessionId="session-1" />);
   const input = await waitFor(() => view.getByRole("textbox", { name: "科学需求输入框" }));
-  await waitFor(() => assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-text"));
-  const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "guest-image.png", { type: "image/png" });
-  await act(async () => {
-    fireEvent.paste(input, {
-      clipboardData: {
-        items: [{ kind: "file", getAsFile: () => pngFile }],
-        files: [pngFile],
-      },
-    });
-  });
+  // The stale identity stays visible and the recovery banner explains it.
+  await waitFor(() => assert.equal(view.getByTestId("agent-model-picker-label").textContent, "paid-model"));
+  assert.ok(view.getByTestId("composer-model-stale-hint"));
+
+  // Sending is refused until the user picks an available free model.
+  fireEvent.change(input, { target: { value: "你好" } });
+  fireEvent.click(view.getByRole("button", { name: "发送" }));
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(contexts.length, 0);
+
+  fireEvent.click(view.getByTestId("composer-switch-model-btn"));
+  fireEvent.click(await waitFor(() => view.getByTestId("model-picker-model-free-vision")));
   await waitFor(() => assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-vision"));
-  fireEvent.change(input, { target: { value: "你好，你能看见图片吗" } });
   fireEvent.click(view.getByRole("button", { name: "发送" }));
   await waitFor(() => assert.equal(contexts.length, 1));
   assert.deepEqual(contexts[0]?.model, { channel_id: "eostage-official", model_id: "free-vision" });
-  assert.equal(contexts[0]?.attachments?.[0]?.kind, "image");
 });
 
 test("fresh logged-out image chat displays and sends the vision free model with null initial selection", async () => {

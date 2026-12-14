@@ -230,9 +230,20 @@ import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import {
   parseStoredModelSelection,
   resolveEffectiveModelSelection,
+  resolveSelectionHealth,
+  filterEnabledChannelGroups,
 } from "@/shell/api/channelModels";
+import {
+  CHANNEL_PREFERENCES_CHANGED_EVENT,
+  loadDisabledChannelModels,
+  loadDisabledProviders,
+} from "@/lib/channelPreferences";
 import { setChannelHealth } from "@/shell/api/channelHealth";
 import { AgentComposer } from "./AgentComposer";
+import {
+  readSessionModelSelection,
+  saveSessionModelSelection,
+} from "@/shell/api/agentModelSelectionMemory";
 import { AgentConfirmCard } from "./AgentConfirmCard";
 import { AgentPlanCard } from "./AgentPlanCard";
 import { useAgentActiveSession } from "./agentSessionHooks";
@@ -296,9 +307,6 @@ const fixturePermissionViewFactory = import.meta.env.DEV ? createFixturePermissi
 export const historyFixtureSessionsFactory = fixtureSessionsFactory;
 export const stopAllFixtureFactory = import.meta.env.DEV ? createFixtureStopAllResult__fixture : null;
 
-const AGENT_MODEL_SELECTION_STORAGE_KEY = "eostage.agent.modelSelection";
-const sessionModelSelections: Record<string, AgentModelSelection | null> = {};
-
 const runThinkingStartedAtCache = new Map<string, number>();
 
 function ensureCachedRunStartedAt(runId: string, candidateMs?: number | null): number {
@@ -312,16 +320,6 @@ function ensureCachedRunStartedAt(runId: string, candidateMs?: number | null): n
   const now = Date.now();
   runThinkingStartedAtCache.set(runId, now);
   return now;
-}
-
-function readStoredModelSelection(): AgentModelSelection | null {
-  try {
-    return typeof window !== "undefined"
-      ? parseStoredModelSelection(window.localStorage.getItem(AGENT_MODEL_SELECTION_STORAGE_KEY))
-      : null;
-  } catch {
-    return null;
-  }
 }
 
 export interface DesktopAgentWorkbenchProps {
@@ -2357,18 +2355,77 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [activeDraftKey]
   );
-  const modelSelectionRef = useRef<AgentModelSelection | null>(readStoredModelSelection());
+  const modelSelectionRef = useRef<AgentModelSelection | null>(readSessionModelSelection(null));
   const [modelSelectionVersion, setModelSelectionVersion] = useState(0);
+  const [modelStale, setModelStale] = useState(false);
+  // Preference revision keeps composer health and the send boundary in sync with
+  // the picker's enabled projection when models are disabled in settings.
+  const [modelEnabledRevision, setModelEnabledRevision] = useState(0);
+  useEffect(() => {
+    const onPreferencesChanged = () => setModelEnabledRevision((v) => v + 1);
+    window.addEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, onPreferencesChanged);
+    return () => window.removeEventListener(CHANNEL_PREFERENCES_CHANGED_EVENT, onPreferencesChanged);
+  }, []);
+  // The same enabled channel/model projection the picker uses: disabled
+  // providers/models must make a remembered choice stale here too.
+  const enabledModelChannels = useMemo(() => {
+    const disabledProviders = loadDisabledProviders();
+    const disabledModelsByChannel: Record<string, Record<string, boolean>> = {};
+    for (const ch of channels) {
+      disabledModelsByChannel[ch.id] = loadDisabledChannelModels(ch.id);
+    }
+    return filterEnabledChannelGroups(channels, disabledProviders, disabledModelsByChannel).map((group) => ({
+      ...group.channel,
+      model: group.models.some((m) => m.id === group.channel.model)
+        ? group.channel.model
+        : group.models[0].id,
+      models: group.models,
+    }));
+  }, [channels, modelEnabledRevision]);
+  const hasImageAttachments = sessionHasImages || composerAttachments.some(
+    (attachment) => attachment.kind === "image",
+  );
   const handleModelSelectionChange = useCallback(
     (selection: AgentModelSelection | null) => {
       modelSelectionRef.current = selection;
-      const key = activeSessionId || "__global__";
-      sessionModelSelections[key] = selection;
-      sessionModelSelections["__global__"] = selection;
+      // Restoring a conversation's own persisted choice is not an explicit
+      // choice: storage (and the global default) stays untouched.
+      const remembered = readSessionModelSelection(activeSessionId);
+      const isRestored =
+        remembered?.channel_id === selection?.channel_id &&
+        remembered?.model_id === selection?.model_id &&
+        (remembered?.reasoning_level ?? null) === (selection?.reasoning_level ?? null);
+      if (isRestored) {
+        setModelSelectionVersion((v) => v + 1);
+        return;
+      }
+      // A conversation with no own entry receiving its resolved backend default
+      // (picker "none" hydration) is a restore, not an explicit choice: keep
+      // storage — and the global default — untouched.
+      if (!remembered && selection) {
+        const resolvedDefault = resolveEffectiveModelSelection(enabledModelChannels, null, {
+          preferVision: hasImageAttachments,
+        });
+        if (
+          resolvedDefault &&
+          selection.channel_id === resolvedDefault.channel_id &&
+          selection.model_id === resolvedDefault.model_id
+        ) {
+          setModelSelectionVersion((v) => v + 1);
+          return;
+        }
+      }
+      saveSessionModelSelection(activeSessionId, selection);
       setModelSelectionVersion((v) => v + 1);
     },
     [activeSessionId]
   );
+  useEffect(() => {
+    const health = resolveSelectionHealth(enabledModelChannels, modelSelectionRef.current, {
+      preferVision: hasImageAttachments,
+    });
+    setModelStale(health.status === "stale");
+  }, [enabledModelChannels, modelSelectionVersion, activeSessionId, hasImageAttachments]);
   const [loadedAttachmentsByKey, setLoadedAttachmentsByKey] = useState<
     Record<string, string | "failed">
   >({});
@@ -2461,12 +2518,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
     sessionDraftsRef.current[nextDraftKey] = rememberedDraft;
     setInputTextState(rememberedDraft);
     const sessionKey = activeSessionId || "__global__";
-    modelSelectionRef.current = Object.prototype.hasOwnProperty.call(
-      sessionModelSelections,
-      sessionKey
-    )
-      ? sessionModelSelections[sessionKey]
-      : readStoredModelSelection();
+    modelSelectionRef.current = readSessionModelSelection(activeSessionId);
+    // The ref now holds the CURRENT session's initialized selection; recompute
+    // composer health immediately so a stale previous session cannot leak a
+    // send lock into a healthy default/no-entry conversation (and vice versa).
+    setModelSelectionVersion((v) => v + 1);
   }, [activeSessionId]);
 
   // 10. 滚动跟随与跳至最新 (基线 4b-2)
@@ -3085,9 +3141,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             const sessionKey = activeSessionId || "__global__";
             const currentSel = resolveEffectiveModelSelection(
               channels,
-              Object.prototype.hasOwnProperty.call(sessionModelSelections, sessionKey)
-                ? sessionModelSelections[sessionKey]
-                : modelSelectionRef.current ?? readStoredModelSelection()
+              readSessionModelSelection(activeSessionId) ?? modelSelectionRef.current
             );
             const fallbackDefaultCh =
               channels.find((c) => c.is_default && c.key_ready) ??
@@ -4105,13 +4159,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
         createdSessionPendingSendRef.current = created.session_id;
         lastProcessedWorkspaceSeqRef.current = 0;
         const draftSelection = resolveEffectiveModelSelection(
-          channels,
-          Object.prototype.hasOwnProperty.call(sessionModelSelections, "__global__")
-            ? sessionModelSelections["__global__"]
-            : (modelSelectionRef.current ?? readStoredModelSelection()),
-          { preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image") }
+          enabledModelChannels,
+          readSessionModelSelection(null) ?? modelSelectionRef.current,
+          { preferVision: hasImageAttachments || wireAttachments.some((attachment) => attachment.kind === "image") }
         );
-        sessionModelSelections[created.session_id] = draftSelection;
+        saveSessionModelSelection(created.session_id, draftSelection);
         modelSelectionRef.current = draftSelection;
         if (onSessionCreatedSnapshot) {
           await onSessionCreatedSnapshot(created.session_id);
@@ -4189,15 +4241,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
               }
             : null;
       const activeSessionKey = targetSessionId || "__global__";
+      const rememberedSelection = readSessionModelSelection(targetSessionId);
       const activeModelSelection =
         options && "modelSelectionOverride" in options && options.modelSelectionOverride !== undefined
           ? options.modelSelectionOverride
-          : Object.prototype.hasOwnProperty.call(
-                sessionModelSelections,
-                activeSessionKey
-              )
-            ? sessionModelSelections[activeSessionKey]
-            : modelSelectionRef.current ?? readStoredModelSelection();
+          : rememberedSelection ?? modelSelectionRef.current;
+      const selectionHealth = resolveSelectionHealth(enabledModelChannels, activeModelSelection, {
+        preferVision: hasImageAttachments || wireAttachments.some((attachment) => attachment.kind === "image"),
+      });
+      if (selectionHealth.status === "stale") {
+        // Never send with a remembered model that is no longer available;
+        // ask the user to switch models first.
+        setActionError(t("agent.modelStaleRecoveryBlocked"));
+        return;
+      }
       const baseSendContext = buildSendContext(
         resolvedGeometry
           ? {
@@ -4207,9 +4264,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           : null,
         null,
         null,
-        resolveEffectiveModelSelection(channels, activeModelSelection, {
-          preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image"),
-        })
+        selectionHealth.selection ?? null,
       );
       const sendContext =
         wireAttachments.length > 0
@@ -5855,6 +5910,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
+                    modelStale={modelStale}
                     onModelChange={handleModelSelectionChange}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}
@@ -7125,6 +7181,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
+                    modelStale={modelStale}
                     onModelChange={handleModelSelectionChange}
                     onChannelGoSettings={() => onOpenSettings?.("models")}
                     onOpenPerfSettings={() => onOpenSettings?.("performance_usage")}

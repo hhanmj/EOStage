@@ -540,12 +540,14 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
   );
 
   await suite.test(
-    "remount / + 新对话时持久化 modelSelection (eostage.agent.modelSelection) 同步到 sendContext.model_selection",
+    "remount / + 新对话时持久化 modelSelection (eostage.agent.sessionModelSelections.v1) 同步到 sendContext.model_selection",
     async () => {
       clearAgentSessionWorkspaceCache();
       window.localStorage.setItem(
-        "eostage.agent.modelSelection",
-        JSON.stringify({ channel_id: "responses", model_id: "egg-beta", reasoning_level: null })
+        "eostage.agent.sessionModelSelections.v1",
+        JSON.stringify({
+          __global__: { channel_id: "responses", model_id: "egg-beta", reasoning_level: null },
+        })
       );
       const { sendCalls } = installSessionIsolationBridge();
       const view = render(<IsolationHarness />);
