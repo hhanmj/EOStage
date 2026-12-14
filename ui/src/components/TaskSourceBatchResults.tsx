@@ -38,6 +38,7 @@ export function TaskSourceBatchResults({
   onPageIndexChange,
   onSubmit,
   onPreview,
+  canPreviewItem,
 }: {
   page: StoreTaskSourceBatchPage | null;
   selectedIds: readonly string[];
@@ -54,6 +55,7 @@ export function TaskSourceBatchResults({
   onPageIndexChange(pageIndex: number): void;
   onSubmit(itemIds: string[]): void;
   onPreview?(item: StoreTaskSourceBatchPage["items"][number]["item"]): void;
+  canPreviewItem?(item: StoreTaskSourceBatchPage["items"][number]["item"]): boolean;
 }) {
   const { t } = useI18n();
   if (!page) {
@@ -151,8 +153,17 @@ export function TaskSourceBatchResults({
               </span>
               </label>
               <Badge variant="outline">{t(itemStatusKey(entry.task_status, entry.belongs_to_task))}</Badge>
-              {onPreview && <Button type="button" size="sm" variant="ghost"
-                aria-label={t("downloads.sourceBatch.previewAria", { name: entry.item.display_name })} onClick={() => onPreview(entry.item)}>{t("downloads.sourceBatch.preview")}</Button>}
+              {onPreview && (!canPreviewItem || canPreviewItem(entry.item)) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label={t("downloads.sourceBatch.previewAria", { name: entry.item.display_name })}
+                  onClick={() => onPreview(entry.item)}
+                >
+                  {t("downloads.sourceBatch.preview")}
+                </Button>
+              )}
             </div>
           );
         })}

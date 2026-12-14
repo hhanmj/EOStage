@@ -630,7 +630,7 @@ export function WaybackPanel({
               : t("mapWorkbench.wayback.previewOnTitle")
           }
           className={cn(
-            "h-8 px-2.5 rounded-sp-sm border text-xs inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+            "h-8 px-2.5 rounded-sp-sm border text-xs inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
             previewEnabled
               ? "border-sp-text bg-sp-selected text-sp-text font-medium"
               : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",

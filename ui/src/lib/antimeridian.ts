@@ -162,6 +162,19 @@ function hasExplicitFullWorldEdge(value: unknown): boolean {
   });
 }
 
+function parsePolygonRings(part: unknown[]): ParsedRing[] | null {
+  if (part.length === 0) return null;
+  const exterior = parseRing(part[0]);
+  if (!exterior) return null;
+  const rings: ParsedRing[] = [exterior];
+  for (let index = 1; index < part.length; index += 1) {
+    // Skip degenerate/zero-area interior holes instead of invalidating the whole AOI polygon.
+    const hole = parseRing(part[index]);
+    if (hole) rings.push(hole);
+  }
+  return rings;
+}
+
 function parsePolygons(value: unknown): { polygons: ParsedRing[][]; south: number; north: number } | null {
   const parts = polygonParts(value);
   if (!parts.length) return null;
@@ -169,10 +182,8 @@ function parsePolygons(value: unknown): { polygons: ParsedRing[][]; south: numbe
   let south = Infinity;
   let north = -Infinity;
   for (const part of parts) {
-    if (!part.length) return null;
-    const rings = part.map(parseRing);
-    if (rings.some((ring) => ring === null)) return null;
-    const parsed = rings as ParsedRing[];
+    const parsed = parsePolygonRings(part);
+    if (!parsed) return null;
     for (const ring of parsed) {
       for (const position of ring.raw) {
         south = Math.min(south, position[1]);
@@ -470,9 +481,8 @@ function chooseWorldShift(west: number, east: number, envelope: WrappedAoiEnvelo
 
 function projectedPolygonCoordinates(value: unknown, envelope: WrappedAoiEnvelope): PolygonCoordinates | null {
   if (!Array.isArray(value) || value.length === 0) return null;
-  const rings = value.map(parseRing);
-  if (rings.some((ring) => ring === null)) return null;
-  const parsed = rings as ParsedRing[];
+  const parsed = parsePolygonRings(value);
+  if (!parsed) return null;
   const exterior = parsed[0]!;
   const componentRings = parsed.map((ring) => {
     const relativeShift = Math.round((exterior.center - ring.center) / 360);

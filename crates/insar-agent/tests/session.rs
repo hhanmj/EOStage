@@ -6,8 +6,8 @@ use insar_agent::{
     host::UnifiedApplication,
     permission::{PermissionMode, StopAllResult},
     session::{
-        AgentHost, HostError, ModelSelection, ModelSource, OpenedModel, SendAttachment,
-        SendContext, StoreAccess, StreamEvent,
+        AgentHost, AgentImportWorkbenchBatchRequest, HostError, ModelSelection, ModelSource,
+        OpenedModel, SendAttachment, SendContext, StoreAccess, StreamEvent,
     },
 };
 use insar_agent_model::{
@@ -21,7 +21,7 @@ use insar_core::{
 use insar_store::{StoreBatchPageRequest, TaskStore};
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     future::Future,
     path::{Path, PathBuf},
@@ -212,6 +212,7 @@ impl UnifiedApplication for Fake {
         revision: u64,
         page: u32,
         page_size: u32,
+        _fields: Option<&[String]>,
     ) -> Result<Value, ErrorClass> {
         let page = self
             .store
@@ -370,6 +371,56 @@ impl UnifiedApplication for Fake {
         } else {
             batches.get(request_id).cloned()
         })
+    }
+    fn application_agent_checked_item_ids(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        if batch_id == "batch-export" {
+            Ok(vec!["S1A".to_owned()])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+    fn application_load_agent_batch(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        if let Some(batch) = self
+            .store
+            .lock()
+            .unwrap()
+            .load_search_batch(batch_id)
+            .map_err(|_| ErrorClass::Internal)?
+        {
+            return Ok(Some(
+                batch
+                    .candidates
+                    .iter()
+                    .map(|item| {
+                        let mut row = json!({
+                            "item_id": item.item_id,
+                            "scene_id": item.item_id,
+                            "name": item.display_name,
+                        });
+                        if checked_item_ids.contains(&item.item_id) {
+                            row["selected"] = json!(true);
+                        }
+                        row
+                    })
+                    .collect(),
+            ));
+        }
+        if batch_id != "batch-export" {
+            return Ok(None);
+        }
+        assert_eq!(checked_item_ids, &["S1A"]);
+        Ok(Some(vec![
+            json!({"item_id": "S1A", "scene_id": "S1A", "selected": true,
+                "footprint": {"type": "Polygon", "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 31.0], [100.0, 30.0]]]}}),
+            json!({"item_id": "S1B", "scene_id": "S1B"}),
+        ]))
     }
     fn application_selection_accounts_ready(
         &self,
@@ -873,6 +924,14 @@ fn frame(delta: Value) -> String {
         json!({"choices":[{"delta":delta}]})
     )
 }
+fn export_plan_turn(id: &str, tool_id: &str, input: Value) -> String {
+    tool_turn(
+        id,
+        "propose_plan",
+        json!({"steps": [{"tool_id": tool_id, "input": input}]}),
+    )
+}
+
 fn tool_turn(id: &str, name: &str, arguments: Value) -> String {
     frame(
         json!({"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":arguments.to_string()}}]}),
@@ -5342,7 +5401,7 @@ fn the_propose_plan_schema_the_model_receives_carries_each_tools_input_fields() 
         .as_array()
         .unwrap_or_else(|| panic!("steps.items has no anyOf: {propose}"))
         .clone();
-    let expected: [(&str, &[&str]); 5] = [
+    let expected: [(&str, &[&str]); 8] = [
         (
             "search_start",
             &["resource_id", "aoi", "aoi_name", "time_range", "filters"],
@@ -5365,6 +5424,42 @@ fn the_propose_plan_schema_the_model_receives_carries_each_tools_input_fields() 
         (
             "update_download_task",
             &["task_id", "expected_revision", "command"],
+        ),
+        (
+            "export_local_table",
+            &[
+                "filename",
+                "format",
+                "columns",
+                "rows",
+                "sheet_name",
+                "output_dir",
+                "batch_id",
+                "selected_only",
+                "fields",
+            ],
+        ),
+        (
+            "write_local_document",
+            &[
+                "filename",
+                "format",
+                "content",
+                "output_dir",
+                "batch_id",
+                "selected_only",
+            ],
+        ),
+        (
+            "export_spatial_vector",
+            &[
+                "filename",
+                "format",
+                "features",
+                "output_dir",
+                "batch_id",
+                "selected_only",
+            ],
         ),
     ];
     assert_eq!(variants.len(), expected.len(), "{propose}");
@@ -6289,6 +6384,59 @@ fn identical_consecutive_tool_calls_end_as_repeated_tool_call() {
         "{error}"
     );
     check("AgentErrorPayload", &error);
+}
+
+/// A cacheable read-only tool (admin_boundary_search) may repeat once: the
+/// second identical call is answered from read_call_cache with a guidance
+/// note instead of ending the turn, and only the third consecutive repeat
+/// triggers repeated_tool_call.
+#[test]
+fn repeated_cacheable_read_call_hits_read_call_cache_then_repeated_tool_call() {
+    let f = fixture("read-repeat-cache", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("b1", "admin_boundary_search", json!({"query": "四川"})),
+        tool_turn("b2", "admin_boundary_search", json!({"query": "四川"})),
+        tool_turn("b3", "admin_boundary_search", json!({"query": "四川"})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "查四川行政区", SendContext::default())
+        .unwrap();
+    let error = first_error(&f);
+    assert_eq!(error["code"], "repeated_tool_call", "{error}");
+    assert_eq!(f.run_status(&run_id), "failed");
+    // Only the first call reached the service; the second was served from
+    // the same-run read cache.
+    assert_eq!(
+        f.fake.boundary_searches.load(Ordering::SeqCst),
+        1,
+        "the repeat must hit read_call_cache, not the service"
+    );
+    let seen = f.replay.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "two reads plus the repeat that stopped");
+    let tool_texts: Vec<String> = seen
+        .iter()
+        .flatten()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.clone())
+        .collect();
+    // The last tool result is the cached repeat (the first result is
+    // replayed in history, hence more than one entry).
+    let cached = tool_texts.last().expect("a cached tool result");
+    assert!(
+        cached.contains("\"cached_same_run\":true"),
+        "the second call must be marked as a cache hit: {}",
+        cached
+    );
+    assert!(
+        cached.contains("guidance_zh") && cached.contains("该只读查询本轮已返回"),
+        "the cached repeat must carry the guidance note: {}",
+        cached
+    );
+    assert!(
+        tool_texts.iter().any(|t| !t.contains("guidance_zh")),
+        "the first call must not carry guidance: {tool_texts:?}"
+    );
 }
 
 /// A local path in the user's message is replaced in the body that is sent
@@ -12333,6 +12481,400 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
 }
 
 #[test]
+fn batch_only_export_wires_persisted_selection_through_the_session_tool_path() {
+    let f = fixture("batch-only-export", vec![]);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-export".into());
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("seed-search"),
+        tool_turn(
+            "seed-progress",
+            "search_progress",
+            json!({"request_id": "req-latest"}),
+        ),
+        export_plan_turn(
+            "export-selected",
+            "export_local_table",
+            json!({"filename": "selected", "format": "csv", "batch_id": "batch-export",
+                "selected_only": true, "output_dir": f.root.join("out").to_string_lossy()}),
+        ),
+        raw_turn("已导出勾选场景。"),
+    ]);
+    let _run = f.host.send(&f.session, "导出勾选场景", with_aoi()).unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let csv = fs::read_to_string(f.root.join("out/selected.csv")).unwrap();
+    assert!(csv.contains("S1A"));
+    assert!(!csv.contains("S1B"));
+}
+
+#[test]
+fn imported_batch_export_uses_the_owning_sessions_selection() {
+    let f = fixture("imported-batch-export", vec![]);
+    seed_batch(
+        &f,
+        "manual-source",
+        json!({}),
+        vec![product("SCENE-A", json!({})), product("SCENE-B", json!({}))],
+        &[],
+    );
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-source".into(),
+                source_resource_id: None,
+                selected_item_ids: vec!["SCENE-B".into()],
+                aoi_geojson: None,
+                aoi_bbox: None,
+                aoi_label: None,
+            },
+        )
+        .unwrap();
+    let batch_id = imported.workspace.active_batch_id.unwrap();
+    assert!(f
+        .fake
+        .application_agent_checked_item_ids(&batch_id)
+        .unwrap()
+        .is_empty());
+    f.replay.turns.lock().unwrap().extend([
+        export_plan_turn(
+            "export-imported-selection",
+            "export_local_table",
+            json!({"filename": "imported-selected", "format": "csv", "batch_id": batch_id,
+                "selected_only": true, "output_dir": f.root.join("out").to_string_lossy()}),
+        ),
+        raw_turn("已导出导入批次中勾选的场景。"),
+    ]);
+    let _run = f
+        .host
+        .send(&f.session, "导出导入批次中勾选的场景", with_aoi())
+        .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let csv = fs::read_to_string(f.root.join("out/imported-selected.csv")).unwrap();
+    assert!(csv.contains("SCENE-B"), "{csv}");
+    assert!(!csv.contains("SCENE-A"), "{csv}");
+}
+
+#[test]
+fn batch_vector_export_keeps_the_real_card_path_and_redacts_the_model_boundary() {
+    let f = fixture("batch-vector-export", vec![]);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-export".into());
+    let output_dir = f.root.join("out");
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("seed-search"),
+        tool_turn(
+            "seed-progress",
+            "search_progress",
+            json!({"request_id": "req-latest"}),
+        ),
+        export_plan_turn(
+            "export-vector",
+            "export_spatial_vector",
+            json!({"filename": "selected", "format": "kml", "batch_id": "batch-export",
+                "selected_only": true, "output_dir": output_dir.to_string_lossy()}),
+        ),
+        raw_turn("已导出勾选场景足迹。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "导出勾选场景足迹", with_aoi())
+        .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    let path = output_dir.join("selected.kml");
+    assert!(path.is_file());
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let card = events
+        .iter()
+        .find(|event| {
+            event.kind == "tool_round"
+                && event.payload.get("tool_id").and_then(Value::as_str)
+                    == Some("export_spatial_vector")
+                && event.payload.get("status").and_then(Value::as_str) == Some("done")
+        })
+        .and_then(|event| event.payload.get("export_card"))
+        .expect("successful vector export must project a file card");
+    assert_eq!(
+        card["path"],
+        fs::canonicalize(&path).unwrap().to_string_lossy().as_ref()
+    );
+    assert_eq!(card["feature_count"], 1);
+
+    let outbound = outbound_bodies(&f, &run)
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !outbound.contains(output_dir.to_string_lossy().as_ref()),
+        "{outbound}"
+    );
+    assert!(
+        outbound.contains("[local-reference]") || outbound.contains("[local]"),
+        "{outbound}"
+    );
+}
+
+#[test]
+fn batch_vector_export_denies_batch_and_features_together_with_the_true_detail() {
+    let f = fixture("batch-vector-exclusive", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        export_plan_turn(
+            "export-vector-both",
+            "export_spatial_vector",
+            json!({"filename": "scenes", "format": "kml", "batch_id": "batch-export",
+                "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]}),
+        ),
+        raw_turn("参数互斥。"),
+    ]);
+    let _run = f
+        .host
+        .send(&f.session, "导出", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let result = last_tool_result(&f);
+    assert_eq!(result["code"], "AGENT_INVALID_REQUEST");
+    assert_eq!(
+        result["detail"],
+        "batch_id and features cannot be given together; use batch_id alone or features alone"
+    );
+}
+
+#[test]
+fn hand_built_exports_keep_real_card_paths_but_redact_outbound_requests() {
+    let f = fixture("hand-built-export-cards", vec![]);
+    let output_dir = f.root.join("out");
+    *f.fake.default_output.lock().unwrap() = Some(output_dir.to_string_lossy().into_owned());
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "export-plan",
+            "propose_plan",
+            json!({"steps": [
+                {"tool_id": "export_local_table", "input": {"filename": "rows", "format": "csv", "columns": ["scene"], "rows": [["S1A"]]}},
+                {"tool_id": "export_spatial_vector", "input": {"filename": "features", "format": "kml",
+                    "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [100.0, 30.0]}, "properties": {}}]}}
+            ]}),
+        ),
+        raw_turn("已导出。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "导出表格和矢量", SendContext::default())
+        .unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    for (tool_id, filename) in [
+        ("export_local_table", "rows.csv"),
+        ("export_spatial_vector", "features.kml"),
+    ] {
+        let card = events
+            .iter()
+            .find(|event| {
+                event.kind == "tool_round"
+                    && event.payload.get("tool_id").and_then(Value::as_str) == Some(tool_id)
+                    && event.payload.get("status").and_then(Value::as_str) == Some("done")
+            })
+            .and_then(|event| event.payload.get("export_card"))
+            .unwrap_or_else(|| panic!("missing card for {tool_id}: {events:?}"));
+        assert_eq!(
+            card["path"],
+            fs::canonicalize(output_dir.join(filename))
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+    }
+
+    let outbound = outbound_bodies(&f, &run)
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !outbound.contains(output_dir.to_string_lossy().as_ref()),
+        "{outbound}"
+    );
+    assert!(
+        outbound.contains("[local-reference]") || outbound.contains("[local]"),
+        "{outbound}"
+    );
+}
+
+#[test]
+fn batch_export_trace_keeps_marker_preserved_file_facts() {
+    let f = fixture("batch-export-trace", vec![]);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-export".into());
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("seed-search"),
+        tool_turn(
+            "seed-progress",
+            "search_progress",
+            json!({"request_id": "req-latest"}),
+        ),
+        export_plan_turn(
+            "export-table",
+            "export_local_table",
+            json!({"filename": "trace", "format": "csv", "batch_id": "batch-export",
+                "selected_only": true, "output_dir": f.root.join("out").to_string_lossy()}),
+        ),
+        raw_turn("已导出。"),
+    ]);
+    let run = f.host.send(&f.session, "导出", with_aoi()).unwrap();
+    let card = f.wait_for("confirm_card").payload;
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    let summary = trace
+        .iter()
+        .find(|event| {
+            event.kind == "tool_result"
+                && event.payload.get("tool_id").and_then(Value::as_str)
+                    == Some("export_local_table")
+        })
+        .map(|event| &event.payload["summary"])
+        .expect("missing export tool_result");
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["export"]["filename"], "trace.csv");
+    assert_eq!(summary["export"]["row_count"], 1);
+    assert_eq!(summary["export"]["path"], "[local]");
+    let rendered_trace = serde_json::to_string(&trace).unwrap();
+    assert!(
+        !rendered_trace.contains(f.root.join("out").to_string_lossy().as_ref()),
+        "the real output directory leaked into the run trace: {rendered_trace}"
+    );
+}
+
+#[test]
+fn direct_filesystem_export_is_denied_before_any_file_is_created() {
+    let f = fixture("direct-export-denied", vec![]);
+    let output_dir = f.root.join("out");
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "direct-export",
+            "export_local_table",
+            json!({"filename": "bypass", "format": "csv", "columns": ["scene"], "rows": [["S1A"]],
+                "output_dir": output_dir.to_string_lossy()}),
+        ),
+        raw_turn("未执行。"),
+    ]);
+    let _run = f
+        .host
+        .send(&f.session, "导出", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    assert!(!output_dir.join("bypass.csv").exists());
+    let result = last_tool_result(&f);
+    assert_eq!(result["code"], "AGENT_INVALID_REQUEST");
+    assert_eq!(result["reason"], "tool_needs_plan");
+}
+
+#[test]
+fn approved_export_trace_faults_report_unknown_outcome_not_success() {
+    for kind in ["tool_call", "tool_result"] {
+        let f = fixture(&format!("export-trace-fault-{kind}"), vec![]);
+        let output_dir = f.root.join("out");
+        f.replay.turns.lock().unwrap().extend([
+            export_plan_turn(
+                "export-plan",
+                "export_local_table",
+                json!({"filename": "fault", "format": "csv", "columns": ["scene"], "rows": [["S1A"]],
+                    "output_dir": output_dir.to_string_lossy()}),
+            ),
+            raw_turn("导出结果未知。"),
+        ]);
+        let run = f
+            .host
+            .send(&f.session, "导出", SendContext::default())
+            .unwrap();
+        let card = f.wait_for("confirm_card").payload;
+        f.host.inject_trace_fault(kind);
+        f.host
+            .plan_approve(
+                card["plan_id"].as_str().unwrap(),
+                card["snapshot"].clone(),
+                None,
+            )
+            .unwrap();
+        f.wait_for("conclusion");
+        let trace =
+            insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+        let denial = trace
+            .iter()
+            .find(|event| {
+                event.kind == "tool_denied"
+                    && event.payload.get("tool_id").and_then(Value::as_str)
+                        == Some("export_local_table")
+            })
+            .map(|event| &event.payload)
+            .unwrap_or_else(|| panic!("missing denial: {trace:?}"));
+        assert_eq!(denial["code"], "AGENT_RECORD_FAILED", "{kind}: {denial}");
+        assert_eq!(denial["reason"], "result_unknown", "{kind}: {denial}");
+        let outbound = outbound_bodies(&f, &run)
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(outbound.contains("可能已经生效"), "{kind}: {outbound}");
+        let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+        assert!(
+            !events.iter().any(|event| event.kind == "tool_round"
+                && event.payload.get("tool_id").and_then(Value::as_str)
+                    == Some("export_local_table")
+                && event.payload.get("status").and_then(Value::as_str) == Some("done")),
+            "{kind}"
+        );
+        if kind == "tool_result" {
+            assert!(
+                output_dir.join("fault.csv").is_file(),
+                "the write landed before its result trace failed"
+            );
+        }
+        assert!(!serde_json::to_string(&trace)
+            .unwrap()
+            .contains(output_dir.to_string_lossy().as_ref()));
+    }
+}
+
+#[test]
 fn coordinate_convert_reaches_the_fixed_tool_with_explicit_schema() {
     let f = fixture("coordinate-convert-e2e", vec![]);
     f.replay.turns.lock().unwrap().extend([
@@ -13184,6 +13726,177 @@ fn question_card_multi_question_and_custom_text_sanitizes_paths_and_resumes_same
         !outbound_tool.contains(secret_path),
         "outbound tool payload must sanitize user local path: {outbound_tool}"
     );
+}
+
+#[test]
+fn mixed_single_and_multi_question_fields_prefer_questions_and_summary_keeps_detail() {
+    // Responses strict filling can force every top-level field on the model,
+    // so legacy single-question fields may arrive next to `questions`.
+    // `questions` must win, produce a valid card, and a later malformed call
+    // must keep its concrete detail in the failed-row UI summary.
+    let f = fixture("question-mixed-prefer", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "q-mixed",
+            "ask_user_question",
+            json!({
+                "title_zh": "混合字段测试",
+                "question_zh": "单题正文",
+                "multi_select": true,
+                "allow_custom": true,
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": [{
+                    "id": "q1",
+                    "question_zh": "多题之一",
+                    "options": [{"label_zh": "B", "value": "b"}]
+                }]
+            }),
+        ),
+        tool_turn(
+            "q-bad",
+            "ask_user_question",
+            json!({
+                "question_zh": "单题正文",
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": "bad"
+            }),
+        ),
+        raw_turn("已按多题卡确认，继续下一步。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "帮我确认筛选细节", SendContext::default())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_card = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "mixed question card not emitted");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let qid = q_card.payload["question_id"].as_str().unwrap().to_owned();
+    let questions = q_card.payload["questions"].as_array().unwrap().clone();
+    assert_eq!(questions.len(), 1, "questions must win over single fields");
+    assert_eq!(questions[0]["question_zh"], "多题之一");
+    assert_eq!(q_card.payload["title_zh"], "混合字段测试");
+
+    let res = f
+        .host
+        .question_answer(
+            &qid,
+            json!([{"question_id": "q1", "values": ["b"], "labels_zh": ["B"]}]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(res["status"], "answered");
+
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
+
+    // The failed malformed call must surface its concrete detail in the
+    // tool_round output summary instead of only the generic message.
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let failed_summary = page
+        .events
+        .iter()
+        .filter(|e| e.kind == "tool_round" && e.payload["tool_id"] == json!("ask_user_question"))
+        .map(|e| {
+            e.payload["output_summary"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .find(|s| s.contains("questions must be an array of 1 to 4 items"))
+        .expect("failed question call must keep its detail in output_summary");
+    assert!(
+        failed_summary.contains("查询条件格式不对"),
+        "generic message must stay alongside the detail: {failed_summary}"
+    );
+    assert!(
+        !failed_summary.contains("mutually exclusive"),
+        "the exclusivity deadlock must be gone: {failed_summary}"
+    );
+}
+
+#[test]
+fn empty_questions_array_falls_back_to_single_fields_or_is_rejected() {
+    // An empty `questions` array carries no question: with legacy
+    // single-question fields present it falls back to them; alone it is a
+    // concrete invalid-parameters request.
+    let f = fixture("question-empty-array", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "qe-1",
+            "ask_user_question",
+            json!({
+                "question_zh": "单题正文",
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": []
+            }),
+        ),
+        tool_turn("qe-2", "ask_user_question", json!({"questions": []})),
+        raw_turn("已确认，继续下一步。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "确认筛选细节", SendContext::default())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_card = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "single-question fallback card not emitted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let qid = q_card.payload["question_id"].as_str().unwrap().to_owned();
+    let questions = q_card.payload["questions"].as_array().unwrap().clone();
+    assert_eq!(questions.len(), 1, "empty questions array must fall back");
+    assert_eq!(questions[0]["question_zh"], "单题正文");
+
+    let res = f
+        .host
+        .question_answer(
+            &qid,
+            json!([{"question_id": "q1", "values": ["a"], "labels_zh": ["A"]}]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(res["status"], "answered");
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
+
+    // `{"questions": []}` alone is rejected with its concrete detail.
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let failed = page
+        .events
+        .iter()
+        .filter(|e| e.kind == "tool_round" && e.payload["tool_id"] == json!("ask_user_question"))
+        .map(|e| {
+            e.payload["output_summary"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .find(|s| s.contains("questions must be an array of 1 to 4 items"))
+        .expect("empty questions array alone must be rejected");
+    assert!(failed.contains("查询条件格式不对"), "{failed}");
 }
 
 #[test]
@@ -15005,6 +15718,278 @@ fn host_enforces_strict_workbench_and_cross_session_batch_isolation() {
 }
 
 #[test]
+fn workbench_import_wire_request_uses_exact_rust_serde_field_names() {
+    let request = serde_json::from_value::<AgentImportWorkbenchBatchRequest>(json!({
+        "source_batch_id": "manual-250",
+        "source_resource_id": "science.sentinel-1.standard.v1",
+        "selected_item_ids": ["SCENE-000", "SCENE-249"],
+        "aoi_geojson": {
+            "type": "Polygon",
+            "coordinates": [[[117.0, 31.5], [117.6, 31.5], [117.6, 32.1], [117.0, 32.1], [117.0, 31.5]]]
+        },
+        "aoi_bbox": [117.0, 31.5, 117.6, 32.1],
+        "aoi_label": "合肥市"
+    }))
+    .expect("the exact frontend nested request shape must deserialize");
+    assert_eq!(request.source_batch_id, "manual-250");
+    assert_eq!(request.selected_item_ids, vec!["SCENE-000", "SCENE-249"]);
+    assert_eq!(request.aoi_bbox, Some(vec![117.0, 31.5, 117.6, 32.1]));
+
+    assert!(
+        serde_json::from_value::<AgentImportWorkbenchBatchRequest>(json!({
+            "sourceBatchId": "manual-250",
+            "source_resource_id": "science.sentinel-1.standard.v1",
+            "selected_item_ids": [],
+            "aoi_geojson": null,
+            "aoi_bbox": null,
+            "aoi_label": null
+        }))
+        .is_err(),
+        "deny_unknown_fields must reject camelCase nested fields"
+    );
+}
+
+#[test]
+fn explicit_workbench_import_clones_all_250_scenes_and_is_session_isolated() {
+    let f = fixture("explicit-workbench-import-250", vec![]);
+    let mut items = Vec::new();
+    for index in 0..250 {
+        let mut item = product(&format!("SCENE-{index:03}"), json!({}));
+        item.display_name = format!("Sentinel-1 scene {index:03}.zip");
+        items.push(item);
+    }
+    seed_batch(&f, "manual-250", json!({}), items, &[]);
+    let session_b = f
+        .host
+        .session_create(Some("empty-session-b".into()))
+        .unwrap()
+        .session_id;
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-250".into(),
+                source_resource_id: Some("science.sentinel-1.standard.v1".into()),
+                selected_item_ids: vec!["SCENE-000".into(), "SCENE-249".into()],
+                aoi_geojson: Some(
+                    json!({
+                        "type": "Polygon",
+                        "coordinates": [[[117.0, 31.5], [117.6, 31.5], [117.6, 32.1], [117.0, 32.1], [117.0, 31.5]]]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                aoi_bbox: Some(vec![117.0, 31.5, 117.6, 32.1]),
+                aoi_label: Some("合肥市".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(imported.total_count, 250);
+    assert_eq!(imported.selected_count, 2);
+    assert_ne!(
+        imported.workspace.active_batch_id.as_deref(),
+        Some("manual-250")
+    );
+    assert_eq!(imported.workspace.working_aoi["display_name"], "合肥市");
+    assert_eq!(imported.workspace.selected_item_ids.len(), 2);
+    assert_eq!(
+        imported.workspace.selected_item_batch_id.as_deref(),
+        imported.workspace.active_batch_id.as_deref()
+    );
+    assert!(imported
+        .workspace
+        .imported_batch_ids
+        .contains(imported.workspace.active_batch_id.as_ref().unwrap()));
+    assert_eq!(
+        f.fake
+            .store
+            .lock()
+            .unwrap()
+            .load_workbench()
+            .unwrap()
+            .unwrap()
+            .batch
+            .batch_id,
+        "manual-250",
+        "explicit import must not activate the detached Agent batch globally"
+    );
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "import-page-0",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        tool_turn(
+            "import-page-1",
+            "workbench_page",
+            json!({"page_index": 1, "page_size": 100}),
+        ),
+        tool_turn(
+            "import-page-2",
+            "workbench_page",
+            json!({"page_index": 2, "page_size": 100}),
+        ),
+        raw_turn("已读取全部 250 景。"),
+    ]);
+    let run_a = f
+        .host
+        .send(&f.session, "列出所有影像名称", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    assert_eq!(f.run_status(&run_a), "completed");
+    let detail_a = f.host.run_open(&run_a).unwrap();
+    let pages = detail_a
+        .events
+        .iter()
+        .filter(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .map(|event| event.payload["summary"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page["total_count"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![250, 250, 250]
+    );
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page["items"].as_array().unwrap().len())
+            .collect::<Vec<_>>(),
+        vec![100, 100, 50]
+    );
+    assert_eq!(
+        pages[0]["selected_item_ids"],
+        json!(["SCENE-000", "SCENE-249"])
+    );
+    let ids = pages
+        .iter()
+        .flat_map(|page| page["items"].as_array().unwrap().iter())
+        .map(|item| item["item_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 250);
+    assert_eq!(ids.into_iter().collect::<HashSet<_>>().len(), 250);
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "empty-b-page",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        raw_turn("会话 B 为空。"),
+    ]);
+    let run_b = f
+        .host
+        .send(&session_b, "读取工作台结果", SendContext::default())
+        .unwrap();
+    events_via(&f.host, &session_b, "conclusion", 1);
+    let detail_b = f.host.run_open(&run_b).unwrap();
+    let page_b = detail_b
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .unwrap();
+    assert_eq!(page_b.payload["summary"]["total_count"], 0);
+    assert!(page_b.payload["summary"]["batch_id"].is_null());
+}
+
+#[test]
+fn agent_search_replacement_clears_selection_but_keeps_imported_batch_owned() {
+    let f = fixture("import-ownership-after-search", vec![]);
+    seed_batch(&f, "manual-imported", json!({}), sar_products(), &[]);
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-imported".into(),
+                source_resource_id: Some("science.sentinel-1.standard.v1".into()),
+                selected_item_ids: vec!["B1".into(), "B2".into()],
+                aoi_geojson: None,
+                aoi_bbox: Some(vec![117.0, 31.5, 117.6, 32.1]),
+                aoi_label: Some("合肥市".into()),
+            },
+        )
+        .unwrap();
+    let imported_batch_id = imported.workspace.active_batch_id.clone().unwrap();
+
+    seed_batch(
+        &f,
+        "batch-agent-s2",
+        json!({}),
+        vec![product("S2-1", json!({})), product("S2-2", json!({}))],
+        &[],
+    );
+    f.fake.search_start_terminal.store(true, Ordering::SeqCst);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-agent-s2".into());
+    f.replay.turns.lock().unwrap().extend([
+        search_turn("replacement-search"),
+        tool_turn(
+            "replacement-workbench-page",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        raw_turn("新检索已完成"),
+    ]);
+    let search_run = f
+        .host
+        .send(&f.session, "检索另一批影像", with_aoi())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    assert_eq!(f.run_status(&search_run), "completed");
+    let search_detail = f.host.run_open(&search_run).unwrap();
+    let replacement_page = search_detail
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .unwrap();
+    assert_eq!(
+        replacement_page.payload["summary"]["selected_item_ids"],
+        json!([])
+    );
+    assert_eq!(replacement_page.payload["summary"]["selected_count"], 0);
+
+    let workspace = f.host.session_workspace_state(&f.session).unwrap();
+    assert_eq!(workspace.active_batch_id.as_deref(), Some("batch-agent-s2"));
+    assert!(workspace.selected_item_ids.is_empty());
+    assert_eq!(workspace.selected_item_batch_id, None);
+    assert!(workspace.imported_batch_ids.contains(&imported_batch_id));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "read-imported-after-replacement",
+            "batch_page",
+            json!({"batch_id": imported_batch_id, "revision": 0, "page": 0, "page_size": 100}),
+        ),
+        raw_turn("已读取此前导入的批次"),
+    ]);
+    let read_run = f
+        .host
+        .send(
+            &f.session,
+            "读取此前导入的 Sentinel-1 批次",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 2);
+    assert_eq!(f.run_status(&read_run), "completed");
+    let detail = f.host.run_open(&read_run).unwrap();
+    assert!(!detail.events.iter().any(|event| {
+        event.kind == "tool_denied" && event.payload["reason"] == "batch_outside_session"
+    }));
+    let page = detail
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "batch_page")
+        .unwrap();
+    assert_eq!(page.payload["summary"]["total_count"], 3);
+}
+
+#[test]
 fn session_clearing_layers_persists_empty_batch_and_prevents_resurrection() {
     let f = fixture("issue6-clear-layers", vec![]);
     seed_batch(&f, "batch-clear-1", json!({}), sar_products(), &[]);
@@ -15427,7 +16412,8 @@ fn large_image_attachments_persist_on_disk_for_preview_enforce_security_and_clea
 
 #[test]
 fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases() {
-    // 1) ask_user_question rejects mixed single-question and multi-question fields;
+    // 1) ask_user_question prefers `questions` when single-question fields
+    //    also arrive (Responses strict filling), rejects malformed questions;
     //    goal_manifest separates candidates_ready / task_created / delivered phases;
     //    multi-step plan failure after step 0 reports partial_failure=true and completed_step_count=1.
     let f = fixture("harness-contracts-1", vec![]);
@@ -15488,21 +16474,8 @@ fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases(
         .expect("set auto approve");
 
     f.replay.turns.lock().unwrap().extend([
-        // Mixed single + multi question fields must fail validation cleanly
-        tool_turn(
-            "q-mixed",
-            "ask_user_question",
-            json!({
-                "question_zh": "单题正文",
-                "options": [{"label_zh": "A", "value": "a"}],
-                "questions": [{
-                    "id": "q1",
-                    "question_zh": "多题之一",
-                    "options": [{"label_zh": "B", "value": "b"}]
-                }]
-            }),
-        ),
-        // Mixed non-array questions + single-question field must also be rejected
+        // Mixed non-array questions + single-question field must be rejected
+        // (the valid mixed case now prefers `questions`; see the dedicated test)
         tool_turn(
             "q-mixed-badtype",
             "ask_user_question",
@@ -15614,8 +16587,10 @@ fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases(
         .collect();
 
     assert!(
-        tool_msgs.iter().any(|m| m.contains("mutually exclusive")),
-        "mixed question_zh + questions must be rejected: {tool_msgs:?}"
+        tool_msgs
+            .iter()
+            .any(|m| m.contains("questions must be an array of 1 to 4 items")),
+        "non-array questions must still be rejected: {tool_msgs:?}"
     );
     assert!(
         tool_msgs.iter().any(|m| {

@@ -9,6 +9,7 @@ pub mod goal_manifest;
 pub mod guardrails;
 pub mod history;
 pub mod host;
+pub mod local_files;
 pub mod message_dir;
 pub mod outbound;
 pub mod permission;

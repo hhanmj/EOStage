@@ -1,11 +1,51 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
 import { Crosshair } from "lucide-react";
 import { probeGisRasterPixel, type RasterPixelProbeResult } from "../../lib/bridge.ts";
+import { explainErrorCode, explainMessageKey } from "../../shell/api/errorExplanations.ts";
 
 export interface RasterPixelProbePanelProps {
   sourcePath: string;
   defaultLon?: number | null;
   defaultLat?: number | null;
+}
+
+function boundedDiagnostic(value: unknown): string | null {
+  let text: string;
+  if (typeof value === "string") {
+    text = value;
+  } else if (value === undefined || value === null) {
+    text = "";
+  } else {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = String(value);
+    }
+  }
+  const trimmed = text.trim();
+  return trimmed ? trimmed.slice(0, 500) : null;
+}
+
+/** Preserve the native typed code and real bounded reason from ShellError.context. */
+export function rasterPixelProbeErrorText(err: unknown): string {
+  if (typeof err === "string") return err.slice(0, 500);
+  if (err instanceof Error) return err.message.slice(0, 500);
+  if (!err || typeof err !== "object") return "像元探针查询失败";
+  const value = err as Record<string, unknown>;
+  const context = boundedDiagnostic(value.context);
+  const native = context?.match(/^([A-Z][A-Z0-9_]{1,63}):\s*([\s\S]+)$/);
+  if (native) {
+    const [, code, rawReason] = native;
+    const reason = rawReason.startsWith(`${code}:`)
+      ? rawReason.slice(code.length + 1).trimStart()
+      : rawReason;
+    return `${code}: ${reason.slice(0, 500)}`;
+  }
+  const code = typeof value.code === "string" ? value.code : null;
+  const explanation = explainErrorCode(code) || explainMessageKey(value.message_key);
+  if (code && explanation) return `${code}: ${explanation}`;
+  if (code && context) return `${code}: ${context}`;
+  return code || explanation || "像元探针查询失败";
 }
 
 function summarizeCrs(crs: string | null): string {
@@ -22,18 +62,19 @@ export function RasterPixelProbePanel({
   defaultLon,
   defaultLat,
 }: RasterPixelProbePanelProps) {
-  const formatCoord = (val: number | null | undefined, fallback: string) =>
-    typeof val === "number" && Number.isFinite(val) ? val.toFixed(5) : fallback;
+  const formatCoord = (val: number | null | undefined) =>
+    typeof val === "number" && Number.isFinite(val) ? val.toFixed(5) : "";
+  const purposeId = useId();
 
-  const [lonInput, setLonInput] = useState<string>(() => formatCoord(defaultLon, "117.22720"));
-  const [latInput, setLatInput] = useState<string>(() => formatCoord(defaultLat, "31.82060"));
+  const [lonInput, setLonInput] = useState<string>(() => formatCoord(defaultLon));
+  const [latInput, setLatInput] = useState<string>(() => formatCoord(defaultLat));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<RasterPixelProbeResult | null>(null);
 
   useEffect(() => {
-    setLonInput(formatCoord(defaultLon, "117.22720"));
-    setLatInput(formatCoord(defaultLat, "31.82060"));
+    setLonInput(formatCoord(defaultLon));
+    setLatInput(formatCoord(defaultLat));
   }, [sourcePath, defaultLon, defaultLat]);
 
   const handleProbe = async () => {
@@ -56,13 +97,7 @@ export function RasterPixelProbePanel({
         setResult(probe);
       }
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : typeof err === "string"
-            ? err
-            : "像元探针查询失败";
-      setError(msg);
+      setError(rasterPixelProbeErrorText(err));
       setResult(null);
     } finally {
       setLoading(false);
@@ -72,8 +107,12 @@ export function RasterPixelProbePanel({
   return (
     <div
       data-testid="raster-pixel-probe-panel"
+      aria-describedby={purposeId}
       className="mb-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2 text-xs space-y-2"
     >
+      <p id={purposeId} className="text-xs leading-relaxed text-sp-text-secondary">
+        读取输出栅格在指定 WGS84 坐标处的真实物理像元值，用于核验高程或波段数据。
+      </p>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 font-semibold text-sp-text">
           <Crosshair className="h-3.5 w-3.5 text-sp-accent shrink-0" />

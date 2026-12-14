@@ -14,6 +14,7 @@ pub mod external_gis_bridge;
 mod external_url;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
+mod local_file_actions;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
@@ -1350,12 +1351,24 @@ pub fn native_gis_smoke_payload() -> Result<serde_json::Value, String> {
     let egm2008_output = output_root.join("packaged_egm2008_ellipsoid.tif");
     let egm96_started = std::time::Instant::now();
     let egm96 = engine
-        .convert_dem(&input, &egm96_output, None, "EGM96")
+        .convert_dem(
+            &input,
+            Some(&egm96_output),
+            None,
+            "EGM96",
+            insar_gis::DemVerticalPolicy::GridTransform,
+        )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let egm96_ms = egm96_started.elapsed().as_secs_f64() * 1_000.0;
     let egm2008_started = std::time::Instant::now();
     let egm2008 = engine
-        .convert_dem(&input, &egm2008_output, None, "EGM2008")
+        .convert_dem(
+            &input,
+            Some(&egm2008_output),
+            None,
+            "EGM2008",
+            insar_gis::DemVerticalPolicy::GridTransform,
+        )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let egm2008_ms = egm2008_started.elapsed().as_secs_f64() * 1_000.0;
     // Exercise the user's second conversion action through the same packaged native engine.
@@ -1364,9 +1377,10 @@ pub fn native_gis_smoke_payload() -> Result<serde_json::Value, String> {
     let sarscape = engine
         .convert_dem(
             &egm96_output,
-            &copied_ellipsoid,
+            Some(&copied_ellipsoid),
             Some(&sarscape_output),
             "WGS84_ELLIPSOID",
+            insar_gis::DemVerticalPolicy::GridTransform,
         )
         .map_err(|error| format!("{}: {error}", error.code().as_str()))?;
     let sarscape_inspection = engine
@@ -1736,7 +1750,10 @@ pub fn run() -> tauri::Result<()> {
     let capability_observations = application::native_gis_capability_observations(&native_gis);
     run_desktop_with_application_service(
         application::ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
-            insar_application_service::default_store_path(),
+            // Upgrading users keep their Store, credentials vault, settings,
+            // custom skills and connectors under a legacy brand folder;
+            // resolution must still find that data instead of starting empty.
+            insar_application_service::resolve_existing_store_path(),
             capability_observations,
             native_gis,
         ),
@@ -2366,6 +2383,7 @@ fn run_desktop_with_application_service(
             commands::get_cache_summary,
             commands::clear_disposable_caches,
             commands::application_gis_raster_inspect,
+            commands::application_gis_raster_probe_source,
             commands::application_gis_raster_pixel_probe,
             commands::application_gis_raster_process,
             commands::application_gis_vector_process,
@@ -2375,6 +2393,10 @@ fn run_desktop_with_application_service(
             commands::application_conda_install_geo_package,
             commands::application_lbs_coord_transform,
             commands::application_coordinate_convert,
+            commands::application_scan_local_directory,
+            commands::application_read_local_file_preview,
+            commands::application_open_local_file,
+            commands::application_reveal_local_file,
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,
@@ -2591,6 +2613,7 @@ fn run_desktop_with_application_service(
             commands::agent_run_cancel,
             commands::agent_runs_list,
             commands::agent_session_work,
+            commands::agent_import_workbench_batch,
             commands::agent_session_truncate,
             commands::agent_session_workspace_state,
             commands::agent_session_set_working_aoi,

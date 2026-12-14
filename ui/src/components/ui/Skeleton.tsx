@@ -1,11 +1,18 @@
 import React from "react";
 import { cn } from "@/lib/utils";
 
-export function Skeleton({ className }: { className?: string }) {
+export function Skeleton({
+  className,
+  style,
+}: {
+  className?: string;
+  style?: React.CSSProperties;
+}) {
   return (
     <div
       aria-hidden="true"
       className={cn("sp-skeleton rounded-sp-sm", className)}
+      style={style}
     />
   );
 }
@@ -23,10 +30,11 @@ export function CatalogSkeletonRows({ rows = 6 }: { rows?: number }) {
       {Array.from({ length: rows }).map((_, idx) => (
         <div
           key={idx}
-          className="flex items-center justify-between gap-3 px-3 py-2.5 min-h-[60px]"
+          className="flex items-center justify-between gap-3 px-3 py-2.5 min-h-[82px]"
         >
           <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <Skeleton className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded-[4px]" />
+            <Skeleton className="h-12 w-12 shrink-0 rounded-sp-sm" />
             <div className="min-w-0 flex-1 space-y-2">
               <Skeleton className={cn("h-3.5", TITLE_WIDTHS[idx % TITLE_WIDTHS.length])} />
               <div className="flex items-center gap-2">

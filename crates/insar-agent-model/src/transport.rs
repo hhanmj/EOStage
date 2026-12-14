@@ -312,7 +312,12 @@ impl ModelRoute {
                 let serialized = self.serialize_message_refs(&input_messages)?;
                 let mut body = json!({
                     "model": self.model, "stream": true, "input": serialized,
-                    "tools": tools.iter().map(|tool| json!({"type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters})).collect::<Vec<_>>()
+                    // OpenAI Responses / Codex endpoints normalize an omitted
+                    // `strict` to strict Structured Outputs mode, which would
+                    // force the model to fill every property of schemas with
+                    // conditionally-optional or mutually exclusive fields.
+                    // Explicitly opt out so optional fields stay optional.
+                    "tools": tools.iter().map(|tool| json!({"type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters, "strict": false})).collect::<Vec<_>>()
                 });
                 let target = self.endpoint.url("responses")?;
                 if is_codex_endpoint_url(&target) {

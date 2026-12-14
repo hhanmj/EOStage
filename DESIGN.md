@@ -40,12 +40,12 @@ The Agent shell (`DesktopWorkbench` root, class `.sp-modern`) redefines these in
 | `--text-sm` / `--text-sm--line-height` | 14px / 22px | Card body and primary controls |
 | `--text-base` / `--text-base--line-height` | 15px / 26px | Conversation body (with `leading-[1.75]`) |
 | `--text-lg`, `--text-xl` | 17px, 20px | Panel and page titles |
-| `--sp-canvas`, `--sp-surface`, `--sp-card` | light `#f3f3f2` / `#ffffff` / `#f6f6f5`; dark `#0e0e0e` / `#171717` / `#1f1f1f` | Neutral shell canvas (sidebar, title bar), main panel, soft card fill |
-| `--sp-line`, `--sp-divider` | light 8% / 6% black; dark 9% / 7% white | Separation is by soft fills and spacing first; lines are secondary |
-| `--sp-hover`, `--sp-selected` | light 4% / 6% black; dark 5% / 8% white | Row hover and current item |
-| `--sp-text`, `--sp-text-secondary`, `--sp-text-muted` | light `#0a0a0a` / `#525252` / `#737373`; dark `#fafafa` / `#a3a3a3` / `#8f8f8f` | Neutral text hierarchy |
-| `--sp-accent`, `--sp-accent-strong` | light `#2563eb` / `#1d4ed8`; dark `#60a5fa` / `#93c5fd` | Links, focus, in-progress state (≥ 5:1 on the surface) |
-| `--sp-accent-fill` | light `#18181b`, dark `#f4f4f5` | Primary carbon-black button fill in light (`#ffffff` ink) / high-contrast fill in dark (`#09090b` ink); blue is not used for primary buttons |
+| `--sp-canvas`, `--sp-surface`, `--sp-card`, `--sp-elevated` | light `#ffffff` / `#ffffff` / `#f9f9f9` / `#ffffff`; dark `#181818` / `#232323` / `#232323` / `#363636` | Crisp shell canvas, main surface, soft card/sidebar fill, elevated popover |
+| `--sp-line`, `--sp-divider` | light 8% / 6% black; dark 8% / 6% white | Translucent hairline borders and dividers; shadowed cards pair with subtle ring borders |
+| `--sp-hover`, `--sp-selected` | light 4.5% black / `#efefef`; dark 6% white / `#353535` | Row hover and current item |
+| `--sp-text`, `--sp-text-secondary`, `--sp-text-muted` | light `#0d0d0d` / `#424242` / `#6e6e6e`; dark `#ffffff` / `#dedede` / `#959595` | High-contrast neutral text hierarchy |
+| `--sp-accent`, `--sp-accent-strong` | light `#2563eb` / `#0d0d0d`; dark `#60a5fa` / `#f4f4f5` | Links, focus, in-progress state (≥ 5:1 on the surface) |
+| `--sp-accent-fill` | light `#0d0d0d`, dark `#f4f4f5` | Primary carbon-black button fill in light (`#ffffff` ink) / high-contrast fill in dark (`#09090b` ink); blue is not used for primary buttons |
 | `--sp-token-skill-bg`, `--sp-token-skill-border`, `--sp-token-skill-ink` | light `#f5f3ff` / `22%` violet / `#6d28d9`; dark `14%` `#8b5cf6` / `30%` `#a78bfa` / `#ddd6fe` | Violet semantic entity chip for `skill` commands & selected composer workflows |
 | `--sp-token-dataset-bg`, `--sp-token-dataset-border`, `--sp-token-dataset-ink` | light `#eef4ff` / `22%` cobalt / `#1e40af`; dark `14%` `#60a5fa` / `28%` `#60a5fa` / `#bfdbfe` | Mineral cobalt entity chip for `@dataset` sensor & catalog references (≥ 5.5:1 contrast) |
 | `--sp-token-aoi-bg`, `--sp-token-aoi-border`, `--sp-token-aoi-ink` | light `#f0fdfa` / `24%` teal / `#0f766e`; dark `13%` `#2dd4bf` / `28%` `#2dd4bf` / `#99f6e4` | Cartographic mineral-teal entity chip for `#AOI` geographic regions, kept visually distinct from `--sp-success-*` operational status badges |
@@ -55,6 +55,7 @@ The Agent shell (`DesktopWorkbench` root, class `.sp-modern`) redefines these in
 | `--sp-shadow-card`, `--sp-shadow-overlay`, `--sp-shadow-modal` | 3-tier Solid Glass elevation (`shadow-card`, `shadow-overlay`, `shadow-modal` / `shadow-sp-*`) | Raised cards, anchored overlays/popovers, and top-level modals without changing surface colors |
 | `--radius-sp-sm`, `--radius-sp-md`, `--radius-sp-card`, `--radius-sp-modal`, `--radius-sp-dialog`, `--radius-sp-full` | `6px` / `8px` / `10px` / `14px` / `14px` / `9999px` (also exposed via `--radius-sm/md/card/modal/dialog/full`) | Global radius scale for compact controls/chips, inputs/buttons, cards, dialogs/modals, and pills |
 | `--sp-height-control`, `--sp-height-row`, `--sp-height-card-single`, `--sp-height-card-bundle` | `32px` / `36px` / `148px` / `220px` (also `--spacing-sp-*`) | Canonical fixed heights for standard controls, list rows, and catalog/bundle cards |
+| `--sp-width-inspector` | `560px` (also `--spacing-sp-inspector`) | Canonical width for read-only right-side inspection drawers; responsive layouts may cap it to the viewport |
 
 **Design Token & Component Continuity**: Primary actions keep EOStage's carbon-black fill (`--sp-accent-fill`) across all themes. Chromatic hues are strictly rationed to verified state truth (`--sp-success-*`, `--sp-warning-*`, `--sp-danger-*`), interactive links/focus (`--sp-accent`), and governed entity chips (`--sp-token-*`). Components must consume implemented `--sp-*` and `--radius-sp-*` CSS custom properties and reuse shared primitives in `ui/src/components/ui/` rather than hardcoding raw hex/`rgba(...)` colors, Tailwind raw palettes (`slate`/`zinc`/`blue`), or one-off button/card styles (Settings and Download Center enforce token/spacing/radius rules via `ui/src/shell/api/w545SettingsTokens.test.ts`).
 

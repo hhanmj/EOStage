@@ -4,7 +4,8 @@
 //! command projects them back.
 use crate::error::ShellError;
 pub use insar_agent::session::{
-    AgentHostNotification, AgentHostNotifier, SessionTruncateResult, SessionWorkspaceState,
+    AgentHostNotification, AgentHostNotifier, AgentImportWorkbenchBatchRequest,
+    AgentImportWorkbenchBatchResult, SessionTruncateResult, SessionWorkspaceState,
 };
 use insar_agent::{
     executor::ErrorClass,
@@ -380,6 +381,21 @@ fn project_local_raster_inspection(raw: &Value) -> Value {
     })
 }
 
+/// Default export workspace for the Agent local file tools when a caller does
+/// not name `output_dir`: the configured download/export directory when the
+/// desktop service exposes one, otherwise none (the tool then requires an
+/// explicit authorized directory).
+pub fn default_agent_export_root(
+    state: &crate::application::ApplicationServiceState,
+) -> Option<String> {
+    state
+        .agent_application()
+        .application_default_output_root()
+        .ok()
+        .flatten()
+        .filter(|root| !root.trim().is_empty())
+}
+
 impl StoreAccess for DesktopGeeAgentService {
     fn with_store<T>(&self, operation: impl FnOnce(&mut TaskStore) -> T) -> Result<T, HostError> {
         self.inner.with_store(operation)
@@ -455,9 +471,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
         revision: u64,
         page: u32,
         page_size: u32,
+        fields: Option<&[String]>,
     ) -> Result<Value, ErrorClass> {
         self.inner
-            .application_batch_page(batch_id, revision, page, page_size)
+            .application_batch_page(batch_id, revision, page, page_size, fields)
             .map(slim_agent_page_value)
     }
     fn application_create_task(
@@ -499,6 +516,20 @@ impl UnifiedApplication for DesktopGeeAgentService {
     fn application_default_output_root(&self) -> Result<Option<String>, ErrorClass> {
         self.inner.application_default_output_root()
     }
+    fn application_agent_checked_item_ids(
+        &self,
+        batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        self.inner.application_agent_checked_item_ids(batch_id)
+    }
+    fn application_load_agent_batch(
+        &self,
+        batch_id: &str,
+        checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        self.inner
+            .application_load_agent_batch(batch_id, checked_item_ids)
+    }
     fn application_search_batch(&self, request_id: &str) -> Result<Option<String>, ErrorClass> {
         self.inner.application_search_batch(request_id)
     }
@@ -535,6 +566,37 @@ impl UnifiedApplication for DesktopGeeAgentService {
     }
     fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
         crate::geodata_tools::execute_coordinate_convert(input).map_err(|_| ErrorClass::Unsupported)
+    }
+    fn application_scan_local_directory(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::ScanDirectoryInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        insar_agent::local_files::scan_local_directory(&request)
+            .map(|summary| serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
+    }
+    fn application_export_local_table(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::ExportTableInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        let root = self.inner.application_default_output_root().ok().flatten();
+        insar_agent::local_files::export_local_table(&request, root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
+    }
+    fn application_write_local_document(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::WriteDocumentInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        let root = self.inner.application_default_output_root().ok().flatten();
+        insar_agent::local_files::write_local_document(&request, root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
+    }
+    fn application_export_spatial_vector(&self, input: &Value) -> Result<Value, ErrorClass> {
+        let request: insar_agent::local_files::ExportVectorInput =
+            serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+        let root = self.inner.application_default_output_root().ok().flatten();
+        insar_agent::local_files::export_spatial_vector(&request, root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(exported).unwrap_or(serde_json::Value::Null))
+            .map_err(ErrorClass::from)
     }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.inner.application_preview_working_aoi_set(input)
@@ -1105,15 +1167,18 @@ impl UnifiedApplication for DesktopGeeAgentService {
             });
         }
         if let Some(dir) = app_data_dir.as_deref() {
-            let rt_plugins = crate::application::discover_runtime_plugins_dir();
-            let connectors = crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
-            if !connectors.is_empty() {
-                let mut mcp_tools = crate::mcp_client::cached_active_extension_tools(&connectors);
-                for td in &mut mcp_tools {
-                    td.description = insar_agent::history::outbound_text(&td.description);
+            if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+                let connectors =
+                    crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
+                if !connectors.is_empty() {
+                    let mut mcp_tools =
+                        crate::mcp_client::cached_active_extension_tools(&connectors);
+                    for td in &mut mcp_tools {
+                        td.description = insar_agent::history::outbound_text(&td.description);
+                    }
+                    mcp_tools.sort_by(|a, b| a.name.cmp(&b.name));
+                    tools.extend(mcp_tools);
                 }
-                mcp_tools.sort_by(|a, b| a.name.cmp(&b.name));
-                tools.extend(mcp_tools);
             }
         }
         tools
@@ -1258,7 +1323,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
     ) -> Option<Result<Value, ErrorClass>> {
         if tool_id.starts_with("mcp__") {
             let dir = self.inner.data_root()?;
-            let rt_plugins = crate::application::discover_runtime_plugins_dir();
+            let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() else {
+                return Some(Err(ErrorClass::Internal));
+            };
             let connectors =
                 crate::application::load_effective_mcp_connectors_at(&dir, &rt_plugins);
             return crate::mcp_client::call_connector_tool(&connectors, tool_id, input).map(Ok);
@@ -1716,35 +1783,38 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         resolved_skills.insert(skill.id.clone(), (0, line));
     }
     if let Some(data_dir) = app_data_dir {
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
-        if let Ok(mut status) = crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
-        {
-            status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
-            for plugin in status.installed_plugins {
-                if !plugin.enabled {
-                    continue;
-                }
-                let mut bundled = plugin.bundled_skills;
-                bundled.sort_by(|a, b| a.id.cmp(&b.id));
-                for skill in bundled {
-                    if disabled_skills.contains(&skill.id) {
+        if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+            if let Ok(mut status) =
+                crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
+            {
+                status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
+                for plugin in status.installed_plugins {
+                    if !plugin.enabled {
                         continue;
                     }
-                    // First plugin (alphabetically by plugin.id) wins among plugins,
-                    // matching resolve_skill_dir_and_source.
-                    if resolved_skills
-                        .get(&skill.id)
-                        .is_some_and(|(prio, _)| *prio >= 1)
-                    {
-                        continue;
+                    let mut bundled = plugin.bundled_skills;
+                    bundled.sort_by(|a, b| a.id.cmp(&b.id));
+                    for skill in bundled {
+                        if disabled_skills.contains(&skill.id) {
+                            continue;
+                        }
+                        // First plugin (alphabetically by plugin.id) wins among plugins,
+                        // matching resolve_skill_dir_and_source.
+                        if resolved_skills
+                            .get(&skill.id)
+                            .is_some_and(|(prio, _)| *prio >= 1)
+                        {
+                            continue;
+                        }
+                        let safe_name = insar_agent::history::outbound_text(skill.name.trim());
+                        let safe_desc =
+                            insar_agent::history::outbound_text(skill.description.trim());
+                        let line = format!(
+                            "- `{}` ({}, resolved_source=plugin:{}): {}\n",
+                            skill.id, safe_name, plugin.id, safe_desc
+                        );
+                        resolved_skills.insert(skill.id, (1, line));
                     }
-                    let safe_name = insar_agent::history::outbound_text(skill.name.trim());
-                    let safe_desc = insar_agent::history::outbound_text(skill.description.trim());
-                    let line = format!(
-                        "- `{}` ({}, resolved_source=plugin:{}): {}\n",
-                        skill.id, safe_name, plugin.id, safe_desc
-                    );
-                    resolved_skills.insert(skill.id, (1, line));
                 }
             }
         }
@@ -2056,29 +2126,31 @@ fn resolve_skill_dir_and_source(
                 )),
             ));
         }
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
-        if let Ok(mut status) = crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
-        {
-            status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
-            for plugin in status.installed_plugins {
-                if !plugin.enabled {
-                    continue;
-                }
-                if let Some(bundled) = plugin.bundled_skills.iter().find(|s| s.id == skill_id) {
-                    let skill_dir = PathBuf::from(&plugin.install_path)
-                        .join("skills")
-                        .join(&bundled.id);
-                    let files = if skill_dir.is_dir() {
-                        collect_relative_skill_files(&skill_dir)
-                    } else {
-                        vec!["SKILL.md".to_owned()]
-                    };
-                    return Some((
-                        skill_dir,
-                        format!("plugin:{}", plugin.id),
-                        files,
-                        (!bundled.prompt.trim().is_empty()).then(|| bundled.prompt.clone()),
-                    ));
+        if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+            if let Ok(mut status) =
+                crate::application::inspect_plugins_status_at(data_dir, &rt_plugins)
+            {
+                status.installed_plugins.sort_by(|a, b| a.id.cmp(&b.id));
+                for plugin in status.installed_plugins {
+                    if !plugin.enabled {
+                        continue;
+                    }
+                    if let Some(bundled) = plugin.bundled_skills.iter().find(|s| s.id == skill_id) {
+                        let skill_dir = PathBuf::from(&plugin.install_path)
+                            .join("skills")
+                            .join(&bundled.id);
+                        let files = if skill_dir.is_dir() {
+                            collect_relative_skill_files(&skill_dir)
+                        } else {
+                            vec!["SKILL.md".to_owned()]
+                        };
+                        return Some((
+                            skill_dir,
+                            format!("plugin:{}", plugin.id),
+                            files,
+                            (!bundled.prompt.trim().is_empty()).then(|| bundled.prompt.clone()),
+                        ));
+                    }
                 }
             }
         }
@@ -2143,19 +2215,20 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
         resolve_skill_dir_and_source(app_data_dir, skill_id)
     else {
         if let Some(data_dir) = app_data_dir {
-            let rt_plugins = crate::application::discover_runtime_plugins_dir();
-            let plugins =
-                crate::application::load_installed_plugin_packages_at(data_dir, &rt_plugins);
-            if let Some(disabled_owner) = plugins.iter().find(|plugin| {
-                !plugin.enabled && plugin.bundled_skills.iter().any(|sk| sk.id == skill_id)
-            }) {
-                return json!({
-                    "ok": false,
-                    "skill_id": skill_id,
-                    "plugin_id": disabled_owner.id,
-                    "error": "PLUGIN_DISABLED",
-                    "message": format!("技能 `{skill_id}` 所属插件 `{}` 已停用，请先启用该插件", disabled_owner.name),
-                });
+            if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
+                let plugins =
+                    crate::application::load_installed_plugin_packages_at(data_dir, &rt_plugins);
+                if let Some(disabled_owner) = plugins.iter().find(|plugin| {
+                    !plugin.enabled && plugin.bundled_skills.iter().any(|sk| sk.id == skill_id)
+                }) {
+                    return json!({
+                        "ok": false,
+                        "skill_id": skill_id,
+                        "plugin_id": disabled_owner.id,
+                        "error": "PLUGIN_DISABLED",
+                        "message": format!("技能 `{skill_id}` 所属插件 `{}` 已停用，请先启用该插件", disabled_owner.name),
+                    });
+                }
             }
         }
         return json!({
@@ -2962,7 +3035,9 @@ impl DesktopGeeAgentService {
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(ErrorClass::Internal);
         };
-        let rt_root = crate::application::discover_runtime_root();
+        let Ok(rt_root) = crate::application::discover_runtime_root() else {
+            return Err(ErrorClass::Internal);
+        };
         match tool_id {
             "gis_toolchains_status" => {
                 let probe_versions = input
@@ -4449,6 +4524,14 @@ impl AgentHostState {
 
     pub(crate) fn application(&self) -> &AgentApplication {
         &self.application
+    }
+
+    pub fn exported_files(&self) -> Vec<PathBuf> {
+        self.host
+            .lock()
+            .ok()
+            .and_then(|host| host.as_ref().map(|host| host.exported_files()))
+            .unwrap_or_default()
     }
 
     fn root(&self) -> Result<PathBuf, HostError> {
@@ -13202,5 +13285,232 @@ data: [DONE]
 
         let _ = app.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_desktop_local_file_tools_record_export_and_scan_through_symlinked_home() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"done","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted-local-files".to_owned(),
+                })
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "eostage-real-local-home-{}-{nonce}",
+            std::process::id()
+        ));
+        let output_dir = home.join("Downloads/eostage-exports");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let root = home.join("app-data");
+        std::fs::create_dir_all(&root).unwrap();
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("real Store startup");
+        let mut policy = svc_inner.get_sar_download_policy_settings().unwrap();
+        policy.default_output_root = output_dir.to_string_lossy().into_owned();
+        svc_inner
+            .save_sar_download_policy_settings(&policy)
+            .unwrap();
+        let app = AgentApplication(Arc::new(svc_inner));
+        let service = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host =
+            AgentHost::open(root.clone(), service, ScriptedSource(Arc::clone(&queue))).unwrap();
+        let session = host
+            .session_create(Some("real-local-files".into()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&session, Some(PermissionMode::AutoApprove))
+            .unwrap();
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "real-export-plan".into(),
+                name: "propose_plan".into(),
+                arguments: json!({"steps": [
+                    {"tool_id": "export_local_table", "input": {
+                        "filename": "scenes_summary", "format": "xlsx",
+                        "columns": ["filename", "acquisition_date", "orbit", "path", "frame"],
+                        "rows": [["S1A.SAFE", "2024-01-15", "ASCENDING", 116, 1]],
+                        "output_dir": "[local-reference:message_dir]",
+                    }},
+                    {"tool_id": "write_local_document", "input": {
+                        "filename": "scenes_summary", "format": "md",
+                        "content": "# Sentinel-1 SLC 场景摘要\n\n- S1A.SAFE\n",
+                    }}
+                ]}),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "real-scan".into(),
+                name: "scan_local_directory".into(),
+                arguments: json!({
+                    "directory": "[local-reference:message_dir]",
+                    "recursive": false, "max_entries": 20,
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"已完成","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+        let run = host
+            .send(
+                &session,
+                &format!(
+                    "请提交 export_local_table 和 write_local_document 导出计划到 {}，确认后调用 scan_local_directory 扫描该目录。",
+                    output_dir.display()
+                ),
+                SendContext::default(),
+            )
+            .unwrap();
+        let confirm = (0..3000)
+            .find_map(|_| {
+                let events = host.stream_poll(&session, 0).unwrap().events;
+                events
+                    .iter()
+                    .find(|event| event.kind == "confirm_card")
+                    .map(|event| event.payload.clone())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "real desktop export must park on its confirm card: {:?}",
+                    host.stream_poll(&session, 0).unwrap().events
+                )
+            });
+        host.plan_approve(
+            confirm["plan_id"].as_str().unwrap(),
+            confirm["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+        let mut detail = None;
+        for _ in 0..500 {
+            if let Ok(current) = host.run_open(&run) {
+                if matches!(
+                    current.run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    detail = Some(current);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let detail = detail.expect("real desktop local-file run must finish");
+        assert_eq!(detail.run.status, "completed", "{detail:?}");
+        assert!(
+            !format!("{detail:?}").contains("record_failed"),
+            "{detail:?}"
+        );
+        let events = host.stream_poll(&session, 0).unwrap().events;
+        let xlsx = output_dir.join("scenes_summary.xlsx");
+        let md = output_dir.join("scenes_summary.md");
+        assert!(
+            xlsx.is_file(),
+            "XLSX must be written by the real desktop host"
+        );
+        assert!(
+            md.is_file(),
+            "Markdown must be written by the real desktop host"
+        );
+        let xlsx_bytes = std::fs::read(&xlsx).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(xlsx_bytes)).unwrap();
+        for name in [
+            "[Content_Types].xml",
+            "xl/workbook.xml",
+            "xl/worksheets/sheet1.xml",
+        ] {
+            assert!(archive.by_name(name).is_ok(), "missing XLSX part {name}");
+        }
+        assert!(std::fs::read_to_string(&md).unwrap().contains("S1A.SAFE"));
+        assert!(host.is_exported_file(&std::fs::canonicalize(&xlsx).unwrap()));
+        assert!(host.is_exported_file(&std::fs::canonicalize(&md).unwrap()));
+        assert!(!host.is_exported_file(&std::fs::canonicalize(&output_dir).unwrap()));
+        for tool_id in ["export_local_table", "write_local_document"] {
+            let card = events
+                .iter()
+                .find(|event| {
+                    event.kind == "tool_round"
+                        && event.payload["tool_id"] == tool_id
+                        && event.payload["status"] == "done"
+                })
+                .and_then(|event| event.payload.get("export_card"))
+                .unwrap_or_else(|| panic!("missing export_card for {tool_id}: {events:?}"));
+            assert!(card["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("scenes_summary.xlsx")
+                    || path.ends_with("scenes_summary.md")));
+        }
+        let scan = events
+            .iter()
+            .find(|event| {
+                event.kind == "tool_round"
+                    && event.payload["call_id"] == "real-scan"
+                    && event.payload["status"] == "done"
+            })
+            .unwrap_or_else(|| panic!("missing successful scan: {events:?}"));
+        assert_eq!(scan.payload["call_id"], "real-scan");
+        let trace = insar_agent::run::read_trace(&root.join(format!("agent/runs/{run}"))).unwrap();
+        assert!(!format!("{trace:?}").contains(output_dir.to_string_lossy().as_ref()));
+        assert!(trace.iter().any(|event| event.kind == "tool_result"
+            && event.payload["tool_id"] == "scan_local_directory"
+            && event.payload["summary"]["total_files"] == 2));
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -17,6 +17,14 @@ export function createFixtureEvents__fixture(
   subscene: string | null,
   sessionId?: string | null
 ): AgentStreamEvent[] {
+  const fixtureExportDir = (() => {
+    if (typeof window === "undefined") return "/tmp/eostage-fixture-exports";
+    const hashQuery = window.location.hash.includes("?")
+      ? window.location.hash.slice(window.location.hash.indexOf("?") + 1)
+      : "";
+    const params = new URLSearchParams(hashQuery || window.location.search);
+    return params.get("fixtureExportDir") || "/tmp/eostage-fixture-exports";
+  })();
   const baseEvents: AgentStreamEvent[] = [
     {
       seq: 1,
@@ -649,6 +657,75 @@ export function createFixtureEvents__fixture(
         reasoning_off_refused: true,
       },
     });
+    return baseEvents;
+  }
+
+  if (subscene === "exported-files") {
+    const csvPath = `${fixtureExportDir}/scenes.csv`;
+    const markdownPath = `${fixtureExportDir}/scenes_summary.md`;
+    const xlsxPath = `${fixtureExportDir}/scenes.xlsx`;
+    baseEvents.push(
+      {
+        seq: 5,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "fixture-export-csv",
+          tool_id: "export_local_table",
+          status: "done",
+          export_card: {
+            path: csvPath,
+            filename: "scenes.csv",
+            format: "csv",
+            row_count: 3,
+            size_bytes: 96,
+          },
+        },
+      },
+      {
+        seq: 6,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "fixture-export-md",
+          tool_id: "write_local_document",
+          status: "done",
+          export_card: {
+            path: markdownPath,
+            filename: "scenes_summary.md",
+            format: "md",
+            row_count: 3,
+            size_bytes: 320,
+          },
+        },
+      },
+      {
+        seq: 7,
+        kind: "tool_round",
+        payload: {
+          run_id: "fixture-run-01",
+          call_id: "fixture-export-xlsx",
+          tool_id: "export_local_table",
+          status: "done",
+          export_card: {
+            path: xlsxPath,
+            filename: "scenes.xlsx",
+            format: "xlsx",
+            row_count: 3,
+            size_bytes: 4096,
+          },
+        },
+      },
+      {
+        seq: 8,
+        kind: "conclusion",
+        payload: {
+          run_id: "fixture-run-01",
+          text: "已生成 3 个导出文件，可点击文件名在侧栏预览。",
+          claims: [],
+        },
+      },
+    );
     return baseEvents;
   }
 

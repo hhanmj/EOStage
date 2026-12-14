@@ -157,6 +157,7 @@ export function WorkbenchGlobeMap({
   loadRuntime = loadGlobeRuntime,
   loadImage = loadGlobeImage,
   resizeSuspended = false,
+  focusBoundsRequest = null,
 }: {
   basemapKey: string;
   tiandituToken: string;
@@ -178,6 +179,8 @@ export function WorkbenchGlobeMap({
   loadRuntime?: () => Promise<GlobeRuntime>;
   loadImage?: (url: string) => Promise<HTMLImageElement>;
   resizeSuspended?: boolean;
+  /** One-shot Zoom-to-Layer fit request keyed by nonce; newer nonces always win. */
+  focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
 }) {
   const resolvedPlaceLabelMode: PlaceLabelMode =
     placeLabelMode ?? (placeLabelsEnabled === false ? "off" : "image");
@@ -190,6 +193,7 @@ export function WorkbenchGlobeMap({
   const styleReadyRef = useRef(false);
   const [mapApi, setMapApi] = useState<MapLibreMap | null>(null);
   const layersRef = useRef(layers);
+  const appliedFocusRequestRef = useRef<{ bbox: Bbox; nonce: number } | null>(null);
   const selectRef = useRef(onSceneSelect);
   const zoomControlsCallbackRef = useRef(onZoomControlsChange);
   const statusCallbackRef = useRef(onStatusChange);
@@ -529,6 +533,18 @@ export function WorkbenchGlobeMap({
   }, [mapApi, styleVersion, basemapKey, resolvedPlaceLabelMode]);
 
   useEffect(() => {
+    if (!mapApi || !focusBoundsRequest) return;
+    if (appliedFocusRequestRef.current === focusBoundsRequest) return;
+    appliedFocusRequestRef.current = focusBoundsRequest;
+    if (!validBbox(focusBoundsRequest.bbox)) return;
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    mapApi.fitBounds(
+      [[focusBoundsRequest.bbox.west, focusBoundsRequest.bbox.south], [focusBoundsRequest.bbox.east, focusBoundsRequest.bbox.north]],
+      { padding: 40, duration: reducedMotion ? 0 : 300 },
+    );
+  }, [mapApi, focusBoundsRequest]);
+
+  useEffect(() => {
     if (!mapApi || !validBbox(fitBbox)) return;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     mapApi.fitBounds(
@@ -581,10 +597,12 @@ export function WorkbenchGlobeMap({
     const map = mapApi;
     if (!map || !styleVersion || !styleReadyRef.current) return;
     const data = layersRef.current;
-    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#facc15", "#eab308", 3, 0.12);
-    syncSceneCollection(map, "globe-scenes", data.scenes, "globe-scene-fill");
-    syncSelectedSceneCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill");
+    const aoiScale = typeof data.aoiOpacity === "number" ? Math.max(0, Math.min(1, data.aoiOpacity)) : 1;
+    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#facc15", "#eab308", 3, 0.12 * aoiScale, aoiScale);
+    syncSceneCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", data.scenesOpacity);
+    syncSelectedSceneCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", data.scenesOpacity);
     void syncImages(map, data.images, loadImage, () => styleReadyRef.current);
+    syncExternalVectors(map, data.externalVectors ?? []);
     syncDrawPreview(map, drawStateRef.current, drawConfigRef.current.drawMode);
     // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -627,6 +645,7 @@ function syncCollection(
   fill: string,
   width: number,
   opacity: number,
+  lineOpacity = 1,
 ) {
   const source = map.getSource(sourceId);
   if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
@@ -636,13 +655,17 @@ function syncCollection(
       id: layerId, type: "fill", source: sourceId,
       paint: { "fill-color": fill, "fill-opacity": opacity },
     });
+  } else {
+    map.setPaintProperty(layerId, "fill-opacity", opacity);
   }
   const lineId = `${layerId}-outline`;
   if (!map.getLayer(lineId)) {
     map.addLayer({
       id: lineId, type: "line", source: sourceId,
-      paint: { "line-color": stroke, "line-width": width },
+      paint: { "line-color": stroke, "line-width": width, "line-opacity": lineOpacity },
     });
+  } else {
+    map.setPaintProperty(lineId, "line-opacity", lineOpacity);
   }
 }
 
@@ -651,11 +674,13 @@ function syncSceneCollection(
   sourceId: string,
   data: GlobeLayers["scenes"],
   layerId: string,
+  scenesOpacity?: number,
 ) {
   const source = map.getSource(sourceId);
   if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
   else map.addSource(sourceId, { type: "geojson", data: data as never });
   const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
+  const sceneScale = typeof scenesOpacity === "number" ? Math.max(0, Math.min(1, scenesOpacity)) : 1;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
@@ -666,13 +691,23 @@ function syncSceneCollection(
         "fill-opacity": [
           "case",
           ["boolean", ["get", "selected"], false],
-          0,
+          0 * sceneScale,
           ["boolean", ["get", "isGeneral"], false],
-          ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08],
-          0,
+          ["case", ["boolean", ["get", "hovered"], false], 0.14 * sceneScale, 0.08 * sceneScale],
+          0 * sceneScale,
         ] as never,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
+    map.setPaintProperty(layerId, "fill-opacity", [
+      "case",
+      ["boolean", ["get", "selected"], false],
+      0 * sceneScale,
+      ["boolean", ["get", "isGeneral"], false],
+      ["case", ["boolean", ["get", "hovered"], false], 0.14 * sceneScale, 0.08 * sceneScale],
+      0 * sceneScale,
+    ] as never);
   }
   const hoverHaloId = "globe-hovered-halo";
   if (!map.getLayer(hoverHaloId)) {
@@ -684,9 +719,12 @@ function syncSceneCollection(
       paint: {
         "line-color": "#fde047",
         "line-width": 7,
-        "line-opacity": 0.9,
+        "line-opacity": 0.9 * sceneScale,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the halo
+    map.setPaintProperty(hoverHaloId, "line-opacity", 0.9 * sceneScale);
   }
   const lineId = `${layerId}-outline`;
   if (!map.getLayer(lineId)) {
@@ -707,13 +745,23 @@ function syncSceneCollection(
         "line-opacity": [
           "case",
           ["boolean", ["get", "hovered"], false],
-          0.95,
+          0.95 * sceneScale,
           ["boolean", ["get", "isGeneral"], false],
-          0.92,
-          0.82,
+          0.92 * sceneScale,
+          0.82 * sceneScale,
         ] as never,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
+    map.setPaintProperty(lineId, "line-opacity", [
+      "case",
+      ["boolean", ["get", "hovered"], false],
+      0.95 * sceneScale,
+      ["boolean", ["get", "isGeneral"], false],
+      0.92 * sceneScale,
+      0.82 * sceneScale,
+    ] as never);
   }
 }
 
@@ -722,11 +770,13 @@ function syncSelectedSceneCollection(
   sourceId: string,
   data: GlobeLayers["selectedScenes"],
   layerId: string,
+  scenesOpacity?: number,
 ) {
   const source = map.getSource(sourceId);
   if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
   else map.addSource(sourceId, { type: "geojson", data: data as never });
   const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
+  const sceneScale = typeof scenesOpacity === "number" ? Math.max(0, Math.min(1, scenesOpacity)) : 1;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
@@ -737,11 +787,19 @@ function syncSelectedSceneCollection(
         "fill-opacity": [
           "case",
           ["boolean", ["get", "isGeneral"], false],
-          0.14,
-          0,
+          0.14 * sceneScale,
+          0 * sceneScale,
         ] as never,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the fill
+    map.setPaintProperty(layerId, "fill-opacity", [
+      "case",
+      ["boolean", ["get", "isGeneral"], false],
+      0.14 * sceneScale,
+      0 * sceneScale,
+    ] as never);
   }
   const haloId = "globe-selected-halo";
   if (!map.getLayer(haloId)) {
@@ -752,9 +810,12 @@ function syncSelectedSceneCollection(
       paint: {
         "line-color": "#ffffff",
         "line-width": 9,
-        "line-opacity": 0.92,
+        "line-opacity": 0.92 * sceneScale,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the halo
+    map.setPaintProperty(haloId, "line-opacity", 0.92 * sceneScale);
   }
   const lineId = `${layerId}-outline`;
   if (!map.getLayer(lineId)) {
@@ -765,13 +826,81 @@ function syncSelectedSceneCollection(
       paint: {
         "line-color": colorExpr as never,
         "line-width": 4.8,
-        "line-opacity": 1,
+        "line-opacity": sceneScale,
       },
     });
+  } else {
+    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
+    map.setPaintProperty(lineId, "line-opacity", sceneScale);
   }
 }
 
 const activeImageLayers = new WeakMap<MapLibreMap, Set<string>>();
+
+/**
+ * Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in
+ * 3D by the live store order; later entries stack above earlier ones.
+ */
+const externalVectorState = new WeakMap<MapLibreMap, Map<string, { opacity: number; fillOpacity: number; data: unknown }>>();
+
+function syncExternalVectors(map: MapLibreMap, vectors: readonly { id: string; geojson: unknown; opacity: number }[]) {
+  const desiredFillIds = new Set(vectors.map((entry) => `globe-external-vector:${entry.id}`));
+  // Real MapLibre refuses removeSource while any layer still references it, so
+  // remove ALL dependent layers (fill + outline) before removing sources.
+  const removedSourceIds = new Set<string>();
+  for (const layer of map.getStyle().layers) {
+    if (!layer.id.startsWith("globe-external-vector:")) continue;
+    const isOutline = layer.id.endsWith("-outline");
+    const baseId = isOutline ? layer.id.slice(0, -"-outline".length) : layer.id;
+    if (!desiredFillIds.has(baseId)) {
+      map.removeLayer(layer.id);
+      if (!isOutline) removedSourceIds.add(layer.id);
+    }
+  }
+  for (const sourceId of removedSourceIds) {
+    if (map.getSource(sourceId)) map.removeSource(sourceId);
+  }
+  let state = externalVectorState.get(map);
+  if (!state) {
+    state = new Map();
+    externalVectorState.set(map, state);
+  }
+  for (const entry of vectors) {
+    const sourceId = `globe-external-vector:${entry.id}`;
+    const fillOpacity = entry.opacity * 0.35;
+    const prev = state.get(sourceId);
+    if (!map.getSource(sourceId)) {
+      map.addSource(sourceId, { type: "geojson", data: entry.geojson as never });
+    } else if (prev && prev.data !== entry.geojson) {
+      (map.getSource(sourceId) as GeoJSONSource | undefined)?.setData(entry.geojson as never);
+    }
+    if (!map.getLayer(sourceId)) {
+      map.addLayer({
+        id: sourceId,
+        type: "fill",
+        source: sourceId,
+        paint: { "fill-color": "#8b5cf6", "fill-opacity": fillOpacity },
+      });
+    } else if (prev && prev.fillOpacity !== fillOpacity) {
+      map.setPaintProperty(sourceId, "fill-opacity", fillOpacity);
+    }
+    if (!map.getLayer(`${sourceId}-outline`)) {
+      map.addLayer({
+        id: `${sourceId}-outline`,
+        type: "line",
+        source: sourceId,
+        paint: { "line-color": "#8b5cf6", "line-width": 1.5, "line-opacity": entry.opacity },
+      });
+    } else if (prev && prev.opacity !== entry.opacity) {
+      map.setPaintProperty(`${sourceId}-outline`, "line-opacity", entry.opacity);
+    }
+    state.set(sourceId, { opacity: entry.opacity, fillOpacity, data: entry.geojson });
+    if (map.getLayer("globe-aoi-fill")) {
+      map.moveLayer(sourceId, "globe-aoi-fill");
+      map.moveLayer(`${sourceId}-outline`, "globe-aoi-fill");
+    }
+  }
+}
 
 async function syncImages(
   map: MapLibreMap,
@@ -799,7 +928,17 @@ async function syncImages(
   for (const image of images) {
     const layerId = layerIdFor(image);
     const sourceId = layerId;
-    if (map.getLayer(layerId)) continue;
+    const rasterOpacity =
+      typeof image.opacity === "number" && Number.isFinite(image.opacity)
+        ? Math.max(0, Math.min(1, image.opacity))
+        : 1;
+    if (map.getLayer(layerId)) {
+      map.setPaintProperty(layerId, "raster-opacity", rasterOpacity);
+      if (map.getLayer("globe-aoi-fill")) {
+        map.moveLayer(layerId, "globe-aoi-fill");
+      }
+      continue;
+    }
     const geometry = { type: "Polygon" as const, coordinates: imageCoordinates(image.bbox) };
     if (image.tileUrlTemplate) {
       if (!map.getSource(sourceId)) {
@@ -828,8 +967,16 @@ async function syncImages(
       }
     }
     if (map.getSource(sourceId)) {
-      map.addLayer({ id: layerId, type: "raster", source: sourceId, paint: { "raster-opacity": 1 } });
-      // Keep imagery beneath AOI and scene highlights regardless of addition order.
+      map.addLayer({
+        id: layerId,
+        type: "raster",
+        source: sourceId,
+        paint: { "raster-opacity": rasterOpacity },
+      });
+    }
+    // Enforce store z-order (bottom-up list order) among image overlays
+    // and keep all imagery beneath the AOI fill layer.
+    if (map.getLayer(layerId) && map.getLayer("globe-aoi-fill")) {
       map.moveLayer(layerId, "globe-aoi-fill");
     }
   }

@@ -674,6 +674,8 @@ type ApplicationCommand =
   | "application_download_task_event_page"
   | "application_open_download_task_output"
   | "application_open_external_url"
+  | "application_open_local_file"
+  | "application_reveal_local_file"
   | "application_update_workbench_selection"
   | "application_workspace_open"
   | "application_project_create"
@@ -1833,6 +1835,17 @@ function parseDemTaskPlan(value: unknown): DesktopDemTaskPlan | null {
   ) {
     return null;
   }
+  const plannedOutputs = Array.isArray(record.planned_outputs)
+    ? record.planned_outputs
+        .map((entry) => {
+          const item = asRecord(entry);
+          if (!item || typeof item.role !== "string" || typeof item.path !== "string") {
+            return null;
+          }
+          return { role: item.role, path: item.path };
+        })
+        .filter((entry): entry is { role: string; path: string } => entry !== null)
+    : undefined;
   return {
     request_id: record.request_id,
     task_id: record.task_id,
@@ -1849,6 +1862,13 @@ function parseDemTaskPlan(value: unknown): DesktopDemTaskPlan | null {
     target_vertical_datum:
       typeof record.target_vertical_datum === "string" ? record.target_vertical_datum : null,
     output_mode: typeof record.output_mode === "string" ? record.output_mode : null,
+    ...(typeof record.convert_to_wgs84_ellipsoid === "boolean"
+      ? { convert_to_wgs84_ellipsoid: record.convert_to_wgs84_ellipsoid }
+      : {}),
+    ...(typeof record.export_sarscape === "boolean"
+      ? { export_sarscape: record.export_sarscape }
+      : {}),
+    ...(plannedOutputs ? { planned_outputs: plannedOutputs } : {}),
     created_at: record.created_at,
   };
 }
@@ -2483,6 +2503,7 @@ export function createTauriDesktopShellBridge(
       },
       dialog: {
         pickOpenFile: async () => unavailablePick(),
+        pickOpenFiles: async () => ({ ...unavailablePick(), paths: [] }),
         pickDirectory: async () => unavailablePick(),
       },
     };
@@ -2502,6 +2523,20 @@ export function createTauriDesktopShellBridge(
       const result = selectedPath(await dependencies.open(options));
       if (result === null) return { ok: true, path: "" };
       if (typeof result === "string") return { ok: true, path: result };
+      return pickFailed();
+    } catch {
+      return pickFailed();
+    }
+  };
+
+  const pickMultiple = async (options: Record<string, unknown>): Promise<DesktopPickResult> => {
+    try {
+      const result = await dependencies.open(options);
+      if (result === null) return { ok: true, path: "", paths: [] };
+      if (Array.isArray(result) && result.every((item) => typeof item === "string")) {
+        const paths = result as string[];
+        return { ok: true, path: paths[0] ?? "", paths };
+      }
       return pickFailed();
     } catch {
       return pickFailed();
@@ -3269,6 +3304,58 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const readLocalFilePreview = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_read_local_file_preview", { path }),
+      );
+      if (
+        record?.ok !== true ||
+        typeof record.path !== "string" ||
+        typeof record.content !== "string" ||
+        typeof record.size_bytes !== "number" ||
+        !Number.isFinite(record.size_bytes) ||
+        record.size_bytes < 0
+      ) {
+        return applicationFailed();
+      }
+      return {
+        ok: true as const,
+        path: record.path,
+        content: record.content,
+        truncated: record.truncated === true,
+        size_bytes: record.size_bytes,
+      };
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const openLocalFile = async (path: string) => {
+    try {
+      const record = asRecord(await dependencies.invoke("application_open_local_file", { path }));
+      // The native validator canonicalizes authorized aliases before
+      // returning success. Treat that host-validated canonical identity as
+      // the successful result instead of requiring the original spelling.
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const revealLocalFile = async (path: string) => {
+    try {
+      const record = asRecord(await dependencies.invoke("application_reveal_local_file", { path }));
+      return record?.ok === true && typeof record.path === "string" && record.path.length > 0
+        ? { ok: true as const, path: record.path }
+        : applicationFailed();
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
   const openExternalUrl = async (url: string) => {
     try {
       const record = asRecord(await dependencies.invoke("application_open_external_url", { url }));
@@ -3905,6 +3992,9 @@ export function createTauriDesktopShellBridge(
       gisRasterInspect: async (request: any): Promise<any> => {
         return tauriInvoke("application_gis_raster_inspect", { request });
       },
+      gisRasterProbeSource: async (request: { source: string }): Promise<any> => {
+        return dependencies.invoke("application_gis_raster_probe_source", { request });
+      },
       gisRasterPixelProbe: async (request: { source: string; lon: number; lat: number }): Promise<any> => {
         return tauriInvoke("application_gis_raster_pixel_probe", { request });
       },
@@ -4247,6 +4337,9 @@ export function createTauriDesktopShellBridge(
       getSarDownloadPolicySettings,
       saveSarDownloadPolicySettings,
       openExternalUrl,
+      readLocalFilePreview,
+      openLocalFile,
+      revealLocalFile,
       standaloneDem,
       createStandaloneDemTask,
       importScenes,
@@ -4741,6 +4834,9 @@ export function createTauriDesktopShellBridge(
           if (typeof request.include_precise_orbit === "boolean") {
             options.include_precise_orbit = request.include_precise_orbit;
           }
+          if (request.reacquire_requested === true) {
+            options.reacquire_requested = true;
+          }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {
               batch_id: request.batch_id,
@@ -4798,11 +4894,17 @@ export function createTauriDesktopShellBridge(
         checkExistingDownloadedScenes: (
           items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
           targetDir: string | null = null,
+          options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
         ) =>
           dependencies.invoke("check_existing_downloaded_scenes", {
             items,
             targetDir,
-          }) as Promise<import("../shell/api/types.ts").ExistingDownloadMatch[]>,
+            ...(options?.searchBatchId ? { searchBatchId: options.searchBatchId } : {}),
+            ...(options?.selectedIds && options.selectedIds.length > 0
+              ? { selectedIds: options.selectedIds }
+              : {}),
+            ...(options?.allMatching ? { allMatching: true } : {}),
+          }) as Promise<import("../shell/api/types.ts").ExistingDownloadPrecheckResult>,
         taskOverview: async () => {
           const raw = await dependencies.invoke("application_task_overview");
           return parseTaskOverview(raw);
@@ -4986,6 +5088,16 @@ export function createTauriDesktopShellBridge(
         return pick({
           title,
           multiple: false,
+          directory: false,
+          ...(translatedFilters ? { filters: translatedFilters } : {}),
+        });
+      },
+      pickOpenFiles: (title, filters) => {
+        const translatedFilters = parseDialogFilters(filters);
+        if (translatedFilters === null) return Promise.resolve({ ...pickFailed(), paths: [] });
+        return pickMultiple({
+          title,
+          multiple: true,
           directory: false,
           ...(translatedFilters ? { filters: translatedFilters } : {}),
         });

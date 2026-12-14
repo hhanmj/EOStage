@@ -307,6 +307,17 @@ export function useWorkbenchMapPreview({
     setPinnedPreviewIds(new Set());
   }, []);
 
+  // Per-ID removal: clearing a mixed pinned/unpinned set must only drop the
+  // unpinned preview IDs, never a blanket clear that wipes pinned previews.
+  const removePinnedPreview = useCallback((sceneId: string) => {
+    setPinnedPreviewIds((prev) => {
+      if (!prev.has(sceneId)) return prev;
+      const next = new Set(prev);
+      next.delete(sceneId);
+      return next;
+    });
+  }, []);
+
   const unpinWithFailureNotice = useCallback((sceneId: string) => {
     const wasPinned = pinnedPreviewIdsRef.current.has(sceneId);
     setPinnedPreviewIds((prev) => {
@@ -768,6 +779,7 @@ export function useWorkbenchMapPreview({
     pinnedPreviews,
     togglePinPreviewScene,
     clearPinnedPreviews,
+    removePinnedPreview,
     handlePinnedPreviewError,
     hoveredSceneId,
     setHoveredSceneId,

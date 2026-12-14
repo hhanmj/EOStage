@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::StoreError;
 
-pub const STORE_SCHEMA_VERSION: i64 = 43;
+pub const STORE_SCHEMA_VERSION: i64 = 44;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_V1: &str = r#"
@@ -1256,6 +1256,19 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         // Receipt-backed event IDs remain reserved after their events are pruned.
         transaction.execute_batch(crate::source_receipts::SCHEMA_V43_SQL)?;
         transaction.pragma_update(None, "user_version", 43)?;
+    }
+    if current_version < 44 {
+        // Search-state isolation: a progressively published loading row
+        // records whether its search is an Agent session search, so restart
+        // recovery seals interrupted Agent batches view-ineligible and Manual
+        // Workbench's `source_views` pointer never moves to them. Loading rows
+        // written before this slice default to Manual Workbench (`isolated = 0`).
+        // The guard keeps the upgrade re-entrant for a Store that already
+        // carries the column (a version downgraded and re-migrated).
+        if !column_exists(&transaction, "search_batch_progress", "isolated")? {
+            transaction.execute_batch(crate::batch_progress::SCHEMA_V44_SQL)?;
+        }
+        transaction.pragma_update(None, "user_version", 44)?;
     }
     verify_source_receipt_schema(&transaction)?;
     transaction.commit()?;

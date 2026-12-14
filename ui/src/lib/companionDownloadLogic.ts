@@ -11,6 +11,8 @@ export type AuxiliaryExtentMode = "study_area" | "scene_coverage" | "redraw_on_m
 export interface CompanionState {
   preciseOrbit: boolean;
   dem: boolean;
+  demConvertToWgs84Ellipsoid?: boolean;
+  demExportSarscape?: boolean;
   gacos: boolean;
   extentMode: AuxiliaryExtentMode;
 }
@@ -126,6 +128,90 @@ export function setSavedCompanionDemPreference(resourceId: string, enabled: bool
     if (!storage) return;
     const key = `${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem`;
     storage.setItem(key, String(enabled));
+  } catch {
+    // Fail-closed safely
+  }
+}
+
+export async function startCompanionDemForExplicitBbox(
+  bbox: Bbox,
+  outputDir: string,
+  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+  startDemDownloadBboxFn: (
+    west: number,
+    east: number,
+    south: number,
+    north: number,
+    outputDir: string,
+    dataset: string,
+    keySource: string,
+    convert: boolean,
+    provider: string,
+    options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+  ) => Promise<{ ok: boolean; code?: string | null; error?: string | null }>,
+): Promise<{ ok: boolean; code?: string | null; error?: string | null }> {
+  const anyGisWork = options.convertToWgs84Ellipsoid || options.exportSarscape;
+  const res = await startDemDownloadBboxFn(
+    bbox.west,
+    bbox.east,
+    bbox.south,
+    bbox.north,
+    outputDir,
+    "COP30",
+    "auto",
+    anyGisWork,
+    "auto",
+    options,
+  );
+  if (res && res.ok) {
+    return { ok: true };
+  }
+  if (res && res.code === "DEM_AOI_BBOX_STALE") {
+    return {
+      ok: false,
+      code: "DEM_AOI_BBOX_STALE",
+      error:
+        "伴随 DEM 范围与当前研究区 AOI 不一致（当前桌面端仅支持按已绑定研究区 AOI 创建 DEM 任务）；请切换伴随范围为「研究区范围」或先更新研究区后再试。",
+    };
+  }
+  return res;
+}
+
+export function getSavedCompanionDemExportOptions(resourceId: string): {
+  convertToWgs84Ellipsoid: boolean;
+  exportSarscape: boolean;
+} {
+  const defaults = { convertToWgs84Ellipsoid: true, exportSarscape: true };
+  if (!isSarCompanionResource(resourceId)) return defaults;
+  try {
+    const storage = getStorage();
+    if (!storage) return defaults;
+    const wgs84Raw = storage.getItem(`${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_wgs84`);
+    const sarscapeRaw = storage.getItem(`${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_sarscape`);
+    return {
+      convertToWgs84Ellipsoid: wgs84Raw === null ? true : wgs84Raw === "true",
+      exportSarscape: sarscapeRaw === null ? true : sarscapeRaw === "true",
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function setSavedCompanionDemExportOptions(
+  resourceId: string,
+  options: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
+): void {
+  try {
+    const storage = getStorage();
+    if (!storage) return;
+    storage.setItem(
+      `${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_wgs84`,
+      String(options.convertToWgs84Ellipsoid),
+    );
+    storage.setItem(
+      `${COMPANION_STORAGE_KEY_PREFIX}${resourceId}_dem_sarscape`,
+      String(options.exportSarscape),
+    );
   } catch {
     // Fail-closed safely
   }

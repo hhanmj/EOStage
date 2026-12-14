@@ -16,6 +16,7 @@ export type PreviewImageOverlayProps = {
   url: string;
   bounds: LatLngBoundsExpression;
   footprintGeojson?: unknown;
+  opacity?: number;
   renderImage: (input: PreviewImageRenderInput) => ReactNode;
 };
 
@@ -112,15 +113,17 @@ export function PreviewImageOverlay({
   url,
   bounds,
   footprintGeojson,
+  opacity = 1,
   renderImage,
 }: PreviewImageOverlayProps) {
   const [loadedIdentity, setLoadedIdentity] = useState<string | null>(null);
   const ready = loadedIdentity === identity;
   const clipPath = computeMercatorPolygonClipPath(footprintGeojson, bounds);
+  const clampedOpacity = Number.isFinite(opacity) ? Math.max(0, Math.min(1, opacity)) : 1;
   return renderImage({
     url,
     bounds,
-    opacity: ready ? 1 : 0,
+    opacity: ready ? clampedOpacity : 0,
     className: "catalog-preview-image",
     clipPath,
     onLoad: () => setLoadedIdentity(identity),

@@ -150,6 +150,7 @@ export const accounts: Messages["accounts"] = {
     openSettings: "アカウント設定を開く",
     loggingIn: "ログイン中…",
     configure: "認証情報を設定",
+    companionSaveNoAutoDownloadNotice: "ヒント：アカウント設定を保存してもダウンロードは自動開始されません。必要なアカウント設定をすべて完了後、戻って付随ダウンロードを再選択してください。",
   },
   gee: {
     channelSummary: "公開 STAC カタログと 13 データセットはアカウント不要で検索可能 · クラウド切り出し・ダウンロードには Project ID と認証情報が必要",

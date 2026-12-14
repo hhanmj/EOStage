@@ -241,6 +241,7 @@ fn unified_create_task_from_frozen_batch_reuses_active_product_after_restart() {
         layout: DownloadLayout::Direct,
         concurrency: 1,
         include_precise_orbit: None,
+        reacquire_requested: false,
     };
     let first = service
         .create_task(
@@ -1393,6 +1394,7 @@ fn unwritable_storage_root_is_refused_before_any_task_row() {
                     layout: DownloadLayout::Direct,
                     concurrency: 1,
                     include_precise_orbit: None,
+                    reacquire_requested: false,
                 },
             )
             .expect_err("an unwritable storage root is refused");
@@ -1436,6 +1438,7 @@ fn writable_storage_root_passes_and_leaves_no_probe() {
                 layout: DownloadLayout::Direct,
                 concurrency: 1,
                 include_precise_orbit: None,
+                reacquire_requested: false,
             },
         )
         .expect("a writable root admits the task");
@@ -1466,6 +1469,7 @@ fn admitted_as_existing_task(service: &ApplicationService, root: &std::path::Pat
                 layout: DownloadLayout::Direct,
                 concurrency: 1,
                 include_precise_orbit: None,
+                reacquire_requested: false,
             },
         )
         .is_ok_and(|task| !task.created)

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
 import {
   getCurrentLocale,
@@ -76,8 +76,9 @@ import {
   type TaskOutcomeNotice,
 } from "@/shell/api/resultListLogic";
 import {
-  isGacosWebformTask,
-} from "@/shell/api/taskLogic";
+  effectiveGroupStatus,
+  groupOrbitCompanionTasks,
+} from "@/shell/api/orbitChildRows";
 import {
   parseShellRoute,
   resolveInitialRoute,
@@ -136,20 +137,41 @@ import {
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
 import {
+  buildDetachedWorkbenchHandoffPatch,
   filterBatchCollectionByAoi,
   findAgentSceneBatchOwner,
+  cacheImportedAgentWorkbenchBatch,
   getAgentSessionWorkspaceState,
+  importAgentWorkbenchBatch,
   peekAgentSessionWorkspaceState,
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
   resolveAgentSessionSourceLabel,
-  sceneIntersectsAoiBbox,
+  resolveAgentTitlebarSceneCount,
+  setAgentSessionWorkspaceCacheState,
   setAgentSessionBatchFilter,
   setAgentSessionWorkspaceState,
   upsertAgentSessionBatch,
   type AgentSessionBatchEntry,
+  type AgentSessionWorkspacePatch,
   type AgentSessionWorkspaceState,
 } from "@/shell/api/agentSessionWorkspace";
+import {
+  clearScopedWorkbenchHandoffForSession,
+  computeManualWorkbenchHandoffAvailability,
+  createWorkbenchHandoffOrchestrator,
+  createWorkbenchHandoffSnapshot,
+  dismissScopedWorkbenchHandoff,
+  rebindScopedWorkbenchHandoffOnSessionCreated,
+  reconcileScopedWorkbenchHandoffOnSessionChange,
+  resolveAgentReverseSyncFromWorkspace,
+  resolveManualWorkbenchHandoffSelectedSceneIds,
+  resolvePendingWorkbenchHandoffForSession,
+  restoreScopedWorkbenchHandoffIfEmpty,
+  type HandoffPreStateSnapshot,
+  type ScopedWorkbenchHandoff,
+  type WorkbenchHandoffSnapshot,
+} from "@/shell/api/workbenchAgentHandoff";
 import {
   isSentinel1OrbitApplicable,
   getPreciseOrbitPreference,
@@ -163,16 +185,23 @@ import {
   setSavedCompanionOrbitPreference,
   getSavedCompanionDemPreference,
   setSavedCompanionDemPreference,
+  getSavedCompanionDemExportOptions,
+  setSavedCompanionDemExportOptions,
   getSavedCompanionGacosPreference,
   setSavedCompanionGacosPreference,
   getSavedCompanionExtentMode,
   isSentinel1Resource,
   resolveAuxiliaryExtent,
+  startCompanionDemForExplicitBbox,
 } from "@/lib/companionDownloadLogic";
 import {
   executeCompanionGacosRequest,
   executeStandaloneGacosRequest,
+  extractGacosDatesAndUtcFromScenes,
+  mergeGacosDatesText,
   parseGacosManualDatesList,
+  resolveFullSentinel1BatchForGacos,
+  resolveSelectedSentinel1ScenesForGacos,
   splitGacosDatesIntoBatches,
   type GacosBatchSubmitState,
 } from "@/lib/companionGacosFlow";
@@ -183,7 +212,10 @@ import { DesktopDownloadDrawer, type DesktopPendingDownloadPreparation, type Dow
 import { GlobalCommandPalette } from "./GlobalCommandPalette";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import { defaultUnifiedClient } from "@/shell/api/unifiedClient";
-import type { ExistingDownloadCheckItem, ExistingDownloadMatch } from "@/shell/api/types";
+import type {
+  ExistingDownloadCheckItem,
+} from "@/shell/api/types";
+import { useDownloadPrecheck } from "@/components/desktop/useDownloadPrecheck";
 import { DownloadCenterPage } from "./DownloadCenterPage";
 import { PluginsAndSkillsPage } from "./PluginsAndSkillsPage";
 import {
@@ -258,6 +290,10 @@ import {
 } from "@/shell/api/stopAllLogic";
 import { taskListSignature } from "@/shell/api/taskListSignature";
 import { subscribeChannelsChanged, notifyChannelsChanged } from "@/shell/api/agentChannelsEvents";
+import {
+  getPreferredActiveResourceId,
+  setPreferredActiveResourceId,
+} from "@/lib/bridge";
 import { getDesktopShellBridge, type LocalPmTilesInfo } from "@/lib/desktopShellBridge";
 import type {
   AgentSessionSummary,
@@ -542,8 +578,10 @@ import {
   cleanStaleFilterValues,
   isNisarLogicalResourceId,
   isNisarSBandResourceId,
+  resolveEffectiveNumericBounds,
   resolveNisarProductLevel,
 } from "@/shell/api/sarFilterProfile";
+import { validateConditions } from "@/shell/api/manualConditionsLogic";
 import { mergeRowStates } from "@/shell/api/rowStateSync";
 import { withCreatePending, withoutCreatePending } from "@/shell/api/creatingFeedback";
 import {
@@ -565,6 +603,17 @@ export interface DesktopWorkbenchProps {
 const SIDEBAR_EXPANDED_KEY = "eostage.shell.sidebarExpanded";
 const SIDEBAR_WIDTH_KEY = "eostage.shell.sidebarWidth";
 const SHELL_FONT_SIZE_KEY = "eostage.shell.fontSize";
+const WORKBENCH_ACTIVE_RESOURCE_KEY = "eostage.workbench.activeResourceId";
+
+function readPersistedWorkbenchResourceId(): string {
+  if (typeof window === "undefined") return "science.sentinel-1.standard.v1";
+  try {
+    const saved = window.localStorage.getItem(WORKBENCH_ACTIVE_RESOURCE_KEY);
+    return saved && saved.trim() ? saved.trim() : "science.sentinel-1.standard.v1";
+  } catch {
+    return "science.sentinel-1.standard.v1";
+  }
+}
 
 // DEM_RESOURCE_ID_TO_CODE / DEM_CODE_TO_RESOURCE_ID imported from @/lib/demSources
 
@@ -806,6 +855,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAgentOpenSessionId(sessionId);
       agentSessionMemory.remember(sessionId);
       setHasActiveAgentSession(true);
+      activeAgentSessionIdRef.current = sessionId;
+      setActiveAgentSessionId(sessionId);
+      setAgentSessionWorkspace(peekAgentSessionWorkspaceState(sessionId));
       if (import.meta.env.DEV && isFixtureBackend()) {
         setAgentPanelOpen(true);
       }
@@ -845,12 +897,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const handleCloseSettings = useCallback(() => {
+    try {
+      window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+    } catch {
+      // ignore storage errors
+    }
     setSettingsOpen(false);
     const fallback = lastNonSettingsRouteRef.current || "agent";
     navigate(fallback);
   }, [navigate]);
 
-  const [scientificMode, setScientificMode] = useState<ScientificMode>("sar");
+  const [scientificMode, setScientificMode] = useState<ScientificMode>(() =>
+    DEM_RESOURCE_ID_TO_CODE[readPersistedWorkbenchResourceId()] ? "dem" : "sar",
+  );
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
 
   // 切片 5: DEV 门控的 hash 参数直达助手栏状态
@@ -1306,14 +1365,54 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [route, agentPanelOpen]);
 
   // 3. C1 契约数据源身份与多源视图 (注册表 ID 作为唯一身份)
-  const [activeResourceId, setActiveResourceId] = useState<string>("science.sentinel-1.standard.v1");
+  const [activeResourceId, setActiveResourceId] = useState<string>(() =>
+    readPersistedWorkbenchResourceId(),
+  );
   const activeResourceIdRef = useRef(activeResourceId);
   activeResourceIdRef.current = activeResourceId;
+  const startupTargetResourceIdRef = useRef<string>(readPersistedWorkbenchResourceId());
   const lastImageResourceIdRef = useRef<string>("science.sentinel-1.standard.v1");
   const [availableSources, setAvailableSources] = useState<SourceDescriptor[]>([]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(WORKBENCH_ACTIVE_RESOURCE_KEY, activeResourceId);
+    } catch {
+      // Ignore storage write errors in restricted environments.
+    }
+    void setPreferredActiveResourceId(activeResourceId).catch(() => {});
+  }, [activeResourceId]);
+  useEffect(() => {
+    if (availableSources.length === 0) return;
+    const exists =
+      availableSources.some((s) => s.resource_id === activeResourceId) ||
+      Boolean(CATALOG_METADATA_REGISTRY[activeResourceId]) ||
+      Boolean(DEM_RESOURCE_ID_TO_CODE[activeResourceId]);
+    if (!exists) {
+      setActiveResourceId("science.sentinel-1.standard.v1");
+      setSensor("science.sentinel-1.standard.v1");
+      setProductType("SLC");
+      setScientificMode("sar");
+    }
+  }, [availableSources, activeResourceId]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
   const agentKnownSourceViewsRef = useRef<SourceView[]>([]);
+  const agentKnownSourceViewsInitializedRef = useRef(false);
+  useEffect(() => {
+    let cancelled = false;
+    void getSourceViews()
+      .then((views) => {
+        if (!cancelled && !agentKnownSourceViewsInitializedRef.current) {
+          agentKnownSourceViewsRef.current = views;
+          agentKnownSourceViewsInitializedRef.current = true;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const clearedSourceBatchesRef = useRef<Map<string, string>>(new Map());
   const filterVisibleSourceViews = useCallback((views: SourceView[]): SourceView[] => {
     const cleared = clearedSourceBatchesRef.current;
@@ -1352,15 +1451,43 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   });
 
   // 4. 科学检索参数
-  const [sensor, setSensor] = useState<string>("science.sentinel-1.standard.v1");
-  const [productType, setProductType] = useState<string>("SLC");
-  const [startDate, setStartDate] = useState<string>(() => defaultRecentDateRange().start);
-  const [endDate, setEndDate] = useState<string>(() => defaultRecentDateRange().end);
+  const [sensor, setSensor] = useState<string>(() => readPersistedWorkbenchResourceId());
+  const [productType, setProductType] = useState<string>(() =>
+    readPersistedWorkbenchResourceId() === "science.sentinel-1.standard.v1" ? "SLC" : "",
+  );
+  const [startDate, setStartDate] = useState<string>(() => {
+    const modern = defaultRecentDateRange();
+    return resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: modern,
+      savedPreHistorical: null,
+      fallbackModern: modern,
+    }).next.start;
+  });
+  const [endDate, setEndDate] = useState<string>(() => {
+    const modern = defaultRecentDateRange();
+    return resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: modern,
+      savedPreHistorical: null,
+      fallbackModern: modern,
+    }).next.end;
+  });
   const startDateRef = useRef<string>(startDate);
   const endDateRef = useRef<string>(endDate);
   startDateRef.current = startDate;
   endDateRef.current = endDate;
-  const preHistoricalDateRangeRef = useRef<DateRange | null>(null);
+  const preHistoricalDateRangeRef = useRef<DateRange | null>(
+    resolveDateWindowOnResourceSwitch({
+      prevResourceId: "science.sentinel-1.standard.v1",
+      nextResourceId: readPersistedWorkbenchResourceId(),
+      current: defaultRecentDateRange(),
+      savedPreHistorical: null,
+      fallbackModern: defaultRecentDateRange(),
+    }).nextSavedPreHistorical,
+  );
   const agentTimeRange = useMemo(() => ({ start: startDate, end: endDate }), [startDate, endDate]);
   const agentSourceNames = useMemo(
     () =>
@@ -1380,8 +1507,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [_burstStrategy, setBurstStrategy] = useState<"all" | "primary">("all");
 
   // 模式专属扩展状态 (A3: 仅保留真实命令使用的状态)
-  const [demSource, setDemSource] = useState<string>("COP30");
-  const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(true);
+  const [demSource, setDemSource] = useState<string>(
+    () => DEM_RESOURCE_ID_TO_CODE[readPersistedWorkbenchResourceId()] || "COP30",
+  );
+  const [autoConvertEllipsoid, setAutoConvertEllipsoid] = useState<boolean>(() => {
+    const id = readPersistedWorkbenchResourceId();
+    return DEM_RESOURCE_ID_TO_CODE[id]
+      ? !id.includes("ellipsoidal") && id !== "dem.nisar-dem.v1"
+      : true;
+  });
+  const [exportSarscape, setExportSarscape] = useState<boolean>(true);
   const [orbitSourceType, setOrbitSourceType] = useState<"current" | "local">("current");
   const [localSlcPath, setLocalSlcPath] = useState<string>("");
   const [localDemPath, setLocalDemPath] = useState<string>("");
@@ -1599,6 +1734,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     demProvider: string;
     demSource: string;
     autoConvertEllipsoid: boolean;
+    exportSarscape?: boolean;
     workingAoi: Bbox;
     endDate: string;
     planMsg?: string;
@@ -1649,6 +1785,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideOutputDir?: string;
     bypassCache?: boolean;
     overrideAutoConvertEllipsoid?: boolean;
+    overrideExportSarscape?: boolean;
     explicitWaybackPeriods?: WaybackPeriodSelection[];
     frozenGeodataSnapshot?: FrozenGeodataSnapshot;
     frozenXyzSnapshot?: FrozenXyzSnapshot;
@@ -1762,23 +1899,265 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     layout: DownloadAcquisitionDraft["layout"];
     includePreciseOrbit?: boolean;
     includeDem?: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     includeGacos?: boolean;
     opticalDelivery?: OpticalConfirmationDelivery;
   } | null>(null);
-  const [companionState, setCompanionState] = useState<CompanionState>(() => ({
-    preciseOrbit:
-      getSavedCompanionOrbitPreference("science.sentinel-1.standard.v1")
-      ?? getDefaultPreciseOrbit("science.sentinel-1.standard.v1"),
-    dem: getSavedCompanionDemPreference("science.sentinel-1.standard.v1"),
-    gacos: getSavedCompanionGacosPreference("science.sentinel-1.standard.v1"),
-    extentMode: getSavedCompanionExtentMode("science.sentinel-1.standard.v1"),
-  }));
+  const [companionState, setCompanionState] = useState<CompanionState>(() => {
+    const demExport = getSavedCompanionDemExportOptions("science.sentinel-1.standard.v1");
+    return {
+      preciseOrbit:
+        getSavedCompanionOrbitPreference("science.sentinel-1.standard.v1")
+        ?? getDefaultPreciseOrbit("science.sentinel-1.standard.v1"),
+      dem: getSavedCompanionDemPreference("science.sentinel-1.standard.v1"),
+      demConvertToWgs84Ellipsoid: demExport.convertToWgs84Ellipsoid,
+      demExportSarscape: demExport.exportSarscape,
+      gacos: getSavedCompanionGacosPreference("science.sentinel-1.standard.v1"),
+      extentMode: getSavedCompanionExtentMode("science.sentinel-1.standard.v1"),
+    };
+  });
   const [standaloneCompanionBusy, setStandaloneCompanionBusy] = useState(false);
   const companionStateRef = useRef(companionState);
   companionStateRef.current = companionState;
   const [gacosBatchStatuses, setGacosBatchStatuses] = useState<Map<number, GacosBatchSubmitState>>(() => new Map());
   const [selectedGacosBatchIndices, setSelectedGacosBatchIndices] = useState<number[] | null>(null);
   const [gacosSubmitting, setGacosSubmitting] = useState(false);
+  const [gacosSentinel1Importing, setGacosSentinel1Importing] = useState(false);
+  const gacosImportInFlightRef = useRef(false);
+  const gacosImportGenerationRef = useRef(0);
+  const [lastSentinel1Snapshot, setLastSentinel1Snapshot] = useState<{
+    resourceId: string;
+    isBurst: boolean;
+    scenes: SceneRow[];
+    checkedSceneIds: string[];
+    batchId: string | null;
+    batchRevision: number | null;
+    totalCount: number;
+    loadedCount: number;
+    allMatchingSelected: boolean;
+    excludedSceneIds: string[];
+  } | null>(null);
+
+  const lastWorkingAoiKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextKey = workingAoi
+      ? `${workingAoi.west},${workingAoi.south},${workingAoi.east},${workingAoi.north}`
+      : "";
+    if (lastWorkingAoiKeyRef.current !== null && lastWorkingAoiKeyRef.current !== nextKey) {
+      gacosImportGenerationRef.current += 1;
+      gacosImportInFlightRef.current = false;
+      setGacosSentinel1Importing(false);
+      setLastSentinel1Snapshot(null);
+    }
+    lastWorkingAoiKeyRef.current = nextKey;
+  }, [workingAoi]);
+
+  useEffect(() => {
+    if (!isSentinel1Resource(activeResourceId)) return;
+    if (scenes.length > 0) {
+      const resolved = resolveSelectedSentinel1ScenesForGacos({
+        scenes,
+        checkedScenesMap: checkedScenesRef.current,
+        checkedSceneIds,
+        allMatchingSelected,
+        excludedSceneIds,
+      });
+      const loadingBatchForResource =
+        loadingBatch && loadingBatch.resourceId === activeResourceId ? loadingBatch : null;
+      const activeView = sourceViews.find((candidate) => candidate.resource_id === activeResourceId) ?? null;
+      const candidateBatchId = loadingBatchForResource?.batchId ?? activeView?.batch_id ?? null;
+      const candidateRevision = loadingBatchForResource ? 0 : (activeView?.revision ?? null);
+      const isDisplayedBatch = Boolean(candidateBatchId && displayedBatchRef.current === candidateBatchId);
+      const totalCount = batchTotalCount ?? activeView?.item_count ?? scenes.length;
+      setLastSentinel1Snapshot({
+        resourceId: activeResourceId,
+        isBurst: activeResourceId === "science.sentinel-1.slc-burst.v1",
+        scenes: resolved.scenes,
+        checkedSceneIds: resolved.checkedIds ?? [],
+        batchId: isDisplayedBatch ? candidateBatchId : null,
+        batchRevision: isDisplayedBatch ? candidateRevision : null,
+        totalCount,
+        loadedCount: scenes.length,
+        allMatchingSelected,
+        excludedSceneIds: Array.from(excludedSceneIds),
+      });
+    } else if (!sourceViewLoading && (!searchProgress || searchProgress.terminal)) {
+      gacosImportGenerationRef.current += 1;
+      gacosImportInFlightRef.current = false;
+      setGacosSentinel1Importing(false);
+      setLastSentinel1Snapshot(null);
+    }
+  }, [
+    activeResourceId,
+    scenes,
+    checkedSceneIds,
+    allMatchingSelected,
+    excludedSceneIds,
+    sourceViewLoading,
+    searchProgress,
+    batchTotalCount,
+    sourceViews,
+    loadingBatch,
+  ]);
+
+  const gacosSentinel1Extracted = useMemo(() => {
+    if (!lastSentinel1Snapshot) return null;
+    const hasUnloadedMatching =
+      lastSentinel1Snapshot.allMatchingSelected &&
+      Boolean(lastSentinel1Snapshot.batchId) &&
+      lastSentinel1Snapshot.batchRevision !== null &&
+      lastSentinel1Snapshot.loadedCount < lastSentinel1Snapshot.totalCount &&
+      lastSentinel1Snapshot.totalCount > lastSentinel1Snapshot.excludedSceneIds.length;
+    if (lastSentinel1Snapshot.scenes.length === 0 && !hasUnloadedMatching) {
+      return null;
+    }
+    const extracted = extractGacosDatesAndUtcFromScenes(
+      lastSentinel1Snapshot.scenes,
+      lastSentinel1Snapshot.checkedSceneIds
+    );
+    if (extracted.dates.length === 0 && !hasUnloadedMatching) return null;
+    return {
+      ...extracted,
+      sourceLabel: lastSentinel1Snapshot.isBurst ? "Sentinel-1 Burst" : "Sentinel-1",
+      hasUnloadedMatching,
+    };
+  }, [lastSentinel1Snapshot]);
+
+  const gacosSentinel1ImportInfo = useMemo(
+    () =>
+      gacosSentinel1Extracted
+        ? {
+            sourceLabel: gacosSentinel1Extracted.sourceLabel,
+            dateCount: gacosSentinel1Extracted.dates.length,
+            usedCheckedOnly: gacosSentinel1Extracted.usedCheckedOnly,
+            importing: gacosSentinel1Importing,
+          }
+        : null,
+    [gacosSentinel1Extracted, gacosSentinel1Importing]
+  );
+
+  const applyExtractedGacosToToolOptions = useCallback(
+    (extracted: { dates: readonly string[]; utcHour: number | null; utcMinute: number | null }) => {
+      if (extracted.dates.length === 0) return;
+      const currentOpts = getWorkbenchToolOptions();
+      const mergedText = mergeGacosDatesText(
+        currentOpts.gacosDatesText || "",
+        extracted.dates
+      );
+      const patch: Partial<WorkbenchToolOptionsSnapshot> = {
+        gacosDatesText: mergedText,
+      };
+      if (extracted.utcHour !== null) {
+        patch.gacosUtcHour = String(extracted.utcHour);
+      }
+      if (extracted.utcMinute !== null) {
+        patch.gacosUtcMinute = String(extracted.utcMinute);
+      }
+      updateWorkbenchToolOptions(patch);
+    },
+    []
+  );
+
+  const runGacosImportFromParams = useCallback(
+    async (params: {
+      scenes: readonly SceneRow[];
+      checkedScenesMap?: ReadonlyMap<string, SceneRow> | null;
+      checkedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+      allMatchingSelected: boolean;
+      excludedSceneIds?: ReadonlySet<string> | readonly string[] | null;
+      batchId: string | null;
+      batchRevision: number | null;
+      totalCount: number;
+      loadedCount: number;
+    }) => {
+      const needsBatchPaging =
+        params.allMatchingSelected &&
+        Boolean(params.batchId) &&
+        params.batchRevision !== null &&
+        params.loadedCount < params.totalCount;
+
+      if (!needsBatchPaging) {
+        const resolved = resolveSelectedSentinel1ScenesForGacos({
+          scenes: params.scenes,
+          checkedScenesMap: params.checkedScenesMap,
+          checkedSceneIds: params.checkedSceneIds,
+          allMatchingSelected: params.allMatchingSelected,
+          excludedSceneIds: params.excludedSceneIds,
+        });
+        const extracted = extractGacosDatesAndUtcFromScenes(
+          resolved.scenes,
+          resolved.checkedIds
+        );
+        applyExtractedGacosToToolOptions(extracted);
+        return;
+      }
+
+      if (gacosImportInFlightRef.current) return;
+      const reqGen = ++gacosImportGenerationRef.current;
+      const isCurrent = () =>
+        isMountedRef.current && gacosImportGenerationRef.current === reqGen;
+
+      gacosImportInFlightRef.current = true;
+      setGacosSentinel1Importing(true);
+      try {
+        const resolved = await resolveFullSentinel1BatchForGacos({
+          scenes: params.scenes,
+          checkedScenesMap: params.checkedScenesMap,
+          checkedSceneIds: params.checkedSceneIds,
+          allMatchingSelected: params.allMatchingSelected,
+          excludedSceneIds: params.excludedSceneIds,
+          batchId: params.batchId,
+          batchRevision: params.batchRevision,
+          totalCount: params.totalCount,
+          loadedCount: params.loadedCount,
+          pageSize: RESULT_PAGE_SIZE,
+          maxResults: SEARCH_RESULT_CEILING,
+          fetchBatchPage: getBatchPage,
+          isCurrent,
+        });
+        if (resolved.aborted || !isCurrent()) return;
+        const extracted = extractGacosDatesAndUtcFromScenes(
+          resolved.scenes,
+          resolved.checkedIds
+        );
+        applyExtractedGacosToToolOptions(extracted);
+      } catch (err) {
+        if (!isCurrent()) return;
+        console.warn("Failed to resolve full Sentinel-1 batch for GACOS import:", err);
+        setTaskOutcomeNotice({
+          tone: "danger",
+          text: translate("mapWorkbench.desktop.loadMoreFailed"),
+        });
+      } finally {
+        if (gacosImportGenerationRef.current === reqGen) {
+          gacosImportInFlightRef.current = false;
+          if (isMountedRef.current) {
+            setGacosSentinel1Importing(false);
+          }
+        }
+      }
+    },
+    [applyExtractedGacosToToolOptions, translate]
+  );
+
+  const handleImportGacosFromSentinel1 = useCallback(() => {
+    if (!lastSentinel1Snapshot) return;
+    if (!gacosSentinel1Extracted) return;
+    if (gacosSentinel1Extracted.dates.length === 0 && !gacosSentinel1Extracted.hasUnloadedMatching) {
+      return;
+    }
+    void runGacosImportFromParams({
+      scenes: lastSentinel1Snapshot.scenes,
+      checkedSceneIds: lastSentinel1Snapshot.checkedSceneIds,
+      allMatchingSelected: lastSentinel1Snapshot.allMatchingSelected,
+      excludedSceneIds: lastSentinel1Snapshot.excludedSceneIds,
+      batchId: lastSentinel1Snapshot.batchId,
+      batchRevision: lastSentinel1Snapshot.batchRevision,
+      totalCount: lastSentinel1Snapshot.totalCount,
+      loadedCount: lastSentinel1Snapshot.loadedCount,
+    });
+  }, [lastSentinel1Snapshot, gacosSentinel1Extracted, runGacosImportFromParams]);
 
   useEffect(() => {
     let lastDates = getWorkbenchToolOptions().gacosDatesText;
@@ -1795,12 +2174,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   useEffect(() => {
     const savedOrbit = getSavedCompanionOrbitPreference(activeResourceId);
     const savedDem = getSavedCompanionDemPreference(activeResourceId);
+    const savedDemExport = getSavedCompanionDemExportOptions(activeResourceId);
     const savedGacos = getSavedCompanionGacosPreference(activeResourceId);
     const savedExtent = getSavedCompanionExtentMode(activeResourceId);
     setCompanionState((prev) => ({
       ...prev,
       preciseOrbit: savedOrbit ?? getDefaultPreciseOrbit(activeResourceId),
       dem: savedDem,
+      demConvertToWgs84Ellipsoid: savedDemExport.convertToWgs84Ellipsoid,
+      demExportSarscape: savedDemExport.exportSarscape,
       gacos: savedGacos,
       extentMode: savedExtent,
     }));
@@ -1831,9 +2213,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     workingAoi: Bbox | null;
     workingGeometry: Record<string, unknown> | null;
     aoiLabel: string;
+    scenes?: SceneRow[];
+    batchTotalCount?: number;
+    resourceId?: string | null;
+    sourceBatchId?: string;
+    selectedSceneIds?: string[];
   }>({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
   const agentDraftWorkspaceRef = useRef(agentDraftWorkspace);
   agentDraftWorkspaceRef.current = agentDraftWorkspace;
+  const [scopedPendingHandoff, setScopedPendingHandoff] = useState<ScopedWorkbenchHandoff | null>(null);
+  const handoffOrchestrator = useMemo(() => createWorkbenchHandoffOrchestrator(), []);
+  useLayoutEffect(() => {
+    if (newChatNonce > 0) {
+      handoffOrchestrator.newChat();
+      setScopedPendingHandoff(null);
+      setAgentSessionWorkspace(null);
+      setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+    }
+  }, [handoffOrchestrator, newChatNonce]);
   const [syncedAgentLayers, setSyncedAgentLayers] = useState<SyncedAgentMapLayer[]>([]);
   const [agentFocusBoundsRequest, setAgentFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const agentFocusNonceRef = useRef(0);
@@ -2271,6 +2668,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     scientificModeRef.current = nextMode;
   }, []);
 
+  const resetStaleBatchForResource = useCallback((resourceId: string) => {
+    const currView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
+    if (currView?.batch_id) {
+      clearedSourceBatchesRef.current.set(
+        resourceId,
+        `${currView.batch_id}:${currView.revision ?? 0}`,
+      );
+    }
+    const nextViews = sourceViewsRef.current.filter((view) => view.resource_id !== resourceId);
+    sourceViewsRef.current = nextViews;
+    setSourceViews(nextViews);
+    if (loadingBatchRef.current?.resourceId === resourceId) {
+      loadingBatchRef.current = null;
+      setLoadingBatch(null);
+    }
+    if (activeResourceIdRef.current === resourceId) {
+      displayedBatchRef.current = null;
+      checkedScenesRef.current.clear();
+      setScenes([]);
+      setBatchTotalCount(0);
+      setBatchDelivery(null);
+      setRowStates(new Map());
+      setSelectedSceneId(null);
+      setCheckedSceneIds(new Set());
+      setAllMatchingSelected(false);
+      setExcludedSceneIds(new Set());
+      setLoadingMore(false);
+      setLoadMoreError(null);
+    }
+  }, []);
+
   const handleClearResults = useCallback(() => {
     const currView = sourceViewsRef.current.find((view) => view.resource_id === activeResourceId);
     if (currView?.batch_id) {
@@ -2327,6 +2755,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     }
     beginResultTransition(preserveDownloadConfirmation);
+    setLastSentinel1Snapshot(null);
     setSourceViewLoading(false);
     setCancellingSearch(false);
     sourceViewsRef.current = [];
@@ -2604,14 +3033,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               applyFirstBatchPage(page);
             };
             if (p.stage === "done") {
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
               await settleShownBatch(views);
             } else if (p.stage === "cancelled") {
               // #22 B slice 5: rows kept by the cancel stay, marked possibly incomplete.
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
@@ -2635,9 +3070,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       ? byCode
                       : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful"),
                   );
+                  if (!p.batch_id) {
+                    resetStaleBatchForResource(p.resource_id);
+                  }
                 }
               }
-              const views = filterVisibleSourceViews(await getSourceViews());
+              const rawViews = await getSourceViews();
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const views = filterVisibleSourceViews(rawViews);
               if (!isCurrent()) return;
               sourceViewsRef.current = views;
               setSourceViews(views);
@@ -2746,14 +3187,52 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       createStartupEffect({
         listSources,
         getSourceViews,
+        getPreferredActiveResourceId: async () => {
+          const fromBridge = await getPreferredActiveResourceId().catch(() => null);
+          return fromBridge || readPersistedWorkbenchResourceId();
+        },
+        onRestoreActiveResourceId: (restoredId) => {
+          if (sourceSwitchGenerationRef.current !== 0 || modeSwitchGenerationRef.current !== 0) {
+            return;
+          }
+          startupTargetResourceIdRef.current = restoredId;
+          activeResourceIdRef.current = restoredId;
+          setActiveResourceId(restoredId);
+          setSensor(restoredId);
+          const mappedDem = DEM_RESOURCE_ID_TO_CODE[restoredId];
+          if (mappedDem) {
+            setScientificMode("dem");
+            setDemSource(mappedDem);
+            setAutoConvertEllipsoid(!restoredId.includes("ellipsoidal") && restoredId !== "dem.nisar-dem.v1");
+            setProductType("");
+          } else {
+            setScientificMode("sar");
+            setProductType(restoredId === "science.sentinel-1.standard.v1" ? "SLC" : "");
+          }
+          const modernFallback = defaultRecentDateRange();
+          const dateResolution = resolveDateWindowOnResourceSwitch({
+            prevResourceId: "science.sentinel-1.standard.v1",
+            nextResourceId: restoredId,
+            current: { start: startDateRef.current, end: endDateRef.current },
+            savedPreHistorical: preHistoricalDateRangeRef.current,
+            fallbackModern: modernFallback,
+          });
+          preHistoricalDateRangeRef.current = dateResolution.nextSavedPreHistorical;
+          if (dateResolution.changed) {
+            startDateRef.current = dateResolution.next.start;
+            endDateRef.current = dateResolution.next.end;
+            setStartDate(dateResolution.next.start);
+            setEndDate(dateResolution.next.end);
+          }
+        },
         getBatchPage: async (batchId, revision, page, pageSize) => {
           const generation = loadMoreGenerationRef.current;
-          if (sourceSwitchGenerationRef.current !== 0 || activeResourceIdRef.current !== "science.sentinel-1.standard.v1") {
+          if (sourceSwitchGenerationRef.current !== 0 || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
             throw new Error("Startup batch view changed");
           }
           const result = await getBatchPage(batchId, revision, page, pageSize);
           if (sourceSwitchGenerationRef.current !== 0 || loadMoreGenerationRef.current !== generation
-            || activeResourceIdRef.current !== "science.sentinel-1.standard.v1") {
+            || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
             throw new Error("Startup batch view changed");
           }
           return result;
@@ -3167,22 +3646,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleAgentActiveSessionChangeIsolated = useCallback(
     (sessionId: string | null) => {
+      handoffOrchestrator.switchSession();
+      const prevSessionId = activeAgentSessionIdRef.current;
       handleAgentActiveSessionChange(sessionId);
       agentCheckedScenesRef.current.clear();
       setAgentCheckedSceneIds(new Set());
       activeAgentSessionIdRef.current = sessionId;
       setActiveAgentSessionId(sessionId);
+      setScopedPendingHandoff((prev) =>
+        reconcileScopedWorkbenchHandoffOnSessionChange(prev, sessionId)
+      );
       if (!sessionId) {
         // Brand-new draft (`activeSessionId === null`): strictly isolated empty starting point
         setAgentSessionWorkspace(null);
-        setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+        if (prevSessionId !== null) {
+          setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+        }
         return;
       }
       const cached = peekAgentSessionWorkspaceState(sessionId);
       setAgentSessionWorkspace(cached);
+      const clearGen = agentSessionClearGenerationsRef.current.current(sessionId);
       void getAgentSessionWorkspaceState(sessionId)
         .then(async (remote) => {
-          if (activeAgentSessionIdRef.current !== sessionId || !remote) return;
+          if (
+            activeAgentSessionIdRef.current !== sessionId ||
+            agentSessionClearGenerationsRef.current.current(sessionId) !== clearGen ||
+            !remote
+          ) {
+            return;
+          }
           setAgentSessionWorkspace(remote);
           if (remote.batchId && (!remote.scenes || remote.scenes.length === 0)) {
             await hydrateAgentSessionBatch(sessionId, remote.batchId, 0, remote.resourceId);
@@ -3190,7 +3683,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         })
         .catch(() => {});
     },
-    [handleAgentActiveSessionChange, hydrateAgentSessionBatch]
+    [handleAgentActiveSessionChange, handoffOrchestrator, hydrateAgentSessionBatch]
   );
 
   const handleAgentSessionTruncated = useCallback(
@@ -3250,25 +3743,68 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     async (newSessionId: string) => {
       const draft = agentDraftWorkspaceRef.current;
       const hasDraftAoi = Boolean(draft.workingAoi || draft.workingGeometry);
-      const saved = await setAgentSessionWorkspaceState(newSessionId, {
-        workingAoi: hasDraftAoi ? draft.workingAoi : null,
-        workingGeometry: hasDraftAoi ? draft.workingGeometry : null,
-        aoiLabel: hasDraftAoi ? draft.aoiLabel : "",
-        batchId: null,
-        resourceId: null,
-        scenes: [],
-        rowStates: new Map<string, RowTaskState>(),
-        batchTotalCount: 0,
-        selectedSceneId: null,
-        batches: [],
-        activeBatchFilter: "all",
-      });
+      const hasDraftScenes = Boolean(draft.scenes && draft.scenes.length > 0);
+      const importedResult = draft.sourceBatchId
+        ? await handoffOrchestrator.importBatch(
+            () =>
+              importAgentWorkbenchBatch({
+                sessionId: newSessionId,
+                sourceBatchId: draft.sourceBatchId!,
+                sourceResourceId: draft.resourceId ?? null,
+                selectedSceneIds: draft.selectedSceneIds ?? [],
+                workingAoi: draft.workingAoi,
+                workingGeometry: draft.workingGeometry,
+                aoiLabel: draft.aoiLabel,
+              }),
+            (imported) => ({
+              imported,
+              state: cacheImportedAgentWorkbenchBatch(imported, {
+                scenes: hasDraftScenes ? [...draft.scenes!] : [],
+                rowStates: new Map<string, RowTaskState>(),
+                selectedSceneId: null,
+                activeBatchFilter: "all",
+              }),
+            })
+          )
+        : null;
+      if (importedResult === undefined) return;
+      if (activeAgentSessionIdRef.current && activeAgentSessionIdRef.current !== newSessionId) return;
+      const imported = importedResult?.imported ?? null;
+      const saved = importedResult?.state ?? await handoffOrchestrator.initializeSession(() =>
+        setAgentSessionWorkspaceState(newSessionId, {
+          workingAoi: hasDraftAoi ? draft.workingAoi : null,
+          workingGeometry: hasDraftAoi ? draft.workingGeometry : null,
+          aoiLabel: hasDraftAoi ? draft.aoiLabel : "",
+          batchId: null,
+          resourceId: hasDraftScenes ? (draft.resourceId ?? null) : null,
+          scenes: hasDraftScenes ? [...draft.scenes!] : [],
+          rowStates: new Map<string, RowTaskState>(),
+          batchTotalCount: hasDraftScenes ? (draft.batchTotalCount ?? draft.scenes!.length) : 0,
+          selectedSceneId: null,
+          batches: [],
+          activeBatchFilter: "all",
+        })
+      );
+      if (saved === undefined) return;
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+      setScopedPendingHandoff((prev) =>
+        imported && prev?.scopeSessionId === null
+          ? {
+              scopeSessionId: newSessionId,
+              snapshot: {
+                ...prev.snapshot,
+                totalCount: imported.totalCount,
+                importedBatchId: imported.batchId,
+                selectedSceneIds: draft.selectedSceneIds ?? prev.snapshot.selectedSceneIds,
+              },
+            }
+          : rebindScopedWorkbenchHandoffOnSessionCreated(prev, newSessionId)
+      );
       activeAgentSessionIdRef.current = newSessionId;
       setActiveAgentSessionId(newSessionId);
       setAgentSessionWorkspace(saved);
     },
-    []
+    [handoffOrchestrator]
   );
 
   const handleAgentSearchSettled = useCallback(
@@ -3276,14 +3812,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const currentSessionId = activeAgentSessionIdRef.current;
       if (!currentSessionId) return;
       try {
+        if (!agentKnownSourceViewsInitializedRef.current) {
+          const baselineViews = await getSourceViews();
+          agentKnownSourceViewsRef.current = baselineViews;
+          agentKnownSourceViewsInitializedRef.current = true;
+          return;
+        }
         const prevViews = agentKnownSourceViewsRef.current;
         const nextViews = await getSourceViews();
         agentKnownSourceViewsRef.current = nextViews;
-        const picked =
-          pickAgentSearchedView(prevViews, nextViews, resourceId) ??
-          (resourceId
-            ? nextViews.find((v) => v.resource_id === resourceId && Boolean(v.batch_id?.trim())) ?? null
-            : null);
+        const picked = pickAgentSearchedView(prevViews, nextViews, resourceId);
 
         // Inside an existing Agent session: update ONLY that session's isolated results!
         if (picked?.batch_id) {
@@ -3317,25 +3855,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       try {
         const nextViews = await getSourceViews();
         agentKnownSourceViewsRef.current = nextViews;
-        const targetView = info.batchId
-          ? nextViews.find((v) => v.batch_id === info.batchId) ?? null
-          : info.resourceId
-            ? nextViews.find((v) => v.resource_id === info.resourceId && Boolean(v.batch_id?.trim())) ?? null
-            : null;
-        const resolvedBatchId = info.batchId ?? targetView?.batch_id ?? null;
-        const resolvedResourceId = info.resourceId ?? targetView?.resource_id ?? null;
-        const resolvedRevision = typeof targetView?.revision === "number" ? targetView.revision : 0;
-        if (currentSessionId && resolvedBatchId) {
-          await hydrateAgentSessionBatch(
-            currentSessionId,
-            resolvedBatchId,
-            resolvedRevision,
-            resolvedResourceId,
-            info.totalCount,
-            info.selectThisBatch
-          );
+        agentKnownSourceViewsInitializedRef.current = true;
+        const resolvedBatchId = info.batchId ?? null;
+        if (!currentSessionId || !resolvedBatchId) {
           return;
         }
+        const targetView = nextViews.find((v) => v.batch_id === resolvedBatchId) ?? null;
+        const resolvedResourceId = info.resourceId ?? targetView?.resource_id ?? null;
+        const resolvedRevision = typeof targetView?.revision === "number" ? targetView.revision : 0;
+        await hydrateAgentSessionBatch(
+          currentSessionId,
+          resolvedBatchId,
+          resolvedRevision,
+          resolvedResourceId,
+          info.totalCount,
+          info.selectThisBatch
+        );
       } catch (err) {
         console.warn("Sync agent session batch error:", err);
       }
@@ -3389,23 +3924,34 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAgentSyncWorkingAoi = useCallback(async () => {
     const sid = activeAgentSessionIdRef.current;
     if (sid) {
+      const clearGen = agentSessionClearGenerationsRef.current.current(sid);
       const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
-      if (activeAgentSessionIdRef.current === sid && remote) {
+      if (
+        activeAgentSessionIdRef.current === sid &&
+        agentSessionClearGenerationsRef.current.current(sid) === clearGen &&
+        remote
+      ) {
         setAgentSessionWorkspace(remote);
       }
     }
   }, []);
 
   const handleAgentUpdateAoi = useCallback(
-    (newAoi: Bbox | null, aoiName?: string) => {
+    (
+      newAoi: Bbox | null,
+      aoiName?: string,
+      geometry?: Record<string, unknown> | null,
+      originatingSessionId?: string | null,
+    ) => {
       const sid = activeAgentSessionIdRef.current;
+      if (originatingSessionId !== undefined && originatingSessionId !== sid) return;
       const nextLabel = aoiName
         ? translate("mapWorkbench.desktop.updatedSuffix", { name: aoiName })
         : newAoi
           ? translate("mapWorkbench.desktop.updatedAoi")
           : translate("mapWorkbench.desktop.globalView");
       const nextGeo = newAoi
-        ? {
+        ? geometry ?? {
             type: "Polygon",
             coordinates: [[
               [newAoi.west, newAoi.south],
@@ -3460,9 +4006,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? payload.session_id.trim()
             : null;
         if (targetSid) {
+          const clearGen = agentSessionClearGenerationsRef.current.current(targetSid);
           void getAgentSessionWorkspaceState(targetSid)
             .then((remote) => {
-              if (activeAgentSessionIdRef.current === targetSid && remote) {
+              if (
+                activeAgentSessionIdRef.current === targetSid &&
+                agentSessionClearGenerationsRef.current.current(targetSid) === clearGen &&
+                remote
+              ) {
                 setAgentSessionWorkspace(remote);
               }
             })
@@ -3584,6 +4135,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const overrideAutoConvertEllipsoid =
       execOpts && typeof execOpts === "object" && "overrideAutoConvertEllipsoid" in execOpts
         ? execOpts.overrideAutoConvertEllipsoid
+        : undefined;
+    const overrideExportSarscape =
+      execOpts && typeof execOpts === "object" && "overrideExportSarscape" in execOpts
+        ? execOpts.overrideExportSarscape
         : undefined;
     const explicitTargetItemId =
       execOpts && typeof execOpts === "object" && "targetItemId" in execOpts
@@ -5049,7 +5604,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               lastTriggerErrorRef.current = ssoMsg;
               if (isCurrentSearch() && isCurrentResultContext()) {
                 setInlineToolResult({ ok: false, message: ssoMsg });
-                setTaskOutcomeNotice({ tone: "danger", text: ssoMsg });
+                setTaskOutcomeNotice(null);
               }
               finishSearchBusy();
               return false;
@@ -5610,7 +6165,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     });
               if (isCurrentSearch() && isCurrentResultContext()) {
                 setInlineToolResult({ ok: true, message: summaryMsg });
-                if (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) {
+                if (
+                  (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
+                  isSourceSearchOnly(effectiveResourceId)
+                ) {
                   setTaskOutcomeNotice(null);
                 } else {
                   setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
@@ -5632,6 +6190,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setTaskOutcomeNotice({ tone: "danger", text: errMsg });
               setSearchError(errMsg);
             }
+            finishSearchBusy();
+            return false;
+          }
+        }
+
+        const sarProfile = sarFilterProfile(activeResourceId);
+        if (sarProfile) {
+          const sarErrors = validateConditions({
+            relativeOrbit,
+            path,
+            frame,
+            relativeOrbitProfile: sarProfile.relativeOrbit
+              ? resolveEffectiveNumericBounds(sarProfile.relativeOrbit, platforms)
+              : null,
+            pathProfile: sarProfile.path
+              ? resolveEffectiveNumericBounds(sarProfile.path, platforms)
+              : null,
+            frameProfile: sarProfile.frame
+              ? {
+                  ...sarProfile.frame,
+                  ...resolveEffectiveNumericBounds(sarProfile.frame, platforms),
+                }
+              : null,
+            startDate,
+            endDate,
+          });
+          if (sarErrors.length > 0) {
+            const errMsg = sarErrors.map((e) => e.message).join("；");
+            lastTriggerErrorRef.current = errMsg;
+            resetStaleBatchForResource(activeResourceId);
+            setSearchError(errMsg);
             finishSearchBusy();
             return false;
           }
@@ -5849,8 +6438,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             : frozenDem
               ? frozenDem.autoConvertEllipsoid
               : autoConvertEllipsoid;
+        const effectiveExportSarscape =
+          typeof overrideExportSarscape === "boolean"
+            ? overrideExportSarscape
+            : frozenDem && typeof frozenDem.exportSarscape === "boolean"
+              ? frozenDem.exportSarscape
+              : exportSarscape;
+        const effectiveAnyGisWork = effectiveAutoConvert || effectiveExportSarscape;
         const isAntimeridianDem = demAoi.west > demAoi.east;
-        if (effectiveAutoConvert || isAntimeridianDem) {
+        if (effectiveAnyGisWork || isAntimeridianDem) {
           const needed = requiredComponentsForDemConversion(
             effectiveAutoConvert ? effectiveDemSource : "WGS84_ELLIPSOID",
           );
@@ -5864,9 +6460,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFallbackAction: !isAntimeridianDem
                 ? () => {
                     setAutoConvertEllipsoid(false);
+                    setExportSarscape(false);
                     void handleTriggerSearch({
                       ...(execOpts || {}),
                       overrideAutoConvertEllipsoid: false,
+                      overrideExportSarscape: false,
                     });
                   }
                 : undefined,
@@ -5891,7 +6489,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             targetDemDir,
             effectiveDemSource,
             "auto",
-            effectiveAutoConvert,
+            effectiveAnyGisWork,
+            "auto",
+            {
+              convertToWgs84Ellipsoid: effectiveAutoConvert,
+              exportSarscape: effectiveExportSarscape,
+            },
           );
           if (!isCurrentSearch()) {
             finishSearchBusy();
@@ -5902,7 +6505,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               targetDemDir,
               effectiveDemSource,
               "auto",
-              effectiveAutoConvert,
+              effectiveAnyGisWork,
+              "auto",
+              {
+                convertToWgs84Ellipsoid: effectiveAutoConvert,
+                exportSarscape: effectiveExportSarscape,
+              },
             );
           }
           const activeDemCtx = isCurrentSearch() && isCurrentResultContext();
@@ -5933,9 +6541,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFallbackAction: !isAntimeridianDem
                 ? () => {
                     setAutoConvertEllipsoid(false);
+                    setExportSarscape(false);
                     void handleTriggerSearch({
                       ...(execOpts || {}),
                       overrideAutoConvertEllipsoid: false,
+                      overrideExportSarscape: false,
                     });
                   }
                 : undefined,
@@ -5953,7 +6563,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           demAoi.south,
           demAoi.north,
           targetDemDir,
-          effectiveDemSource
+          effectiveDemSource,
+          "auto",
+          {
+            convertToWgs84Ellipsoid: effectiveAutoConvert,
+            exportSarscape: effectiveExportSarscape,
+          },
         );
         if (!isCurrentSearch()) {
           finishSearchBusy();
@@ -5965,27 +6580,46 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const latSpan = Math.max(1, Math.floor(demAoi.north) - Math.floor(demAoi.south) + 1);
           const tileCount = typeof p.tile_count === "number" ? p.tile_count : lonSpan * latSpan;
           const planMsg = toolResultLine("dem", { ...(plan as Record<string, unknown>), tile_count: tileCount });
+          const resolvedSourceDatum = String(
+            p.source_vertical_datum ||
+              (effectiveDemSource.startsWith("COP") || effectiveDemSource === "FABDEM"
+                ? "EGM2008"
+                : effectiveDemSource === "NISAR_DEM" || effectiveDemSource.endsWith("_ELLIPSOIDAL")
+                  ? "WGS84_ELLIPSOID"
+                  : "EGM96"),
+          );
+          const resolvedTargetDatum =
+            typeof p.target_vertical_datum === "string" && p.target_vertical_datum.trim()
+              ? p.target_vertical_datum
+              : effectiveAutoConvert
+                ? "WGS84_ELLIPSOID"
+                : resolvedSourceDatum;
           updateWorkbenchToolOptions({
             lastDemPlanSummary: {
               ok: true,
               dataset: String(p.dataset || effectiveDemSource),
               tileCount,
-              sourceDatum: String(
-                p.source_vertical_datum ||
-                  (effectiveDemSource.startsWith("COP") || effectiveDemSource === "FABDEM"
-                    ? "EGM2008"
-                    : effectiveDemSource === "NISAR_DEM" || effectiveDemSource.endsWith("_ELLIPSOIDAL")
-                      ? "WGS84_ELLIPSOID"
-                      : "EGM96"),
-              ),
-              targetDatum: effectiveAutoConvert ? "WGS84_ELLIPSOID" : String(p.source_vertical_datum || "EGM2008"),
+              sourceDatum: resolvedSourceDatum,
+              targetDatum: resolvedTargetDatum,
+              convertToWgs84Ellipsoid: effectiveAutoConvert,
+              exportSarscape: effectiveExportSarscape,
+              plannedOutputs: Array.isArray(p.planned_outputs)
+                ? (p.planned_outputs as Array<{ role: string; path: string }>)
+                : undefined,
               rawDemPath: String(p.raw_dem_path || ""),
-              sarscapeDemPath: effectiveAutoConvert ? String(p.sarscape_ready_dem_path || "") : "",
+              ellipsoidDemPath: effectiveAutoConvert ? String(p.ellipsoid_dem_path || "") : "",
+              sarscapeDemPath: effectiveExportSarscape ? String(p.sarscape_ready_dem_path || "") : "",
               outputDir: targetDemDir,
             },
           });
           setInlineToolResult({ ok: true, message: planMsg });
           if (!explicitOverrideOutputDir) {
+            if (!targetDemDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: `geodata-direct-dem-${effectiveDemSource}`,
               sourceBatchRevision: 0,
@@ -6005,6 +6639,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     demProvider: "standard",
                     demSource: effectiveDemSource,
                     autoConvertEllipsoid: effectiveAutoConvert,
+                    exportSarscape: effectiveExportSarscape,
                     workingAoi: { ...demAoi },
                     endDate: effectiveEndDate || "",
                     planMsg,
@@ -6012,6 +6647,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   dem_provider: "standard",
                   dem_source: effectiveDemSource,
                   auto_convert_ellipsoid: effectiveAutoConvert,
+                  export_sarscape: effectiveExportSarscape,
                   plan_msg: planMsg,
                   dataset_label: `${effectiveDemSource} DEM (${tileCount} 块)`,
                   resource_id: effectiveResourceId,
@@ -6036,7 +6672,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               targetDemDir,
               effectiveDemSource,
               "auto",
-              effectiveAutoConvert
+              effectiveAnyGisWork,
+              "auto",
+              {
+                convertToWgs84Ellipsoid: effectiveAutoConvert,
+                exportSarscape: effectiveExportSarscape,
+              },
             );
             if (!isCurrentSearch()) {
               finishSearchBusy();
@@ -6047,7 +6688,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 targetDemDir,
                 effectiveDemSource,
                 "auto",
-                effectiveAutoConvert
+                effectiveAnyGisWork,
+                "auto",
+                {
+                  convertToWgs84Ellipsoid: effectiveAutoConvert,
+                  exportSarscape: effectiveExportSarscape,
+                },
               );
             }
             if (startRes && startRes.ok) {
@@ -6070,9 +6716,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   onFallbackAction: !isAntimeridianDem
                     ? () => {
                         setAutoConvertEllipsoid(false);
+                        setExportSarscape(false);
                         void handleTriggerSearch({
                           ...(execOpts || {}),
                           overrideAutoConvertEllipsoid: false,
+                          overrideExportSarscape: false,
                         });
                       }
                     : undefined,
@@ -6412,6 +7060,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isOpticalFailover && trySilentOpticalFallback(activeResourceId)) {
         // 静默切换备用光学数据源并重试
       } else {
+        if (scientificMode === "sar") {
+          resetStaleBatchForResource(activeResourceId);
+        }
         setSearchError(fullErrorText);
         if (scientificMode === "dem" || scientificMode === "convert") {
           const missing = detectMissingComponentsFromError(err, {
@@ -6472,6 +7123,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDrafts,
     demSource,
     autoConvertEllipsoid,
+    exportSarscape,
     orbitSourceType,
     localSlcPath,
     localDemPath,
@@ -6676,7 +7328,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       bbox: Bbox,
       outputDir: string,
       onPostCreated?: () => void | Promise<void>,
+      demOptions?: {
+        convertToWgs84Ellipsoid?: boolean;
+        exportSarscape?: boolean;
+      },
     ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
+      const wantWgs84 = demOptions?.convertToWgs84Ellipsoid ?? true;
+      const wantSarscape = demOptions?.exportSarscape ?? true;
       const handleCop30Outcome = async (res: {
         ok: boolean;
         prompted?: boolean;
@@ -6695,7 +7353,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
       const promptForMissing = (
         missing: RequiredRuntimeComponentId[],
-        startCop30Fn: (convert: boolean) => Promise<{ ok: boolean; prompted?: boolean; error?: string }>,
+        startCop30Fn: (opts: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean }) => Promise<{ ok: boolean; prompted?: boolean; error?: string }>,
       ) => {
         setRuntimeComponentPrompt({
           open: true,
@@ -6703,31 +7361,30 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           reason: "dem_download_convert",
           fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
           onFallbackAction: () => {
-            void startCop30Fn(false).then(handleCop30Outcome);
+            void startCop30Fn({ convertToWgs84Ellipsoid: false, exportSarscape: false }).then(handleCop30Outcome);
           },
           onInstalledContinue: async () => {
-            const res = await startCop30Fn(true);
+            const res = await startCop30Fn({ convertToWgs84Ellipsoid: wantWgs84, exportSarscape: wantSarscape });
             await handleCop30Outcome(res);
           },
         });
       };
 
       const startCop30 = async (
-        convert: boolean,
+        opts: { convertToWgs84Ellipsoid: boolean; exportSarscape: boolean },
       ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
         try {
-          const res = await startDemDownloadBbox(
-            bbox.west,
-            bbox.east,
-            bbox.south,
-            bbox.north,
+          const res = await startCompanionDemForExplicitBbox(
+            bbox,
             outputDir,
-            "COP30",
-            "auto",
-            convert,
+            opts,
+            startDemDownloadBbox,
           );
           if (res && res.ok) {
             return { ok: true };
+          }
+          if (res && res.code === "DEM_AOI_BBOX_STALE") {
+            return { ok: false, error: res.error ?? undefined };
           }
           const missing = detectMissingComponentsFromError(res, { sourceDatumOrDataset: "COP30" });
           if (missing.length > 0) {
@@ -6745,22 +7402,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
       };
 
-      const ready = await ensureRuntimeComponentsReady(
-        ["native-gis-runtime", "vertical-grid-egm2008"],
-        "dem_download_convert",
-        {
-          fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
-          onFallbackAction: () => {
-            void startCop30(false).then(handleCop30Outcome);
+      if (wantWgs84 || wantSarscape) {
+        const needed = requiredComponentsForDemConversion(
+          wantWgs84 ? "COP30" : "WGS84_ELLIPSOID",
+        );
+        const ready = await ensureRuntimeComponentsReady(
+          needed,
+          "dem_download_convert",
+          {
+            fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
+            onFallbackAction: () => {
+              void startCop30({ convertToWgs84Ellipsoid: false, exportSarscape: false }).then(handleCop30Outcome);
+            },
+            onInstalledContinue: async () => {
+              const res = await startCop30({ convertToWgs84Ellipsoid: wantWgs84, exportSarscape: wantSarscape });
+              await handleCop30Outcome(res);
+            },
           },
-          onInstalledContinue: async () => {
-            const res = await startCop30(true);
-            await handleCop30Outcome(res);
-          },
-        },
-      );
-      if (!ready) return { ok: false, prompted: true };
-      return startCop30(true);
+        );
+        if (!ready) return { ok: false, prompted: true };
+      }
+      return startCop30({ convertToWgs84Ellipsoid: wantWgs84, exportSarscape: wantSarscape });
     },
     [ensureRuntimeComponentsReady, taskOverviewSource, translate],
   );
@@ -6774,6 +7436,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     layout,
     includePreciseOrbit,
     includeDem,
+    demConvertToWgs84Ellipsoid,
+    demExportSarscape,
     includeGacos,
     scope,
     excludedItemIds,
@@ -6781,6 +7445,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     admissibleCount,
     overrideResourceId,
     opticalDelivery,
+    reacquireRequested,
   }: {
     batchId: string;
     revision: number;
@@ -6790,6 +7455,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     layout: DownloadAcquisitionDraft["layout"];
     includePreciseOrbit?: boolean;
     includeDem?: boolean;
+    demConvertToWgs84Ellipsoid?: boolean;
+    demExportSarscape?: boolean;
     includeGacos?: boolean;
     scope: "row" | "checked" | "all_matching";
     excludedItemIds?: string[];
@@ -6797,6 +7464,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     admissibleCount?: number;
     overrideResourceId?: string | null;
     opticalDelivery?: OpticalConfirmationDelivery;
+    reacquireRequested?: boolean;
   }) => {
     const generation = sourceSwitchGenerationRef.current;
     const originAgentSessionId =
@@ -7071,12 +7739,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               concurrency,
               layout,
               ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
+              ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
             })
           : await createTask(batchId, revision, itemIds, {
           output_root: outputRoot,
           concurrency,
           layout,
           ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
+          ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
         });
       }
       if (!hasTaskReceipt(taskRef)) {
@@ -7135,6 +7805,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             };
           }
         } else if (isCurrentRequest()) {
+          const isMissingGacosEmail =
+            gacosOutcome.error.includes("GACOS 接收邮箱") ||
+            gacosOutcome.error.includes("GACOS_EMAIL_NOT_CONFIGURED");
+          if (isMissingGacosEmail) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setInlineLoginError({
+              code: "GACOS_EMAIL_NOT_CONFIGURED",
+              message_zh: gacosOutcome.error,
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: "gacos",
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+          }
           setTaskWarning(`主影像下载已创建；GACOS 配套申请未完成：${gacosOutcome.error}`);
         }
       }
@@ -7154,12 +7842,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           demScenes
         );
         if (demBbox) {
-          const demRes = await runCompanionCop30DemWithPrompt(demBbox, outputRoot, () => {
-            setTaskOutcomeNotice({
-              tone: "neutral",
-              text: "已同步创建 30m 参考 DEM 下载任务",
-            });
-          });
+          const demRes = await runCompanionCop30DemWithPrompt(
+            demBbox,
+            outputRoot,
+            () => {
+              setTaskOutcomeNotice({
+                tone: "neutral",
+                text: "已同步创建 30m 参考 DEM 下载任务",
+              });
+            },
+            {
+              convertToWgs84Ellipsoid:
+                demConvertToWgs84Ellipsoid ??
+                companionStateRef.current.demConvertToWgs84Ellipsoid ??
+                true,
+              exportSarscape:
+                demExportSarscape ??
+                companionStateRef.current.demExportSarscape ??
+                true,
+            },
+          );
           if (demRes.ok && notice) {
             notice = {
               ...notice,
@@ -7226,7 +7928,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           && current?.batch_id === batchId && current.revision === revision) {
           setDownloadDrawerOpen(false);
           setPendingRetryAction({ batchId, revision, itemIds: [...itemIds], excludedItemIds: excludedItemIds ? [...excludedItemIds] : undefined, selectionDigest, admissibleCount, outputRoot, concurrency, layout, includePreciseOrbit, includeGacos, scope, generation });
-          setInlineLoginError(typedErr);
+          const isCompanionTriggered = Boolean(includePreciseOrbit || includeGacos);
+          if (isCompanionTriggered) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+          }
+          setInlineLoginError(
+            isCompanionTriggered
+              ? ({ ...typedErr, companion_setup: true } as TypedError & { companion_setup?: boolean })
+              : typedErr
+          );
         }
       } else {
         const resolvedObj =
@@ -8211,7 +8925,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (isSourceSearchOnly(activeResourceId)) {
           setTaskOutcomeNotice({
             tone: "danger",
-            text: "DLR EnMAP L2A 仅支持公开目录检索；原始影像归档需前往 https://eoweb.dlr.de 登录下载。",
+            text: translate("mapWorkbench.desktop.enmapSearchOnlyNotice"),
           });
           return;
         }
@@ -8533,7 +9247,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       request_gacos: gacosPreference,
                     }
                   : {}),
-              ...(sarCompanionApplicable ? { request_dem: demPreference } : {}),
+              ...(sarCompanionApplicable
+                ? {
+                    request_dem: demPreference,
+                    dem_convert_to_wgs84_ellipsoid:
+                      companionStateRef.current.demConvertToWgs84Ellipsoid ?? true,
+                    dem_export_sarscape:
+                      companionStateRef.current.demExportSarscape ?? true,
+                  }
+                : {}),
             },
           },
           destinationPrefill: outputRoot,
@@ -8553,6 +9275,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         layout,
         includePreciseOrbit: batchSettings.includePreciseOrbit ?? (orbitApplicable ? orbitPreference : undefined),
         includeDem: batchSettings.includeDem ?? (sarCompanionApplicable ? demPreference : undefined),
+        demConvertToWgs84Ellipsoid:
+          batchSettings.demConvertToWgs84Ellipsoid ??
+          companionStateRef.current.demConvertToWgs84Ellipsoid ??
+          true,
+        demExportSarscape:
+          batchSettings.demExportSarscape ??
+          companionStateRef.current.demExportSarscape ??
+          true,
         includeGacos: batchSettings.includeGacos ?? (sarCompanionApplicable ? gacosPreference : undefined),
         scope: "row",
         overrideResourceId: targetResourceId,
@@ -8719,7 +9449,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                         request_gacos: gacosPreference,
                       }
                     : {}),
-                ...(sarCompanionApplicable ? { request_dem: demPreference } : {}),
+                ...(sarCompanionApplicable
+                  ? {
+                      request_dem: demPreference,
+                      dem_convert_to_wgs84_ellipsoid:
+                        companionStateRef.current.demConvertToWgs84Ellipsoid ?? true,
+                      dem_export_sarscape:
+                        companionStateRef.current.demExportSarscape ?? true,
+                    }
+                  : {}),
               },
             },
             destinationPrefill: outputRoot,
@@ -8816,7 +9554,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isSourceSearchOnly(activeResourceId)) {
         setTaskOutcomeNotice({
           tone: "danger",
-          text: "DLR EnMAP L2A 仅支持公开目录检索；原始影像归档需前往 https://eoweb.dlr.de 登录下载。",
+          text: translate("mapWorkbench.desktop.enmapSearchOnlyNotice"),
         });
         return;
       }
@@ -9286,7 +10024,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   request_gacos: batchSettings?.includeGacos ?? gacosPreference,
                 }
               : {}),
-          ...(sarCompanionApplicable ? { request_dem: batchSettings?.includeDem ?? demPreference } : {}),
+          ...(sarCompanionApplicable
+            ? {
+                request_dem: batchSettings?.includeDem ?? demPreference,
+                dem_convert_to_wgs84_ellipsoid:
+                  batchSettings?.demConvertToWgs84Ellipsoid ??
+                  companionStateRef.current.demConvertToWgs84Ellipsoid ??
+                  true,
+                dem_export_sarscape:
+                  batchSettings?.demExportSarscape ??
+                  companionStateRef.current.demExportSarscape ??
+                  true,
+              }
+            : {}),
         },
       },
       destinationPrefill: batchSettings?.outputRoot ?? outputRoot,
@@ -9570,9 +10320,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     agentLayersClearNonceRef.current += 1;
     setAgentLayersClearNonce(agentLayersClearNonceRef.current);
     const sid = activeAgentSessionIdRef.current;
+    setScopedPendingHandoff((prev) => clearScopedWorkbenchHandoffForSession(prev, sid));
     if (sid) {
       agentSessionClearGenerationsRef.current.bump(sid);
-      const saved = await setAgentSessionWorkspaceState(sid, {
+      const emptyPatch: AgentSessionWorkspacePatch = {
         workingAoi: null,
         workingGeometry: null,
         aoiLabel: translate("mapWorkbench.desktop.globalView"),
@@ -9584,12 +10335,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         selectedSceneId: null,
         batches: [],
         activeBatchFilter: "all",
-      });
-      if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(saved);
+      };
+      // Clear visually immediately, then serialize the backend clear behind any
+      // older import so a late import cannot resurrect the cleared batch.
+      const cleared = setAgentSessionWorkspaceCacheState(sid, emptyPatch);
+      if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(cleared);
+      void handoffOrchestrator
+        .clear(() => setAgentSessionWorkspaceState(sid, emptyPatch))
+        .catch((error) => console.warn("Clear Agent workspace failed:", error));
       return;
     }
+    void handoffOrchestrator.clear(async () => {});
     setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
-  }, []);
+  }, [handoffOrchestrator]);
 
   const handleAgentRectDraw = useCallback(async (bbox: Bbox | null) => {
     setDrawActive(false);
@@ -9618,7 +10376,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(saved);
       return;
     }
-    setAgentDraftWorkspace({ workingAoi: bbox, workingGeometry: polygonGeojson, aoiLabel: label });
+    setAgentDraftWorkspace((prev) => ({
+      ...prev,
+      workingAoi: bbox,
+      workingGeometry: polygonGeojson,
+      aoiLabel: label,
+    }));
   }, [handleAgentClearAoi]);
 
   const handleAgentPolygonDraw = useCallback(async (ring: [number, number][]) => {
@@ -9654,7 +10417,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(saved);
       return;
     }
-    setAgentDraftWorkspace({ workingAoi: bbox, workingGeometry: polygonGeojson, aoiLabel: label });
+    setAgentDraftWorkspace((prev) => ({
+      ...prev,
+      workingAoi: bbox,
+      workingGeometry: polygonGeojson,
+      aoiLabel: label,
+    }));
   }, []);
 
   const handleAgentPointDraw = useCallback(async (lat: number, lng: number) => {
@@ -9988,14 +10756,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return map;
   }, [c1Tasks]);
 
+  const groupedC1Tasks = useMemo(() => groupOrbitCompanionTasks(c1Tasks), [c1Tasks]);
+
   const activeDownloadCount = useMemo(() => {
-    if (c1Tasks.length > 0) {
-      return c1Tasks.filter(
-        (t) => (t.status === "running" || t.status === "queued") && !(isGacosWebformTask(t) && t.status !== "running")
-      ).length;
+    if (groupedC1Tasks.length > 0) {
+      return groupedC1Tasks.filter((group) => {
+        const status = effectiveGroupStatus(group);
+        return status === "running" || status === "queued";
+      }).length;
     }
     return tasks.filter((t: any) => t.status === "running").length;
-  }, [c1Tasks, tasks]);
+  }, [groupedC1Tasks, tasks]);
 
   const activeSourceView = useMemo(() => {
     return sourceViews.find((v) => v.resource_id === activeResourceId) || null;
@@ -10350,32 +11121,40 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [effectivePageRoute, batchFor, applyFirstBatchPage]);
 
-  // 彻底隔离对话（草稿与已有会话）与地图工作台：仅允许通过单向上图显式同步
-  const agentIsIsolated = activeAgentSessionId !== null;
+  // 彻底隔离对话（草稿与已有会话）与地图工作台：仅允许通过单向上图显式同步。
+  // `hasActiveAgentSession` 在新对话点击的同一渲染立即为 false；工作区还按
+  // sessionId 二次核对，避免会话切换异步水合返回前短暂显示上一会话图层。
+  const agentIsIsolated = hasActiveAgentSession && activeAgentSessionId !== null;
+  const agentWorkspaceForActiveSession =
+    agentIsIsolated && agentSessionWorkspace?.sessionId === activeAgentSessionId
+      ? agentSessionWorkspace
+      : null;
   const agentEffectiveAoi = agentIsIsolated
-    ? (agentSessionWorkspace?.workingAoi ?? null)
+    ? (agentWorkspaceForActiveSession?.workingAoi ?? null)
     : agentDraftWorkspace.workingAoi;
   const agentEffectiveGeometry = agentIsIsolated
-    ? (agentSessionWorkspace?.workingGeometry ?? null)
+    ? (agentWorkspaceForActiveSession?.workingGeometry ?? null)
     : agentDraftWorkspace.workingGeometry;
   const agentEffectiveAoiLabel = agentIsIsolated
-    ? (agentSessionWorkspace?.aoiLabel ?? "")
+    ? (agentWorkspaceForActiveSession?.aoiLabel ?? "")
     : agentDraftWorkspace.aoiLabel;
-  const agentEffectiveScenes = agentIsIsolated ? (agentSessionWorkspace?.scenes ?? []) : [];
+  const agentEffectiveScenes = agentIsIsolated
+    ? (agentWorkspaceForActiveSession?.scenes ?? [])
+    : (agentDraftWorkspace.scenes ?? []);
   const agentEffectiveRowStates = agentIsIsolated
-    ? (agentSessionWorkspace?.rowStates ?? new Map<string, RowTaskState>())
+    ? (agentWorkspaceForActiveSession?.rowStates ?? new Map<string, RowTaskState>())
     : new Map<string, RowTaskState>();
   const agentEffectiveBatchId = agentIsIsolated
-    ? (agentSessionWorkspace?.batchId ?? null)
+    ? (agentWorkspaceForActiveSession?.batchId ?? null)
     : null;
   const agentEffectiveSourceId = agentIsIsolated
-    ? (agentSessionWorkspace?.resourceId ?? null)
-    : null;
+    ? (agentWorkspaceForActiveSession?.resourceId ?? null)
+    : (agentDraftWorkspace.resourceId ?? null);
   const agentEffectiveBatchTotalCount = agentIsIsolated
-    ? (agentSessionWorkspace?.batchTotalCount ?? agentEffectiveScenes.length)
-    : 0;
+    ? (agentWorkspaceForActiveSession?.batchTotalCount ?? agentEffectiveScenes.length)
+    : (agentDraftWorkspace.batchTotalCount ?? agentEffectiveScenes.length);
   const agentEffectiveSelectedSceneId = agentIsIsolated
-    ? (agentSessionWorkspace?.selectedSceneId ?? null)
+    ? (agentWorkspaceForActiveSession?.selectedSceneId ?? null)
     : null;
 
   const displayedWorkbenchScenes = useMemo(() => {
@@ -10421,34 +11200,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const agentProjectedBatchCollection = useMemo(() => {
     if (!agentIsIsolated) return null;
     const projected = projectAgentSessionBatchCollection(
-      agentSessionWorkspace?.batches ?? [],
-      agentSessionWorkspace?.activeBatchFilter ?? "all"
+      agentWorkspaceForActiveSession?.batches ?? [],
+      agentWorkspaceForActiveSession?.activeBatchFilter ?? "all"
     );
     return filterBatchCollectionByAoi(projected, agentEffectiveAoi);
   }, [
     agentIsIsolated,
-    agentSessionWorkspace?.batches,
-    agentSessionWorkspace?.activeBatchFilter,
+    agentWorkspaceForActiveSession?.batches,
+    agentWorkspaceForActiveSession?.activeBatchFilter,
     agentEffectiveAoi,
   ]);
 
-  const agentTitlebarSceneCount = useMemo(() => {
-    if (agentProjectedBatchCollection && agentProjectedBatchCollection.batches.length > 0) {
-      return agentProjectedBatchCollection.totalCount;
-    }
-    const filtered = agentEffectiveScenes.filter((s) =>
-      sceneIntersectsAoiBbox(s, agentEffectiveAoi)
-    );
-    if (filtered.length !== agentEffectiveScenes.length) {
-      return filtered.length;
-    }
-    return agentEffectiveBatchTotalCount;
-  }, [
-    agentProjectedBatchCollection,
-    agentEffectiveScenes,
-    agentEffectiveAoi,
-    agentEffectiveBatchTotalCount,
-  ]);
+  const agentTitlebarSceneCount = useMemo(
+    () =>
+      resolveAgentTitlebarSceneCount({
+        isIsolated: agentIsIsolated,
+        activeSessionId: activeAgentSessionId,
+        sessionWorkspace: agentSessionWorkspace,
+        draftWorkspace: agentDraftWorkspace,
+      }),
+    [
+      agentIsIsolated,
+      activeAgentSessionId,
+      agentSessionWorkspace,
+      agentDraftWorkspace,
+    ]
+  );
 
   const activeRailSourceLabel = useMemo(() => {
     if (effectivePageRoute !== "agent") {
@@ -10484,8 +11261,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return activeWorkbenchSourceLabel;
     }
     if (route === "downloads") {
-      return c1Tasks.length > 0
-        ? translate("shell.titlebar.taskCount", { count: c1Tasks.length })
+      return groupedC1Tasks.length > 0
+        ? translate("shell.titlebar.taskCount", { count: groupedC1Tasks.length })
         : translate("shell.titlebar.noTasks");
     }
     if (route === "settings") {
@@ -10509,6 +11286,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     hasActiveAgentSession,
     activeWorkbenchSourceLabel,
     c1Tasks.length,
+    groupedC1Tasks.length,
     settingsCategory,
     translate,
     locale,
@@ -10524,28 +11302,305 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setSyncedAgentLayers((prev) => prev.filter((layer) => layer.id !== layerId));
   }, []);
 
+  const handoffSelectedSceneIds = useMemo(
+    () =>
+      resolveManualWorkbenchHandoffSelectedSceneIds({
+        scenes: displayedWorkbenchScenes,
+        checkedSceneIds,
+        allMatchingSelected,
+        excludedSceneIds,
+      }),
+    [displayedWorkbenchScenes, checkedSceneIds, allMatchingSelected, excludedSceneIds]
+  );
+
+  const manualWorkbenchHandoffAvailability = useMemo(
+    () =>
+      computeManualWorkbenchHandoffAvailability({
+        sourceId: activeResourceId,
+        sourceLabel: activeWorkbenchSourceLabel,
+        loadedCount: displayedWorkbenchScenes.length,
+        totalCount: displayedWorkbenchTotalCount,
+        selectedCount: handoffSelectedSceneIds.length,
+      }),
+    [
+      activeResourceId,
+      activeWorkbenchSourceLabel,
+      displayedWorkbenchScenes.length,
+      displayedWorkbenchTotalCount,
+      handoffSelectedSceneIds.length,
+    ]
+  );
+
+  const applyManualWorkbenchHandoff = useCallback(
+    async (options?: { switchToAgent?: boolean }) => {
+      const sourceBatchId = displayedBatchRef.current;
+      if (!sourceBatchId) return;
+      const snapshot = createWorkbenchHandoffSnapshot({
+        sourceBatchId,
+        sourceId: activeResourceId,
+        sourceLabel: activeWorkbenchSourceLabel,
+        scenes: displayedWorkbenchScenes,
+        totalCount: displayedWorkbenchTotalCount,
+        checkedSceneIds: handoffSelectedSceneIds,
+        workingAoi,
+        workingGeometry,
+        aoiLabel,
+      });
+      if (!snapshot) return;
+
+      const sid = activeAgentSessionIdRef.current;
+      if (sid) {
+        const preWs = peekAgentSessionWorkspaceState(sid);
+        const preState: HandoffPreStateSnapshot = {
+          workingAoi: preWs?.workingAoi ?? null,
+          workingGeometry: preWs?.workingGeometry ?? null,
+          aoiLabel: preWs?.aoiLabel ?? "",
+          activeBatchFilter: preWs?.activeBatchFilter ?? "all",
+        };
+        let result;
+        try {
+          result = await handoffOrchestrator.importBatch(
+            () =>
+              importAgentWorkbenchBatch({
+                sessionId: sid,
+                sourceBatchId,
+                sourceResourceId: snapshot.sourceId || null,
+                selectedSceneIds: snapshot.selectedSceneIds,
+                workingAoi: snapshot.workingAoi,
+                workingGeometry: snapshot.workingGeometry,
+                aoiLabel: snapshot.aoiLabel,
+              }),
+            (imported) => ({
+              imported,
+              state: cacheImportedAgentWorkbenchBatch(imported, {
+                scenes: snapshot.scenes,
+                rowStates: new Map<string, RowTaskState>(),
+                selectedSceneId: null,
+                activeBatchFilter: "all",
+              }),
+            })
+          );
+        } catch (error) {
+          console.warn("Import manual workbench batch into Agent failed:", error);
+          return;
+        }
+        if (result === undefined || activeAgentSessionIdRef.current !== sid) return;
+        const { imported, state: saved } = result;
+        const effectiveSnapshot = imported.totalCount > 0
+          ? { ...snapshot, totalCount: imported.totalCount, importedBatchId: imported.batchId }
+          : snapshot;
+        setScopedPendingHandoff({ scopeSessionId: sid, snapshot: effectiveSnapshot, preState });
+        if (activeAgentSessionIdRef.current === sid) {
+          setAgentSessionWorkspace(saved);
+        }
+      } else {
+        const preDraft = agentDraftWorkspaceRef.current;
+        const preState: HandoffPreStateSnapshot = {
+          workingAoi: preDraft.workingAoi,
+          workingGeometry: preDraft.workingGeometry,
+          aoiLabel: preDraft.aoiLabel,
+        };
+        setScopedPendingHandoff({ scopeSessionId: null, snapshot, preState });
+        setAgentDraftWorkspace((prev) => ({
+          workingAoi: snapshot.workingAoi ?? prev.workingAoi,
+          workingGeometry: snapshot.workingGeometry ?? prev.workingGeometry,
+          aoiLabel: snapshot.aoiLabel || prev.aoiLabel,
+          scenes: snapshot.scenes,
+          batchTotalCount: snapshot.totalCount,
+          resourceId: snapshot.sourceId || null,
+          sourceBatchId,
+          selectedSceneIds: snapshot.selectedSceneIds,
+        }));
+      }
+
+      setAgentPanelOpen(true);
+      const focusBox =
+        snapshot.workingAoi ??
+        snapshot.scenes.find((s) => s.footprint_bbox)?.footprint_bbox ??
+        null;
+      if (focusBox) {
+        agentFocusNonceRef.current += 1;
+        setAgentFocusBoundsRequest({
+          bbox: focusBox,
+          nonce: agentFocusNonceRef.current,
+        });
+      }
+
+      if (options?.switchToAgent) {
+        navigate("agent");
+      }
+    },
+    [
+      activeResourceId,
+      activeWorkbenchSourceLabel,
+      displayedWorkbenchScenes,
+      displayedWorkbenchTotalCount,
+      handoffSelectedSceneIds,
+      workingAoi,
+      workingGeometry,
+      aoiLabel,
+      handoffOrchestrator,
+      navigate,
+    ]
+  );
+
+  const effectivePendingWorkbenchHandoff = useMemo(
+    () => resolvePendingWorkbenchHandoffForSession(
+      scopedPendingHandoff,
+      hasActiveAgentSession ? activeAgentSessionId : null
+    ),
+    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
+  );
+
+  const cancelManualWorkbenchHandoff = useCallback(
+    async (activeHandoff: WorkbenchHandoffSnapshot, preState?: HandoffPreStateSnapshot) => {
+      setScopedPendingHandoff((prev) => dismissScopedWorkbenchHandoff(prev, activeHandoff.id));
+      const sid = activeAgentSessionIdRef.current;
+      if (!sid) {
+        void handoffOrchestrator.clear(async () => {});
+        setAgentDraftWorkspace({
+          workingAoi: preState?.workingAoi ?? null,
+          workingGeometry: preState?.workingGeometry ?? null,
+          aoiLabel: preState?.aoiLabel ?? "",
+        });
+        return;
+      }
+      agentSessionClearGenerationsRef.current.bump(sid);
+      const currentWs = peekAgentSessionWorkspaceState(sid);
+      const detachPatch = buildDetachedWorkbenchHandoffPatch(
+        currentWs,
+        activeHandoff.importedBatchId ?? null,
+        preState
+      );
+      const updatedCache = setAgentSessionWorkspaceCacheState(sid, detachPatch);
+      if (activeAgentSessionIdRef.current === sid) {
+        setAgentSessionWorkspace(updatedCache);
+      }
+      try {
+        const saved = await handoffOrchestrator.clear(() =>
+          setAgentSessionWorkspaceState(sid, detachPatch)
+        );
+        if (saved !== undefined && activeAgentSessionIdRef.current === sid) {
+          setAgentSessionWorkspace(saved);
+        }
+      } catch (error) {
+        console.warn("Cancel Agent workbench handoff failed:", error);
+      }
+    },
+    [handoffOrchestrator]
+  );
+
+  const handleSendManualWorkbenchToAgent = useCallback(() => {
+    void applyManualWorkbenchHandoff({ switchToAgent: true });
+  }, [applyManualWorkbenchHandoff]);
+
+  const handlePullManualWorkbenchIntoAgent = useCallback(() => {
+    if (effectivePendingWorkbenchHandoff) {
+      const preState =
+        scopedPendingHandoff?.snapshot.id === effectivePendingWorkbenchHandoff.id
+          ? scopedPendingHandoff.preState
+          : undefined;
+      void cancelManualWorkbenchHandoff(effectivePendingWorkbenchHandoff, preState);
+      return;
+    }
+    void applyManualWorkbenchHandoff({ switchToAgent: false });
+  }, [
+    effectivePendingWorkbenchHandoff,
+    scopedPendingHandoff,
+    cancelManualWorkbenchHandoff,
+    applyManualWorkbenchHandoff,
+  ]);
+
+  const handleCancelWorkbenchHandoff = useCallback(
+    (expectedSnapshotId?: string) => {
+      if (!effectivePendingWorkbenchHandoff) return;
+      if (expectedSnapshotId && effectivePendingWorkbenchHandoff.id !== expectedSnapshotId) {
+        return;
+      }
+      const preState =
+        scopedPendingHandoff?.snapshot.id === effectivePendingWorkbenchHandoff.id
+          ? scopedPendingHandoff.preState
+          : undefined;
+      void cancelManualWorkbenchHandoff(effectivePendingWorkbenchHandoff, preState);
+    },
+    [effectivePendingWorkbenchHandoff, scopedPendingHandoff, cancelManualWorkbenchHandoff]
+  );
+
+  const handleDismissWorkbenchHandoff = useCallback((expectedSnapshotId?: string) => {
+    setScopedPendingHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedSnapshotId));
+  }, []);
+
+  const handleRestoreWorkbenchHandoff = useCallback((snapshot: WorkbenchHandoffSnapshot) => {
+    const sid = activeAgentSessionIdRef.current;
+    setScopedPendingHandoff((prev) =>
+      restoreScopedWorkbenchHandoffIfEmpty(prev, snapshot, sid)
+    );
+  }, []);
+
+  const handleActivateAgentHandoff = useCallback(
+    async (snapshot: WorkbenchHandoffSnapshot) => {
+      const sid = activeAgentSessionIdRef.current;
+      if (!sid || !snapshot.importedBatchId) {
+        throw new Error("AGENT_HANDOFF_BATCH_UNAVAILABLE");
+      }
+      const workspace = peekAgentSessionWorkspaceState(sid);
+      const capturedBatch: AgentSessionBatchEntry = workspace?.batches?.find(
+        (batch) => batch.batchId === snapshot.importedBatchId
+      ) ?? {
+        batchId: snapshot.importedBatchId,
+        resourceId: snapshot.sourceId || null,
+        revision: 0,
+        scenes: snapshot.scenes,
+        rowStates: new Map<string, RowTaskState>(),
+        totalCount: snapshot.totalCount,
+        updatedAtMs: snapshot.capturedAtMs,
+      };
+      const saved = await handoffOrchestrator.activateBatch(() =>
+        setAgentSessionWorkspaceState(sid, {
+          workingAoi: snapshot.workingAoi,
+          workingGeometry: snapshot.workingGeometry,
+          aoiLabel: snapshot.aoiLabel,
+          batchId: capturedBatch.batchId,
+          resourceId: capturedBatch.resourceId,
+          scenes: capturedBatch.scenes,
+          rowStates: capturedBatch.rowStates,
+          batchTotalCount: capturedBatch.totalCount,
+          selectedSceneId: null,
+          batches: workspace?.batches?.length ? workspace.batches : [capturedBatch],
+          activeBatchFilter: "all",
+        })
+      );
+      if (saved === undefined || activeAgentSessionIdRef.current !== sid) {
+        throw new Error("AGENT_HANDOFF_ACTIVATION_STALE");
+      }
+      setAgentSessionWorkspace(saved);
+    },
+    [handoffOrchestrator]
+  );
+
+  // effectivePendingWorkbenchHandoff moved above handlePullManualWorkbenchIntoAgent
+
   const handleOpenAgentInMapWorkbench = useCallback(
     async (targetResourceId?: string | null, targetBatchId?: string | null) => {
       const sid = activeAgentSessionIdRef.current;
       const ws = sid ? peekAgentSessionWorkspaceState(sid) : null;
       const draft = agentDraftWorkspaceRef.current;
-      const targetAoi = sid ? (ws?.workingAoi ?? null) : draft.workingAoi;
-      const targetGeo = sid ? (ws?.workingGeometry ?? null) : draft.workingGeometry;
-      const targetLabel = sid ? (ws?.aoiLabel ?? "") : draft.aoiLabel;
-      const resolvedBatchEntry = targetBatchId
-        ? ws?.batches?.find((b) => b.batchId === targetBatchId) ?? null
-        : (ws?.batches?.find((b) => b.batchId === ws?.batchId) ?? null);
-      const resolvedResourceId =
-        targetResourceId ??
-        resolvedBatchEntry?.resourceId ??
-        ws?.resourceId ??
-        null;
-      const resolvedBatchId =
-        targetBatchId ??
-        resolvedBatchEntry?.batchId ??
-        ws?.batchId ??
-        null;
-      let syncedScenes = resolvedBatchEntry?.scenes ?? (sid ? (ws?.scenes ?? []) : []);
+      const resolved = resolveAgentReverseSyncFromWorkspace({
+        sessionId: sid,
+        sessionWorkspace: ws,
+        draftWorkspace: draft,
+        targetResourceId,
+        targetBatchId,
+      });
+      const {
+        targetAoi,
+        targetGeo,
+        targetLabel,
+        resolvedBatchEntry,
+        resolvedResourceId,
+        resolvedBatchId,
+      } = resolved;
+      let syncedScenes = resolved.syncedScenes;
       if (syncedScenes.length === 0 && resolvedBatchId && !isFixtureBackend()) {
         try {
           const page = await getBatchPage(
@@ -10630,13 +11685,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [navigate, handleSelectSource],
   );
 
+  const useAgentTopbarAoi =
+    effectivePageRoute === "agent" || effectivePageRoute === "history";
   const aoiSummaryText = useMemo(() => {
-    const activeAoi = effectivePageRoute === "agent" ? agentEffectiveAoi : workingAoi;
-    const activeLabel = effectivePageRoute === "agent" ? agentEffectiveAoiLabel : aoiLabel;
+    const activeAoi = useAgentTopbarAoi ? agentEffectiveAoi : workingAoi;
+    const activeLabel = useAgentTopbarAoi ? agentEffectiveAoiLabel : aoiLabel;
     if (!activeAoi) return null;
     if (activeLabel && activeLabel.trim()) return activeLabel.trim();
     return `${activeAoi.south.toFixed(2)}°~${activeAoi.north.toFixed(2)}°N, ${activeAoi.west.toFixed(2)}°~${activeAoi.east.toFixed(2)}°E`;
-  }, [effectivePageRoute, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
+  }, [useAgentTopbarAoi, agentEffectiveAoi, agentEffectiveAoiLabel, workingAoi, aoiLabel]);
 
   const [dataCatalogOpen, setDataCatalogOpen] = useState(false);
   const [dataCatalogGeeOnly, setDataCatalogGeeOnly] = useState(false);
@@ -10926,9 +11983,70 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [paletteSessions, setPaletteSessions] = useState<AgentSessionSummary[]>([]);
   const [paletteWorkspaces, setPaletteWorkspaces] = useState<AgentWorkspace[]>([]);
   const agentSessionManualOutputDirsRef = useRef<Map<string, string>>(new Map());
-  const [downloadDuplicateMatches, setDownloadDuplicateMatches] = useState<ExistingDownloadMatch[]>([]);
-  const [downloadDuplicatePolicy, setDownloadDuplicatePolicy] = useState<"skip" | "overwrite">("skip");
-  const [downloadTargetOutputDir, setDownloadTargetOutputDir] = useState<string>("");
+  const activeConfirmIds = downloadConfirmationDraft?.selectedProductIds ?? landsatDownloadRequest?.itemIds ?? null;
+  const activeConfirmPrefill = downloadConfirmationDraft?.destinationPrefill ?? landsatDownloadRequest?.outputRoot ?? "";
+  const activeConfirmBatchId =
+    downloadConfirmationDraft?.sourceBatchId ?? landsatDownloadRequest?.batchContext.batch_id ?? null;
+  const activeConfirmAllMatching = downloadConfirmationDraft?.selectionScope === "all_matching";
+  const activeConfirmTrigger = downloadConfirmationDraft ?? landsatDownloadRequest ?? null;
+
+  const buildExistingCheckItems = useCallback(
+    (ids: readonly string[]): ExistingDownloadCheckItem[] =>
+      ids.map((id) => {
+        const scene =
+          scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
+          checkedScenesRef.current.get(id) ??
+          findAgentSceneBatchOwner(
+            effectivePageRouteRef.current === "agent"
+              ? peekAgentSessionWorkspaceState(activeAgentSessionIdRef.current)
+              : null,
+            id,
+          )?.scene;
+        const meta = (scene?.native_metadata ?? {}) as Record<string, unknown>;
+        return {
+          scene_id: scene?.scene_id || id,
+          file_name: scene?.file_name || id,
+          target_relpath:
+            typeof meta.target_relpath === "string" && meta.target_relpath.trim()
+              ? meta.target_relpath.trim()
+              : null,
+          expected_bytes:
+            typeof scene?.file_size_remote === "number" && scene.file_size_remote > 0
+              ? scene.file_size_remote
+              : null,
+        };
+      }),
+    [],
+  );
+
+  const checkExistingForPrecheck = useCallback(
+    (
+      items: ExistingDownloadCheckItem[],
+      targetDir: string | null,
+      options?: import("@/shell/api/types").ExistingDownloadPrecheckOptions,
+    ) => defaultUnifiedClient.checkExistingDownloadedScenes(items, targetDir, options),
+    [],
+  );
+
+  const {
+    precheckResult: downloadPrecheckResult,
+    precheckLoading: downloadPrecheckLoading,
+    duplicateMatches: downloadDuplicateMatches,
+    duplicatePolicy: downloadDuplicatePolicy,
+    setDuplicatePolicy: setDownloadDuplicatePolicy,
+    targetOutputDir: downloadTargetOutputDir,
+    setTargetOutputDir: setDownloadTargetOutputDir,
+    resolveDownloadIdsAfterDuplicatePolicy,
+  } = useDownloadPrecheck({
+    activeConfirmTrigger,
+    activeConfirmIds,
+    activeConfirmPrefill,
+    activeConfirmBatchId,
+    activeConfirmAllMatching,
+    isFixtureMode: isFixtureBackend(),
+    buildCheckItems: buildExistingCheckItems,
+    checkExisting: checkExistingForPrecheck,
+  });
 
   const handleTriggerStandaloneCompanion = useCallback(async () => {
     if (standaloneCompanionBusy) return;
@@ -10970,21 +12088,62 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           targetScenes.slice(0, 100),
           targetScenes.slice(0, 100).map((s) => s.scene_id),
           sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks
-        ).catch((e) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }));
+        ).catch((e) => ({
+          ok: false as const,
+          error: e instanceof Error ? e.message : (e as { message_zh?: string })?.message_zh || String(e),
+          code: (e as { code?: string })?.code ?? null,
+          needs_account: (e as { needs_account?: AccountId })?.needs_account,
+        }));
         if (orbitRes && orbitRes.ok) {
           notes.push(`精密轨道 (${targetScenes.length} 景)`);
         } else {
-          errors.push(`精密轨道：${(orbitRes as any)?.error || "创建失败"}`);
+          const orbitErrObj = orbitRes as unknown as {
+            needs_account?: AccountId;
+            code?: string | null;
+            error?: string;
+          } | undefined;
+          const inferredAccount =
+            orbitErrObj?.needs_account ??
+            resolveAccountActionFromError(
+              { code: orbitErrObj?.code, message: orbitErrObj?.error },
+              currentResId
+            ).actionAccountId;
+          if (inferredAccount) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setDownloadDrawerOpen(false);
+            setInlineLoginError({
+              code: orbitErrObj?.code || "AUTH_REQUIRED",
+              message_zh: orbitErrObj?.error || "请先配置数据服务账号凭据",
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: inferredAccount,
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+            return;
+          }
+          errors.push(`精密轨道：${orbitErrObj?.error || "创建失败"}`);
         }
       }
       if (wantDem) {
         const demBbox = resolveAuxiliaryExtent(curCompanion.extentMode, workingAoi, targetScenes);
         if (demBbox) {
-          const demRes = await runCompanionCop30DemWithPrompt(demBbox, targetOutput, () => {
-            const msg = "已单独创建配套下载：30m 参考 DEM";
-            setTaskOutcomeNotice({ tone: "neutral", text: msg });
-            emitTopToast({ text: msg, tone: "success" });
-          });
+          const demRes = await runCompanionCop30DemWithPrompt(
+            demBbox,
+            targetOutput,
+            () => {
+              const msg = "已单独创建配套下载：30m 参考 DEM";
+              setTaskOutcomeNotice({ tone: "neutral", text: msg });
+              emitTopToast({ text: msg, tone: "success" });
+            },
+            {
+              convertToWgs84Ellipsoid: curCompanion.demConvertToWgs84Ellipsoid ?? true,
+              exportSarscape: curCompanion.demExportSarscape ?? true,
+            },
+          );
           if (demRes.ok) {
             notes.push("30m 参考 DEM");
           } else if (!demRes.prompted) {
@@ -11009,6 +12168,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (gacosRes.ok) {
           notes.push(`GACOS (${gacosRes.requestGroupCount} 批)`);
         } else {
+          const isMissingGacosEmail =
+            gacosRes.error.includes("GACOS 接收邮箱") ||
+            gacosRes.error.includes("GACOS_EMAIL_NOT_CONFIGURED");
+          if (isMissingGacosEmail) {
+            try {
+              window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+            } catch {
+              // ignore storage errors
+            }
+            setDownloadDrawerOpen(false);
+            setInlineLoginError({
+              code: "GACOS_EMAIL_NOT_CONFIGURED",
+              message_zh: gacosRes.error,
+              retryable: false,
+              needs_user_confirmation: false,
+              needs_account: "gacos",
+              companion_setup: true,
+            } as TypedError & { companion_setup?: boolean });
+            return;
+          }
           errors.push(`GACOS：${gacosRes.error}`);
         }
       }
@@ -11128,104 +12307,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return entries;
   }, [sarDownloadPolicy?.default_output_root, storageRootPath]);
 
-  const activeConfirmIds = downloadConfirmationDraft?.selectedProductIds ?? landsatDownloadRequest?.itemIds ?? null;
-  const activeConfirmPrefill = downloadConfirmationDraft?.destinationPrefill ?? landsatDownloadRequest?.outputRoot ?? "";
 
-  useEffect(() => {
-    if (!activeConfirmIds) {
-      setDownloadDuplicateMatches([]);
-      setDownloadDuplicatePolicy("skip");
-      setDownloadTargetOutputDir("");
-      return;
-    }
-    setDownloadDuplicatePolicy("skip");
-    setDownloadTargetOutputDir(activeConfirmPrefill || "");
-  }, [downloadConfirmationDraft, landsatDownloadRequest]);
-
-  useEffect(() => {
-    if (!activeConfirmIds || isFixtureBackend()) return;
-    let cancelled = false;
-    const effectiveDir = (downloadTargetOutputDir || activeConfirmPrefill || "").trim();
-    const checkItems: ExistingDownloadCheckItem[] = activeConfirmIds.map((id) => {
-      const scene =
-        scenes.find((s) => s.scene_id === id || s.product_key === id) ??
-        checkedScenesRef.current.get(id) ??
-        findAgentSceneBatchOwner(
-          effectivePageRoute === "agent"
-            ? peekAgentSessionWorkspaceState(activeAgentSessionIdRef.current)
-            : null,
-          id
-        )?.scene;
-      const meta = (scene?.native_metadata ?? {}) as Record<string, unknown>;
-      return {
-        scene_id: scene?.scene_id || id,
-        file_name: scene?.file_name || id,
-        target_relpath:
-          typeof meta.target_relpath === "string" && meta.target_relpath.trim()
-            ? meta.target_relpath.trim()
-            : null,
-      };
-    });
-    if (checkItems.length === 0) {
-      setDownloadDuplicateMatches([]);
-      return;
-    }
-    defaultUnifiedClient
-      .checkExistingDownloadedScenes(checkItems, effectiveDir || null)
-      .then((matches) => {
-        if (!cancelled) {
-          setDownloadDuplicateMatches(Array.isArray(matches) ? matches : []);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setDownloadDuplicateMatches([]);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeConfirmIds, activeConfirmPrefill, downloadTargetOutputDir, scenes, effectivePageRoute]);
-
-  const resolveDownloadIdsAfterDuplicatePolicy = useCallback(
-    async (candidateIds: string[], targetDir: string): Promise<{ itemIds: string[]; skipIds: string[] }> => {
-      if (downloadDuplicatePolicy !== "skip") {
-        return { itemIds: candidateIds, skipIds: [] };
-      }
-      let matchedIds = new Set(downloadDuplicateMatches.map((m) => m.scene_id));
-      const trimmedTarget = targetDir.trim();
-      const previousTarget = (downloadTargetOutputDir || downloadConfirmationDraft?.destinationPrefill || "").trim();
-      if (trimmedTarget && trimmedTarget !== previousTarget && candidateIds.length > 0 && !isFixtureBackend()) {
-        try {
-          const recheckItems: ExistingDownloadCheckItem[] = candidateIds.map((id) => {
-            const scene =
-              scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
-              checkedScenesRef.current.get(id);
-            const meta = (scene?.native_metadata ?? {}) as Record<string, unknown>;
-            return {
-              scene_id: scene?.scene_id || id,
-              file_name: scene?.file_name || id,
-              target_relpath:
-                typeof meta.target_relpath === "string" && meta.target_relpath.trim()
-                  ? meta.target_relpath.trim()
-                  : null,
-            };
-          });
-          const fresh = await defaultUnifiedClient.checkExistingDownloadedScenes(recheckItems, trimmedTarget);
-          matchedIds = new Set(fresh.map((m) => m.scene_id));
-        } catch {
-          // fall back to latest checked duplicate matches
-        }
-      }
-      if (matchedIds.size === 0) {
-        return { itemIds: candidateIds, skipIds: [] };
-      }
-      const skipIds = candidateIds.filter((id) => matchedIds.has(id));
-      const remaining = candidateIds.filter((id) => !matchedIds.has(id));
-      return { itemIds: remaining, skipIds };
-    },
-    [downloadDuplicatePolicy, downloadDuplicateMatches, downloadTargetOutputDir, downloadConfirmationDraft],
-  );
 
   useEffect(() => {
     if (!workingAoi || !workingGeometry || !aoiLabel) return;
@@ -11305,11 +12387,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         onOpenDataCatalog={() => handleOpenDataCatalog()}
         aoiSummary={aoiSummaryText}
         onOpenAoiModal={() => {
-          adminModalCallerRef.current = effectivePageRoute === "agent" ? "agent" : "workbench";
+          adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";
           setShowAdminModal(true);
         }}
         onClearAoi={
-          effectivePageRoute === "agent"
+          useAgentTopbarAoi
             ? (agentEffectiveAoi || agentEffectiveScenes.length > 0 ? handleAgentClearAoi : undefined)
             : (workingAoi || scenes.length > 0 || syncedAgentLayers.length > 0 ? handleClearAoi : undefined)
         }
@@ -11444,7 +12526,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         {/* 内容区（浮起式四圆角纯白主画布 + 左侧层叠边缘阴影） */}
         <div
           data-testid="eo-workspace-island"
-          className="sp-quiet-main-plane relative flex flex-1 min-w-0 flex-col overflow-hidden bg-white dark:bg-[#18191d]"
+          className="sp-quiet-main-plane relative flex flex-1 min-w-0 flex-col overflow-hidden bg-sp-surface"
         >
           {/* 非阻塞可关闭 TaskRef 提示条 (P0-7) */}
           {taskWarning && (
@@ -11557,13 +12639,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 workingGeometry={agentEffectiveGeometry}
                 geodataRasterOverlay={null}
                 batchId={agentEffectiveBatchId}
-                sessionBatches={agentIsIsolated ? (agentSessionWorkspace?.batches ?? []) : []}
-                activeBatchFilter={agentIsIsolated ? (agentSessionWorkspace?.activeBatchFilter ?? "all") : "all"}
-                clearedEventSeq={agentIsIsolated ? (agentSessionWorkspace?.clearedEventSeq ?? null) : null}
+                sessionBatches={agentIsIsolated ? (agentWorkspaceForActiveSession?.batches ?? []) : []}
+                activeBatchFilter={agentIsIsolated ? (agentWorkspaceForActiveSession?.activeBatchFilter ?? "all") : "all"}
+                clearedEventSeq={agentIsIsolated ? (agentWorkspaceForActiveSession?.clearedEventSeq ?? null) : null}
                 layersClearNonce={agentLayersClearNonce}
                 onSelectBatchFilter={agentIsIsolated ? handleSelectAgentBatchFilter : undefined}
                 onOpenInMapWorkbench={handleOpenAgentInMapWorkbench}
                 onSyncWorkingAoi={handleAgentSyncWorkingAoi}
+                pendingWorkbenchHandoff={effectivePendingWorkbenchHandoff}
+                onDismissWorkbenchHandoff={handleDismissWorkbenchHandoff}
+                onCancelWorkbenchHandoff={handleCancelWorkbenchHandoff}
+                onRestoreWorkbenchHandoff={handleRestoreWorkbenchHandoff}
+                onActivateWorkbenchHandoff={handleActivateAgentHandoff}
+                manualWorkbenchHandoffAvailability={manualWorkbenchHandoffAvailability}
+                onPullFromManualWorkbench={handlePullManualWorkbenchIntoAgent}
                 drawMode={drawMode}
                 drawActive={drawActive}
                 onDrawModeChange={setDrawMode}
@@ -11773,6 +12862,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               }}
               autoConvertEllipsoid={autoConvertEllipsoid}
               onToggleAutoConvertEllipsoid={() => setAutoConvertEllipsoid(!autoConvertEllipsoid)}
+              exportSarscape={exportSarscape}
+              onToggleExportSarscape={() => setExportSarscape(!exportSarscape)}
               orbitSourceType={orbitSourceType}
               onOrbitSourceTypeChange={setOrbitSourceType}
               localSlcPath={localSlcPath}
@@ -11887,6 +12978,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   .finally(() => setGacosSubmitting(false));
               }}
               gacosSubmitting={gacosSubmitting}
+              gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
+              onImportGacosFromSentinel1={handleImportGacosFromSentinel1}
+              onJumpToGacos={() => {
+                const currentBatch = batchFor(activeResourceId);
+                const currentBatchId =
+                  currentBatch && displayedBatchRef.current === currentBatch.batch_id
+                    ? currentBatch.batch_id
+                    : null;
+                const currentBatchRevision = currentBatchId ? currentBatch!.revision : null;
+                void runGacosImportFromParams({
+                  scenes: scenesRef.current,
+                  checkedScenesMap: new Map(checkedScenesRef.current),
+                  checkedSceneIds: new Set(checkedSceneIds),
+                  allMatchingSelected,
+                  excludedSceneIds: new Set(excludedSceneIds),
+                  batchId: currentBatchId,
+                  batchRevision: currentBatchRevision,
+                  totalCount: effectiveBatchTotalCount,
+                  loadedCount: scenesRef.current.length,
+                });
+                void handleSelectSource("atmospheric.gacos.ztd.v1");
+              }}
               canBatchOpticalAoiClip
               opticalAoiClipDisabledReason={opticalAoiClipDisabledReason}
               onOpenBatchOpticalAoiClip={handleOpenBatchOpticalAoiClip}
@@ -11911,18 +13024,31 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}
+              mapWorkspaceId={agentIsIsolated ? `agent:${activeAgentSessionId}` : "manual"}
+              onClearGeodataOverlay={() => setGeodataRasterOverlay(null)}
               onToggleSyncedAgentLayer={handleToggleSyncedAgentLayer}
               onRemoveSyncedAgentLayer={handleRemoveSyncedAgentLayer}
+              onSendToAgent={handleSendManualWorkbenchToAgent}
               geodataRasterOverlay={waybackPreviewOverlay ?? geodataRasterOverlay}
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
               localPmTiles={activeLocalPmTiles}
               onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
               onCloseInlineLogin={() => {
+                try {
+                  window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                } catch {
+                  // ignore storage errors
+                }
                 setInlineLoginError(null);
                 setPendingRetryAction(null);
               }}
               onSuccessInlineLogin={async () => {
+                try {
+                  window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                } catch {
+                  // ignore storage errors
+                }
                 const retry = pendingRetryAction;
                 setPendingRetryAction(null);
                 setInlineLoginError(null);
@@ -11933,7 +13059,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   await executeDownloadTask(retry);
                 }
               }}
-              onOpenSettings={() => {
+              onOpenSettings={(accountId) => {
+                const fromCompanion = Boolean(
+                  (inlineLoginError as (TypedError & { companion_setup?: boolean }) | null)
+                    ?.companion_setup
+                );
+                try {
+                  if (fromCompanion) {
+                    window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+                  } else {
+                    window.sessionStorage?.removeItem("eostage:companion-credential-notice");
+                  }
+                } catch {
+                  // ignore storage errors
+                }
+                if (accountId) {
+                  dispatchPendingAccountCardFocus(accountId);
+                }
                 setInlineLoginError(null);
                 setPendingRetryAction(null);
                 setSettingsCategory("auth");
@@ -12181,21 +13323,60 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return picked.path?.trim() || null;
           }}
           duplicateMatches={downloadDuplicateMatches}
+          precheckResult={downloadPrecheckResult}
+          precheckLoading={downloadPrecheckLoading}
           duplicatePolicy={downloadDuplicatePolicy}
           onDuplicatePolicyChange={setDownloadDuplicatePolicy}
           onOutputRootChange={setDownloadTargetOutputDir}
           onCancel={() => setDownloadConfirmationDraft(null)}
           onOpenAccountSettings={(accountId) => {
+            if (
+              downloadConfirmationDraft?.acquisition.frozenParameters?.download_orbit === true ||
+              downloadConfirmationDraft?.acquisition.frozenParameters?.request_gacos === true
+            ) {
+              try {
+                window.sessionStorage?.setItem("eostage:companion-credential-notice", "1");
+              } catch {
+                // ignore storage errors
+              }
+            }
             dispatchPendingAccountCardFocus(accountId);
             setDownloadConfirmationDraft(null);
             setSettingsCategory("auth");
             navigate("settings");
           }}
-          onConfirmSarCompanions={async ({ includeDem, outputDir }) => {
+          onConfirmSarCompanions={async ({ includeDem, demConvertToWgs84Ellipsoid, demExportSarscape, outputDir }) => {
             const targetResId =
               downloadConfirmationDraft?.frozenResourceId || activeResourceIdRef.current;
+            const resolvedWgs84 = demConvertToWgs84Ellipsoid ?? companionStateRef.current.demConvertToWgs84Ellipsoid ?? true;
+            const resolvedSarscape = demExportSarscape ?? companionStateRef.current.demExportSarscape ?? true;
             setSavedCompanionDemPreference(targetResId, includeDem);
-            setCompanionState((prev) => ({ ...prev, dem: includeDem }));
+            setSavedCompanionDemExportOptions(targetResId, {
+              convertToWgs84Ellipsoid: resolvedWgs84,
+              exportSarscape: resolvedSarscape,
+            });
+            companionStateRef.current = {
+              ...companionStateRef.current,
+              dem: includeDem,
+              demConvertToWgs84Ellipsoid: resolvedWgs84,
+              demExportSarscape: resolvedSarscape,
+            };
+            setCompanionState((prev) => ({
+              ...prev,
+              dem: includeDem,
+              demConvertToWgs84Ellipsoid: resolvedWgs84,
+              demExportSarscape: resolvedSarscape,
+            }));
+            setConfirmedDownloadSettings((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    includeDem,
+                    demConvertToWgs84Ellipsoid: resolvedWgs84,
+                    demExportSarscape: resolvedSarscape,
+                  }
+                : prev,
+            );
             if (!includeDem) return;
             const allKnownScenes = downloadConfirmationDraft?.frozenSelectedScenes
               ? [...downloadConfirmationDraft.frozenSelectedScenes]
@@ -12213,12 +13394,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               allKnownScenes
             );
             if (demBbox) {
-              await runCompanionCop30DemWithPrompt(demBbox, outputDir, () => {
-                setTaskOutcomeNotice({
-                  tone: "neutral",
-                  text: "已同步创建 30m 参考 DEM 下载任务",
-                });
-              });
+              await runCompanionCop30DemWithPrompt(
+                demBbox,
+                outputDir,
+                () => {
+                  setTaskOutcomeNotice({
+                    tone: "neutral",
+                    text: "已同步创建 30m 参考 DEM 下载任务",
+                  });
+                },
+                {
+                  convertToWgs84Ellipsoid: resolvedWgs84,
+                  exportSarscape: resolvedSarscape,
+                },
+              );
               void taskOverviewSource.refreshNow().catch(() => {});
             }
           }}
@@ -12327,6 +13516,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     overrideAutoConvertEllipsoid:
                       typeof frozen?.auto_convert_ellipsoid === "boolean"
                         ? frozen.auto_convert_ellipsoid
+                        : undefined,
+                    overrideExportSarscape:
+                      typeof frozen?.export_sarscape === "boolean"
+                        ? frozen.export_sarscape
                         : undefined,
                     frozenDemSnapshot:
                       dedicatedAction === "dem_download"
@@ -12543,6 +13736,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 confirmed.outputRoot.trim(),
               );
             }
+            const confirmedIncludeDem = companionStateRef.current.dem;
+            const confirmedDemWgs84 =
+              companionStateRef.current.demConvertToWgs84Ellipsoid ?? true;
+            const confirmedDemSarscape =
+              companionStateRef.current.demExportSarscape ?? true;
             setConfirmedDownloadSettings({
               batchId: confirmed.sourceBatchId,
               outputRoot: confirmed.outputRoot,
@@ -12550,8 +13748,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               layout: confirmed.layout,
               ...(includePreciseOrbit !== undefined ? { includePreciseOrbit } : {}),
               ...(includeGacos !== undefined ? { includeGacos } : {}),
-              ...(typeof companionStateRef.current.dem === "boolean"
-                ? { includeDem: companionStateRef.current.dem }
+              ...(typeof confirmedIncludeDem === "boolean"
+                ? {
+                    includeDem: confirmedIncludeDem,
+                    demConvertToWgs84Ellipsoid: confirmedDemWgs84,
+                    demExportSarscape: confirmedDemSarscape,
+                  }
                 : {}),
               ...(opticalDelivery ? { opticalDelivery } : {}),
             });
@@ -12576,6 +13778,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               admissibleCount: confirmed.allMatchPreview?.admissible_count,
               overrideResourceId: agentConfirmBatchMatch?.resourceId,
               opticalDelivery,
+              reacquireRequested: downloadDuplicatePolicy === "overwrite",
             });
           }}
         />
@@ -12603,9 +13806,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             activeResourceId="science.landsat.c2-l2.v1"
             selectedScenes={resolvedLandsatScenes}
             duplicateMatches={downloadDuplicateMatches}
+            precheckResult={downloadPrecheckResult}
+            precheckLoading={downloadPrecheckLoading}
             duplicatePolicy={downloadDuplicatePolicy}
             onDuplicatePolicyChange={setDownloadDuplicatePolicy}
             onOutputRootChange={setDownloadTargetOutputDir}
+            resolveDuplicateIds={resolveDownloadIdsAfterDuplicatePolicy}
+            onAllExistingSkipped={() => {
+              setTaskOutcomeNotice({
+                tone: "neutral",
+                text: translate("mapWorkbench.results.allExistingSkipped"),
+              });
+            }}
             onOpenAccountSettings={(accountId) => {
               dispatchPendingAccountCardFocus(accountId);
               setLandsatDownloadRequest(null);

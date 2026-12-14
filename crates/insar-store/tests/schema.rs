@@ -963,8 +963,8 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     let database = TempDatabase::new("schema-42-43");
     {
         let store = TaskStore::open(database.path()).unwrap();
-        assert_eq!(STORE_SCHEMA_VERSION, 43);
-        assert_eq!(store.health().unwrap().schema_version, 43);
+        assert_eq!(STORE_SCHEMA_VERSION, 44);
+        assert_eq!(store.health().unwrap().schema_version, 44);
     }
 
     let connection = Connection::open(database.path()).unwrap();
@@ -989,7 +989,7 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     connection.pragma_update(None, "user_version", 41).unwrap();
     drop(connection);
     let reopened = TaskStore::open_existing(database.path()).unwrap();
-    assert_eq!(reopened.health().unwrap().schema_version, 43);
+    assert_eq!(reopened.health().unwrap().schema_version, 44);
     drop(reopened);
 
     // Experimental schema 43 missing a reservation trigger fails closed on both open_existing and open_verification_read_only.
@@ -1056,7 +1056,7 @@ fn schema_42_and_43_verify_triggers_and_protocol_and_fail_closed_on_incomplete_s
     connection.pragma_update(None, "user_version", 42).unwrap();
     drop(connection);
     let repaired = TaskStore::open_existing(altered_trigger.path()).unwrap();
-    assert_eq!(repaired.health().unwrap().schema_version, 43);
+    assert_eq!(repaired.health().unwrap().schema_version, 44);
     drop(repaired);
 
     // A schema 42 database missing task_events fails closed instead of silently recreating the authority table.

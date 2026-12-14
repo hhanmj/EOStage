@@ -51,6 +51,7 @@ export type DesktopCommandResult =
 export type DesktopPickResult = {
   ok: boolean;
   path: string;
+  paths?: string[];
   error?: string;
   code?: string | null;
 };
@@ -472,6 +473,17 @@ export type DesktopWorkspacePrepareLocationResult =
 
 export type DesktopDemTaskOperation = "inspect" | "prepare_sarscape" | "convert";
 
+export type DesktopDemPlannedOutput = {
+  role: string;
+  path: string;
+};
+
+export type DesktopDemDeliverable = {
+  role: string;
+  path: string;
+  size_bytes: number;
+};
+
 export type DesktopDemTaskPlanRequest = {
   request_id: string;
   task_id: string;
@@ -486,10 +498,16 @@ export type DesktopDemTaskPlanRequest = {
   source_vertical_datum?: string | null;
   target_vertical_datum?: string | null;
   output_mode?: "ellipsoid" | "sarscape" | string | null;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
   created_at: string;
 };
 
-export type DesktopDemTaskPlan = DesktopDemTaskPlanRequest;
+export type DesktopDemTaskPlan = DesktopDemTaskPlanRequest & {
+  convert_to_wgs84_ellipsoid?: boolean;
+  export_sarscape?: boolean;
+  planned_outputs?: DesktopDemPlannedOutput[];
+};
 
 export type DesktopDemTaskPlanResult =
   | { ok: true; plan: DesktopDemTaskPlan }
@@ -516,6 +534,8 @@ export type DesktopStandaloneDemRequest = {
   source_vertical_datum?: string | null;
   target_vertical_datum?: string | null;
   output_mode?: string | null;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
 };
 
 export type DesktopStandaloneDemTaskRequest = {
@@ -527,6 +547,8 @@ export type DesktopStandaloneDemTaskRequest = {
   aoi_name: string;
   output_root: string;
   convert: boolean;
+  convert_to_wgs84_ellipsoid?: boolean | null;
+  export_sarscape?: boolean | null;
   concurrency: number;
   created_at: string;
 };
@@ -1714,6 +1736,7 @@ export type DesktopApplicationBridge = {
   installCustomSkillFromFolder?(folderPath: string): Promise<any>;
   getUsageStatistics?(): Promise<any>;
   gisRasterInspect?(request: any): Promise<any>;
+  gisRasterProbeSource?(request: { source: string }): Promise<any>;
   gisRasterPixelProbe?(request: { source: string; lon: number; lat: number }): Promise<any>;
   gisRasterProcess?(request: any): Promise<any>;
   gisVectorProcess?(request: any): Promise<any>;
@@ -1860,6 +1883,9 @@ export type DesktopApplicationBridge = {
     settings: DesktopSarDownloadPolicySettings,
   ): Promise<DesktopSarDownloadPolicySettings | DesktopApplicationError>;
   openExternalUrl?(url: string): Promise<DesktopOpenExternalUrlResult>;
+  readLocalFilePreview?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  openLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  revealLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   standaloneDem?(
     request: DesktopStandaloneDemRequest,
   ): Promise<DesktopNativeJsonResult>;
@@ -2092,7 +2118,11 @@ export type DesktopUnifiedBridge = {
   checkExistingDownloadedScenes?(
     items: import("../shell/api/types.ts").ExistingDownloadCheckItem[],
     targetDir?: string | null,
-  ): Promise<import("../shell/api/types.ts").ExistingDownloadMatch[]>;
+    options?: import("../shell/api/types.ts").ExistingDownloadPrecheckOptions,
+  ): Promise<
+    | import("../shell/api/types.ts").ExistingDownloadPrecheckResult
+    | import("../shell/api/types.ts").ExistingDownloadMatch[]
+  >;
   taskOverview(): Promise<TaskOverview>;
   accountSessionStatuses(): Promise<AccountSessionStatus[]>;
   testNetworkConnection(): Promise<string>;
@@ -2128,6 +2158,7 @@ export interface DesktopShellBridge {
   };
   readonly dialog: {
     pickOpenFile(title?: string, filters?: string[]): Promise<DesktopPickResult>;
+    pickOpenFiles(title?: string, filters?: string[]): Promise<DesktopPickResult>;
     pickDirectory(title?: string): Promise<DesktopPickResult>;
   };
 }
@@ -2305,6 +2336,13 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       pickOpenFile: async () => ({
         ok: false,
         path: "",
+        error: "Desktop shell bridge is unavailable",
+        code: "GUI003",
+      }),
+      pickOpenFiles: async () => ({
+        ok: false,
+        path: "",
+        paths: [],
         error: "Desktop shell bridge is unavailable",
         code: "GUI003",
       }),

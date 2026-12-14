@@ -41,9 +41,10 @@ interface MenuPanelProps<A> {
   /** ArrowLeft：只关闭当前子菜单 */
   onBack?: () => void;
   panelRef?: React.RefObject<HTMLDivElement | null>;
+  className?: string;
 }
 
-function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack, panelRef }: MenuPanelProps<A>) {
+function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack, panelRef, className }: MenuPanelProps<A>) {
   const localRef = useRef<HTMLDivElement | null>(null);
   const ref = panelRef ?? localRef;
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: anchor.left, top: anchor.bottom + MENU_GAP });
@@ -108,7 +109,10 @@ function MenuPanel<A>({ items, anchor, mode, label, onSelect, onDismiss, onBack,
         aria-label={label}
         onKeyDown={handleKeyDown}
         style={{ left: pos.left, top: pos.top }}
-        className="fixed z-[1200] min-w-[176px] max-w-[280px] rounded-card bg-sp-surface p-1.5 shadow-overlay border border-sp-line dark:bg-sp-card"
+        className={cn(
+          "fixed z-[1200] min-w-[176px] max-w-[280px] rounded-card bg-sp-surface p-1.5 shadow-overlay border border-sp-line dark:bg-sp-card",
+          className,
+        )}
       >
         {items.map((item) => {
           const hasSub = Boolean(item.items && item.items.length > 0);
@@ -183,6 +187,7 @@ export interface SessionActionMenuProps<A> {
   /** 父行在悬停/聚焦时才显示按钮；菜单打开时保持可见 */
   revealClassName?: string;
   className?: string;
+  menuClassName?: string;
   onOpenChange?: (open: boolean) => void;
 }
 
@@ -194,6 +199,7 @@ export function SessionActionMenu<A>({
   disabled = false,
   revealClassName = "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100",
   className,
+  menuClassName,
   onOpenChange,
 }: SessionActionMenuProps<A>) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -280,6 +286,7 @@ export function SessionActionMenu<A>({
               mode="below"
               label={label}
               panelRef={panelRef}
+              className={menuClassName}
               onSelect={(action) => {
                 close(true);
                 onSelect(action);

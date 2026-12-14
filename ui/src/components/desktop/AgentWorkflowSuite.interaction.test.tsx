@@ -390,8 +390,6 @@ test("5. VectorFeaturePickerModal 与 DownloadTaskRow QGIS 目录清单导出验
   );
 
   fireEvent.click(rowView.getByRole("button", { name: "展开分景进度" }));
-  fireEvent.click(rowView.getByTestId("export-qgis-catalog-btn"));
-  assert.ok(
-    rowView.getByText("已导出 catalog.geojson（可直接拖入 QGIS）与 README_数据说明.md")
-  );
+  assert.equal(rowView.queryByTestId("download-catalog-bundle-bar"), null);
+  assert.equal(rowView.queryByTestId("export-qgis-catalog-btn"), null);
 });

@@ -191,6 +191,7 @@ export const settings: Messages["settings"] = {
     developmentFixture: "Development demo data", statusUnavailable: "Account status unavailable",
     gacosTitle: "GACOS atmospheric correction", tiandituTitle: "Tianditu", notificationEmail: "Notification email",
     gacosNotificationEmail: "GACOS notification email",
+    companionSaveNoAutoDownloadNotice: "Note: Saving credentials will not start the download automatically. After configuring all required accounts, return and re-select your companion download.",
   },
   channels: {
     delete: "Delete channel", deleteWarning: "This permanently removes the channel configuration and saved key.",
@@ -454,8 +455,8 @@ export const settings: Messages["settings"] = {
     },
     manualTitle: "Manual HTTP proxy settings", host: "Hostname / IP address", hostPlaceholder: "e.g. 127.0.0.1",
     port: "Explicit port", portPlaceholder: "e.g. 7890", saving: "Saving…", save: "Save network settings",
-    autoSaveHint: "Switching modes or completing manual proxy fields saves and applies automatically",
-    autoSaved: "Network policy saved and applied",
+    autoSaveHint: "Mode changes and completed manual proxy fields save automatically. Saved changes apply to new requests; active tasks adopt them at the next safe boundary, and established connections keep their route.",
+    autoSaved: "Network policy saved; new requests use it and active tasks adopt it at a safe boundary",
     overridesTitle: "Provider network overrides", overridesBadge: "Not persisted by backend",
     overridesDescription: "Provider-specific network routes are not yet persisted by the backend. All external data requests currently follow the global proxy policy above.",
     probeTitle: "Connectivity probes", probeDescription: "Probe each data-center entry point by provider using the current proxy policy.",

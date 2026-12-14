@@ -16,9 +16,13 @@ import {
   AlertTriangle,
   ExternalLink,
   Square,
+  CalendarDays,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Checkbox } from "@/components/ui/checkbox";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { useI18n } from "@/i18n";
+import { StableButtonLabel } from "@/components/ui/button";
 import { TIANDITU_TOKEN_CONSOLE_URL } from "@/lib/mapRuntimeCredentials";
 import {
   detectMissingComponentsFromError,
@@ -41,6 +45,7 @@ import {
   getDataSourceFilterSpec,
 } from "@/lib/dataSourceFilterContract";
 import { openExternalUrl, type AoiPreviewOk, type Bbox } from "@/lib/bridge";
+import type { GacosSentinel1ImportInfo } from "./GacosBatchPreviewPanel";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
 import {
   initialGroupState,
@@ -100,18 +105,18 @@ import {
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
 import {
-  previewAoiFileBytes,
   setWorkingAoiGeojsonFeatures,
   pickDirectory,
   pickOpenFile,
+  pickOpenFiles,
+  isTauriDesktopHost,
   planDemDownloadBbox,
   planLocalDemConversion,
   queryOpenGeodata,
 } from "@/lib/bridge";
 import { explainActionError } from "@/shell/api/errorExplanations";
-import { bboxArrayToBbox, readFileAsBase64 } from "@/shell/api/vectorAoiImport";
-import { importVectorFromHtml5Files } from "@/lib/vectorDropImport";
-import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
+import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
 import {
   sarFilterProfile,
   resolveEffectiveNumericBounds,
@@ -155,7 +160,11 @@ export interface WorkbenchDemPlanSummary {
   tileCount: number;
   sourceDatum: string;
   targetDatum: string;
+  convertToWgs84Ellipsoid?: boolean;
+  exportSarscape?: boolean;
+  plannedOutputs?: Array<{ role: string; path: string }>;
   rawDemPath: string;
+  ellipsoidDemPath?: string;
   sarscapeDemPath: string;
   outputDir: string;
 }
@@ -746,6 +755,8 @@ export interface ManualConditionsPanelProps {
   onDemSourceChange?: (source: string) => void;
   autoConvertEllipsoid?: boolean;
   onToggleAutoConvertEllipsoid?: () => void;
+  exportSarscape?: boolean;
+  onToggleExportSarscape?: () => void;
   orbitSourceType?: "current" | "local";
   onOrbitSourceTypeChange?: (type: "current" | "local") => void;
   tiandituToken?: string;
@@ -775,6 +786,8 @@ export interface ManualConditionsPanelProps {
   onWaybackTimelineChange?: (context: WaybackTimelineContext | null) => void;
   waybackPreviewActive?: boolean;
   onWaybackPreviewActiveChange?: (active: boolean) => void;
+  gacosSentinel1ImportInfo?: GacosSentinel1ImportInfo | null;
+  onImportGacosFromSentinel1?: () => void;
 }
 
 function GeeDatasetSelectorSection({
@@ -933,9 +946,11 @@ export function ManualConditionsPanel({
   cancellingSearch = false,
   activeSourceView,
   demSource = "COP30",
-  onDemSourceChange,
+  onDemSourceChange: _onDemSourceChange,
   autoConvertEllipsoid = true,
   onToggleAutoConvertEllipsoid,
+  exportSarscape = true,
+  onToggleExportSarscape,
   orbitSourceType = "current",
   onOrbitSourceTypeChange,
   tiandituToken = "",
@@ -959,6 +974,8 @@ export function ManualConditionsPanel({
   onWaybackTimelineChange,
   waybackPreviewActive,
   onWaybackPreviewActiveChange,
+  gacosSentinel1ImportInfo,
+  onImportGacosFromSentinel1,
 }: ManualConditionsPanelProps) {
   const { t, locale } = useI18n();
   const [localCollapsed, setLocalCollapsed] = useState<boolean>(false);
@@ -1029,6 +1046,7 @@ export function ManualConditionsPanel({
   const [vectorError, setVectorError] = useState<string | null>(null);
   const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vectorInputRevision, setVectorInputRevision] = useState(0);
   const [toolOptions, setToolOptions] = useState<WorkbenchToolOptionsSnapshot>(() =>
     getWorkbenchToolOptions()
   );
@@ -1258,8 +1276,58 @@ export function ManualConditionsPanel({
     return lonSpan * latSpan;
   }, [workingAoi]);
 
-  const handlePreviewDemPlan = async () => {
-    if (!workingAoi || toolPreviewBusy) return;
+  const buildProjectedDemOutputs = (
+    rawDemPath: string,
+    outputDir: string,
+    dataset: string,
+    convertWgs84: boolean,
+    sarscape: boolean,
+  ): Array<{ role: string; path: string }> => {
+    const stem = rawDemPath
+      ? rawDemPath.replace(/\.[^./\\]+$/, "")
+      : `${outputDir ? `${outputDir.replace(/[/\\]+$/, "")}/` : ""}${dataset.toLowerCase()}`;
+    const rawPath = rawDemPath || `${stem}.tif`;
+    const outputs: Array<{ role: string; path: string }> = [{ role: "raw_dem", path: rawPath }];
+    if (convertWgs84) {
+      outputs.push({ role: "ellipsoid_dem", path: `${stem}_ellipsoid.tif` });
+    }
+    if (sarscape) {
+      outputs.push(
+        { role: "sarscape_dem", path: `${stem}_dem` },
+        { role: "sarscape_hdr", path: `${stem}_dem.hdr` },
+        { role: "sarscape_sml", path: `${stem}_dem.sml` },
+      );
+    }
+    return outputs;
+  };
+
+  const demPlanRequestGenRef = useRef(0);
+  const latestDemPreviewParamsRef = useRef({
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  });
+  latestDemPreviewParamsRef.current = {
+    demSource,
+    autoConvertEllipsoid,
+    exportSarscape,
+  };
+
+  const expectedSourceDatumForDem = (source: string): string => {
+    if (source.startsWith("COP") || source === "FABDEM") return "EGM2008";
+    if (source === "NISAR_DEM" || source.endsWith("_ELLIPSOIDAL")) return "WGS84_ELLIPSOID";
+    return "EGM96";
+  };
+
+  const handlePreviewDemPlan = async (overrides?: {
+    convertToWgs84Ellipsoid?: boolean;
+    exportSarscape?: boolean;
+  }) => {
+    if (!workingAoi) return;
+    const reqGen = ++demPlanRequestGenRef.current;
+    const reqDataset = demSource;
+    const nextWgs84 = overrides?.convertToWgs84Ellipsoid ?? autoConvertEllipsoid;
+    const nextSarscape = overrides?.exportSarscape ?? exportSarscape;
     setToolPreviewBusy(true);
     try {
       const targetOut = toolOptions.demOutputDir.trim();
@@ -1269,28 +1337,116 @@ export function ManualConditionsPanel({
         workingAoi.south,
         workingAoi.north,
         targetOut,
-        demSource
+        reqDataset,
+        "auto",
+        {
+          convertToWgs84Ellipsoid: nextWgs84,
+          exportSarscape: nextSarscape,
+        },
       );
+      if (
+        reqGen !== demPlanRequestGenRef.current ||
+        reqDataset !== latestDemPreviewParamsRef.current.demSource ||
+        nextWgs84 !== latestDemPreviewParamsRef.current.autoConvertEllipsoid ||
+        nextSarscape !== latestDemPreviewParamsRef.current.exportSarscape
+      ) {
+        return;
+      }
       if (plan && plan.ok) {
         const p = (plan.plan || {}) as Record<string, unknown>;
+        const resolvedSourceDatum = String(
+          p.source_vertical_datum || expectedSourceDatumForDem(reqDataset),
+        );
+        const resolvedTargetDatum =
+          typeof p.target_vertical_datum === "string" && p.target_vertical_datum.trim()
+            ? p.target_vertical_datum
+            : nextWgs84
+              ? "WGS84_ELLIPSOID"
+              : resolvedSourceDatum;
+        const resolvedRawPath = String(p.raw_dem_path || "");
+        const resolvedEllipsoidPath = nextWgs84 ? String(p.ellipsoid_dem_path || "") : "";
+        const resolvedSarscapePath = nextSarscape ? String(p.sarscape_ready_dem_path || "") : "";
+        const resolvedOutputs = Array.isArray(p.planned_outputs)
+          ? (p.planned_outputs as Array<{ role: string; path: string }>)
+          : buildProjectedDemOutputs(
+              resolvedRawPath,
+              targetOut,
+              String(p.dataset || reqDataset),
+              nextWgs84,
+              nextSarscape,
+            );
         updateWorkbenchToolOptions({
           lastDemPlanSummary: {
             ok: true,
-            dataset: String(p.dataset || demSource),
+            dataset: String(p.dataset || reqDataset),
             tileCount: typeof p.tile_count === "number" ? p.tile_count : estimatedDemTileCount,
-            sourceDatum: String(p.source_vertical_datum || (demSource.startsWith("COP") ? "EGM2008" : "EGM96")),
-            targetDatum: autoConvertEllipsoid ? "WGS84_ELLIPSOID" : String(p.source_vertical_datum || "EGM2008"),
-            rawDemPath: String(p.raw_dem_path || ""),
-            sarscapeDemPath: autoConvertEllipsoid ? String(p.sarscape_ready_dem_path || "") : "",
+            sourceDatum: resolvedSourceDatum,
+            targetDatum: resolvedTargetDatum,
+            convertToWgs84Ellipsoid: nextWgs84,
+            exportSarscape: nextSarscape,
+            plannedOutputs: resolvedOutputs,
+            rawDemPath: resolvedRawPath,
+            ellipsoidDemPath: resolvedEllipsoidPath,
+            sarscapeDemPath: resolvedSarscapePath,
             outputDir: targetOut,
           },
         });
       }
     } catch {
     } finally {
-      setToolPreviewBusy(false);
+      if (reqGen === demPlanRequestGenRef.current) {
+        setToolPreviewBusy(false);
+      }
     }
   };
+
+  useEffect(() => {
+    const summary = toolOptions.lastDemPlanSummary;
+    if (!summary || !summary.ok) return;
+    if (
+      summary.convertToWgs84Ellipsoid === autoConvertEllipsoid &&
+      summary.exportSarscape === exportSarscape &&
+      summary.dataset === demSource
+    ) {
+      return;
+    }
+    const datasetChanged = summary.dataset !== demSource;
+    const nextSourceDatum = datasetChanged
+      ? expectedSourceDatumForDem(demSource)
+      : summary.sourceDatum;
+    const nextRawPath = datasetChanged ? "" : summary.rawDemPath;
+    const nextTargetDatum = autoConvertEllipsoid ? "WGS84_ELLIPSOID" : nextSourceDatum;
+    const nextOutputs = buildProjectedDemOutputs(
+      nextRawPath,
+      summary.outputDir,
+      demSource,
+      autoConvertEllipsoid,
+      exportSarscape,
+    );
+    const rawEntry = nextOutputs.find((o) => o.role === "raw_dem");
+    const ellipsoidEntry = nextOutputs.find((o) => o.role === "ellipsoid_dem");
+    const sarscapeEntry = nextOutputs.find((o) => o.role === "sarscape_dem");
+    updateWorkbenchToolOptions({
+      lastDemPlanSummary: {
+        ...summary,
+        dataset: demSource,
+        sourceDatum: nextSourceDatum,
+        targetDatum: nextTargetDatum,
+        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        exportSarscape,
+        plannedOutputs: nextOutputs,
+        rawDemPath: rawEntry?.path ?? nextRawPath,
+        ellipsoidDemPath: ellipsoidEntry?.path ?? "",
+        sarscapeDemPath: sarscapeEntry?.path ?? "",
+      },
+    });
+    if (workingAoi && scientificMode === "dem") {
+      void handlePreviewDemPlan({
+        convertToWgs84Ellipsoid: autoConvertEllipsoid,
+        exportSarscape,
+      });
+    }
+  }, [autoConvertEllipsoid, exportSarscape, demSource]);
 
   const handlePreviewLocalDemConversion = async () => {
     const trimmed = (localDemPath || "").trim();
@@ -1444,9 +1600,28 @@ export function ManualConditionsPanel({
     locale,
   ]);
 
+  const [blurredFields, setBlurredFields] = useState<{
+    relativeOrbit: boolean;
+    path: boolean;
+    frame: boolean;
+  }>({ relativeOrbit: false, path: false, frame: false });
+
+  useEffect(() => {
+    setBlurredFields({ relativeOrbit: false, path: false, frame: false });
+  }, [activeResourceId]);
+
   const relativeOrbitError = validationErrors.find((e) => e.field === "relativeOrbit")?.message;
   const pathError = validationErrors.find((e) => e.field === "path")?.message;
   const frameError = validationErrors.find((e) => e.field === "frame")?.message;
+  const visibleRelativeOrbitError = blurredFields.relativeOrbit ? relativeOrbitError : undefined;
+  const visiblePathError = blurredFields.path ? pathError : undefined;
+  const visibleFrameError = blurredFields.frame ? frameError : undefined;
+
+  const revealAllValidationErrors = useCallback(() => {
+    if (validationErrors.length > 0) {
+      setBlurredFields({ relativeOrbit: true, path: true, frame: true });
+    }
+  }, [validationErrors.length]);
 
   const handleToggle = (group: ManualConditionsGroup) => {
     setGroupState((prev) => toggleGroup(prev, group));
@@ -1590,7 +1765,7 @@ export function ManualConditionsPanel({
         displayName
       );
       if (!result.ok) {
-        setVectorError(explainActionError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"), t("mapWorkbench.conditions.vectorImportFailed")));
+        setVectorError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"));
         return;
       }
       const bbox = bboxArrayToBbox(result.bbox);
@@ -1605,32 +1780,32 @@ export function ManualConditionsPanel({
         result.display_name || displayName
       );
     } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
     } finally {
       setVectorBusy(false);
     }
   };
 
-  const processVectorFile = async (file: File) => {
-    if (!isAcceptedVectorFileName(file.name)) {
+  const processVectorFiles = async (files: readonly File[]) => {
+    if (!files.some((file) => isAcceptedVectorFileName(file.name))) {
       setVectorError(t("mapWorkbench.conditions.unsupportedVector"));
       return;
     }
     setVectorBusy(true);
     setVectorError(null);
     try {
-      const base64Data = await readFileAsBase64(file);
-      const preview = await previewAoiFileBytes(file.name, base64Data);
-      if (!preview.ok) {
-        setVectorError(explainActionError(preview.error || t("mapWorkbench.conditions.vectorPreviewFailed"), t("mapWorkbench.conditions.vectorImportFailed")));
+      const parsed = await previewVectorFromHtml5Files(files);
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
         if (onRequireRuntimeComponents) {
-          const missing = detectMissingComponentsFromError(preview);
+          const missing = detectMissingComponentsFromError(parsed);
           if (missing.length > 0) {
-            onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+            onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFiles(files));
           }
         }
         return;
       }
+      const preview = parsed.preview;
       if (!preview.geojson) {
         setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
         return;
@@ -1644,14 +1819,14 @@ export function ManualConditionsPanel({
             (f) => f.id || (f.properties?.id as string) || String(f.index ?? 0)
           )
         : [];
-      const displayName = vectorAoiDisplayName(file.name) || t("mapWorkbench.conditions.vectorSelectionName");
+      const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
       await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName);
     } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       if (onRequireRuntimeComponents) {
         const missing = detectMissingComponentsFromError(err);
         if (missing.length > 0) {
-          onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+          onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFiles(files));
         }
       }
     } finally {
@@ -1660,10 +1835,69 @@ export function ManualConditionsPanel({
   };
 
   const handleVectorFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files ?? []);
     e.target.value = "";
-    await processVectorFile(file);
+    // Remount after every selection so a failed import or picker cancellation
+    // cannot leave the WebView's native chooser tied to a stale input control.
+    setVectorInputRevision((revision) => revision + 1);
+    if (files.length > 0) await processVectorFiles(files);
+  };
+
+  const importDroppedPaths = async (paths: readonly string[]) => {
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const parsed = await previewVectorFromNativePaths(paths);
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
+        return;
+      }
+      if ((parsed.preview.features?.length ?? 0) > 1) {
+        setPendingVectorPreview(parsed.preview);
+        return;
+      }
+      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: true });
+      if (!imported.ok) {
+        setVectorError(imported.error);
+        return;
+      }
+      setPendingVectorPreview(null);
+      onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
+    } catch (err) {
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+    } finally {
+      setVectorBusy(false);
+    }
+  };
+
+  // Native window drops must work even when the map pane is hidden. Map-level
+  // targets keep higher priority so dropping on the map follows its own flow.
+  useNativeVectorDropTarget({
+    enabled: true,
+    priority: 5,
+    onHoverChange: () => {},
+    onPathsDropped: (paths) => { void importDroppedPaths(paths); },
+  });
+
+  const handleVectorImportClick = async () => {
+    if (!isTauriDesktopHost()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const picked = await pickOpenFiles(t("mapWorkbench.conditions.importVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
+      if (!picked.ok) {
+        setVectorError(vectorImportErrorMessage(picked, t("mapWorkbench.conditions.vectorImportFailed")));
+        return;
+      }
+      if (picked.paths && picked.paths.length > 0) await importDroppedPaths(picked.paths);
+    } catch (err) {
+      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+    } finally {
+      setVectorBusy(false);
+    }
   };
 
   const handleAoiDrop = async (e: React.DragEvent<HTMLDivElement>) => {
@@ -1671,45 +1905,7 @@ export function ManualConditionsPanel({
     e.stopPropagation();
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    if (files.length === 1 && !/\.shp$/i.test(files[0].name)) {
-      await processVectorFile(files[0]);
-      return;
-    }
-    const droppedFiles = Array.from(files);
-    const runDropImport = async (fileList: readonly File[]) => {
-      setVectorBusy(true);
-      setVectorError(null);
-      try {
-        const imported = await importVectorFromHtml5Files(fileList, { persistWorkingAoi: true });
-        if (!imported.ok) {
-          setVectorError(imported.error);
-          if (onRequireRuntimeComponents) {
-            const missing = detectMissingComponentsFromError(imported);
-            if (missing.length > 0) {
-              onRequireRuntimeComponents(missing, "vector_reproject", () =>
-                runDropImport(droppedFiles),
-              );
-            }
-          }
-          return;
-        }
-        setPendingVectorPreview(null);
-        onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
-      } catch (err) {
-        setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
-        if (onRequireRuntimeComponents) {
-          const missing = detectMissingComponentsFromError(err);
-          if (missing.length > 0) {
-            onRequireRuntimeComponents(missing, "vector_reproject", () =>
-              runDropImport(droppedFiles),
-            );
-          }
-        }
-      } finally {
-        setVectorBusy(false);
-      }
-    };
-    await runDropImport(droppedFiles);
+    await processVectorFiles(Array.from(files));
   };
 
   const handleSelectOrbitSubMode = (mode: "current" | "local") => {
@@ -1780,6 +1976,17 @@ export function ManualConditionsPanel({
           return true;
         }
       }
+      if (activeResourceId === "atmospheric.gacos.ztd.v1") {
+        if (
+          !workingAoi ||
+          gacosAudit.spanStatus === "too_large" ||
+          gacosAudit.spanStatus === "too_small" ||
+          gacosAudit.validDates.length === 0 ||
+          gacosAudit.invalidTokens.length > 0
+        ) {
+          return true;
+        }
+      }
       return validationErrors.length > 0;
     }
     if (scientificMode === "dem") return !workingAoi;
@@ -1792,6 +1999,7 @@ export function ManualConditionsPanel({
     activeResourceId,
     validationErrors.length,
     workingAoi,
+    gacosAudit,
     selectedXyzZooms.length,
     xyzEstimate,
     isWaybackSource,
@@ -1917,7 +2125,7 @@ export function ManualConditionsPanel({
             type="button"
             disabled={vectorBusy}
             aria-busy={vectorBusy}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => { void handleVectorImportClick(); }}
             aria-label={t("mapWorkbench.conditions.importVector")}
             title={t("mapWorkbench.conditions.importVector")}
             className="h-9 w-[30px] shrink-0 rounded-[8px] border border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:opacity-50 inline-flex items-center justify-center transition-colors cursor-pointer"
@@ -1925,9 +2133,11 @@ export function ManualConditionsPanel({
             {showVectorSpinner ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
           </button>
           <input
+            key={vectorInputRevision}
             ref={fileInputRef}
             type="file"
-            accept={AGENT_VECTOR_EXTENSIONS.join(",")}
+            accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
+            multiple
             onChange={handleVectorFileSelect}
             className="hidden"
           />
@@ -2075,7 +2285,7 @@ export function ManualConditionsPanel({
       <div
         ref={conditionsScrollRef}
         data-conditions-scroll="true"
-        className="flex-1 overflow-y-auto px-2.5 pt-2 pb-6 flex flex-col gap-2 min-h-0"
+        className="flex-1 overflow-y-auto sp-scroll-gutter px-2.5 pt-2 pb-6 flex flex-col gap-2 min-h-0"
       >
         {/* ================= 模式 1: 影像检索 (SAR / 光学) ================= */}
         {scientificMode === "sar" && (
@@ -3045,11 +3255,10 @@ export function ManualConditionsPanel({
                             {toolOptions.xyzTileExportFormat !== "mbtiles" &&
                               toolOptions.xyzTileExportFormat !== "pmtiles" && (
                               <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   checked={toolOptions.xyzTileStitchMosaic}
                                   onChange={(e) => updateWorkbenchToolOptions({ xyzTileStitchMosaic: e.target.checked })}
-                                  className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                  className="mt-0.5"
                                 />
                                 <div className="flex flex-col gap-0.5">
                                   <span className="text-xs font-medium text-sp-text">{L.xyz.stitchToggleTitle}</span>
@@ -3061,12 +3270,11 @@ export function ManualConditionsPanel({
                             )}
 
                             <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                              <input
-                                type="checkbox"
+                              <Checkbox
                                 data-testid="xyz-clip-to-aoi-checkbox"
                                 checked={toolOptions.xyzTileClipToAoi}
                                 onChange={(e) => updateWorkbenchToolOptions({ xyzTileClipToAoi: e.target.checked })}
-                                className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                className="mt-0.5"
                               />
                               <div className="flex flex-col gap-0.5">
                                 <span className="text-xs font-medium text-sp-text">{L.xyz.clipToAoiTitle}</span>
@@ -3100,12 +3308,11 @@ export function ManualConditionsPanel({
                               {(toolOptions.xyzTileExportFormat === "pmtiles" ||
                               toolOptions.xyzTileExportFormat === "mbtiles") && (
                               <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   data-testid="xyz-resume-checkbox"
                                   checked={toolOptions.xyzTileResume}
                                   onChange={(e) => updateWorkbenchToolOptions({ xyzTileResume: e.target.checked })}
-                                  className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                  className="mt-0.5"
                                 />
                                 <div className="flex flex-col gap-0.5">
                                   <span className="text-xs font-medium text-sp-text">{L.xyz.resumeTitle}</span>
@@ -3550,6 +3757,36 @@ export function ManualConditionsPanel({
                               {G.batchCapBadge}
                             </span>
                           </div>
+                          {gacosSentinel1ImportInfo &&
+                            gacosSentinel1ImportInfo.dateCount > 0 &&
+                            onImportGacosFromSentinel1 && (
+                              <button
+                                type="button"
+                                data-testid="gacos-import-s1-dates-btn"
+                                disabled={Boolean(gacosSentinel1ImportInfo.importing)}
+                                aria-busy={Boolean(gacosSentinel1ImportInfo.importing)}
+                                onClick={onImportGacosFromSentinel1}
+                                className="w-full h-7 px-2.5 rounded-sp-sm border border-sp-accent/40 bg-sp-accent/10 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 disabled:opacity-60 disabled:cursor-wait inline-flex items-center justify-between gap-1.5 cursor-pointer"
+                              >
+                                <span className="inline-flex items-center gap-1.5 truncate">
+                                  {gacosSentinel1ImportInfo.importing ? (
+                                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                                  ) : (
+                                    <CalendarDays className="w-3.5 h-3.5 shrink-0" />
+                                  )}
+                                  <span className="truncate">
+                                    {G.importFromResultsBtn
+                                      .replace("{source}", gacosSentinel1ImportInfo.sourceLabel)
+                                      .replace("{count}", String(gacosSentinel1ImportInfo.dateCount))}
+                                  </span>
+                                </span>
+                                {gacosSentinel1ImportInfo.usedCheckedOnly && (
+                                  <span className="text-xs opacity-80 shrink-0 whitespace-nowrap">
+                                    {G.importFromResultsCheckedHint}
+                                  </span>
+                                )}
+                              </button>
+                            )}
                           <div className="flex items-center gap-1.5">
                             <input
                               type="date"
@@ -4355,8 +4592,8 @@ export function ManualConditionsPanel({
                               }
                               options={[
                                 { value: "ALL", label: T.bhoonidhiAll },
-                                { value: "ASCENDING", label: "Ascending" },
-                                { value: "DESCENDING", label: "Descending" },
+                                { value: "ASCENDING", label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending" },
+                                { value: "DESCENDING", label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending" },
                               ]}
                               aria-label={T.bhoonidhiOrbitLabel}
                             />
@@ -4520,8 +4757,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.operaRtcAll, val: "all" },
-                                  { label: "Ascending", val: "ascending" },
-                                  { label: "Descending", val: "descending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -4576,8 +4813,8 @@ export function ManualConditionsPanel({
                               <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                                 {[
                                   { label: T.mpcS1RtcAll, val: "all" },
-                                  { label: "Ascending", val: "ascending" },
-                                  { label: "Descending", val: "descending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                                  { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                                 ].map((item) => (
                                   <button
                                     key={item.val}
@@ -5034,8 +5271,8 @@ export function ManualConditionsPanel({
                       <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                         {[
                           { label: t("mapWorkbench.conditions.all"), val: "all" },
-                          { label: "Ascending", val: "ascending" },
-                          { label: "Descending", val: "descending" },
+                          { label: locale === "ja" ? t("mapWorkbench.row.ascending") : "Ascending", val: "ascending" },
+                          { label: locale === "ja" ? t("mapWorkbench.row.descending") : "Descending", val: "descending" },
                         ].map((item) => (
                           <button
                             key={item.val}
@@ -5072,17 +5309,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={relativeOrbit ?? ""}
-                            aria-invalid={Boolean(relativeOrbitError)}
-                            onChange={(e) => onRelativeOrbitChange(e.target.value)}
+                            aria-invalid={Boolean(visibleRelativeOrbitError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  relativeOrbit: nextVal,
+                                  relativeOrbitProfile: effectiveRelativeOrbitProfile,
+                                }).some((err) => err.field === "relativeOrbit")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, relativeOrbit: false }));
+                              }
+                              onRelativeOrbitChange(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, relativeOrbit: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              relativeOrbitError
+                              visibleRelativeOrbitError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {relativeOrbitError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{relativeOrbitError}</span>
+                          {visibleRelativeOrbitError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visibleRelativeOrbitError}</span>
                           )}
                         </div>
                       ) : profile?.path ? (
@@ -5099,17 +5358,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={path ?? ""}
-                            aria-invalid={Boolean(pathError)}
-                            onChange={(e) => onPathChange?.(e.target.value)}
+                            aria-invalid={Boolean(visiblePathError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  path: nextVal,
+                                  pathProfile: effectivePathProfile,
+                                }).some((err) => err.field === "path")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, path: false }));
+                              }
+                              onPathChange?.(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, path: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              pathError
+                              visiblePathError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {pathError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{pathError}</span>
+                          {visiblePathError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visiblePathError}</span>
                           )}
                         </div>
                       ) : <div />}
@@ -5128,17 +5409,39 @@ export function ManualConditionsPanel({
                             type="text"
                             placeholder={profile.frame.exactWidth ? t("mapWorkbench.conditions.optionalDigits", { width: profile.frame.exactWidth }) : t("mapWorkbench.conditions.optionalUnrestricted")}
                             value={frame ?? ""}
-                            aria-invalid={Boolean(frameError)}
-                            onChange={(e) => onFrameChange(e.target.value)}
+                            aria-invalid={Boolean(visibleFrameError)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (
+                                !nextVal.trim() ||
+                                !validateConditions({
+                                  frame: nextVal,
+                                  frameProfile: effectiveFrameProfile,
+                                }).some((err) => err.field === "frame")
+                              ) {
+                                setBlurredFields((prev) => ({ ...prev, frame: false }));
+                              }
+                              onFrameChange(nextVal);
+                            }}
+                            onBlur={(e) => {
+                              if (e.target.value.trim()) {
+                                setBlurredFields((prev) => ({ ...prev, frame: true }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                revealAllValidationErrors();
+                              }
+                            }}
                             className={cn(
                               "h-7 w-full rounded-sp-sm border bg-sp-surface px-2 text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1",
-                              frameError
+                              visibleFrameError
                                 ? "border-sp-danger-text focus:ring-sp-danger-text"
                                 : "border-sp-line focus:ring-sp-accent"
                             )}
                           />
-                          {frameError && (
-                            <span className="text-xs text-sp-danger-text leading-snug">{frameError}</span>
+                          {visibleFrameError && (
+                            <span className="text-xs text-sp-danger-text leading-snug">{visibleFrameError}</span>
                           )}
                         </div>
                       ) : <div />}
@@ -5419,17 +5722,7 @@ export function ManualConditionsPanel({
                 </div>
                 <div className="p-3 pt-0 flex flex-col gap-3">
                   <div className="flex flex-col gap-1">
-                    <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.demSource")}</span>
-                    <SpSelect
-                      value={demSource}
-                      onChange={(val) => onDemSourceChange?.(val)}
-                      options={DEM_DATASET_OPTIONS.filter((opt) => opt.enabled).map((opt) => ({
-                        value: opt.value,
-                        label: opt.label,
-                      }))}
-                      aria-label={t("mapWorkbench.conditions.demSource")}
-                    />
-                    <div className="mt-1 grid grid-cols-2 gap-1.5 rounded-sp-sm bg-sp-surface-muted p-2 text-xs text-sp-text-secondary">
+                    <div className="grid grid-cols-2 gap-1.5 rounded-sp-sm bg-sp-surface-muted p-2 text-xs text-sp-text-secondary">
                       <div>
                         <span className="text-sp-text-muted">{D.sourceDatumLabel}</span>
                         <span className="font-medium text-sp-text">{spec.datum}</span>
@@ -5537,18 +5830,32 @@ export function ManualConditionsPanel({
                     })()}
                   </div>
 
-                  <div className="flex flex-col gap-1">
-                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2">
-                      <input
-                        type="checkbox"
+                  <div className="flex flex-col gap-1.5">
+                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
+                      <Checkbox
+                        data-testid="dem-toggle-wgs84-ellipsoid"
                         checked={autoConvertEllipsoid}
                         onChange={() => onToggleAutoConvertEllipsoid?.()}
-                        className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                        className="mt-0.5 shrink-0"
                       />
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.autoWgs84")}</span>
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.convertToWgs84Ellipsoid")}</span>
                         <span className="text-xs text-sp-text-muted leading-snug">
-                          {D.autoConvertHint.replace("{geoid}", spec.geoid)}
+                          {t("mapWorkbench.conditions.convertToWgs84EllipsoidHint", { geoid: spec.geoid })}
+                        </span>
+                      </div>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2 hover:bg-sp-hover transition-colors">
+                      <Checkbox
+                        data-testid="dem-toggle-export-sarscape"
+                        checked={exportSarscape}
+                        onChange={() => onToggleExportSarscape?.()}
+                        className="mt-0.5 shrink-0"
+                      />
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="text-xs font-medium text-sp-text">{t("mapWorkbench.conditions.exportSarscape")}</span>
+                        <span className="text-xs text-sp-text-muted leading-snug">
+                          {t("mapWorkbench.conditions.exportSarscapeHint")}
                         </span>
                       </div>
                     </label>
@@ -5577,23 +5884,62 @@ export function ManualConditionsPanel({
                         {D.boundsPrefix}{workingAoi.west.toFixed(3)}°E ~ {workingAoi.east.toFixed(3)}°E, {workingAoi.south.toFixed(3)}°N ~ {workingAoi.north.toFixed(3)}°N
                       </div>
                     )}
-                    {demSummary && demSummary.ok && (
-                      <div className="border-t border-sp-line pt-1.5 flex flex-col gap-1 text-xs text-sp-text-secondary">
-                        <div>
-                          {D.datumPlanPrefix}<span className="font-medium text-sp-text">{demSummary.sourceDatum} → {demSummary.targetDatum}</span>
+                    {demSummary && demSummary.ok && (() => {
+                      const formatDatum = (datum: string) =>
+                        datum === "WGS84_ELLIPSOID" ? D.datumWgs84Ellipsoid : datum;
+                      const roleLabel = (role: string) => {
+                        switch (role) {
+                          case "raw_dem":
+                            return t("downloads.detail.demRoleRaw");
+                          case "ellipsoid_dem":
+                            return t("downloads.detail.demRoleEllipsoid");
+                          case "sarscape_dem":
+                            return t("downloads.detail.demRoleSarscapeDem");
+                          case "sarscape_hdr":
+                            return t("downloads.detail.demRoleSarscapeHdr");
+                          case "sarscape_sml":
+                            return t("downloads.detail.demRoleSarscapeSml");
+                          default:
+                            return role;
+                        }
+                      };
+                      const outputs = demSummary.plannedOutputs && demSummary.plannedOutputs.length > 0
+                        ? demSummary.plannedOutputs
+                        : buildProjectedDemOutputs(
+                            demSummary.rawDemPath,
+                            demSummary.outputDir,
+                            demSummary.dataset,
+                            demSummary.convertToWgs84Ellipsoid ?? autoConvertEllipsoid,
+                            demSummary.exportSarscape ?? exportSarscape,
+                          );
+                      return (
+                        <div
+                          data-testid="dem-preview-plan-summary"
+                          className="border-t border-sp-line pt-1.5 flex flex-col gap-1 text-xs text-sp-text-secondary"
+                        >
+                          <div>
+                            {D.datumPlanPrefix}
+                            <span className="font-medium text-sp-text">
+                              {formatDatum(demSummary.sourceDatum)} → {formatDatum(demSummary.targetDatum)}
+                            </span>
+                          </div>
+                          <div className="text-sp-text-muted">{t("mapWorkbench.conditions.plannedOutputsLabel")}</div>
+                          <div className="flex flex-col gap-0.5 pl-1">
+                            {outputs.map((item) => (
+                              <div key={`${item.role}:${item.path}`} className="flex items-center justify-between gap-2 min-w-0">
+                                <span className="text-sp-text-muted shrink-0">{roleLabel(item.role)}</span>
+                                <MiddleTruncateText
+                                  text={item.path}
+                                  suffixLength={14}
+                                  className="min-w-0 flex-1 justify-end text-right font-mono text-sp-text"
+                                  title={item.path}
+                                />
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                        {demSummary.rawDemPath && (
-                          <div className="truncate" title={demSummary.rawDemPath}>
-                            {D.mosaicArtifactPrefix}<span className="font-mono text-sp-text">{demSummary.rawDemPath}</span>
-                          </div>
-                        )}
-                        {demSummary.sarscapeDemPath && (
-                          <div className="truncate" title={demSummary.sarscapeDemPath}>
-                            SARscape：<span className="font-mono text-sp-text">{demSummary.sarscapeDemPath}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -6012,37 +6358,56 @@ export function ManualConditionsPanel({
             ) : null}
           </div>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              data-testid="btn-start-search"
-              onClick={onTriggerSearch}
-              disabled={isSearchDisabled}
-              aria-busy={searching}
-              title={
-                searching
-                  ? t("mapWorkbench.conditions.processing")
-                  : validationErrors.length > 0
-                  ? validationErrors.map((e) => e.message).join("；")
-                  : undefined
-              }
-              className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            <span
+              className="flex flex-1 min-w-0"
+              onPointerDownCapture={revealAllValidationErrors}
             >
-              {showSearchSpinner ? (
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-              ) : (
-                <Search className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>
-                {showSearchElapsed
-                  ? B.elapsedSeconds
-                      .replace("{label}", searchButtonLabel)
-                      .replace("{sec}", searchElapsedSeconds.toFixed(1))
-                  : searchButtonLabel}
-              </span>
-              {conditionsChanged && !searching && scientificMode === "sar" && (
-                <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
-              )}
-            </button>
+              <button
+                type="button"
+                data-testid="btn-start-search"
+                onClick={onTriggerSearch}
+                disabled={isSearchDisabled}
+                aria-busy={searching}
+                title={
+                  searching
+                    ? t("mapWorkbench.conditions.processing")
+                    : validationErrors.length > 0
+                    ? validationErrors.map((e) => e.message).join("；")
+                    : undefined
+                }
+                className="eo-tactile-primary flex-1 min-w-0 h-8 rounded-[10px] bg-[#18181b] text-white dark:bg-white dark:text-[#18181b] text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                {showSearchSpinner ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <Search className="h-3.5 w-3.5 shrink-0" />
+                )}
+                {showSearchElapsed ? (() => {
+                  const secToken = "__SP_SEC__";
+                  const tpl = B.elapsedSeconds
+                    .replace("{label}", searchButtonLabel)
+                    .replace("{sec}", secToken);
+                  const parts = tpl.split(secToken);
+                  return (
+                    <span className="inline-flex items-center">
+                      {parts[0]}
+                      <span
+                        data-testid="search-elapsed-sec"
+                        className="tabular-nums inline-block min-w-[4.5ch] text-left"
+                      >
+                        {searchElapsedSeconds.toFixed(1)}
+                      </span>
+                      {parts[1] ?? ""}
+                    </span>
+                  );
+                })() : (
+                  <span>{searchButtonLabel}</span>
+                )}
+                {conditionsChanged && !searching && scientificMode === "sar" && (
+                  <span className="text-xs font-normal opacity-80 before:content-['·_']">{t("mapWorkbench.conditions.changed")}</span>
+                )}
+              </button>
+            </span>
             {searching && onCancelSearch && (
               <button
                 type="button"
@@ -6052,7 +6417,11 @@ export function ManualConditionsPanel({
                 className="h-8 shrink-0 rounded-[10px] border border-sp-danger-text/30 bg-sp-danger-bg px-2.5 text-xs font-semibold text-sp-danger-text hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Square className="h-3 w-3 shrink-0 fill-current" />
-                <span>{cancellingSearch ? B.cancelling : B.abort}</span>
+                <StableButtonLabel
+                  active={cancellingSearch}
+                  activeLabel={B.cancelling}
+                  idleLabel={B.abort}
+                />
               </button>
             )}
           </div>
@@ -6066,7 +6435,11 @@ export function ManualConditionsPanel({
         open={Boolean(pendingVectorPreview)}
         preview={pendingVectorPreview}
         busy={vectorBusy}
-        onCancel={() => setPendingVectorPreview(null)}
+        onCancel={() => {
+          setPendingVectorPreview(null);
+          setVectorBusy(false);
+          setVectorInputRevision((revision) => revision + 1);
+        }}
         onConfirm={async ({ featureIds, displayField, displayName }) => {
           if (pendingVectorPreview) {
             await finalizeVectorFeatures(pendingVectorPreview, featureIds, displayField, displayName);

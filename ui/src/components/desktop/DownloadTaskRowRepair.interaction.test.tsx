@@ -1,0 +1,163 @@
+import "../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { waitFor } from "@testing-library/react";
+import { cleanup, render } from "../../test-utils/render-harness";
+import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
+import type { ApplicationTask } from "../../shell/api/types";
+import { setCurrentLocale } from "../../i18n/index.ts";
+
+test.afterEach(() => {
+  cleanup();
+  setCurrentLocale("zh-CN");
+});
+
+function demTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
+  return {
+    task_id: "dem-repair-task",
+    revision: 1,
+    category: "dem_convert",
+    name: "DEM 下载",
+    provider: "未知渠道",
+    dataset: "dem.cop30.v1",
+    status: "running",
+    done_bytes: 0,
+    total_bytes: null,
+    network_bytes_received: 12288,
+    items_count: 2,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+    ...overrides,
+  };
+}
+
+test("running DEM rows show network bytes, a stable speed placeholder and the frozen channel", () => {
+  const view = render(
+    <DesktopDownloadDrawer open variant="page" tasks={[demTask({ data_channel: "COPERNICUS_AWS" })]} />,
+  );
+  assert.ok(view.getByText(/网络已接收 12\.0 KB/));
+  assert.ok(view.getByText(/速度 --/));
+  assert.ok(view.getByText("Copernicus AWS 公开 COG"));
+  assert.ok(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-success-bg"));
+  assert.equal(view.queryByText(/大小未知/), null);
+});
+
+test("running DEM speed slot stays present when a fresh sample is absent", () => {
+  const initial = demTask({ data_channel: "COPERNICUS_AWS", speed_formatted: "1.0 KB/s" });
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[initial]} />);
+  assert.ok(view.getByText(/速度 1\.0 KB\/s/));
+  view.rerender(<DesktopDownloadDrawer open variant="page" tasks={[{ ...initial, speed_formatted: undefined }]} />);
+  assert.ok(view.getByText(/速度 --/));
+  assert.ok(view.getByText(/网络已接收 12\.0 KB/));
+});
+
+test("tasks without operation metadata do not show a data-channel badge", () => {
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[demTask()]} />);
+  assert.equal(view.queryByTestId("task-data-channel-badge") === null, true);
+});
+
+test("download telemetry and badge copy localize in English", () => {
+  setCurrentLocale("en");
+  const view = render(
+    <DesktopDownloadDrawer open variant="page" tasks={[demTask({ data_channel: "FUTURE_PROVIDER" })]} />,
+  );
+  assert.ok(view.getByText(/Network received 12\.0 KB/));
+  assert.ok(view.getByText(/Speed --/));
+  assert.ok(view.getByText("Unknown channel"));
+  assert.equal(view.getByTestId("task-data-channel-badge").getAttribute("title"), "Data channel (not network proxy)");
+});
+
+test("unknown frozen channels never fall back to the merged DEM route", () => {
+  const view = render(
+    <DesktopDownloadDrawer open variant="page" tasks={[demTask({ data_channel: "FUTURE_PROVIDER" })]} />,
+  );
+  assert.ok(view.getByText("未知渠道"));
+  assert.ok(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-surface-muted"));
+  assert.equal(view.getByTestId("task-data-channel-badge").className.includes("bg-sp-success-bg"), false);
+  assert.equal(view.queryByText("Copernicus / OpenTopography"), null);
+});
+
+test("resumed high-byte DownloadTaskRow shows realistic multi-day ETA at 195.6 KB/s and '估算中…' at 0 B/s", async () => {
+  const resumed: ApplicationTask = {
+    task_id: "resumed-row-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 批量下载",
+    provider: "ASF",
+    dataset: "SENTINEL-1",
+    status: "running",
+    done_bytes: Math.round(342.1 * 1024 * 1024 * 1024),
+    total_bytes: Math.round(550.4 * 1024 * 1024 * 1024),
+    bytes_per_second: 200294,
+    speed_formatted: "195.6 KB/s",
+    items_count: 110,
+    completed_items_count: 63,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[resumed]} />);
+  assert.ok(view.getByText(/速度 195\.6 KB\/s/));
+  await waitFor(() => {
+    assert.ok(view.getByText(/约 12 天/));
+  }, { timeout: 2500 });
+
+  view.rerender(
+    <DesktopDownloadDrawer
+      open
+      variant="page"
+      tasks={[{ ...resumed, bytes_per_second: 0, speed_formatted: undefined }]}
+    />,
+  );
+  assert.ok(view.getByText(/速度 --/));
+  assert.ok(view.getByText(/估算中…/));
+  assert.equal(view.queryByText(/秒剩余/), null);
+});
+
+test("DownloadTaskRow shows '估算中…' when bytes_per_second drops to 0 after +100MB or +5GB local_reuse jump", async () => {
+  const baseDone = Math.round(342.1 * 1024 * 1024 * 1024);
+  const totalBytes = Math.round(550.4 * 1024 * 1024 * 1024);
+  const initial: ApplicationTask = {
+    task_id: "resumed-stall-row-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 断流测试",
+    provider: "ASF",
+    dataset: "SENTINEL-1",
+    status: "running",
+    done_bytes: baseDone,
+    total_bytes: totalBytes,
+    bytes_per_second: 10 * 1024 * 1024,
+    speed_formatted: "10.0 MB/s",
+    items_count: 110,
+    completed_items_count: 63,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[initial]} />);
+  assert.ok(view.getByText(/速度 10\.0 MB\/s/));
+  await waitFor(() => {
+    assert.ok(view.getByText(/小时/));
+  }, { timeout: 2500 });
+
+  // Simulate +5 GB local_reuse jump + 100 MB transferred, then stall to 0 B/s
+  view.rerender(
+    <DesktopDownloadDrawer
+      open
+      variant="page"
+      tasks={[
+        {
+          ...initial,
+          done_bytes: baseDone + 5 * 1024 * 1024 * 1024 + 100 * 1024 * 1024,
+          bytes_per_second: 0,
+          speed_formatted: undefined,
+        },
+      ]}
+    />,
+  );
+  assert.ok(view.getByText(/速度 --/));
+  assert.ok(view.getByText(/估算中…/));
+  assert.equal(view.queryByText(/秒剩余/), null);
+  assert.equal(view.queryByText(/分剩余/), null);
+});

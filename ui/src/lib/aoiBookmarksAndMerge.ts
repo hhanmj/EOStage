@@ -332,19 +332,37 @@ export function clearAoiSearchHistory(): AoiHistoryItem[] {
 }
 
 /**
- * 提取单个 Polygon 或 MultiPolygon 的多边形坐标数组 (Polygon rings 列表)
+ * 提取单个 Polygon、MultiPolygon、Feature、FeatureCollection 或 GeometryCollection 的多边形坐标数组
  */
-function extractPolygonCoordinateList(geometry: Record<string, unknown> | null | undefined): unknown[][][] {
+function extractPolygonCoordinateList(geometry: Record<string, unknown> | null | undefined): unknown[][] {
   if (!geometry || typeof geometry !== "object") return [];
-  const canonical = canonicalAdministrativeAoiGeometry(geometry) ?? geometry;
-  const type = canonical.type;
-  const coords = canonical.coordinates;
-  if (!Array.isArray(coords)) return [];
-  if (type === "Polygon") {
-    return [coords as unknown[][]];
+  const canonical = canonicalAdministrativeAoiGeometry(geometry);
+  const target = canonical ?? geometry;
+  const type = target.type;
+  const coords = target.coordinates;
+  if (type === "Polygon" && Array.isArray(coords)) {
+    return [coords];
   }
-  if (type === "MultiPolygon") {
-    return coords as unknown[][][];
+  if (type === "MultiPolygon" && Array.isArray(coords)) {
+    return coords as unknown[][];
+  }
+  if (type === "FeatureCollection" && Array.isArray(target.features)) {
+    const out: unknown[][] = [];
+    for (const feat of target.features) {
+      if (feat && typeof feat === "object") {
+        out.push(...extractPolygonCoordinateList(feat as Record<string, unknown>));
+      }
+    }
+    return out;
+  }
+  if (type === "GeometryCollection" && Array.isArray(target.geometries)) {
+    const out: unknown[][] = [];
+    for (const geom of target.geometries) {
+      if (geom && typeof geom === "object") {
+        out.push(...extractPolygonCoordinateList(geom as Record<string, unknown>));
+      }
+    }
+    return out;
   }
   return [];
 }
@@ -391,13 +409,186 @@ export function computeGeometryBbox(geometry: Record<string, unknown> | null | u
   return { west, south, east, north, crs: "EPSG:4326" };
 }
 
+function sanitizeRing(rawRing: unknown): [number, number][] | null {
+  if (!Array.isArray(rawRing) || rawRing.length < 3) return null;
+  const cleaned: [number, number][] = [];
+  for (const pt of rawRing) {
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const x = pt[0];
+    const y = pt[1];
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      x < -180 ||
+      x > 180 ||
+      y < -90 ||
+      y > 90
+    ) {
+      continue;
+    }
+    const prev = cleaned[cleaned.length - 1];
+    if (prev && prev[0] === x && prev[1] === y) continue;
+    cleaned.push([x, y]);
+  }
+  if (cleaned.length < 3) return null;
+  const first = cleaned[0];
+  const last = cleaned[cleaned.length - 1];
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    cleaned.push([first[0], first[1]]);
+  }
+  return cleaned.length >= 4 ? cleaned : null;
+}
+
+function sanitizePolygon(rawPolygon: unknown): [number, number][][] | null {
+  if (!Array.isArray(rawPolygon) || rawPolygon.length === 0) return null;
+  const exterior = sanitizeRing(rawPolygon[0]);
+  if (!exterior) return null;
+  const result: [number, number][][] = [exterior];
+  for (let i = 1; i < rawPolygon.length; i += 1) {
+    const hole = sanitizeRing(rawPolygon[i]);
+    if (hole) result.push(hole);
+  }
+  return result;
+}
+
+const GEOM_EQ_EPS = 1e-7;
+
+function coordsEqual(a: [number, number], b: [number, number]): boolean {
+  return Math.abs(a[0] - b[0]) <= GEOM_EQ_EPS && Math.abs(a[1] - b[1]) <= GEOM_EQ_EPS;
+}
+
+function ringsEquivalent(ringA: [number, number][], ringB: [number, number][]): boolean {
+  if (ringA.length !== ringB.length) return false;
+  const uniqueLen = ringA.length - 1;
+  if (uniqueLen < 3) return false;
+
+  // Fast path: identical vertex order
+  let directMatch = true;
+  for (let i = 0; i < uniqueLen; i += 1) {
+    if (!coordsEqual(ringA[i], ringB[i])) {
+      directMatch = false;
+      break;
+    }
+  }
+  if (directMatch) return true;
+
+  // Check cyclic forward or reversed alignment from ringA[0]
+  const anchor = ringA[0];
+  for (let offset = 0; offset < uniqueLen; offset += 1) {
+    if (!coordsEqual(anchor, ringB[offset])) continue;
+    let forward = true;
+    for (let i = 1; i < uniqueLen; i += 1) {
+      if (!coordsEqual(ringA[i], ringB[(offset + i) % uniqueLen])) {
+        forward = false;
+        break;
+      }
+    }
+    if (forward) return true;
+
+    let backward = true;
+    for (let i = 1; i < uniqueLen; i += 1) {
+      if (!coordsEqual(ringA[i], ringB[(offset - i + uniqueLen) % uniqueLen])) {
+        backward = false;
+        break;
+      }
+    }
+    if (backward) return true;
+  }
+  return false;
+}
+
+function polygonsEquivalent(polyA: [number, number][][], polyB: [number, number][][]): boolean {
+  if (polyA.length !== polyB.length) return false;
+  if (!ringsEquivalent(polyA[0], polyB[0])) return false;
+  if (polyA.length === 1) return true;
+  const used = new Array<boolean>(polyB.length).fill(false);
+  for (let i = 1; i < polyA.length; i += 1) {
+    let matched = false;
+    for (let j = 1; j < polyB.length; j += 1) {
+      if (!used[j] && ringsEquivalent(polyA[i], polyB[j])) {
+        used[j] = true;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
 /**
- * 将多个区域（行政区或收藏范围）一键合并为单个 MultiPolygon 几何与联合 Bbox
+ * 严格比对两个 AOI 几何是否拓扑/坐标等价（兼容 Polygon 与单面 MultiPolygon、环闭合与起止点/绕向差异）。
+ * 绝不以截断名称或外接框近似替代几何相等性判断。
+ */
+export function areAoiGeometriesEquivalent(
+  geomA: Record<string, unknown> | null | undefined,
+  geomB: Record<string, unknown> | null | undefined,
+): boolean {
+  if (geomA === geomB) return Boolean(geomA);
+  if (!geomA || !geomB) return false;
+
+  const polysA = extractPolygonCoordinateList(geomA)
+    .map(sanitizePolygon)
+    .filter((p): p is [number, number][][] => p !== null);
+  const polysB = extractPolygonCoordinateList(geomB)
+    .map(sanitizePolygon)
+    .filter((p): p is [number, number][][] => p !== null);
+
+  if (polysA.length === 0 || polysA.length !== polysB.length) return false;
+  if (polysA.length === 1) return polygonsEquivalent(polysA[0], polysB[0]);
+
+  const used = new Array<boolean>(polysB.length).fill(false);
+  for (let i = 0; i < polysA.length; i += 1) {
+    let matched = false;
+    for (let j = 0; j < polysB.length; j += 1) {
+      if (!used[j] && polygonsEquivalent(polysA[i], polysB[j])) {
+        used[j] = true;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+/**
+ * 将多个区域封装为 FeatureCollection，供后端 application_aoi_normalize 进行权威拓扑归一化
+ */
+export function buildMergeFeatureCollection(
+  regions: ReadonlyArray<MergeableRegionItem>,
+): Record<string, unknown> | null {
+  if (!regions || regions.length === 0) return null;
+  const features: Array<Record<string, unknown>> = [];
+  for (const reg of regions) {
+    const polys = extractPolygonCoordinateList(reg.geometry)
+      .map(sanitizePolygon)
+      .filter((p): p is [number, number][][] => p !== null);
+    if (polys.length === 0) continue;
+    const geometry =
+      polys.length === 1
+        ? { type: "Polygon", coordinates: polys[0] }
+        : { type: "MultiPolygon", coordinates: polys };
+    features.push({
+      type: "Feature",
+      id: reg.id,
+      properties: { name: reg.label },
+      geometry,
+    });
+  }
+  if (features.length === 0) return null;
+  return { type: "FeatureCollection", features };
+}
+
+/**
+ * 将多个区域（行政区或收藏范围）合并为单个 Polygon / MultiPolygon 几何与联合 Bbox
  */
 export function mergeAoiRegions(regions: ReadonlyArray<MergeableRegionItem>): MergedRegionResult | null {
   if (!regions || regions.length === 0) return null;
 
-  const allPolygons: unknown[][][] = [];
+  const allPolygons: [number, number][][][] = [];
   let west = Infinity;
   let south = Infinity;
   let east = -Infinity;
@@ -405,7 +596,9 @@ export function mergeAoiRegions(regions: ReadonlyArray<MergeableRegionItem>): Me
   const labels: string[] = [];
 
   for (const reg of regions) {
-    const polys = extractPolygonCoordinateList(reg.geometry);
+    const polys = extractPolygonCoordinateList(reg.geometry)
+      .map(sanitizePolygon)
+      .filter((p): p is [number, number][][] => p !== null);
     for (const p of polys) {
       allPolygons.push(p);
     }

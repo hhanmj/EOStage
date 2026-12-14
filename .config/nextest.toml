@@ -1,0 +1,32 @@
+# Nextest runs every test in its own process, so environment, current-directory,
+# and HDF5 process-state mutations cannot leak between tests. Keep only suites
+# that use fixed paths under the shared Windows temp directory serialized.
+[test-groups]
+fixed-temp-paths = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = '''
+  binary(scheduler_terminal_cancellation) |
+  binary(destination_ownership_cutover) |
+  binary(asf_burst_execution_policy) |
+  binary(nisar_subset_workflow) |
+  (binary(catalog_search_freeze) & test(=landsat_browse_uses_persisted_source_after_workbench_and_task_change)) |
+  binary(asf_burst_asset_task) |
+  (binary(nisar_subset_plan_v2) & (
+    test(=destination_confirmation_persists_exact_intent_as_paused_task_and_reopens) |
+    test(=confirmation_rejects_relative_root_and_prepared_intent_tamper_or_mismatch) |
+    test(=request_schema_separates_user_draft_from_exact_prepared_intent)
+  )) |
+  binary(retry_fallback) |
+  binary(challenger_m4_adversarial_suite) |
+  (binary(asf_nisar_catalog_freeze) & test(=provider_preview_survives_store_and_scheduler_compaction_and_download_stays_eligible)) |
+  binary(nisar_subset_batch_v2) |
+  binary(catalogue_intent_freeze) |
+  binary(reviewed_mpc_catalog_freeze) |
+  binary(reviewed_mpc_asset_task) |
+  binary(ua0_workbench_selection) |
+  binary(local_reuse_batch) |
+  test(=http_transfer::tests::a_partial_that_cannot_be_set_aside_stops_the_transfer_as_retryable) |
+  test(=application::tests::only_one_local_dem_conversion_runs_at_a_time)
+'''
+test-group = 'fixed-temp-paths'

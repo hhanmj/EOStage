@@ -30,6 +30,8 @@ fn local_ellipsoid_and_sarscape_use_production_native_port() {
                 source_vertical_datum: Some("EGM96".into()),
                 target_vertical_datum: Some("WGS84_ELLIPSOID".into()),
                 output_mode: Some(mode.into()),
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
             })
             .expect("production native conversion");
         assert_eq!(result["ok"], true);
@@ -63,6 +65,8 @@ fn local_ellipsoid_and_sarscape_use_production_native_port() {
                     source_vertical_datum: Some("WGS84_ELLIPSOID".into()),
                     target_vertical_datum: Some("WGS84_ELLIPSOID".into()),
                     output_mode: Some(mode.into()),
+                    convert_to_wgs84_ellipsoid: None,
+                    export_sarscape: None,
                 })
                 .unwrap();
             assert_eq!(inspection["result"]["readable"], true);

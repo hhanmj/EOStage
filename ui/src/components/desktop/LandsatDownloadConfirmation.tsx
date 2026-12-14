@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "@/i18n";
-import type { AccountId } from "@/shell/api/types";
+import type { AccountId, ExistingDownloadPrecheckResult } from "@/shell/api/types";
 
 import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
 import {
@@ -135,9 +135,13 @@ export function LandsatDownloadConfirmation({
   activeResourceId,
   selectedScenes,
   duplicateMatches,
+  precheckResult,
+  precheckLoading,
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
+  resolveDuplicateIds,
+  onAllExistingSkipped,
   onOpenAccountSettings,
 }: {
   request: LandsatDownloadRequest;
@@ -152,9 +156,13 @@ export function LandsatDownloadConfirmation({
   activeResourceId?: string | null;
   selectedScenes?: SceneRow[];
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
+  precheckResult?: ExistingDownloadPrecheckResult | null;
+  precheckLoading?: boolean;
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (policy: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
+  resolveDuplicateIds?: (candidateIds: string[], targetDir: string) => Promise<{ itemIds: string[]; skipIds: string[] }>;
+  onAllExistingSkipped?: () => void;
   onOpenAccountSettings?: (accountId?: AccountId) => void;
 }) {
   const { t } = useI18n();
@@ -381,6 +389,8 @@ export function LandsatDownloadConfirmation({
         activeResourceId={activeResourceId ?? "science.landsat.c2-l2.v1"}
         selectedScenes={selectedScenes}
         duplicateMatches={duplicateMatches}
+        precheckResult={precheckResult}
+        precheckLoading={precheckLoading}
         duplicatePolicy={duplicatePolicy}
         onDuplicatePolicyChange={onDuplicatePolicyChange}
         onOutputRootChange={onOutputRootChange}
@@ -392,17 +402,51 @@ export function LandsatDownloadConfirmation({
         }}
         onCancel={onClose}
         onConfirm={async (confirmed) => {
+          let effectiveConfirmed = confirmed;
+          if (resolveDuplicateIds) {
+            const { itemIds } = await resolveDuplicateIds(
+              [...confirmed.selectedProductIds],
+              confirmed.outputRoot,
+            );
+            if (itemIds.length === 0) {
+              onAllExistingSkipped?.();
+              onClose();
+              return;
+            }
+            effectiveConfirmed = {
+              ...confirmed,
+              selectedProductIds: itemIds,
+              selectedProductCount: itemIds.length,
+            };
+          } else if (duplicatePolicy === "skip") {
+            const matchedIds = new Set(
+              (precheckResult?.complete_existing ?? duplicateMatches ?? []).map((m) => m.scene_id),
+            );
+            if (matchedIds.size > 0) {
+              const remaining = confirmed.selectedProductIds.filter((id) => !matchedIds.has(id));
+              if (remaining.length === 0) {
+                onAllExistingSkipped?.();
+                onClose();
+                return;
+              }
+              effectiveConfirmed = {
+                ...confirmed,
+                selectedProductIds: remaining,
+                selectedProductCount: remaining.length,
+              };
+            }
+          }
           if (onDeferToDownloadCenter) {
             const taskId = createClientDownloadTaskId();
-            const isBatch = confirmed.selectedProductIds.length > 1 || confirmed.selectionScope === "checked";
+            const isBatch = effectiveConfirmed.selectedProductIds.length > 1 || effectiveConfirmed.selectionScope === "checked";
             const requestId = isBatch ? `landsat-batch-${taskId}` : `landsat-single-${taskId}`;
-            onDeferToDownloadCenter(confirmed, () => submit(confirmed, taskId, requestId), isBatch ? requestId : undefined);
+            onDeferToDownloadCenter(effectiveConfirmed, () => submit(effectiveConfirmed, taskId, requestId), isBatch ? requestId : undefined);
             onClose();
             return;
           }
           setPreparation({ state: "preparing" });
           try {
-            await submit(confirmed);
+            await submit(effectiveConfirmed);
             setPreparation({ state: "idle" });
             onClose();
           } catch (cause) {

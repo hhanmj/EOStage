@@ -15,6 +15,8 @@ mod china_admin_authority;
 mod companion_orbit;
 mod datav_geometry_verification;
 pub mod dem_limits;
+pub mod dem_plan;
+use dem_plan::DemPlannedOutput;
 pub mod experiment_projects;
 mod external_download_task;
 mod gacos_import_service;
@@ -32,6 +34,10 @@ pub mod optical_derived;
 mod optical_preparation;
 mod resource_capabilities;
 
+pub use dem_plan::{
+    deliverables_from_conversion_result, planned_outputs, resolve_dem_export_options,
+    resolve_dem_export_options_from_flags, DemDeliverable, DemExportOptions,
+};
 pub use experiment_projects::{
     ExperimentProjectExportResult, ExperimentProjectItemView, ExperimentProjectSnapshot,
 };
@@ -56,10 +62,11 @@ pub use retry_fallback::TaskRetryFallbackOutcome;
 pub use unified_tasks::{
     compare_retry_fallback, BatchAllMatchCreateTaskRequest, BatchAllMatchPreview,
     BatchAllMatchPreviewRequest, BatchAllMatchTaskOutcome, BatchSelectionPredicate,
-    ExistingDownloadCheckItem, ExistingDownloadMatch, RetryFallbackComparison,
-    TaskAdmissionPreflight, TaskOverview, UnifiedCreateTaskOptions, UnifiedTaskAction,
-    UnifiedTaskItemAction, ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES,
-    MAX_ALL_MATCH_EXCLUSIONS,
+    ExistingDownloadCheckItem, ExistingDownloadFileProblem, ExistingDownloadFileState,
+    ExistingDownloadMatch, ExistingDownloadPrecheckRequest, ExistingDownloadPrecheckResult,
+    ExistingDownloadProblemCode, RetryFallbackComparison, TaskAdmissionPreflight, TaskOverview,
+    UnifiedCreateTaskOptions, UnifiedTaskAction, UnifiedTaskItemAction,
+    ALL_MATCH_PREDICATE_VERSION_V1, MAX_ALL_MATCH_CANDIDATES, MAX_ALL_MATCH_EXCLUSIONS,
 };
 
 pub use account_sessions::{AccountSessionStatus, AccountState};
@@ -158,7 +165,7 @@ pub use resource_capabilities::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -964,6 +971,13 @@ pub struct DemTaskPlanRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `output_mode`/`target_vertical_datum` request shape.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice (`_dem` + `.hdr` + `.sml`).
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub created_at: String,
 }
 
@@ -986,6 +1000,13 @@ pub struct DemTaskPlan {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Whether this plan converts the source DEM to WGS84 ellipsoid height.
+    pub convert_to_wgs84_ellipsoid: bool,
+    /// Whether this plan exports a SARscape-ready DEM.
+    pub export_sarscape: bool,
+    /// Exact planned deliverables (raw GeoTIFF, ellipsoid GeoTIFF and/or
+    /// SARscape `_dem` + `.hdr` + `.sml`), in scientific order.
+    pub planned_outputs: Vec<DemPlannedOutput>,
     pub created_at: String,
 }
 
@@ -1036,6 +1057,12 @@ pub struct StandaloneDemRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
 }
 
 /// A context-free online DEM task.  The bbox is the task's frozen request
@@ -1052,7 +1079,16 @@ pub struct StandaloneDemTaskRequest {
     pub provider: String,
     pub bbox: Vec<f64>,
     pub output_root: PathBuf,
+    #[serde(default)]
     pub convert: bool,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `convert` flag (conversion + SARscape export coupled).
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `convert` flag.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
 }
@@ -1071,7 +1107,16 @@ pub struct StandaloneDemAoiTaskRequest {
     pub aoi_geojson: Map<String, Value>,
     pub aoi_name: String,
     pub output_root: PathBuf,
+    #[serde(default)]
     pub convert: bool,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `convert` flag (conversion + SARscape export coupled).
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `convert` flag.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub concurrency: u64,
     pub created_at: String,
 }
@@ -1181,6 +1226,14 @@ pub struct DemConversionRequest {
     pub target_vertical_datum: Option<String>,
     #[serde(default)]
     pub output_mode: Option<String>,
+    /// Independent WGS84 ellipsoid height conversion choice.  `None` follows
+    /// the legacy `output_mode` / `target_vertical_datum` request shape.
+    #[serde(default)]
+    pub convert_to_wgs84_ellipsoid: Option<bool>,
+    /// Independent SARscape export choice.  `None` follows the legacy
+    /// `output_mode` request shape.
+    #[serde(default)]
+    pub export_sarscape: Option<bool>,
     pub created_at: String,
     pub concurrency: u64,
 }
@@ -1246,6 +1299,8 @@ pub trait DemOperationPort: Send + Sync + 'static {
 }
 
 /// Native HTTP body activity only; never raster size or estimated output progress.
+/// `BytesReceived` is the cumulative body-local byte count for the current
+/// `BodyStarted`/`BodyStopped` interval, matching `TaskTransferActivityRegistry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemTransferEvent {
     BodyStarted,
@@ -1429,6 +1484,9 @@ mod account_preflight_tests;
 #[cfg(test)]
 mod bhoonidhi_catalogue_completion_tests;
 
+#[cfg(test)]
+mod legacy_data_dir_tests;
+
 #[derive(Clone)]
 struct UsgsM2mSessionRuntime {
     session: Arc<UsgsM2mSession>,
@@ -1546,41 +1604,214 @@ pub struct ArchiveDownloadTaskAck {
     pub archived_at: String,
 }
 
+/// Windows per-user base directories, honouring isolation. `LOCALAPPDATA`
+/// is the canonical base; `APPDATA` is only probed as a secondary base when
+/// `LOCALAPPDATA` is unset or both share the same parent directory (the
+/// normal `...\AppData\Local` / `...\AppData\Roaming` layout). An isolated
+/// `LOCALAPPDATA` override therefore never falls through to the developer's
+/// real `APPDATA` Store.
+///
+/// Pure `PathBuf` helper: compiled and unit-tested on every platform
+/// (Windows CI must not fail with E0425), unused only where the platform
+/// probe does not select it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_app_data_bases(local: Option<PathBuf>, roaming: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(local) = local {
+        bases.push(local.clone());
+        if let Some(roaming) = roaming {
+            let shares_parent = local.parent() == roaming.parent();
+            if shares_parent {
+                bases.push(roaming);
+            }
+        }
+    } else if let Some(roaming) = roaming {
+        bases.push(roaming);
+    }
+    bases
+}
+
+/// Unix per-user base directories, honouring isolation. A non-empty
+/// `LOCALAPPDATA` is a single-base override ahead of everything else (Unix
+/// parity with the Windows canonical base and with `default_store_path` on
+/// `origin/main`). macOS then uses `~/Library/Application Support`; Linux
+/// probes `XDG_DATA_HOME` only when it is explicitly set and otherwise
+/// falls back to `~/.local/share`, so an explicit XDG override never falls
+/// through to `HOME`.
+/// Pure `PathBuf` helper: compiled and unit-tested on every platform
+/// (Windows CI must not fail with E0425), unused only where the platform
+/// probe does not select it.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unix_app_data_bases(
+    local_appdata: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(local_appdata) = local_appdata {
+        bases.push(local_appdata);
+        return bases;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS never reads XDG_DATA_HOME; keep the parameter for a shared
+        // signature and silence the unused-variable lint on Darwin.
+        let _ = xdg;
+        if let Some(home) = home {
+            bases.push(home.join("Library").join("Application Support"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = xdg {
+            bases.push(xdg);
+        } else if let Some(home) = home {
+            bases.push(home.join(".local").join("share"));
+        }
+    }
+    bases
+}
+
+/// Ordered per-user base directories that may hold desktop application
+/// data. Windows keeps the canonical Store under `LOCALAPPDATA` (see
+/// `windows_app_data_bases`); macOS uses `~/Library/Application Support`;
+/// Linux uses `XDG_DATA_HOME` or `~/.local/share` (see `unix_app_data_bases`).
+/// The first entry matches the base `default_store_path` has always used.
+fn app_data_base_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let bases = windows_app_data_bases(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    #[cfg(unix)]
+    let bases = unix_app_data_bases(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    );
+    if bases.is_empty() {
+        vec![std::env::temp_dir()]
+    } else {
+        bases
+    }
+}
+
 /// Default persisted Store location used by a desktop host. This function only
 /// resolves a local path; it does not open SQLite or inspect credentials.
 pub fn default_store_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("APPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
-    #[cfg(unix)]
-    let base = base.or_else(|| {
-        #[cfg(target_os = "macos")]
-        {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .map(|home| home.join("Library").join("Application Support"))
+    app_data_base_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("EOStage")
+        .join("v3")
+        .join("tasks.sqlite3")
+}
+
+/// Brand folder names written by earlier releases of the desktop product,
+/// newest legacy brand first: users who upgraded `InSAR Studio` ->
+/// `ScenePort` -> `EOStage` must open their latest `ScenePort` data rather
+/// than stale `InSAR Studio` data.
+pub(crate) const LEGACY_APP_DATA_DIR_NAMES: &[&str] =
+    &["ScenePort", "InSAR Studio", "insar-studio"];
+
+/// The only Store layout an earlier release used that this resolver still
+/// probes: a versioned `v3/tasks.sqlite3` TaskStore database. Unversioned
+/// root databases (`insar.sqlite`, `store.sqlite`, `tasks.sqlite3` directly
+/// beneath the brand folder) can be Python-era v2 files that `TaskStore::open`
+/// would mutate or fail on, so they are never probed.
+pub(crate) const LEGACY_STORE_LAYOUTS: &[&[&str]] = &[&["v3", "tasks.sqlite3"]];
+
+/// Minimum size (bytes) of a real SQLite TaskStore database. Empty or
+/// near-empty remnants must never shadow a valid legacy Store.
+pub(crate) const MIN_VALID_STORE_BYTES: u64 = 100;
+
+/// The 16-byte magic header every SQLite database file starts with.
+pub(crate) const SQLITE_FORMAT_HEADER: &[u8] = b"SQLite format 3\0";
+
+fn legacy_store_candidates(base: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for name in LEGACY_APP_DATA_DIR_NAMES {
+        let brand_dir = base.join(name);
+        for layout in LEGACY_STORE_LAYOUTS {
+            let mut path = brand_dir.clone();
+            for segment in *layout {
+                path = path.join(segment);
+            }
+            candidates.push(path);
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from)
-                        .map(|home| home.join(".local").join("share"))
-                })
+    }
+    candidates
+}
+
+/// Whether `path` is a real, non-empty SQLite TaskStore database: a regular
+/// file of at least `MIN_VALID_STORE_BYTES` bytes whose first 16 bytes are
+/// the SQLite magic header. Zero-byte files, truncated remnants and
+/// non-SQLite files never pass, so they cannot shadow a valid Store.
+pub(crate) fn is_valid_task_store_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < MIN_VALID_STORE_BYTES {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; SQLITE_FORMAT_HEADER.len()];
+    use std::io::Read as _;
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    header == SQLITE_FORMAT_HEADER
+}
+
+/// Core of `resolve_existing_store_path`: pick the Store a desktop host
+/// should open for a user who may be upgrading from an earlier release.
+///
+/// Detection only: the canonical `EOStage` location wins whenever its
+/// database is a valid TaskStore (including under a non-preferred base such
+/// as `APPDATA` while `LOCALAPPDATA` is preferred), a valid database found
+/// under a legacy brand folder wins otherwise, and the canonical location is
+/// the final answer for a fresh install. The chosen path is never created,
+/// moved, renamed or deleted here, so existing user data stays exactly
+/// where the earlier release left it.
+pub(crate) fn resolve_existing_store_path_in(bases: &[PathBuf], canonical: &Path) -> PathBuf {
+    if is_valid_task_store_file(canonical) {
+        return canonical.to_path_buf();
+    }
+    for base in bases {
+        let alt_base_store = base.join("EOStage").join("v3").join("tasks.sqlite3");
+        if alt_base_store != *canonical && is_valid_task_store_file(&alt_base_store) {
+            return alt_base_store;
         }
-    });
-    let base = base.unwrap_or_else(std::env::temp_dir);
-    base.join("EOStage").join("v3").join("tasks.sqlite3")
+    }
+    for base in bases {
+        for candidate in legacy_store_candidates(base) {
+            if is_valid_task_store_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    canonical.to_path_buf()
+}
+
+/// Desktop host entry point: resolve the Store that already holds the
+/// upgrading user's data (see `resolve_existing_store_path_in`).
+pub fn resolve_existing_store_path() -> PathBuf {
+    let bases = app_data_base_dirs();
+    resolve_existing_store_path_in(&bases, &default_store_path())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2754,14 +2985,17 @@ struct NativeDemDownloadWorker {
     port: Arc<dyn DemOperationPort>,
     store: Option<SharedTaskStore>,
     completed_dem_windows: Mutex<BTreeMap<String, DemWindowCompletion>>,
-    cdse_session: Option<(Arc<insar_download::CdseOAuthSession>, ProviderNetworkPolicy)>,
+    cdse_session: Option<(
+        Arc<insar_download::CdseOAuthSession>,
+        RwLock<ProviderNetworkPolicy>,
+    )>,
 }
 
 struct Sentinel2L1cBandWorker {
     transfer_activity: insar_download::TaskTransferActivityRegistry,
     base: Arc<dyn DownloadWorker>,
     cdse_session: Option<Arc<insar_download::CdseOAuthSession>>,
-    network_policy: ProviderNetworkPolicy,
+    network_policy: RwLock<ProviderNetworkPolicy>,
 }
 
 fn native_dem_download_failure(error: Option<&str>) -> DownloadFailure {
@@ -2828,6 +3062,50 @@ struct DemWindowCompletion {
 }
 
 impl NativeDemDownloadWorker {
+    fn record_dem_deliverables(
+        &self,
+        task_id: &str,
+        item_id: &str,
+        result: &Value,
+        raw_path: &str,
+    ) -> Result<(), String> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        let recorded = deliverables_from_conversion_result(result, std::path::Path::new(raw_path))
+            .map_err(|reason| format!("NATIVE_DEM_DELIVERABLES_INVALID: {reason}"))?;
+        if recorded.is_empty() {
+            // The operation left no file on disk to record (legacy mock ports);
+            // there is no deliverable truth to persist, and nothing is hidden.
+            return Ok(());
+        }
+        let deliverables = recorded
+            .into_iter()
+            .map(|deliverable| insar_store::StoreTaskDemDeliverable {
+                role: deliverable.role,
+                path: deliverable.path,
+                size_bytes: deliverable.size_bytes,
+            })
+            .collect::<Vec<_>>();
+        let occurred_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut store = store
+            .lock()
+            .map_err(|_| "DEM Store completion state is unavailable".to_owned())?;
+        store
+            .record_task_dem_deliverables(&insar_store::StoreTaskDemDeliverablesRequest {
+                task_id: task_id.to_owned(),
+                item_id: item_id.to_owned(),
+                deliverables,
+                occurred_at,
+            })
+            .map_err(|error| {
+                format!(
+                    "NATIVE_DEM_DELIVERABLES_PERSIST_FAILED: DEM deliverables could not be recorded: {error}"
+                )
+            })?;
+        Ok(())
+    }
+
     fn finalize_dem_windows_if_ready(
         &self,
         work: &DownloadWork,
@@ -2926,6 +3204,21 @@ impl NativeDemDownloadWorker {
             .map_err(|_| "DEM window completion state is unavailable".to_owned())?;
         if accepted {
             tasks.remove(&work.task.task_id);
+            if let Ok(value) = &result {
+                if let Some(merged_input) = value.get("merged_input_path").and_then(Value::as_str) {
+                    // Major-4: every window item of the merged task records the
+                    // same truthful deliverable set, so no item ever falls back
+                    // to a deleted staging file as its raw_dem.
+                    for candidate in &work.task.candidates {
+                        self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &candidate.item_id,
+                            value,
+                            merged_input,
+                        )?;
+                    }
+                }
+            }
             Ok(())
         } else {
             if let Some(completion) = tasks.get_mut(&work.task.task_id) {
@@ -2939,6 +3232,14 @@ impl NativeDemDownloadWorker {
 }
 
 impl DownloadWorker for NativeDemDownloadWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        if let Some((_, network_policy)) = self.cdse_session.as_ref() {
+            *network_policy.write().unwrap_or_else(|e| e.into_inner()) =
+                insar_core::ProviderNetworkPolicy::from(policy);
+        }
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }
@@ -3084,6 +3385,11 @@ impl DownloadWorker for NativeDemDownloadWorker {
                 finished_at: now(),
             };
         }
+        let raw_input_path = payload
+            .get("input_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let operation_result = self.port.call_with_transfer_progress(
             operation.approved_worker_operation.as_str(),
             Value::Object(payload),
@@ -3172,6 +3478,40 @@ impl DownloadWorker for NativeDemDownloadWorker {
                             failure: Some(failure),
                             finished_at: now(),
                         };
+                    }
+                    let window_count = work
+                        .item
+                        .payload
+                        .get("window_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if window_count <= 1 {
+                        // Single-window DEM download: record every file this item
+                        // actually wrote (raw GeoTIFF and any conversion outputs).
+                        let raw_path = &raw_input_path;
+                        if let Err(reason) = self.record_dem_deliverables(
+                            &work.task.task_id,
+                            &work.item.item_id,
+                            &result,
+                            raw_path,
+                        ) {
+                            return DownloadItemResult {
+                                task_id,
+                                item_id,
+                                outcome: DownloadOutcome::Failed,
+                                destination,
+                                bytes_written: 0,
+                                attempt_count: 1,
+                                failure: Some(DownloadFailure {
+                                    code: "NATIVE_DEM_DELIVERABLES_PERSIST_FAILED".to_owned(),
+                                    reason_zh: format!(
+                                        "DEM 交付文件清单无法写入任务记录：{reason}"
+                                    ),
+                                    retryable: false,
+                                }),
+                                finished_at: now(),
+                            };
+                        }
                     }
                 }
                 progress(DownloadItemProgress {
@@ -3368,7 +3708,10 @@ impl Sentinel2L1cBandWorker {
         }
 
         let client = match sentinel2_band_delivery::build_optical_http_client(
-            self.network_policy,
+            *self
+                .network_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
             "EOStage/Sentinel2L1cTransfer",
             std::time::Duration::from_secs(300),
         ) {
@@ -3406,9 +3749,13 @@ impl Sentinel2L1cBandWorker {
             &mut |delta| {
                 received = received.saturating_add(delta);
                 let observed_at = std::time::Instant::now();
-                let _ =
-                    self.transfer_activity
-                        .observe_bytes(&task_id, &item_id, 1, delta, observed_at);
+                let _ = self.transfer_activity.observe_bytes(
+                    &task_id,
+                    &item_id,
+                    1,
+                    received,
+                    observed_at,
+                );
                 progress(DownloadItemProgress {
                     task_id: task_id.clone(),
                     item_id: item_id.clone(),
@@ -3517,6 +3864,14 @@ impl Sentinel2L1cBandWorker {
 }
 
 impl DownloadWorker for Sentinel2L1cBandWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = insar_core::ProviderNetworkPolicy::from(policy);
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }
@@ -5224,7 +5579,12 @@ impl ApplicationService {
             })?;
         }
         drop(io_guard);
+        self.apply_live_network_policy();
         self.request_network_policy_apply();
+        // The idle apply may have replaced the runtime; notify the new
+        // coordinator as well so persisted network pauses re-evaluate the
+        // explicitly saved route without waiting for an ambient change.
+        self.apply_live_network_policy();
         Ok(settings)
     }
 
@@ -5293,6 +5653,12 @@ impl ApplicationService {
         let task_stem = dem_task_source_stem(&request.dataset, source_vertical_datum);
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            request.convert,
+            request.convert,
+        );
         let mut payload = Map::new();
         payload.insert(
             "input_path".to_owned(),
@@ -5339,13 +5705,45 @@ impl ApplicationService {
         );
         payload.insert(
             "target_vertical_datum".to_owned(),
-            Value::String("WGS84_ELLIPSOID".to_owned()),
+            Value::String(export_options.target_vertical_datum(source_vertical_datum)),
         );
         payload.insert(
             "output_mode".to_owned(),
-            Value::String("sarscape".to_owned()),
+            Value::String(
+                if export_options.export_sarscape {
+                    "sarscape"
+                } else if export_options.convert_to_wgs84_ellipsoid {
+                    "ellipsoid"
+                } else {
+                    "raw"
+                }
+                .to_owned(),
+            ),
         );
-        payload.insert("convert".to_owned(), Value::Bool(request.convert));
+        payload.insert(
+            "convert".to_owned(),
+            Value::Bool(
+                export_options.convert_to_wgs84_ellipsoid || export_options.export_sarscape,
+            ),
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                planned_outputs(export_options, &input_path, &request.output_root)
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("planned DEM outputs serialize"),
+            ),
+        );
         payload.insert(
             "source_policy".to_owned(),
             Value::String("standalone_bbox".to_owned()),
@@ -5462,6 +5860,12 @@ impl ApplicationService {
         let request_tag = dem_request_file_tag(&request.created_at, &request.task_id)?;
         let raw_name = format!("{task_stem}_{request_tag}.tif");
         let input_path = request.output_root.join(&raw_name);
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            request.convert,
+            request.convert,
+        );
         let staging_root = request
             .output_root
             .join(".eostage")
@@ -5534,13 +5938,45 @@ impl ApplicationService {
         );
         operation_payload.insert(
             "target_vertical_datum".to_owned(),
-            Value::String("WGS84_ELLIPSOID".to_owned()),
+            Value::String(export_options.target_vertical_datum(source_vertical_datum)),
         );
         operation_payload.insert(
             "output_mode".to_owned(),
-            Value::String("sarscape".to_owned()),
+            Value::String(
+                if export_options.export_sarscape {
+                    "sarscape"
+                } else if export_options.convert_to_wgs84_ellipsoid {
+                    "ellipsoid"
+                } else {
+                    "raw"
+                }
+                .to_owned(),
+            ),
         );
-        operation_payload.insert("convert".to_owned(), Value::Bool(request.convert));
+        operation_payload.insert(
+            "convert".to_owned(),
+            Value::Bool(
+                export_options.convert_to_wgs84_ellipsoid || export_options.export_sarscape,
+            ),
+        );
+        operation_payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        operation_payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        operation_payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                planned_outputs(export_options, &input_path, &request.output_root)
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("planned DEM outputs serialize"),
+            ),
+        );
         operation_payload.insert(
             "source_policy".to_owned(),
             Value::String("store_owned_aoi".to_owned()),
@@ -5724,6 +6160,47 @@ impl ApplicationService {
         if let Some(mode) = request.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(mode.clone()));
         }
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("sarscape"));
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
+        payload.insert(
+            "target_vertical_datum".to_owned(),
+            Value::String(
+                export_options.target_vertical_datum(
+                    request
+                        .source_vertical_datum
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                        .as_deref()
+                        .unwrap_or("EGM2008"),
+                ),
+            ),
+        );
         let operation = dem_worker_operation(&request.operation);
         let result = self
             .dem_operation_port
@@ -5952,6 +6429,31 @@ impl ApplicationService {
             });
         }
         self.region_aoi_for_task(&request.region_id)?;
+        let source_vertical_datum = request
+            .source_vertical_datum
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| standalone_dem_source_datum(&request.dataset).to_owned());
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
+        let options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
         Ok(DemTaskPlan {
             request_id: request.request_id.clone(),
             task_id: request.task_id.clone(),
@@ -5963,9 +6465,12 @@ impl ApplicationService {
             operation: request.operation.clone(),
             input_path: request.input_path.clone(),
             output_root: request.output_root.clone(),
-            source_vertical_datum: request.source_vertical_datum.clone(),
-            target_vertical_datum: request.target_vertical_datum.clone(),
+            source_vertical_datum: Some(source_vertical_datum.clone()),
+            target_vertical_datum: Some(options.target_vertical_datum(&source_vertical_datum)),
             output_mode: request.output_mode.clone(),
+            convert_to_wgs84_ellipsoid: options.convert_to_wgs84_ellipsoid,
+            export_sarscape: options.export_sarscape,
+            planned_outputs: planned_outputs(options, &request.input_path, &request.output_root),
             created_at: request.created_at.clone(),
         })
     }
@@ -5995,6 +6500,8 @@ impl ApplicationService {
             source_vertical_datum: request.plan.source_vertical_datum.clone(),
             target_vertical_datum: request.plan.target_vertical_datum.clone(),
             output_mode: request.plan.output_mode.clone(),
+            convert_to_wgs84_ellipsoid: Some(request.plan.convert_to_wgs84_ellipsoid),
+            export_sarscape: Some(request.plan.export_sarscape),
             created_at: request.plan.created_at.clone(),
         })?;
         let aoi = self.region_aoi_for_task(&plan.region_id)?;
@@ -6046,6 +6553,25 @@ impl ApplicationService {
         if let Some(output_mode) = plan.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(output_mode.clone()));
         }
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(plan.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(plan.export_sarscape),
+        );
+        payload.insert(
+            "planned_outputs".to_owned(),
+            Value::Array(
+                plan.planned_outputs
+                    .iter()
+                    .map(|output| {
+                        serde_json::to_value(output).expect("planned DEM output serializes")
+                    })
+                    .collect(),
+            ),
+        );
         if plan.operation == DemTaskOperation::Convert {
             payload.insert("execute".to_owned(), Value::Bool(true));
         }
@@ -6178,6 +6704,36 @@ impl ApplicationService {
         if let Some(output_mode) = request.output_mode.as_ref() {
             payload.insert("output_mode".to_owned(), Value::String(output_mode.clone()));
         }
+        // Thread the decoupled export options into the frozen task payload so
+        // native_dem_convert never fails with NATIVE_DEM_INVALID_PAYLOAD: an
+        // explicit flag wins, and a legacy output_mode / target_vertical_datum
+        // request resolves each side independently.
+        let legacy_ellipsoid = request
+            .target_vertical_datum
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("WGS84_ELLIPSOID"))
+            || request
+                .output_mode
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("ellipsoid"));
+        let legacy_sarscape = request
+            .output_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sarscape"));
+        let export_options = resolve_dem_export_options_from_flags(
+            request.convert_to_wgs84_ellipsoid,
+            request.export_sarscape,
+            legacy_ellipsoid,
+            legacy_sarscape,
+        );
+        payload.insert(
+            "convert_to_wgs84_ellipsoid".to_owned(),
+            Value::Bool(export_options.convert_to_wgs84_ellipsoid),
+        );
+        payload.insert(
+            "export_sarscape".to_owned(),
+            Value::Bool(export_options.export_sarscape),
+        );
         if aoi.bbox.len() < 4 {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason: "formal DEM conversion requires a four-coordinate AOI bbox".to_owned(),
@@ -6797,7 +7353,7 @@ impl ApplicationService {
     ) -> Result<SearchCancelOutcome, ApplicationServiceError> {
         let cancelled = self.cancel_request(request_id)?;
         let kept = if cancelled {
-            self.finalize_loading_catalogue(request_id, SearchBatchProgressState::Cancelled)?
+            self.finalize_loading_catalogue(request_id, SearchBatchProgressState::Cancelled, true)?
         } else {
             None
         };
@@ -10011,7 +10567,7 @@ impl ApplicationService {
             };
             progress(update);
         };
-        let result = self.sar_search_and_freeze_inner(request, &publish);
+        let result = self.sar_search_and_freeze_inner(request, true, &publish);
         match &result {
             Ok(_) => publish(
                 SarSearchProgressUpdate::terminal(
@@ -10054,6 +10610,10 @@ impl ApplicationService {
     fn sar_search_and_freeze_inner<F>(
         &self,
         request: &ApplicationSarSearchAndFreezeRequest,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches, whose frozen batches stay
+        // isolated from Map Workbench's shared state.
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10130,6 +10690,7 @@ impl ApplicationService {
                     search_stats,
                     candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 );
             }
@@ -10152,6 +10713,7 @@ impl ApplicationService {
                     search_stats,
                     cached.candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 );
             }
@@ -10357,7 +10919,7 @@ impl ApplicationService {
                     &StoreSearchBatchRequest {
                         batch,
                         workbench,
-                        activate_workbench: true,
+                        activate_workbench,
                     },
                     &cache_key,
                     cache_now,
@@ -10376,6 +10938,9 @@ impl ApplicationService {
         search_stats: Option<FrozenSearchStats>,
         candidates: Vec<SnapshotItem>,
         page_size: u64,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches (session-isolated batch).
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10411,7 +10976,7 @@ impl ApplicationService {
                 .save_search_batch(&StoreSearchBatchRequest {
                     batch,
                     workbench,
-                    activate_workbench: true,
+                    activate_workbench,
                 })
                 .map_err(ApplicationServiceError::from)
         })
@@ -10422,6 +10987,9 @@ impl ApplicationService {
         request: &ApplicationSarSearchAndFreezeRequest,
         continuation_cap: u64,
         bypass_cache: bool,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches (session-isolated batch).
+        activate_workbench: bool,
         progress: &F,
     ) -> Result<unified_search::SarFirstPageOutcome, ApplicationServiceError>
     where
@@ -10507,6 +11075,7 @@ impl ApplicationService {
                     search_stats,
                     candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 )?;
                 return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
@@ -10533,6 +11102,7 @@ impl ApplicationService {
                     Some(stats),
                     cached.candidates,
                     request.page_size,
+                    activate_workbench,
                     progress,
                 )?;
                 return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
@@ -10703,7 +11273,7 @@ impl ApplicationService {
                         &StoreSearchBatchRequest {
                             batch,
                             workbench,
-                            activate_workbench: true,
+                            activate_workbench,
                         },
                         &cache_key,
                         cache_now,
@@ -10746,7 +11316,11 @@ impl ApplicationService {
                 max_candidates: continuation_cap,
             })?;
             store.append_search_batch_staging_candidates(&request.request_id, &candidates)?;
-            store.publish_search_batch_staging_progressive(&request.request_id, remote_total)?;
+            store.publish_search_batch_staging_progressive(
+                &request.request_id,
+                remote_total,
+                !activate_workbench,
+            )?;
             Ok(())
         })?;
         Ok(unified_search::SarFirstPageOutcome::StagedForContinuation(
@@ -10826,16 +11400,21 @@ impl ApplicationService {
         batch_created_at: &str,
         stats: FrozenSearchStats,
         terminal: insar_core::SearchBatchProgressState,
+        // `true` for Manual Workbench continuations (workbench slot + view
+        // eligible); `false` for Agent continuations (session-isolated).
+        activate_workbench: bool,
     ) -> Result<(), ApplicationServiceError> {
         self.mutate_business_store(|store| {
-            let activate_slot = store
-                .load_workbench()?
-                .is_none_or(|wb| wb.batch.created_at.as_str() <= batch_created_at);
+            let activate_slot = activate_workbench
+                && store
+                    .load_workbench()?
+                    .is_none_or(|wb| wb.batch.created_at.as_str() <= batch_created_at);
             store
                 .seal_search_batch_staging_publication(
                     request_id,
                     Some(stats),
                     activate_slot,
+                    activate_workbench,
                     terminal,
                 )
                 .map_err(ApplicationServiceError::from)
@@ -10866,6 +11445,8 @@ impl ApplicationService {
 
     /// Issue #3 R2 B4: plan a route-neutral intent into the reviewed seed
     /// query, then run the unchanged catalogue path and its fallback plan.
+    /// Manual Workbench callers keep the shared workbench slot and the
+    /// per-source view pointer in sync (`activate_workbench = true`).
     pub fn catalog_intent_search_and_freeze_with_progress<F>(
         &self,
         request: &ApplicationCatalogIntentSearchAndFreezeRequest,
@@ -10874,20 +11455,32 @@ impl ApplicationService {
     where
         F: Fn(SarSearchProgressUpdate),
     {
-        self.catalog_intent_search_and_freeze_with_progress_and_options(request, false, progress)
+        self.catalog_intent_search_and_freeze_with_progress_and_options(
+            request, false, true, progress,
+        )
     }
 
+    /// `activate_workbench` is `true` for Manual Workbench searches, which
+    /// freeze a user search that activates the Workbench slot and stays
+    /// eligible for per-source view indexing; `false` for Agent searches,
+    /// whose frozen batches belong to the Agent session workspace only.
     pub fn catalog_intent_search_and_freeze_with_progress_and_options<F>(
         &self,
         request: &ApplicationCatalogIntentSearchAndFreezeRequest,
         bypass_cache: bool,
+        activate_workbench: bool,
         progress: F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
         F: Fn(SarSearchProgressUpdate),
     {
         let planned = plan_catalogue_intent_request(request)?;
-        self.catalog_search_and_freeze_with_progress_and_options(&planned, bypass_cache, progress)
+        self.catalog_search_and_freeze_with_progress_and_options(
+            &planned,
+            bypass_cache,
+            activate_workbench,
+            progress,
+        )
     }
 
     pub fn catalog_search_and_freeze_with_progress<F>(
@@ -10898,13 +11491,18 @@ impl ApplicationService {
     where
         F: Fn(SarSearchProgressUpdate),
     {
-        self.catalog_search_and_freeze_with_progress_and_options(request, false, progress)
+        self.catalog_search_and_freeze_with_progress_and_options(request, false, true, progress)
     }
 
+    /// `activate_workbench` is `true` for Manual Workbench searches, which
+    /// freeze a user search that activates the Workbench slot and stays
+    /// eligible for per-source view indexing; `false` for Agent searches,
+    /// whose frozen batches belong to the Agent session workspace only.
     pub fn catalog_search_and_freeze_with_progress_and_options<F>(
         &self,
         request: &ApplicationCatalogSearchAndFreezeRequest,
         bypass_cache: bool,
+        activate_workbench: bool,
         progress: F,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
     where
@@ -10940,7 +11538,13 @@ impl ApplicationService {
             SarSearchProgressStage::Validating,
             "正在校验目录检索条件",
         ));
-        let result = self.catalog_search_and_freeze_inner(request, bypass_cache, &publish, started);
+        let result = self.catalog_search_and_freeze_inner(
+            request,
+            bypass_cache,
+            activate_workbench,
+            &publish,
+            started,
+        );
         // #22 B slice 3(c): the terminal update of a progressively delivered
         // search names its batch and loaded count, including a cancelled or
         // failed one whose arrived rows were kept.
@@ -10998,6 +11602,10 @@ impl ApplicationService {
         &self,
         request: &ApplicationCatalogSearchAndFreezeRequest,
         bypass_cache: bool,
+        // `true` for Manual Workbench searches (workbench slot + view
+        // eligible); `false` for Agent searches, whose frozen batches stay
+        // isolated from Map Workbench's shared state.
+        activate_workbench: bool,
         progress: &F,
         started: Instant,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
@@ -11152,7 +11760,7 @@ impl ApplicationService {
                     .save_search_batch(&StoreSearchBatchRequest {
                         batch,
                         workbench,
-                        activate_workbench: true,
+                        activate_workbench,
                     })
                     .map_err(ApplicationServiceError::from)
             });
@@ -11238,6 +11846,10 @@ impl ApplicationService {
             chunk: Vec<SnapshotItem>,
             mapped_count: u64,
             progressive: &'a ProgressiveDelivery,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: bool,
         }
 
         impl StagingStreamSink<'_> {
@@ -11255,7 +11867,11 @@ impl ApplicationService {
                     if staged >= insar_store::PROGRESSIVE_PUBLICATION_ROWS {
                         let remote_total = self.progressive.remote_total();
                         self.service
-                            .publish_catalogue_progressive(&self.request.request_id, remote_total)
+                            .publish_catalogue_progressive(
+                                &self.request.request_id,
+                                remote_total,
+                                self.isolated,
+                            )
                             .map_err(application_to_provider_error)?;
                         self.progressive.mark_published(remote_total);
                     }
@@ -11387,6 +12003,10 @@ impl ApplicationService {
             chunk: Vec::with_capacity(CATALOGUE_STREAMING_CHUNK),
             mapped_count: 0,
             progressive: &progressive,
+            // Agent session searches freeze view-ineligible batches; their
+            // loading rows are recorded isolated so restart recovery keeps
+            // them out of Manual Map Workbench's source_views pointer.
+            isolated: !activate_workbench,
         };
         // Once rows are readable, a failed source ends the search with them
         // kept instead of falling back to another source.
@@ -11502,7 +12122,12 @@ impl ApplicationService {
                     ),
                     Err(error) => {
                         let error = ApplicationServiceError::Provider(error);
-                        self.stop_catalogue_staging(&request.request_id, &progressive, &error);
+                        self.stop_catalogue_staging(
+                            &request.request_id,
+                            &progressive,
+                            &error,
+                            activate_workbench,
+                        );
                         return Err(error);
                     }
                 }
@@ -11522,7 +12147,12 @@ impl ApplicationService {
                         let error = ApplicationServiceError::Provider(error);
                         // Cancel or provider failure before publication leaves no
                         // batch, rows or staging; after it the arrived rows are kept.
-                        self.stop_catalogue_staging(&request.request_id, &progressive, &error);
+                        self.stop_catalogue_staging(
+                            &request.request_id,
+                            &progressive,
+                            &error,
+                            activate_workbench,
+                        );
                         return Err(error);
                     }
                 }
@@ -11653,7 +12283,7 @@ impl ApplicationService {
                     .seal_catalog_search_batch_staging_with_cache_streaming(
                         &request.request_id,
                         Some(search_stats),
-                        true,
+                        activate_workbench,
                         &request.search,
                         &cache_key,
                         cache_now,
@@ -11668,7 +12298,12 @@ impl ApplicationService {
             // answer — no batch, rows or staging — even after rows were
             // readable; only a cancel keeps the arrived rows.
             if sar_search_error_is_cancelled(error) {
-                self.stop_catalogue_staging(&request.request_id, &progressive, error);
+                self.stop_catalogue_staging(
+                    &request.request_id,
+                    &progressive,
+                    error,
+                    activate_workbench,
+                );
             } else {
                 let _ = self.abort_catalogue_staging(&request.request_id);
             }
@@ -12842,7 +13477,7 @@ impl ApplicationService {
         let cdse_runtime = self.cdse_session_runtime().ok();
         let cdse_session_pair = cdse_runtime
             .as_ref()
-            .map(|rt| (Arc::clone(&rt.session), rt.network_policy));
+            .map(|rt| (Arc::clone(&rt.session), RwLock::new(rt.network_policy)));
         let worker: Arc<dyn DownloadWorker> = match self.dem_operation_port.as_ref() {
             Some(port) => Arc::new(NativeDemDownloadWorker {
                 base: worker,
@@ -12850,17 +13485,19 @@ impl ApplicationService {
                 store: Some(Arc::clone(&store)),
                 completed_dem_windows: Mutex::new(BTreeMap::new()),
                 transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
-                cdse_session: cdse_session_pair.clone(),
+                cdse_session: cdse_session_pair,
             }),
             None => worker,
         };
         let worker: Arc<dyn DownloadWorker> = Arc::new(Sentinel2L1cBandWorker {
             base: worker,
             cdse_session: cdse_runtime.as_ref().map(|rt| Arc::clone(&rt.session)),
-            network_policy: cdse_runtime
-                .as_ref()
-                .map(|rt| rt.network_policy)
-                .unwrap_or_else(|| self.network_policy(network_routes::ServiceRoute::Ordinary)),
+            network_policy: RwLock::new(
+                cdse_runtime
+                    .as_ref()
+                    .map(|rt| rt.network_policy)
+                    .unwrap_or_else(|| self.network_policy(network_routes::ServiceRoute::Ordinary)),
+            ),
             transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
         });
         let worker: Arc<dyn DownloadWorker> =
@@ -12891,6 +13528,10 @@ impl ApplicationService {
                 dem_settings.max_concurrent_conversions,
             )
             .expect("validated persisted DEM settings"),
+        );
+        scheduler.set_network_policy(
+            self.network_policy(network_routes::ServiceRoute::Ordinary)
+                .route(),
         );
         Ok(ServiceRuntime {
             store,
@@ -13010,10 +13651,14 @@ impl ApplicationService {
     }
 
     /// #22 B slice 3(c): make a staging request readable as a loading batch.
+    // `isolated` marks an Agent session search: its loading batch is never
+    // eligible for Manual Map Workbench's per-source view indexing, including
+    // after restart recovery.
     fn publish_catalogue_progressive(
         &self,
         request_id: &str,
         remote_total: Option<u64>,
+        isolated: bool,
     ) -> Result<(), ApplicationServiceError> {
         self.with_business_runtime(|runtime| {
             let mut store = runtime
@@ -13021,7 +13666,7 @@ impl ApplicationService {
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
             store
-                .publish_search_batch_staging_progressive(request_id, remote_total)
+                .publish_search_batch_staging_progressive(request_id, remote_total, isolated)
                 .map(|_| ())
                 .map_err(ApplicationServiceError::from)
         })
@@ -13047,10 +13692,14 @@ impl ApplicationService {
     /// Seal a loading request early, keeping its arrived rows under truthful
     /// possibly-incomplete statistics. Returns the kept batch id, or `None`
     /// when the request was not loading (already sealed or never published).
+    // `activate_workbench` is `true` for Manual Workbench early-finalized
+    // searches (workbench slot + view eligible); `false` for Agent ones
+    // (session-isolated batch).
     fn finalize_loading_catalogue(
         &self,
         request_id: &str,
         state: SearchBatchProgressState,
+        activate_workbench: bool,
     ) -> Result<Option<String>, ApplicationServiceError> {
         self.with_business_runtime(|runtime| {
             let mut store = runtime
@@ -13066,7 +13715,7 @@ impl ApplicationService {
                 "TYPED_CATALOG",
             );
             Ok(store
-                .finalize_search_batch_staging(request_id, stats, state)?
+                .finalize_search_batch_staging(request_id, stats, state, activate_workbench)?
                 .then_some(loading.batch_id))
         })
     }
@@ -13078,11 +13727,15 @@ impl ApplicationService {
     /// that seal itself fails the request is aborted, so nothing half-written
     /// stays readable; if the runtime is already gone the loading state stays
     /// and the next start marks it interrupted.
+    // `activate_workbench` is `true` for Manual Workbench searches; `false`
+    // for Agent searches, whose kept rows stay isolated from Map Workbench's
+    // shared state.
     fn stop_catalogue_staging(
         &self,
         request_id: &str,
         progressive: &ProgressiveDelivery,
         error: &ApplicationServiceError,
+        activate_workbench: bool,
     ) {
         if !progressive.is_published() {
             let _ = self.abort_catalogue_staging(request_id);
@@ -13093,7 +13746,7 @@ impl ApplicationService {
         } else {
             SearchBatchProgressState::Failed
         };
-        if let Err(error) = self.finalize_loading_catalogue(request_id, state) {
+        if let Err(error) = self.finalize_loading_catalogue(request_id, state, activate_workbench) {
             if !matches!(error, ApplicationServiceError::BusinessRuntimeUnavailable) {
                 let _ = self.abort_catalogue_staging(request_id);
             }
@@ -14190,6 +14843,13 @@ fn dem_operation_phase(operation: &DemTaskOperation) -> &'static str {
 }
 
 fn runtime_has_active_cdse_work(runtime: &ServiceRuntime) -> Result<bool, ApplicationServiceError> {
+    if runtime
+        .scheduler
+        .as_ref()
+        .is_some_and(|scheduler| scheduler.has_running_workers())
+    {
+        return Ok(true);
+    }
     if runtime
         .dispatcher
         .as_ref()
@@ -20683,8 +21343,15 @@ mod tests {
         let active =
             insar_download::DownloadWorker::task_transfer_sample(&worker, "native-dem").unwrap();
         assert_eq!(active.bytes_per_second, 4096.0);
+        assert_eq!(active.network_bytes_received, 4096);
         assert_eq!(active.active_count, 1);
         assert!(active.active_millis >= 1000);
+        let second = worker
+            .transfer_activity
+            .observe_bytes("native-dem", "tile", 1, 10_240, std::time::Instant::now())
+            .unwrap();
+        assert_eq!(second.network_bytes_received, 10_240);
+        assert!(second.bytes_per_second > 0.0);
         worker
             .transfer_activity
             .body_stopped("native-dem", "tile", 1, std::time::Instant::now())
@@ -21218,6 +21885,8 @@ mod tests {
                 source_vertical_datum: None,
                 target_vertical_datum: None,
                 output_mode: None,
+                convert_to_wgs84_ellipsoid: None,
+                export_sarscape: None,
                 created_at: "2026-08-14T00:00:00Z".to_owned(),
             })
             .expect_err("missing Worker must fail closed");

@@ -196,7 +196,7 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
     assert.equal(CARD_REASON_ZH.output_dir_unknown, "ダウンロード先が不明です。カード上で選択してください");
     assert.equal(KNOWN_NETWORK_SOURCES[2].badge_zh, "デフォルト例外");
     assert.equal(getStatusStateConfig("empty").title, "データなし");
-    assert.equal(ROUTE_METADATA.workbench.label, "地図ワークベンチ");
+    assert.equal(ROUTE_METADATA.workbench.label, "マップワークベンチ");
   } finally {
     setCurrentLocale("zh-CN");
   }

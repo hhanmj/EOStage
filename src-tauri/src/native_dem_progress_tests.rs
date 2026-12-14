@@ -5,6 +5,59 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
+fn product_owned_dem_reads_current_route_at_each_execution_start() {
+    let root = std::env::temp_dir().join(format!(
+        "insar-dem-proxy-policy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let store_path = root.join("tasks.sqlite3");
+    let payload = serde_json::json!({
+        "proxy_policy": "product_owned",
+        "proxy_enabled": false,
+        "proxy_url": "",
+    });
+    let write_settings = |enabled: bool| {
+        let settings = insar_application_service::ApplicationNetworkSettings {
+            proxy_enabled: enabled,
+            proxy_url: String::new(),
+            cache_enabled: true,
+            cache_dir: String::new(),
+            cache_limit_mb: 1024,
+            tianditu_token: String::new(),
+            asf_ssl_verify: true,
+        };
+        std::fs::write(
+            root.join("network-settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+    };
+
+    write_settings(false);
+    assert_eq!(
+        super::current_dem_proxy_policy(Some(&store_path), &payload),
+        Some(insar_core::ProxyPolicy::Direct)
+    );
+    write_settings(true);
+    assert_eq!(
+        super::current_dem_proxy_policy(Some(&store_path), &payload),
+        Some(insar_core::ProxyPolicy::System)
+    );
+
+    let legacy = serde_json::json!({ "proxy_enabled": false, "proxy_url": "" });
+    assert_eq!(
+        super::current_dem_proxy_policy(Some(&store_path), &legacy),
+        None
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn native_dem_http_body_reports_activity_before_raster_validation() {
     exercise_http_body(false);
 }
@@ -52,6 +105,7 @@ fn online_dem_vertical_datum_follows_dataset_truth_and_rejects_conflicts() {
 fn exercise_http_body(truncated: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let (first_chunk_tx, first_chunk_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -67,7 +121,10 @@ fn exercise_http_body(truncated: bool) {
             "HTTP/1.1 200 OK\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
-        stream.write_all(b"II*\0\0\0\0\0").unwrap();
+        stream.write_all(b"II*").unwrap();
+        stream.flush().unwrap();
+        first_chunk_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        stream.write_all(b"\0\0\0\0\0").unwrap();
     });
     let root = std::env::temp_dir().join(format!(
         "insar-dem-body-{}-{}",
@@ -91,7 +148,12 @@ fn exercise_http_body(truncated: bool) {
             remaining_bytes: 1024,
         },
         &|| false,
-        &mut |event| events.push(event),
+        &mut |event| {
+            if event == DemTransferEvent::BytesReceived(3) {
+                let _ = first_chunk_tx.send(());
+            }
+            events.push(event);
+        },
     );
     server.join().unwrap();
     assert!(
@@ -100,7 +162,9 @@ fn exercise_http_body(truncated: bool) {
     );
     assert_eq!(events.first(), Some(&DemTransferEvent::BodyStarted));
     assert_eq!(events.last(), Some(&DemTransferEvent::BodyStopped));
+    assert!(events.contains(&DemTransferEvent::BytesReceived(3)));
     assert!(events.contains(&DemTransferEvent::BytesReceived(8)));
+    assert!(!events.contains(&DemTransferEvent::BytesReceived(5)));
     if truncated {
         assert!(result
             .unwrap_err()

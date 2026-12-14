@@ -11,6 +11,7 @@ export type GlobeRasterOverlay = {
   tileUrlTemplate?: string | null;
   maxZoom?: number;
   attribution?: string;
+  opacity?: number;
 };
 
 export type GlobeLayers = {
@@ -18,6 +19,10 @@ export type GlobeLayers = {
   scenes: FeatureCollection;
   selectedScenes: FeatureCollection;
   images: GlobeRasterOverlay[];
+  /** Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in 3D. */
+  externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  aoiOpacity?: number;
+  scenesOpacity?: number;
 };
 
 function validBbox(bbox: Bbox | null | undefined): bbox is Bbox {
@@ -447,6 +452,9 @@ export function buildGlobeLayers(input: {
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
   images?: readonly GlobeRasterOverlay[];
+  externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  aoiOpacity?: number;
+  scenesOpacity?: number;
 }): GlobeLayers {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
   const displayAoiGeometry = aoiGeometry ? unwrapDatelineGeometry(aoiGeometry) : null;
@@ -477,6 +485,9 @@ export function buildGlobeLayers(input: {
     scenes: collection(sceneFeatures),
     selectedScenes: collection(sceneFeatures.filter((feature) => feature.properties.selected)),
     images: (input.images ?? []).filter((image) => validBbox(image.bbox) && Boolean(image.url || image.tileUrlTemplate)),
+    externalVectors: input.externalVectors ?? [],
+    aoiOpacity: input.aoiOpacity,
+    scenesOpacity: input.scenesOpacity,
   };
 }
 

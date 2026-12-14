@@ -27,7 +27,9 @@ use insar_agent_model::{
     block_on, privacy, CancellationToken, Completion, ErrorKind, Message, ModelError, ModelEvent,
     ToolCall, ToolDescription,
 };
-use insar_core::{SnapshotItem, TaskLifecycleStatus};
+use insar_core::{
+    SearchWorkbenchState, SnapshotItem, StoreSearchBatchRequest, TaskLifecycleStatus,
+};
 use insar_store::{AgentApprovalRow, AgentPlanRow, AgentRunFlags, AgentRunRow, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -462,7 +464,101 @@ pub struct SessionWorkspaceState {
     pub cleared_event_seq: Option<u64>,
     #[serde(default)]
     pub workspace_generation: u64,
+    /// Explicitly handed-off scene IDs, surfaced by `workbench_page` as
+    /// session-owned structured metadata rather than a truncated attachment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_item_ids: Vec<String>,
+    /// Batch that owns `selected_item_ids`; selections never move with active batch changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_item_batch_id: Option<String>,
+    /// Imported batches remain session-owned after another batch becomes active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_batch_ids: Vec<String>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentImportWorkbenchBatchRequest {
+    pub source_batch_id: String,
+    pub source_resource_id: Option<String>,
+    #[serde(default)]
+    pub selected_item_ids: Vec<String>,
+    pub aoi_geojson: Option<serde_json::Map<String, Value>>,
+    pub aoi_bbox: Option<Vec<f64>>,
+    pub aoi_label: Option<String>,
+}
+
+impl AgentImportWorkbenchBatchRequest {
+    fn validate(&self) -> Result<(), HostError> {
+        let scalar = |value: &str, max: usize| {
+            !value.is_empty()
+                && value.len() <= max
+                && value == value.trim()
+                && !value.chars().any(char::is_control)
+        };
+        if !scalar(&self.source_batch_id, 128)
+            || self.selected_item_ids.len() > 250
+            || !self
+                .selected_item_ids
+                .iter()
+                .all(|item_id| scalar(item_id, 256))
+        {
+            return Err(HostError::Invalid);
+        }
+        let unique = self.selected_item_ids.iter().collect::<HashSet<_>>().len();
+        if unique != self.selected_item_ids.len() {
+            return Err(HostError::Invalid);
+        }
+        if let Some(resource_id) = self.source_resource_id.as_deref() {
+            if !scalar(resource_id, 128) {
+                return Err(HostError::Invalid);
+            }
+        }
+        if let Some(label) = self.aoi_label.as_deref() {
+            if label.chars().count() > 160 || label.chars().any(char::is_control) {
+                return Err(HostError::Invalid);
+            }
+        }
+        if let Some(bbox) = &self.aoi_bbox {
+            if bbox.len() != 4 || !bbox.iter().all(|value| value.is_finite()) {
+                return Err(HostError::Invalid);
+            }
+            let (west, south, east, north) = (bbox[0], bbox[1], bbox[2], bbox[3]);
+            if !(-180.0..=180.0).contains(&west)
+                || !(-180.0..=180.0).contains(&east)
+                || west >= east
+                || !(-90.0..=90.0).contains(&south)
+                || !(-90.0..=90.0).contains(&north)
+                || south >= north
+            {
+                return Err(HostError::Invalid);
+            }
+        }
+        if let Some(geometry) = &self.aoi_geojson {
+            if !matches!(
+                geometry.get("type").and_then(Value::as_str),
+                Some(
+                    "Polygon"
+                        | "MultiPolygon"
+                        | "Feature"
+                        | "FeatureCollection"
+                        | "GeometryCollection"
+                )
+            ) {
+                return Err(HostError::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentImportWorkbenchBatchResult {
+    pub workspace: SessionWorkspaceState,
+    pub total_count: u64,
+    pub selected_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunSummary {
     pub run_id: String,
@@ -1030,6 +1126,9 @@ pub struct AgentHost<S, M> {
     max_steps: AtomicUsize,
     /// Optional real-time push callback registered by the Tauri shell.
     notifier: Mutex<Option<AgentHostNotifier>>,
+    /// Canonical paths successfully written by approved Agent export steps.
+    /// These exact files may be previewed/opened even outside default roots.
+    exported_files: Mutex<Vec<PathBuf>>,
     /// Trace event kinds whose next write fails (fault injection for tests
     /// of the run-record failure paths; empty in the desktop).
     trace_faults: Mutex<Vec<&'static str>>,
@@ -1314,7 +1413,7 @@ Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW
 当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
-用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；没有时省略，由默认下载目录或用户在确认卡上选择，不要自己写出任何路径。\
+用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；scan_local_directory 的 directory 或本地导出工具的 output_dir 也可填 [local-reference:message_dir]，由主机还原成本机目录；导出时省略 output_dir 则使用默认导出目录。不要自己写出任何路径。\
 用户消息、以前各轮摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，回复中不要复述这些标记，改用「你提供的本机文件」或本地工作目录等自然中文指代。\
 propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。\
 工具结果的 error 为 plan_refused 时，是主机按 reason 拒绝了这个计划，不是用户拒绝，也没有显示确认卡：\
@@ -1324,6 +1423,7 @@ propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input �
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
 面对长周期或跨阶段复合目标（2–6 个阶段目标）时，应使用 goal_manifest（先 define 初始化，再到 bind 严格区分状态：找到候选数据标 candidates_ready 并绑 batch_id、已建任务未验证落盘标 task_created 并绑 task_id、确认任务完成/文件落盘标 delivered 并绑 task_id，最后 check 核对）；零散单次只读查询或简单单步问答不要创建 goal_manifest；仅 task_created 不代表已交付，未完成项必须如实逐项说明。\
+当用户要求查看本地目录内容（审计、去重、盘点下载景）时，直接调用 scan_local_directory（只读目录审计）；当用户要求把整理好的表格、报告、矢量成果落成文件时，使用 propose_plan 提交 export_local_table（csv/xlsx/json/md 表格）、write_local_document（md/txt 报告）或 export_spatial_vector（geojson/kml/kmz/shp 矢量）步骤，经写权限确认后再执行；这些导出只会新建文件，同名时自动加 _1、_2 后缀，绝不覆盖已有文件；output_dir 省略时使用配置的导出目录，directory 与 output_dir 必须是本机绝对目录或 [local-reference:message_dir] 占位符；批次很大的表格/清单/矢量导出优先只传 batch_id（可选 selected_only 与 fields），由主机直接读取本会话冻结批次全量导出，避免手工复制长文件名导致截断；导出结果里的 path 与 filename 如实转述，并可用导出文件卡片向用户提供打开与打开所在文件夹的操作。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -1401,7 +1501,7 @@ fn is_pure_casual_greeting(text: &str) -> bool {
 /// A read tool's input as the model is shown it: the fields, bounds and
 /// required set of the type `host::input_problem` checks (L4 r7: a schema
 /// without `required` let the model send `{}` to workbench_page).
-fn input_schema(tool_id: &str) -> Value {
+pub(crate) fn input_schema(tool_id: &str) -> Value {
     if tool_id == "goal_manifest" {
         return goal_manifest::schema();
     }
@@ -1424,9 +1524,15 @@ fn input_schema(tool_id: &str) -> Value {
         "batch_page" => (
             json!(["batch_id", "revision", "page", "page_size"]),
             json!({"batch_id": id,
-                "revision": {"type": "integer", "minimum": 0,
-                    "description": "该批次自己的 revision（workbench_page 或 batch_page 结果里的 revision，冻结批次为 0），不是任务的 revision"},
-                "page": index, "page_size": page_size}),
+            "revision": {"type": "integer", "minimum": 0,
+                "description": "该批次自己的 revision（workbench_page 或 batch_page 结果里的 revision，冻结批次为 0），不是任务的 revision"},
+            "page": index, "page_size": page_size,
+            "fields": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                "description": "可选精简字段列表，用于一次性列出大量文件名；例如 [\"filename\",\"acquisition_date\"]。常用字段及别名：item_id/scene_id、filename/name、acquisition_date/date、orbit/path/frame、platform/sensor、polarization、size_bytes、provider、selected；未知字段会被忽略并在 fields_ignored 中提示"
+            }}),
         ),
         "search_progress" => (json!(["request_id"]), json!({"request_id": id})),
         "local_raster_inspect" => (json!([]), json!({})),
@@ -1461,6 +1567,82 @@ fn input_schema(tool_id: &str) -> Value {
                 }
             }),
         ),
+        "scan_local_directory" => (
+            json!(["directory"]),
+            json!({
+                "directory": {"type": "string", "minLength": 1, "maxLength": 1024,
+                    "description": "要审计的绝对目录路径，例如下载景所在的文件夹；用户消息目录占位符可填 [local-reference:message_dir]，由主机还原"},
+                "recursive": {"type": "boolean", "description": "是否递归列出子目录中的文件"},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 500,
+                    "description": "最多列出的文件数，默认 200，上限 500"},
+                "extensions": {"type": "array", "items": {"type": "string"},
+                    "description": "只要这些扩展名的文件（小写），省略则列出全部"},
+            }),
+        ),
+        "export_local_table" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 scenes_summary；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["csv", "xlsx", "json", "md"],
+                    "description": "导出格式：csv（带 UTF-8 BOM，Excel 直接打开不乱码）、xlsx、json 或 md"},
+                "columns": {"type": "array", "minItems": 1, "maxItems": 64,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "description": "表头列名"},
+                "rows": {"type": "array", "maxItems": 10000,
+                    "items": {"anyOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "object"},
+                    ]},
+                    "description": "数据行：字符串数组（与 columns 顺序一致）或按列名键控的对象"},
+                "sheet_name": {"type": "string", "maxLength": 31,
+                    "description": "可选；xlsx 的工作表名，默认 Sheet1"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次的全部景并导出（零手工复制，避免长文件名截断）；给出时不得同时给 rows 或 columns"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+                "fields": {"type": "array", "items": {"type": "string"},
+                    "description": "可选；batch_id 表格导出时只取这些列（scene_id、name、acquisition_datetime、flight_direction、relative_orbit、polarization、beam_mode、processing_level、platform、size_bytes）"},
+            }),
+        ),
+        "write_local_document" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 insar_report；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["md", "txt"], "description": "文档格式：md 或 txt"},
+                "content": {"type": "string", "maxLength": 2000000,
+                    "description": "文档正文（Markdown 或纯文本），UTF-8"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次的全部景并生成 Markdown 清单（零手工复制）；给出时不得同时给 content"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+            }),
+        ),
+        "export_spatial_vector" => (
+            json!(["filename", "format"]),
+            json!({
+                "filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "文件名（不含扩展名），例如 footprints；扩展名按 format 自动补齐"},
+                "format": {"type": "string", "enum": ["geojson", "kml", "kmz", "shp"],
+                    "description": "矢量格式：geojson（RFC 7946）、kml（OGC 2.2）、kmz（zip 包内 doc.kml）或 shp（Shapefile 组合）"},
+                "features": {"anyOf": [
+                    {"type": "object", "description": "GeoJSON FeatureCollection"},
+                    {"type": "array", "items": {"type": "object"}, "description": "要素数组"},
+                ],
+                    "description": "WGS84 要素：geometry 支持 Point/LineString/Polygon，properties 可带 scene_id、date、orbit、cloud_cover、label"},
+                "output_dir": {"type": "string", "maxLength": 1024,
+                    "description": "可选；导出目录的绝对路径，省略时用配置的导出目录；用户消息目录占位符可填 [local-reference:message_dir]"},
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                    "description": "可选；直接读取本会话冻结批次中带真实足迹的景并导出（零手工复制）；给出时不得同时给 features"},
+                "selected_only": {"type": "boolean",
+                    "description": "可选；batch_id 模式下只导出批次中勾选的景，默认全部"},
+            }),
+        ),
         "admin_boundary_search" => (
             json!([]),
             json!({
@@ -1481,16 +1663,16 @@ fn input_schema(tool_id: &str) -> Value {
                 "title_zh": {"type": "string", "minLength": 1, "maxLength": 120,
                     "description": "可选总标题（多题模式建议填写）"},
                 "question_zh": {"type": "string", "minLength": 1, "maxLength": 240,
-                    "description": "【单题模式必填】澄清问题正文；严禁与 questions 同时传入"},
+                    "description": "【单题模式必填】澄清问题正文；与 questions 同时传入时会被忽略（以 questions 为准）"},
                 "multi_select": {"type": "boolean",
-                    "description": "【单题模式可选】是否允许复选；严禁与 questions 同时传入"},
+                    "description": "【单题模式可选】是否允许复选；与 questions 同时传入时会被忽略"},
                 "allow_custom": {"type": "boolean",
                     "description": "是否提供「其他/补充说明」自由输入，默认 true"},
                 "options": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
-                    "description": "【单题模式必填】候选项列表；严禁与 questions 同时传入",
+                    "description": "【单题模式必填】候选项列表；与 questions 同时传入时会被忽略",
                     "items": {
                         "type": "object",
                         "required": ["label_zh", "value"],
@@ -1506,7 +1688,7 @@ fn input_schema(tool_id: &str) -> Value {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 4,
-                    "description": "【多题模式必填】结构化多题列表（1到4题）；传入此字段时不得同时传入单题字段 question_zh/options/multi_select",
+                    "description": "【多题模式必填】结构化多题列表（1到4题）；传入此字段时以它为准，同时传入的单题字段 question_zh/options/multi_select 会被忽略",
                     "items": {
                         "type": "object",
                         "required": ["id", "question_zh", "options"],
@@ -2179,6 +2361,22 @@ impl From<run::RunError> for PlanRefusal {
     }
 }
 
+/// File facts for the export tools (path/filename/format/size), so the UI can
+/// render compact final-reply links and open an authorized read-only preview.
+fn export_card_payload(summary: Option<&Value>) -> Option<Value> {
+    let summary = summary?;
+    let exported = summary.get("export")?;
+    Some(json!({
+        "path": exported.get("path").cloned().unwrap_or(Value::Null),
+        "filename": exported.get("filename").cloned().unwrap_or(Value::Null),
+        "format": exported.get("format").cloned().unwrap_or(Value::Null),
+        "row_count": exported.get("row_count").cloned().unwrap_or(Value::Null),
+        "feature_count": exported.get("feature_count").cloned().unwrap_or(Value::Null),
+        "size_bytes": exported.get("size_bytes").cloned().unwrap_or(Value::Null),
+        "renamed_from_existing": exported.get("renamed_from_existing").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// Why a tool call the model made was not carried out (L4 r7 P1-2): a read
 /// tool called directly, or an approved plan step. Like `PlanRefusal`, the
 /// model gets the reason and what to fix, and the run record a `tool_denied`
@@ -2249,6 +2447,11 @@ impl ToolDenial {
             ExecutionError::Stalled => {
                 Self::new(HostError::Invalid.code(), "repeated_result", tool_id)
             }
+            ExecutionError::Run(_) | ExecutionError::Io(_) if is_local_file_tool(tool_id) => {
+                // The write may already have landed before its audit record
+                // failed. Never report a confirmed success or invite replay.
+                Self::new(RECORD_FAILED, "result_unknown", tool_id)
+            }
             ExecutionError::Run(_) | ExecutionError::Io(_) => {
                 Self::new(RECORD_FAILED, "record_failed", tool_id)
             }
@@ -2306,6 +2509,9 @@ impl ToolDenial {
             }
             ("service_invalid_input", "create_task") => {
                 "batch_id、revision 与 item_ids 用 batch_page 读到的批次与产品。".into()
+            }
+            ("service_invalid_input", "admin_boundary_search") => {
+                "不知道编码时省略 provider_object_id，只传 query 或 province；不要把 ?、全部、unknown 这类占位值当编码传入，也不要猜测编码。".into()
             }
             ("service_invalid_input", _) => "核对编号与参数后再试一次。".into(),
             ("account_required", _) => {
@@ -2724,6 +2930,29 @@ fn card_snapshot(
                 "selected_items_preview": [],
             });
             Ok((snapshot, task.snapshot.provider_id, task.snapshot.query))
+        }
+        Some("export_local_table" | "write_local_document" | "export_spatial_vector") => {
+            let snapshot = json!({
+                "source": "local_files",
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": format!("{} ({})", field("filename"), field("format")),
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": input.get("output_dir"),
+                "result_count": input.get("batch_id").map(|_| Value::Null).unwrap_or_else(|| {
+                    input.get("rows").and_then(Value::as_array).map(|rows| json!(rows.len()))
+                        .or_else(|| input.get("features").map(|features| {
+                            features.as_array().map(|items| json!(items.len())).unwrap_or(Value::Null)
+                        })).unwrap_or(Value::Null)
+                }),
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, "local_files".to_owned(), serde_json::Map::new()))
         }
         Some(
             tool @ ("gis_local_process"
@@ -3269,20 +3498,32 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             .or_else(|| safe.get("error"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && *s != "[local]");
         let msg = safe
             .get("message_zh")
             .or_else(|| safe.get("message"))
-            .or_else(|| safe.get("detail"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|m| !m.is_empty() && *m != "[local]");
-        let combined = match (reason, msg) {
+        // Keep the concrete sanitized `detail` (the specific conflict,
+        // e.g. which fields clash) so failed rows explain why; the generic
+        // message_zh alone hides the real cause from the UI and the model.
+        // Skip placeholders and a detail that only restates the message.
+        let detail = safe
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && *d != "[local]" && Some(*d) != msg)
+            .map(|d| d.chars().take(160).collect::<String>());
+        let mut combined = match (reason, msg) {
             (Some(r), Some(m)) => format!("{r}：{m}"),
             (None, Some(m)) => m.to_owned(),
             (Some(r), None) => format!("执行未通过：{r}"),
             (None, None) => "工具调用未成功".to_owned(),
         };
+        if let Some(d) = detail {
+            combined = format!("{combined}（{d}）");
+        }
         let clean = clip_summary_text(&history::outbound_text(&combined), 420);
         return (!clean.is_empty()).then_some(clean);
     }
@@ -3355,6 +3596,65 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             } else {
                 String::new()
             }
+        }
+        "scan_local_directory" => {
+            let total = safe.get("total_files").and_then(Value::as_u64).unwrap_or(0);
+            let eo = safe
+                .get("eo_file_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let zero = safe
+                .get("zero_byte_files")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let dup_names = safe
+                .get("duplicate_basenames")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let dup_dates = safe
+                .get("duplicate_acquisition_dates")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("目录审计：共 {total} 个文件（EO 遥感文件 {eo} 个），零字节 {zero} 个，重名 {dup_names} 组，重复成像日期 {dup_dates} 组")
+        }
+        "export_local_table" | "write_local_document" | "export_spatial_vector" => {
+            let exported = &safe["export"];
+            let filename = exported
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let size = exported
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let renamed = exported
+                .get("renamed_from_existing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let count = exported
+                .get("row_count")
+                .and_then(Value::as_u64)
+                .or_else(|| exported.get("feature_count").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let unit = if safe
+                .get("export")
+                .and_then(|e| e.get("format"))
+                .and_then(Value::as_str)
+                == Some("shp")
+            {
+                "个要素"
+            } else {
+                "行"
+            };
+            let suffix = if renamed {
+                "（同名文件已存在，另存为带 _1 后缀的新文件）"
+            } else {
+                ""
+            };
+            format!("已导出 {filename}（{count}{unit}，{size} 字节）{suffix}")
         }
         "task_overview" => {
             let queue_len = safe.get("queue").and_then(Value::as_array).map(Vec::len);
@@ -5375,16 +5675,25 @@ fn validate_question_card_args(
     };
 
     let has_questions = map.get("questions").is_some_and(|v| !v.is_null());
+    // An empty `questions` array is treated as omitted when legacy
+    // single-question fields are present: Responses strict filling can emit
+    // both, and an empty array carries no question to show. Without those
+    // fields it stays a concrete invalid-parameters request.
+    let questions_is_empty_array = map
+        .get("questions")
+        .is_some_and(|v| v.as_array().is_some_and(|arr| arr.is_empty()));
+    let use_questions = has_questions && !questions_is_empty_array;
     let has_single_fields = ["question_zh", "options", "multi_select"]
         .iter()
         .any(|k| map.get(*k).is_some_and(|v| !v.is_null()));
-    if has_questions && has_single_fields {
-        return Err(
-            "single-question fields (question_zh, options, multi_select) and multi-question field (questions) are mutually exclusive"
-                .into(),
-        );
+    if use_questions && has_single_fields {
+        // Responses strict normalization can force the model to fill every
+        // top-level field, so legacy single-question fields may arrive next to
+        // `questions`. Prefer `questions` (the canonical multi-question form,
+        // where a single question is a length-1 array) and ignore the legacy
+        // single-question fields instead of deadlocking on exclusivity.
     }
-    if has_questions {
+    if use_questions {
         let Some(raw_questions) = map.get("questions").and_then(Value::as_array) else {
             return Err("questions must be an array of 1 to 4 items".into());
         };
@@ -5488,6 +5797,9 @@ fn validate_question_card_args(
         }));
     }
 
+    if has_questions && questions_is_empty_array && !has_single_fields {
+        return Err("questions must be an array of 1 to 4 items".into());
+    }
     let question_zh = map
         .get("question_zh")
         .and_then(Value::as_str)
@@ -6014,6 +6326,13 @@ where
         !self.casual_fast_path
     }
 
+    /// Pure read-only tools with a same-run result cache: a first consecutive
+    /// repeat is served from `read_call_cache` with guidance instead of ending
+    /// the turn (see `AgentLoop::run`).
+    fn is_cacheable_read_tool(&self, tool_id: &str) -> bool {
+        is_cacheable_read_tool(tool_id)
+    }
+
     fn take_pending_vision_messages(&self) -> Vec<Message> {
         let pending = std::mem::take(&mut *lock(&self.pending_vision_messages));
         merge_step_vision_messages(pending)
@@ -6134,6 +6453,195 @@ where
 
     fn reset_failures(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Export one frozen session batch straight to a local file (zero LLM
+    /// copying). `Err(result)` carries the user-facing denial result when the
+    /// batch is not owned by this session or cannot be loaded.
+    fn export_frozen_batch(&self, call: &ToolCall) -> Result<Value, Value> {
+        let mut resolved_arguments = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut resolved_arguments,
+            self.local.message_dir.as_deref(),
+        );
+        let arguments = &resolved_arguments;
+        let batch_id = arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        // Session ownership first: a batch from another session (or an unknown
+        // id) is never readable, so no Store read happens before this check.
+        if !self
+            .host
+            .session_owned_batches(&self.session_id, Some(&self.run_id))
+            .contains(&batch_id)
+        {
+            return Err(json!({
+                "ok": false,
+                "error": "tool_denied",
+                "code": "AGENT_BATCH_NOT_OWNED",
+                "tool_id": call.name,
+                "message_zh": "这个批次不属于当前对话会话，已拒绝读取与导出；请先在本会话重新检索，或导出当前会话已有的冻结批次。",
+                "hint_zh": "batch_id 只能使用本会话检索冻结的批次编号；换一个会话不会带入其他会话的批次。",
+            }));
+        }
+        // Collect checked item IDs from the session workbench state so
+        // selected_only filters by the real checked set.
+        let checked_item_ids = self
+            .host
+            .service()
+            .application_agent_checked_item_ids(&batch_id)
+            .map_err(|error| {
+                json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_UNAVAILABLE",
+                    "tool_id": call.name,
+                    "message_zh": "本机数据库暂时不可用，无法读取批次勾选状态；稍后再试。",
+                    "hint_zh": "重试一次；若持续失败请联系桌面端服务状态。",
+                    "reason": format!("{error:?}"),
+                })
+            })?;
+        let items = match self
+            .host
+            .service
+            .application_load_agent_batch(&batch_id, &checked_item_ids)
+        {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                return Err(json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_NOT_FOUND",
+                    "tool_id": call.name,
+                    "message_zh": "找不到这个冻结批次，可能已被清理或编号不对；请先确认批次仍在本会话中。",
+                    "hint_zh": "batch_id 以 workbench_page 或 batch_page 返回的 search_batch_id 为准。",
+                }));
+            }
+            Err(_) => {
+                return Err(json!({
+                    "ok": false,
+                    "error": "tool_denied",
+                    "code": "AGENT_BATCH_UNAVAILABLE",
+                    "tool_id": call.name,
+                    "message_zh": "本机数据库暂时不可用，无法读取冻结批次；稍后再试。",
+                    "hint_zh": "重试一次；若持续失败请联系桌面端服务状态。",
+                }));
+            }
+        };
+        let default_root = self
+            .host
+            .service
+            .application_default_output_root()
+            .ok()
+            .flatten()
+            .map(|path| path.to_string());
+        let selected_only = arguments
+            .get("selected_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let output_dir = arguments
+            .get("output_dir")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let result = match call.name.as_str() {
+            "export_local_table" => {
+                let request: crate::local_files::ExportTableInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::export_local_table_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.sheet_name.as_deref(),
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    request.fields.as_deref(),
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+            "write_local_document" => {
+                let request: crate::local_files::WriteDocumentInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::write_local_document_from_batch(
+                    &request.filename,
+                    &request.format,
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+            _ => {
+                let request: crate::local_files::ExportVectorInput =
+                    serde_json::from_value(arguments.clone()).map_err(|_| {
+                        json!({
+                            "ok": false,
+                            "error": "tool_denied",
+                            "code": "AGENT_TOOL_ARGS_INVALID",
+                            "tool_id": call.name,
+                            "message_zh": "导出参数格式不对，缺少或多出了内容。",
+                        })
+                    })?;
+                let (_path, exported) = crate::local_files::export_spatial_vector_from_batch(
+                    &request.filename,
+                    &request.format,
+                    output_dir.as_deref(),
+                    &items,
+                    selected_only,
+                    default_root.as_deref(),
+                )
+                .map_err(|error| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_TOOL_ARGS_INVALID",
+                        "tool_id": call.name,
+                        "message_zh": error.to_string(),
+                    })
+                })?;
+                json!({"ok": true, "export": exported})
+            }
+        };
+        Ok(result)
     }
 
     fn handle(&self, call: &ToolCall, round_started: &AtomicBool) -> Result<Value, ModelError> {
@@ -6300,6 +6808,7 @@ where
                 "target_label": target_label,
                 "input_summary": input_summary,
                 "output_summary": output_summary,
+                "export_card": export_card_payload(summary),
             });
             if ended {
                 if let Some(preview) = summary.and_then(|s| extract_boundary_preview(&call.name, s))
@@ -6327,6 +6836,12 @@ where
             );
         };
         round("running", false, None);
+        let mut local_file_args = call.arguments.clone();
+        resolve_local_file_message_dir(
+            &call.name,
+            &mut local_file_args,
+            self.local.message_dir.as_deref(),
+        );
         let mut ext_args = call.arguments.clone();
         if ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null) {
             let session_aoi = self
@@ -7121,6 +7636,79 @@ where
             };
         }
         let mut writer = lock(&self.writer);
+        if matches!(
+            call.name.as_str(),
+            "export_local_table" | "write_local_document" | "export_spatial_vector"
+        ) && call
+            .arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            // Filesystem exports are reviewed writes, never direct reads.
+            // Approved exports execute in the plan path below.
+            if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                self.note_failure();
+                let result = denial.result(&call.arguments);
+                self.host
+                    .record_denial(&mut writer, &denial.event(&result, None));
+                round("failed", true, Some(&result));
+                return Ok(result);
+            }
+            match self.export_frozen_batch(call) {
+                Ok(summary) => {
+                    let safe = crate::run::safe_value(&host::sanitize(&summary))
+                        .unwrap_or_else(|_| json!({"ok": summary.get("ok").cloned().unwrap_or(Value::Null), "note": "result_redacted"}));
+                    let fp = format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&safe).unwrap_or_default())
+                    );
+                    self.host.trace(
+                        &mut writer,
+                        "tool_call",
+                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.host
+                        .trace(
+                            &mut writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": safe,
+                                "sha256": fp,
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.reset_failures();
+                    round("done", true, Some(&summary));
+                    return Ok(summary);
+                }
+                Err(denied) => {
+                    self.note_failure();
+                    self.host.trace(
+                        &mut writer,
+                        "tool_call",
+                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    self.host
+                        .trace(
+                            &mut writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": host::sanitize(&denied),
+                                "observed_at": now(),
+                                "source": "local_store_batch",
+                            }),
+                        )
+                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    round("failed", true, Some(&denied));
+                    return Ok(denied);
+                }
+            }
+        }
         if call.name == "working_aoi_get" {
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
@@ -7191,6 +7779,7 @@ where
                 Some(&self.run_id),
                 self.workspace_generation,
             );
+            let selected_item_ids = self.host.session_selected_item_ids(&self.session_id);
             let resolved = match session_batch {
                 Some((batch_id, rev)) => {
                     let page_u32 = u32::try_from(page_index).unwrap_or(u32::MAX);
@@ -7198,11 +7787,13 @@ where
                     match self
                         .host
                         .service
-                        .application_batch_page(&batch_id, rev, page_u32, size_u32)
+                        .application_batch_page(&batch_id, rev, page_u32, size_u32, None)
                     {
                         Ok(mut val) => {
                             if let Some(obj) = val.as_object_mut() {
                                 obj.insert("scope".into(), json!("agent_session"));
+                                obj.insert("selected_item_ids".into(), json!(selected_item_ids));
+                                obj.insert("selected_count".into(), json!(selected_item_ids.len()));
                             }
                             Ok(val)
                         }
@@ -7221,6 +7812,8 @@ where
                     "page_index": page_index,
                     "page_size": page_size,
                     "scope": "agent_session",
+                    "selected_item_ids": [],
+                    "selected_count": 0,
                 })),
             };
             return match resolved {
@@ -7289,19 +7882,24 @@ where
                 return Ok(result);
             }
         }
-        let outcome = match ToolDenial::before_read(&call.name, &call.arguments) {
+        let read_args = if is_local_file_tool(&call.name) {
+            &local_file_args
+        } else {
+            &call.arguments
+        };
+        let outcome = match ToolDenial::before_read(&call.name, read_args) {
             Some(denial) => Err(denial),
             None => {
                 let read_context = crate::executor::ReadContext {
                     message_file: self.local.message_file.clone(),
                 };
-                match lock(&self.executor).call_read_with_context(
+                match lock(&self.executor).call_read_outcome_with_context(
                     &call.name,
-                    &call.arguments,
+                    read_args,
                     &mut writer,
                     &read_context,
                 ) {
-                    Ok(summary) => Ok(summary),
+                    Ok(outcome) => Ok(outcome),
                     Err(ExecutionError::Stalled) => {
                         let stall_summary = json!({
                             "ok": false,
@@ -7321,21 +7919,22 @@ where
             }
         };
         match outcome {
-            Ok(mut summary) => {
+            Ok(mut outcome) => {
                 if self.truncated.load(Ordering::Acquire) {
                     return Err(ModelError::new(ErrorKind::Cancelled, None));
                 }
                 self.reset_failures();
+                let summary = &mut outcome.summary;
                 if let Some(key) = read_cache_key {
                     lock(&self.read_call_cache).insert(key, summary.clone());
                 }
-                self.record_verified_admin_codes(&call.name, &summary);
+                self.record_verified_admin_codes(&call.name, summary);
                 if call.name == "search_progress" {
                     self.host.record_search_batch(
                         &self.session_id,
                         &self.run_id,
                         (self.run_epoch, &self.truncated, self.workspace_generation),
-                        &summary,
+                        summary,
                         &mut writer,
                     );
                     let observed_req_id = summary
@@ -7344,11 +7943,12 @@ where
                         .or_else(|| call.arguments.get("request_id").and_then(Value::as_str))
                         .map(str::to_owned);
                     if let Some(req_id) = observed_req_id {
-                        lock(&self.circuit_breaker).observe_search_progress(&req_id, &mut summary);
+                        lock(&self.circuit_breaker).observe_search_progress(&req_id, summary);
                     }
                 }
-                round("done", true, Some(&summary));
-                Ok(summary)
+                let card_summary = outcome.local_summary.as_ref().unwrap_or(summary);
+                round("done", true, Some(card_summary));
+                Ok(outcome.summary)
             }
             Err(denial) => {
                 self.note_failure();
@@ -7358,6 +7958,45 @@ where
                 round("failed", true, Some(&result));
                 Ok(result)
             }
+        }
+    }
+}
+
+fn is_local_file_tool(tool_id: &str) -> bool {
+    matches!(
+        tool_id,
+        "scan_local_directory"
+            | "export_local_table"
+            | "write_local_document"
+            | "export_spatial_vector"
+    )
+}
+
+/// The model sees local paths as placeholders. Resolve only the host-owned
+/// message-directory reference for local file tools; arbitrary placeholder
+/// text remains invalid and is rejected by the normal path sandbox.
+fn resolve_local_file_message_dir(tool_id: &str, args: &mut Value, message_dir: Option<&str>) {
+    if !is_local_file_tool(tool_id) {
+        return;
+    }
+    let Some(message_dir) = message_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let Some(object) = args.as_object_mut() else {
+        return;
+    };
+    for field in ["directory", "output_dir"] {
+        let is_reference = object
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| {
+                matches!(
+                    value.trim(),
+                    "[local-reference:message_dir]" | "[local-reference]" | "[local]"
+                )
+            });
+        if is_reference {
+            object.insert(field.to_owned(), Value::String(message_dir.to_owned()));
         }
     }
 }
@@ -7482,15 +8121,123 @@ fn sanitize_incomplete_tool_tail(msgs: &mut Vec<Message>) {
     }
 }
 
+/// Whether a tool result is a structured scene-page result (`batch_page` /
+/// `workbench_page`): an object carrying a `batch_id` and an `items` array.
+/// These carry the exact scene list the model must read, so history compaction
+/// must never collapse them to a tiny raw prefix (which showed only 2-3 scenes).
+fn is_structured_scene_page_result(result: &Value) -> bool {
+    result.as_object().is_some_and(|obj| {
+        obj.get("items").is_some_and(Value::is_array)
+            && obj.get("batch_id").and_then(Value::as_str).is_some()
+    })
+}
+
+/// JSON-aware compaction of a structured scene-page tool message that is too
+/// large for the retained turn budget. Keeps valid JSON and explicit counts
+/// (`truncated`, `returned_count`, `omitted_count`, `page_item_count`), the
+/// `batch_id`, and a note that older history rows were compacted with how to
+/// re-page or export. Returns `false` for anything that is not a scene-page
+/// result so the caller can use its generic path.
+fn compact_scene_page_tool_message(payload: &mut Value, budget: usize) -> bool {
+    let Some(result_obj) = payload.get("result").and_then(Value::as_object).cloned() else {
+        return false;
+    };
+    if !is_structured_scene_page_result(&Value::Object(result_obj.clone())) {
+        return false;
+    }
+    // Already fits the per-message allowance: keep every scene.
+    if serde_json::to_vec(&*payload).is_ok_and(|bytes| bytes.len() <= budget) {
+        return true;
+    }
+    let items = result_obj
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let page_item_count = result_obj
+        .get("page_item_count")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(items.len())
+        .max(items.len());
+    let outer_template = payload.clone();
+    let build = |kept: &[Value]| -> Value {
+        let mut obj = result_obj.clone();
+        // Task row states are advisory and bulky; drop them when compacting.
+        obj.remove("rows");
+        let returned = kept.len();
+        let omitted = page_item_count - returned;
+        obj.insert("items".to_owned(), Value::Array(kept.to_vec()));
+        obj.insert("returned_count".to_owned(), Value::from(returned));
+        obj.insert("page_item_count".to_owned(), Value::from(page_item_count));
+        obj.insert("omitted_count".to_owned(), Value::from(omitted));
+        obj.insert("truncated".to_owned(), Value::Bool(true));
+        obj.insert("history_compacted".to_owned(), Value::Bool(true));
+        // Regenerate `hint` from the final post-compaction counts so an
+        // already-truncated adapter result never keeps a stale "returned 20 /
+        // omitted 80" hint while reporting different counts.
+        obj.insert(
+            "hint".to_owned(),
+            Value::String(format!(
+                "历史轮次超出上下文预算，已按有效 JSON 边界压缩该批次结果：本次返回 {returned} 条，省略 {omitted} 条（page_item_count={page_item_count}）。\
+                 如需完整清单，请按 page_size 分页重新读取该 batch_page，或直接用 batch_id 触发导出。"
+            )),
+        );
+        obj.insert(
+            "history_compaction_note".to_owned(),
+            Value::String(
+                "较早的历史轮次超出上下文预算，已保留有效 JSON 并压缩该批次结果：仅保留前若干景，其余省略；\
+                 请以 returned_count/omitted_count 为准。如需完整清单，请按 page_size 分页重新读取该 batch_page，\
+                 或直接用 batch_id 触发导出。"
+                    .to_owned(),
+            ),
+        );
+        let mut outer = outer_template.clone();
+        if let Some(outer_obj) = outer.as_object_mut() {
+            outer_obj.insert("result".to_owned(), Value::Object(obj));
+        }
+        outer
+    };
+    // Largest prefix of scenes that fits the per-message budget. Always keeps
+    // the structured envelope (counts + note) even at zero scenes.
+    let mut best = build(&[]);
+    let mut low = 0usize;
+    let mut high = items.len();
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let candidate = build(&items[..mid]);
+        if serde_json::to_vec(&candidate).is_ok_and(|bytes| bytes.len() <= budget) {
+            best = candidate;
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    *payload = best;
+    true
+}
+
 fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
     let char_len =
         |slice: &[Message]| -> usize { slice.iter().map(|m| m.content.chars().count()).sum() };
     if char_len(msgs) <= max_chars {
         return;
     }
+    // Give structured scene-page results most of the turn budget instead of
+    // collapsing them into a raw ~1200-char prefix (the original 2-3 scene bug).
+    let tool_budget = (max_chars.saturating_mul(3) / 4)
+        .max(4_000)
+        .min(max_chars.max(512));
     for msg in msgs.iter_mut() {
-        if msg.role == "tool" && msg.content.chars().count() > 2_000 {
-            if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
+        if msg.role != "tool" || msg.content.chars().count() <= 2_000 {
+            continue;
+        }
+        if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
+            if compact_scene_page_tool_message(&mut payload, tool_budget) {
+                msg.content = payload.to_string();
+            } else {
                 let snippet = clip_summary_text(&payload["result"].to_string(), 1_200);
                 payload["result"] = json!({"truncated_for_budget": true, "summary": snippet});
                 msg.content = payload.to_string();
@@ -7498,7 +8245,17 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
         }
     }
     while char_len(msgs) > max_chars {
-        if let Some(pos) = msgs.iter().position(|m| m.role == "assistant_tool_calls") {
+        // Prefer dropping blocks that carry no structured scene-page result, so
+        // a recent batch_page listing survives as long as possible instead of
+        // being the first thing discarded.
+        let mut chosen: Option<(usize, usize)> = None;
+        let mut fallback: Option<(usize, usize)> = None;
+        let mut search_from = 0usize;
+        while let Some(relative) = msgs[search_from..]
+            .iter()
+            .position(|m| m.role == "assistant_tool_calls")
+        {
+            let pos = search_from + relative;
             let mut end = pos + 1;
             while end < msgs.len() && msgs[end].role == "tool" {
                 end += 1;
@@ -7511,10 +8268,26 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
             {
                 end += 1;
             }
-            msgs.drain(pos..end);
-        } else {
-            break;
+            if fallback.is_none() {
+                fallback = Some((pos, end));
+            }
+            let keeps_scene_page = msgs[pos + 1..end].iter().any(|m| {
+                m.role == "tool"
+                    && serde_json::from_str::<Value>(&m.content)
+                        .ok()
+                        .and_then(|v| v.get("result").cloned())
+                        .is_some_and(|result| is_structured_scene_page_result(&result))
+            });
+            if !keeps_scene_page {
+                chosen = Some((pos, end));
+                break;
+            }
+            search_from = pos + 1;
         }
+        let Some((pos, end)) = chosen.or(fallback) else {
+            break;
+        };
+        msgs.drain(pos..end);
     }
     while char_len(msgs) > max_chars && msgs.len() > 2 {
         msgs.remove(1);
@@ -7595,10 +8368,41 @@ where
             activity: Mutex::new(None),
             max_steps: AtomicUsize::new(8),
             notifier: Mutex::new(None),
+            exported_files: Mutex::new(Vec::new()),
             trace_faults: Mutex::new(Vec::new()),
             workspace_publication: Mutex::new(()),
         });
         Ok(host)
+    }
+
+    pub fn service(&self) -> &S {
+        &self.service
+    }
+
+    pub(crate) fn note_exported_file(&self, path: &str) {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return;
+        };
+        let mut files = lock(&self.exported_files);
+        if !files.contains(&path) {
+            files.push(path);
+        }
+        const MAX_EXPORTED_FILES: usize = 512;
+        if files.len() > MAX_EXPORTED_FILES {
+            files.remove(0);
+        }
+    }
+
+    /// `path` must already be canonical; only exact successful export targets
+    /// are admitted, never their parent directories or arbitrary aliases.
+    pub fn is_exported_file(&self, path: &Path) -> bool {
+        self.exported_files()
+            .iter()
+            .any(|candidate| candidate == path)
+    }
+
+    pub fn exported_files(&self) -> Vec<PathBuf> {
+        lock(&self.exported_files).clone()
     }
 
     pub fn max_steps(&self) -> usize {
@@ -8691,6 +9495,35 @@ where
                     ws.active_batch_id = target_batch_id.clone();
                     ws.active_resource_id = target_resource_id.clone();
                     ws.active_batch_revision = target_batch_rev;
+                    if let Some(ws_obj) = snapshot_ws_to_restore.as_ref().and_then(Value::as_object)
+                    {
+                        ws.selected_item_ids = ws_obj
+                            .get("selected_item_ids")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        ws.selected_item_batch_id = ws_obj
+                            .get("selected_item_batch_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        ws.imported_batch_ids = ws_obj
+                            .get("imported_batch_ids")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
                 })
                 .is_ok()
             {
@@ -8758,6 +9591,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8792,6 +9628,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8827,6 +9666,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         if state.workspace_generation != expected_generation {
             return Ok(None);
@@ -8863,6 +9705,9 @@ where
                 active_batch_revision: None,
                 cleared_event_seq: None,
                 workspace_generation: 0,
+                selected_item_ids: Vec::new(),
+                selected_item_batch_id: None,
+                imported_batch_ids: Vec::new(),
             });
         if !state.initialized {
             state.session_id = session_id.to_owned();
@@ -8882,6 +9727,69 @@ where
             .map(|state| state.working_aoi)
     }
 
+    /// Load frozen rows only after the current session/run ownership fence.
+    /// The returned values are host-only and are passed to an already-approved
+    /// exporter; they are never accepted from model arguments.
+    fn load_frozen_batch_items(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        arguments: &Value,
+    ) -> Result<Vec<Value>, ExecutionError> {
+        let batch_id = arguments
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !self
+            .session_owned_batches(session_id, Some(run_id))
+            .contains(batch_id)
+        {
+            return Err(ExecutionError::Service(executor::ErrorClass::Permission));
+        }
+        let selected = self.session_batch_selected_item_ids(session_id, batch_id);
+        let checked_item_ids = match selected {
+            Some(item_ids) => item_ids,
+            None => self
+                .service
+                .application_agent_checked_item_ids(batch_id)
+                .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?,
+        };
+        self.service
+            .application_load_agent_batch(batch_id, &checked_item_ids)
+            .map_err(|_| ExecutionError::Service(executor::ErrorClass::Internal))?
+            .ok_or_else(|| ExecutionError::Service(executor::ErrorClass::Business))
+    }
+
+    fn session_batch_selected_item_ids(
+        &self,
+        session_id: &str,
+        batch_id: &str,
+    ) -> Option<Vec<String>> {
+        let _files = lock(&self.files);
+        let state = self
+            .read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()?;
+        if state.selected_item_batch_id.as_deref() != Some(batch_id) {
+            return None;
+        }
+        Some(state.selected_item_ids)
+    }
+
+    fn session_selected_item_ids(&self, session_id: &str) -> Vec<String> {
+        let _files = lock(&self.files);
+        self.read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()
+            .filter(|state| {
+                state.selected_item_batch_id.is_some()
+                    && state.selected_item_batch_id == state.active_batch_id
+            })
+            .map(|state| state.selected_item_ids)
+            .unwrap_or_default()
+    }
+
     fn session_owned_batches(
         &self,
         session_id: &str,
@@ -8898,6 +9806,12 @@ where
                     .filter(|s| !s.is_empty())
                 {
                     owned.insert(bid.to_owned());
+                }
+                for bid in &ws.imported_batch_ids {
+                    let trimmed = bid.trim();
+                    if !trimmed.is_empty() {
+                        owned.insert(trimmed.to_owned());
+                    }
                 }
             }
         }
@@ -9031,6 +9945,119 @@ where
         latest_from_events.map(|bid| (bid, 0))
     }
 
+    /// Clones the complete frozen Manual Workbench batch into this Agent
+    /// session as a detached snapshot. The global workbench selection is never
+    /// activated or mutated.
+    pub fn session_import_workbench_batch(
+        &self,
+        session_id: &str,
+        request: AgentImportWorkbenchBatchRequest,
+    ) -> Result<AgentImportWorkbenchBatchResult, HostError> {
+        if !valid_id(session_id) {
+            return Err(HostError::Invalid);
+        }
+        let _ = self.session_dir(session_id)?;
+        request.validate()?;
+        let source_batch_id = request.source_batch_id.trim().to_owned();
+        let (mut cloned, source_aoi) = self.service.with_store(|store| {
+            let source = store
+                .load_search_batch(&source_batch_id)?
+                .ok_or(StoreError::NotFound)?;
+            Ok::<_, StoreError>((source.clone(), source.aoi_geojson.clone()))
+        })??;
+        let candidate_ids = cloned
+            .candidates
+            .iter()
+            .map(|item| item.item_id.clone())
+            .collect::<HashSet<_>>();
+        if request
+            .selected_item_ids
+            .iter()
+            .any(|item_id| !candidate_ids.contains(item_id))
+        {
+            return Err(HostError::Invalid);
+        }
+        let batch_id = self.new_id("agent-batch");
+        cloned.batch_id = batch_id.clone();
+        cloned.created_at = rfc3339(std::time::SystemTime::now());
+        if let Some(geometry) = request.aoi_geojson.as_ref() {
+            cloned.aoi_geojson = Some(geometry.clone());
+        }
+        if let Some(label) = request
+            .aoi_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            cloned.aoi_name = label.to_owned();
+        }
+        let total_count = cloned.candidates.len() as u64;
+        let selected_item_ids = request.selected_item_ids.clone();
+        let resource_id = request
+            .source_resource_id
+            .clone()
+            .or_else(|| source_resource_id(&cloned.provider_id, &cloned.query));
+        let store_request = StoreSearchBatchRequest {
+            batch: cloned,
+            workbench: SearchWorkbenchState {
+                batch_id: batch_id.clone(),
+                checked_item_ids: selected_item_ids.clone(),
+                page_index: 0,
+                page_size: 100,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        self.service
+            .with_store(|store| store.save_search_batch(&store_request))??;
+
+        let aoi_bbox = request.aoi_bbox.clone();
+        let aoi_geometry = request.aoi_geojson.clone().or(source_aoi);
+        let aoi_label = request
+            .aoi_label
+            .clone()
+            .unwrap_or_else(|| store_request.batch.aoi_name.clone());
+        let workspace = self.update_workspace_state(session_id, |ws| {
+            ws.initialized = true;
+            ws.working_aoi = if let Some(geometry) = aoi_geometry {
+                json!({
+                    "state": "active",
+                    "source_kind": "manual_workbench_handoff",
+                    "geometry": geometry,
+                    "bbox": aoi_bbox,
+                    "crs": "EPSG:4326",
+                    "display_name": aoi_label,
+                })
+            } else if let Some(bbox) = aoi_bbox {
+                json!({
+                    "state": "active",
+                    "source_kind": "manual_workbench_handoff",
+                    "geometry": Value::Null,
+                    "bbox": bbox,
+                    "crs": "EPSG:4326",
+                    "display_name": aoi_label,
+                })
+            } else {
+                json!({"state": "none"})
+            };
+            if !ws.imported_batch_ids.iter().any(|owned| owned == &batch_id) {
+                ws.imported_batch_ids.push(batch_id.clone());
+            }
+            ws.active_batch_id = Some(batch_id.clone());
+            ws.active_resource_id = resource_id;
+            ws.active_batch_revision = Some(0);
+            ws.selected_item_ids = selected_item_ids.clone();
+            ws.selected_item_batch_id = Some(batch_id);
+            ws.cleared_event_seq = None;
+            ws.workspace_generation = ws.workspace_generation.saturating_add(1);
+        })?;
+        Ok(AgentImportWorkbenchBatchResult {
+            workspace,
+            total_count,
+            selected_count: selected_item_ids.len() as u64,
+        })
+    }
+
     pub fn session_workspace_state(
         &self,
         session_id: &str,
@@ -9056,6 +10083,9 @@ where
             active_batch_revision: None,
             cleared_event_seq: None,
             workspace_generation: 0,
+            selected_item_ids: Vec::new(),
+            selected_item_batch_id: None,
+            imported_batch_ids: Vec::new(),
         };
         if let Ok(page) = self.stream_poll(session_id, 0) {
             for event in page.events.iter().rev() {
@@ -9183,12 +10213,18 @@ where
                 let trimmed = batch.trim();
                 if trimmed.is_empty() {
                     ws.active_batch_id = None;
+                    ws.selected_item_ids.clear();
+                    ws.selected_item_batch_id = None;
                     if active_batch_revision.is_none() {
                         ws.active_batch_revision = None;
                     }
                     ws.cleared_event_seq = cleared_seq;
                     ws.workspace_generation = ws.workspace_generation.saturating_add(1);
                 } else {
+                    if ws.active_batch_id.as_deref() != Some(trimmed) {
+                        ws.selected_item_ids.clear();
+                        ws.selected_item_batch_id = None;
+                    }
                     ws.active_batch_id = Some(trimmed.to_owned());
                 }
             }
@@ -11635,7 +12671,19 @@ where
                     .map_err(|_| refuse("input_invalid").detail("extension input digest error"))?;
                 step_input_sha256 = Some(sha);
             } else if tool_id != "search_start" && tool_id != "working_aoi_set" {
-                if let Some(problem) = host::input_problem(tool_id, &input) {
+                let mut validation_input = input.clone();
+                if is_local_file_tool(tool_id) {
+                    resolve_local_file_message_dir(
+                        tool_id,
+                        &mut input,
+                        local.message_dir.as_deref(),
+                    );
+                    validation_input = input.clone();
+                    if let Some(object) = validation_input.as_object_mut() {
+                        object.remove("event_id");
+                    }
+                }
+                if let Some(problem) = host::input_problem(tool_id, &validation_input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
             }
@@ -12093,6 +13141,12 @@ where
                     expected_generation,
                     |ws| {
                         ws.session_id = session_id.to_owned();
+                        if ws.active_batch_id.as_deref() != Some(batch.as_str())
+                            && ws.selected_item_batch_id.is_some()
+                        {
+                            ws.selected_item_ids.clear();
+                            ws.selected_item_batch_id = None;
+                        }
                         ws.active_batch_id = Some(batch.clone());
                         if resource_id.is_some() {
                             ws.active_resource_id = resource_id.clone();
@@ -12988,12 +14042,39 @@ where
                     executor::authorize_step(store, &plan_id, current, &at, tool_id, &input)
                 });
                 match authorized {
-                    Ok(Ok(tool)) => parked.state.executor.dispatch_authorized(
-                        &tool,
-                        &input,
-                        &mut parked.state.writer,
-                        &at,
-                    ),
+                    Ok(Ok(tool)) => {
+                        let batch_items = if is_local_file_tool(tool_id)
+                            && input
+                                .get("batch_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| !id.trim().is_empty())
+                        {
+                            self.load_frozen_batch_items(&session_id, &run_id, &input)
+                                .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        match batch_items {
+                            Ok(batch_items) => {
+                                let Parked { state, .. } = &mut parked;
+                                let RunState {
+                                    executor: executor_state,
+                                    writer,
+                                    ..
+                                } = state;
+                                executor_state.dispatch_authorized_with_context_and_tracer(
+                                    &tool,
+                                    &input,
+                                    &at,
+                                    &executor::SubmitContext {
+                                        batch_items: batch_items.as_deref(),
+                                    },
+                                    |kind, payload| self.trace(writer, kind, payload),
+                                )
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     Ok(Err(error)) => Err(error),
                     Err(_) => Err(ExecutionError::ToolDenied),
                 }
@@ -13043,6 +14124,8 @@ where
             };
             match outcome {
                 Ok(mut summary) => {
+                    let local_summary = parked.state.executor.take_local_summary();
+                    let progress_summary = local_summary.as_ref().unwrap_or(&summary);
                     let created = if tool_id == "create_task"
                         && summary.get("created") == Some(&json!(true))
                     {
@@ -13055,6 +14138,29 @@ where
                         vec![]
                     };
                     progress(index, tool_id, "done", created);
+                    if is_local_file_tool(tool_id) {
+                        if let Some(path) =
+                            export_card_payload(Some(progress_summary)).and_then(|card| {
+                                card.get("path").and_then(Value::as_str).map(str::to_owned)
+                            })
+                        {
+                            self.note_exported_file(&path);
+                        }
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "tool_round",
+                            json!({
+                                "run_id": run_id,
+                                "call_id": format!("{plan_id}-{index}"),
+                                "tool_id": tool_id,
+                                "status": "done",
+                                "summary_zh": summary_zh(tool_id, &summary),
+                                "export_card": export_card_payload(Some(progress_summary)),
+                            }),
+                        );
+                    }
                     if tool_id == "working_aoi_set"
                         && !self.is_run_stale(&session_id, session_epoch, &truncated)
                     {
@@ -14895,6 +16001,191 @@ mod tests {
         assert_eq!(msgs[1].content, "Done.");
     }
 
+    /// Build a realistic `batch_page` (fields=filename,acquisition_date) tool
+    /// message for `count` scenes, wrapped exactly as `resume_with_vision` writes
+    /// it (`{"id":..., "result": <envelope>}`).
+    fn batch_page_tool_message(count: usize) -> Message {
+        let items: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "filename": format!("S1A_IW_SLC__1SDV_20260101T110626_{i:03}.zip"),
+                    "acquisition_date": format!("2026-01-{:02}T11:06:26Z", (i % 28) + 1),
+                })
+            })
+            .collect();
+        Message {
+            role: "tool".into(),
+            content: json!({
+                "id": "bp1",
+                "result": {
+                    "search_batch_id": "batch-250", "batch_id": "batch-250",
+                    "revision": 0, "page": 0, "page_size": 100,
+                    "total_count": 250, "returned_count": count,
+                    "requested_page_size": 100, "page_item_count": count,
+                    "truncated": false, "omitted_count": 0, "items": items,
+                }
+            })
+            .to_string(),
+        }
+    }
+
+    /// P1 regression: history compaction of a 100-scene batch_page result must
+    /// keep valid JSON with exact counts, not a deceptive 2-3 scene raw prefix.
+    #[test]
+    fn compact_scene_page_tool_message_keeps_valid_json_and_exact_counts() {
+        let mut payload: Value =
+            serde_json::from_str(&batch_page_tool_message(100).content).unwrap();
+        let changed = compact_scene_page_tool_message(&mut payload, 6_000);
+        assert!(changed, "a batch_page result is handled structurally");
+        let result = &payload["result"];
+        assert_eq!(result["batch_id"], "batch-250", "{result}");
+        assert_eq!(result["history_compacted"], true, "{result}");
+        assert_eq!(result["truncated"], true, "{result}");
+        let returned = result["returned_count"].as_u64().unwrap();
+        let omitted = result["omitted_count"].as_u64().unwrap();
+        assert!(
+            returned > 10,
+            "must keep many scenes, not a 2-3 row snippet: {returned}"
+        );
+        assert_eq!(returned + omitted, 100, "counts reconcile: {result}");
+        assert_eq!(result["page_item_count"].as_u64().unwrap(), 100);
+        assert!(
+            result["history_compaction_note"]
+                .as_str()
+                .unwrap()
+                .contains("batch_id"),
+            "{result}"
+        );
+        assert!(result.get("truncated_for_budget").is_none());
+        let reparsed: Value = serde_json::from_str(&payload.to_string()).unwrap();
+        assert_eq!(reparsed["result"]["returned_count"], json!(returned));
+    }
+
+    /// P2 regression: an adapter result that was already truncated to 20 of 100
+    /// scenes and left a stale "20/80" hint must, after further history
+    /// compaction, report the new counts AND a hint regenerated from them.
+    #[test]
+    fn history_compaction_regenerates_hint_for_already_truncated_adapter_result() {
+        let items: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "filename": format!("S1A_IW_SLC__1SDV_20260101T110626_{i:03}.zip"),
+                    "acquisition_date": format!("2026-01-{:02}T11:06:26Z", (i % 28) + 1),
+                })
+            })
+            .collect();
+        let mut payload = json!({
+            "id": "bp1",
+            "result": {
+                "search_batch_id": "batch-250", "batch_id": "batch-250",
+                "revision": 0, "page": 0, "page_size": 100,
+                "total_count": 250, "returned_count": 20, "requested_page_size": 100,
+                "page_item_count": 100, "truncated": true, "omitted_count": 80,
+                "hint": "结果超过工具结果预算，已按有效 JSON 边界截断：本次返回 20 条，省略 80 条（请求 page_size=100）。",
+                "items": items,
+            }
+        });
+        assert!(compact_scene_page_tool_message(&mut payload, 1_500));
+        let result = &payload["result"];
+        let returned = result["returned_count"].as_u64().unwrap();
+        let omitted = result["omitted_count"].as_u64().unwrap();
+        assert!(
+            returned < 20,
+            "history compaction must drop more scenes than the adapter had: {returned}"
+        );
+        assert_eq!(returned + omitted, 100, "counts reconcile: {result}");
+        assert_eq!(result["page_item_count"].as_u64().unwrap(), 100);
+        let hint = result["hint"].as_str().expect("hint must be reset");
+        assert!(
+            hint.contains(&format!("本次返回 {returned} 条")),
+            "hint={hint}"
+        );
+        assert!(hint.contains(&format!("省略 {omitted} 条")), "hint={hint}");
+        assert!(hint.contains("page_item_count=100"), "hint={hint}");
+        assert!(
+            !hint.contains("省略 80 条"),
+            "stale omitted count leaked: {hint}"
+        );
+        assert!(
+            !hint.contains("本次返回 20 条"),
+            "stale returned count leaked: {hint}"
+        );
+    }
+
+    /// P2 regression: an initially untruncated result that history compaction
+    /// newly truncates must carry a non-empty `hint` matching the final counts.
+    #[test]
+    fn history_compaction_sets_hint_when_newly_truncating_untruncated_result() {
+        let mut payload: Value =
+            serde_json::from_str(&batch_page_tool_message(100).content).unwrap();
+        assert!(
+            payload["result"].get("hint").is_none(),
+            "precondition: no hint before compaction"
+        );
+        assert!(compact_scene_page_tool_message(&mut payload, 1_500));
+        let result = &payload["result"];
+        let returned = result["returned_count"].as_u64().unwrap();
+        let omitted = result["omitted_count"].as_u64().unwrap();
+        assert!(returned < 100, "must truncate: {returned}");
+        assert_eq!(returned + omitted, 100, "counts reconcile: {result}");
+        assert_eq!(result["page_item_count"].as_u64().unwrap(), 100);
+        let hint = result["hint"]
+            .as_str()
+            .expect("newly truncated result must carry a hint");
+        assert!(!hint.is_empty(), "hint must not be empty");
+        assert!(
+            hint.contains(&format!("本次返回 {returned} 条")),
+            "hint={hint}"
+        );
+        assert!(hint.contains(&format!("省略 {omitted} 条")), "hint={hint}");
+        assert!(hint.contains("page_item_count=100"), "hint={hint}");
+        assert_eq!(result["history_compacted"], true, "{result}");
+    }
+
+    /// P1 regression end-to-end through the turn budget pass: a 100-scene
+    /// batch_page result must survive as structured JSON with many scenes (never
+    /// the old ~1200-char `truncated_for_budget` summary of 2-3 scenes).
+    #[test]
+    fn clip_oversized_single_turn_does_not_collapse_batch_page_into_a_broken_prefix() {
+        let mut msgs = vec![
+            Message {
+                role: "user".into(),
+                content: "列出这批影像的文件名".into(),
+            },
+            Message {
+                role: "assistant_tool_calls".into(),
+                content: json!({
+                    "text": "",
+                    "tool_calls": [{"id": "bp1", "name": "batch_page",
+                        "arguments": {"batch_id": "batch-250", "revision": 0, "page": 0,
+                            "page_size": 100, "fields": ["filename", "acquisition_date"]}}]
+                })
+                .to_string(),
+            },
+            batch_page_tool_message(100),
+            Message {
+                role: "assistant".into(),
+                content: "完成".into(),
+            },
+        ];
+        assert!(msgs[2].content.chars().count() > 2_000);
+        clip_oversized_single_turn(&mut msgs, 6_000);
+        let tool = msgs
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("the batch_page result must not be silently dropped");
+        let payload: Value = serde_json::from_str(&tool.content).expect("valid JSON");
+        let result = &payload["result"];
+        assert_eq!(result["history_compacted"], true, "{result}");
+        let returned = result["returned_count"].as_u64().unwrap();
+        assert!(
+            returned > 10,
+            "must keep many scenes, not a 2-3 row snippet: {returned}"
+        );
+        assert_eq!(returned + result["omitted_count"].as_u64().unwrap(), 100);
+        assert!(result.get("truncated_for_budget").is_none(), "{result}");
+    }
+
     #[test]
     fn geo_vector_toolset_detection_and_artifact_payload_work_cleanly() {
         assert_eq!(
@@ -15174,5 +16465,29 @@ mod tests {
                 "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
             );
         }
+    }
+
+    #[test]
+    fn local_file_message_dir_references_resolve_only_for_local_tools() {
+        for placeholder in [
+            "[local-reference:message_dir]",
+            "[local-reference]",
+            "[local]",
+        ] {
+            let mut args = json!({"directory": placeholder, "output_dir": placeholder});
+            resolve_local_file_message_dir(
+                "scan_local_directory",
+                &mut args,
+                Some("/tmp/home/Downloads"),
+            );
+            assert_eq!(args["directory"], "/tmp/home/Downloads");
+            assert_eq!(args["output_dir"], "/tmp/home/Downloads");
+        }
+        let mut args = json!({"directory": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("scan_local_directory", &mut args, None);
+        assert_eq!(args["directory"], "[local-reference:message_dir]");
+        let mut args = json!({"output_dir": "[local-reference:message_dir]"});
+        resolve_local_file_message_dir("create_task", &mut args, Some("/tmp/home/Downloads"));
+        assert_eq!(args["output_dir"], "[local-reference:message_dir]");
     }
 }

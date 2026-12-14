@@ -93,6 +93,20 @@ impl crate::ApplicationService {
         policy_for_settings(service, &settings)
     }
 
+    /// Update the existing worker's shared clients without tearing down the
+    /// runtime or disturbing active connection state until the next request.
+    pub(crate) fn apply_live_network_policy(&self) {
+        let policy = self.network_policy(ServiceRoute::Ordinary).route();
+        if let Ok(runtime) = self.runtime.try_lock() {
+            if let Some(scheduler) = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.scheduler.as_ref())
+            {
+                scheduler.set_network_policy(policy);
+            }
+        }
+    }
+
     pub(crate) fn request_network_policy_apply(&self) {
         let state = &self.network_apply;
         state.requested.fetch_add(1, Ordering::AcqRel);
@@ -212,9 +226,9 @@ impl crate::ApplicationService {
 /// cancel that worker.
 pub(crate) fn runtimes_may_transfer(runtimes: &[TaskRuntimeSnapshot]) -> bool {
     runtimes.iter().any(|snapshot| {
-        !snapshot.active_item_ids.is_empty()
-            || (!snapshot.task_paused
-                && matches!(
+        !snapshot.task_paused
+            && (!snapshot.active_item_ids.is_empty()
+                || matches!(
                     snapshot.status,
                     TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
                 ))
@@ -756,6 +770,49 @@ mod tests {
         assert_eq!(
             service.cdse_session_runtime().unwrap().network_policy,
             updated_proxy
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_overview_flushes_pending_network_policy_without_business_operation() {
+        let dir =
+            std::env::temp_dir().join(format!("w1-overview-network-apply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(dir.join("store.sqlite3")),
+        );
+        service
+            .save_network_settings(&ApplicationNetworkSettings {
+                proxy_enabled: true,
+                proxy_url: "http://127.0.0.1:7890".to_owned(),
+                ..ApplicationNetworkSettings::default()
+            })
+            .unwrap();
+        let _dispatcher = service.dispatcher_handle().unwrap();
+        let gate = service.catalogue_policy_gate.lock().unwrap();
+        service
+            .save_network_settings(&ApplicationNetworkSettings {
+                proxy_enabled: true,
+                proxy_url: "http://127.0.0.1:7897".to_owned(),
+                ..ApplicationNetworkSettings::default()
+            })
+            .unwrap();
+        assert!(
+            service.network_apply.requested.load(Ordering::Acquire)
+                > service.network_apply.applied.load(Ordering::Acquire)
+        );
+        drop(gate);
+
+        service.task_overview().unwrap();
+        assert!(
+            service.network_apply.requested.load(Ordering::Acquire)
+                <= service.network_apply.applied.load(Ordering::Acquire)
+        );
+        let _dispatcher = service.dispatcher_handle().unwrap();
+        assert_eq!(
+            service.cdse_session_runtime().unwrap().network_policy,
+            ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap())
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

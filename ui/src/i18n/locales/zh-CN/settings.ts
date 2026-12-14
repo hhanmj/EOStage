@@ -232,6 +232,7 @@ export const settings = {
     tiandituTitle: "天地图（Tianditu）",
     notificationEmail: "通知邮箱",
     gacosNotificationEmail: "GACOS 通知邮箱",
+    companionSaveNoAutoDownloadNotice: "提示：保存账号配置后不会自动开始下载；请完成全部所需账号/凭证配置后，返回重新勾选并提交配套下载。",
   },
   channels: {
     delete: "删除渠道",
@@ -577,8 +578,8 @@ export const settings = {
     portPlaceholder: "例如 7890",
     saving: "保存中…",
     save: "保存网络配置",
-    autoSaveHint: "切换网络模式或完成手动代理填写后将自动保存并立即生效",
-    autoSaved: "网络策略已自动保存并生效",
+    autoSaveHint: "切换网络模式或完成手动代理填写后将自动保存。保存的更改用于新请求；活动任务会在下一个安全边界自动采用，已建立的连接不会切换路线。",
+    autoSaved: "网络策略已保存；新请求使用新设置，活动任务将在安全边界自动采用",
     overridesTitle: "数据源网络通道覆盖说明",
     overridesBadge: "未接入后端持久化",
     overridesDescription: "按数据源独立指定网络通道的功能尚未接入后端持久化存储。当前所有外部数据请求均严格遵循上方配置的全局网络代理策略。",

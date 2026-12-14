@@ -596,13 +596,19 @@ pub fn application_aoi_import(
 }
 
 #[tauri::command]
-pub fn application_aoi_normalize(
+pub async fn application_aoi_normalize(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, ApplicationServiceState>,
     request: ApplicationAoiNormalizeRequest,
 ) -> Result<Value, ShellError> {
     validate_application_window(&window)?;
-    state.aoi_normalize(&request).map_err(application_error)
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .aoi_normalize(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -3244,12 +3250,23 @@ pub async fn check_existing_downloaded_scenes(
     window: tauri::WebviewWindow,
     items: Vec<insar_application_service::ExistingDownloadCheckItem>,
     target_dir: Option<String>,
-) -> Result<Vec<insar_application_service::ExistingDownloadMatch>, ShellError> {
+    search_batch_id: Option<String>,
+    selected_ids: Option<Vec<String>>,
+    all_matching: Option<bool>,
+) -> Result<insar_application_service::ExistingDownloadPrecheckResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ApplicationServiceState>()
-            .check_existing_downloaded_scenes(items, target_dir)
+            .check_existing_downloaded_scenes_precheck(
+                insar_application_service::ExistingDownloadPrecheckRequest {
+                    scenes: items,
+                    target_dir,
+                    search_batch_id,
+                    selected_ids: selected_ids.unwrap_or_default(),
+                    all_matching: all_matching.unwrap_or(false),
+                },
+            )
             .map_err(application_error)
     })
     .await
@@ -3295,7 +3312,11 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
         if let Some(optical_code) = optical_derived_error_code(reason) {
             return ShellError::application_service(optical_code);
         }
-        let context = sanitize_invalid_request_reason(reason);
+        let context = if reason.starts_with("AOI ") || reason.starts_with("AOI_") {
+            sanitize_aoi_invalid_request_reason(reason)
+        } else {
+            sanitize_invalid_request_reason(reason)
+        };
         if context != "invalid request reason redacted" {
             return ShellError::application_service_with_context(code, context);
         }
@@ -3480,6 +3501,36 @@ fn sanitize_diagnostic_values(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    let bounded = trimmed.chars().count() <= 240;
+    let safe = trimmed.chars().all(|character| {
+        character.is_alphanumeric()
+            || character.is_whitespace()
+            || matches!(
+                character,
+                '_' | '-' | '.' | ',' | ':' | ';' | '(' | ')' | '+' | '=' | '>' | '<'
+            )
+    });
+    let lower = trimmed.to_ascii_lowercase();
+    let secret_free = ![
+        "password",
+        "token",
+        "secret",
+        "authorization",
+        "bearer",
+        "http://",
+        "https://",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if bounded && safe && secret_free {
+        trimmed.to_owned()
+    } else {
+        "invalid request reason redacted".to_owned()
+    }
+}
+
 fn sanitize_invalid_request_reason(reason: &str) -> String {
     let trimmed = reason.trim();
     if is_safe_diagnostic_scalar(trimmed, 240) {
@@ -3608,6 +3659,21 @@ mod tests {
     };
     use insar_core::ContractError;
     use serde_json::{json, Map, Value};
+
+    #[test]
+    fn application_error_preserves_localized_aoi_parser_diagnostics() {
+        let error = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 伴随文件 aoi.dbf 超过 67108864 字节上限".to_owned(),
+        });
+        assert_eq!(
+            error.context.as_deref(),
+            Some("AOI 伴随文件 aoi.dbf 超过 67108864 字节上限")
+        );
+        let redacted = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI token=secret-value".to_owned(),
+        });
+        assert_eq!(redacted.context, None);
+    }
 
     #[test]
     fn application_error_projection_discards_write_only_cdse_input() {
@@ -4303,6 +4369,26 @@ pub async fn agent_session_truncate(
             );
         }
         Ok(out)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Explicitly clones the complete Manual Workbench batch into one Agent
+/// session without activating or mutating the global workbench.
+#[tauri::command]
+pub async fn agent_import_workbench_batch(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    request: crate::agent::AgentImportWorkbenchBatchRequest,
+) -> Result<crate::agent::AgentImportWorkbenchBatchResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .host()?
+            .session_import_workbench_batch(&session_id, request)
+            .map_err(agent_error)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -5334,7 +5420,9 @@ pub async fn application_plugins_status(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::inspect_plugins_status_at(&app_data, &rt_plugins).map_err(|err| {
             ShellError::application_service_with_context("V3_PLUGINS_STATUS_FAILED", err)
         })
@@ -5360,7 +5448,9 @@ pub async fn application_plugin_install(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::install_plugin_package_at(&app_data, &rt_plugins, &request).map_err(
             |err| ShellError::application_service_with_context("V3_PLUGIN_INSTALL_FAILED", err),
         )
@@ -5380,7 +5470,9 @@ pub async fn application_plugin_set_enabled(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::set_plugin_enabled_at(&app_data, &rt_plugins, &plugin_id, enabled)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_PLUGIN_TOGGLE_FAILED", err)
@@ -5400,7 +5492,9 @@ pub async fn application_plugin_uninstall(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::uninstall_plugin_package_at(&app_data, &rt_plugins, &plugin_id).map_err(
             |err| ShellError::application_service_with_context("V3_PLUGIN_UNINSTALL_FAILED", err),
         )
@@ -5419,7 +5513,9 @@ pub async fn application_custom_connector_save(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let mut items = crate::application::load_custom_connectors_at(&app_data);
         if let Some(existing) = items.iter_mut().find(|c| c.id == connector.id) {
             *existing = connector;
@@ -5448,7 +5544,9 @@ pub async fn application_custom_connector_delete(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let items: Vec<_> = crate::application::load_custom_connectors_at(&app_data)
             .into_iter()
             .filter(|c| c.id != connector_id)
@@ -5475,7 +5573,9 @@ pub async fn application_custom_connector_probe_tools(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let connector = crate::application::resolve_connector_for_probe_at(
             &app_data,
             &rt_plugins,
@@ -5506,7 +5606,9 @@ pub async fn application_custom_skill_save(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::save_custom_skill_at(&app_data, &skill).map_err(|err| {
             ShellError::application_service_with_context("V3_SKILL_SAVE_FAILED", err)
         })?;
@@ -5528,7 +5630,9 @@ pub async fn application_custom_skill_delete(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::delete_custom_skill_at(&app_data, &skill_id).map_err(|err| {
             ShellError::application_service_with_context("V3_SKILL_DELETE_FAILED", err)
         })?;
@@ -5551,7 +5655,9 @@ pub async fn application_install_custom_skill_from_url(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         let proxy_policy = state.ordinary_proxy_policy();
         crate::application::install_custom_skill_from_url_at(
             &app_data,
@@ -5580,7 +5686,9 @@ pub async fn application_install_custom_skill_from_folder(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_plugins = crate::application::discover_runtime_plugins_dir();
+        let rt_plugins = crate::application::discover_runtime_plugins_dir().map_err(|err| {
+            ShellError::application_service_with_context("V3_PLUGINS_ROOT_UNAVAILABLE", err)
+        })?;
         crate::application::import_custom_skill_folder_at(&app_data, &folder_path).map_err(
             |err| {
                 ShellError::application_service_with_context("V3_SKILL_FOLDER_IMPORT_FAILED", err)
@@ -5661,6 +5769,23 @@ pub async fn application_gis_raster_inspect(
 }
 
 #[tauri::command]
+pub async fn application_gis_raster_probe_source(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
+    request: crate::geodata_tools::GisRasterProbeSourceRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app_data = crate::application::resolve_app_data_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::execute_gis_raster_probe_source(&app_data, &request).map_err(|err| {
+            ShellError::application_service_with_context("V3_GIS_RASTER_PROBE_SOURCE_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_gis_raster_pixel_probe(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, ApplicationServiceState>,
@@ -5720,7 +5845,9 @@ pub async fn application_external_gis_inspect(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_INSPECT_FAILED", err)
+        })?;
         crate::external_gis_bridge::inspect_external_gis_toolchains(
             &rt_root,
             &app_data,
@@ -5744,7 +5871,9 @@ pub async fn application_external_gis_save_prefs(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_SAVE_PREFS_FAILED", err)
+        })?;
         crate::external_gis_bridge::save_external_gis_prefs(&app_data, &prefs).map_err(|err| {
             ShellError::application_service_with_context("V3_EXTERNAL_GIS_SAVE_PREFS_FAILED", err)
         })?;
@@ -5767,7 +5896,9 @@ pub async fn application_external_gis_execute(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_EXTERNAL_GIS_EXECUTE_FAILED", err)
+        })?;
         crate::external_gis_bridge::execute_external_gis_action(&rt_root, &app_data, &request)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_EXTERNAL_GIS_EXECUTE_FAILED", err)
@@ -5787,7 +5918,9 @@ pub async fn application_conda_install_geo_package(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
-        let rt_root = crate::application::discover_runtime_root();
+        let rt_root = crate::application::discover_runtime_root().map_err(|err| {
+            ShellError::application_service_with_context("V3_CONDA_INSTALL_FAILED", err)
+        })?;
         crate::external_gis_bridge::install_conda_geo_package(&rt_root, &app_data, &request)
             .map_err(|err| {
                 ShellError::application_service_with_context("V3_CONDA_INSTALL_FAILED", err)
@@ -6275,11 +6408,10 @@ pub fn dispatch_macos_cdp_command(
         "application_aoi_normalize" => {
             let arg_request: ApplicationAoiNormalizeRequest =
                 extract_cdp_arg(args, "request", "request")?;
-            match application_aoi_normalize(
+            match tauri::async_runtime::block_on(application_aoi_normalize(
                 window.clone(),
-                app.state::<ApplicationServiceState>(),
                 arg_request,
-            ) {
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),
@@ -8657,10 +8789,21 @@ pub fn dispatch_macos_cdp_command(
             let arg_items: Vec<insar_application_service::ExistingDownloadCheckItem> =
                 extract_cdp_arg(args, "items", "items")?;
             let arg_target_dir: Option<String> = extract_cdp_arg(args, "target_dir", "targetDir")?;
+            let arg_search_batch_id: Option<String> =
+                extract_cdp_arg(args, "search_batch_id", "searchBatchId")?;
+            let arg_selected_ids: Vec<String> =
+                extract_cdp_arg::<Option<Vec<String>>>(args, "selected_ids", "selectedIds")?
+                    .unwrap_or_default();
+            let arg_all_matching: bool =
+                extract_cdp_arg::<Option<bool>>(args, "all_matching", "allMatching")?
+                    .unwrap_or(false);
             match tauri::async_runtime::block_on(check_existing_downloaded_scenes(
                 window.clone(),
                 arg_items,
                 arg_target_dir,
+                arg_search_batch_id,
+                Some(arg_selected_ids),
+                Some(arg_all_matching),
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
@@ -9022,6 +9165,23 @@ pub fn dispatch_macos_cdp_command(
                 arg_before_seq,
                 arg_restore_aoi,
                 arg_restore_workspace,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_import_workbench_batch" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            let request: crate::agent::AgentImportWorkbenchBatchRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(agent_import_workbench_batch(
+                window.clone(),
+                arg_session_id,
+                request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
@@ -9904,6 +10064,22 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "application_gis_raster_probe_source" => {
+            let arg_request: crate::geodata_tools::GisRasterProbeSourceRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_gis_raster_probe_source(
+                window.clone(),
+                app.state::<ApplicationServiceState>(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "application_gis_raster_pixel_probe" => {
             let arg_request: insar_gis::RasterPixelProbeRequest =
                 extract_cdp_arg(args, "request", "request")?;
@@ -10316,4 +10492,213 @@ mod commands_error_mapping_tests {
         );
         assert_eq!(shell.context.as_deref(), Some("formal_dem_credential"));
     }
+}
+
+#[tauri::command]
+pub async fn application_scan_local_directory(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ScanDirectoryInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_SCAN_DIRECTORY_INVALID_REQUEST"))?;
+        insar_agent::local_files::scan_local_directory(&request)
+            .map(|summary| serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_SCAN_DIRECTORY_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Legacy command implementation retained for catalog target introspection.
+/// It is deliberately NOT registered in `lib.rs`: filesystem exports may only
+/// execute through the Agent's approved-plan/session boundary.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn application_export_local_table(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ExportTableInput =
+            serde_json::from_value(request)
+                .map_err(|_| ShellError::application_service("V3_EXPORT_TABLE_INVALID_REQUEST"))?;
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
+        insar_agent::local_files::export_local_table(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_TABLE_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Not registered directly; see `application_export_local_table`.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn application_write_local_document(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::WriteDocumentInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_WRITE_DOCUMENT_INVALID_REQUEST"))?;
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
+        insar_agent::local_files::write_local_document(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_WRITE_DOCUMENT_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+/// Not registered directly; see `application_export_local_table`.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn application_export_spatial_vector(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let request: insar_agent::local_files::ExportVectorInput = serde_json::from_value(request)
+            .map_err(|_| ShellError::application_service("V3_EXPORT_VECTOR_INVALID_REQUEST"))?;
+        let app = window.app_handle().clone();
+        let default_root = crate::agent::default_agent_export_root(
+            &app.state::<crate::application::ApplicationServiceState>(),
+        );
+        insar_agent::local_files::export_spatial_vector(&request, default_root.as_deref())
+            .map(|(_, exported)| serde_json::to_value(&exported).unwrap_or(serde_json::Value::Null))
+            .map_err(|error| {
+                ShellError::application_service_with_context(
+                    "V3_EXPORT_VECTOR_FAILED",
+                    error.to_string(),
+                )
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_read_local_file_preview(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::read_local_file_preview(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_LOCAL_FILE_PREVIEW_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+        "content": preview.content,
+        "truncated": preview.truncated,
+        "size_bytes": preview.size_bytes,
+    }))
+}
+
+#[tauri::command]
+pub async fn application_open_local_file(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::open_local_file(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_OPEN_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({"ok": true, "path": path_for_ack.to_string_lossy().to_string()}))
+}
+
+#[tauri::command]
+pub async fn application_reveal_local_file(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        false,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    let directory = resolved
+        .parent()
+        .map(|dir| dir.to_string_lossy().to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::reveal_local_file(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_REVEAL_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+        "directory": directory.unwrap_or_default(),
+    }))
 }

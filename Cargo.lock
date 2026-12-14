@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "eostage-desktop"
-version = "0.1.0-beta.1"
+version = "0.1.1-beta.1"
 dependencies = [
  "base64 0.22.1",
  "cfb",
@@ -2336,12 +2336,14 @@ dependencies = [
  "base64 0.22.1",
  "insar-agent-model",
  "insar-core",
+ "insar-gis",
  "insar-store",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+ "zip",
 ]
 
 [[package]]
@@ -2460,6 +2462,7 @@ dependencies = [
  "sha2",
  "thiserror 1.0.69",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -2474,10 +2477,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "system-configuration",
  "thiserror 1.0.69",
  "tokio",
  "url",
  "uuid",
+ "windows-registry",
  "zeroize",
 ]
 

@@ -890,6 +890,37 @@ impl TaskStore {
         self.update_scheduler_runtime_inner(request, None)
     }
 
+    /// Item 49: the one atomic scheduler deferral of an active item to the
+    /// queued state for its single end-of-batch tail retry. One IMMEDIATE
+    /// transaction re-verifies inside it that the item is still active and
+    /// no user pause is in force, then moves it Active → Queued exactly like
+    /// a user retry would — but silently: no `mark_failed` / `retry_items`
+    /// timeline events, no terminal `download_results` row for an item that
+    /// is still queued and retryable, and `download_progress` untouched so
+    /// a resumed transfer never restarts from 0 B. A concurrent pause or
+    /// cancellation wins: the deferral is refused, not forced.
+    pub fn defer_scheduler_item_for_tail_retry(
+        &mut self,
+        task_id: &str,
+        item_id: &str,
+        occurred_at: &str,
+    ) -> Result<TaskRuntimeSnapshot, StoreError> {
+        if task_id.trim().is_empty() || item_id.trim().is_empty() {
+            return Err(StoreError::invalid(
+                "tail retry deferral needs a task and an item",
+            ));
+        }
+        if occurred_at.trim().is_empty() {
+            return Err(StoreError::invalid("event timestamp is required"));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let runtime = defer_tail_retry_in_transaction(&transaction, task_id, item_id, occurred_at)?;
+        transaction.commit()?;
+        Ok(runtime)
+    }
+
     /// Finish a pre-I/O migration rejection as a terminal, visible local failure.
     ///
     /// In one IMMEDIATE transaction the exact download result/progress rows the
@@ -1096,6 +1127,84 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
         ],
     )?;
     Ok(runtime)
+}
+
+/// Item 49: the transaction body of `defer_scheduler_item_for_tail_retry`.
+/// Mirrors `update_scheduler_runtime_in_transaction`'s state reduction without
+/// writing any task event and without touching download rows: the deferral is
+/// engine-internal bookkeeping, not a user-visible transition.
+fn defer_tail_retry_in_transaction(
+    transaction: &Transaction<'_>,
+    task_id: &str,
+    item_id: &str,
+    occurred_at: &str,
+) -> Result<TaskRuntimeSnapshot, StoreError> {
+    reject_closed_task(transaction, task_id)?;
+    let mut runtime =
+        load_runtime_snapshot_connection(transaction, task_id)?.ok_or(StoreError::NotFound)?;
+    if runtime.task_id != task_id {
+        return Err(StoreError::invalid("runtime task ID differs"));
+    }
+    if !runtime
+        .active_item_ids
+        .iter()
+        .any(|candidate| candidate.as_str() == item_id)
+    {
+        return Err(StoreError::invalid(
+            "only an active item can be deferred for tail retry",
+        ));
+    }
+    // A concurrent user pause or item-level pause wins: never defer under
+    // an explicit user hold.
+    if runtime.task_paused
+        || runtime
+            .paused_item_ids
+            .iter()
+            .any(|candidate| candidate.as_str() == item_id)
+    {
+        return Err(StoreError::invalid(
+            "a user pause blocks tail retry deferral",
+        ));
+    }
+    // Active → Queued directly: the item keeps its .part checkpoint and its
+    // place in the queue; no terminal state and no user-visible command is
+    // involved (RetryItems would require a failed/cancelled item).
+    runtime
+        .active_item_ids
+        .retain(|candidate| candidate.as_str() != item_id);
+    runtime.queued_item_ids.push(item_id.to_owned());
+    runtime.validate().map_err(StoreError::invalid)?;
+    let revision = request_revision_safe(runtime.revision)?;
+    runtime.revision = revision;
+    runtime.updated_at = occurred_at.to_owned();
+    runtime.status = lifecycle_status(&runtime);
+    runtime.validate().map_err(StoreError::invalid)?;
+
+    let revision_sql = sqlite_integer(revision, "task revision")?;
+    let expected_sql = sqlite_integer(revision - 1, "expected task revision")?;
+    let runtime_json = serde_json::to_string(&runtime).map_err(StoreError::Corrupt)?;
+    let changed = transaction.execute(
+        "UPDATE task_runtime SET status = ?1, revision = ?2, updated_at = ?3, state_json = ?4 \
+         WHERE task_id = ?5 AND revision = ?6",
+        params![
+            lifecycle_status_name(&runtime.status),
+            revision_sql,
+            runtime.updated_at,
+            runtime_json,
+            runtime.task_id,
+            expected_sql
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict);
+    }
+    Ok(runtime)
+}
+
+fn request_revision_safe(revision: u64) -> Result<u64, StoreError> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| StoreError::invalid("task revision overflow"))
 }
 
 impl TaskStore {
@@ -1472,7 +1581,16 @@ impl TaskStore {
                          THEN json_extract(result.result_json, '$.failure.code') END,
                     CASE WHEN event.event_type = 'pause_task'
                               AND json_valid(event.payload_json)
-                         THEN json_extract(event.payload_json, '$.pause_reason.kind') END
+                         THEN json_extract(event.payload_json, '$.pause_reason.kind') END,
+                    CASE WHEN event.event_type = 'pause_task'
+                              AND json_valid(event.payload_json)
+                         THEN json_extract(event.payload_json, '$.network_pause') END,
+                    CASE WHEN event.event_type = 'pause_task'
+                              AND json_valid(event.payload_json)
+                         THEN json_extract(event.payload_json, '$.network_resume_exhausted') END,
+                    CASE WHEN event.event_type = 'pause_task'
+                              AND json_valid(event.payload_json)
+                         THEN json_extract(event.payload_json, '$.network_pause_diagnostic') END
              FROM task_events event
              LEFT JOIN download_results result
                ON result.task_id = event.task_id AND result.item_id = event.item_id
@@ -1489,22 +1607,51 @@ impl TaskStore {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<bool>>(7)?,
+                    row.get::<_, Option<bool>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })?;
         let mut items = Vec::new();
         for row in rows {
-            let (sequence, occurred_at, event_type, item_id, error_json, result_code, pause_kind) =
-                row?;
+            let (
+                sequence,
+                occurred_at,
+                event_type,
+                item_id,
+                error_json,
+                result_code,
+                pause_kind,
+                network_pause,
+                network_exhausted,
+                network_diagnostic,
+            ) = row?;
             let sequence = u64::try_from(sequence)
                 .map_err(|_| StoreError::invalid("negative task event sequence"))?;
             if !valid_bounded_scalar(&occurred_at, 30) {
                 return Err(StoreError::invalid("task event timestamp is invalid"));
             }
             let disk_low = pause_kind.as_deref() == Some("disk_low");
-            let (level, event_kind, message_zh) = if disk_low {
-                ("warning", "paused", "磁盘空间不足，任务已自动暂停")
+            let network_pause = network_pause.unwrap_or(false);
+            let network_exhausted = network_exhausted.unwrap_or(false);
+            let (level, event_kind, message_zh) = if network_pause {
+                let message = if network_exhausted {
+                    network_diagnostic.unwrap_or_else(|| {
+                        "网络自动恢复已达上限（3 次），请检查网络或代理设置后手动继续".to_owned()
+                    })
+                } else {
+                    "网络连接中断，任务已自动暂停；网络或代理切换后将自动尝试恢复".to_owned()
+                };
+                ("warning", "paused", message)
+            } else if disk_low {
+                (
+                    "warning",
+                    "paused",
+                    "磁盘空间不足，任务已自动暂停".to_owned(),
+                )
             } else {
-                public_event_description(&event_type)
+                let (level, kind, message) = public_event_description(&event_type);
+                (level, kind, message.to_owned())
             };
             let item_label = item_id.and_then(public_item_label);
             let code = error_json
@@ -1524,7 +1671,7 @@ impl TaskStore {
             let message_zh = if event_type == "mark_failed"
                 && code.as_deref() == Some(SCHEDULER_GENERATION_UNCERTAIN)
             {
-                SCHEDULER_GENERATION_UNCERTAIN_MESSAGE
+                SCHEDULER_GENERATION_UNCERTAIN_MESSAGE.to_owned()
             } else {
                 message_zh
             };

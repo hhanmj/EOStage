@@ -104,6 +104,25 @@ impl GlobalBoundaryProvider for AmbiguousGlobalProvider {
         _limit: usize,
     ) -> ProviderResult<Vec<ProviderBoundaryCandidate>> {
         self.searches.fetch_add(1, Ordering::SeqCst);
+        if query == "Windhoek" {
+            // Namibia (NA) alongside a US candidate so country filtering is observable.
+            return Ok(vec![
+                Self::candidate(
+                    "Windhoek",
+                    "Khomas, Namibia",
+                    "relation:na",
+                    "NA",
+                    [16.8, -22.6, 17.1, -22.5],
+                ),
+                Self::candidate(
+                    "Windhoek District",
+                    "United States",
+                    "relation:us",
+                    "US",
+                    [-100.0, 37.0, -99.0, 38.0],
+                ),
+            ]);
+        }
         if query != "Springfield" {
             return Ok(Vec::new());
         }
@@ -261,6 +280,120 @@ fn boundary_limit_one_still_reports_ambiguity_and_exact_filter_is_enforced() {
     assert_eq!(exact["matched_count"], 1);
     assert_eq!(exact["selection_required"], false);
     assert_eq!(exact["candidates"][0]["admin_code"], "nominatim:relation:2");
+}
+
+#[test]
+fn placeholder_identity_and_region_values_are_normalized_to_not_provided() {
+    // Strict tool-schema filling can push obvious "unknown" placeholders
+    // (? / unknown / none / null / all / 全部) into optional identity and
+    // region fields; they must be treated as not provided, not forwarded
+    // to provider code validation as if they were real codes.
+    let (service, _store, searches, _resolves) = fixture();
+    let mut port = HostPort::new(AgentApplication(Arc::new(service)));
+
+    let placeholders = json!({
+        "query": "Springfield",
+        "city": "全部",
+        "district": "全部",
+        "provider_object_id": "?"
+    });
+    let result = read(&mut port, "application_admin_boundary_search", placeholders);
+    assert_eq!(searches.load(Ordering::SeqCst), 1);
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["matched_count"], 2);
+    assert_eq!(result["selection_required"], true);
+
+    // Case-insensitive ASCII placeholders behave the same, and optional
+    // region / filter placeholders (province, country_code, level) are
+    // normalized too.
+    let upper = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({
+            "query": "Springfield",
+            "city": "ALL",
+            "province": "全部",
+            "country_code": "all",
+            "level": "不限",
+            "provider_object_id": "Unknown"
+        }),
+    );
+    assert_eq!(upper["count"], 2);
+    assert_eq!(upper["matched_count"], 2);
+
+    // A genuine code is still enforced as an exact filter (not dropped).
+    let exact = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({"query": "Springfield", "provider_object_id": "relation:1"}),
+    );
+    assert_eq!(exact["count"], 1);
+    assert_eq!(exact["selection_required"], false);
+}
+
+#[test]
+fn namibia_country_code_is_preserved_while_other_placeholders_are_stripped() {
+    // "NA" is Namibia's ISO alpha-2 code, not an unknown placeholder: the
+    // country filter must keep working for Namibia while n/a / unknown are
+    // still normalized away.
+    let (service, _store, _searches, _resolves) = fixture();
+    let mut port = HostPort::new(AgentApplication(Arc::new(service)));
+
+    let namibia = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({"query": "Windhoek", "country_code": "NA"}),
+    );
+    assert_eq!(namibia["count"], 1, "{namibia}");
+    assert_eq!(namibia["matched_count"], 1, "{namibia}");
+    assert_eq!(namibia["candidates"][0]["country_code"], "NA");
+
+    for stripped in ["n/a", "unknown", "all", "?"] {
+        let upper = read(
+            &mut port,
+            "application_admin_boundary_search",
+            json!({"query": "Windhoek", "country_code": stripped}),
+        );
+        assert_eq!(
+            upper["count"], 2,
+            "{stripped} must be normalized away, not applied as a filter: {upper}"
+        );
+        assert_eq!(upper["matched_count"], 2, "{upper}");
+    }
+}
+
+#[test]
+fn genuine_invalid_codes_and_all_placeholder_inputs_are_rejected() {
+    // Non-placeholder invalid codes keep the strict provider validation;
+    // all-placeholder inputs must not silently resolve to a default search.
+    let (service, _store, searches, _resolves) = fixture();
+    let mut port = HostPort::new(AgentApplication(Arc::new(service)));
+
+    for bad in ["4200", "abc123", "4200001"] {
+        let input = json!({"province": "湖北", "provider_object_id": bad});
+        let error = port
+            .read("application_admin_boundary_search", &input)
+            .err()
+            .unwrap_or_else(|| panic!("{bad} must be rejected"));
+        assert_eq!(error, ErrorClass::InvalidParameters, "{bad}");
+    }
+    assert_eq!(
+        searches.load(Ordering::SeqCst),
+        0,
+        "invalid codes must be rejected before any service call"
+    );
+
+    let all_placeholder = json!({"provider_object_id": "?"});
+    let error = port
+        .read("application_admin_boundary_search", &all_placeholder)
+        .err()
+        .expect("all-placeholder input must be rejected");
+    assert_eq!(error, ErrorClass::InvalidParameters);
+    assert_eq!(
+        searches.load(Ordering::SeqCst),
+        0,
+        "rejected input must not reach the service"
+    );
 }
 
 #[test]

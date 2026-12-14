@@ -178,6 +178,8 @@ fn active_byte_deltas_produce_rate_and_body_stop_resets_it() {
         .observe_bytes("task", "item", 1, 300, base + Duration::from_secs(3))
         .unwrap();
     assert_eq!(second.bytes_per_second, 100.0);
+    assert_eq!(second.network_bytes_received, 300);
+    assert!(second.bytes_per_second > 0.0);
 
     let stopped = tracker
         .body_stopped("task", "item", 1, base + Duration::from_secs(4))

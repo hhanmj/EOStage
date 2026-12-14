@@ -12,7 +12,7 @@ fn schema_32_adds_plans_and_approvals_without_replacing_task_authority() {
     let path = std::env::temp_dir().join(format!("agent-plans-{}-{nonce}.db", std::process::id()));
     let store = TaskStore::open(&path).unwrap();
     let tables = store.table_names().unwrap();
-    assert_eq!(STORE_SCHEMA_VERSION, 43);
+    assert_eq!(STORE_SCHEMA_VERSION, 44);
     assert!(tables.contains(&"agent_plans".to_string()));
     assert!(tables.contains(&"agent_approvals".to_string()));
     assert!(
@@ -36,7 +36,7 @@ fn v31_to_v32_adds_only_agent_tables_and_older_writer_rejects_new_schema() {
     connection.execute_batch("INSERT INTO search_batches(batch_id,provider_id,created_at,snapshot_json) VALUES('frozen-batch','fixture','2026-10-23T09:00:00Z','{\"fixture\":true}'); DROP TABLE agent_approvals; DROP TABLE agent_plans; DROP TABLE agent_runs; DROP TABLE IF EXISTS task_snapshot_heads; DROP TABLE IF EXISTS task_item_rebinds; DROP TABLE IF EXISTS batch_task_items; DROP TABLE IF EXISTS source_views; DROP TABLE IF EXISTS search_batch_headers; PRAGMA user_version = 31;").unwrap();
     drop(connection);
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     let tables = store.table_names().unwrap();
     assert_eq!(
         tables
@@ -369,7 +369,7 @@ fn v33_approvals_are_rebuilt_in_place_and_the_upgrade_is_reentrant() {
     drop(connection);
 
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     let kept = store.agent_approval("plan-old").unwrap().unwrap();
     assert_eq!(kept.approval_id, "approval-old");
     assert_eq!(kept.decided_via, "desktop_card");
@@ -406,7 +406,7 @@ fn v33_approvals_are_rebuilt_in_place_and_the_upgrade_is_reentrant() {
         .unwrap();
     drop(connection);
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     let newest = store.agent_approval("plan-old").unwrap().unwrap();
     assert_eq!(newest.approval_id, "a1", "rows survive a repeated upgrade");
     assert_eq!(newest.mode.as_deref(), Some("auto_approve"));
@@ -460,7 +460,7 @@ fn schema_35_renames_stored_modes_and_keeps_old_rows_readable() {
     drop(connection);
 
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     for (plan_id, via, mode) in [
         ("p-item", "desktop_card", Some("confirm_changes")),
         ("p-quota", "auto_by_mode", Some("auto_approve")),
@@ -485,7 +485,7 @@ fn schema_35_renames_stored_modes_and_keeps_old_rows_readable() {
         .unwrap();
     drop(connection);
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     assert_eq!(
         store
             .agent_approval("p-quota")
@@ -670,8 +670,8 @@ fn schema_36_adds_run_flags_that_default_to_false_and_the_upgrade_is_reentrant()
     };
 
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
-    assert_eq!(STORE_SCHEMA_VERSION, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
+    assert_eq!(STORE_SCHEMA_VERSION, 44);
     assert_eq!(
         store.agent_run("run-old").unwrap().unwrap().status,
         "completed",
@@ -702,7 +702,7 @@ fn schema_36_adds_run_flags_that_default_to_false_and_the_upgrade_is_reentrant()
         .unwrap();
     drop(connection);
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     drop(store);
     assert_eq!(flags(&path), (1, 1));
 }
@@ -739,8 +739,8 @@ fn schema_37_adds_run_usage_that_is_null_before_and_the_upgrade_is_reentrant() {
             .unwrap()
     };
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
-    assert_eq!(STORE_SCHEMA_VERSION, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
+    assert_eq!(STORE_SCHEMA_VERSION, 44);
     drop(store);
     assert_eq!(usage(&path), (None, None));
     let connection = Connection::open(&path).unwrap();
@@ -766,7 +766,7 @@ fn schema_37_adds_run_usage_that_is_null_before_and_the_upgrade_is_reentrant() {
         .unwrap();
     drop(connection);
     let store = TaskStore::open_existing(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     drop(store);
     assert_eq!(usage(&path), (Some(120), Some(30)));
 }

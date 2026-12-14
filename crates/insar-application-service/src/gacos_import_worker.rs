@@ -295,6 +295,10 @@ impl FrozenGacosImport {
 }
 
 impl DownloadWorker for NativeGacosImportWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }

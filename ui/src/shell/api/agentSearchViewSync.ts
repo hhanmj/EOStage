@@ -91,6 +91,9 @@ export function extractSearchResourceIdFromEvents(
       if (disclosure && typeof disclosure === "object") {
         const resId = (disclosure as Record<string, unknown>).resource_id;
         if (typeof resId === "string" && resId.trim().length > 0) {
+          if (stepRec.call_id === callId || stepRec.step_call_id === callId) {
+            return resId.trim();
+          }
           matchedResourceId = resId.trim();
         }
       }

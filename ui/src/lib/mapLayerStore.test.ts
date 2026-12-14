@@ -1,0 +1,345 @@
+import assert from "node:assert/strict";
+import test, { beforeEach } from "node:test";
+import {
+  assignSwipeSlot,
+  clearEphemeralLayers,
+  clearSwipe,
+  getMapLayerStoreSnapshot,
+  moveLayerByDelta,
+  registerExternalMapLayer,
+  removeLayer,
+  reorderLayer,
+  requestZoomToLayer,
+  resetMapLayerStoreForTest,
+  selectActiveSwipePair,
+  selectExternalRenderableLayersBottomUp,
+  selectOrderedLayers,
+  selectRenderableLayersBottomUp,
+  selectWorkspaceState,
+  setGroupVisibility,
+  setLayerOpacity,
+  setLayerPinned,
+  setLayerVisibility,
+  setSwipePosition,
+  subscribeMapLayerStore,
+  syncDerivedMapLayers,
+  unregisterExternalMapLayer,
+  type DerivedMapLayerInput,
+} from "./mapLayerStore.ts";
+
+const BBOX = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" as const };
+
+function sampleDerived(): DerivedMapLayerInput[] {
+  return [
+    {
+      id: "aoi",
+      kind: "aoi",
+      group: "vector",
+      origin: "aoi",
+      title: "Workspace AOI",
+      persistence: "system",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "AOI", color: "#eab308" }] },
+      source: { bbox: BBOX },
+    },
+    {
+      id: "gee:ndvi",
+      kind: "gee_raster",
+      group: "overlay",
+      origin: "gee",
+      title: "NDVI",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 0.88,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { continuous: { min: -0.2, max: 0.85, unit: "NDVI", palette: ["#8c510a", "#1b6b4a"] } },
+      source: { bbox: BBOX, imageUrl: "data:image/png;base64,AA==", geeLayerId: "ndvi" },
+    },
+    {
+      id: "preview:s1",
+      kind: "preview",
+      group: "overlay",
+      origin: "preview",
+      title: "Sentinel-1 Quicklook",
+      persistence: "ephemeral",
+      visible: true,
+      opacity: 1,
+      pinned: false,
+      removable: true,
+      reorderable: true,
+      swipeEligible: true,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "Quicklook", color: "#0284c7" }] },
+      source: { bbox: BBOX, imageUrl: "https://example.invalid/s1.png", sceneId: "s1" },
+    },
+    {
+      id: "agent:s1",
+      kind: "agent_synced",
+      group: "vector",
+      origin: "agent",
+      title: "Synced Agent Layer",
+      persistence: "persistent",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "Agent", color: "#8b5cf6" }] },
+      source: { bbox: BBOX, agentLayerId: "s1" },
+    },
+    {
+      id: "workbench-footprints",
+      kind: "scene_footprint",
+      group: "vector",
+      origin: "workbench",
+      title: "Search Footprints",
+      persistence: "system",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: true,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: { items: [{ label: "Ascending", color: "#2563eb" }] },
+      source: { bbox: BBOX },
+    },
+  ];
+}
+
+beforeEach(() => {
+  resetMapLayerStoreForTest();
+});
+
+test("syncDerivedMapLayers orders AOI on top and preserves user order/opacity across re-syncs", () => {
+  syncDerivedMapLayers("manual", sampleDerived());
+  const initialIds = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+  assert.equal(initialIds[0], "aoi");
+
+  // Reorder preview above gee:ndvi and adjust preview opacity
+  assert.equal(reorderLayer("manual", "preview:s1", "gee:ndvi"), true);
+  setLayerOpacity("manual", "preview:s1", 0.45);
+  setLayerOpacity("manual", "aoi", 1.8);
+
+  // Re-syncing derived props must preserve user's custom order & clamped opacity
+  syncDerivedMapLayers("manual", sampleDerived());
+  const afterSync = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual");
+  assert.ok(afterSync.findIndex((l) => l.id === "preview:s1") < afterSync.findIndex((l) => l.id === "gee:ndvi"));
+  assert.equal(afterSync.find((l) => l.id === "preview:s1")?.opacity, 0.45);
+  assert.equal(afterSync.find((l) => l.id === "aoi")?.opacity, 1);
+
+  // Non-reorderable AOI cannot be moved or displaced
+  assert.equal(moveLayerByDelta("manual", "aoi", 1), false);
+  assert.equal(reorderLayer("manual", "preview:s1", "aoi"), false);
+});
+
+test("group visibility and individual visibility both drive renderable bottom-up layers and zIndex", () => {
+  syncDerivedMapLayers("manual", sampleDerived());
+
+  const before = selectRenderableLayersBottomUp(getMapLayerStoreSnapshot(), "manual");
+  assert.equal(before[before.length - 1]?.id, "aoi");
+  assert.equal(before[before.length - 1]?.renderZIndex, 635);
+
+  // Hide entire overlay group -> neither gee:ndvi nor preview:s1 renders
+  setGroupVisibility("manual", "overlay", false);
+  const overlayHidden = selectRenderableLayersBottomUp(getMapLayerStoreSnapshot(), "manual");
+  assert.equal(overlayHidden.some((l) => l.group === "overlay"), false);
+  assert.equal(overlayHidden.some((l) => l.id === "aoi"), true);
+
+  // Re-show overlay group and hide single layer
+  setGroupVisibility("manual", "overlay", true);
+  setLayerVisibility("manual", "gee:ndvi", false);
+  const singleHidden = selectRenderableLayersBottomUp(getMapLayerStoreSnapshot(), "manual");
+  assert.equal(singleHidden.some((l) => l.id === "gee:ndvi"), false);
+  assert.equal(singleHidden.some((l) => l.id === "preview:s1"), true);
+});
+
+test("pin protects ephemeral layers from clearEphemeralLayers without changing order", () => {
+  syncDerivedMapLayers("manual", sampleDerived());
+  const orderBefore = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+
+  setLayerPinned("manual", "gee:ndvi", true);
+  const orderAfterPin = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+  assert.deepEqual(orderAfterPin, orderBefore);
+
+  const cleared = clearEphemeralLayers("manual");
+  assert.deepEqual(cleared, ["preview:s1"]);
+
+  const remaining = selectOrderedLayers(getMapLayerStoreSnapshot(), "manual").map((l) => l.id);
+  assert.ok(remaining.includes("aoi"));
+  assert.ok(remaining.includes("workbench-footprints"));
+  assert.ok(remaining.includes("agent:s1"));
+  assert.ok(remaining.includes("gee:ndvi"));
+  assert.ok(!remaining.includes("preview:s1"));
+
+  // System layers cannot be removed
+  assert.equal(removeLayer("manual", "aoi"), false);
+  assert.equal(removeLayer("manual", "workbench-footprints"), false);
+});
+
+test("swipe slots enforce distinct eligible layers, clamp position, and clean up on layer removal", () => {
+  syncDerivedMapLayers("manual", sampleDerived());
+
+  // Non-eligible vector layer is rejected
+  assignSwipeSlot("manual", "left", "aoi");
+  assert.equal(selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").swipe.leftLayerId, null);
+
+  assignSwipeSlot("manual", "left", "gee:ndvi");
+  assignSwipeSlot("manual", "right", "preview:s1");
+  setSwipePosition("manual", 120);
+  const active = selectActiveSwipePair(getMapLayerStoreSnapshot(), "manual");
+  assert.ok(active !== null);
+  assert.equal(active.left.id, "gee:ndvi");
+  assert.equal(active.right.id, "preview:s1");
+  assert.equal(active.positionPct, 98);
+
+  // Removing right layer clears swipe automatically
+  assert.equal(removeLayer("manual", "preview:s1"), true);
+  assert.equal(selectActiveSwipePair(getMapLayerStoreSnapshot(), "manual"), null);
+
+  clearSwipe("manual");
+  assert.equal(selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").swipe.positionPct, 50);
+});
+
+test("strict workspace isolation separates manual, agent:draft, and agent:<sessionId> buckets", () => {
+  let notifications = 0;
+  const unsub = subscribeMapLayerStore(() => {
+    notifications += 1;
+  });
+
+  syncDerivedMapLayers("manual", sampleDerived());
+  syncDerivedMapLayers("agent:session-a", sampleDerived().slice(0, 2));
+  syncDerivedMapLayers("agent:draft", []);
+
+  setLayerOpacity("agent:session-a", "gee:ndvi", 0.25);
+  assert.equal(selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").layersById["gee:ndvi"]?.opacity, 0.88);
+  assert.equal(selectWorkspaceState(getMapLayerStoreSnapshot(), "agent:session-a").layersById["gee:ndvi"]?.opacity, 0.25);
+  assert.equal(selectOrderedLayers(getMapLayerStoreSnapshot(), "agent:draft").length, 0);
+  assert.ok(notifications > 0);
+  unsub();
+});
+
+test("declarative external overlay registration plugs in cleanly and survives derived re-syncs", () => {
+  syncDerivedMapLayers("manual", sampleDerived());
+
+  registerExternalMapLayer("manual", {
+    id: "insar:los-velocity",
+    providerId: "insar-velocity-plugin",
+    kind: "external_raster",
+    title: "InSAR LOS Velocity",
+    subtitle: "MintPy mean velocity (mm/yr)",
+    persistence: "persistent",
+    opacity: 0.75,
+    legend: {
+      continuous: {
+        min: -40,
+        max: 40,
+        unit: "mm/yr",
+        palette: ["#b91c1c", "#f8fafc", "#1d4ed8"],
+      },
+    },
+    source: {
+      bbox: BBOX,
+      tileUrlTemplate: "https://example.invalid/insar/{z}/{x}/{y}.png",
+      maxZoom: 16,
+    },
+  });
+
+  // Re-syncing derived props must NOT remove the registered external overlay
+  syncDerivedMapLayers("manual", sampleDerived());
+  const externalRenderable = selectExternalRenderableLayersBottomUp(getMapLayerStoreSnapshot(), "manual");
+  assert.equal(externalRenderable.length, 1);
+  assert.equal(externalRenderable[0].id, "insar:los-velocity");
+  assert.equal(externalRenderable[0].opacity, 0.75);
+  assert.equal(externalRenderable[0].source.externalProviderId, "insar-velocity-plugin");
+
+  // Zoom request works for external layers
+  assert.equal(requestZoomToLayer("manual", "insar:los-velocity"), true);
+  assert.equal(selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").viewportCommand?.layerId, "insar:los-velocity");
+
+  // Unregister removes it cleanly
+  assert.equal(unregisterExternalMapLayer("manual", "insar:los-velocity"), true);
+  assert.equal(selectExternalRenderableLayersBottomUp(getMapLayerStoreSnapshot(), "manual").length, 0);
+});
+
+test("authoritativeVisible system layers follow derived state while user toggles persist for other origins", () => {
+  syncDerivedMapLayers("manual", sampleDerived());
+
+  // basemap-style system record: derived visible flag is authoritative on re-sync
+  syncDerivedMapLayers("manual", [
+    ...sampleDerived(),
+    {
+      id: "system:basemap",
+      kind: "basemap",
+      group: "overlay",
+      origin: "workbench",
+      title: "Basemap",
+      persistence: "system",
+      visible: true,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: {},
+      authoritativeVisible: true,
+    },
+  ]);
+  const basemap = selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").layersById["system:basemap"];
+  assert.equal(basemap?.visible, true);
+
+  syncDerivedMapLayers("manual", [
+    ...sampleDerived(),
+    {
+      id: "system:basemap",
+      kind: "basemap",
+      group: "overlay",
+      origin: "workbench",
+      title: "Basemap",
+      persistence: "system",
+      visible: false,
+      opacity: 1,
+      pinned: true,
+      removable: false,
+      reorderable: false,
+      swipeEligible: false,
+      status: "ready",
+      capabilities: { flat: true, globe: true },
+      legend: {},
+      source: {},
+      authoritativeVisible: true,
+    },
+  ]);
+  assert.equal(
+    selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").layersById["system:basemap"]?.visible,
+    false,
+  );
+
+  // Non-authoritative workbench layers keep user toggles across re-syncs
+  setLayerVisibility("manual", "workbench-footprints", false);
+  syncDerivedMapLayers("manual", sampleDerived());
+  assert.equal(
+    selectWorkspaceState(getMapLayerStoreSnapshot(), "manual").layersById["workbench-footprints"]?.visible,
+    false,
+  );
+});

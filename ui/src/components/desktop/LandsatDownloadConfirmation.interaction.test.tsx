@@ -14,7 +14,12 @@ import {
 import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
 import type { DownloadBatchContext } from "../../lib/bridge";
 
-test.afterEach(() => clearTestDesktopShellBridge());
+const { cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
+
+test.afterEach(() => {
+  cleanup();
+  clearTestDesktopShellBridge();
+});
 
 const source: DownloadBatchContext = {
   batch_id: "source-batch",
@@ -251,4 +256,124 @@ test("Issue #46: USGS_M2M_AUTH_INVALID surfaces credential error instead of sess
     resolveAccountActionFromError(deferred.deferredError, "science.landsat.c2-l2.v1"),
     { actionAccountId: "usgs_m2m", actionLabel: "前往配置 USGS M2M 账号" },
   );
+});
+
+test("LandsatDownloadConfirmation applies duplicatePolicy on confirm (skips intact scenes or aborts when all skipped)", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      landsatAssetDetails: async () => ({ ok: false, error: "fixture: no catalog", code: "V3_APPLICATION_UNAVAILABLE" }),
+    },
+  });
+  const deferredConfirmations: Array<readonly string[]> = [];
+  let allSkippedCount = 0;
+
+  const { rerender } = render(
+    <LandsatDownloadConfirmation
+      request={{
+        batchContext: {
+          batch_id: "batch-landsat-dup",
+          created_at: "2026-04-20T00:00:00Z",
+          aoi_name: "Beijing",
+          aoi_geojson: null,
+          query: {},
+          page_index: 0,
+          page_size: 20,
+          revision: 1,
+        },
+        itemIds: ["LC08_001", "LC08_002"],
+        outputRoot: "F:/downloads/landsat",
+        concurrency: 2,
+        taskPolicy: "manual",
+      }}
+      duplicatePolicy="skip"
+      precheckResult={{
+        existing_count: 1,
+        existing_scenes: [{ scene_id: "LC08_001", path: "F:/downloads/landsat/LC08_001", size_bytes: 1024 }],
+        complete_existing: [
+          {
+            scene_id: "LC08_001",
+            file_name: "LC08_001",
+            path: "F:/downloads/landsat/LC08_001",
+            actual_bytes: 1024,
+          },
+        ],
+        corrupted_or_incomplete: [],
+      }}
+      onClose={() => undefined}
+      onTaskCreated={() => undefined}
+      onAllExistingSkipped={() => {
+        allSkippedCount += 1;
+      }}
+      onDeferToDownloadCenter={(confirmed) => {
+        deferredConfirmations.push(confirmed.selectedProductIds);
+      }}
+    />,
+  );
+
+  await waitFor(() => {
+    assert.ok(screen.getByRole("button", { name: "创建下载任务" }));
+  });
+  fireEvent.click(screen.getByRole("button", { name: "创建下载任务" }));
+  await waitFor(() => {
+    assert.equal(deferredConfirmations.length, 1);
+  });
+  assert.deepEqual(deferredConfirmations[0], ["LC08_002"]);
+  assert.equal(allSkippedCount, 0);
+
+  // When all selected scenes are intact and policy is skip, onAllExistingSkipped fires with 0 deferred tasks
+  rerender(
+    <LandsatDownloadConfirmation
+      request={{
+        batchContext: {
+          batch_id: "batch-landsat-dup-all",
+          created_at: "2026-04-20T00:00:00Z",
+          aoi_name: "Beijing",
+          aoi_geojson: null,
+          query: {},
+          page_index: 0,
+          page_size: 20,
+          revision: 2,
+        },
+        itemIds: ["LC08_001"],
+        outputRoot: "F:/downloads/landsat",
+        concurrency: 2,
+        taskPolicy: "manual",
+      }}
+      duplicatePolicy="skip"
+      precheckResult={{
+        existing_count: 1,
+        existing_scenes: [{ scene_id: "LC08_001", path: "F:/downloads/landsat/LC08_001", size_bytes: 1024 }],
+        complete_existing: [
+          {
+            scene_id: "LC08_001",
+            file_name: "LC08_001",
+            path: "F:/downloads/landsat/LC08_001",
+            actual_bytes: 1024,
+          },
+        ],
+        corrupted_or_incomplete: [],
+      }}
+      onClose={() => undefined}
+      onTaskCreated={() => undefined}
+      onAllExistingSkipped={() => {
+        allSkippedCount += 1;
+      }}
+      onDeferToDownloadCenter={(confirmed) => {
+        deferredConfirmations.push(confirmed.selectedProductIds);
+      }}
+    />,
+  );
+
+  await waitFor(() => {
+    assert.ok(screen.getByRole("button", { name: "创建下载任务" }));
+  });
+  fireEvent.click(screen.getByRole("button", { name: "创建下载任务" }));
+  await waitFor(() => {
+    assert.equal(allSkippedCount, 1);
+  });
+  assert.equal(deferredConfirmations.length, 1);
 });

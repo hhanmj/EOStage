@@ -30,3 +30,30 @@ for (const locale of ["en", "ja"] as const satisfies readonly Locale[]) {
     }
   });
 }
+
+test("ja locale has no Simplified-Chinese-only characters or untranslated English orbit labels", () => {
+  const simplifiedOnly = /[为这那哪么什吗呢吧啊哦请您们还选设确认删网络错误败载击个没时仅页张项级图层线输显隐开关启继续试导详态进结标签类间录夹账码权凭证统检验编辑复闭发处执运无暂许说帮]/;
+  const ja = flatten(MESSAGES.ja);
+  const zh = flatten(MESSAGES["zh-CN"]);
+
+  for (const [key, value] of ja) {
+    assert.equal(
+      simplifiedOnly.test(value),
+      false,
+      `ja.${key} contains Simplified-Chinese-only character: ${JSON.stringify(value)}`,
+    );
+    const zhValue = zh.get(key);
+    if (zhValue && value === zhValue && /[\u4e00-\u9fff]/.test(value)) {
+      const cjkCount = (value.match(/[\u4e00-\u9fff]/g) ?? []).length;
+      assert.ok(
+        cjkCount <= 6,
+        `ja.${key} is identical to zh-CN with ${cjkCount} CJK chars: ${JSON.stringify(value)}`,
+      );
+    }
+  }
+
+  assert.notEqual(MESSAGES.ja.mapWorkbench.row.ascending, "Ascending");
+  assert.notEqual(MESSAGES.ja.mapWorkbench.row.descending, "Descending");
+  assert.notEqual(MESSAGES.ja.panels.map.ascending, "Ascending");
+  assert.notEqual(MESSAGES.ja.panels.map.descending, "Descending");
+});

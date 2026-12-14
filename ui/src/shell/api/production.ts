@@ -40,7 +40,7 @@ import { defaultUnifiedClient } from "./unifiedClient.ts";
 import { projectSnapshotItemToSceneRow, formatBytes } from "./rowProjection.ts";
 import { projectFrozenItemToScene } from "../../lib/applicationServiceProjection.ts";
 import { isTauriDesktopHost, getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
-import { humanTaskLabel } from "./taskCardNaming.ts";
+import { humanTaskLabel, isDemTaskSummary } from "./taskCardNaming.ts";
 import { isTaskHistoryRow } from "./taskLogic.ts";
 
 export const isFixtureBackend = (): boolean => false;
@@ -253,6 +253,7 @@ export async function createTask(
     ...(options?.include_precise_orbit === undefined
       ? {}
       : { include_precise_orbit: options.include_precise_orbit }),
+    ...(options?.reacquire_requested === true ? { reacquire_requested: true } : {}),
   });
 }
 
@@ -329,7 +330,7 @@ export async function getAccountStatuses(): Promise<AccountStatus[]> {
  * 因此依 dataset_id 前缀推导类目：dataset_id 以 "dem." 开头为 dem_convert，否则为 scene_download。
  */
 export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary): ApplicationTask {
-  const isDem = typeof summary.dataset_id === "string" && summary.dataset_id.startsWith("dem.");
+  const isDem = isDemTaskSummary(summary);
   const batchId = (summary.batch_id || "").trim();
   const isExpandedAssetBatch =
     batchId.startsWith("landsat-assets-batch-")
@@ -354,19 +355,42 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
   return {
     task_id: summary.task_id,
     revision: summary.revision,
+    ...(batchId ? { batch_id: batchId } : {}),
     category: isDem ? "dem_convert" : "scene_download",
     name: title,
     provider: subtitle,
     source_provider_id: summary.provider_id,
     task_type: summary.task_type,
-    dataset: summary.dataset_id ?? "—",
+    dataset: summary.dataset_id ?? "",
     status: summary.status,
     done_bytes: summary.transferred_bytes,
     total_bytes: summary.total_bytes,
     source_total_bytes: summary.source_total_bytes ?? null,
-    speed_formatted: summary.bytes_per_second ? `${formatBytes(summary.bytes_per_second)}/s` : undefined,
+    network_bytes_received: summary.network_bytes_received ?? null,
+    ...(summary.operation
+      ? { data_channel: summary.operation.source_provider ?? "" }
+      : {}),
+    ...(summary.operation?.bbox?.length === 4
+      ? { bbox: summary.operation.bbox as [number, number, number, number] }
+      : {}),
+    bytes_per_second:
+      typeof summary.bytes_per_second === "number" && Number.isFinite(summary.bytes_per_second)
+        ? Math.max(0, summary.bytes_per_second)
+        : undefined,
+    speed_formatted:
+      typeof summary.bytes_per_second === "number" &&
+      Number.isFinite(summary.bytes_per_second) &&
+      summary.bytes_per_second > 0
+        ? `${formatBytes(summary.bytes_per_second)}/s`
+        : undefined,
     items_count: summary.selected_count,
-    ...(isExpandedAssetBatch ? { items_unit: "files" as const } : {}),
+    ...(isExpandedAssetBatch ||
+    summary.auxiliary_kind === "AUX_POEORB" ||
+    summary.auxiliary_kind === "AUX_RESORB" ||
+    summary.provider_id === "sentinel1.orbit" ||
+    summary.task_id.toLowerCase().endsWith("-orbit")
+      ? { items_unit: "files" as const }
+      : {}),
     completed_items_count: summary.completed_count,
     failed_items_count: summary.failed_count,
     created_at: summary.created_at,
