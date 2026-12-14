@@ -154,6 +154,22 @@ const SAR_ORBITAL_IDS = new Set<string>([
 ]);
 
 /**
+ * 后端条目投影不含任何离散同幅空间键（无 Frame / Burst / 图幅号）的数据集：
+ * 打开「同幅归组」只会逐景堆出未确认分组，属于误导开关。
+ * 后端实际投影出真实空间键时（防御性）仍允许归组。
+ */
+const NO_SPATIAL_STACK_KEY_RESOURCE_IDS = new Set<string>([
+  "science.aria.s1-gunw.v1",
+  "aria_s1_gunw",
+  "science.aws.sentinel-1-grd.v1",
+  "aws_sentinel1_grd",
+  "science.mpc.sentinel-1-rtc.v1",
+  "mpc_s1_rtc",
+  "science.isro.eos04.mrs-l2b.v1",
+  "bhoonidhi_eos04_mrs_l2b",
+]);
+
+/**
  * 尝试仅凭规范或历史别名标识识别结果域（不做 family 默认猜测）。
  * 用于防止旧版/简化 resourceId 在 `activeSourceFamily` 回退为 `"sar"` 时泄漏 SAR 控件，
  * 以及在混源栈开关判断中准确拦截 Ecostress/地震/DEM/KeyHole。
@@ -382,7 +398,11 @@ export function resolveResultListCapabilities({
     resourceId === "auxiliary.xyz-tiles.v1" && scenes.some(isWaybackSceneRow)
       ? "wayback_archive"
       : rawDomain;
-  const supportsStackGrouping = domain === "sar_orbital" || domain === "optical_tiled";
+  const scenesHaveSpatialKey = scenes.some((scene) => stackKey(scene) !== null);
+  const noSpatialKeyDataset = NO_SPATIAL_STACK_KEY_RESOURCE_IDS.has((resourceId ?? "").trim().toLowerCase());
+  const supportsStackGrouping =
+    (domain === "sar_orbital" || domain === "optical_tiled") &&
+    (scenesHaveSpatialKey || !noSpatialKeyDataset);
   const hasScenes = scenes.length > 0;
 
   const hasDate = hasScenes ? scenes.some(hasAcquisitionDate) : false;

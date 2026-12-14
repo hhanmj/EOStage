@@ -155,7 +155,9 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
     payload.frame_number ??
     meta.frameNumber ??
     payload.frameNumber;
-  const frame =
+  const frameText =
+    typeof rawFrame === "string" && rawFrame.trim() ? rawFrame.trim() : null;
+  const frameNumber =
     typeof rawFrame === "number" && !Number.isNaN(rawFrame)
       ? rawFrame
       : (propertyNumber(rawFrame) ??
@@ -164,12 +166,63 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
         propertyNumber(props.asf_frame) ??
         propertyNumber(props.frame_number) ??
         propertyNumber(props.frameNumber));
+  // 非数值 Frame 标识（如 OPERA `T040_084321_IW1` / `F11116`）保留为 asf_frame 文本键，
+  // 严禁把可读图幅号丢弃或强转数字。
+  const asfFrame =
+    frameText ??
+    (typeof meta.asf_frame === "string" ? meta.asf_frame.trim() || null : null) ??
+    (typeof payload.asf_frame === "string" ? payload.asf_frame.trim() || null : null) ??
+    (typeof props.asf_frame === "string" ? props.asf_frame.trim() || null : null) ??
+    (frameNumber === null ? null : undefined);
 
   const rawAbsOrbit = meta.absolute_orbit ?? payload.absolute_orbit;
   const absoluteOrbit =
     typeof rawAbsOrbit === "number" && !Number.isNaN(rawAbsOrbit)
       ? rawAbsOrbit
       : (propertyNumber(props.absolute_orbit) ?? propertyNumber(props.Imaging_Orbit) ?? propertyNumber(props.imaging_orbit));
+
+  // Burst 原生标识：优先权威顶层字段，其次 `native_metadata.burst` 嵌套对象
+  // （ASF SLC Burst 冻结为 `burst.full_id`），绝不伪造缺失的 Burst 号。
+  const nestedBurstRecord = (source: unknown): string | null => {
+    const obj = source && typeof source === "object" && !Array.isArray(source)
+      ? (source as Record<string, unknown>)
+      : null;
+    if (!obj) return null;
+    for (const key of ["full_id", "full_burst_id", "fullBurstID", "burst_id", "burstId"]) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+    return null;
+  };
+  const burstFullId =
+    (typeof meta.full_burst_id === "string" ? meta.full_burst_id.trim() : "") ||
+    (typeof payload.full_burst_id === "string" ? payload.full_burst_id.trim() : "") ||
+    nestedBurstRecord(meta.burst) ||
+    nestedBurstRecord(meta.native_metadata) ||
+    nestedBurstRecord(payload.burst) ||
+    nestedBurstRecord(props.burst) ||
+    null;
+  const burstIdValue = (source: unknown): string | null => {
+    const obj = source && typeof source === "object" && !Array.isArray(source)
+      ? (source as Record<string, unknown>)
+      : null;
+    if (!obj) return null;
+    for (const key of ["burst_id", "burstId"]) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim()) return val.trim();
+    }
+    return null;
+  };
+  const burstId =
+    (typeof meta.burst_id === "string" ? meta.burst_id.trim() : "") ||
+    (typeof payload.burst_id === "string" ? payload.burst_id.trim() : "") ||
+    burstIdValue(meta.burst) ||
+    burstIdValue(meta.native_metadata) ||
+    burstIdValue(payload.burst) ||
+    burstIdValue(props.burst) ||
+    (typeof meta.OPERA_BURST_ID === "string" ? meta.OPERA_BURST_ID.trim() : "") ||
+    null;
+  const burstText = burstFullId || burstId || null;
 
   // 3. 极化模式与波束模式
   const polarization =
@@ -281,7 +334,9 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
     polarization,
     orbit_direction: orbitDirection,
     relative_orbit: relativeOrbit,
-    frame,
+    frame: frameNumber ?? null,
+    ...(asfFrame ? { asf_frame: asfFrame } : {}),
+    ...(burstText ? { full_burst_id: burstText } : {}),
     absolute_orbit: absoluteOrbit,
     path,
     file_size_remote: remoteSize ?? snapshotSize(item, rawAssets),

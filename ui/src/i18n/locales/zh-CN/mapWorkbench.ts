@@ -185,6 +185,8 @@ export const mapWorkbench = {
     selectGroup: "全选此组",
     unselectGroup: "取消此组",
     frameGroupCount: "{count} 景同幅",
+    unconfirmedStack: "未确认同幅",
+
     checkedNone: "已勾选 0",
     checkedKnown: "已勾选 {checked}（{size}）",
     checkedPartialUnknown: "已勾选 {checked}（{size}，另 {unknown} 景大小未知）",

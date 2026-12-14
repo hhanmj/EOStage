@@ -365,6 +365,12 @@ export type SceneRow = {
   relative_orbit: number | null;
   path: number | null;
   frame: number | null;
+  /** Native frame/burst identity text when the provider reports a non-numeric id (e.g. OPERA `T040_084321_IW1`). */
+  asf_frame?: string | null;
+  /** Native burst identity (ASF SLC Burst / OPERA burst), when the provider reports it. */
+  full_burst_id?: string | null;
+  burst_id?: string | null;
+  frame_coverage?: string | null;
   orbit_direction: string;
   file_size_remote?: number | null;
   footprint_bbox?: Bbox | null;

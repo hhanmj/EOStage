@@ -40,7 +40,7 @@ import {
 } from "@/lib/mapTimelineLogic";
 import type { WaybackSyncedResultsPayload, WaybackTimelineContext } from "./WaybackPanel";
 import { MapTimelineBar } from "./MapTimelineBar";
-import { buildIdentityIndex } from "@/shell/api/mapLinkLogic";
+import { buildIdentityIndex, isUnconfirmedStackLabel } from "@/shell/api/mapLinkLogic";
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
 import {
   GacosBatchPreviewPanel,
@@ -1210,7 +1210,7 @@ export function ManualWorkbench({
   const groupedSarStacks = useMemo(() => {
     if (!groupByStack || !supportsStackGrouping) return null;
     return groupScenesByStack(sortedScenes, { sortByStackSize: true });
-  }, [groupByStack, supportsStackGrouping, sortedScenes]);
+  }, [groupByStack, supportsStackGrouping, sortedScenes, locale]);
 
   const showToggleAllStacks = Boolean(groupedSarStacks && groupedSarStacks.length > 1);
   const allSarStacksCollapsed = Boolean(
@@ -2604,11 +2604,9 @@ export function ManualWorkbench({
                           <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
                             {stack.confirmed
                               ? t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })
-                              : locale === "en"
-                                ? "Unconfirmed"
-                                : locale === "ja"
-                                  ? "未確認"
-                                  : "未确认同幅"}
+                              : isUnconfirmedStackLabel(stack.label)
+                                ? ""
+                                : t("mapWorkbench.results.unconfirmedStack")}
                           </span>
                         </button>
                         <button

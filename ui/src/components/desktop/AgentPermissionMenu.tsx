@@ -5,7 +5,7 @@
  */
 
 import React, { useState, useRef, useEffect, useCallback } from "react";
-import { SlidersHorizontal, ChevronDown, Check } from "lucide-react";
+import { ChevronDown, Check, CircleAlert, Clock3, Loader2, ShieldQuestion } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type {
@@ -26,6 +26,7 @@ import {
 } from "../../shell/api/agentPermissionLogic";
 import { explainActionError } from "../../shell/api/errorExplanations";
 import { FullAccessRiskDialog } from "./FullAccessRiskDialog";
+import { PERMISSION_MODE_ICONS } from "./agent/agentStatusPresentation";
 
 export interface AgentPermissionMenuProps {
   view: AgentPermissionModeView | null;
@@ -232,6 +233,14 @@ export function AgentPermissionMenu({
       : status === "error"
       ? t("agent.permission.loadFailed")
       : t("agent.permission.currentTitle", { label: labelZh, badge: badgeZh ? `（${badgeZh}）` : "" });
+  const TriggerIcon =
+    status === "loading"
+      ? Loader2
+      : status === "error"
+      ? CircleAlert
+      : currentMode && Object.prototype.hasOwnProperty.call(PERMISSION_MODE_ICONS, currentMode)
+      ? PERMISSION_MODE_ICONS[currentMode]
+      : ShieldQuestion;
 
   return (
     <div ref={containerRef} className="relative inline-block shrink-0">
@@ -245,19 +254,30 @@ export function AgentPermissionMenu({
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         aria-label={t("agent.permission.label")}
+        aria-description={btnTitle}
+        data-status={status}
+        data-permission-mode={currentMode ?? ""}
         className={cn(
-          "cds-btn-squish flex h-[26px] items-center gap-1.5 px-2 rounded-[6px] text-[12.5px] font-normal transition-colors whitespace-nowrap",
+          "cds-btn-squish flex h-7 items-center gap-1.5 px-2 rounded-sp-sm text-xs font-normal transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
           !isReady
-            ? "text-[#a1a1aa] cursor-not-allowed opacity-60"
+            ? "text-sp-text-muted cursor-not-allowed opacity-60"
             : menuOpen
-            ? "bg-[#f4f4f5] text-[#18181b] dark:bg-[#27272a] dark:text-white cursor-pointer"
-            : "text-[#71717a] hover:bg-[#f4f4f5] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-[#27272a] dark:hover:text-white cursor-pointer"
+            ? "bg-sp-hover text-sp-text cursor-pointer"
+            : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
         )}
       >
-        <SlidersHorizontal className="h-[13.5px] w-[13.5px] shrink-0 stroke-[1.75]" />
+        <TriggerIcon
+          className={cn(
+            "h-3.5 w-3.5 shrink-0 stroke-[1.75]",
+            status === "loading" && "animate-spin motion-reduce:animate-none",
+            status === "error" ? "text-sp-danger-text" : "text-sp-text-secondary"
+          )}
+          aria-hidden="true"
+        />
         <span className="whitespace-nowrap">{labelZh}</span>
         {badgeZh && (
-          <span className="text-xs text-[#a1a1aa] font-normal whitespace-nowrap">
+          <span className="inline-flex items-center gap-1 text-xs text-sp-text-muted font-normal whitespace-nowrap">
+            <Clock3 className="h-3 w-3 shrink-0" aria-hidden="true" />
             {badgeZh}
           </span>
         )}
@@ -314,6 +334,7 @@ export function AgentPermissionMenu({
             />
             {PERMISSION_MODE_ROWS.map((row, idx) => {
               const checked = currentMode === row.mode;
+              const ModeIcon = PERMISSION_MODE_ICONS[row.mode];
               const onActivate = () => {
                 if (row.mode === "full_access") void handleSelectFullAccess();
                 else void handleSelectMode(row.mode);
@@ -340,13 +361,24 @@ export function AgentPermissionMenu({
                   )}
                 >
                   <div className="flex items-center justify-between">
-                    <span
-                      data-mode-label
-                      className="text-xs font-medium text-sp-text leading-tight whitespace-nowrap"
-                    >
-                      {t(row.labelKey)}
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <ModeIcon
+                        className={cn(
+                          "h-3.5 w-3.5 shrink-0 stroke-[1.75]",
+                          row.mode === "full_access"
+                            ? "text-sp-warning-text"
+                            : "text-sp-text-muted"
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span
+                        data-mode-label
+                        className="text-xs font-medium text-sp-text leading-tight whitespace-nowrap"
+                      >
+                        {t(row.labelKey)}
+                      </span>
                     </span>
-                    {checked && <Check className="h-3.5 w-3.5 text-sp-accent shrink-0" />}
+                    {checked && <Check className="h-3.5 w-3.5 text-sp-accent shrink-0" aria-hidden="true" />}
                   </div>
                   <span className="text-xs text-sp-text-muted leading-snug whitespace-normal mt-1">
                     {row.mode === "auto_approve"
