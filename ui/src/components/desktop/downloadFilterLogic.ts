@@ -312,16 +312,16 @@ export function taskProductBadgeMeta(
   const dsLower = (task?.dataset || "").trim().toLowerCase();
   if (taskType === "nisar_subset" || dsLower.includes("nisar_hdf5_subset")) {
     return {
-      label: `${baseLabel} · 裁剪`,
+      label: `${baseLabel} · 字节区间裁剪`,
       isSubset: true,
-      modeLabel: "裁剪",
+      modeLabel: "字节区间裁剪 (HTTP Range Subset)",
     };
   }
   if (taskType === "nisar_complete") {
     return {
-      label: `${baseLabel} · 完整`,
+      label: `${baseLabel} · 整档下载`,
       isSubset: false,
-      modeLabel: "完整",
+      modeLabel: "整档下载 (Full Archive)",
     };
   }
   return {
@@ -529,4 +529,43 @@ export function taskMatchesStatusFilter(
     return s === "completed";
   }
   return s === "failed" || s === "cancelled" || s === "interrupted";
+}
+
+/**
+ * Sanitized subset plan summary for auditability in Download Center: reads the
+ * Store-frozen prepared-intent envelope (frequencies + polarizations) off one
+ * task item and renders a short, secret-free summary line distinguishing
+ * 字节区间裁剪 (HTTP Range Subset) tasks from 整档下载 (Full Archive) ones.
+ * Returns null for non-subset tasks or when no item metadata is available.
+ */
+export function nisarSubsetPlanSummary(
+  task: {
+    task_type?: string | null;
+    dataset?: string | null;
+    items?: Array<{ metadata?: Record<string, unknown> | null }> | null;
+  } | null | undefined,
+): string | null {
+  const taskType = String(task?.task_type || "").trim().toLowerCase();
+  const dsLower = String(task?.dataset || "").trim().toLowerCase();
+  const isSubset =
+    taskType === "nisar_subset" || dsLower.includes("nisar_hdf5_subset");
+  if (!isSubset) return null;
+  const item = task?.items?.[0];
+  const envelope = item?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+  if (!envelope || typeof envelope !== "object") {
+    return "字节区间裁剪 (HTTP Range Subset) · 频段/极化见任务详情";
+  }
+  const env = envelope as Record<string, unknown>;
+  const frequencies = Array.isArray(env.selected_frequencies)
+    ? (env.selected_frequencies as unknown[]).map((v) => String(v)).filter(Boolean)
+    : env.selected_frequency != null
+      ? [String(env.selected_frequency)]
+      : [];
+  const polarizations = Array.isArray(env.selected_polarizations)
+    ? (env.selected_polarizations as unknown[]).map((v) => String(v)).filter(Boolean)
+    : [];
+  const parts: string[] = ["字节区间裁剪 (HTTP Range Subset)"];
+  if (frequencies.length > 0) parts.push(`频段 ${frequencies.join("+")}`);
+  if (polarizations.length > 0) parts.push(`极化 ${polarizations.join("+")}`);
+  return parts.join(" · ");
 }

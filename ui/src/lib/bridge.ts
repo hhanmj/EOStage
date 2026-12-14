@@ -11734,6 +11734,8 @@ export async function submitNisarSubsetDownload(request: {
   bbox_wgs84: [number, number, number, number];
   output_dir: string;
   frequency?: string;
+  frequencies?: string[];
+  estimated_subset_bytes?: number;
   datasets?: string[];
 }): Promise<Json | null> {
   if (isTauriDesktopHost()) {

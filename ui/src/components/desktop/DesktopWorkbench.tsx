@@ -14147,7 +14147,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     source_item_ids: targetSceneIds,
                     expected_workbench_revision: nisarMultiLevelModalSession.batchRevision!,
                     subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
-                    selected_frequency: frequency,
+                    selected_frequency: frequency ?? "A",
                     selected_polarizations: [...subPols],
                   });
                   if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
@@ -14198,7 +14198,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 req.bbox.north,
               ],
               output_dir: req.outputDir,
-              frequency: req.frequency,
+              frequencies: req.frequencies,
               datasets: req.datasets,
             })) as Record<string, any> | null;
             if (!res || res.ok !== true || res.queued !== true) {

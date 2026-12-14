@@ -50,7 +50,8 @@ export interface NisarMultiLevelSubsetModalProps {
     commonPolarizations: string[];
   }>;
   onSubmitRslcBatch?: (opts: {
-    frequency: "A" | "B";
+    frequency?: "A" | "B";
+    frequencies?: ("A" | "B")[];
     polarizations: string[];
     aoiBbox: Bbox;
     aoiGeometry: Json;
@@ -70,7 +71,7 @@ export interface NisarMultiLevelSubsetModalProps {
     band: "L" | "S";
     bbox: Bbox;
     outputDir: string;
-    frequency: string;
+    frequencies: ("frequencyA" | "frequencyB")[];
     datasets: string[];
   }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   onClose: () => void;
@@ -280,30 +281,60 @@ export function NisarMultiLevelSubsetModal({
     return { west: 117.15, south: 31.78, east: 117.35, north: 31.95, crs: "EPSG:4326" };
   }, [aoiBbox, scenes]);
 
-  const initialRslcFreq =
-    rslcSelections && rslcSelections.length > 0 && rslcSelections[0].frequency === "B"
-      ? "frequencyB"
-      : "frequencyA";
+  const initialRslcFreqs: ("frequencyA" | "frequencyB")[] = (() => {
+    // Owner-approved default: BOTH frequencyA + frequencyB checked (L-band
+    // split-spectrum ionospheric correction); frequencyB is 5 MHz ~1/8 the
+    // size of frequencyA. If the batch metadata advertises neither, fall
+    // back to frequencyA only.
+    if (!rslcSelections || rslcSelections.length === 0) return ["frequencyA"];
+    const codes = new Set(
+      rslcSelections
+        .filter((sel) => sel && sel.polarizations && sel.polarizations.length > 0)
+        .map((sel) => sel.frequency),
+    );
+    const both: ("frequencyA" | "frequencyB")[] = [];
+    if (codes.has("A")) both.push("frequencyA");
+    if (codes.has("B")) both.push("frequencyB");
+    return both.length > 0 ? both : ["frequencyA"];
+  })();
   const [editBbox, setEditBbox] = useState<Bbox>(fallbackBbox);
-  const [frequency, setFrequency] = useState<"frequencyA" | "frequencyB">(initialRslcFreq);
+  const [selectedFrequencies, setSelectedFrequencies] = useState<("frequencyA" | "frequencyB")[]>(
+    initialRslcFreqs,
+  );
 
+  // Polarization choices: union across ALL selected frequencies (multi-select
+  // frequencyA + frequencyB), with smart HH default (fall back to the first
+  // available co-pol when a granule has no HH so users never submit an empty
+  // channel).
   const layerChoices = useMemo(() => {
     if (level !== "RSLC" || !rslcSelections || rslcSelections.length === 0) {
       return baseChoices;
     }
-    const freqCode = frequency === "frequencyB" ? "B" : "A";
-    const match = rslcSelections.find((sel) => sel.frequency === freqCode) ?? rslcSelections[0];
-    if (!match || match.polarizations.length === 0) {
-      return baseChoices;
+    const freqCodes = selectedFrequencies.map((f) => (f === "frequencyB" ? "B" : "A"));
+    const matches = rslcSelections.filter((sel) => freqCodes.includes(sel.frequency));
+    const allPols: string[] = [];
+    for (const match of matches) {
+      for (const pol of match.polarizations) {
+        if (!allPols.includes(pol)) allPols.push(pol);
+      }
     }
+    if (allPols.length === 0) return baseChoices;
     const baseById = new Map(baseChoices.map((c) => [c.id, c]));
-    return match.polarizations.map((pol, index) => {
+    const defaultPolId =
+      allPols.includes("HH") || allPols.includes("VV")
+        ? allPols.includes("HH")
+          ? "HH"
+          : allPols.includes("VV")
+            ? "VV"
+            : allPols[0]
+        : allPols[0];
+    return allPols.map((pol) => {
       const known = baseById.get(pol);
       return known
-        ? known
-        : { id: pol, label: `${pol} 极化复影像 (SLC)`, defaultChecked: index < 2 };
+        ? { ...known, defaultChecked: pol === defaultPolId }
+        : { id: pol, label: `${pol} 极化复影像 (SLC)`, defaultChecked: pol === defaultPolId };
     });
-  }, [baseChoices, frequency, level, rslcSelections]);
+  }, [baseChoices, level, rslcSelections, selectedFrequencies]);
 
   const [selectedLayers, setSelectedLayers] = useState<string[]>(() =>
     layerChoices.filter((c) => c.defaultChecked).map((c) => c.id),
@@ -371,10 +402,27 @@ export function NisarMultiLevelSubsetModal({
       const fp = bboxFromGeometryOrMeta(sc);
       const ratio = intersectionAreaRatio(editBbox, fp);
       if (ratio > 0) overlappingCount += 1;
+      // Frequency-aware layer factor: polarizations under frequencyA weigh 1,
+      // those under frequencyB weigh ~1/8 (5 MHz vs 20/40 MHz). HH-only = 1 pol
+      // instead of 2. Multi-frequency (A+B) is the union of both groups.
       const layerFactor =
-        layerChoices.length > 0
-          ? Math.max(0.25, Math.min(1.0, selectedLayers.length / Math.max(1, layerChoices.length)))
-          : 1.0;
+        level === "RSLC" && rslcSelections && rslcSelections.length > 0 && selectedFrequencies.length > 0
+          ? (() => {
+              let weighted = 0;
+              for (const f of selectedFrequencies) {
+                const code = f === "frequencyB" ? "B" : "A";
+                const match = rslcSelections.find((sel) => sel.frequency === code);
+                if (!match || match.polarizations.length === 0) continue;
+                const freqPols = match.polarizations;
+                const selectedInFreq = freqPols.filter((p) => selectedLayers.includes(p)).length;
+                const weight = f === "frequencyB" ? 1 / 8 : 1;
+                weighted += (selectedInFreq / freqPols.length) * weight;
+              }
+              return Math.max(0.05, Math.min(1.0, weighted));
+            })()
+          : layerChoices.length > 0
+            ? Math.max(0.25, Math.min(1.0, selectedLayers.length / Math.max(1, layerChoices.length)))
+            : 1.0;
       const effRatio = ratio > 0 ? ratio : 0;
       ratios.push(effRatio);
       fullBytesSum += sceneFull;
@@ -399,7 +447,7 @@ export function NisarMultiLevelSubsetModal({
       perSceneEstimates,
       perSceneRatios,
     };
-  }, [editBbox, layerChoices.length, level, scenes, selectedLayers.length]);
+  }, [editBbox, layerChoices.length, level, rslcSelections, scenes, selectedFrequencies, selectedLayers.length]);
 
   const footprintGeometries = useMemo<Json[]>(() => {
     return scenes
@@ -453,7 +501,7 @@ export function NisarMultiLevelSubsetModal({
           granule_id: first.scene_id,
           product_level: level,
           band,
-          frequency,
+          frequency: selectedFrequencies[0] === "frequencyB" ? "frequencyB" : "frequencyA",
           datasets: selectedLayers,
         },
       })) as Record<string, any> | null;
@@ -503,6 +551,53 @@ export function NisarMultiLevelSubsetModal({
     // progress/waiting lives in the Download Center. NEVER fall back to an
     // inline remote HDF5 download here — that would block the modal for the
     // whole transfer (the subset-size-proportional stall).
+    // RSLC: dual-frequency (frequencyA + frequencyB) subsetting writes BOTH
+    // frequency groups into one *_SUBSET.h5 — the multi-frequency V1 Range
+    // subsetter does that cleanly (and skips a missing frequencyB
+    // gracefully), and each scene's job creates a VISIBLE Store-tracked
+    // queued task row immediately (non-blocking, Download Center live).
+    // Single-frequency RSLC keeps the Store-backed V2 prepared-intent path.
+    if (level === "RSLC" && selectedFrequencies.length > 1) {
+      const queued: string[] = [];
+      const failures: string[] = [];
+      for (const sc of scenes) {
+        const url = extractNisarSubsetDownloadUrl(sc);
+        if (!url) {
+          failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
+          continue;
+        }
+        try {
+          const res = await onSubmitBackgroundSubset?.({
+            scene: sc,
+            url,
+            productLevel: level,
+            band,
+            bbox: editBbox,
+            outputDir: cleanOut,
+            frequencies: selectedFrequencies,
+            datasets: selectedLayers,
+          });
+          if (!res || res.ok !== true || res.queued !== true) {
+            throw new Error(res?.error || "AOI 裁剪任务提交失败");
+          }
+          queued.push(sc.scene_id);
+        } catch (err) {
+          failures.push(`${formatHumanSceneLabel(sc)}: ${formatBridgeErrorValue(err)}`);
+        }
+      }
+      if (queued.length > 0) {
+        const summaryMsg = `已创建 ${queued.length}/${scenes.length} 景 NISAR ${band}-Band ${level} 双频段 AOI 裁剪任务（frequencyA+frequencyB，后台执行），请在下载中心查看进度。`;
+        setResultNote(summaryMsg);
+        emitTopToast({ tone: "success", text: summaryMsg });
+        onClose();
+      }
+      if (failures.length > 0) {
+        setErrorMsg(failures.slice(0, 2).join("；"));
+      }
+      setSubmitBusy(false);
+      return;
+    }
+
     if (level === "RSLC") {
       if (!onSubmitRslcBatch) {
         setErrorMsg(
@@ -518,7 +613,7 @@ export function NisarMultiLevelSubsetModal({
           sceneEstimates: instantEstimate.perSceneEstimates,
         });
         await onSubmitRslcBatch({
-          frequency: frequency === "frequencyB" ? "B" : "A",
+          frequency: selectedFrequencies[0] === "frequencyB" ? "B" : "A",
           polarizations: selectedLayers,
           aoiBbox: editBbox,
           aoiGeometry: requestedGeometry,
@@ -570,7 +665,7 @@ export function NisarMultiLevelSubsetModal({
           band,
           bbox: editBbox,
           outputDir: cleanOut,
-          frequency,
+          frequencies: selectedFrequencies,
           datasets: selectedLayers,
         });
         if (!res || res.ok !== true || res.queued !== true) {
@@ -766,17 +861,39 @@ export function NisarMultiLevelSubsetModal({
                 <span>频段与科学图层选择</span>
               </div>
               <div className="flex flex-col gap-1">
-                <span className="text-xs text-sp-text-secondary">Frequency 频段</span>
-                <SpSelect
-                  data-testid="nisar-multilevel-frequency-select"
-                  value={frequency}
-                  onChange={(v) => setFrequency(v === "frequencyB" ? "frequencyB" : "frequencyA")}
-                  options={[
-                    { value: "frequencyA", label: "frequencyA（主科学频段 · 20/40 MHz）" },
-                    { value: "frequencyB", label: "frequencyB（次频段 · 5 MHz）" },
-                  ]}
-                  size="sm"
-                />
+                <span className="text-xs text-sp-text-secondary">Frequency 频段（可多选 · 默认双频段）</span>
+                <div className="flex flex-col gap-1">
+                  {(["frequencyA", "frequencyB"] as const).map((freq) => {
+                    const checked = selectedFrequencies.includes(freq);
+                    return (
+                      <label
+                        key={freq}
+                        className="flex items-center gap-2 rounded-lg border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs cursor-pointer hover:bg-sp-hover"
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid={`nisar-multilevel-frequency-${freq}`}
+                          checked={checked}
+                          onChange={(e) => {
+                          setSelectedFrequencies((prev) =>
+                            e.target.checked
+                              ? prev.includes(freq)
+                                ? prev
+                                : [...prev, freq]
+                              : prev.filter((f) => f !== freq),
+                          );
+                        }}
+                      />
+                        <span className="font-mono font-semibold text-sp-text">{freq}</span>
+                        <span className="text-sp-text-muted">
+                          {freq === "frequencyA"
+                            ? "（主科学频段 · 20/40 MHz）"
+                            : "（次频段 · 5 MHz · 约为 A 的 1/8）"}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="flex flex-col gap-1.5 mt-1">

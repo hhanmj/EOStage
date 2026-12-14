@@ -27882,6 +27882,8 @@ pub fn execute_open_geodata_query_with_progress(
                 output_dir: out_dir,
                 frequency,
                 datasets,
+                estimated_subset_bytes: None,
+                frequencies: None,
             };
             if tool_name_eq(req, "preflight") {
                 let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset(&sub_req)?;
@@ -28800,28 +28802,71 @@ pub fn submit_nisar_subset_download_background(
     let band = request.band.clone();
     let output_root = request.output_dir.clone();
     let bbox_wgs84 = request.bbox_wgs84;
+    let estimated_bytes = request.estimated_subset_bytes.unwrap_or(0);
     let app = app.clone();
     let service = service.clone();
     let request = request.clone();
+    // Create a VISIBLE queued Download Center row immediately so users can
+    // track live progress / cancel / inspect the job long before completion.
+    let pending_task_id = {
+        let pending_request = insar_application_service::PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: request.granule_id.clone(),
+            display_name: format!("{} {level} AOI 子集", request.granule_id),
+            acquisition_datetime: None,
+            bbox: Some(bbox_wgs84),
+            output_root: request.output_dir.clone(),
+            estimated_bytes: estimated_bytes.max(1),
+        };
+        match service.record_pending_external_download_task(&pending_request) {
+            Ok(recorded) => recorded.task_id,
+            Err(err) => {
+                return Err(format!(
+                    "NISAR_SUBSET_TASK_RECORD_FAILED: 无法创建可见的后台下载任务 ({err})"
+                ));
+            }
+        }
+    };
     let started = std::time::Instant::now();
+    let pending_task_id_for_job = pending_task_id.clone();
     tauri::async_runtime::spawn(async move {
         let result =
             match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset(&request) {
                 Ok(res) => {
-                    let mut value =
+                    let value =
                         serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}));
-                    let synthetic_request = OpenGeodataQueryRequest {
-                        dataset: "nisar_hdf5_subset".to_owned(),
-                        code: Some(granule_id_worker.clone()),
-                        bbox: Some(bbox_wgs84),
-                        ..Default::default()
-                    };
-                    maybe_record_geodata_download_task_on_service(
-                        &service,
-                        &synthetic_request,
-                        &mut value,
-                        started.elapsed(),
-                    );
+                    // Finalize the SAME pending task in place with the real
+                    // completed bytes (never a duplicate Download Center row).
+                    let saved = value
+                        .get("output_path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(std::path::PathBuf::from);
+                    if let Some(saved) = saved {
+                        let _ = service.finalize_pending_external_download_task(
+                            &insar_application_service::PendingExternalDownloadTaskRequest {
+                                dataset: "nisar_hdf5_subset".to_owned(),
+                                provider_label: "NISAR_SUBSET".to_owned(),
+                                item_id: request.granule_id.clone(),
+                                display_name: format!(
+                                    "{} {} AOI 子集",
+                                    request.granule_id, request.product_level
+                                ),
+                                acquisition_datetime: None,
+                                bbox: Some(request.bbox_wgs84),
+                                output_root: request.output_dir.clone(),
+                                estimated_bytes: estimated_bytes.max(1),
+                            },
+                            &pending_task_id_for_job,
+                            &saved,
+                            value
+                                .get("output_bytes")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0)
+                                .max(1),
+                            started.elapsed().as_millis().max(1) as u64,
+                        );
+                    }
                     let _ = app.emit("nisar:subset-download-done", &value);
                     value
                 }
@@ -28846,7 +28891,8 @@ pub fn submit_nisar_subset_download_background(
         "product_level": level,
         "band": band,
         "output_root": output_root.to_string_lossy().to_string(),
-        "note_zh": "AOI 裁剪下载任务已提交后台执行，可在下载中心查看进度",
+        "task_id": pending_task_id,
+        "note_zh": "AOI 裁剪下载任务已创建并在下载中心排队，可在下载中心查看实时进度",
     }))
 }
 

@@ -37,6 +37,21 @@ pub struct RecordedExternalDownloadTask {
     pub already_recorded: bool,
 }
 
+/// Submit-time request for a VISIBLE queued background download task (NISAR
+/// AOI subset background jobs): the file does not exist yet, so only the
+/// estimated subset size and AOI are known.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingExternalDownloadTaskRequest {
+    pub dataset: String,
+    pub provider_label: String,
+    pub item_id: String,
+    pub display_name: String,
+    pub acquisition_datetime: Option<String>,
+    pub bbox: Option<[f64; 4]>,
+    pub output_root: PathBuf,
+    pub estimated_bytes: u64,
+}
+
 fn sanitize_scalar(raw: &str, fallback: &str, max_len: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(max_len));
     for ch in raw.trim().chars() {
@@ -245,6 +260,216 @@ impl ApplicationService {
                 request.elapsed_millis,
             )?;
 
+            Ok(RecordedExternalDownloadTask {
+                task_id: recorded.task_id,
+                revision: recorded.revision,
+                output_root: recorded.output_root,
+                already_recorded: recorded.already_recorded,
+            })
+        })
+    }
+
+    /// Create a VISIBLE queued Download Center row immediately when a
+    /// background subset download is submitted (before any byte lands), so
+    /// users can track live progress and cancel/inspect the job. Returns the
+    /// task id the background job must finalize with
+    /// [`finalize_pending_external_download_task`].
+    pub fn record_pending_external_download_task(
+        &self,
+        request: &PendingExternalDownloadTaskRequest,
+    ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
+        if !request.output_root.is_absolute()
+            || request
+                .output_root
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || request.estimated_bytes == 0
+        {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "pending external download output_root must be an absolute path and estimated_bytes must be positive".to_owned(),
+            });
+        }
+        self.startup()?;
+        let clean_dataset = sanitize_scalar(&request.dataset, "open_geodata", 48);
+        let provider_id = format!("open_geodata.{clean_dataset}");
+        let item_id = canonical_external_item_id(&request.item_id, &clean_dataset);
+        let display_name = {
+            let trimmed = request.display_name.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                request
+                    .output_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&item_id)
+                    .to_owned()
+            } else {
+                trimmed.chars().take(180).collect()
+            }
+        };
+        let provider_label = {
+            let trimmed = request.provider_label.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                "Open Geodata".to_owned()
+            } else {
+                trimmed.chars().take(96).collect()
+            }
+        };
+        let polygon = build_bbox_polygon_geojson(request.bbox);
+        let mut metadata = Map::new();
+        metadata.insert("dataset".to_owned(), Value::String(clean_dataset.clone()));
+        metadata.insert(
+            "logical_dataset".to_owned(),
+            Value::String(clean_dataset.clone()),
+        );
+        metadata.insert(
+            "product_family".to_owned(),
+            Value::String("OPEN_GEODATA".to_owned()),
+        );
+        metadata.insert("provider".to_owned(), Value::String(provider_label));
+        metadata.insert("size_bytes".to_owned(), json!(request.estimated_bytes));
+        metadata.insert(
+            "subset_execution_mode".to_owned(),
+            Value::String("http_range".to_owned()),
+        );
+        metadata.insert(
+            "nisar_subset_transfer_mode".to_owned(),
+            Value::String("remote_range".to_owned()),
+        );
+        metadata.insert(
+            "estimated_subset_bytes".to_owned(),
+            Value::String(request.estimated_bytes.to_string()),
+        );
+        let payload = Map::new();
+        let snapshot_item = SnapshotItem {
+            item_id: item_id.clone(),
+            provider_id: provider_id.clone(),
+            display_name,
+            acquisition_datetime: request
+                .acquisition_datetime
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(str::to_owned),
+            footprint_geojson: Some(polygon.clone()),
+            metadata,
+            payload,
+            asset_access: None,
+            execution_policy: None,
+        };
+        let mut query_map = Map::new();
+        query_map.insert("dataset".to_owned(), Value::String(clean_dataset.clone()));
+        query_map.insert(
+            "logical_dataset".to_owned(),
+            Value::String(clean_dataset.clone()),
+        );
+        let batch_id = format!("geodata-batch-{}", Uuid::new_v4().simple());
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: batch_id.clone(),
+            provider_id: provider_id.clone(),
+            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            aoi_name: "研究区范围".to_owned(),
+            aoi_geojson: Some(polygon),
+            query: query_map,
+            search_stats: None,
+            candidates: vec![snapshot_item],
+        };
+        let batch_req = StoreSearchBatchRequest {
+            batch,
+            workbench: SearchWorkbenchState {
+                batch_id: batch_id.clone(),
+                checked_item_ids: vec![item_id.clone()],
+                page_index: 0,
+                page_size: 1,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        let task_id = format!(
+            "geodata-{}-{}",
+            clean_dataset.clone(),
+            &Uuid::new_v4().simple().to_string()[..12]
+        );
+        let create_req = StoreCreateTaskRequest {
+            task_id: task_id.clone(),
+            batch_id: batch_req.workbench.batch_id.clone(),
+            selected_item_ids: vec![item_id.clone()],
+            checked_item_ids: vec![item_id.clone()],
+            page_index: 0,
+            page_size: 1,
+            output_root: request.output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        };
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let now_sec = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            let recorded = store.record_pending_external_download_task_atomic(
+                &provider_id,
+                &request.output_root,
+                &item_id,
+                request.estimated_bytes,
+                request.bbox,
+                &batch_req,
+                &create_req,
+                &now_sec,
+            )?;
+            Ok(RecordedExternalDownloadTask {
+                task_id: recorded.task_id,
+                revision: recorded.revision,
+                output_root: recorded.output_root,
+                already_recorded: recorded.already_recorded,
+            })
+        })
+    }
+
+    /// Finalize a pending background download task once its file landed:
+    /// persist the completed result + telemetry and mark the task completed
+    /// in place (never a duplicate Download Center row).
+    pub fn finalize_pending_external_download_task(
+        &self,
+        request: &PendingExternalDownloadTaskRequest,
+        task_id: &str,
+        saved_file_path: &Path,
+        bytes_written: u64,
+        elapsed_millis: u64,
+    ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
+        self.startup()?;
+        let clean_dataset = sanitize_scalar(&request.dataset, "open_geodata", 48);
+        let provider_id = format!("open_geodata.{clean_dataset}");
+        let item_id = canonical_external_item_id(&request.item_id, &clean_dataset);
+        let create_req = StoreCreateTaskRequest {
+            task_id: task_id.to_owned(),
+            batch_id: format!("geodata-batch-{}", Uuid::new_v4().simple()),
+            selected_item_ids: vec![item_id.clone()],
+            checked_item_ids: vec![item_id.clone()],
+            page_index: 0,
+            page_size: 1,
+            output_root: request.output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        };
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let now_sec = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            let recorded = store.finalize_external_download_task_atomic(
+                &provider_id,
+                &request.output_root,
+                &item_id,
+                saved_file_path,
+                &create_req,
+                &now_sec,
+                bytes_written,
+                elapsed_millis,
+            )?;
             Ok(RecordedExternalDownloadTask {
                 task_id: recorded.task_id,
                 revision: recorded.revision,

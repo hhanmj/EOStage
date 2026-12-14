@@ -1682,6 +1682,18 @@ impl ApplicationService {
             "delivery_kind".to_owned(),
             Value::String("remote_derived_subset_v2".to_owned()),
         );
+        // Auditable execution-mode markers: the entry's EFFECTIVE execution is
+        // HTTP Range subsetting (never the source asset's complete-hdf5
+        // archive-first strategy carried in execution_policy). The worker's
+        // fail-closed gate enforces the same invariant at execution time.
+        task_item.metadata.insert(
+            "subset_execution_mode".to_owned(),
+            Value::String("http_range".to_owned()),
+        );
+        task_item.metadata.insert(
+            "nisar_subset_transfer_mode".to_owned(),
+            Value::String("remote_range".to_owned()),
+        );
         embed_nisar_subset_prepared_intent_v2_envelope(
             &mut task_item.metadata,
             &request.prepared_intent,
@@ -1791,6 +1803,17 @@ impl ApplicationService {
             task_item.metadata.insert(
                 "delivery_kind".to_owned(),
                 Value::String("remote_derived_subset_v2".to_owned()),
+            );
+            // Auditable execution-mode markers (see confirm_nisar_subset_task_v2):
+            // effective execution is HTTP Range subsetting, never the
+            // complete-hdf5 archive-first strategy on the copied execution_policy.
+            task_item.metadata.insert(
+                "subset_execution_mode".to_owned(),
+                Value::String("http_range".to_owned()),
+            );
+            task_item.metadata.insert(
+                "nisar_subset_transfer_mode".to_owned(),
+                Value::String("remote_range".to_owned()),
             );
             embed_nisar_subset_prepared_intent_v2_envelope(
                 &mut task_item.metadata,

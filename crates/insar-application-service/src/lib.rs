@@ -112,7 +112,10 @@ pub use datav_geometry_verification::{
     DATAV_BATCH_GEOMETRY_RESOLVER_ID, DATAV_BATCH_RESUME_SCHEMA_VERSION,
     DATAV_EXACT_GEOMETRY_RESOLVER_ID, DATAV_GEOMETRY_VERIFICATION_SCHEMA_VERSION,
 };
-pub use external_download_task::{RecordExternalDownloadTaskRequest, RecordedExternalDownloadTask};
+pub use external_download_task::{
+    PendingExternalDownloadTaskRequest, RecordExternalDownloadTaskRequest,
+    RecordedExternalDownloadTask,
+};
 pub use gacos_import_service::GacosCreateImportTaskRequest;
 pub use gacos_result_service::{GacosCreateResultTaskRequest, GacosSupplyResultLinkRequest};
 pub use gacos_service::{GacosConfirmRequest, GacosRequestError};

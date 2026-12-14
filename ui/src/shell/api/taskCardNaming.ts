@@ -136,9 +136,9 @@ export function humanTaskLabel(params: {
           ? "NISAR L-Band RSLC"
           : "NISAR";
     if (taskType === "nisar_subset") {
-      datasetLabel = `${bandLabel} · 裁剪`;
+      datasetLabel = `${bandLabel} · 字节区间裁剪`;
     } else if (taskType === "nisar_complete") {
-      datasetLabel = `${bandLabel} · 完整`;
+      datasetLabel = `${bandLabel} · 整档下载`;
     } else {
       datasetLabel = bandLabel;
     }

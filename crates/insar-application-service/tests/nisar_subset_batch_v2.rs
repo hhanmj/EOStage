@@ -11,6 +11,7 @@ use insar_application_service::{
     NisarCreateSubsetSuccessorTaskV2Request, NisarPreflightSubsetAppendV2Request,
     NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
     NisarSubsetBatchExclusionReason, NisarSubsetDependencyEvidenceV2Fixture,
+    PendingExternalDownloadTaskRequest,
 };
 use insar_core::{
     canonicalize_nisar_subset_geojson_v2, AsfRemoteSearchRequest, AsfRemoteSearchResponse,
@@ -1806,4 +1807,148 @@ fn paused_subset_task_resume_clears_task_and_item_pause_before_scheduler_reclaim
     *released.lock().unwrap() = true;
     changed.notify_all();
     service.shutdown().unwrap();
+}
+
+#[test]
+fn v2_subset_task_marks_http_range_execution_mode_and_never_full_archive_strategy() {
+    let database = TempStore::new("v2-http-range-markers");
+    freeze_source(&database.0);
+    let service = fixture_service(&database.0);
+    create_paused_subset_task(&service, "nisar-http-range-markers");
+
+    // The created V2 subset task item must carry the fail-closed execution
+    // markers: delivery_kind routes execution to HTTP Range subsetting, and
+    // subset_execution_mode makes the effective mode auditable. The source
+    // item's complete-hdf5 execution_policy must never be able to silently
+    // downgrade this task into a full-archive download.
+    let item = {
+        let store = TaskStore::open(&database.0).unwrap();
+        let task = store
+            .load_task_record("nisar-http-range-markers")
+            .unwrap()
+            .expect("task exists");
+        assert_eq!(task.snapshot.candidates.len(), 1);
+        task.snapshot.candidates[0].clone()
+    };
+    assert_eq!(
+        item.metadata.get("delivery_kind").and_then(Value::as_str),
+        Some("remote_derived_subset_v2"),
+        "V2 subset tasks must carry the v2 delivery kind"
+    );
+    assert_eq!(
+        item.metadata
+            .get("subset_execution_mode")
+            .and_then(Value::as_str),
+        Some("http_range"),
+        "V2 subset tasks must mark their effective execution as HTTP Range subsetting"
+    );
+    assert_eq!(
+        item.metadata
+            .get("nisar_subset_transfer_mode")
+            .and_then(Value::as_str),
+        Some("remote_range")
+    );
+    assert!(
+        item.metadata
+            .contains_key("nisar_subset_prepared_intent_v2_envelope"),
+        "the remote_range prepared-intent envelope must be frozen into the task"
+    );
+    // The contradictory full-scene strategy can never be evaluated: the
+    // worker's fail-closed gate refuses any entry that pairs the envelope
+    // with a foreign/missing delivery_kind.
+    assert_eq!(
+        item.execution_policy.as_ref().map(|p| p.policy_id.as_str()),
+        Some("asf.nisar.earthdata-complete-hdf5.v2"),
+        "the source asset's access policy is retained for audit, but execution is gated by delivery_kind"
+    );
+}
+
+#[test]
+fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
+    let database = TempStore::new("pending-external-task");
+    let service = fixture_service(&database.0);
+    let output_root = std::env::temp_dir().join("nisar-pending-task-output");
+    let _ = std::fs::create_dir_all(&output_root);
+
+    let recorded = service
+        .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: "NISAR_L1_PR_RSLC_AOI_SUBSET_001".to_owned(),
+            display_name: "NISAR AOI 子集".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([116.9, 31.2, 117.2, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 158_000_000,
+        })
+        .expect("pending external task must be created");
+
+    // The Download Center must show a live Queued row IMMEDIATELY (before any
+    // byte lands) carrying the estimated SUBSET bytes — never the full-scene
+    // 15 GB archive size.
+    let task = {
+        let store = TaskStore::open(&database.0).unwrap();
+        store
+            .load_task_record(&recorded.task_id)
+            .unwrap()
+            .expect("pending task exists")
+    };
+    assert!(
+        matches!(
+            task.runtime.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        ),
+        "pending background subset task must be visible as queued/active, got {:?}",
+        task.runtime.status
+    );
+    assert_eq!(task.snapshot.candidates.len(), 1);
+    assert_eq!(
+        task.snapshot.candidates[0]
+            .metadata
+            .get("size_bytes")
+            .and_then(Value::as_u64),
+        Some(158_000_000),
+        "the visible task row must carry the estimated subset bytes, not the full-scene archive size"
+    );
+    assert_eq!(
+        task.snapshot.candidates[0]
+            .metadata
+            .get("subset_execution_mode")
+            .and_then(Value::as_str),
+        Some("http_range")
+    );
+
+    // Finalizing lands the real bytes in place (no duplicate row).
+    let saved = output_root.join("NISAR_L1_PR_RSLC_AOI_SUBSET_001_SUBSET.h5");
+    std::fs::write(&saved, b"fake-subset-bytes").unwrap();
+    let finalized = service
+        .finalize_pending_external_download_task(
+            &PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: "NISAR_L1_PR_RSLC_AOI_SUBSET_001".to_owned(),
+                display_name: "NISAR AOI 子集".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([116.9, 31.2, 117.2, 31.5]),
+                output_root: output_root.clone(),
+                estimated_bytes: 158_000_000,
+            },
+            &recorded.task_id,
+            std::path::Path::new(&saved),
+            20_000_000,
+            1_200,
+        )
+        .expect("pending task must finalize in place");
+    assert_eq!(finalized.task_id, recorded.task_id);
+    let completed = {
+        let store = TaskStore::open(&database.0).unwrap();
+        store
+            .load_task_record(&recorded.task_id)
+            .unwrap()
+            .expect("task still exists exactly once")
+    };
+    assert!(matches!(
+        completed.runtime.status,
+        TaskLifecycleStatus::Completed
+    ));
 }

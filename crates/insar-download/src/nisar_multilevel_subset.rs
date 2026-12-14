@@ -80,6 +80,17 @@ pub struct NisarMultilevelSubsetRequest {
     pub frequency: Option<String>,
     #[serde(default)]
     pub datasets: Option<Vec<String>>,
+    /// Client-side pre-metadata subset byte estimate used to create a VISIBLE
+    /// queued Download Center row immediately at submit time (truthful task
+    /// size before any byte lands; the background job finalizes the real
+    /// bytes on completion).
+    #[serde(default)]
+    pub estimated_subset_bytes: Option<u64>,
+    /// Selected frequency groups (`frequencyA` / `frequencyB`), multi-select.
+    /// When present it supersedes the single `frequency` field; a granule
+    /// missing one of the groups has that group skipped gracefully.
+    #[serde(default)]
+    pub frequencies: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1831,6 +1842,7 @@ fn is_geocoded_grid_level(level: &str) -> bool {
     )
 }
 
+#[allow(dead_code)]
 fn resolve_frequency_name(
     level_grp: &H5Group,
     is_geocoded: bool,
@@ -2064,8 +2076,64 @@ fn run_subset_internal(
     let level_grp = sci_band_grp
         .group(&level)
         .map_err(|err| format!("NISAR_LEVEL_GROUP_MISSING ({level}): {err}"))?;
-    let (freq_name, freq_grp) =
-        resolve_frequency_name(&level_grp, is_geocoded, req.frequency.as_deref())?;
+    // Resolve ALL selected frequency groups (multi-select frequencyA +
+    // frequencyB). A granule missing one of the groups has that group
+    // skipped gracefully — never an error, never a silent single-frequency
+    // subset when the user asked for both.
+    let requested_frequencies: Vec<String> = {
+        let mut normalized: Vec<String> = Vec::new();
+        if let Some(freqs) = &req.frequencies {
+            for raw in freqs {
+                let norm = if raw.eq_ignore_ascii_case("A")
+                    || raw.eq_ignore_ascii_case("frequencyA")
+                {
+                    "frequencyA"
+                } else if raw.eq_ignore_ascii_case("B") || raw.eq_ignore_ascii_case("frequencyB") {
+                    "frequencyB"
+                } else {
+                    continue;
+                };
+                if !normalized.iter().any(|c| c == norm) {
+                    normalized.push(norm.to_owned());
+                }
+            }
+        }
+        if normalized.is_empty() {
+            if let Some(single) = &req.frequency {
+                let norm = if single.eq_ignore_ascii_case("A")
+                    || single.eq_ignore_ascii_case("frequencyA")
+                {
+                    "frequencyA"
+                } else {
+                    "frequencyB"
+                };
+                normalized.push(norm.to_owned());
+            }
+        }
+        if normalized.is_empty() {
+            normalized.push("frequencyA".to_owned());
+        }
+        normalized
+    };
+    let container_name = if is_geocoded { "grids" } else { "swaths" };
+    let mut resolved_frequencies: Vec<(String, H5Group)> = Vec::new();
+    for freq_name in &requested_frequencies {
+        let container_grp = level_grp
+            .group(container_name)
+            .map_err(|err| format!("NISAR_{container_name}_GROUP_MISSING: {err}"))?;
+        if let Ok(g) = container_grp.group(freq_name) {
+            resolved_frequencies.push((freq_name.clone(), g));
+        }
+        // Missing frequency group: skipped gracefully (e.g. frequencyB absent
+        // in this granule while the user selected both frequencies).
+    }
+    if resolved_frequencies.is_empty() {
+        return Err("NISAR_FREQUENCY_GROUP_MISSING: 未找到 frequencyA 或 frequencyB".to_owned());
+    }
+    // The window computation below reads the first resolved frequency's
+    // coordinate / slantRange datasets; multi-frequency dataset collection
+    // happens per group after the window is known.
+    let (_, freq_grp) = &resolved_frequencies[0];
 
     let (
         row_start,
@@ -2080,8 +2148,9 @@ fn run_subset_internal(
         y_coords_opt,
         zdt_opt,
         sr_opt,
+        _per_frequency_col_windows,
     ) = if is_geocoded {
-        let epsg = read_projection_epsg(&freq_grp)?;
+        let epsg = read_projection_epsg(freq_grp)?;
         let xc = freq_grp
             .dataset("xCoordinates")
             .map_err(|err| format!("NISAR_XCOORDS_MISSING: {err}"))?
@@ -2114,6 +2183,7 @@ fn run_subset_internal(
             Some(yc),
             None,
             None,
+            Vec::<(String, (usize, usize))>::new(),
         )
     } else {
         let swaths_grp = level_grp
@@ -2184,6 +2254,11 @@ fn run_subset_internal(
             &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, min_lon, min_lat, max_lon, max_lat,
         )
         .map_err(|code| code.to_owned())?;
+        // Radar-grid row/col windows are index-space windows derived from the
+        // SHARED geolocation grid; every selected frequency's swath grids
+        // share the same indices, so one window covers all frequency groups.
+        let _ = &zdt;
+        let _ = &sr;
         (
             r0,
             r1,
@@ -2197,6 +2272,7 @@ fn run_subset_internal(
             None,
             Some(zdt),
             Some(sr),
+            Vec::<(String, (usize, usize))>::new(),
         )
     };
 
@@ -2206,20 +2282,31 @@ fn run_subset_internal(
             .filter(|s| !s.is_empty())
             .collect::<HashSet<String>>()
     });
-    let mut sliced_2d = Vec::new();
-    let mut small_meta = Vec::new();
-    collect_targeted_datasets(
-        &freq_grp,
-        "",
-        (ny, nx),
-        filter_set.as_ref(),
-        0,
-        &mut sliced_2d,
-        &mut small_meta,
-    );
-    if sliced_2d.is_empty() {
+    // Collect matching 2D science datasets from EVERY selected frequency group
+    // (multi-frequency subsetting: both frequencyA and frequencyB groups land
+    // in the same *_SUBSET.h5). Paths are kept per frequency so the copy
+    // phase can resolve them against the right source group.
+    let mut per_freq_datasets: Vec<(String, H5Group, Vec<String>, Vec<String>)> = Vec::new();
+    for (freq_name, freq_grp) in &resolved_frequencies {
+        let mut sliced_2d = Vec::new();
+        let mut small_meta = Vec::new();
+        collect_targeted_datasets(
+            freq_grp,
+            "",
+            (ny, nx),
+            filter_set.as_ref(),
+            0,
+            &mut sliced_2d,
+            &mut small_meta,
+        );
+        per_freq_datasets.push((freq_name.clone(), freq_grp.clone(), sliced_2d, small_meta));
+    }
+    let any_datasets = per_freq_datasets
+        .iter()
+        .any(|(_, _, sliced_2d, _)| !sliced_2d.is_empty());
+    if !any_datasets {
         return Err(format!(
-            "NISAR_NO_MATCHING_DATASETS: 在 /science/{band_name}/{level}/.../frequencyA 中未找到匹配维度 ({ny}x{nx}) 的科学图层"
+            "NISAR_NO_MATCHING_DATASETS: 在 /science/{band_name}/{level}/.../frequencyA|frequencyB 中未找到匹配维度 ({ny}x{nx}) 的科学图层"
         ));
     }
 
@@ -2229,6 +2316,15 @@ fn run_subset_internal(
     let sub_pixels = (sub_h as u64).saturating_mul(sub_w as u64);
     let area_ratio = (sub_pixels as f64 / total_pixels as f64).clamp(0.002, 1.0);
     let est_bytes = ((session.total_size as f64) * area_ratio * 1.12).round() as u64;
+    let frequency_all: String = per_freq_datasets
+        .iter()
+        .map(|(name, _, _, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join("+");
+    let available_datasets: Vec<String> = per_freq_datasets
+        .iter()
+        .flat_map(|(_, _, sliced_2d, _)| sliced_2d.iter().cloned())
+        .collect();
 
     if !execute_copy {
         return Ok((
@@ -2237,14 +2333,14 @@ fn run_subset_internal(
                 granule_id: req.granule_id.clone(),
                 product_level: level,
                 band: band_name,
-                frequency: freq_name,
+                frequency: frequency_all,
                 grid_kind,
                 projection_epsg: epsg_opt,
                 source_dims: [ny, nx],
                 subset_dims: [sub_h, sub_w],
                 row_range: [row_start, row_end],
                 col_range: [col_start, col_end],
-                available_datasets: sliced_2d,
+                available_datasets,
                 source_total_bytes: session.total_size,
                 estimated_subset_bytes: est_bytes,
                 range_requests_count: session.requests_count.load(Ordering::Relaxed),
@@ -2297,102 +2393,107 @@ fn run_subset_internal(
         copy_metadata_group_direct(&level_grp, &dst_level_grp, "metadata/orbit", 65_536);
 
         let container_name = if is_geocoded { "grids" } else { "swaths" };
-        let dst_freq_grp =
-            ensure_group_path(&dst_level_grp, &format!("{container_name}/{freq_name}"))?;
-        if let Ok(freq_attrs) = freq_grp.attr_names() {
-            copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs);
-        }
+        // Write EVERY selected frequency group into the same *_SUBSET.h5
+        // (multi-frequency subsetting). A granule missing a selected group
+        // was already skipped during resolution.
+        for (freq_name, freq_grp, sliced_2d, small_meta) in &per_freq_datasets {
+            let dst_freq_grp =
+                ensure_group_path(&dst_level_grp, &format!("{container_name}/{freq_name}"))?;
+            if let Ok(freq_attrs) = freq_grp.attr_names() {
+                copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs);
+            }
 
-        if is_geocoded {
-            if let Ok(ds_x) = freq_grp.dataset("xCoordinates") {
-                copy_dataset_hyperslab_raw(
-                    &ds_x,
-                    &dst_freq_grp,
-                    "xCoordinates",
-                    Some(&[(col_start, col_end)]),
-                )?;
-            }
-            if let Ok(ds_y) = freq_grp.dataset("yCoordinates") {
-                copy_dataset_hyperslab_raw(
-                    &ds_y,
-                    &dst_freq_grp,
-                    "yCoordinates",
-                    Some(&[(row_start, row_end)]),
-                )?;
-            }
-            let _ = x_coords_opt;
-            let _ = y_coords_opt;
-        } else {
-            let swaths_src = level_grp
-                .group("swaths")
-                .map_err(|err| format!("NISAR_SWATHS_OPEN_ERR: {err}"))?;
-            let swaths_dst = dst_level_grp
-                .group("swaths")
-                .map_err(|err| format!("NISAR_DST_SWATHS_OPEN_ERR: {err}"))?;
-            if let Ok(ds_zdt) = swaths_src.dataset("zeroDopplerTime") {
-                copy_dataset_hyperslab_raw(
-                    &ds_zdt,
-                    &swaths_dst,
-                    "zeroDopplerTime",
-                    Some(&[(row_start, row_end)]),
-                )?;
-            }
-            if let Ok(ds_sr) = freq_grp.dataset("slantRange") {
-                copy_dataset_hyperslab_raw(
-                    &ds_sr,
-                    &dst_freq_grp,
-                    "slantRange",
-                    Some(&[(col_start, col_end)]),
-                )?;
-            }
-            let _ = zdt_opt;
-            let _ = sr_opt;
-        }
-
-        for rel in &small_meta {
-            let parts: Vec<&str> = rel.rsplitn(2, '/').collect();
-            let (parent_rel, ds_name) = if parts.len() == 2 {
-                (parts[1], parts[0])
+            if is_geocoded {
+                if let Ok(ds_x) = freq_grp.dataset("xCoordinates") {
+                    copy_dataset_hyperslab_raw(
+                        &ds_x,
+                        &dst_freq_grp,
+                        "xCoordinates",
+                        Some(&[(col_start, col_end)]),
+                    )?;
+                }
+                if let Ok(ds_y) = freq_grp.dataset("yCoordinates") {
+                    copy_dataset_hyperslab_raw(
+                        &ds_y,
+                        &dst_freq_grp,
+                        "yCoordinates",
+                        Some(&[(row_start, row_end)]),
+                    )?;
+                }
+                let _ = x_coords_opt;
+                let _ = y_coords_opt;
             } else {
-                ("", parts[0])
-            };
-            if let Ok(src_ds) = freq_grp.dataset(rel) {
+                let swaths_src = level_grp
+                    .group("swaths")
+                    .map_err(|err| format!("NISAR_SWATHS_OPEN_ERR: {err}"))?;
+                let swaths_dst = dst_level_grp
+                    .group("swaths")
+                    .map_err(|err| format!("NISAR_DST_SWATHS_OPEN_ERR: {err}"))?;
+                if let Ok(ds_zdt) = swaths_src.dataset("zeroDopplerTime") {
+                    copy_dataset_hyperslab_raw(
+                        &ds_zdt,
+                        &swaths_dst,
+                        "zeroDopplerTime",
+                        Some(&[(row_start, row_end)]),
+                    )?;
+                }
+                if let Ok(ds_sr) = freq_grp.dataset("slantRange") {
+                    copy_dataset_hyperslab_raw(
+                        &ds_sr,
+                        &dst_freq_grp,
+                        "slantRange",
+                        Some(&[(col_start, col_end)]),
+                    )?;
+                }
+                let _ = zdt_opt;
+                let _ = sr_opt;
+            }
+
+            for rel in small_meta {
+                let parts: Vec<&str> = rel.rsplitn(2, '/').collect();
+                let (parent_rel, ds_name) = if parts.len() == 2 {
+                    (parts[1], parts[0])
+                } else {
+                    ("", parts[0])
+                };
+                if let Ok(src_ds) = freq_grp.dataset(rel) {
+                    let dst_parent = if parent_rel.is_empty() {
+                        ensure_group_path(&dst_freq_grp, ".")?
+                    } else {
+                        ensure_group_path(&dst_freq_grp, parent_rel)?
+                    };
+                    let _ = copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None);
+                }
+            }
+
+            for rel in sliced_2d {
+                let parts: Vec<&str> = rel.rsplitn(2, '/').collect();
+                let (parent_rel, ds_name) = if parts.len() == 2 {
+                    (parts[1], parts[0])
+                } else {
+                    ("", parts[0])
+                };
+                let src_ds = freq_grp
+                    .dataset(rel)
+                    .map_err(|err| format!("NISAR_SCIENCE_DATASET_OPEN ({rel}): {err}"))?;
+                coalesce_and_prefetch_2d_chunks(
+                    &session, &src_ds, row_start, row_end, col_start, col_end,
+                )?;
                 let dst_parent = if parent_rel.is_empty() {
                     ensure_group_path(&dst_freq_grp, ".")?
                 } else {
                     ensure_group_path(&dst_freq_grp, parent_rel)?
                 };
-                let _ = copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None);
+                copy_dataset_hyperslab_raw(
+                    &src_ds,
+                    &dst_parent,
+                    ds_name,
+                    Some(&[(row_start, row_end), (col_start, col_end)]),
+                )?;
+                copied_datasets.push(format!(
+                    "/science/{band_name}/{level}/{container_name}/{freq_name}/{rel}"
+                ));
             }
-        }
-
-        for rel in &sliced_2d {
-            let parts: Vec<&str> = rel.rsplitn(2, '/').collect();
-            let (parent_rel, ds_name) = if parts.len() == 2 {
-                (parts[1], parts[0])
-            } else {
-                ("", parts[0])
-            };
-            let src_ds = freq_grp
-                .dataset(rel)
-                .map_err(|err| format!("NISAR_SCIENCE_DATASET_OPEN ({rel}): {err}"))?;
-            coalesce_and_prefetch_2d_chunks(
-                &session, &src_ds, row_start, row_end, col_start, col_end,
-            )?;
-            let dst_parent = if parent_rel.is_empty() {
-                ensure_group_path(&dst_freq_grp, ".")?
-            } else {
-                ensure_group_path(&dst_freq_grp, parent_rel)?
-            };
-            copy_dataset_hyperslab_raw(
-                &src_ds,
-                &dst_parent,
-                ds_name,
-                Some(&[(row_start, row_end), (col_start, col_end)]),
-            )?;
-            copied_datasets.push(format!(
-                "/science/{band_name}/{level}/{container_name}/{freq_name}/{rel}"
-            ));
         }
 
         let prov = ensure_group_path(&dst_level_grp, "metadata/subsetProvenance")?;
@@ -2434,7 +2535,7 @@ fn run_subset_internal(
             granule_id: req.granule_id.clone(),
             product_level: level,
             band: band_name,
-            frequency: freq_name,
+            frequency: frequency_all,
             grid_kind,
             projection_epsg: epsg_opt,
             source_dims: [ny, nx],
@@ -2685,6 +2786,8 @@ mod tests {
             output_dir: tmp.join("out_pre"),
             frequency: Some("frequencyA".to_owned()),
             datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
         };
         let pre = preflight_remote_nisar_subset(&pre_req).expect("preflight should succeed");
         let _ = pre_srv.join();
@@ -2705,6 +2808,8 @@ mod tests {
             output_dir: tmp.join("out"),
             frequency: Some("frequencyA".to_owned()),
             datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("subset should succeed");
         let _ = srv.join();
@@ -2825,6 +2930,8 @@ mod tests {
             output_dir: tmp.join("out"),
             frequency: None,
             datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("gunw subset");
         let _ = srv.join();
@@ -3203,5 +3310,218 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Dual-frequency subsetting (frequencyA + frequencyB) writes BOTH
+    /// frequency groups into the same *_SUBSET.h5, and a granule missing
+    /// frequencyB has that group skipped gracefully (never an error).
+    #[test]
+    fn dual_frequency_subset_writes_both_groups_and_skips_missing_b() {
+        let ny = 32usize;
+        let nx = 24usize;
+        let (base_e, base_n) = project_lonlat_to_utm(117.27, 31.87, 50, false);
+        let src = std::env::temp_dir().join(format!(
+            "eostage_dual_freq_{}_{}",
+            std::process::id(),
+            VFD_SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&src).unwrap();
+        let src_path = src.join("dual_freq.h5");
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let sci = f.create_group("science").unwrap();
+            let ssar = sci.create_group("SSAR").unwrap();
+            let gslc = ssar.create_group("GSLC").unwrap();
+            let grids = gslc.create_group("grids").unwrap();
+            // frequencyA: HH pol grid + coordinates.
+            let fa = grids.create_group("frequencyA").unwrap();
+            let ds_proj = fa.new_dataset::<i32>().create("projection").unwrap();
+            ds_proj.write_scalar(&32650i32).unwrap();
+            let ds_x = fa
+                .new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap();
+            ds_x.write(
+                &(0..nx)
+                    .map(|i| base_e + i as f64 * 30.0)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let ds_y = fa
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap();
+            ds_y.write(
+                &(0..ny)
+                    .map(|i| base_n + 1_000.0 - i as f64 * 40.0)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let hh_a = fa
+                .new_dataset::<TestCplx32>()
+                .chunk((16, 12))
+                .shape((ny, nx))
+                .create("HH")
+                .unwrap();
+            hh_a.write(
+                &ndarray::Array2::from_shape_vec(
+                    (ny, nx),
+                    vec![TestCplx32 { r: 1.0, i: 2.0 }; ny * nx],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            // frequencyB: HH pol grid (same dims).
+            let fb = grids.create_group("frequencyB").unwrap();
+            let hh_b = fb
+                .new_dataset::<TestCplx32>()
+                .chunk((16, 12))
+                .shape((ny, nx))
+                .create("HH")
+                .unwrap();
+            hh_b.write(
+                &ndarray::Array2::from_shape_vec(
+                    (ny, nx),
+                    vec![TestCplx32 { r: 3.0, i: 4.0 }; ny * nx],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let out = src.join("out_dual");
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_DUAL_FREQ".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.275, 31.875],
+            output_dir: out.clone(),
+            frequency: None,
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+        };
+        let res = execute_remote_nisar_subset(&req).expect("dual-frequency subset must succeed");
+        let _ = srv.join();
+        assert!(res.output_path.exists());
+        assert!(
+            res.copied_datasets
+                .iter()
+                .any(|p| p.contains("/grids/frequencyA/HH")),
+            "frequencyA group must be written: {:?}",
+            res.copied_datasets
+        );
+        assert!(
+            res.copied_datasets
+                .iter()
+                .any(|p| p.contains("/grids/frequencyB/HH")),
+            "frequencyB group must ALSO be written into the same *_SUBSET.h5: {:?}",
+            res.copied_datasets
+        );
+        // Both groups live in the same output file.
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        assert!(
+            out_h5
+                .dataset("/science/SSAR/GSLC/grids/frequencyA/HH")
+                .is_ok(),
+            "output must contain frequencyA/HH; copied={:?} path={:?}",
+            res.copied_datasets,
+            res.output_path
+        );
+        assert!(out_h5
+            .dataset("/science/SSAR/GSLC/grids/frequencyB/HH")
+            .is_ok());
+        assert!(res.frequency.contains("frequencyA"));
+        assert!(res.frequency.contains("frequencyB"));
+
+        // Graceful skip: a granule WITHOUT frequencyB must still subset
+        // frequencyA cleanly when both are requested.
+        let src_no_b = src.join("no_b.h5");
+        {
+            let f = H5File::create(&src_no_b).unwrap();
+            let sci = f.create_group("science").unwrap();
+            let ssar = sci.create_group("SSAR").unwrap();
+            let gslc = ssar.create_group("GSLC").unwrap();
+            let grids = gslc.create_group("grids").unwrap();
+            let fa = grids.create_group("frequencyA").unwrap();
+            let ds_proj = fa.new_dataset::<i32>().create("projection").unwrap();
+            ds_proj.write_scalar(&32650i32).unwrap();
+            let ds_x = fa
+                .new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap();
+            ds_x.write(
+                &(0..nx)
+                    .map(|i| base_e + i as f64 * 30.0)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let ds_y = fa
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap();
+            ds_y.write(
+                &(0..ny)
+                    .map(|i| base_n + 1_000.0 - i as f64 * 40.0)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let hh_a = fa
+                .new_dataset::<TestCplx32>()
+                .chunk((16, 12))
+                .shape((ny, nx))
+                .create("HH")
+                .unwrap();
+            hh_a.write(
+                &ndarray::Array2::from_shape_vec(
+                    (ny, nx),
+                    vec![TestCplx32 { r: 1.0, i: 2.0 }; ny * nx],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let raw_no_b = Arc::new(fs::read(&src_no_b).unwrap());
+        let (url_b, _, srv_b) = spawn_range_http_server(raw_no_b);
+        let out_b = src.join("out_no_b");
+        let req_b = NisarMultilevelSubsetRequest {
+            url: url_b,
+            granule_id: "NISAR_NO_B".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.275, 31.875],
+            output_dir: out_b.clone(),
+            frequency: None,
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+        };
+        let res_b = execute_remote_nisar_subset(&req_b)
+            .expect("missing frequencyB must be skipped gracefully");
+        let _ = srv_b.join();
+        assert!(res_b.output_path.exists());
+        assert!(
+            res_b
+                .copied_datasets
+                .iter()
+                .any(|p| p.contains("/grids/frequencyA/HH")),
+            "frequencyA must still be written when frequencyB is absent: {:?}",
+            res_b.copied_datasets
+        );
+        assert!(
+            !res_b
+                .copied_datasets
+                .iter()
+                .any(|p| p.contains("/grids/frequencyB/")),
+            "absent frequencyB must not be written"
+        );
+        let _ = fs::remove_dir_all(&src);
     }
 }

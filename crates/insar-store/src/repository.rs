@@ -4189,6 +4189,127 @@ impl TaskStore {
         })
     }
 
+    /// Create one VISIBLE queued/active Download Center row immediately when a
+    /// background NISAR subset download is submitted, so users can track live
+    /// progress and cancel/inspect it long before the transfer completes. The
+    /// caller finalizes the same task in place with
+    /// [`finalize_external_download_task_atomic`] once the file lands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pending_external_download_task_atomic(
+        &mut self,
+        _provider_id: &str,
+        output_root: &std::path::Path,
+        _item_id: &str,
+        _estimated_bytes: u64,
+        _bbox: Option<[f64; 4]>,
+        batch_request: &StoreSearchBatchRequest,
+        task_request: &StoreCreateTaskRequest,
+        _now_sec: &str,
+    ) -> Result<RecordedExternalTaskTxResult, StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        save_search_batch_in_transaction(&transaction, batch_request)?;
+        // A freshly created external task starts QUEUED with its items
+        // queued: the Download Center shows a live Queued/Active row
+        // immediately at submit time (before any byte lands).
+        let stored = create_task_in_transaction(&transaction, task_request, None, None)?;
+        if !matches!(
+            stored.runtime.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        ) {
+            return Err(StoreError::invalid(
+                "pending external download task did not reach a visible queued state",
+            ));
+        }
+        transaction.commit()?;
+        Ok(RecordedExternalTaskTxResult {
+            task_id: task_request.task_id.clone(),
+            revision: stored.runtime.revision,
+            output_root: output_root.to_path_buf(),
+            already_recorded: false,
+        })
+    }
+
+    /// Finalize a task created by
+    /// [`record_pending_external_download_task_atomic`] once its background
+    /// download completed: persist the completed result + transfer telemetry
+    /// and mark the task completed, in place (never a duplicate row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_external_download_task_atomic(
+        &mut self,
+        provider_id: &str,
+        output_root: &std::path::Path,
+        item_id: &str,
+        saved_file_path: &std::path::Path,
+        task_request: &StoreCreateTaskRequest,
+        now_sec: &str,
+        bytes_written: u64,
+        elapsed_millis: u64,
+    ) -> Result<RecordedExternalTaskTxResult, StoreError> {
+        let canon_output_root = normalize_external_dedup_path(output_root);
+        let _ = provider_id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let dl_rev = crate::download::persist_download_result(
+            &transaction,
+            &insar_core::DownloadItemResult {
+                task_id: task_request.task_id.clone(),
+                item_id: item_id.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: saved_file_path.to_path_buf(),
+                bytes_written,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.to_owned(),
+            },
+            0,
+            false,
+        )?;
+        crate::task_telemetry::save_task_transfer_telemetry_in_transaction(
+            &transaction,
+            &crate::task_telemetry::StoreTaskTransferTelemetryUpdate {
+                task_id: task_request.task_id.clone(),
+                expected_revision: dl_rev,
+                transfer_active_millis: elapsed_millis.max(50),
+                updated_at: now_sec.to_owned(),
+            },
+            Some(bytes_written),
+        )?;
+        // The task is already queued from creation; mark completion against
+        // its CURRENT runtime revision (not the download-result revision).
+        let current_revision: i64 = transaction.query_row(
+            "SELECT revision FROM task_runtime WHERE task_id = ?1",
+            params![task_request.task_id],
+            |row| row.get(0),
+        )?;
+        let current_revision = u64::try_from(current_revision)
+            .map_err(|_| StoreError::invalid("negative task revision"))?;
+        let mut complete_req = insar_core::StoreUpdateTaskRequest {
+            task_id: task_request.task_id.clone(),
+            expected_revision: current_revision,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::MarkCompleted,
+                item_ids: vec![item_id.to_owned()],
+            },
+            event_id: format!("geodata:{}:complete", task_request.task_id),
+            occurred_at: now_sec.to_owned(),
+        };
+        let completed = crate::runtime::update_scheduler_runtime_in_transaction(
+            &transaction,
+            &mut complete_req,
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(RecordedExternalTaskTxResult {
+            task_id: task_request.task_id.clone(),
+            revision: completed.revision,
+            output_root: canon_output_root.to_path_buf(),
+            already_recorded: false,
+        })
+    }
+
     pub fn find_completed_external_download_task_id(
         &self,
         provider_id: &str,

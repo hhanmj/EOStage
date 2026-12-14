@@ -270,3 +270,39 @@ test("Bug 1: non-RSLC GSLC submit enqueues background jobs via onSubmitBackgroun
   const text = view.getByTestId("nisar-multilevel-subset-modal").textContent ?? "";
   assert.ok(text.includes("已创建") && text.includes("下载中心"), `Expected a Download Center notice, got: ${text}`);
 });
+
+test("Bug 2: dual-frequency default (A+B) + HH-only default polarization", () => {
+  const scenes = [makeNisarScene(1)];
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={scenes}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[
+        { frequency: "A", polarizations: ["HH", "HV"] },
+        { frequency: "B", polarizations: ["HH"] },
+      ]}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  // Both frequencies checked by default (owner-approved Option A)
+  const freqA = view.getByTestId("nisar-multilevel-frequency-frequencyA") as HTMLInputElement;
+  const freqB = view.getByTestId("nisar-multilevel-frequency-frequencyB") as HTMLInputElement;
+  assert.strictEqual(freqA.checked, true, "frequencyA must default to checked");
+  assert.strictEqual(freqB.checked, true, "frequencyB must default to checked");
+
+  // HH-only default polarization (not HH+HV)
+  const hh = view.getByTestId("nisar-multilevel-submit-btn")?.parentElement;
+  const labels = Array.from(view.container.querySelectorAll("label"));
+  const hhLabel = labels.find((l) => l.textContent?.includes("HH 同极化") || l.textContent?.startsWith("HH "))!;
+  const hhInput = hhLabel.querySelector("input[type=checkbox]") as HTMLInputElement;
+  const hvLabel = labels.find((l) => l.textContent?.includes("HV"))!;
+  const hvInput = hvLabel.querySelector("input[type=checkbox]") as HTMLInputElement;
+  assert.strictEqual(hhInput.checked, true, "HH must be the default polarization");
+  assert.strictEqual(hvInput.checked, false, "HV must NOT be default");
+});
