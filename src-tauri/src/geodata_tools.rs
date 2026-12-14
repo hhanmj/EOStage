@@ -110,52 +110,58 @@ pub struct OpenGeodataQueryRequest {
     pub custom_headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
+fn non_legacy_dev_gis_candidates(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(env_root) = inputs.non_legacy_env_override() {
+        candidates.push(env_root.to_path_buf());
+    }
+    if include_compile_time_workspace {
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    }
+    if let Some(exe) = inputs.executable.as_deref() {
+        for dir in exe.parent().into_iter().flat_map(|p| p.ancestors()).take(7) {
+            candidates.push(dir.join("runtime").join("gis"));
+            candidates.push(dir.join("Resources").join("runtime").join("gis"));
+        }
+    }
+    candidates.retain(|c| !inputs.is_legacy_path(c));
+    candidates
+}
+
 pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
-    let discovered = LazyNativeGisEngine::discover_product();
+    discover_native_gis_engine_inner(&insar_gis::RuntimeRootInputs::from_process(), true)
+}
+
+pub(crate) fn discover_native_gis_engine_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> LazyNativeGisEngine {
+    discover_native_gis_engine_inner(inputs, false)
+}
+
+fn discover_native_gis_engine_inner(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> LazyNativeGisEngine {
+    let discovered = LazyNativeGisEngine::discover_product_with(inputs);
     if discovered.is_discovered() {
         return discovered;
     }
-    let mut candidates = Vec::new();
-    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
-        candidates.push(PathBuf::from(env_root));
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..7 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("runtime").join("gis"));
-                candidates.push(dir.join("Resources").join("runtime").join("gis"));
-                cur = dir.parent();
-            }
-        }
-    }
-    let user_grids = insar_gis::default_user_runtime_root().join("runtime/vertical-grids");
-    for cand in candidates {
-        if cand.join("manifest.json").is_file() {
-            let sibling_grids = cand
-                .parent()
-                .map(|p| p.join("vertical-grids"))
-                .filter(|p| p.join("manifest.json").is_file());
-            let child_grids = cand.join("vertical-grids");
-            let selected_grids = sibling_grids
-                .or_else(|| {
-                    child_grids
-                        .join("manifest.json")
-                        .is_file()
-                        .then_some(child_grids)
-                })
-                .or_else(|| {
-                    user_grids
-                        .join("manifest.json")
-                        .is_file()
-                        .then_some(user_grids.clone())
-                });
-            let res = match selected_grids {
-                Some(grids) => LazyNativeGisEngine::from_product_roots(&cand, grids),
-                None => LazyNativeGisEngine::from_product_root(&cand),
+    let user_grids: Vec<PathBuf> = (!inputs.user_root_aliases_legacy())
+        .then(|| inputs.user_root.join("runtime/vertical-grids"))
+        .into_iter()
+        .collect();
+    for cand in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
+        if cand.join("manifest.json").is_file()
+            && insar_gis::validate_gis_runtime_dir(&cand).is_ok()
+        {
+            let Ok(selected_grids) = insar_gis::validate_and_select_grid_root(&cand, &user_grids)
+            else {
+                continue;
             };
-            if let Ok(engine) = res {
+            if let Ok(engine) = LazyNativeGisEngine::from_product_roots(&cand, selected_grids) {
                 return engine;
             }
         }
@@ -164,27 +170,31 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
 }
 
 pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
-    let discovered = LazyNativeGisEngine::discover_product_for_coordinate();
+    discover_native_gis_engine_for_coordinate_inner(
+        &insar_gis::RuntimeRootInputs::from_process(),
+        true,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn discover_native_gis_engine_for_coordinate_with(
+    inputs: &insar_gis::RuntimeRootInputs,
+) -> LazyNativeGisEngine {
+    discover_native_gis_engine_for_coordinate_inner(inputs, false)
+}
+
+fn discover_native_gis_engine_for_coordinate_inner(
+    inputs: &insar_gis::RuntimeRootInputs,
+    include_compile_time_workspace: bool,
+) -> LazyNativeGisEngine {
+    let discovered = LazyNativeGisEngine::discover_product_for_coordinate_with(inputs);
     if discovered.is_discovered() {
         return discovered;
     }
-    let mut candidates = Vec::new();
-    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
-        candidates.push(PathBuf::from(env_root));
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..7 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("runtime").join("gis"));
-                candidates.push(dir.join("Resources").join("runtime").join("gis"));
-                cur = dir.parent();
-            }
-        }
-    }
-    for candidate in candidates {
-        if candidate.join("manifest.json").is_file() {
+    for candidate in non_legacy_dev_gis_candidates(inputs, include_compile_time_workspace) {
+        if candidate.join("manifest.json").is_file()
+            && insar_gis::validate_gis_runtime_dir(&candidate).is_ok()
+        {
             if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
                 return engine;
             }
@@ -18607,15 +18617,18 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "whitebox_run" | "whitebox" => {
-            let rt_root = crate::application::discover_runtime_root();
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/whitebox-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (_comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "whitebox-cli",
                 &["whitebox_tools"],
             )
             .ok_or_else(|| {
                 format!(
                     "WHITEBOX_NOT_INSTALLED: 未找到 {}",
-                    rt_root.join("runtime/whitebox-cli/whitebox_tools").display()
+                    rt_roots[0]
+                        .join("runtime/whitebox-cli/whitebox_tools")
+                        .display()
                 )
             })?;
             let mut cmd = std::process::Command::new(&exe);
@@ -18651,18 +18664,19 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "duckdb_sql" | "duckdb" => {
-            let rt_root = crate::application::discover_runtime_root();
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/duckdb-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "duckdb-cli",
                 &["duckdb"],
             )
             .ok_or_else(|| {
                 format!(
                     "DUCKDB_NOT_INSTALLED: 未找到 {}",
-                    rt_root.join("runtime/duckdb-cli/duckdb").display()
+                    rt_roots[0].join("runtime/duckdb-cli/duckdb").display()
                 )
             })?;
-            let spatial_ext = rt_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
+            let spatial_ext = comp_dir.join("ext/spatial.duckdb_extension");
             let user_sql = req
                 .sql
                 .as_deref()
@@ -31588,15 +31602,16 @@ fn execute_overture_maps_query(
 
         if tool_name_eq(req, "export_geojson") {
             preflight_safe_output_file(&geojson_dest, "OVERTURE_GEOJSON")?;
-            let rt_root = crate::application::discover_runtime_root();
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/duckdb-cli"),
+            let rt_roots = crate::application::discover_component_execution_roots()?;
+            let (comp_dir, exe) = crate::application::resolve_component_binary_in_roots(
+                &rt_roots,
+                "duckdb-cli",
                 &["duckdb"],
             )
             .ok_or_else(|| {
                 format!(
                     "DUCKDB_NOT_INSTALLED: 未找到 {}，无法从 Parquet 导出区域 GeoJSON",
-                    rt_root.join("runtime/duckdb-cli/duckdb").display()
+                    rt_roots[0].join("runtime/duckdb-cli/duckdb").display()
                 )
             })?;
             struct OvertureStageGuard(Option<PathBuf>);
@@ -31624,7 +31639,7 @@ fn execute_overture_maps_query(
             ));
             preflight_safe_output_file(&stage_geojson, "OVERTURE_GEOJSON_STAGE")?;
             let mut stage_guard = OvertureStageGuard(Some(stage_geojson.clone()));
-            let spatial_ext = rt_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
+            let spatial_ext = comp_dir.join("ext/spatial.duckdb_extension");
             let parquet_esc = dest_parquet.to_string_lossy().replace('\'', "''");
             let geo_esc = stage_geojson.to_string_lossy().replace('\'', "''");
             let mut sql = String::new();
@@ -32445,9 +32460,10 @@ files = [\n\
         assert!(shp_path.is_file());
 
         // 4. WhiteboxTools CLI & DuckDB Spatial SQL execution if installed in runtime
-        let rt_root = crate::application::discover_runtime_root();
-        if crate::application::resolve_component_binary(
-            &rt_root.join("runtime/whitebox-cli"),
+        let rt_roots = crate::application::discover_component_execution_roots().unwrap_or_default();
+        if crate::application::resolve_component_binary_in_roots(
+            &rt_roots,
+            "whitebox-cli",
             &["whitebox_tools"],
         )
         .is_some()
@@ -32483,8 +32499,9 @@ files = [\n\
             assert!(wbt["stdout"].as_str().unwrap().contains("WhiteboxTools"));
         }
 
-        if crate::application::resolve_component_binary(
-            &rt_root.join("runtime/duckdb-cli"),
+        if crate::application::resolve_component_binary_in_roots(
+            &rt_roots,
+            "duckdb-cli",
             &["duckdb"],
         )
         .is_some()
@@ -40573,10 +40590,12 @@ files = [\n\
             &[0],
         ]
         .concat();
-        // Zero quantization entries + valid DC/AC Huffman + 1x1 scan passes structural check
-        // so GDAL's decode defense layer (`verify_xyz_tile_decodable`) is exercised.
-        let mut bad_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
-        bad_jpeg.extend(std::iter::repeat_n(0u8, 64));
+        // Reserved JPEG marker 0xC8 (JPG) + valid DQT/DHT/SOF0/SOS/EOI passes structural check
+        // so GDAL/libjpeg's decode defense layer (`verify_xyz_tile_decodable`) is exercised and rejects it.
+        let mut bad_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC8, 0x00, 0x02, 0xFF, 0xDB, 0x00, 0x43, 0x00,
+        ];
+        bad_jpeg.extend(std::iter::repeat_n(1u8, 64));
         bad_jpeg.extend_from_slice(&[
             0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
             0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
