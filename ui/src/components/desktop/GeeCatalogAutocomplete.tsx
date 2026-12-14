@@ -10,7 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { Bbox } from "@/lib/bridge";
-import { useI18n } from "@/i18n";
+import { getCurrentLocale, translate, useI18n, type Locale } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { SpSelect } from "@/components/ui/SpSelect";
@@ -67,22 +67,26 @@ export interface GeeAnalysisOptionItem {
 /**
  * 统一解包 Tauri / GEE 结构化错误对象，彻底杜绝 "[object Object]" 显示。
  */
-export function extractGeeErrorMessage(err: unknown, depth = 0): string {
+export function extractGeeErrorMessage(
+  err: unknown,
+  depth = 0,
+  locale: Locale = getCurrentLocale(),
+): string {
   if (depth > 4) {
-    return "GEE 服务调用失败，请稍后重试。";
+    return translate(locale, "mapWorkbench.gee.errorCallFailed");
   }
   if (err == null) {
-    return "GEE 服务调用失败（未返回错误详情）。";
+    return translate(locale, "mapWorkbench.gee.errorCallFailedNoDetails");
   }
   if (typeof err === "string") {
     const trimmed = err.trim();
     if (!trimmed || trimmed === "[object Object]") {
-      return "GEE 服务返回了非文本错误对象，请检查研究区范围与账号权限后重试。";
+      return translate(locale, "mapWorkbench.gee.errorNonTextObject");
     }
     if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
       try {
         const parsed = JSON.parse(trimmed);
-        return extractGeeErrorMessage(parsed, depth + 1);
+        return extractGeeErrorMessage(parsed, depth + 1, locale);
       } catch {
         // Keep raw string when not valid JSON
       }
@@ -94,7 +98,7 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
     if (msg && msg !== "[object Object]") {
       if (msg.startsWith("{") && msg.endsWith("}")) {
         try {
-          return extractGeeErrorMessage(JSON.parse(msg), depth + 1);
+          return extractGeeErrorMessage(JSON.parse(msg), depth + 1, locale);
         } catch {
           return msg;
         }
@@ -103,25 +107,37 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
     }
     const cause = (err as Error & { cause?: unknown }).cause;
     if (cause !== undefined) {
-      return extractGeeErrorMessage(cause, depth + 1);
+      return extractGeeErrorMessage(cause, depth + 1, locale);
     }
   }
   if (typeof err === "object") {
     const obj = err as Record<string, unknown>;
-    const candidateKeys = [
-      "message_zh",
-      "context",
-      "message",
-      "error",
-      "reason",
-      "detail",
-      "details",
-      "cause",
-    ];
+    const candidateKeys =
+      locale === "zh-CN"
+        ? [
+            "message_zh",
+            "context",
+            "message",
+            "error",
+            "reason",
+            "detail",
+            "details",
+            "cause",
+          ]
+        : [
+            "context",
+            "message",
+            "error",
+            "reason",
+            "detail",
+            "details",
+            "cause",
+            "message_zh",
+          ];
     for (const key of candidateKeys) {
       const val = obj[key];
       if (val !== undefined && val !== null) {
-        const extracted = extractGeeErrorMessage(val, depth + 1);
+        const extracted = extractGeeErrorMessage(val, depth + 1, locale);
         if (extracted && extracted !== "[object Object]") {
           const codeStr =
             typeof obj.code === "string" && obj.code.trim() ? obj.code.trim() : "";
@@ -133,7 +149,9 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
       }
     }
     if (typeof obj.code === "string" && obj.code.trim()) {
-      return `GEE 错误 (${obj.code.trim()})`;
+      return translate(locale, "mapWorkbench.gee.errorWithCode", {
+        code: obj.code.trim(),
+      });
     }
     try {
       const serialized = JSON.stringify(obj);
@@ -147,7 +165,7 @@ export function extractGeeErrorMessage(err: unknown, depth = 0): string {
   const coerced = String(err);
   return coerced && coerced !== "[object Object]"
     ? coerced
-    : "GEE 服务调用失败，请稍后重试。";
+    : translate(locale, "mapWorkbench.gee.errorCallFailed");
 }
 
 function isTooLargeGridError(err: unknown, messageText: string): boolean {
@@ -287,17 +305,17 @@ export function classifyGeeDatasetKind(
 function datasetKindBadgeLabel(kind: GeeDatasetKind, locale: string): string {
   switch (kind) {
     case "sar":
-      return locale === "en" ? "Radar SAR" : "雷达 SAR";
+      return locale === "en" ? "Radar SAR" : locale === "ja" ? "SAR レーダー" : "雷达 SAR";
     case "dem":
-      return locale === "en" ? "DEM / Terrain" : "高程 DEM";
+      return locale === "en" ? "DEM / Terrain" : locale === "ja" ? "DEM / 地形" : "高程 DEM";
     case "climate":
-      return locale === "en" ? "Climate / Met" : "气象与环境";
+      return locale === "en" ? "Climate / Met" : locale === "ja" ? "気象・環境" : "气象与环境";
     case "lulc":
-      return locale === "en" ? "LULC / Thematic" : "地表专题";
+      return locale === "en" ? "LULC / Thematic" : locale === "ja" ? "土地被覆 / 主題図" : "地表专题";
     case "optical":
-      return locale === "en" ? "Optical" : "光学影像";
+      return locale === "en" ? "Optical" : locale === "ja" ? "光学画像" : "光学影像";
     default:
-      return locale === "en" ? "EE Dataset" : "通用数据集";
+      return locale === "en" ? "EE Dataset" : locale === "ja" ? "EE データセット" : "通用数据集";
   }
 }
 
@@ -513,7 +531,9 @@ export function GeeWorkbenchPanel({
           label:
             locale === "en"
               ? "Elevation Render / Mosaic (Original Bands)"
-              : "高程基准成图（原始栅格/地形渲染）",
+              : locale === "ja"
+                ? "標高ベース描画（オリジナルバンド / 地形表示）"
+                : "高程基准成图（原始栅格/地形渲染）",
           operation: "composite",
         },
       ];
@@ -526,7 +546,9 @@ export function GeeWorkbenchPanel({
           label:
             locale === "en"
               ? "SAR Backscatter Median Composite (VV / VH)"
-              : "SAR 后向散射中值合成 (VV / VH)",
+              : locale === "ja"
+                ? "SAR 後方散乱中央値合成 (VV / VH)"
+                : "SAR 后向散射中值合成 (VV / VH)",
           operation: "composite",
         },
         {
@@ -540,7 +562,9 @@ export function GeeWorkbenchPanel({
           label:
             locale === "en"
               ? "Dual-Phase SAR Change Detection (Swipe)"
-              : "双时相雷达后向散射变化检测（卷帘对比）",
+              : locale === "ja"
+                ? "2時期 SAR 後方散乱変化抽出（スワイプ比較）"
+                : "双时相雷达后向散射变化检测（卷帘对比）",
           operation: "change_detect",
           indexName: "SAR_DIFF",
         },
@@ -554,7 +578,9 @@ export function GeeWorkbenchPanel({
           label:
             locale === "en"
               ? "Thematic Median / Mean Map Layer"
-              : "专题波段合成上屏（中值/均值渲染）",
+              : locale === "ja"
+                ? "主題バンド合成表示（中央値 / 平均値）"
+                : "专题波段合成上屏（中值/均值渲染）",
           operation: "composite",
         },
         {
@@ -562,7 +588,9 @@ export function GeeWorkbenchPanel({
           label:
             locale === "en"
               ? "Dual-Period Change Swipe"
-              : "双时相专题变化对比（卷帘对比）",
+              : locale === "ja"
+                ? "2時期主題変化比較（スワイプ比較）"
+                : "双时相专题变化对比（卷帘对比）",
           operation: "change_detect",
           indexName: "NDVI",
         },
@@ -690,12 +718,18 @@ export function GeeWorkbenchPanel({
       if (isValidQuotaStatus(qs)) {
         setWorkbenchQuota(qs);
         if (manualToast) {
-          emitTopToast({ text: "GEE 配额已刷新", tone: "success" });
+          emitTopToast({
+            text: locale === "en" ? "GEE quota refreshed" : locale === "ja" ? "GEE クォータを更新しました" : "GEE 配额已刷新",
+            tone: "success",
+          });
         }
       }
     } catch {
       if (manualToast) {
-        emitTopToast({ text: "GEE 配额刷新失败", tone: "danger" });
+        emitTopToast({
+          text: locale === "en" ? "Failed to refresh GEE quota" : locale === "ja" ? "GEE クォータの更新に失敗しました" : "GEE 配额刷新失败",
+          tone: "danger",
+        });
       }
     } finally {
       if (forceRefresh) {
@@ -744,7 +778,12 @@ export function GeeWorkbenchPanel({
     setBusyMode(null);
     setStatusNote({
       ok: false,
-      text: locale === "en" ? "Current GEE operation cancelled." : "已中止当前 GEE 操作。",
+      text:
+        locale === "en"
+          ? "Current GEE operation cancelled."
+          : locale === "ja"
+            ? "現在の GEE 操作を中止しました。"
+            : "已中止当前 GEE 操作。",
     });
   };
 
@@ -801,7 +840,7 @@ export function GeeWorkbenchPanel({
       });
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      setStatusNote({ ok: false, text: extractGeeErrorMessage(err) });
+      setStatusNote({ ok: false, text: extractGeeErrorMessage(err, 0, locale) });
     } finally {
       if (requestGenRef.current === gen) {
         setBusyMode(null);
@@ -928,7 +967,9 @@ export function GeeWorkbenchPanel({
           text:
             locale === "en"
               ? `Added "${selectedTitle}" online tile preview layer to map.`
-              : `已将「${selectedTitle}」在线瓦片图层叠加到地图工作台。`,
+              : locale === "ja"
+                ? `「${selectedTitle}」のオンラインタイルレイヤーをマップに追加しました。`
+                : `已将「${selectedTitle}」在线瓦片图层叠加到地图工作台。`,
         });
       } else {
         const areaText =
@@ -951,7 +992,7 @@ export function GeeWorkbenchPanel({
       }
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      setStatusNote({ ok: false, text: extractGeeErrorMessage(err) });
+      setStatusNote({ ok: false, text: extractGeeErrorMessage(err, 0, locale) });
     } finally {
       if (requestGenRef.current === gen) {
         setBusyMode(null);
@@ -1010,7 +1051,7 @@ export function GeeWorkbenchPanel({
       });
     } catch (err: unknown) {
       if (requestGenRef.current !== gen) return;
-      const message = extractGeeErrorMessage(err);
+      const message = extractGeeErrorMessage(err, 0, locale);
       setStatusNote({ ok: false, text: message });
       if (isTooLargeGridError(err, message)) {
         const errObj =
@@ -1057,19 +1098,27 @@ export function GeeWorkbenchPanel({
     busyMode === "preflight"
       ? locale === "en"
         ? "Checking scene availability..."
-        : "正在预检可用景数..."
+        : locale === "ja"
+          ? "利用可能シーン数を事前確認中..."
+          : "正在预检可用景数..."
       : busyMode === "add_layer"
       ? locale === "en"
         ? "Mounting Earth Engine map tiles..."
-        : "正在加载在线瓦片图层..."
+        : locale === "ja"
+          ? "オンラインタイルレイヤーを読み込み中..."
+          : "正在加载在线瓦片图层..."
       : busyMode === "analyze"
       ? locale === "en"
         ? "Running GEE cloud analysis..."
-        : "正在云端计算并生成图层..."
+        : locale === "ja"
+          ? "クラウド解析・レイヤー生成中..."
+          : "正在云端计算并生成图层..."
       : busyMode === "download"
       ? locale === "en"
         ? "Downloading & stitching GeoTIFF..."
-        : "正在分块下载 GeoTIFF..."
+        : locale === "ja"
+          ? "GeoTIFF を分割ダウンロード中..."
+          : "正在分块下载 GeoTIFF..."
       : "";
 
   return (
@@ -1166,7 +1215,11 @@ export function GeeWorkbenchPanel({
             >
               <Globe className="h-3 w-3 shrink-0" />
               <span>
-                {locale === "en" ? "Browse Data Catalog (Ctrl+K)" : "从数据清单选择数据集 (Ctrl+K)"}
+                {locale === "en"
+                  ? "Browse Data Catalog (Ctrl+K)"
+                  : locale === "ja"
+                    ? "データカタログから選択 (Ctrl+K)"
+                    : "从数据清单选择数据集 (Ctrl+K)"}
               </span>
             </button>
           </div>
@@ -1345,7 +1398,9 @@ export function GeeWorkbenchPanel({
           >
             {locale === "en"
               ? "Static elevation / baseline layer: date & cloud filters are automatically skipped."
-              : "静态高程 / 专题基准数据集：已自动跳过日期窗口与云量筛选。"}
+              : locale === "ja"
+                ? "静的標高・主題図データセットのため、期間と雲量の絞り込みを自動スキップしました。"
+                : "静态高程 / 专题基准数据集：已自动跳过日期窗口与云量筛选。"}
           </div>
         )}
 
@@ -1488,14 +1543,30 @@ export function GeeWorkbenchPanel({
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-1 text-sp-text-secondary" />
             <span className="leading-snug">
               {tooLargeError.totalChunks
-                ? `当前范围需 ${tooLargeError.totalChunks} 块（超出单次免 Drive 分块上限 64 块）`
-                : "研究区网格超出单次免 Drive 分块下载上限（64 块）"}
+                ? locale === "en"
+                  ? `Current AOI requires ${tooLargeError.totalChunks} chunks (exceeds 64-chunk direct download limit)`
+                  : locale === "ja"
+                    ? `現在の範囲には ${tooLargeError.totalChunks} チャンク必要です（Drive 不要の一括上限 64 チャンクを超過）`
+                    : `当前范围需 ${tooLargeError.totalChunks} 块（超出单次免 Drive 分块上限 64 块）`
+                : locale === "en"
+                  ? "AOI grid exceeds single direct download limit (64 chunks)"
+                  : locale === "ja"
+                    ? "研究領域が Drive 不要の一括分割ダウンロード上限（64 チャンク）を超えています"
+                    : "研究区网格超出单次免 Drive 分块下载上限（64 块）"}
             </span>
           </div>
           <p className="text-sp-text-secondary leading-relaxed m-0">
             {tooLargeError.suggestedScaleM
-              ? `推荐使用 ${tooLargeError.suggestedScaleM}m 预览分辨率一键完成 GeoTIFF 下载，或在地图上缩小研究区后重试（也可直接使用上方「添加到地图图层」在线浏览）。`
-              : "推荐使用预览分辨率降采样下载，或在地图上缩小研究区后重试。"}
+              ? locale === "en"
+                ? `Use the recommended ${tooLargeError.suggestedScaleM}m preview resolution for a direct GeoTIFF download, or narrow the AOI on the map and retry (you can also use "Add to Map Layer" above for online viewing).`
+                : locale === "ja"
+                  ? `推奨プレビュー解像度 ${tooLargeError.suggestedScaleM}m で GeoTIFF を一括ダウンロードするか、地図上で対象範囲を縮小して再試行してください（上の「マップレイヤーに追加」でオンライン閲覧も可能です）。`
+                  : `推荐使用 ${tooLargeError.suggestedScaleM}m 预览分辨率一键完成 GeoTIFF 下载，或在地图上缩小研究区后重试（也可直接使用上方「添加到地图图层」在线浏览）。`
+              : locale === "en"
+                ? "Use the recommended preview resolution download, or narrow the AOI on the map and retry."
+                : locale === "ja"
+                  ? "推奨プレビュー解像度でダウンスケールダウンロードするか、対象範囲を縮小して再試行してください。"
+                  : "推荐使用预览分辨率降采样下载，或在地图上缩小研究区后重试。"}
           </p>
           <div className="flex flex-wrap gap-2">
             <button
@@ -1506,8 +1577,16 @@ export function GeeWorkbenchPanel({
               className="h-7 px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
             >
               {tooLargeError.suggestedScaleM
-                ? `按推荐预览分辨率下载 (${tooLargeError.suggestedScaleM}m)`
-                : "按推荐预览分辨率下载"}
+                ? locale === "en"
+                  ? `Download at preview scale (${tooLargeError.suggestedScaleM}m)`
+                  : locale === "ja"
+                    ? `推奨プレビュー解像度でダウンロード (${tooLargeError.suggestedScaleM}m)`
+                    : `按推荐预览分辨率下载 (${tooLargeError.suggestedScaleM}m)`
+                : locale === "en"
+                  ? "Download at preview scale"
+                  : locale === "ja"
+                    ? "推奨プレビュー解像度でダウンロード"
+                    : "按推荐预览分辨率下载"}
             </button>
             <button
               type="button"
@@ -1515,7 +1594,7 @@ export function GeeWorkbenchPanel({
               onClick={() => setTooLargeError(null)}
               className="h-7 px-3 rounded-sp-sm border border-sp-line bg-sp-surface text-[13px] text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer whitespace-nowrap"
             >
-              缩小研究区后重试
+              {locale === "en" ? "Narrow AOI & Retry" : locale === "ja" ? "範囲を縮小して再試行" : "缩小研究区后重试"}
             </button>
           </div>
         </div>
@@ -1548,7 +1627,9 @@ export function GeeWorkbenchPanel({
               !preflightPassed
                 ? locale === "en"
                   ? "Run preflight check first to confirm available scenes"
-                  : "请先检索并确认当前研究区存在可用影像后再计算叠加"
+                  : locale === "ja"
+                    ? "先に事前検索を実行し、対象範囲に利用可能な画像があることを確認してください"
+                    : "请先检索并确认当前研究区存在可用影像后再计算叠加"
                 : undefined
             }
             onClick={() => void handleCloudAnalyze()}
@@ -1571,7 +1652,9 @@ export function GeeWorkbenchPanel({
               !preflightPassed
                 ? locale === "en"
                   ? "Run preflight check first to confirm available scenes"
-                  : "请先检索并确认当前研究区存在可用影像后再下载 GeoTIFF"
+                  : locale === "ja"
+                    ? "先に事前検索を実行し、対象範囲に利用可能な画像があることを確認してください"
+                    : "请先检索并确认当前研究区存在可用影像后再下载 GeoTIFF"
                 : undefined
             }
             onClick={() => void handleChunkedDownload()}
@@ -1602,7 +1685,9 @@ export function GeeWorkbenchPanel({
                 >
                   {locale === "en"
                     ? `${(elapsedMs / 1000).toFixed(1)}s`
-                    : `已用时 ${(elapsedMs / 1000).toFixed(1)}s`}
+                    : locale === "ja"
+                      ? `${(elapsedMs / 1000).toFixed(1)}秒`
+                      : `已用时 ${(elapsedMs / 1000).toFixed(1)}s`}
                 </span>
               )}
             </div>
@@ -1613,7 +1698,7 @@ export function GeeWorkbenchPanel({
               className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-[13px] font-semibold text-sp-text hover:bg-sp-hover cursor-pointer shrink-0 whitespace-nowrap"
             >
               <X className="h-3 w-3 shrink-0" />
-              <span>{locale === "en" ? "Cancel" : "中止"}</span>
+              <span>{t("mapWorkbench.gee.cancelActionBtn")}</span>
             </button>
           </div>
         )}
@@ -1628,29 +1713,43 @@ export function GeeWorkbenchPanel({
               <span className="font-semibold text-sp-text">
                 {locale === "en"
                   ? `${availability.cloud_filtered_scenes} / ${availability.total_scenes} scenes ready`
-                  : `可用 ${availability.cloud_filtered_scenes} / 总计 ${availability.total_scenes} 景`}
+                  : locale === "ja"
+                    ? `利用可能 ${availability.cloud_filtered_scenes} / 計 ${availability.total_scenes} シーン`
+                    : `可用 ${availability.cloud_filtered_scenes} / 总计 ${availability.total_scenes} 景`}
               </span>
               <span className="font-mono text-sp-text-muted whitespace-nowrap">
-                {availability.native_scale_m}m · {availability.grid_plan.total_chunks} 块
+                {availability.native_scale_m}m · {availability.grid_plan.total_chunks}{" "}
+                {locale === "en" ? "chunks" : locale === "ja" ? "チャンク" : "块"}
               </span>
             </div>
             <div className="flex flex-col gap-1 text-xs text-sp-text-secondary">
               {(availability.start_date || startDate) && (
                 <span>
-                  时间窗：{availability.start_date || startDate || "2025-04-01"} ~{" "}
+                  {locale === "en" ? "Window: " : locale === "ja" ? "期間：" : "时间窗："}
+                  {availability.start_date || startDate || "2025-04-01"} ~{" "}
                   {availability.end_date || endDate || "2025-06-30"}
                 </span>
               )}
               {Array.isArray(availability.bands) && availability.bands.length > 0 && (
                 <span className="font-mono break-all">
-                  波段 ({availability.bands.length})：{availability.bands.slice(0, 8).join(", ")}
+                  {locale === "en"
+                    ? `Bands (${availability.bands.length}): `
+                    : locale === "ja"
+                      ? `バンド (${availability.bands.length})：`
+                      : `波段 (${availability.bands.length})：`}
+                  {availability.bands.slice(0, 8).join(", ")}
                   {availability.bands.length > 8 ? " …" : ""}
                 </span>
               )}
               <span>
-                网格估计：{availability.grid_plan.full_width}×{availability.grid_plan.full_height} px
+                {locale === "en" ? "Grid estimate: " : locale === "ja" ? "グリッド推定：" : "网格估计："}
+                {availability.grid_plan.full_width}×{availability.grid_plan.full_height} px
                 {Number.isFinite(availability.grid_plan.estimated_mb)
-                  ? ` · 约 ${availability.grid_plan.estimated_mb.toFixed(1)} MB`
+                  ? locale === "en"
+                    ? ` · ~${availability.grid_plan.estimated_mb.toFixed(1)} MB`
+                    : locale === "ja"
+                      ? ` · 約 ${availability.grid_plan.estimated_mb.toFixed(1)} MB`
+                      : ` · 约 ${availability.grid_plan.estimated_mb.toFixed(1)} MB`
                   : ""}
               </span>
             </div>
@@ -1689,7 +1788,9 @@ export function GeeWorkbenchPanel({
         >
           {locale === "en"
             ? "This panel provides zero-code preset composites and spectral indices. For custom band formulas, adaptive thresholding, or classification scripts, describe your algorithm in Agent Chat and confirm the inspected GEE Python code card to run it."
-            : "当前面板提供零代码预设合成与指数计算；如需自定义波段公式、自适应阈值或分类脚本，可在「对话」界面直接描述算法，由智能体自动编写并经你确认后运行 GEE 代码。"}
+            : locale === "ja"
+              ? "このパネルではノーコードのプリセット合成と指数計算を実行できます。独自のバンド演算式・適応閾値・分類スクリプトが必要な場合は、「チャット」画面でアルゴリズムを指示すると Agent が GEE コードを自動生成し、確認後に実行できます。"
+              : "当前面板提供零代码预设合成与指数计算；如需自定义波段公式、自适应阈值或分类脚本，可在「对话」界面直接描述算法，由智能体自动编写并经你确认后运行 GEE 代码。"}
         </div>
       </div>
     </div>

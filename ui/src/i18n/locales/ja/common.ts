@@ -10,4 +10,8 @@ export const common: Messages["common"] = {
     greeting: "こんにちは、{name}さん",
     count_other: "{count} 件",
   },
+  validation: {
+    pathRangeOrder: "Path の開始値は終了値以下にしてください",
+    frameRangeOrder: "フレームの開始値は終了値以下にしてください",
+  },
 };

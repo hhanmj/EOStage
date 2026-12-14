@@ -576,7 +576,8 @@ impl GacosResultTransport for HttpTransferGacosResultTransport {
             }
             TransferUpdate::BodyStarted { .. }
             | TransferUpdate::BodyStopped { .. }
-            | TransferUpdate::StallReconnect { .. } => {}
+            | TransferUpdate::StallReconnect { .. }
+            | TransferUpdate::ThroughputStalled { .. } => {}
         };
         let cancelled = || control.is_cancelled() || over_limit.load(Ordering::SeqCst);
         let paused = || control.is_paused();
@@ -1138,6 +1139,10 @@ enum ResultExecutionError {
 }
 
 impl DownloadWorker for NativeGacosResultWorker {
+    fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
+        self.base.set_network_policy(policy);
+    }
+
     fn capability_runtime_observations(&self) -> Vec<(String, insar_core::RuntimeReadinessState)> {
         self.base.capability_runtime_observations()
     }

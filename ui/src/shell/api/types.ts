@@ -29,6 +29,7 @@ import type {
   TaskPauseReason as GeneratedTaskPauseReason,
   OrbitRecheckInfo as GeneratedOrbitRecheckInfo,
   DownloadFailure as GeneratedDownloadFailure,
+  TaskOverviewOperation as GeneratedTaskOverviewOperation,
 } from "../../lib/generated/v3-contracts.ts";
 import type { AccountSessionStatus as BridgeAccountSessionStatus } from "../../lib/accountSessions.ts";
 
@@ -187,6 +188,10 @@ export interface StoreTaskSummary {
   transferred_bytes: number;
   total_bytes: number | null;
   source_total_bytes?: number | null;
+  /** Actual HTTP body bytes observed by the native transfer engine. */
+  network_bytes_received?: number | null;
+  /** Frozen operation metadata; absent on older task-overview payloads. */
+  operation?: GeneratedTaskOverviewOperation | null;
   bytes_per_second?: number;
   transfer_active_millis?: number;
   failure?: TaskFailureSummary | null;
@@ -276,6 +281,11 @@ export interface CreateTaskOptions {
    * 省略时按数据源策略：SLC / Burst 默认创建，GRD 默认不创建。
    */
   include_precise_orbit?: boolean;
+  /**
+   * 强制重新下载（"全部重新下载"）：标记任务项为 ReacquireRequested，
+   * 使 local_reuse 闸门重新下载已存在且完整的文件。
+   */
+  reacquire_requested?: boolean;
 }
 
 export type TaskCategory = "scene_download" | "dem_convert";
@@ -322,6 +332,7 @@ export interface BatchAllMatchCreateTaskRequest {
   layout?: DownloadLayout;
   concurrency?: number;
   include_precise_orbit?: boolean;
+  reacquire_requested?: boolean;
 }
 
 export interface BatchAllMatchTaskOutcome {
@@ -337,6 +348,12 @@ export interface BatchAllMatchTaskOutcome {
   rejected_count: number;
 }
 
+export interface DemDeliverable {
+  role: string;
+  path: string;
+  size_bytes: number;
+}
+
 /**
  * 分景任务进度详情（可选，后端未下发时前端退回至 scene_ids 列表）
  */
@@ -350,11 +367,13 @@ export interface TaskSceneItem {
   resolved_orbit_type?: "POEORB" | "RESORB" | null;
   orbit_recheck?: OrbitRecheckInfo | null;
   failure?: DownloadFailure | null;
+  dem_deliverables?: DemDeliverable[] | null;
 }
 
 export interface ApplicationTask {
   task_id: string;
   revision: number;
+  batch_id?: string;
   category: TaskCategory;
   name: string;
   provider?: string;
@@ -365,6 +384,12 @@ export interface ApplicationTask {
   done_bytes: number;
   total_bytes?: number | null;
   source_total_bytes?: number | null;
+  /** Actual network body bytes, never the final cropped-raster size. */
+  network_bytes_received?: number | null;
+  /** Frozen source-provider code used for the truthful data-channel badge. */
+  data_channel?: string;
+  /** Frozen task AOI bounds in WGS84 [west, south, east, north]. */
+  bbox?: [number, number, number, number] | null;
   /**
    * false：字节字段不是后端上报值。归档历史摘要的字节字段由后端写死为 0 / null
    * （core_restore.rs history_summary_from_sql），只在 history_page 条目上设置；队列条目不设。
@@ -407,6 +432,7 @@ export interface ExistingDownloadCheckItem {
   scene_id: string;
   file_name: string;
   target_relpath?: string | null;
+  expected_bytes?: number | null;
 }
 
 export interface ExistingDownloadMatch {
@@ -414,6 +440,46 @@ export interface ExistingDownloadMatch {
   path: string;
   size_bytes: number;
   task_title?: string | null;
+}
+
+export type ExistingDownloadProblemCode =
+  | "truncated_zip"
+  | "invalid_geotiff"
+  | "invalid_hdf5"
+  | "invalid_eof"
+  | "size_mismatch"
+  | "zero_byte"
+  | "incomplete_part"
+  | "unsupported_format";
+
+export interface ExistingDownloadFileState {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+}
+
+export interface ExistingDownloadFileProblem {
+  scene_id: string;
+  file_name: string;
+  path: string;
+  actual_bytes: number;
+  expected_bytes?: number | null;
+  reason_code: ExistingDownloadProblemCode;
+}
+
+export interface ExistingDownloadPrecheckOptions {
+  searchBatchId?: string | null;
+  selectedIds?: string[];
+  allMatching?: boolean;
+}
+
+export interface ExistingDownloadPrecheckResult {
+  existing_count: number;
+  existing_scenes: ExistingDownloadMatch[];
+  complete_existing: ExistingDownloadFileState[];
+  corrupted_or_incomplete: ExistingDownloadFileProblem[];
 }
 
 export * from "./agentTypes.ts";

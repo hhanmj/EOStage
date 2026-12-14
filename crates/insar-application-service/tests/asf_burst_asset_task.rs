@@ -762,6 +762,7 @@ fn unified_create_task_expands_a_frozen_burst_parent_into_worker_download_items(
                 layout: DownloadLayout::Direct,
                 concurrency: 1,
                 include_precise_orbit: None,
+                reacquire_requested: false,
             },
         )
         .unwrap();

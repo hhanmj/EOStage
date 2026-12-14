@@ -21,6 +21,7 @@ import {
   Layers,
 } from "lucide-react";
 import { getAgentSkills, getEnabledAgentSkills, type AgentSkill } from "@/lib/agentSkills";
+import { isTauriDesktopHost } from "@/lib/desktopShellBridge";
 import { localizeAgentSkillForDisplay } from "@/lib/pluginsLocale";
 import {
   extractSelectedSkillsFromPrompt,
@@ -57,10 +58,8 @@ import {
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentContextHud } from "./AgentContextHud";
-import {
-  parseStoredModelSelection,
-  resolveActiveModelMeta,
-} from "@/shell/api/channelModels";
+import { resolveActiveModelMeta } from "@/shell/api/channelModels";
+import { readSessionModelSelection } from "@/shell/api/agentModelSelectionMemory";
 import {
   getPerformanceAndUsagePrefs,
   subscribePerformanceAndUsagePrefs,
@@ -112,6 +111,7 @@ export interface AgentComposerProps {
   };
   channels: AgentChannelView[];
   sessionId: string | null;
+  modelStale?: boolean;
   onModelChange?: (selection: AgentModelSelection | null) => void;
   onChannelGoSettings?: () => void;
   onOpenPerfSettings?: () => void;
@@ -126,6 +126,8 @@ export interface AgentComposerProps {
   onDrawRect?: () => void;
   onOpenAdminRegion?: () => void;
   onVectorFile?: (file: File) => void;
+  onVectorFiles?: (files: File[]) => void;
+  onPickVectorFiles?: () => Promise<void> | void;
   onSelectWorkflow?: () => void;
   onSelectSkillsTools?: () => void;
   attachments?: readonly ComposerAttachment[];
@@ -192,6 +194,7 @@ export function AgentComposer({
   channelReadiness,
   channels,
   sessionId,
+  modelStale = false,
   onModelChange,
   onChannelGoSettings,
   contextRuns = [],
@@ -205,6 +208,8 @@ export function AgentComposer({
   onDrawRect,
   onOpenAdminRegion,
   onVectorFile,
+  onVectorFiles,
+  onPickVectorFiles,
   attachments: controlledAttachments,
   sessionHasImages = false,
   onAddAttachments,
@@ -245,7 +250,7 @@ export function AgentComposer({
   const [selectedModel, setSelectedModel] = useState<AgentModelSelection | null>(() => {
     try {
       return typeof window !== "undefined"
-        ? parseStoredModelSelection(window.localStorage.getItem("eostage.agent.modelSelection"))
+        ? readSessionModelSelection(sessionId)
         : null;
     } catch {
       return null;
@@ -378,6 +383,7 @@ export function AgentComposer({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vectorInputRevision, setVectorInputRevision] = useState(0);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuardRef = useRef(createImeEnterGuardState());
@@ -532,12 +538,13 @@ export function AgentComposer({
   const effectiveBusyLock = busy && !allowSendWhileBusy;
 
   const canSend =
-    canSendComposer({
+    !modelStale &&
+    (canSendComposer({
       text: value,
       channelReady: channelReadiness.ready,
       busy: effectiveBusyLock,
     }) ||
-    (effectiveAttachments.length > 0 && channelReadiness.ready && !effectiveBusyLock);
+      (effectiveAttachments.length > 0 && channelReadiness.ready && !effectiveBusyLock));
 
   const handleAddFiles = useCallback(
     async (files: File[]) => {
@@ -665,6 +672,10 @@ export function AgentComposer({
     } else if (id === "admin-region") {
       onOpenAdminRegion?.();
     } else if (id === "vector-upload") {
+      if (isTauriDesktopHost()) {
+        void onPickVectorFiles?.();
+        return;
+      }
       fileInputRef.current?.click();
     } else if (id === "workflow") {
       if (onSelectWorkflow) {
@@ -684,11 +695,11 @@ export function AgentComposer({
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file && isAcceptedVectorFileName(file.name)) {
-      onVectorFile?.(file);
-    }
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 1 && isAcceptedVectorFileName(files[0].name)) onVectorFile?.(files[0]);
+    else if (files.length > 1) onVectorFiles?.(files);
     e.target.value = "";
+    setVectorInputRevision((revision) => revision + 1);
   };
 
   const handleAttachmentInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -717,13 +728,17 @@ export function AgentComposer({
     setIsDragOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
-    if (
-      onVectorFile &&
-      files.length === 1 &&
-      isAcceptedVectorFileName(files[0].name) &&
-      !files[0].name.toLowerCase().endsWith(".json")
-    ) {
-      onVectorFile(files[0]);
+    const vectorFiles = files.filter((file) => {
+      const lowerName = file.name.toLowerCase();
+      const isExplicitVector = isAcceptedVectorFileName(file.name) && !lowerName.endsWith(".json");
+      const isShapefileSidecar = [".dbf", ".shx", ".prj", ".cpg"].some((extension) => lowerName.endsWith(extension));
+      return isExplicitVector || isShapefileSidecar;
+    });
+    if (vectorFiles.length > 0 && (onVectorFiles || (onVectorFile && vectorFiles.length === 1 && isAcceptedVectorFileName(vectorFiles[0].name)))) {
+      const attachmentFiles = files.filter((file) => !vectorFiles.includes(file));
+      if (attachmentFiles.length > 0) void handleAddFiles(attachmentFiles);
+      if (onVectorFiles) onVectorFiles(vectorFiles);
+      else onVectorFile?.(vectorFiles[0]);
       return;
     }
     void handleAddFiles(files);
@@ -744,9 +759,11 @@ export function AgentComposer({
     >
       {/* Hidden vector file input */}
       <input
+        key={vectorInputRevision}
         ref={fileInputRef}
         type="file"
-        accept={AGENT_VECTOR_EXTENSIONS.join(",")}
+        accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
+        multiple
         aria-label={t("agent.composer.uploadVector")}
         className="hidden"
         onChange={handleFileInputChange}
@@ -1035,6 +1052,30 @@ export function AgentComposer({
             )}
           </div>
 
+          {modelStale && (
+            <div
+              data-testid="composer-model-stale-hint"
+              className="mt-1.5 flex items-center justify-between gap-2 rounded-[7px] border border-sp-line bg-sp-warning-bg/70 px-2.5 py-1 text-xs text-sp-warning-text"
+            >
+              <span className="min-w-0 truncate">
+                {t("agent.composer.modelStaleBanner")}
+              </span>
+              {onChannelGoSettings && (
+                <button
+                  type="button"
+                  data-testid="composer-switch-model-btn"
+                  onClick={() => {
+                    if (typeof window !== "undefined") {
+                      window.dispatchEvent(new window.CustomEvent("eostage:agent-open-model-picker"));
+                    }
+                  }}
+                  className="shrink-0 font-medium text-sp-accent hover:underline cursor-pointer"
+                >
+                  {t("agent.composer.modelStaleSwitch")}
+                </button>
+              )}
+            </div>
+          )}
           {!channelReadiness.ready && (Boolean(cleanText.trim()) || triedSubmitWithoutModel) && (
             <div
               data-testid="composer-model-required-hint"
@@ -1314,30 +1355,40 @@ export function AgentComposer({
                 compact={compact}
               />
 
-              {/* 4. Explicit Pull from Manual Workbench (Entry B — visible ONLY when manual workbench has results) */}
+              {/* 4. Explicit Pull / Toggle from Manual Workbench (Entry B — visible ONLY when manual workbench has results) */}
               {manualWorkbenchHandoff?.hasResults && onPullFromManualWorkbench && (
                 <button
                   type="button"
                   data-testid="btn-pull-workbench-handoff"
                   onClick={onPullFromManualWorkbench}
-                  aria-label={t("agent.liveContext.pullWorkbenchResults")}
+                  aria-pressed={Boolean(hasWorkbenchHandoff)}
+                  aria-label={
+                    hasWorkbenchHandoff
+                      ? t("agent.liveContext.cancelWorkbenchResults")
+                      : t("agent.liveContext.pullWorkbenchResults")
+                  }
                   title={
-                    manualWorkbenchHandoff.selectedCount > 0
-                      ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
-                          name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
-                          count: manualWorkbenchHandoff.totalCount,
-                          selected: manualWorkbenchHandoff.selectedCount,
-                        })
-                      : t("agent.liveContext.pullWorkbenchResultsTooltip", {
+                    hasWorkbenchHandoff
+                      ? t("agent.liveContext.cancelWorkbenchResultsTooltip", {
                           name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
                           count: manualWorkbenchHandoff.totalCount,
                         })
+                      : manualWorkbenchHandoff.selectedCount > 0
+                        ? t("agent.liveContext.pullWorkbenchResultsTooltipSelected", {
+                            name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                            count: manualWorkbenchHandoff.totalCount,
+                            selected: manualWorkbenchHandoff.selectedCount,
+                          })
+                        : t("agent.liveContext.pullWorkbenchResultsTooltip", {
+                            name: manualWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults"),
+                            count: manualWorkbenchHandoff.totalCount,
+                          })
                   }
                   className={cn(
-                    "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
+                    "cds-btn-squish inline-flex h-7 items-center gap-1 rounded-[7px] border px-2 text-xs font-medium transition-colors cursor-pointer shrink-0 whitespace-nowrap",
                     hasWorkbenchHandoff
-                      ? "bg-sp-hover text-sp-accent"
-                      : "text-sp-text-secondary hover:bg-[#f4f4f5] hover:text-[#18181b] dark:hover:bg-[#27272a] dark:hover:text-white"
+                      ? "border-sp-accent/30 bg-sp-accent/10 text-sp-accent hover:bg-sp-accent/15"
+                      : "border-transparent text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
                   )}
                 >
                   <Layers className="h-3.5 w-3.5 shrink-0" />

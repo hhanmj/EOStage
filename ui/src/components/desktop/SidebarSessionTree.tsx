@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { IntentionalMenuSurface } from "./IntentionalMenuSurface";
 import { t, useI18n } from "@/i18n";
 import type { ShellRoute } from "@/shell/api/shellRoutes";
 import type { AgentSessionSummary, AgentWorkspace } from "../../lib/generated/v3-contracts.ts";
@@ -640,12 +641,11 @@ export function SidebarSessionTree({
           title={title}
           aria-current={isActive ? "true" : undefined}
           className={cn(
-            "flex h-full min-w-0 flex-1 items-center gap-2 rounded-[9px] pl-3 text-left text-[12.5px] outline-none cursor-pointer overflow-hidden whitespace-nowrap",
-            menuItems.length > 0 ? "pr-8" : "pr-2.5",
+            "flex h-full min-w-0 flex-1 items-center gap-2 rounded-[9px] pl-3 text-left text-[12.5px] outline-none cursor-pointer overflow-hidden whitespace-nowrap pr-2.5",
             indent && "pl-6"
           )}
         >
-          {runDot.visible && (
+          {runDot.visible ? (
             <span
               data-testid={`session-status-dot-${session.session_id}`}
               data-run-status={runDot.status}
@@ -653,6 +653,8 @@ export function SidebarSessionTree({
               aria-label={runDot.label}
               className={cn("h-1.5 w-1.5 shrink-0 rounded-full", runDot.className)}
             />
+          ) : (
+            <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full opacity-0" />
           )}
           {isPinned(session) && (
             <Pin className="h-3 w-3 shrink-0 text-[#71717a]" aria-label={t("shell.sessions.pinned")} />
@@ -660,8 +662,9 @@ export function SidebarSessionTree({
           <span className="min-w-0 flex-1 truncate">{title}</span>
           <span
             className={cn(
-              "shrink-0 text-xs text-[#a1a1aa] tabular-nums",
-              menuItems.length > 0 && "group-hover:hidden group-focus-within:hidden"
+              "shrink-0 min-w-[3.25rem] text-right text-xs text-[#a1a1aa] tabular-nums transition-opacity duration-fast",
+              menuItems.length > 0 &&
+                "group-hover:opacity-0 group-focus-within:opacity-0 group-has-[[data-session-menu-wrap]_button[aria-expanded=true]]:opacity-0"
             )}
           >
             {formatHistoryTime(session.updated_at, now)}
@@ -685,11 +688,11 @@ export function SidebarSessionTree({
       {/* 1. 项目 (Projects) 独立分组（头部含 `•••` 与 `+` 新建项目，空状态不堆冗余占位行；按项目筛选外收起分组视图） */}
       {canOrganize && sessionFilterMode === "by-project" && (
         <div className="pb-2" data-testid="sidebar-projects-section">
-          <div className="relative flex items-center justify-between px-3 pt-1 pb-1">
+          <div className="relative flex min-h-6 items-center justify-between px-3 py-1">
             <button
               type="button"
               onClick={() => setProjectsCollapsed((prev) => !prev)}
-              className="flex items-center gap-1 text-[12px] font-medium text-[#71717a] transition-colors hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:text-white"
+              className="inline-flex h-[22px] items-center gap-1 text-[12px] font-medium leading-none text-sp-text-muted transition-colors hover:text-sp-text cursor-pointer"
             >
               <span>{t("shell.sidebar.projectsHeading")}</span>
               {orderedGroups.length > 0 &&
@@ -714,21 +717,24 @@ export function SidebarSessionTree({
                   <MoreHorizontal className="h-[14px] w-[14px] stroke-[1.75]" />
                 </button>
 
-                {showMoreMenu && (
-                  <div className="sp-popover-blur-in origin-top-right absolute top-full right-0 z-50 mt-1 w-44 rounded-[12px] border border-[#e4e4e7] bg-white p-1 shadow-lg dark:border-[#27272a] dark:bg-[#1e1e22]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreMenu(false);
-                        onNavigate("history");
-                      }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-[#3f3f46] hover:bg-[#f4f4f5] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-[#27272a]"
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5" />
-                      <span>{t("shell.nav.allChats")}</span>
-                    </button>
-                  </div>
-                )}
+                <IntentionalMenuSurface
+                  open={showMoreMenu}
+                  role="menu"
+                  className="origin-top-right absolute top-full right-0 z-50 mt-1 w-44 rounded-sp-modal bg-sp-elevated p-1 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      onNavigate("history");
+                    }}
+                    className="flex w-full items-center gap-2 rounded-sp-sm px-2.5 py-1.5 text-left text-[12px] text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>{t("shell.nav.allChats")}</span>
+                  </button>
+                </IntentionalMenuSurface>
               </div>
 
               <button
@@ -895,11 +901,11 @@ export function SidebarSessionTree({
         }}
         onDrop={handleDropOnUnfiled}
       >
-        <div className="flex items-center justify-between px-3 py-1">
+        <div className="flex min-h-6 items-center justify-between px-3 py-1">
           <button
             type="button"
             onClick={() => setRecentCollapsed((prev) => !prev)}
-            className="flex items-center gap-1 text-[12px] font-medium text-[#71717a] transition-colors hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:text-white"
+            className="inline-flex h-[22px] items-center gap-1 text-[12px] font-medium leading-none text-sp-text-muted transition-colors hover:text-sp-text cursor-pointer"
           >
             <Clock className="h-[13px] w-[13px] stroke-[1.75] hidden" />
             <span>
@@ -957,12 +963,12 @@ export function SidebarSessionTree({
                 <ListFilter className="h-[12.5px] w-[12.5px] stroke-[1.75]" />
               </button>
 
-              {showFilterMenu && (
-                <div
-                  role="menu"
-                  aria-label={t("shell.sidebar.viewAndSortAria")}
-                  className="sp-popover-blur-in origin-top-right absolute top-full right-0 z-50 mt-1 w-36 rounded-[12px] border border-[#e4e4e7] bg-white p-1 shadow-lg dark:border-[#27272a] dark:bg-[#1e1e22]"
-                >
+              <IntentionalMenuSurface
+                open={showFilterMenu}
+                role="menu"
+                aria-label={t("shell.sidebar.viewAndSortAria")}
+                className="origin-top-right absolute top-full right-0 z-50 mt-1 w-36 rounded-sp-modal bg-sp-elevated p-1 shadow-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
+              >
                   {(
                     [
                       { id: "by-project", label: t("shell.sidebar.filterModeByProject"), icon: Folder },
@@ -983,16 +989,15 @@ export function SidebarSessionTree({
                           setSessionFilterMode(opt.id);
                           setShowFilterMenu(false);
                         }}
-                        className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-[#3f3f46] hover:bg-[#f4f4f5] cursor-pointer dark:text-[#d4d4d8] dark:hover:bg-[#27272a]"
+                        className="flex w-full items-center gap-2 rounded-sp-sm px-2.5 py-1.5 text-left text-[12px] text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                       >
-                        <OptIcon className="h-3.5 w-3.5 shrink-0 text-[#71717a]" />
+                        <OptIcon className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
                         <span className="flex-1 truncate">{opt.label}</span>
-                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#18181b] dark:text-white" />}
+                        {active && <Check className="h-3.5 w-3.5 shrink-0 text-sp-text" />}
                       </button>
                     );
                   })}
-                </div>
-              )}
+              </IntentionalMenuSurface>
             </div>
 
             <button

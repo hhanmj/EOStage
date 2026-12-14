@@ -216,6 +216,7 @@ export function createPywebviewDesktopShellBridge(
     },
     dialog: {
       pickOpenFile: (title = "", filters = []) => api.pick_open_file(title, filters),
+      pickOpenFiles: async () => ({ ok: false, path: "", paths: [], error: "Multiple file picking requires the Tauri desktop host", code: "GUI003" }),
       pickDirectory: (title = "") => api.pick_directory(title),
     },
   };

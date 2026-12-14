@@ -131,8 +131,10 @@ export function DownloadFilterBar({
                     : "text-sp-text-secondary hover:text-sp-text"
                 )}
               >
-                <span>{t(opt.labelKey)}</span>
-                <span className="text-xs font-mono opacity-75">{count}</span>
+                <span className="eo-bold-reserve" data-label={t(opt.labelKey)}>
+                  <span>{t(opt.labelKey)}</span>
+                </span>
+                <span className="text-xs font-mono tabular-nums opacity-75">{count}</span>
               </button>
             );
           })}
@@ -155,8 +157,10 @@ export function DownloadFilterBar({
               : "text-sp-text-secondary hover:text-sp-text"
           )}
         >
-          <span>{t("downloads.filter.all")}</span>
-          <span className="text-xs font-mono opacity-75">{tasksMatchingStatus.length}</span>
+          <span className="eo-bold-reserve" data-label={t("downloads.filter.all")}>
+            <span>{t("downloads.filter.all")}</span>
+          </span>
+          <span className="text-xs font-mono tabular-nums opacity-75">{tasksMatchingStatus.length}</span>
         </button>
 
         {types.map((typeKey) => {
@@ -174,8 +178,10 @@ export function DownloadFilterBar({
                   : "text-sp-text-secondary hover:text-sp-text"
               )}
             >
-              <span>{taskDataTypeLabel(typeKey)}</span>
-              <span className="text-xs font-mono opacity-75">{count}</span>
+              <span className="eo-bold-reserve" data-label={taskDataTypeLabel(typeKey)}>
+                <span>{taskDataTypeLabel(typeKey)}</span>
+              </span>
+              <span className="text-xs font-mono tabular-nums opacity-75">{count}</span>
             </button>
           );
         })}

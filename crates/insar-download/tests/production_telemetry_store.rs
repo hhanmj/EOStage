@@ -84,7 +84,7 @@ struct StreamingServer {
 
 impl StreamingServer {
     fn new(chunk_count: usize, chunk_size: usize, chunk_delay: Duration) -> Self {
-        Self::start(chunk_count, chunk_size, chunk_delay, None)
+        Self::start(chunk_count, chunk_size, chunk_delay, None, None)
     }
 
     fn new_pause_resume(chunk_count: usize, chunk_size: usize, chunk_delay: Duration) -> Self {
@@ -93,6 +93,22 @@ impl StreamingServer {
             chunk_size,
             chunk_delay,
             Some(PauseResumeStreamGates::default()),
+            None,
+        )
+    }
+
+    fn new_stall_after(
+        chunk_count: usize,
+        chunk_size: usize,
+        chunk_delay: Duration,
+        stall_after: usize,
+    ) -> Self {
+        Self::start(
+            chunk_count,
+            chunk_size,
+            chunk_delay,
+            None,
+            Some(stall_after),
         )
     }
 
@@ -101,6 +117,7 @@ impl StreamingServer {
         chunk_size: usize,
         chunk_delay: Duration,
         pause_resume_gates: Option<PauseResumeStreamGates>,
+        stall_after: Option<usize>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTP fixture");
         listener
@@ -164,7 +181,7 @@ impl StreamingServer {
             {
                 return;
             }
-            for chunk in chunks {
+            for (index, chunk) in chunks.into_iter().enumerate() {
                 if let Some(gates) = worker_pause_resume_gates.as_ref() {
                     if gates.pause_confirmed.load(Ordering::Acquire)
                         && !wait_for_fixture_gate(gates.resumed_body.as_ref(), worker_stop.as_ref())
@@ -181,6 +198,10 @@ impl StreamingServer {
                 let completion_released = worker_pause_resume_gates
                     .as_ref()
                     .is_some_and(|gates| gates.completion.load(Ordering::Acquire));
+                if stall_after == Some(index + 1) {
+                    while !wait_for_stop(worker_stop.as_ref(), Duration::from_millis(50)) {}
+                    break;
+                }
                 if !completion_released && wait_for_stop(worker_stop.as_ref(), chunk_delay) {
                     break;
                 }
@@ -743,6 +764,46 @@ fn native_production_telemetry_survives_pause_resume_and_reopen() {
     assert_eq!(reopened.transferred_bytes, total_bytes);
     assert!(reopened.transfer_active_millis > paused.transfer_active_millis);
     assert_eq!(reopened.bytes_per_second, 0.0);
+}
+
+#[test]
+fn sqlite_progress_speed_is_zero_while_a_body_is_stalled() {
+    let fixture = TempFixture::new();
+    let server = StreamingServer::new_stall_after(4, 256 * 1024, Duration::from_millis(700), 3);
+    seed_task(
+        fixture.database(),
+        &fixture.output,
+        server.total_bytes,
+        &server.checksum,
+    );
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(10),
+        chunk_size: 16 * 1024,
+        ..TransferOptions::default()
+    };
+    let native: Arc<dyn TransferBackend> = Arc::new(HttpTransfer::new(options).unwrap());
+    let worker = Arc::new(
+        ProductionDownloadWorker::new(options)
+            .unwrap()
+            .with_resolver_runtime_and_transfer(resolver_runtime(&server), native),
+    );
+    let scheduler_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start(
+        fixture.database(),
+        scheduler_worker,
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    scheduler.wake();
+    wait_for_initial_telemetry(fixture.database());
+    wait_until("stalled SQLite throughput becomes zero", || {
+        restored_summary(fixture.database()).bytes_per_second == 0.0
+    });
+    assert_eq!(restored_summary(fixture.database()).bytes_per_second, 0.0);
+    scheduler.shutdown();
+    server.finish();
 }
 
 #[test]

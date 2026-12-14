@@ -47,6 +47,38 @@ export function isGacosWebformTask(
 }
 
 /**
+ * 判断 GACOS 网页申请是否已有「已全部确认提交」的真值证据：
+ * - 若已查询到 gacosStatus 台账，严格以 application_completed === true 为准；
+ * - 否则仅当任务本身为 completed，或摘要计数明确显示全部条目已提交且无失败时为 true。
+ * 绝不把刚创建/未发送/部分失败/被拒绝的 paused 任务误报为「已提交申请」。
+ */
+export function isGacosSubmissionConfirmed(
+  task: Pick<
+    ApplicationTask,
+    "task_id" | "status" | "items_count" | "completed_items_count" | "failed_items_count" | "failure" | "error"
+  > & {
+    source_provider_id?: string | null;
+    provider_id?: string | null;
+  },
+  gacosStatus?: { application_completed: boolean } | null,
+): boolean {
+  if (!isGacosWebformTask(task)) return false;
+  if (gacosStatus) return gacosStatus.application_completed === true;
+  if (task.status === "completed") return true;
+  if (task.failure || task.error) return false;
+  if (typeof task.failed_items_count === "number" && task.failed_items_count > 0) return false;
+  if (
+    typeof task.items_count === "number" &&
+    task.items_count > 0 &&
+    typeof task.completed_items_count === "number" &&
+    task.completed_items_count >= task.items_count
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * 判断任务在 UI 侧是否归属「历史任务」（终态任务 + 已提交的非运行态 GACOS 申请）
  */
 export function isTaskHistoryRow(

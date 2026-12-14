@@ -21,6 +21,10 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { bboxArrayToBbox, readFileAsBase64 } from "@/shell/api/vectorAoiImport";
 
+export const VECTOR_FILE_DIALOG_FILTERS = [
+  "矢量文件 (*.geojson;*.json;*.kml;*.kmz;*.shp;*.zip)",
+] as const;
+
 const SHAPEFILE_SIDECAR_EXTENSIONS = new Set([
   ".dbf",
   ".shx",
@@ -52,9 +56,54 @@ export function pickPrimaryVectorPath(paths: readonly string[]): string | null {
   return zip ?? accepted[0] ?? null;
 }
 
+export type VectorImportFailure = { ok: false; error: string; code?: string | null; context?: string };
+
+export function vectorImportErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim()) return err;
+  if (err instanceof Error && err.message.trim()) return err.message;
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    const message = typeof record.error === "string" ? record.error : typeof record.message === "string" ? record.message : "";
+    const context = typeof record.context === "string" ? record.context : "";
+    const detail = message && context && context !== message ? `${message}：${context}` : message || context;
+    if (detail.trim()) return detail;
+  }
+  return fallback;
+}
+
+export type VectorPreviewResult =
+  | { ok: true; preview: AoiPreviewOk; primaryFile: string }
+  | VectorImportFailure;
+
+function previewFailure(error: string, code?: string | null, context?: string): VectorImportFailure {
+  const detail = context && context !== error ? `${error}：${context}` : error;
+  return { ok: false, error: detail || "无法解析矢量文件。", code, context };
+}
+
+export async function previewVectorFromHtml5Files(
+  fileList: FileList | readonly File[],
+): Promise<VectorPreviewResult> {
+  const files = Array.from(fileList).filter((f) => isVectorOrSidecarFileName(f.name));
+  const primaryFile = files.find((f) => isAcceptedVectorFileName(f.name));
+  if (!primaryFile) {
+    return previewFailure("请拖入 .shp（可连同 .dbf/.shx/.prj）、.zip、.geojson、.json、.kml 或 .kmz 矢量文件。");
+  }
+  const primaryExt = fileExtensionLower(primaryFile.name);
+  const useBundle = files.length > 1 || primaryExt === ".shp";
+  const preview = useBundle
+    ? await previewAoiFileBundle(
+        await Promise.all(
+          files.map(async (f) => ({ name: f.name, base64: await readFileAsBase64(f) })),
+        ),
+      )
+    : await previewAoiFileBytes(primaryFile.name, await readFileAsBase64(primaryFile));
+  if (!preview.ok) return previewFailure(preview.error, preview.code, preview.context);
+  return { ok: true, preview, primaryFile: primaryFile.name };
+}
+
 export type VectorDropImportResult =
   | { ok: true; geometry: Record<string, unknown>; bbox: Bbox; label: string }
-  | { ok: false; error: string; code?: string | null; context?: string };
+  | VectorImportFailure;
 
 function featureIdsFromPreview(preview: AoiPreviewOk): string[] {
   if (!Array.isArray(preview.features)) return [];
@@ -67,12 +116,14 @@ async function normalizeOrPersistPreview(
   preview: AoiPreviewOk,
   fallbackName: string,
   persistWorkingAoi: boolean,
+  selectedFeatureIds?: string[],
+  displayName?: string,
 ): Promise<VectorDropImportResult> {
   if (!preview.geojson) {
     return { ok: false, error: "矢量文件中没有可用的多边形边界。" };
   }
-  const featureIds = featureIdsFromPreview(preview);
-  const label = vectorAoiDisplayName(preview.file_name || fallbackName) || "矢量研究区";
+  const featureIds = selectedFeatureIds ?? featureIdsFromPreview(preview);
+  const label = displayName || vectorAoiDisplayName(preview.file_name || fallbackName) || "矢量研究区";
   const nameField = preview.display_field || "";
 
   if (persistWorkingAoi) {
@@ -105,34 +156,50 @@ async function normalizeOrPersistPreview(
   }
 
   let normalizedGeom: Json = preview.geojson;
+  if (!isTauriDesktopHost() && selectedFeatureIds) {
+    const allIds = featureIdsFromPreview(preview);
+    const sourceFeatures = (preview.geojson as { features?: Json[] }).features ?? [];
+    normalizedGeom = {
+      type: "FeatureCollection",
+      features: sourceFeatures.filter((_, index) => selectedFeatureIds.includes(allIds[index])),
+    } as Json;
+  }
   let resolvedBbox: Bbox | null = null;
   if (isTauriDesktopHost()) {
     const normalizer = getDesktopShellBridge().application.aoiNormalize;
-    if (typeof normalizer === "function") {
-      const normalized = await normalizer({
-        geojson: preview.geojson,
-        feature_ids: featureIds,
-        name_field: nameField,
-        download_mode: "merge",
-      });
-      if (normalized && typeof normalized === "object") {
-        const rec = normalized as Record<string, unknown>;
-        if (rec.ok === false) {
-          return {
-            ok: false,
-            error: String(rec.error ?? "矢量要素归一化失败。"),
-            code: typeof rec.code === "string" ? rec.code : undefined,
-            context: typeof rec.context === "string" ? rec.context : undefined,
-          };
-        }
-        if (rec.geojson && typeof rec.geojson === "object") {
-          normalizedGeom = rec.geojson as Json;
-        } else if (rec.aoi_geojson && typeof rec.aoi_geojson === "object") {
-          normalizedGeom = rec.aoi_geojson as Json;
-        }
-        resolvedBbox = bboxArrayToBbox(rec.bbox);
-      }
+    if (typeof normalizer !== "function") {
+      return { ok: false, error: "当前桌面 API 未暴露 AOI 归一化接口", code: "GUI003" };
     }
+    const normalized = await normalizer({
+      geojson: preview.geojson,
+      feature_ids: featureIds,
+      name_field: nameField,
+      download_mode: "merge",
+    });
+    if (!normalized || typeof normalized !== "object") {
+      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+    }
+    const rec = normalized as Record<string, unknown>;
+    if (rec.ok === false) {
+      return {
+        ok: false,
+        error: typeof rec.context === "string" && rec.context !== rec.error
+          ? `${String(rec.error ?? "矢量要素归一化失败。")}：${rec.context}`
+          : String(rec.error ?? "矢量要素归一化失败。"),
+        code: typeof rec.code === "string" ? rec.code : undefined,
+        context: typeof rec.context === "string" ? rec.context : undefined,
+      };
+    }
+    if (rec.geometry && typeof rec.geometry === "object") {
+      normalizedGeom = rec.geometry as Json;
+    } else if (rec.aoi_geojson && typeof rec.aoi_geojson === "object") {
+      normalizedGeom = rec.aoi_geojson as Json;
+    } else if (rec.geojson && typeof rec.geojson === "object" && (rec.geojson as { type?: unknown }).type !== "FeatureCollection") {
+      normalizedGeom = rec.geojson as Json;
+    } else {
+      return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
+    }
+    resolvedBbox = bboxArrayToBbox(rec.bbox);
   }
   if (!resolvedBbox) {
     const extracted = extractWgs84RingsAndBbox(normalizedGeom, null);
@@ -154,26 +221,33 @@ async function normalizeOrPersistPreview(
   };
 }
 
+export async function importVectorPreview(
+  preview: AoiPreviewOk,
+  fallbackName: string,
+  options: { persistWorkingAoi: boolean; featureIds?: string[]; displayName?: string },
+): Promise<VectorDropImportResult> {
+  if (!preview.geojson) return { ok: false, error: "矢量文件中没有可用的多边形边界。" };
+  return normalizeOrPersistPreview(preview, fallbackName, options.persistWorkingAoi, options.featureIds, options.displayName);
+}
+
+export async function previewVectorFromNativePaths(paths: readonly string[]): Promise<VectorPreviewResult> {
+  const primaryPath = pickPrimaryVectorPath(paths);
+  if (!primaryPath) return previewFailure("请拖入 .shp、.zip (Shapefile 压缩包)、.geojson、.json、.kml 或 .kmz 矢量文件。");
+  const preview = await previewAoiFile(primaryPath);
+  if (!preview.ok) return previewFailure(preview.error, preview.code, preview.context);
+  return { ok: true, preview, primaryFile: primaryPath };
+}
+
 export async function importVectorFromNativePaths(
   paths: readonly string[],
   options: { persistWorkingAoi: boolean },
 ): Promise<VectorDropImportResult> {
   const primaryPath = pickPrimaryVectorPath(paths);
   if (!primaryPath) {
-    return {
-      ok: false,
-      error: "请拖入 .shp、.zip (Shapefile 压缩包)、.geojson、.kml 或 .json 矢量文件。",
-    };
+    return previewFailure("请拖入 .shp、.zip (Shapefile 压缩包)、.geojson、.json、.kml 或 .kmz 矢量文件。");
   }
   const preview = await previewAoiFile(primaryPath);
-  if (!preview.ok) {
-    return {
-      ok: false,
-      error: preview.error || "无法读取矢量文件。",
-      code: preview.code,
-      context: preview.context,
-    };
-  }
+  if (!preview.ok) return previewFailure(preview.error, preview.code, preview.context);
   return normalizeOrPersistPreview(preview, primaryPath, options.persistWorkingAoi);
 }
 
@@ -182,35 +256,9 @@ export async function importVectorFromHtml5Files(
   options: { persistWorkingAoi: boolean },
 ): Promise<VectorDropImportResult> {
   const files = Array.from(fileList).filter((f) => isVectorOrSidecarFileName(f.name));
-  const primaryFile = files.find((f) => isAcceptedVectorFileName(f.name));
-  if (!primaryFile) {
-    return {
-      ok: false,
-      error: "请拖入 .shp（可连同 .dbf/.shx/.prj）、.zip、.geojson 或 .kml 矢量文件。",
-    };
-  }
-  const primaryExt = fileExtensionLower(primaryFile.name);
-  const useBundle = files.length > 1 || primaryExt === ".shp";
-  const preview = useBundle
-    ? await previewAoiFileBundle(
-        await Promise.all(
-          files.map(async (f) => ({
-            name: f.name,
-            base64: await readFileAsBase64(f),
-          })),
-        ),
-      )
-    : await previewAoiFileBytes(primaryFile.name, await readFileAsBase64(primaryFile));
-
-  if (!preview.ok) {
-    return {
-      ok: false,
-      error: preview.error || "无法解析拖入的矢量文件。",
-      code: preview.code,
-      context: preview.context,
-    };
-  }
-  return normalizeOrPersistPreview(preview, primaryFile.name, options.persistWorkingAoi);
+  const result = await previewVectorFromHtml5Files(files);
+  if (!result.ok) return result;
+  return normalizeOrPersistPreview(result.preview, result.primaryFile, options.persistWorkingAoi);
 }
 
 type NativeDropRegistration = {

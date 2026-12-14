@@ -591,6 +591,23 @@ export interface ImportedAgentWorkbenchBatch {
 type AgentWorkspaceInvoker = (command: string, args: Record<string, unknown>) => Promise<unknown>;
 
 const memoryWorkspaceBySession = new Map<string, AgentSessionWorkspaceState>();
+const clearGenerationBySession = new Map<string, number>();
+
+function isWorkspaceClearPatch(patch: AgentSessionWorkspacePatch): boolean {
+  return (
+    patch.batchId === null &&
+    Array.isArray(patch.batches) &&
+    patch.batches.length === 0 &&
+    Array.isArray(patch.scenes) &&
+    patch.scenes.length === 0
+  );
+}
+
+function bumpClearGeneration(sid: string): number {
+  const next = (clearGenerationBySession.get(sid) ?? 0) + 1;
+  clearGenerationBySession.set(sid, next);
+  return next;
+}
 
 function isTauriRuntime(): boolean {
   if (typeof window === "undefined") return false;
@@ -669,6 +686,8 @@ export function cacheImportedAgentWorkbenchBatch(
   imported: ImportedAgentWorkbenchBatch,
   options: CacheImportedAgentWorkbenchBatchOptions = {}
 ): AgentSessionWorkspaceState {
+  const sid = imported.state.sessionId.trim();
+  const prev = memoryWorkspaceBySession.get(sid);
   const importedBatch: AgentSessionBatchEntry = {
     batchId: imported.batchId,
     resourceId: imported.state.resourceId,
@@ -678,18 +697,30 @@ export function cacheImportedAgentWorkbenchBatch(
     totalCount: imported.totalCount,
     updatedAtMs: Date.now(),
   };
-  return setAgentSessionWorkspaceCacheState(imported.state.sessionId, {
+  const nextBatches =
+    options.batches ?? [
+      ...(prev?.batches ?? []).filter(
+        (b) => b.batchId !== imported.batchId && (b.scenes.length > 0 || b.totalCount > 0)
+      ),
+      importedBatch,
+    ];
+  const requestedFilter =
+    options.activeBatchFilter ??
+    (nextBatches.length > 1 ? (prev?.activeBatchFilter ?? "all") : "all");
+  const projected = projectAgentSessionBatchCollection(nextBatches, requestedFilter);
+  const hasMultiple = nextBatches.length > 1;
+  return setAgentSessionWorkspaceCacheState(sid, {
     workingAoi: imported.state.workingAoi,
     workingGeometry: imported.state.workingGeometry,
     aoiLabel: imported.state.aoiLabel,
-    batchId: imported.batchId,
-    resourceId: imported.state.resourceId,
-    scenes: options.scenes,
-    rowStates: options.rowStates,
-    batchTotalCount: imported.totalCount,
+    batchId: hasMultiple ? projected.activeBatchId : imported.batchId,
+    resourceId: hasMultiple ? projected.activeResourceId : imported.state.resourceId,
+    scenes: hasMultiple ? projected.scenes : options.scenes,
+    rowStates: hasMultiple ? projected.rowStates : options.rowStates,
+    batchTotalCount: hasMultiple ? projected.totalCount : imported.totalCount,
     selectedSceneId: options.selectedSceneId,
-    batches: options.batches ?? [importedBatch],
-    activeBatchFilter: options.activeBatchFilter,
+    batches: nextBatches,
+    activeBatchFilter: projected.activeFilter,
   });
 }
 
@@ -844,18 +875,22 @@ export async function getAgentSessionWorkspaceState(
 ): Promise<AgentSessionWorkspaceState | null> {
   const sid = sessionId.trim();
   if (!sid) return null;
-  const cached = memoryWorkspaceBySession.get(sid);
+  const startGen = clearGenerationBySession.get(sid) ?? 0;
   const remote = await invokeTauri<unknown>("agent_session_workspace_state", {
     sessionId: sid,
   });
+  if ((clearGenerationBySession.get(sid) ?? 0) !== startGen) {
+    return memoryWorkspaceBySession.get(sid) ?? null;
+  }
+  const latestCached = memoryWorkspaceBySession.get(sid);
   if (remote !== null) {
-    const normalized = normalizeRemoteState(sid, remote, cached);
+    const normalized = normalizeRemoteState(sid, remote, latestCached);
     if (normalized) {
       memoryWorkspaceBySession.set(sid, normalized);
       return normalized;
     }
   }
-  return cached ?? null;
+  return latestCached ?? null;
 }
 
 /**
@@ -896,6 +931,9 @@ export function setAgentSessionWorkspaceCacheState(
     clearedEventSeq:
       patch.clearedEventSeq !== undefined ? patch.clearedEventSeq : prev.clearedEventSeq,
   };
+  if (isWorkspaceClearPatch(patch)) {
+    bumpClearGeneration(sid);
+  }
   memoryWorkspaceBySession.set(sid, next);
   return next;
 }
@@ -1397,6 +1435,7 @@ export function peekAgentSessionWorkspaceState(
 /** Clears test/fixture cache (primarily for unit tests). */
 export function clearAgentSessionWorkspaceCache(): void {
   memoryWorkspaceBySession.clear();
+  clearGenerationBySession.clear();
 }
 
 export function resolveAgentSessionSourceLabel(opts: {
@@ -1453,4 +1492,118 @@ export function resolveAgentSessionSourceLabel(opts: {
     return fallbackLabel;
   }
   return fallbackSourceId ? (sourceNames?.[fallbackSourceId] ?? null) : null;
+}
+
+/**
+ * Computes the isolated scene count for the Agent titlebar "Map Panel" badge.
+ * Never reads Manual Workbench state: when an Agent session is active, it only
+ * reads the workspace matching `activeSessionId`; when in a draft, it only
+ * reads `draftWorkspace`.
+ */
+export function resolveAgentTitlebarSceneCount(opts: {
+  isIsolated: boolean;
+  activeSessionId: string | null;
+  sessionWorkspace: AgentSessionWorkspaceState | null;
+  draftWorkspace: {
+    workingAoi: Bbox | null;
+    scenes?: readonly SceneRow[];
+    batchTotalCount?: number;
+  };
+}): number {
+  const { isIsolated, activeSessionId, sessionWorkspace, draftWorkspace } = opts;
+  const workspaceForActiveSession =
+    isIsolated && activeSessionId !== null && sessionWorkspace?.sessionId === activeSessionId
+      ? sessionWorkspace
+      : null;
+  const effectiveAoi = isIsolated
+    ? (workspaceForActiveSession?.workingAoi ?? null)
+    : draftWorkspace.workingAoi;
+  const effectiveScenes = isIsolated
+    ? (workspaceForActiveSession?.scenes ?? [])
+    : (draftWorkspace.scenes ?? []);
+  const effectiveBatchTotalCount = isIsolated
+    ? (workspaceForActiveSession?.batchTotalCount ?? effectiveScenes.length)
+    : (draftWorkspace.batchTotalCount ?? effectiveScenes.length);
+
+  if (
+    isIsolated &&
+    workspaceForActiveSession?.batches &&
+    workspaceForActiveSession.batches.length > 0
+  ) {
+    const projected = projectAgentSessionBatchCollection(
+      workspaceForActiveSession.batches,
+      workspaceForActiveSession.activeBatchFilter ?? "all"
+    );
+    const filteredCollection = filterBatchCollectionByAoi(projected, effectiveAoi);
+    if (filteredCollection.batches.length > 0) {
+      return filteredCollection.totalCount;
+    }
+  }
+
+  const filtered = effectiveScenes.filter((s) => sceneIntersectsAoiBbox(s, effectiveAoi));
+  if (filtered.length !== effectiveScenes.length) {
+    return filtered.length;
+  }
+  return effectiveBatchTotalCount;
+}
+
+/**
+ * Builds an isolated workspace patch that detaches a previously imported Manual Workbench
+ * handoff batch while preserving any other search batches owned by the Agent session
+ * and restoring the pre-handoff AOI/filter snapshot.
+ */
+export function buildDetachedWorkbenchHandoffPatch(
+  workspace: AgentSessionWorkspaceState | null | undefined,
+  importedBatchId?: string | null,
+  preState?: {
+    workingAoi: Bbox | null;
+    workingGeometry: Record<string, unknown> | null;
+    aoiLabel: string;
+    activeBatchFilter?: "all" | string;
+  } | null
+): AgentSessionWorkspacePatch {
+  const remainingBatches = importedBatchId
+    ? (workspace?.batches ?? []).filter((b) => b.batchId !== importedBatchId)
+    : [];
+  const restoredAoiPatch = {
+    workingAoi: preState ? preState.workingAoi : null,
+    workingGeometry: preState ? preState.workingGeometry : null,
+    aoiLabel: preState ? preState.aoiLabel : "",
+  };
+  if (remainingBatches.length > 0) {
+    const savedFilter = preState?.activeBatchFilter;
+    const canRestoreSavedFilter =
+      savedFilter === "all" ||
+      (typeof savedFilter === "string" &&
+        remainingBatches.some((b) => b.batchId === savedFilter));
+    const currentFilter = workspace?.activeBatchFilter;
+    const requestedFilter =
+      (currentFilter === importedBatchId || currentFilter === "all" || !currentFilter) &&
+      canRestoreSavedFilter
+        ? savedFilter!
+        : (currentFilter ?? (canRestoreSavedFilter ? savedFilter! : "all"));
+    const projected = projectAgentSessionBatchCollection(remainingBatches, requestedFilter);
+    return {
+      ...restoredAoiPatch,
+      batchId: projected.activeBatchId,
+      resourceId: projected.activeResourceId,
+      scenes: projected.scenes,
+      rowStates: projected.rowStates,
+      batchTotalCount: projected.totalCount,
+      selectedSceneId: null,
+      batches: remainingBatches,
+      activeBatchFilter: projected.activeFilter,
+    };
+  }
+  return {
+    ...restoredAoiPatch,
+    batchId: null,
+    resourceId: null,
+    scenes: [],
+    rowStates: new Map<string, RowTaskState>(),
+    batchTotalCount: 0,
+    selectedSceneId: null,
+    batches: [],
+    activeBatchFilter: "all",
+  };
 }

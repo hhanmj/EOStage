@@ -63,11 +63,14 @@ import {
   type LocalPmTilesInfo,
 } from "@/lib/desktopShellBridge";
 import {
-  importVectorFromHtml5Files,
-  importVectorFromNativePaths,
+  importVectorPreview,
+  previewVectorFromHtml5Files,
+  previewVectorFromNativePaths,
   useNativeVectorDropTarget,
+  vectorImportErrorMessage,
 } from "@/lib/vectorDropImport";
-import { openExternalUrl, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
+import { openExternalUrl, type AoiPreviewOk, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
+import { VectorFeaturePickerModal } from "@/components/desktop/VectorFeaturePickerModal";
 import {
   ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE,
   type PreviewRuntimeState,
@@ -2718,11 +2721,12 @@ function MapProviderStatusOverlay({
 }
 
 function MetricScaleBar({ resolution }: { resolution: number }) {
+  const { t } = useI18n();
   const scale = resolveMetricScale(resolution);
   return (
     <div
       data-testid="map-scale-bar"
-      aria-label={`比例尺 ${scale.label}`}
+      aria-label={t("panels.map.scaleBarAria", { label: scale.label })}
       className={cn(
         MAP_CHIP_BASE_CLASS,
         "pointer-events-none flex shrink-0 select-none flex-col items-center justify-center gap-0.5 px-2 text-[10px] leading-none font-medium tabular-nums text-sp-text backdrop-blur-md",
@@ -3096,7 +3100,7 @@ function WorkbenchMapComponent({
   const inspectAndAttachLocalPmTilesRef = useRef<(filePath: string) => Promise<void>>(async () => {});
 
   const applyDroppedVectorResult = useCallback(
-    (res: Awaited<ReturnType<typeof importVectorFromNativePaths>>) => {
+    (res: Awaited<ReturnType<typeof importVectorPreview>>) => {
       if (!res.ok) {
         setVectorDropError(res.error);
         return;
@@ -3107,9 +3111,26 @@ function WorkbenchMapComponent({
     [onVectorAoiImported],
   );
 
+  const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
+  const [vectorFeatureBusy, setVectorFeatureBusy] = useState(false);
+
+  const importPreview = useCallback(async (preview: AoiPreviewOk, name: string, featureIds?: string[], displayName?: string) => {
+    const result = await importVectorPreview(preview, name, { persistWorkingAoi: true, featureIds, displayName });
+    applyDroppedVectorResult(result);
+    return result.ok;
+  }, [applyDroppedVectorResult]);
+
+  const beginVectorPreview = useCallback((preview: AoiPreviewOk, name: string) => {
+    if ((preview.features?.length ?? 0) > 1) {
+      setPendingVectorPreview(preview);
+      return;
+    }
+    void importPreview(preview, name);
+  }, [importPreview]);
+
   useNativeVectorDropTarget({
     enabled: Boolean(onVectorAoiImported || hasLocalPmTilesSupport),
-    priority: 10,
+    priority: onVectorAoiImported ? 10 : 1,
     onHoverChange: setNativeVectorDrag,
     onPathsDropped: (paths) => {
       const pmtPath = paths.find((p) => p.toLowerCase().endsWith(".pmtiles"));
@@ -3119,8 +3140,15 @@ function WorkbenchMapComponent({
       }
       if (!onVectorAoiImported) return;
       setVectorImportBusy(true);
-      void importVectorFromNativePaths(paths, { persistWorkingAoi: true })
-        .then(applyDroppedVectorResult)
+      void previewVectorFromNativePaths(paths)
+        .then((result) => {
+          if (!result.ok) {
+            setVectorDropError(result.error);
+            return;
+          }
+          beginVectorPreview(result.preview, result.primaryFile);
+        })
+        .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
         .finally(() => setVectorImportBusy(false));
     },
   });
@@ -4475,7 +4503,7 @@ function WorkbenchMapComponent({
     if (typeof pickFile !== "function") return;
     try {
       const picked = await pickFile(t("panels.map.loadLocalPmTiles"), [
-        "PMTiles 瓦片归档 (*.pmtiles)",
+        t("panels.map.pmtilesFilterLabel"),
       ]);
       if (picked && picked.ok && picked.path && picked.path.trim()) {
         setLayersOpen(false);
@@ -4890,6 +4918,13 @@ function WorkbenchMapComponent({
         images.push({ id: "catalog-preview", bbox: previewBbox, url: preview.url });
       }
     }
+    if (adminPreviewGeometry) {
+      externalVectors.push({
+        id: "admin-boundary-preview",
+        geojson: adminPreviewGeometry,
+        opacity: 0.9,
+      });
+    }
     const footprintsVisible = gisEffectiveVisible("workbench:scene-footprints");
     return buildGlobeLayers({
       aoiGeometry: gisEffectiveVisible("aoi:active") ? aoiGeometry : null,
@@ -4905,7 +4940,7 @@ function WorkbenchMapComponent({
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
-    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId]);
+    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId, adminPreviewGeometry]);
 
   return (
     <div
@@ -4951,8 +4986,15 @@ function WorkbenchMapComponent({
         }
         if (!onVectorAoiImported) return;
         setVectorImportBusy(true);
-        void importVectorFromHtml5Files(files, { persistWorkingAoi: true })
-          .then(applyDroppedVectorResult)
+        void previewVectorFromHtml5Files(files)
+          .then((result) => {
+            if (!result.ok) {
+              setVectorDropError(result.error);
+              return;
+            }
+            beginVectorPreview(result.preview, result.primaryFile);
+          })
+          .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
           .finally(() => setVectorImportBusy(false));
       }}
     >
@@ -5603,7 +5645,15 @@ function WorkbenchMapComponent({
                       <Polygon
                         key={`admin-preview:${key}`}
                         positions={positions!}
-                        pathOptions={{ color: "#2563eb", weight: 2, dashArray: "6 5", fill: false, className: "admin-boundary-preview" }}
+                        pathOptions={{
+                          color: "#2563eb",
+                          weight: 2.5,
+                          dashArray: "6 5",
+                          fill: !hasActiveRasterOverlay,
+                          fillColor: "#2563eb",
+                          fillOpacity: 0.12,
+                          className: "admin-boundary-preview",
+                        }}
                         interactive={false}
                       />
                     )}
@@ -6118,11 +6168,11 @@ function WorkbenchMapComponent({
           {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} embedded />}
           <span className="inline-flex items-center gap-1.5 shrink-0">
             <span className="w-2 h-2 rounded-full" style={{ background: MAP_ASC_COLOR }} />
-            <span>Ascending</span>
+            <span>{t("panels.map.ascending")}</span>
           </span>
           <span className="inline-flex items-center gap-1.5 shrink-0">
             <span className="w-2 h-2 rounded-full" style={{ background: MAP_DESC_COLOR }} />
-            <span>Descending</span>
+            <span>{t("panels.map.descending")}</span>
           </span>
           {Boolean((aoiBbox || aoiGeometry) && aoiName) && (
             <span className="inline-flex items-center gap-1 shrink-0 truncate max-w-[12rem]" title={aoiName}>
@@ -6781,6 +6831,22 @@ function WorkbenchMapComponent({
         </div>
       )}
 
+      <VectorFeaturePickerModal
+        open={Boolean(pendingVectorPreview)}
+        preview={pendingVectorPreview}
+        busy={vectorFeatureBusy}
+        onCancel={() => setPendingVectorPreview(null)}
+        onConfirm={async ({ featureIds, displayField, displayName }) => {
+          if (!pendingVectorPreview) return;
+          setVectorFeatureBusy(true);
+          try {
+            const imported = await importPreview(pendingVectorPreview, pendingVectorPreview.file_name, featureIds, displayName);
+            if (imported) setPendingVectorPreview(null);
+          } finally {
+            setVectorFeatureBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }

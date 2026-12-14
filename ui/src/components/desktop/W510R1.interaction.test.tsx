@@ -1332,7 +1332,7 @@ test("下载与任务中心增强：图标、倒序置顶、popover vs full page
     assert.ok(demCard);
     assert.ok(demCard.textContent?.includes("Copernicus DEM 30m (GLO-30)"));
     assert.ok(demCard.textContent?.includes("DEM 高程"));
-    assert.ok(demCard.textContent?.includes("Copernicus / OpenTopography"));
+    assert.equal(demCard.querySelector('[data-testid="task-data-channel-badge"]'), null);
     assert.equal(demCard.textContent?.includes("compat.dem"), false);
 
     // 行 1 含时间戳容器，且具有 shrink-0 whitespace-nowrap 类防止被超长标题挤占

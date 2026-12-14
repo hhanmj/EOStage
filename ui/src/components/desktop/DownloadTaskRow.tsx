@@ -9,13 +9,13 @@ import {
   RefreshCw,
   Info,
   FolderOpen,
-  FileText,
   Scissors,
   ArrowUpToLine,
   Trash2,
 } from "lucide-react";
 import { useI18n, type MessageKey } from "../../i18n/index.ts";
 import { cn } from "../../lib/utils.ts";
+import { MiddleTruncateText } from "../ui/MiddleTruncateText.tsx";
 import type {
   ApplicationTask,
   TaskLifecycleStatus,
@@ -23,12 +23,13 @@ import type {
   UnifiedTaskItemAction,
 } from "../../shell/api/types.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
-import { useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
+import { useDelayedFlag, useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
 import { isFixtureBackend } from "../../shell/api/fixture.ts";
 import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
   formatTaskTimestamp,
   getAvailableTaskActions,
+  isGacosSubmissionConfirmed,
   isGacosWebformTask,
   isTaskFallbackEligible,
   isTaskHistoryRow,
@@ -49,8 +50,15 @@ import { resolveAccountActionFromError } from "../../shell/api/opticalCreateErro
 import { openTaskOutputErrorText, resolveTaskActionErrorText } from "../../shell/api/taskActionFlow.ts";
 import { taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
 import {
-  executeExternalGis,
+  demDeliverableRoleI18nKey,
+  extractDemDeliverables,
+  extractPathBasename,
+  middleTruncateFilename,
+} from "./taskDetailLogic.ts";
+import {
+  isTauriDesktopHost,
   loadApplicationTaskPage,
+  revealLocalFile,
 } from "../../lib/bridge.ts";
 import {
   detectMissingComponentsFromError,
@@ -66,13 +74,13 @@ import {
 import {
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
+  taskDataChannelLabel,
   shouldHideRedundantDatasetToken,
   taskProductBadgeMeta,
 } from "./downloadFilterLogic.ts";
+import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
-import { RasterPixelProbePanel } from "./RasterPixelProbePanel.tsx";
-import { exportDownloadFolderCatalogFiles } from "../../lib/downloadFolderCatalog.ts";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
 
 const SCENE_ITEM_STATUS_PRIORITY: Record<string, number> = {
@@ -259,11 +267,6 @@ export function DownloadTaskRow({
   const [actionError, setActionError] = useState<string | null>(null);
   const [itemBusyKey, setItemBusyKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<boolean>(false);
-  const [catalogExported, setCatalogExported] = useState<boolean>(false);
-  const [externalGisDeliverState, setExternalGisDeliverState] = useState<
-    "idle" | "busy" | "done" | "error"
-  >("idle");
-  const [externalGisDeliverMsg, setExternalGisDeliverMsg] = useState<string>("");
   const [scenePage, setScenePage] = useState<{
     taskId: string;
     revision: number;
@@ -283,16 +286,35 @@ export function DownloadTaskRow({
   }, [task.status, task.revision, task.updated_at]);
 
   const hasCachedSingleScene =
-    scenePage?.taskId === task.task_id && scenePage.items.length > 0;
+    scenePage?.taskId === task.task_id &&
+    scenePage.revision === task.revision &&
+    scenePage.items.length > 0;
+  const [settledSingleSceneTaskKey, setSettledSingleSceneTaskKey] = useState<string | null>(null);
+  const singleSceneTaskKey = `${task.task_id}:${task.revision}`;
+  const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
   const needSingleSceneAutoLoad =
     task.category === "scene_download" &&
     task.items_count === 1 &&
     !hasCachedSingleScene &&
     (!task.scene_items || task.scene_items.length === 0) &&
     (!task.scene_ids || task.scene_ids.length === 0);
+  const showSingleSceneSkeleton = useDelayedFlag(
+    needSingleSceneAutoLoad && !isSingleSceneSettled,
+    300,
+  );
+  const needDemDeliverablesAutoLoad =
+    task.category === "dem_convert" &&
+    task.status === "completed" &&
+    !hasCachedSingleScene &&
+    (!task.scene_items || task.scene_items.length === 0);
 
   useEffect(() => {
-    if ((!expanded && !needSingleSceneAutoLoad) || task.category !== "scene_download") return;
+    if (
+      (!expanded && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad) ||
+      (task.category !== "scene_download" && task.category !== "dem_convert")
+    ) {
+      return;
+    }
     let cancelled = false;
     const taskId = task.task_id;
     const revision = task.revision;
@@ -325,6 +347,10 @@ export function DownloadTaskRow({
         });
       } catch {
         // 展开前的场景清单继续作为静默回退。
+      } finally {
+        if (!cancelled) {
+          setSettledSingleSceneTaskKey(`${taskId}:${revision}`);
+        }
       }
     };
 
@@ -332,7 +358,7 @@ export function DownloadTaskRow({
     return () => {
       cancelled = true;
     };
-  }, [expanded, needSingleSceneAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
+  }, [expanded, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
 
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage
@@ -467,16 +493,42 @@ export function DownloadTaskRow({
     : (orbitTasks.length > 0 ? "downloads.row.expandScenesAndCompanions" : "downloads.row.expandScenes"));
 
   const isGacosWebform = isGacosWebformTask(task);
+  const isGacosSubmitted = isGacosSubmissionConfirmed(task);
+  const isOrbitTask =
+    task.auxiliary_kind === "AUX_POEORB" ||
+    task.auxiliary_kind === "AUX_RESORB" ||
+    task.source_provider_id === "orbit.sentinel-1.poeorb.v1" ||
+    task.dataset === "POEORB" ||
+    task.dataset === "RESORB";
   const isHistoryRow = isTaskHistoryRow(task);
   const displayTitle = normalizeTaskDisplayName(task);
   const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const dataChannelLabel = taskDataChannelLabel(task.data_channel);
+  const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
+  const showDataChannel =
+    typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
+  const domainEntry = classifyTaskDomain(task);
+  const domainLabel = t(domainEntry.labelKey);
+  const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
   const dataType =
-    badgeMeta.label === "精密轨道 POEORB" && badgeMeta.label === displayTitle
+    badgeMeta.label === "精密轨道 POEORB" && Boolean(task.source_task_id)
       ? t("downloads.row.companionOrbitBadge")
       : isGacosWebform && badgeMeta.label === displayTitle
         ? t("downloads.row.gacosTypeBadge")
         : badgeMeta.label;
+  const hasDuplicateOrbitTitle =
+    isOrbitTask &&
+    badgeMeta.label === "精密轨道 POEORB" &&
+    !task.source_task_id &&
+    (displayTitle.includes("POEORB") || displayTitle.includes("精密轨道"));
+  const showProductBadge = Boolean(
+    dataType &&
+      dataType !== "—" &&
+      dataType !== displayTitle &&
+      dataType !== domainLabel &&
+      !hasDuplicateOrbitTitle,
+  );
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
   const singleSceneName =
@@ -510,7 +562,7 @@ export function DownloadTaskRow({
       : isTaskFallbackEligible(task);
   const rawActions = getAvailableTaskActions(
     task.status,
-    outputDir !== null,
+    outputDir !== null && !isGacosWebform,
     replayableSearch,
   );
   const compactAllowed = new Set([
@@ -524,25 +576,36 @@ export function DownloadTaskRow({
   const scopedActions = compact
     ? rawActions.filter((action) => compactAllowed.has(action))
     : rawActions;
-  const actions = isGacosWebform
+  const filteredActions = isGacosWebform
     ? scopedActions.filter(
         (action) =>
           action !== "pause" &&
           action !== "resume" &&
           action !== "retry" &&
           action !== "retry_fallback" &&
+          action !== "open_folder" &&
           !(isHistoryRow && action === "cancel")
       )
     : scopedActions;
+  const actions =
+    isGacosWebform && !filteredActions.includes("details")
+      ? [...filteredActions, "details" as const]
+      : filteredActions;
 
   // 拼接第二行摘要信息
-  const line2Parts: string[] = [];
-  if (providerLabel) line2Parts.push(providerLabel);
+  const line2Parts: Array<{ text: string; isSpeed?: boolean }> = [];
+  if (providerLabel && !isDem) line2Parts.push({ text: providerLabel });
   if (task.dataset && !shouldHideRedundantDatasetToken(task.dataset)) {
-    line2Parts.push(task.dataset);
+    line2Parts.push({ text: task.dataset });
   }
   if (isGacosWebform) {
-    line2Parts.push(t("downloads.row.gacosSubmittedEmail"));
+    if (isGacosSubmitted) {
+      line2Parts.push({ text: t("downloads.row.gacosSubmittedEmail") });
+    } else if (task.status === "failed") {
+      line2Parts.push({ text: t("downloads.row.gacosRequestFailed") });
+    } else {
+      line2Parts.push({ text: t("downloads.row.gacosPendingSubmission") });
+    }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
       const done =
@@ -551,19 +614,31 @@ export function DownloadTaskRow({
           : task.status === "completed"
             ? task.items_count
             : 0;
-      line2Parts.push(
-        task.items_unit === "files"
-          ? t("downloads.row.fileCount", { done, total: task.items_count })
-          : t("downloads.row.sceneCount", { done, total: task.items_count })
-      );
+      line2Parts.push({
+        text:
+          task.items_unit === "files" || isOrbitTask
+            ? t("downloads.row.fileCount", { done, total: task.items_count })
+            : t("downloads.row.sceneCount", { done, total: task.items_count }),
+      });
     }
     const sizeText = taskCardSizeLine(task, formatBytes);
-    if (sizeText) line2Parts.push(sizeText);
-    if (task.status === "running" && task.speed_formatted) {
-      line2Parts.push(task.speed_formatted);
+    const showFinalSize = (!isDem || task.status === "completed") && (!isOrbitTask || hasTotalBytes);
+    if (showFinalSize && sizeText) line2Parts.push({ text: sizeText });
+    if (typeof task.network_bytes_received === "number" || isDem) {
+      line2Parts.push({
+        text: t("downloads.row.networkReceived", {
+          bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
+        }),
+      });
+    }
+    if (task.status === "running") {
+      line2Parts.push({
+        text: t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }),
+        isSpeed: true,
+      });
     }
     if (task.status === "running" && eta.kind !== "hidden") {
-      line2Parts.push(eta.textZh);
+      line2Parts.push({ text: eta.textZh });
     }
   }
 
@@ -635,23 +710,45 @@ export function DownloadTaskRow({
                 {displayTitle}
               </span>
               <span
-                className={cn(
-                  "inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight",
-                  badgeMeta.isSubset && "border border-sp-line text-sp-text-secondary"
-                )}
-                title={badgeMeta.isSubset ? t("downloads.row.subsetAoiDelivery", { label: dataType }) : dataType}
+                data-testid="task-domain-badge"
+                className="inline-flex items-center shrink-0 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 py-1 text-xs font-medium text-sp-text-secondary leading-tight"
               >
-                <span>{dataType}</span>
-                {badgeMeta.isSubset && (
-                  <span
-                    data-testid="subset-scissors-badge"
-                    className="inline-flex h-3.5 w-3.5 items-center justify-center bg-transparent text-sp-text-secondary"
-                    title={t("downloads.row.subsetAoiShort")}
-                  >
-                    <Scissors className="-rotate-45 h-3 w-3" />
-                  </span>
-                )}
+                {domainLabel}
               </span>
+              {showProductBadge && (
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight",
+                    badgeMeta.isSubset && "border border-sp-line text-sp-text-secondary"
+                  )}
+                  title={badgeMeta.isSubset ? t("downloads.row.subsetAoiDelivery", { label: dataType }) : dataType}
+                >
+                  <span>{dataType}</span>
+                  {badgeMeta.isSubset && (
+                    <span
+                      data-testid="subset-scissors-badge"
+                      className="inline-flex h-3.5 w-3.5 items-center justify-center bg-transparent text-sp-text-secondary"
+                      title={t("downloads.row.subsetAoiShort")}
+                    >
+                      <Scissors className="-rotate-45 h-3 w-3" />
+                    </span>
+                  )}
+                </span>
+              )}
+              {showDataChannel && (
+                <span
+                  data-testid="task-data-channel-badge"
+                  title={t("downloads.row.dataChannelTitle")}
+                  className={cn(
+                    "inline-flex shrink-0 rounded-sp-sm px-1.5 py-0.5 text-xs font-semibold leading-tight",
+                    dataChannelKnown
+                      ? "bg-sp-success-bg text-sp-success-text"
+                      : "bg-sp-surface-muted text-sp-text-muted",
+                  )}
+                >
+                  {dataChannelLabel}
+                </span>
+              )}
               {priority === "high" && (
                 <span
                   data-testid="task-priority-badge"
@@ -674,8 +771,7 @@ export function DownloadTaskRow({
 
           {/* 进度条：跨越主栏宽度 */}
           <div className="w-full h-1 rounded-full bg-sp-line overflow-hidden">
-            {task.status === "completed" ||
-            (isGacosWebform && (task.status === "paused" || task.status === "queued")) ? (
+            {task.status === "completed" || isGacosSubmitted ? (
               <div className="h-full w-full bg-sp-success-text rounded-full" />
             ) : hasTotalBytes && percent !== null ? (
               <div
@@ -690,19 +786,29 @@ export function DownloadTaskRow({
             ) : null}
           </div>
 
-          {/* 单景下载直接回显影像名称 */}
-          {singleSceneName && (
+          {/* 单景下载直接回显影像名称（异步加载前预留 18px 占位行） */}
+          {singleSceneName ? (
             <div
               data-testid="single-scene-name"
-              className="font-mono text-xs text-sp-text-secondary truncate"
+              className="h-[18px] leading-[18px] font-mono text-xs text-sp-text-secondary"
               title={singleSceneName}
             >
-              影像: {singleSceneName}
+              <MiddleTruncateText text={`影像: ${singleSceneName}`} className="w-full" title={singleSceneName} />
             </div>
-          )}
+          ) : needSingleSceneAutoLoad && !isSingleSceneSettled ? (
+            <div
+              data-testid="single-scene-name-placeholder"
+              aria-hidden="true"
+              className="h-[18px] flex items-center"
+            >
+              {showSingleSceneSkeleton ? (
+                <div className="h-3 w-48 sp-skeleton rounded-sp-sm" />
+              ) : null}
+            </div>
+          ) : null}
 
-          {/* 完整下载中心专属元信息：保存目录置顶于摘要行之前 */}
-          {!compact && outputDir && (
+          {/* 完整下载中心专属元信息：保存目录置顶于摘要行之前（GACOS 邮件交付不显示本地目录） */}
+          {!compact && !isGacosWebform && outputDir && (
             <div
               data-testid="task-page-metadata"
               className="text-xs font-mono text-sp-text-muted truncate"
@@ -715,9 +821,18 @@ export function DownloadTaskRow({
           {/* 行 2：规范化 provider · 完成/总 景 · 已传/总量 字节 · 实时速度 */}
           <div
             data-testid="task-summary-line"
-            className="text-xs text-sp-text-muted truncate"
+            className="text-xs text-sp-text-muted truncate tabular-nums"
           >
-            {line2Parts.join(" · ")}
+            {line2Parts.map((part, idx) => (
+              <React.Fragment key={idx}>
+                {idx > 0 && " · "}
+                {part.isSpeed ? (
+                  <span className="inline-block min-w-[9ch] tabular-nums">{part.text}</span>
+                ) : (
+                  part.text
+                )}
+              </React.Fragment>
+            ))}
           </div>
 
           {!compact && !independentOrbit && companions.length > 0 && !expanded && (
@@ -827,19 +942,18 @@ export function DownloadTaskRow({
 
         {/* 右侧：状态徽章与 28px 图标操作按钮 */}
         <div className="flex items-center gap-1 shrink-0 ml-2">
-          {isGacosWebform &&
-          (task.status === "paused" || task.status === "queued" || task.status === "completed") ? (
+          {isGacosSubmitted ? (
             <span
               data-testid="gacos-submitted-badge"
               className="inline-flex h-7 items-center gap-1 rounded-sp-pill bg-sp-success-bg px-2 text-xs font-medium text-sp-success-text"
             >
-              已提交申请
+              {t("shell.titlebar.taskStatus.gacosSubmitted")}
             </span>
           ) : (
             <StatusBadge status={task.status} category={task.category} />
           )}
 
-          {!compact && !isGacosWebform && onTogglePriority && (
+          {!compact && !isGacosWebform && !isHistoryRow && onTogglePriority && (
               <button
                 type="button"
                 onClick={() => void runAction(onTogglePriority)}
@@ -968,112 +1082,6 @@ export function DownloadTaskRow({
       {detailExpanded && (
         <div id={panelId} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
           <TaskConflictCleanup task={task} expanded={detailExpanded} />
-          {!isGacosWebform && task.status === "completed" && (
-            <div
-              data-testid="download-catalog-bundle-bar"
-              className="mb-1 flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs"
-            >
-              <span className="text-sp-text-secondary truncate">
-                {externalGisDeliverState === "done" || externalGisDeliverState === "error"
-                  ? externalGisDeliverMsg
-                  : catalogExported
-                    ? "已导出 catalog.geojson（可直接拖入 QGIS）与 README_数据说明.md"
-                    : "导出 QGIS 目录清单文件 (catalog.geojson) 与数据说明 (README.md)"}
-              </span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  data-testid="export-qgis-catalog-btn"
-                  onClick={() => {
-                    exportDownloadFolderCatalogFiles(task, sceneItems ?? undefined);
-                    setCatalogExported(true);
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-0.5 text-xs font-semibold text-sp-accent hover:bg-sp-hover cursor-pointer"
-                >
-                  <FileText className="h-3 w-3" />
-                  <span>{catalogExported ? "重新导出清单" : "导出清单文件"}</span>
-                </button>
-                {(() => {
-                  const deliverDir = taskOutputDir(task);
-                  if (!deliverDir) return null;
-                  return (
-                    <button
-                      type="button"
-                      data-testid="deliver-external-gis-btn"
-                      disabled={externalGisDeliverState === "busy"}
-                      onClick={() => {
-                        setExternalGisDeliverState("busy");
-                        void executeExternalGis({
-                          toolchain: "qgis",
-                          action: "deliver_project",
-                          input_paths: [deliverDir],
-                          output_path: deliverDir,
-                          open_gui: false,
-                        })
-                          .then((res) => {
-                            if (res && res.ok) {
-                              setExternalGisDeliverState("done");
-                              setExternalGisDeliverMsg(
-                                res.project_path ||
-                                  t("shell.pluginsPage.deliverToGisDone"),
-                              );
-                            } else {
-                              setExternalGisDeliverState("error");
-                              setExternalGisDeliverMsg(
-                                t("shell.pluginsPage.deliverToGisFailed"),
-                              );
-                            }
-                          })
-                          .catch((err: unknown) => {
-                            setExternalGisDeliverState("error");
-                            setExternalGisDeliverMsg(
-                              err instanceof Error
-                                ? err.message
-                                : t("shell.pluginsPage.deliverToGisFailed"),
-                            );
-                          });
-                      }}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-0.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer disabled:opacity-50"
-                    >
-                      <FolderOpen className="h-3 w-3" />
-                      <span>
-                        {externalGisDeliverState === "done"
-                          ? t("shell.pluginsPage.deliverToGisDone")
-                          : t("shell.pluginsPage.deliverToGisBtn")}
-                      </span>
-                    </button>
-                  );
-                })()}
-              </div>
-            </div>
-          )}
-          {!isGacosWebform &&
-            task.status === "completed" &&
-            outputDir !== null &&
-            !String(task.category).includes("orbit") && (() => {
-              const taskBbox = (task as { bbox?: [number, number, number, number] }).bbox;
-              const defaultLon =
-                Array.isArray(taskBbox) &&
-                taskBbox.length === 4 &&
-                Number.isFinite(taskBbox[0]) &&
-                Number.isFinite(taskBbox[2])
-                  ? (taskBbox[0] + taskBbox[2]) * 0.5
-                  : null;
-              const defaultLat =
-                Array.isArray(taskBbox) &&
-                taskBbox.length === 4 &&
-                Number.isFinite(taskBbox[1]) &&
-                Number.isFinite(taskBbox[3])
-                  ? (taskBbox[1] + taskBbox[3]) * 0.5
-                  : null;
-              return (
-                <RasterPixelProbePanel
-                  sourcePath={outputDir}
-                  defaultLon={defaultLon}
-                  defaultLat={defaultLat}
-                />
-              );
-            })()}
           {isGacosWebform ? (
             <div
               data-testid="gacos-submitted-summary"
@@ -1115,12 +1123,10 @@ export function DownloadTaskRow({
                             sceneStatusDotClass(item.status)
                           )}
                         />
-                        <span
-                          className="font-mono text-xs truncate flex-1 text-sp-text"
-                          title={item.scene_id}
-                        >
-                          {item.scene_id}
-                        </span>
+                        <MiddleTruncateText
+                          text={item.scene_id}
+                          className="font-mono text-xs flex-1 text-sp-text"
+                        />
                         <div className="w-24 h-1 rounded-full bg-sp-line overflow-hidden shrink-0">
                           <div
                             className={cn(
@@ -1225,6 +1231,65 @@ export function DownloadTaskRow({
                           </div>
                         );
                       })()}
+                      {isDem && (() => {
+                        const deliverables = extractDemDeliverables(item);
+                        if (deliverables.length === 0) return null;
+                        return (
+                          <div
+                            data-testid="dem-deliverables-list"
+                            className="mt-1 pl-4 flex flex-col gap-1"
+                          >
+                            {deliverables.map((deliverable) => {
+                              const roleKey = demDeliverableRoleI18nKey(deliverable.role);
+                              const roleLabel = roleKey ? t(roleKey as MessageKey) : deliverable.role;
+                              const baseName = extractPathBasename(deliverable.path) ?? deliverable.path;
+                              return (
+                                <div
+                                  key={`${deliverable.role}:${deliverable.path}`}
+                                  data-testid={`dem-deliverable-row-${deliverable.role}`}
+                                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                                    <span className="shrink-0 rounded-sp-xs bg-sp-surface-muted px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary">
+                                      {roleLabel}
+                                    </span>
+                                    <span
+                                      className="font-mono text-sp-text truncate"
+                                      title={deliverable.path}
+                                    >
+                                      {middleTruncateFilename(baseName)}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className="font-mono tabular-nums text-sp-text-muted">
+                                      {formatBytes(deliverable.size_bytes)}
+                                    </span>
+                                    {onOpenFolder && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void (async () => {
+                                            if (isTauriDesktopHost()) {
+                                              const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                              if (res.ok) return;
+                                            }
+                                            await openFolder(onOpenFolder);
+                                          })();
+                                        }}
+                                        aria-label={t("downloads.detail.locateFile")}
+                                        title={deliverable.path}
+                                        className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                                      >
+                                        <FolderOpen className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                     </div>
                     {orbitRowsForScene(item.scene_id)}
                   </React.Fragment>
@@ -1249,12 +1314,10 @@ export function DownloadTaskRow({
               {task.scene_ids.map((id) => (
                 <div key={id} className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp">
                   <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
-                  <span
-                    className="font-mono text-xs truncate flex-1 text-sp-text"
-                    title={id}
-                  >
-                    {id}
-                  </span>
+                  <MiddleTruncateText
+                    text={id}
+                    className="font-mono text-xs flex-1 text-sp-text"
+                  />
                 </div>
               ))}
               {orbitPageMessages()}

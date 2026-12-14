@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::probe::{lookup3, probe_file};
+use super::probe::{lookup3, probe_existing_path, probe_file, StructuralIntegrity};
 use super::quarantine::{conflict_name, conflict_stamp, quarantine_conflict};
 use super::*;
 use crate::checksum::ChecksumAlgorithm;
@@ -297,6 +297,54 @@ fn a_tiff_is_readable_only_when_every_strip_is_inside_the_file() {
         probe(&other, ProbeFormat::Tiff, None),
         ProbeOutcome::Unreadable
     );
+}
+
+#[test]
+fn the_public_probe_facade_verifies_real_structures() {
+    let scratch = Scratch::new("probe-facade");
+    let zip = zip_bytes(&[("a.txt", b"alpha")], false);
+    assert_eq!(
+        probe_existing_path(&scratch.write("complete.zip", &zip)).unwrap(),
+        StructuralIntegrity::Intact
+    );
+    // A 1-byte file or a ZIP without its end record is never intact.
+    assert_eq!(
+        probe_existing_path(&scratch.write("one-byte.zip", &zip[..1])).unwrap(),
+        StructuralIntegrity::CorruptOrTruncated
+    );
+    assert_eq!(
+        probe_existing_path(&scratch.write("truncated.zip", &zip[..zip.len() - 30])).unwrap(),
+        StructuralIntegrity::CorruptOrTruncated
+    );
+    assert_eq!(
+        probe_existing_path(&scratch.write("complete.tif", &tiff_bytes(b"strip", 0))).unwrap(),
+        StructuralIntegrity::Intact
+    );
+    assert_eq!(
+        probe_existing_path(&scratch.write("truncated.tif", &b"II*\0"[..])).unwrap(),
+        StructuralIntegrity::CorruptOrTruncated
+    );
+    assert_eq!(
+        probe_existing_path(&scratch.write("complete.eof", ORBIT.as_bytes())).unwrap(),
+        StructuralIntegrity::Intact
+    );
+    assert_eq!(
+        probe_existing_path(&scratch.write("truncated.eof", &ORBIT.as_bytes()[..ORBIT.len() - 20]))
+            .unwrap(),
+        StructuralIntegrity::CorruptOrTruncated
+    );
+    // A format without a check is unsupported, never silently intact.
+    assert_eq!(
+        probe_existing_path(&scratch.write("notes.txt", b"hello")).unwrap(),
+        StructuralIntegrity::UnsupportedFormat
+    );
+}
+
+#[test]
+fn a_missing_file_is_reported_not_intact() {
+    let scratch = Scratch::new("probe-missing");
+    let missing = scratch.0.join("gone.zip");
+    assert!(probe_existing_path(&missing).is_err());
 }
 
 #[test]

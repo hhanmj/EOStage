@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
+import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
 import {
   canSceneShowMapPreview,
@@ -41,7 +42,10 @@ import type { WaybackSyncedResultsPayload, WaybackTimelineContext } from "./Wayb
 import { MapTimelineBar } from "./MapTimelineBar";
 import { buildIdentityIndex } from "@/shell/api/mapLinkLogic";
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
-import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
+import {
+  GacosBatchPreviewPanel,
+  type GacosSentinel1ImportInfo,
+} from "./GacosBatchPreviewPanel";
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
@@ -59,6 +63,7 @@ import type {
   SearchProgress,
   RowTaskState,
   RowAction,
+  AccountId,
   TypedError,
   ApplicationTask,
 } from "@/shell/api/types";
@@ -233,6 +238,8 @@ export interface ManualWorkbenchProps {
   onDemSourceChange?: (source: string) => void;
   autoConvertEllipsoid?: boolean;
   onToggleAutoConvertEllipsoid?: () => void;
+  exportSarscape?: boolean;
+  onToggleExportSarscape?: () => void;
   orbitSourceType?: "current" | "local";
   onOrbitSourceTypeChange?: (type: "current" | "local") => void;
   localSlcPath?: string;
@@ -315,7 +322,7 @@ export interface ManualWorkbenchProps {
   inlineLoginError?: TypedError | null;
   onCloseInlineLogin?: () => void;
   onSuccessInlineLogin?: () => Promise<void>;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (accountId?: AccountId) => void;
   onOpenCatalog?: (opts?: { geeOnly?: boolean }) => void;
   companionState?: CompanionState;
   onCompanionStateChange?: (next: CompanionState) => void;
@@ -335,6 +342,9 @@ export interface ManualWorkbenchProps {
   onSelectAllGacosBatches?: (totalBatches: number) => void;
   onRetryGacosBatch?: (batchIndex: number, dates: readonly string[]) => void;
   gacosSubmitting?: boolean;
+  gacosSentinel1ImportInfo?: GacosSentinel1ImportInfo | null;
+  onImportGacosFromSentinel1?: () => void;
+  onJumpToGacos?: () => void;
   forceExpandSearchSignal?: number;
   onRequireRuntimeComponents?: (
     missing: RequiredRuntimeComponentId[],
@@ -409,6 +419,8 @@ export function ManualWorkbench({
   onDemSourceChange,
   autoConvertEllipsoid,
   onToggleAutoConvertEllipsoid,
+  exportSarscape,
+  onToggleExportSarscape,
   orbitSourceType,
   onOrbitSourceTypeChange,
   localSlcPath,
@@ -502,6 +514,9 @@ export function ManualWorkbench({
   onSelectAllGacosBatches,
   onRetryGacosBatch,
   gacosSubmitting = false,
+  gacosSentinel1ImportInfo = null,
+  onImportGacosFromSentinel1,
+  onJumpToGacos,
   forceExpandSearchSignal = 0,
   onRequireRuntimeComponents,
   syncedAgentLayers = [],
@@ -1431,7 +1446,7 @@ export function ManualWorkbench({
                   className="inline-flex h-7 items-center gap-1 rounded-full border border-sp-line bg-sp-surface/95 px-2.5 text-xs font-medium text-sp-text shadow-overlay"
                 >
                   <span className="h-2 w-2 rounded-full bg-sp-accent-fill shrink-0" />
-                  <span>{`工作台检索 · ${scenes.length} 景`}</span>
+                  <span>{t("mapWorkbench.map.workbenchSearchSourceChip", { count: scenes.length })}</span>
                 </span>
               )}
               {syncedAgentLayers.map((layer) => (
@@ -1442,13 +1457,13 @@ export function ManualWorkbench({
                 >
                   <span className="h-2 w-2 rounded-full bg-[#8b5cf6] shrink-0" />
                   <span className="max-w-[11rem] truncate font-medium" title={`${layer.sessionTitle} · ${layer.sourceLabel}`}>
-                    {`来自对话「${layer.sessionTitle}」· ${layer.scenes.length} 景`}
+                    {t("mapWorkbench.map.syncedAgentLayerChip", { title: layer.sessionTitle, count: layer.scenes.length })}
                   </span>
                   <button
                     type="button"
                     data-testid={`btn-toggle-synced-layer-${layer.id}`}
-                    aria-label={layer.visible ? "隐藏该对话图层" : "显示该对话图层"}
-                    title={layer.visible ? "隐藏该对话图层" : "显示该对话图层"}
+                    aria-label={layer.visible ? t("mapWorkbench.map.hideSyncedLayer") : t("mapWorkbench.map.showSyncedLayer")}
+                    title={layer.visible ? t("mapWorkbench.map.hideSyncedLayer") : t("mapWorkbench.map.showSyncedLayer")}
                     onClick={() => onToggleSyncedAgentLayer?.(layer.id)}
                     className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                   >
@@ -1457,8 +1472,8 @@ export function ManualWorkbench({
                   <button
                     type="button"
                     data-testid={`btn-remove-synced-layer-${layer.id}`}
-                    aria-label="移出该对话图层"
-                    title="移出该对话图层"
+                    aria-label={t("mapWorkbench.map.removeSyncedLayer")}
+                    title={t("mapWorkbench.map.removeSyncedLayer")}
                     onClick={() => onRemoveSyncedAgentLayer?.(layer.id)}
                     className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
                   >
@@ -1587,6 +1602,8 @@ export function ManualWorkbench({
         onDemSourceChange={onDemSourceChange}
         autoConvertEllipsoid={autoConvertEllipsoid}
         onToggleAutoConvertEllipsoid={onToggleAutoConvertEllipsoid}
+        exportSarscape={exportSarscape}
+        onToggleExportSarscape={onToggleExportSarscape}
         orbitSourceType={orbitSourceType}
         onOrbitSourceTypeChange={onOrbitSourceTypeChange}
         tiandituToken={tiandituToken}
@@ -1605,6 +1622,8 @@ export function ManualWorkbench({
         onWaybackTimelineChange={setWaybackTimelineCtx}
         waybackPreviewActive={waybackPreviewActive}
         onWaybackPreviewActiveChange={onWaybackPreviewActiveChange}
+        gacosSentinel1ImportInfo={gacosSentinel1ImportInfo}
+        onImportGacosFromSentinel1={onImportGacosFromSentinel1}
       />
 
       {/* 2. 地图列（中）：依托 resolveManualColumnLayout 保持常驻停靠至 920px 最小窗口，杜绝窄屏白屏 */}
@@ -1699,9 +1718,13 @@ export function ManualWorkbench({
         )}
         style={{ width: columnLayout.widths.results }}
       >
-        {/* 顶部统计与操作条 (.sumbar — EOStage 42px 紧凑工具栏，窄屏允许温和换行不裁切核心操作) */}
-        <div className="min-h-[42px] py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 xl:px-3.5 border-b border-sp-line bg-[#fafafa] dark:bg-[#141416] min-w-0">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+        {/* 顶部统计与操作条 (.sumbar — 固定两行稳定高度，避免勾选首景时 1 行跳 2 行的垂直 CLS) */}
+        <div
+          data-testid="workbench-sumbar"
+          className="shrink-0 flex flex-col gap-1.5 px-2.5 xl:px-3.5 py-2 border-b border-sp-line bg-sp-surface min-w-0"
+        >
+          <div className="flex items-center justify-between gap-2 min-h-[28px] min-w-0">
+          <div className="flex items-center gap-x-2 min-w-0 overflow-hidden">
             {activeResourceId === "atmospheric.gacos.ztd.v1" ? (
               <span className="text-[13px] font-semibold text-sp-text tracking-tight whitespace-nowrap shrink-0">
                 {L.gacos.batchPreviewHeading}
@@ -1731,8 +1754,19 @@ export function ManualWorkbench({
             <span className="text-xs text-sp-text-secondary tabular-nums whitespace-nowrap shrink-0">
               {summary.summaryText}
             </span>
-            {(checkedSceneIds.size > 0 || allMatchingSelected) && onClearChecked && (
-              <button type="button" onClick={onClearChecked} className="text-xs text-sp-text-secondary hover:text-sp-text underline whitespace-nowrap shrink-0 cursor-pointer">
+            {onClearChecked && (
+              <button
+                type="button"
+                onClick={onClearChecked}
+                disabled={!(checkedSceneIds.size > 0 || allMatchingSelected)}
+                aria-hidden={!(checkedSceneIds.size > 0 || allMatchingSelected) || undefined}
+                tabIndex={checkedSceneIds.size > 0 || allMatchingSelected ? 0 : -1}
+                className={cn(
+                  "text-xs text-sp-text-secondary hover:text-sp-text underline whitespace-nowrap shrink-0 cursor-pointer transition-opacity duration-fast",
+                  !(checkedSceneIds.size > 0 || allMatchingSelected) &&
+                    "opacity-0 pointer-events-none select-none",
+                )}
+              >
                 {t("mapWorkbench.results.clearChecked")}
               </button>
             )}
@@ -1777,12 +1811,22 @@ export function ManualWorkbench({
                 }}
                 aria-label={t("mapWorkbench.map.title")}
                 title={t("mapWorkbench.map.title")}
-                className="h-8 px-2.5 rounded-sp-sm bg-sp-surface text-sp-text text-xs font-semibold border border-sp-line hover:bg-sp-hover shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                className="h-7 px-2.5 rounded-sp-sm bg-sp-surface text-sp-text text-xs font-semibold border border-sp-line hover:bg-sp-hover shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <MapIcon className="w-3.5 h-3.5 text-sp-text-secondary shrink-0" />
                 <span>{t("mapWorkbench.map.title")}</span>
               </button>
             )}
+          </div>
+          </div>
+
+          {( (isNisarSource && onOpenNisarSubsetWorkspace) ||
+            ((activeSourceFamily === "optical" || scientificMode === "optical") &&
+              canBatchOpticalAoiClip &&
+              onOpenBatchOpticalAoiClip) ||
+            onSendToAgent ||
+            activeResourceId !== "atmospheric.gacos.ztd.v1" ) && (
+          <div className="flex flex-wrap items-center justify-end gap-1.5 min-h-[32px]">
             {isNisarSource && onOpenNisarSubsetWorkspace && (
               <button
                 type="button"
@@ -1844,11 +1888,28 @@ export function ManualWorkbench({
                 className="h-8 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <MessageSquarePlus className="w-3.5 h-3.5 text-sp-accent shrink-0" />
-                <span className="tabular-nums">
-                  {summary.count > 0
-                    ? t("mapWorkbench.results.askAgentWithSelected", { selected: summary.count })
-                    : t("mapWorkbench.results.askAgent")}
-                </span>
+                {summary.count > 0 ? (
+                  <span className="inline-flex items-center gap-0.5 tabular-nums">
+                    {(() => {
+                      const countToken = "__SP_COUNT__";
+                      const tpl = t("mapWorkbench.results.askAgentWithSelected", {
+                        selected: countToken as unknown as number,
+                      });
+                      const parts = tpl.split(countToken);
+                      return (
+                        <>
+                          {parts[0]}
+                          <span className="inline-block min-w-[2ch] text-center tabular-nums">
+                            {summary.count}
+                          </span>
+                          {parts[1] ?? ""}
+                        </>
+                      );
+                    })()}
+                  </span>
+                ) : (
+                  <span>{t("mapWorkbench.results.askAgent")}</span>
+                )}
               </button>
             )}
             {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
@@ -1867,23 +1928,26 @@ export function ManualWorkbench({
                       ? t("mapWorkbench.results.addCheckedTitle")
                       : t("mapWorkbench.results.selectScenesTitle"))
               }
-              className="eo-tactile-primary h-8 justify-center px-2.5 xl:min-w-[116px] xl:px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-opacity cursor-pointer shrink-0 whitespace-nowrap"
+              className="eo-tactile-primary h-8 min-w-[116px] justify-center px-2.5 xl:px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-opacity cursor-pointer shrink-0 whitespace-nowrap"
             >
               {showBatchCreatingSpinner ? (
                 <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-sp-accent-ink" />
               ) : (
                 <Download className="w-3.5 h-3.5 shrink-0" />
               )}
-              <span>
-                {batchCreating
-                  ? t("mapWorkbench.results.confirmingAccount")
-                  : isNisarSource
-                  ? L.sar.completeDownloadBtn
-                  : t("mapWorkbench.results.addToQueue")}
-              </span>
+              <StableButtonLabel
+                active={Boolean(batchCreating)}
+                activeLabel={t("mapWorkbench.results.confirmingAccount")}
+                idleLabel={
+                  isNisarSource
+                    ? L.sar.completeDownloadBtn
+                    : t("mapWorkbench.results.addToQueue")
+                }
+              />
             </button>
             )}
           </div>
+          )}
         </div>
 
         {counts.overCeiling && (
@@ -1956,7 +2020,7 @@ export function ManualWorkbench({
         {/* 排序表头 (.sorthead) */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" &&
           !((scientificMode === "dem" || activeSourceFamily === "dem") && scenes.length === 0) && (
-        <div className="min-h-9 py-1 shrink-0 flex flex-wrap items-center gap-1.5 px-3 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary">
+        <div className="min-h-9 py-1 shrink-0 flex flex-wrap items-center gap-1 px-2.5 xl:px-3 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary">
           {/* 三态全选复选框 */}
           <button
             type="button"
@@ -2078,7 +2142,12 @@ export function ManualWorkbench({
                     )}
                   >
                     <Layers className="w-3 h-3 shrink-0" />
-                    <span>{t("mapWorkbench.results.groupByFrame")}</span>
+                    <span
+                      className="eo-bold-reserve"
+                      data-label={t("mapWorkbench.results.groupByFrame")}
+                    >
+                      <span>{t("mapWorkbench.results.groupByFrame")}</span>
+                    </span>
                   </button>
                 )}
                 {showToggleAllStacks && quickFilters.length === 0 && (
@@ -2111,13 +2180,17 @@ export function ManualWorkbench({
                           : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface"
                       )}
                     >
-                      <span>{item.label}</span>
-                      {isActive && (
+                      <span className="eo-bold-reserve" data-label={item.label}>
+                        <span>{item.label}</span>
+                      </span>
+                      {isActive ? (
                         effectiveSort.dir === "desc" ? (
-                          <ArrowDown className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.descending")} />
+                          <ArrowDown className="w-3.5 h-3.5 shrink-0 text-sp-text" aria-label={t("mapWorkbench.results.descending")} />
                         ) : (
-                          <ArrowUp className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.ascending")} />
+                          <ArrowUp className="w-3.5 h-3.5 shrink-0 text-sp-text" aria-label={t("mapWorkbench.results.ascending")} />
                         )
+                      ) : (
+                        <ArrowDown className="w-3.5 h-3.5 shrink-0 opacity-0" aria-hidden="true" />
                       )}
                     </button>
                   );
@@ -2158,7 +2231,12 @@ export function ManualWorkbench({
                   : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
               )}
             >
-              <span>{t("mapWorkbench.results.quickFilterAll")}</span>
+              <span
+                className="eo-bold-reserve"
+                data-label={t("mapWorkbench.results.quickFilterAll")}
+              >
+                <span>{t("mapWorkbench.results.quickFilterAll")}</span>
+              </span>
               <span className="font-mono text-xs tabular-nums text-sp-text-muted">{scenes.length}</span>
             </button>
             {quickFilters.map((f) => {
@@ -2177,7 +2255,9 @@ export function ManualWorkbench({
                       : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
                   )}
                 >
-                  <span>{f.label}</span>
+                  <span className="eo-bold-reserve" data-label={f.label}>
+                    <span>{f.label}</span>
+                  </span>
                   <span className="font-mono text-xs tabular-nums text-sp-text-muted">{f.count}</span>
                 </button>
               );
@@ -2364,6 +2444,8 @@ export function ManualWorkbench({
             onSelectAllBatches={onSelectAllGacosBatches}
             onRetryBatch={onRetryGacosBatch}
             submitting={gacosSubmitting}
+            sentinel1ImportInfo={gacosSentinel1ImportInfo}
+            onImportFromSentinel1={onImportGacosFromSentinel1}
           />
         ) : sourceViewLoading ? (
           <div role="status" aria-busy="true" aria-label={t("mapWorkbench.desktop.sourceViewLoading")} className="flex-1 overflow-y-auto p-2">
@@ -2489,7 +2571,7 @@ export function ManualWorkbench({
             );
           })()
         ) : (
-          <div ref={resultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto pb-20">
+          <div ref={resultsScrollRef} data-testid="results-scroll-container" className="flex-1 min-h-0 overflow-y-auto sp-scroll-gutter pb-20">
             <div className="flex flex-col">
               {groupedSarStacks ? (
                 groupedSarStacks.map((stack) => {
@@ -2799,6 +2881,7 @@ export function ManualWorkbench({
                       }
                     : undefined
                 }
+                onJumpToGacos={onJumpToGacos}
                 standaloneBusy={standaloneCompanionBusy}
               />
             </div>
@@ -2835,6 +2918,9 @@ export function ManualWorkbench({
       {inlineLoginError && onCloseInlineLogin && onSuccessInlineLogin && onOpenSettings && (
         <InplaceLoginCard
           error={inlineLoginError}
+          fromCompanionDownload={Boolean(
+            (inlineLoginError as TypedError & { companion_setup?: boolean }).companion_setup
+          )}
           onClose={onCloseInlineLogin}
           onSuccess={onSuccessInlineLogin}
           onOpenSettings={onOpenSettings}

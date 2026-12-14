@@ -129,7 +129,7 @@ export function ImageLightboxModal({
       <div
         onClick={(e) => e.stopPropagation()}
         onWheel={handleWheel}
-        className="relative flex max-h-[90vh] max-w-[92vw] flex-col items-center justify-center gap-3 rounded-sp-card border border-sp-line bg-sp-surface/95 p-3 shadow-2xl backdrop-blur-md"
+        className="relative flex h-[min(84vh,760px)] w-[min(88vw,1080px)] flex-col items-center justify-between gap-3 rounded-sp-card border border-sp-line bg-sp-surface/95 p-3 shadow-2xl backdrop-blur-md"
       >
         {/* 顶部工具栏 */}
         <div className="flex w-full min-w-[280px] items-center justify-between gap-3 border-b border-sp-divider pb-2">
@@ -206,7 +206,7 @@ export function ImageLightboxModal({
         </div>
 
         {/* 主画布区 */}
-        <div className="relative flex max-h-[72vh] max-w-[88vw] min-w-[280px] min-h-[180px] items-center justify-center overflow-auto rounded-sp-sm bg-black/20 p-2">
+        <div className="relative flex w-full flex-1 min-h-0 items-center justify-center overflow-auto rounded-sp-sm bg-black/20 p-2">
           {safeCount > 1 && (
             <button
               type="button"
@@ -227,7 +227,7 @@ export function ImageLightboxModal({
               transformOrigin: "center center",
             }}
             className={cn(
-              "max-h-[68vh] max-w-[82vw] object-contain transition-transform duration-150 select-none"
+              "max-h-full max-w-full object-contain transition-transform duration-150 select-none"
             )}
           />
           {safeCount > 1 && (

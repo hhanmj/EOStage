@@ -67,6 +67,46 @@ export const AGENT_TOOL_CATALOG: Record<string, AgentToolCatalogItem> = {
       return t("agent.tools.localRasterInspect");
     },
   },
+  scan_local_directory: {
+    tool_id: "scan_local_directory",
+    get name_zh() {
+      return t("agent.tools.scanLocalDirectory");
+    },
+    tier: 0,
+    get description_zh() {
+      return t("agent.tools.scanLocalDirectory");
+    },
+  },
+  export_local_table: {
+    tool_id: "export_local_table",
+    get name_zh() {
+      return t("agent.tools.exportLocalTable");
+    },
+    tier: 0,
+    get description_zh() {
+      return t("agent.tools.exportLocalTable");
+    },
+  },
+  write_local_document: {
+    tool_id: "write_local_document",
+    get name_zh() {
+      return t("agent.tools.writeLocalDocument");
+    },
+    tier: 0,
+    get description_zh() {
+      return t("agent.tools.writeLocalDocument");
+    },
+  },
+  export_spatial_vector: {
+    tool_id: "export_spatial_vector",
+    get name_zh() {
+      return t("agent.tools.exportSpatialVector");
+    },
+    tier: 0,
+    get description_zh() {
+      return t("agent.tools.exportSpatialVector");
+    },
+  },
   coordinate_convert: {
     tool_id: "coordinate_convert",
     get name_zh() {

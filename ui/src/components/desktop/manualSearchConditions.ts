@@ -164,8 +164,15 @@ export function buildManualConditionTags(
         tags.push(tag("relativeOrbit", "Path", valueText(value), "orbit"));
       } else if (key === profile.path?.key) {
         tags.push(tag("path", "Path", valueText(value), "orbit"));
+      } else if (key === "track_range" && value && typeof value === "object") {
+        const range = value as { start?: unknown; end?: unknown };
+        const tagId = profile.relativeOrbit ? "relativeOrbit" : "path";
+        tags.push(tag(tagId, "Path", `${range.start ?? ""}–${range.end ?? ""}`, "orbit"));
       } else if (key === profile.frame?.key) {
         tags.push(tag("frame", "Frame", valueText(value), "orbit"));
+      } else if (key === "frame_range" && value && typeof value === "object") {
+        const range = value as { start?: unknown; end?: unknown };
+        tags.push(tag("frame", "Frame", `${range.start ?? ""}–${range.end ?? ""}`, "orbit"));
       }
     }
     return tags;

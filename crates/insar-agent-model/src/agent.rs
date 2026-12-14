@@ -234,6 +234,14 @@ pub trait Dispatcher: Sync {
         false
     }
 
+    /// Whether this tool is a pure read-only tool whose same-run result the
+    /// dispatcher can serve from `read_call_cache` (aligned with the host's
+    /// `is_cacheable_read_tool`). A first consecutive repeat of such a tool is
+    /// answered from the cache with guidance instead of ending the turn.
+    fn is_cacheable_read_tool(&self, _tool_id: &str) -> bool {
+        false
+    }
+
     /// Drains synthetic `[host-vision]` multimodal messages queued during the
     /// just-completed assistant step. Called strictly after all tool calls in
     /// the step finish so parallel `tool_result` / `functionResponse` entries
@@ -1138,6 +1146,32 @@ fn deduplicate_tool_call_ids(calls: &mut [ToolCall], existing_messages: &[Messag
     }
 }
 
+/// Guidance appended to the cached result of the first consecutive repeat of a
+/// cacheable read-only tool: the dispatcher serves it from `read_call_cache`,
+/// and the model is told to advance on the existing result instead of ending
+/// the turn or re-calling. Failed results and bare arrays (e.g. `source_list`)
+/// are wrapped so the guidance always reaches the model and the UI summary.
+fn append_read_repeat_guidance(result: &mut Value) {
+    if result.get("error").is_some() || result.get("ok") == Some(&Value::Bool(false)) {
+        return;
+    }
+    let guidance =
+        serde_json::json!("该只读查询本轮已返回，请直接基于现有结果推进下一步，勿再次重复调用");
+    match result {
+        Value::Object(obj) => {
+            obj.insert("guidance_zh".into(), guidance);
+        }
+        Value::Array(arr) => {
+            *result = serde_json::json!({
+                "sources": arr,
+                "cached_same_run": true,
+                "guidance_zh": guidance,
+            });
+        }
+        _ => {}
+    }
+}
+
 pub struct AgentLoop {
     pub max_steps: usize,
 }
@@ -1156,7 +1190,7 @@ impl AgentLoop {
             // Unknown outcome: W3a must query Store and reconcile before resuming.
             return Err(ModelError::new(ErrorKind::Capability, None));
         }
-        let mut previous: Option<Vec<(String, Value)>> = None;
+        let mut previous: Option<(Vec<(String, Value)>, usize)> = None;
         let mut phantom_nudges = 0usize;
         while checkpoint.steps < self.max_steps {
             if cancel.is_cancelled() {
@@ -1275,13 +1309,29 @@ impl AgentLoop {
                 && normalized_calls
                     .iter()
                     .all(|call| call.name == "search_progress");
-            if !is_async_progress_poll && previous.as_ref() == Some(&signature) {
+            // Consecutive repeats of the same signature: 1 is the first
+            // occurrence, 2 the first repeat, 3 the second repeat and so on.
+            // (A nudge step already reset `previous` to None, breaking the chain.)
+            let consecutive_repeats = match previous.as_ref() {
+                Some((signature_seen, repeats)) if signature_seen == &signature => repeats + 1,
+                _ => 1,
+            };
+            // A cacheable pure read tool may repeat once: the dispatcher
+            // answers from `read_call_cache` with guidance instead of ending
+            // the turn. Anything else (write / side-effect tools, propose_plan,
+            // or a second consecutive repeat) keeps the hard stop.
+            let first_read_repeat_allowed = !is_async_progress_poll
+                && consecutive_repeats == 2
+                && normalized_calls
+                    .iter()
+                    .all(|call| dispatcher.is_cacheable_read_tool(&call.name));
+            if !is_async_progress_poll && consecutive_repeats > 1 && !first_read_repeat_allowed {
                 return Err(with_checkpoint(
                     ModelError::new(ErrorKind::RepeatedCall, None),
                     checkpoint,
                 ));
             }
-            previous = Some(signature);
+            previous = Some((signature, consecutive_repeats));
             let clean_assistant_text = without_think(&completion.text);
             checkpoint.messages.push(Message {
                 role: "assistant_tool_calls".into(),
@@ -1303,13 +1353,16 @@ impl AgentLoop {
                     ));
                 }
                 checkpoint.pending_call = Some(call.clone());
-                let result = dispatcher
+                let mut result = dispatcher
                     .execute(call, cancel)
                     .await
                     .map_err(|mut error| {
                         error.checkpoint = Some(Box::new(checkpoint.clone()));
                         error
                     })?;
+                if first_read_repeat_allowed {
+                    append_read_repeat_guidance(&mut result);
+                }
                 checkpoint.pending_call = None;
                 checkpoint.messages.push(Message {
                     role: "tool".into(),

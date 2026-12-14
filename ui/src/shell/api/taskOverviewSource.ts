@@ -58,7 +58,7 @@ export function computeTaskOverviewSignature(
   const detailSig = tasks
     .map(
       (t) =>
-        `${t.task_id}:${t.done_bytes}:${t.total_bytes ?? ""}:${t.updated_at ?? ""}:${t.bytes_per_second ?? ""}:${t.speed_formatted ?? ""}:${t.completed_items_count ?? ""}:${t.failed_items_count ?? ""}:${JSON.stringify(t.pause_reason ?? null)}:${JSON.stringify(t.failure ?? null)}:${typeof t.error === "string" ? t.error : t.error?.code ?? ""}`
+        `${t.task_id}:${t.done_bytes}:${t.total_bytes ?? ""}:${t.network_bytes_received ?? ""}:${t.updated_at ?? ""}:${t.bytes_per_second ?? ""}:${t.speed_formatted ?? ""}:${t.completed_items_count ?? ""}:${t.failed_items_count ?? ""}:${JSON.stringify(t.pause_reason ?? null)}:${JSON.stringify(t.failure ?? null)}:${typeof t.error === "string" ? t.error : t.error?.code ?? ""}`
     )
     .sort()
     .join("|");

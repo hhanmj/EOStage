@@ -198,7 +198,7 @@ impl Default for SessionState {
 }
 
 pub struct UsgsM2mSession {
-    network_policy: ProviderNetworkPolicy,
+    network_policy: std::sync::RwLock<ProviderNetworkPolicy>,
     endpoint: Arc<dyn UsgsM2mSessionEndpoint>,
     state: Mutex<SessionState>,
     changed: Condvar,
@@ -231,7 +231,7 @@ impl UsgsM2mSession {
             return Err(session_error(UsgsM2mErrorCode::ConfigInvalid));
         }
         Ok(Self {
-            network_policy,
+            network_policy: std::sync::RwLock::new(network_policy),
             endpoint,
             state: Mutex::new(SessionState::default()),
             changed: Condvar::new(),
@@ -276,8 +276,23 @@ impl UsgsM2mSession {
         Ok(session)
     }
 
-    pub const fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+    pub fn network_policy(&self) -> ProviderNetworkPolicy {
+        *self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn refresh_network_policy(
+        &self,
+        policy: ProviderNetworkPolicy,
+    ) -> Result<(), UsgsM2mError> {
+        self.endpoint.refresh_network_policy(policy)?;
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        Ok(())
     }
 
     pub fn status(&self) -> Result<UsgsM2mSessionStatus, UsgsM2mError> {
@@ -911,6 +926,16 @@ fn write_login_diagnostic(error: &UsgsM2mError) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refreshing_network_policy_rebuilds_the_native_endpoint_client() {
+        let session =
+            UsgsM2mSession::new(ProviderNetworkPolicy::direct(), Duration::from_secs(1)).unwrap();
+        let manual =
+            ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap());
+        session.refresh_network_policy(manual).unwrap();
+        assert_eq!(session.network_policy(), manual);
+    }
+
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::thread;

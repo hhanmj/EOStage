@@ -3,6 +3,7 @@
  * 任务状态只取自工作台已轮询的任务列表；列表里找不到的任务视为已清理，不猜测状态。
  */
 import { t } from "../../i18n/index.ts";
+import { isGacosSubmissionConfirmed } from "./taskLogic.ts";
 import type { AgentRunStatus, AgentWorkItem } from "../../lib/generated/v3-contracts.ts";
 import type { ApplicationTask } from "./types.ts";
 
@@ -105,8 +106,14 @@ export function workTitle(item: AgentWorkItem): string {
   return text ? text : t("shared.agentWork.unrecordedRequest");
 }
 
-export function taskStatusLabel(task: ApplicationTask | null): string {
+export function taskStatusLabel(
+  task: ApplicationTask | null,
+  gacosStatus?: { application_completed: boolean } | null,
+): string {
   if (!task) return t("shared.agentWork.taskCleaned");
+  if (isGacosSubmissionConfirmed(task, gacosStatus)) {
+    return t("shell.titlebar.taskStatus.gacosSubmitted");
+  }
   switch (task.status) {
     case "queued": return t("shared.agentWork.taskStatuses.queued");
     case "running": return t("shared.agentWork.taskStatuses.running");
@@ -120,9 +127,14 @@ export function taskStatusLabel(task: ApplicationTask | null): string {
 }
 
 /** 只有后端给出有意义的总量时才是确定进度；已完成为 100。 */
-export function taskProgressPercent(task: ApplicationTask | null): number | null {
+export function taskProgressPercent(
+  task: ApplicationTask | null,
+  gacosStatus?: { application_completed: boolean } | null,
+): number | null {
   if (!task) return null;
-  if (task.status === "completed") return 100;
+  if (task.status === "completed" || isGacosSubmissionConfirmed(task, gacosStatus)) {
+    return 100;
+  }
   const total = task.total_bytes;
   if (typeof total !== "number" || total <= 0) return null;
   return Math.min(100, Math.max(0, Math.round((task.done_bytes / total) * 100)));

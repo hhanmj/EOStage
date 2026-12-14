@@ -1131,7 +1131,7 @@
     "defaultStatus": "available",
     "supportsOnlineCropping": true,
     "description": "日本宇宙航空研究开发机构 (JAXA) 发布的全球 25 米分辨率 L 波段（ALOS PALSAR 与 ALOS-2 PALSAR-2）年度地形辐射校正正射拼图，包含 HH、HV 双极化后向散射与局部入射角图层，免账号直连检索与按 AOI 下载。",
-    "satellites": "ALOS PALSAR · ALOS-2 PALSAR-2",
+    "satellites": "ALOS PALSAR",
     "timeRange": "2007 至今（逐年拼图）",
     "accountRequirement": "free",
     "accountText": "MPC 免账号",

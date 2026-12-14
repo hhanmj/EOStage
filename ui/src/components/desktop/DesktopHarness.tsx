@@ -86,6 +86,7 @@ export function DesktopHarness({
     | "confirm-approved"
     | "confirm-expired"
     | "conclusion"
+    | "exported-files"
     | "reasoning-refused"
     | "model-truncated"
     | "no-channel"
@@ -236,7 +237,7 @@ export function DesktopHarness({
 
   const sampleAvailableUpdate = useMemo<AppUpdateCheckResultView>(
     () => ({
-      current_version: "0.1.0-beta.1",
+      current_version: "0.1.1-beta.1",
       latest_version: "0.2.0-beta.1",
       has_update: skippedDemoVersion !== "0.2.0-beta.1",
       release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0-beta.1",
@@ -292,7 +293,7 @@ export function DesktopHarness({
       >
         <DesktopTitlebar
           activeRoute="workbench"
-          contextSubtitle="更新样式与交互预览（v0.1.0-beta.1 -> v0.2.0-beta.1）"
+          contextSubtitle="更新样式与交互预览（v0.1.1-beta.1 -> v0.2.0-beta.1）"
           availableUpdate={sampleAvailableUpdate}
           updateInstallBusy={updateFlowMode === "downloading"}
           updateInstallStatus={sampleUpdateStatusMessage}

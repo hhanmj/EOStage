@@ -27,6 +27,10 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use crate::{StoreError, TaskStore};
 
+// Search-state isolation: `isolated` progress rows are Agent session searches;
+// restart recovery keeps them out of Manual Map Workbench's per-source view
+// indexing (see `interrupt_loading_search_batches`).
+
 pub(crate) const SCHEMA_V41_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS search_batch_progress (
     batch_id TEXT PRIMARY KEY NOT NULL
@@ -41,6 +45,18 @@ CREATE TABLE IF NOT EXISTS search_batch_progress (
 
 CREATE UNIQUE INDEX IF NOT EXISTS search_batch_progress_loading_request_idx
     ON search_batch_progress(request_id) WHERE state = 'loading';
+"#;
+
+/// Search-state isolation (Agent searches): a progressively published
+/// loading row records whether its search belongs to the Agent session
+/// workspace (`isolated = 1`, never eligible for Manual Map Workbench's
+/// per-source view indexing) or to Manual Workbench (`isolated = 0`).
+/// Restart recovery reads it, so an interrupted Agent batch never becomes
+/// `view_eligible = 1` and can never advance Manual Workbench's
+/// `source_views` pointer.
+pub(crate) const SCHEMA_V44_SQL: &str = r#"
+ALTER TABLE search_batch_progress ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0
+    CHECK(isolated IN (0, 1));
 "#;
 
 /// The staged rows a request must hold before it is progressively
@@ -391,6 +407,10 @@ impl TaskStore {
         &mut self,
         request_id: &str,
         remote_total: Option<u64>,
+        // `true` for Agent session-isolated searches: their loading batch
+        // is never eligible for Manual Map Workbench's per-source view
+        // indexing, including after restart recovery.
+        isolated: bool,
     ) -> Result<String, StoreError> {
         let transaction = self
             .connection
@@ -417,9 +437,9 @@ impl TaskStore {
             .map(|value| to_sql_count(value, "remote total"))
             .transpose()?;
         transaction.execute(
-            "INSERT INTO search_batch_progress(batch_id, request_id, state, remote_total, updated_at) \
-             VALUES (?1, ?2, 'loading', ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            params![batch_id, request_id, remote_total],
+            "INSERT INTO search_batch_progress(batch_id, request_id, state, remote_total, updated_at, isolated) \
+             VALUES (?1, ?2, 'loading', ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4)",
+            params![batch_id, request_id, remote_total, isolated as i64],
         )?;
         transaction.commit()?;
         Ok(batch_id)
@@ -459,6 +479,9 @@ impl TaskStore {
         request_id: &str,
         search_stats: FrozenSearchStats,
         state: SearchBatchProgressState,
+        // `true` for Manual Workbench early-finalized searches (workbench
+        // slot + view eligible); `false` for Agent ones (session-isolated).
+        activate_workbench: bool,
     ) -> Result<bool, StoreError> {
         if !matches!(
             state,
@@ -484,7 +507,7 @@ impl TaskStore {
             &self.seal_read_batch_cursor,
             request_id,
             Some(search_stats),
-            true,
+            activate_workbench,
             None,
             state,
         )?;
@@ -501,18 +524,25 @@ impl TaskStore {
     /// interrupted without a batch, so it fails closed as not found. Returns
     /// the number of batches reconciled.
     pub fn interrupt_loading_search_batches(&mut self) -> Result<usize, StoreError> {
-        let loading: Vec<(String, String, Option<i64>)> = {
+        let loading: Vec<(String, String, Option<i64>, bool)> = {
             let mut statement = self.connection.prepare(
-                "SELECT batch_id, request_id, remote_total FROM search_batch_progress \
+                "SELECT batch_id, request_id, remote_total, isolated FROM search_batch_progress \
                  WHERE state = 'loading' ORDER BY batch_id",
             )?;
             let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, i64>(3)? != 0,
+                    ))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
         let mut reconciled = 0_usize;
-        for (batch_id, request_id, remote_total) in loading {
+        for (batch_id, request_id, remote_total, isolated) in loading {
             let remote_total = remote_total
                 .map(|value| from_sql_count(value, "remote total"))
                 .transpose()?;
@@ -526,12 +556,19 @@ impl TaskStore {
                     return Ok(false);
                 }
                 let arrived = staged_count(&transaction, &request_id)?;
-                crate::repository::seal_staging_streaming_in_transaction(
+                // Search-state isolation: a progressively published Agent
+                // batch is sealed as interrupted for its own session
+                // workspace, but stays `view_eligible = 0` so Manual Map
+                // Workbench's `source_views` pointer never moves to it.
+                // Manual batches keep the interrupted-recovery rule that
+                // marks them view-eligible like any frozen user search.
+                crate::repository::seal_staging_streaming_in_transaction_with_eligibility(
                     &transaction,
                     &self.seal_read_batch_cursor,
                     &request_id,
                     Some(partial_search_stats(arrived, remote_total, "TYPED_CATALOG")),
                     false,
+                    !isolated,
                     None,
                     SearchBatchProgressState::Interrupted,
                 )?;

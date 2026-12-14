@@ -263,6 +263,12 @@ pub enum BhoonidhiRefreshOutcome {
 /// requests.
 pub trait BhoonidhiTokenEndpoint: Send + Sync {
     fn network_policy(&self) -> ProviderNetworkPolicy;
+    fn refresh_network_policy(
+        &self,
+        _policy: ProviderNetworkPolicy,
+    ) -> Result<(), BhoonidhiAuthError> {
+        Ok(())
+    }
     fn password_grant(
         &self,
         material: &BhoonidhiLoginMaterial,
@@ -276,10 +282,10 @@ pub trait BhoonidhiTokenEndpoint: Send + Sync {
 }
 
 pub struct ReqwestBhoonidhiTokenEndpoint {
-    client: Client,
+    client: std::sync::RwLock<Client>,
     token_endpoint: Url,
     logout_endpoint: Url,
-    network_policy: ProviderNetworkPolicy,
+    network_policy: std::sync::RwLock<ProviderNetworkPolicy>,
 }
 
 impl ReqwestBhoonidhiTokenEndpoint {
@@ -306,15 +312,18 @@ impl ReqwestBhoonidhiTokenEndpoint {
         .map_err(|_| BhoonidhiAuthError::Configuration)?;
 
         Ok(Self {
-            client,
+            client: std::sync::RwLock::new(client),
             token_endpoint,
             logout_endpoint,
-            network_policy,
+            network_policy: std::sync::RwLock::new(network_policy),
         })
     }
 
-    pub const fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+    pub fn network_policy(&self) -> ProviderNetworkPolicy {
+        *self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn exchange(
@@ -329,6 +338,8 @@ impl ReqwestBhoonidhiTokenEndpoint {
             }
             let send_result = self
                 .client
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
                 .post(self.token_endpoint.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.as_slice().to_vec())
@@ -356,7 +367,21 @@ impl ReqwestBhoonidhiTokenEndpoint {
 
 impl BhoonidhiTokenEndpoint for ReqwestBhoonidhiTokenEndpoint {
     fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+        ReqwestBhoonidhiTokenEndpoint::network_policy(self)
+    }
+
+    fn refresh_network_policy(
+        &self,
+        policy: ProviderNetworkPolicy,
+    ) -> Result<(), BhoonidhiAuthError> {
+        let replacement = ReqwestBhoonidhiTokenEndpoint::new(policy)?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) =
+            std::sync::RwLock::into_inner(replacement.client).unwrap_or_else(|e| e.into_inner());
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        Ok(())
     }
 
     fn password_grant(
@@ -388,6 +413,8 @@ impl BhoonidhiTokenEndpoint for ReqwestBhoonidhiTokenEndpoint {
         header.set_sensitive(true);
         let response = self
             .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .post(self.logout_endpoint.clone())
             .header(AUTHORIZATION, header)
             .send()
@@ -730,7 +757,7 @@ struct SessionState {
 /// access and refresh tokens never cross a durable Store or serialization
 /// boundary. The OAuth endpoint is single-flight for each token generation.
 pub struct BhoonidhiSession {
-    network_policy: ProviderNetworkPolicy,
+    network_policy: std::sync::RwLock<ProviderNetworkPolicy>,
     endpoint: Arc<dyn BhoonidhiTokenEndpoint>,
     clock: Arc<dyn crate::Clock>,
     state: Mutex<SessionState>,
@@ -796,7 +823,7 @@ impl BhoonidhiSession {
             return Err(BhoonidhiAuthError::Configuration);
         }
         Ok(Self {
-            network_policy,
+            network_policy: std::sync::RwLock::new(network_policy),
             endpoint,
             clock,
             state: Mutex::new(SessionState::default()),
@@ -804,8 +831,23 @@ impl BhoonidhiSession {
         })
     }
 
-    pub const fn network_policy(&self) -> ProviderNetworkPolicy {
-        self.network_policy
+    pub fn network_policy(&self) -> ProviderNetworkPolicy {
+        *self
+            .network_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn refresh_network_policy(
+        &self,
+        policy: ProviderNetworkPolicy,
+    ) -> Result<(), BhoonidhiAuthError> {
+        self.endpoint.refresh_network_policy(policy)?;
+        *self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        Ok(())
     }
 
     pub fn login(
@@ -1217,6 +1259,22 @@ mod route_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refreshing_network_policy_rebuilds_the_native_endpoint_client() {
+        let endpoint =
+            Arc::new(ReqwestBhoonidhiTokenEndpoint::new(ProviderNetworkPolicy::direct()).unwrap());
+        let session = BhoonidhiSession::new(
+            ProviderNetworkPolicy::direct(),
+            endpoint,
+            Arc::new(crate::SystemClock),
+        )
+        .unwrap();
+        let manual =
+            ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap());
+        session.refresh_network_policy(manual).unwrap();
+        assert_eq!(session.network_policy(), manual);
+    }
+
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::thread;

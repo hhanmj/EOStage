@@ -107,6 +107,16 @@ pub struct ProviderNetworkPolicy {
     route: ProxyPolicy,
 }
 
+impl From<ProxyPolicy> for ProviderNetworkPolicy {
+    fn from(route: ProxyPolicy) -> Self {
+        match route {
+            ProxyPolicy::System => Self::system(),
+            ProxyPolicy::Direct => Self::direct(),
+            ProxyPolicy::Manual(proxy) => Self::manual(proxy),
+        }
+    }
+}
+
 impl ProviderNetworkPolicy {
     pub const fn system() -> Self {
         Self {

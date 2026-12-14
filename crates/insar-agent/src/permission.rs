@@ -123,9 +123,19 @@ fn clean_dir_text(path: &str) -> bool {
 
 /// Tier 1 tools the gate knows (disclosed, run in every mode).
 pub const DISCLOSED_TOOLS: &[&str] = &["search_start", "working_aoi_set"];
-/// Tier 2 tools the gate knows facts for. Any other tier 1/2 tool the
-/// catalog may gain is `Step::Unmapped` and always waits for the card.
-pub const CONFIRMED_TOOLS: &[&str] = &["create_task", "task_action", "update_download_task"];
+/// Reviewed Tier 2 tools. Tools with conditional auto-approval facts use
+/// their specific `Step`; local file exports intentionally remain
+/// `Step::Unmapped` because they have no auto-approval path. Any other tier
+/// 1/2 tool the catalog may gain is also `Step::Unmapped` and always waits
+/// for the card.
+pub const CONFIRMED_TOOLS: &[&str] = &[
+    "create_task",
+    "task_action",
+    "update_download_task",
+    "export_local_table",
+    "write_local_document",
+    "export_spatial_vector",
+];
 
 /// `update_download_task` commands that only steer transfers (task- or
 /// item-level pause / resume / retry / cancel). Everything else edits the
@@ -216,7 +226,7 @@ pub enum CardReason {
     /// An `update_download_task` command that edits the task ledger (marks
     /// items completed / failed / skipped, reacquires or activates items).
     LedgerEditRequiresConfirm,
-    /// A tier 1/2 tool the gate has no facts for.
+    /// A tier 1/2 tool the gate has no auto-approval facts for.
     ToolRequiresConfirm,
 }
 
@@ -253,8 +263,8 @@ pub enum Step {
         agent_task: bool,
         ledger_edit: bool,
     },
-    /// A tier 1/2 tool outside `DISCLOSED_TOOLS` and `CONFIRMED_TOOLS`:
-    /// the card in every mode.
+    /// A tier 1/2 tool without conditional auto-approval facts, including
+    /// reviewed local file exports: the card in every mode.
     Unmapped,
 }
 

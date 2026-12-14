@@ -15,9 +15,10 @@ fn product_runtime_reopens_sarscape_with_bounded_siblings() {
     engine
         .convert_dem(
             PathBuf::from(input),
-            fixture.0.join("ellipsoid.tif"),
+            Some(&fixture.0.join("ellipsoid.tif")),
             Some(&output),
             "WGS84_ELLIPSOID",
+            DemVerticalPolicy::GridTransform,
         )
         .unwrap();
     let reopened = engine
@@ -31,9 +32,10 @@ fn product_runtime_reopens_sarscape_with_bounded_siblings() {
     engine
         .convert_dem(
             &output,
-            fixture.0.join("roundtrip.tif"),
+            Some(&fixture.0.join("roundtrip.tif")),
             Some(&fixture.0.join("roundtrip_dem")),
             "WGS84_ELLIPSOID",
+            DemVerticalPolicy::GridTransform,
         )
         .unwrap();
     assert_eq!(
@@ -88,6 +90,7 @@ impl Fixture {
             &transform,
             Some(-9999.0),
             "GEOGCS[\"GCS_WGS_1984\"]",
+            sarscape_data_units("WGS84_ELLIPSOID"),
         )
         .unwrap();
         part
@@ -161,7 +164,16 @@ fn sarscape_metadata_roundtrips_arcsecond_and_subpixel_precision() {
         let part = fixture.0.join("precision_dem.part.bin");
         let header = sarscape_part_header_path(&part).unwrap();
         write_envi_header(&header, 36, 36, &transform, Some(-9999.0), "WGS84").unwrap();
-        write_sarscape_sml(&part, 36, 36, &transform, Some(-9999.0), "WGS84").unwrap();
+        write_sarscape_sml(
+            &part,
+            36,
+            36,
+            &transform,
+            Some(-9999.0),
+            "WGS84",
+            sarscape_data_units("WGS84_ELLIPSOID"),
+        )
+        .unwrap();
         let hdr = fs::read_to_string(header).unwrap();
         let info = hdr
             .lines()

@@ -157,8 +157,8 @@ fn v32_store_gains_indexes_and_backfill_is_reentrant() {
     fake_v32(&db.0);
     {
         let store = TaskStore::open(&db.0).unwrap();
-        assert_eq!(store.health().unwrap().schema_version, 43);
-        assert_eq!(STORE_SCHEMA_VERSION, 43);
+        assert_eq!(store.health().unwrap().schema_version, 44);
+        assert_eq!(STORE_SCHEMA_VERSION, 44);
         let tables = store.table_names().unwrap();
         for table in [
             "batch_task_items",
@@ -192,7 +192,7 @@ fn v32_store_gains_indexes_and_backfill_is_reentrant() {
             .unwrap();
     }
     let store = TaskStore::open(&db.0).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     let index_rows: i64 = store
         .load_batch_page(&page("old"))
         .unwrap()
@@ -388,7 +388,7 @@ fn backfill_skips_undecodable_tasks_and_records_the_count() {
         )
         .unwrap();
     assert!(TaskStore::open(&db.0).is_ok());
-    assert_eq!(user_version(&db.0), 43);
+    assert_eq!(user_version(&db.0), 44);
     let skipped: i64 = Connection::open(&db.0)
         .unwrap()
         .query_row(

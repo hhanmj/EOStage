@@ -469,7 +469,7 @@ test("Browser Fixture is deterministic, cancellable, and shell-only", async () =
   assert.equal(await bridge.ready(), true);
   assert.deepEqual(await bridge.app.getInfo(), {
     name: "EOStage",
-    version: "0.1.0-beta.1",
+    version: "0.1.1-beta.1",
     offline: true,
   });
   assert.deepEqual(await bridge.dialog.pickOpenFile("Open", ["Any (*.*)"]), {
@@ -622,6 +622,28 @@ test("Tauri adapter preserves Unicode paths and translates reviewed filters", as
   assert.deepEqual(await bridge.window.resizeFromEdge("right", 1, 1, 1, 1), { ok: true });
   assert.deepEqual(await bridge.window.getSize(), { ok: true, width: 1320, height: 880 });
   assert.deepEqual(calls, ["invoke:shell_app_info", "resize:East"]);
+});
+
+test("Tauri vector picker opens a filtered multiple-file native dialog and preserves every path", async () => {
+  const opened: Array<Record<string, unknown>> = [];
+  const paths = ["/tmp/aoi.geojson", "/tmp/extra.kml"];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async () => ({}),
+    getCurrentWindow: () => ({} as any),
+    open: async (options) => {
+      opened.push(options);
+      return paths;
+    },
+  }, "tauri://localhost", false);
+  assert.deepEqual(await bridge.dialog.pickOpenFiles("导入矢量", [
+    "矢量文件 (*.geojson;*.json;*.kml;*.kmz;*.shp;*.zip)",
+  ]), { ok: true, path: paths[0], paths });
+  assert.deepEqual(opened, [{
+    title: "导入矢量",
+    multiple: true,
+    directory: false,
+    filters: [{ name: "矢量文件", extensions: ["geojson", "json", "kml", "kmz", "shp", "zip"] }],
+  }]);
 });
 
 test("Tauri application adapter invokes only named typed application commands", async () => {
@@ -2901,4 +2923,100 @@ test("Issue #51: Tauri bridge creates standalone orbit tasks and preserves forma
     assert.equal(demErr.context, "formal_dem_download");
     assert.match(demErr.error, /Native GIS Engine/);
   }
+});
+
+test("Tauri local file preview uses the authorized native command and validates its payload", async () => {
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  let payload: unknown = {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  };
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command, args) => {
+      calls.push([command, args]);
+      return payload;
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+
+  const result = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.deepEqual(result, {
+    ok: true,
+    path: "/Users/me/Downloads/scenes.csv",
+    content: "id\n1\n",
+    truncated: false,
+    size_bytes: 6,
+  });
+  assert.deepEqual(calls, [[
+    "application_read_local_file_preview",
+    { path: "/Users/me/Downloads/scenes.csv" },
+  ]]);
+
+  payload = { ok: true, path: "/Users/me/Downloads/scenes.csv" };
+  const malformed = await bridge.application.readLocalFilePreview!("/Users/me/Downloads/scenes.csv");
+  assert.equal(malformed.ok, false);
+});
+
+test("Tauri Open and Reveal accept the host-validated canonical identity", async () => {
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command) => ({
+      ok: true,
+      path: command === "application_open_local_file"
+        ? "/private/tmp/authorized/scenes.csv"
+        : "/private/tmp/authorized/features.kml",
+    }),
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+  assert.deepEqual(await bridge.application.openLocalFile!("/tmp/authorized/scenes.csv"), {
+    ok: true,
+    path: "/private/tmp/authorized/scenes.csv",
+  });
+  assert.deepEqual(await bridge.application.revealLocalFile!("/tmp/authorized/features.kml"), {
+    ok: true,
+    path: "/private/tmp/authorized/features.kml",
+  });
+});
+
+test("Tauri raster probe availability uses the named native command", async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge({
+    invoke: async (command, args) => {
+      calls.push({ command, args });
+      return { ok: true, available: true, source_path: "fixture/dem.tif", reason_code: null, reason: null };
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  }, "tauri://localhost/", false);
+
+  const result = await bridge.application.gisRasterProbeSource!({ source: "fixture" });
+  assert.equal(result.available, true);
+  assert.deepEqual(calls, [{
+    command: "application_gis_raster_probe_source",
+    args: { request: { source: "fixture" } },
+  }]);
 });

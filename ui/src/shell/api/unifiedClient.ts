@@ -24,13 +24,64 @@ import type {
   BatchAllMatchTaskOutcome,
   UnifiedTaskItemAction,
   ExistingDownloadCheckItem,
+  ExistingDownloadFileProblem,
+  ExistingDownloadFileState,
   ExistingDownloadMatch,
+  ExistingDownloadPrecheckOptions,
+  ExistingDownloadPrecheckResult,
 } from "./types.ts";
 import { parseTaskOverview } from "./taskOverviewParser.ts";
 import { parseAccountSessionStatuses } from "../../lib/accountSessions.ts";
 import { isTauriDesktopHost, getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
 
 export type InvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+export function normalizeExistingDownloadPrecheckResult(raw: unknown): ExistingDownloadPrecheckResult {
+  if (Array.isArray(raw)) {
+    const legacy = raw as ExistingDownloadMatch[];
+    return {
+      existing_count: legacy.length,
+      existing_scenes: legacy,
+      complete_existing: legacy.map((m) => ({
+        scene_id: m.scene_id,
+        file_name: m.path.split(/[\\/]/).pop() || m.scene_id,
+        path: m.path,
+        actual_bytes: typeof m.size_bytes === "number" ? m.size_bytes : 0,
+        expected_bytes: null,
+      })),
+      corrupted_or_incomplete: [],
+    };
+  }
+  if (!raw || typeof raw !== "object") {
+    return {
+      existing_count: 0,
+      existing_scenes: [],
+      complete_existing: [],
+      corrupted_or_incomplete: [],
+    };
+  }
+  const obj = raw as Partial<ExistingDownloadPrecheckResult>;
+  const existingScenes = Array.isArray(obj.existing_scenes) ? obj.existing_scenes : [];
+  const completeExisting: ExistingDownloadFileState[] = Array.isArray(obj.complete_existing)
+    ? obj.complete_existing
+    : existingScenes.map((m) => ({
+        scene_id: m.scene_id,
+        file_name: m.path.split(/[\\/]/).pop() || m.scene_id,
+        path: m.path,
+        actual_bytes: typeof m.size_bytes === "number" ? m.size_bytes : 0,
+        expected_bytes: null,
+      }));
+  const corruptedOrIncomplete: ExistingDownloadFileProblem[] = Array.isArray(obj.corrupted_or_incomplete)
+    ? obj.corrupted_or_incomplete
+    : [];
+  const existingCount = typeof obj.existing_count === "number" ? obj.existing_count : existingScenes.length;
+  return {
+    existing_count: existingCount,
+    existing_scenes: existingScenes,
+    complete_existing: completeExisting,
+    corrupted_or_incomplete: corruptedOrIncomplete,
+  };
+}
 
 export interface UnifiedClientDependencies {
   invoke: InvokeFn;
@@ -111,12 +162,30 @@ function defaultInvoke(): InvokeFn {
       case "application_task_retry_fallback_eligibility":
         if (!unified.taskRetryFallbackEligibility) throw new Error(t("shared.unifiedClient.commandUnavailable", { cmd }));
         return unified.taskRetryFallbackEligibility((args?.taskIds as string[]) ?? []);
-      case "check_existing_downloaded_scenes":
+      case "check_existing_downloaded_scenes": {
         if (!unified.checkExistingDownloadedScenes) throw new Error(t("shared.unifiedClient.commandUnavailable", { cmd }));
-        return unified.checkExistingDownloadedScenes(
-          (args?.items as ExistingDownloadCheckItem[]) ?? [],
-          (args?.targetDir as string | null | undefined) ?? null
-        );
+        const options: ExistingDownloadPrecheckOptions = {};
+        if (typeof args?.searchBatchId === "string" && args.searchBatchId) {
+          options.searchBatchId = args.searchBatchId;
+        }
+        if (Array.isArray(args?.selectedIds) && args.selectedIds.length > 0) {
+          options.selectedIds = args.selectedIds as string[];
+        }
+        if (args?.allMatching === true) {
+          options.allMatching = true;
+        }
+        const hasOptions = Boolean(options.searchBatchId || options.selectedIds || options.allMatching);
+        return hasOptions
+          ? unified.checkExistingDownloadedScenes(
+              (args?.items as ExistingDownloadCheckItem[]) ?? [],
+              (args?.targetDir as string | null | undefined) ?? null,
+              options,
+            )
+          : unified.checkExistingDownloadedScenes(
+              (args?.items as ExistingDownloadCheckItem[]) ?? [],
+              (args?.targetDir as string | null | undefined) ?? null,
+            );
+      }
       case "application_task_overview":
         return unified.taskOverview();
       case "application_account_session_statuses":
@@ -283,12 +352,24 @@ export class UnifiedClient {
 
   public async checkExistingDownloadedScenes(
     items: ExistingDownloadCheckItem[],
-    targetDir: string | null = null
-  ): Promise<ExistingDownloadMatch[]> {
-    return (await this.invoke("check_existing_downloaded_scenes", {
+    targetDir: string | null = null,
+    options?: ExistingDownloadPrecheckOptions
+  ): Promise<ExistingDownloadPrecheckResult> {
+    const payload: Record<string, unknown> = {
       items,
       targetDir,
-    })) as ExistingDownloadMatch[];
+    };
+    if (options?.searchBatchId) {
+      payload.searchBatchId = options.searchBatchId;
+    }
+    if (options?.selectedIds && options.selectedIds.length > 0) {
+      payload.selectedIds = options.selectedIds;
+    }
+    if (options?.allMatching) {
+      payload.allMatching = true;
+    }
+    const raw = await this.invoke("check_existing_downloaded_scenes", payload);
+    return normalizeExistingDownloadPrecheckResult(raw);
   }
 
   public async taskOverview(): Promise<TaskOverview> {

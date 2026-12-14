@@ -9,24 +9,33 @@ export function taskDataTypeKey(
         category?: string | null;
         dataset?: string | null;
         provider?: string | null;
+        source_provider_id?: string | null;
         name?: string | null;
         task_type?: string | null;
+        auxiliary_kind?: string | null;
       }
     | null
     | undefined
 ): string {
   if (!task) return "builtin:other";
-  if (task.category === "dem_convert") {
-    return "builtin:dem_convert";
-  }
-
-  const dataset = (task.dataset || "").trim();
+  const rawDataset = (task.dataset || "").trim();
+  const dataset = rawDataset === "—" || rawDataset === "-" || rawDataset === "--" ? "" : rawDataset;
   const name = (task.name || "").trim();
   const taskType = (task.task_type || "").trim().toLowerCase();
   const providerLower = (task.provider || "").trim().toLowerCase();
+  const sourceProviderLower = (task.source_provider_id || "").trim().toLowerCase();
+  const auxKindLower = (task.auxiliary_kind || "").trim().toLowerCase();
+
+  if (
+    task.category === "dem_convert" ||
+    sourceProviderLower.startsWith("dem.")
+  ) {
+    return "builtin:dem_convert";
+  }
 
   if (
     providerLower.includes("gacos") ||
+    sourceProviderLower.includes("gacos") ||
     dataset.toLowerCase().includes("gacos") ||
     name.toUpperCase().includes("GACOS")
   ) {
@@ -35,11 +44,36 @@ export function taskDataTypeKey(
 
   if (
     providerLower.includes("orbit") ||
+    sourceProviderLower.includes("orbit") ||
+    auxKindLower === "aux_poeorb" ||
+    auxKindLower === "aux_resorb" ||
     taskType === "orbit" ||
     dataset.toLowerCase().includes("orbit") ||
     name.includes("精密轨道")
   ) {
     return "精密轨道 POEORB";
+  }
+
+  if (
+    taskType.startsWith("sentinel1") ||
+    sourceProviderLower === "asf.catalog" ||
+    sourceProviderLower === "asf.sentinel1"
+  ) {
+    const dsUpper = dataset.toUpperCase();
+    const nameUpper = name.toUpperCase();
+    if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
+      return "Sentinel-1 GRD";
+    }
+    if (taskType === "sentinel1_slc" || dsUpper.includes("SLC") || nameUpper.includes("SLC")) {
+      return "Sentinel-1 SLC";
+    }
+    if (taskType === "sentinel1_raw" || dsUpper.includes("RAW") || nameUpper.includes("RAW")) {
+      return "Sentinel-1 RAW";
+    }
+    if (taskType === "sentinel1_ocn" || dsUpper.includes("OCN") || nameUpper.includes("OCN")) {
+      return "Sentinel-1 OCN";
+    }
+    return "Sentinel-1";
   }
 
   if (dataset) {
@@ -236,7 +270,11 @@ export function taskDataTypeKey(
     return dataset;
   }
 
-  if (providerLower.includes("compat.dem")) {
+  if (
+    task.category === "dem_convert" ||
+    providerLower.includes("compat.dem") ||
+    providerLower.startsWith("dem.")
+  ) {
     return "DEM 高程";
   }
   if (providerLower.includes("compat.sar")) {
@@ -356,11 +394,16 @@ const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
 };
 
 const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
-  "compat.dem": "Copernicus / OpenTopography",
+  get "compat.dem"() { return t("downloads.row.unknownChannel"); },
   "compat.sar": "NASA ASF DAAC",
   "compat.optical": "光学卫星归档中心",
   "compat.gacos": "GACOS 官方申请",
   "gacos.webform": "GACOS 官方申请",
+  "dem.cop30.v1": "Copernicus DEM 30m",
+  "dem.cop90.v1": "Copernicus DEM 90m",
+  "asf.catalog": "NASA ASF DAAC",
+  "asf.sentinel1": "NASA ASF DAAC",
+  "sentinel1.orbit": "CDSE Orbit",
   isro_bhoonidhi: "ISRO Bhoonidhi",
   bhoonidhi: "ISRO Bhoonidhi",
   asf_cmr: "NASA ASF DAAC",
@@ -370,7 +413,37 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   gee_cloud: "Google Earth Engine",
   gee: "Google Earth Engine",
   xyz_tiles: "全球瓦片图源",
+  COPERNICUS_AWS: "Copernicus AWS 公开 COG",
+  OPENTOPOGRAPHY: "OpenTopography API",
+  FABDEM_PUBLIC: "FABDEM 公开数据",
+  GEM15_PUBLIC: "GEM-15 公开数据",
+  NISAR_DEM_ASF: "NASA ASF NISAR DEM",
+  ASF_CMR: "NASA ASF DAAC",
+  CDSE: "Copernicus Data Space",
+  USGS_M2M: "USGS M2M",
+  MPC: "Microsoft Planetary Computer",
+  EARTH_SEARCH: "Earth Search",
+  BHOONIDHI: "ISRO Bhoonidhi",
+  NISAR_SUBSET: "NASA ASF NISAR 在线裁剪",
+  GACOS: "GACOS 官方申请",
+  "asf.nasa.earthdata": "NASA ASF DAAC / Earthdata",
+  "microsoft.planetary-computer": "Microsoft Planetary Computer",
+  "element84.earth-search": "Earth Search",
+  "usgs.eros.m2m": "USGS M2M",
+  "copernicus.dataspace.odata": "Copernicus Data Space",
+  "isro.nrsc.bhoonidhi": "ISRO Bhoonidhi",
+  "comet.licsar.portal": "COMET-LiCSAR",
+  "usgs.earthquake.fdsn": "USGS Earthquake",
+  "unr.ngl.geodesy": "NGL GNSS",
+  "ecmwf.era5.arco": "ECMWF ERA5",
 };
+
+/** Strict badge mapping: a routing alias or unmapped code is never a channel guess. */
+export function taskDataChannelLabel(provider: string | null | undefined): string {
+  const raw = (provider || "").trim();
+  if (!raw) return t("downloads.row.unknownChannel");
+  return CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? t("downloads.row.unknownChannel");
+}
 
 /**
  * 将底层原始数据集代号（如 COP30、bhoonidhi_sband_products、内部点号 ID）规范化为人类可读名称。
@@ -380,15 +453,16 @@ export function normalizeTaskDisplayName(
     | {
         name?: string | null;
         dataset?: string | null;
+        category?: string | null;
       }
     | null
     | undefined
 ): string {
   const rawName = (task?.name || "").trim();
-  if (!rawName) {
-    const fallbackDs = (task?.dataset || "").trim();
-    const mappedFallback = CANONICAL_TASK_DISPLAY_NAME_MAP[fallbackDs.toUpperCase()];
-    return mappedFallback || fallbackDs || "未命名任务";
+  const fallbackDs = (task?.dataset || "").trim();
+  const mappedFallback = CANONICAL_TASK_DISPLAY_NAME_MAP[fallbackDs.toUpperCase()];
+  if (!rawName || (task?.category === "dem_convert" && rawName === "SAR 影像")) {
+    return mappedFallback || fallbackDs || (task?.category === "dem_convert" ? "DEM 高程" : "未命名任务");
   }
   const direct = CANONICAL_TASK_DISPLAY_NAME_MAP[rawName.toUpperCase()];
   if (direct) return direct;
@@ -407,7 +481,7 @@ export function normalizeTaskDisplayName(
 export function normalizeTaskProviderLabel(provider: string | null | undefined): string {
   const raw = (provider || "").trim();
   if (!raw) return "";
-  const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
+  const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
   if (mapped) return mapped;
   if (isInternalDatasetId(raw)) return "";
   return raw;

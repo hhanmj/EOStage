@@ -510,6 +510,8 @@ fn run_download_and_archive(
             convert: false,
             concurrency: 1,
             created_at: CREATED_AT.to_owned(),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .map_err(|error| service_error("DEM_COP90_LIVE_TASK_CREATE", &error))?;
     let created_task = task_evidence(&created)?;
@@ -568,6 +570,8 @@ fn run_download_and_archive(
             source_vertical_datum: Some("EGM2008".to_owned()),
             target_vertical_datum: Some("WGS84_ELLIPSOID".to_owned()),
             output_mode: Some("sarscape".to_owned()),
+            convert_to_wgs84_ellipsoid: None,
+            export_sarscape: None,
         })
         .map_err(|error| service_error("DEM_COP90_LIVE_NATIVE_INSPECT", &error))?;
     let native_inspect = assert_native_inspection(&inspection, &input_path, input_bytes)?;

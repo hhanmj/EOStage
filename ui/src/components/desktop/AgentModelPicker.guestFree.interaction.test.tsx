@@ -28,14 +28,14 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("logged-out persisted paid selection is coerced to the displayed free model", async () => {
+test("logged-out persisted paid selection is stale and asks for a switch instead of coercing", async () => {
   const selections: Array<AgentModelSelection | null> = [];
   window.localStorage.setItem(
     "eostage.agent.modelSelection",
     JSON.stringify({ channel_id: "eostage-official", model_id: "paid-model" }),
   );
 
-  render(
+  const view = render(
     <AgentModelPicker
       channels={[officialLoggedOut]}
       sessionId="guest-free-session"
@@ -44,10 +44,24 @@ test("logged-out persisted paid selection is coerced to the displayed free model
     />,
   );
 
+  // The stale identity stays visible and nothing is silently coerced.
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "paid-model");
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  assert.ok(view.getByTestId("model-picker-model-stale-banner"));
+  assert.equal(
+    view.getByTestId("model-picker-model-free-model").getAttribute("aria-checked"),
+    "false",
+  );
+  assert.deepEqual(selections, []);
+
+  // Choosing a free model clears the recovery state.
+  fireEvent.click(view.getByTestId("model-picker-model-free-model"));
   await waitFor(() => assert.deepEqual(selections, [{
     channel_id: "eostage-official",
     model_id: "free-model",
   }]));
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-model");
 });
 
 test("logged-out image attachment switches a text-only free badge to a vision free model", async () => {

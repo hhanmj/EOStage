@@ -105,6 +105,40 @@ pub trait UnifiedApplication: Send {
     fn application_local_raster_inspect(&self, _path: &Path) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
+    /// Agent sandboxed local file tools (Slice 1): directory scan and the
+    /// three non-destructive exporters. Pure Rust inside the desktop host.
+    fn application_scan_local_directory(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_export_local_table(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_write_local_document(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_export_spatial_vector(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    /// Checked scene ids persisted for the active workbench batch, if it
+    /// matches `batch_id`; empty when no matching workbench exists.
+    fn application_agent_checked_item_ids(
+        &self,
+        _batch_id: &str,
+    ) -> Result<Vec<String>, ErrorClass> {
+        Ok(Vec::new())
+    }
+    /// Load the frozen batch items of one session-owned batch for the Agent
+    /// batch export tools (zero LLM copying). `checked_item_ids` sets
+    /// `selected: true` on matching items so `selected_only` filters by the
+    /// real checked set. `None` when the batch does not exist; session
+    /// ownership is verified by the caller before this runs.
+    fn application_load_agent_batch(
+        &self,
+        _batch_id: &str,
+        _checked_item_ids: &[String],
+    ) -> Result<Option<Vec<Value>>, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
     fn application_coordinate_convert(&self, _input: &Value) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
@@ -217,6 +251,16 @@ pub fn bounded_input(tool_id: &str, input: &Value) -> bool {
 /// own text), `None` when it is accepted. The text may quote the input, so a
 /// caller recording it must pass it through `run::safe_value` first.
 pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
+    let mut host_input = input.clone();
+    if matches!(
+        tool_id,
+        "export_local_table" | "write_local_document" | "export_spatial_vector"
+    ) {
+        if let Some(object) = host_input.as_object_mut() {
+            object.remove("event_id");
+        }
+    }
+    let input = &host_input;
     fn parse<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, String> {
         serde_json::from_value(input.clone()).map_err(|error| error.to_string())
     }
@@ -384,6 +428,85 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
             }
             Ok(())
         }),
+        "scan_local_directory" => parse::<crate::local_files::ScanDirectoryInput>(input)
+            .and_then(|r| {
+                require(
+                    !r.directory.trim().is_empty(),
+                    "directory must not be empty",
+                )?;
+                require(
+                    r.max_entries.is_none_or(|count| (1..=crate::local_files::MAX_SCAN_ENTRIES as u32).contains(&count)),
+                    "max_entries must be 1 to 500",
+                )?;
+                Ok(())
+            }),
+        "export_local_table" => parse::<crate::local_files::ExportTableInput>(input)
+            .and_then(|r| {
+                require(!r.filename.trim().is_empty(), "filename must not be empty")?;
+                require(
+                    crate::local_files::TABLE_FORMATS.contains(&r.format.as_str()),
+                    "format must be csv, xlsx, json or md",
+                )?;
+                require(
+                    !r.rows.is_empty()
+                        || r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+                    "pass rows to export a hand-built table, or batch_id to export a frozen session batch",
+                )?;
+                require(
+                    r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()) || r.rows.is_empty(),
+                    "batch_id and rows cannot be given together; use batch_id alone or rows alone",
+                )?;
+                require(
+                    r.columns.len() <= crate::local_files::MAX_TABLE_COLUMNS,
+                    "columns must name at most 64 columns",
+                )?;
+                require(
+                    r.rows.len() <= crate::local_files::MAX_TABLE_ROWS,
+                    "rows must carry at most 10000 rows",
+                )?;
+                Ok(())
+            }),
+        "write_local_document" => parse::<crate::local_files::WriteDocumentInput>(input)
+            .and_then(|r| {
+                require(!r.filename.trim().is_empty(), "filename must not be empty")?;
+                require(
+                    crate::local_files::DOCUMENT_FORMATS.contains(&r.format.as_str()),
+                    "format must be md or txt",
+                )?;
+                require(
+                    !r.content.is_empty()
+                        || r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+                    "pass content to export a hand-written report, or batch_id to export a frozen session batch scene list",
+                )?;
+                require(
+                    r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()) || r.content.is_empty(),
+                    "batch_id and content cannot be given together; use batch_id alone or content alone",
+                )?;
+                require(
+                    r.content.chars().count() <= crate::local_files::MAX_DOCUMENT_CHARS,
+                    "content must be at most 2000000 characters",
+                )?;
+                Ok(())
+            }),
+        "export_spatial_vector" => parse::<crate::local_files::ExportVectorInput>(input)
+            .and_then(|r| {
+                require(!r.filename.trim().is_empty(), "filename must not be empty")?;
+                require(
+                    crate::local_files::VECTOR_FORMATS.contains(&r.format.as_str()),
+                    "format must be geojson, kml, kmz or shp",
+                )?;
+                require(
+                    (r.features.is_object() || r.features.is_array())
+                        || r.batch_id.as_deref().is_some_and(|id| !id.trim().is_empty()),
+                    "pass features to export hand-built geometries, or batch_id to export a frozen session batch",
+                )?;
+                require(
+                    !(r.features.is_object() || r.features.is_array())
+                        || r.batch_id.as_deref().is_none_or(|id| id.trim().is_empty()),
+                    "batch_id and features cannot be given together; use batch_id alone or features alone",
+                )?;
+                Ok(())
+            }),
         _ => Err("tool is not in the catalog".to_owned()),
     };
     checked.err()
@@ -395,7 +518,11 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
 pub fn host_filled(tool_id: &str) -> &'static [&'static str] {
     match tool_id {
         "search_start" => &["request_id"],
-        "create_task" | "task_action" => &["event_id"],
+        "create_task"
+        | "task_action"
+        | "export_local_table"
+        | "write_local_document"
+        | "export_spatial_vector" => &["event_id"],
         "update_download_task" => &["event_id", "occurred_at"],
         _ => &[],
     }
@@ -405,6 +532,12 @@ pub fn host_filled(tool_id: &str) -> &'static [&'static str] {
 /// may name: the fields of each tool's input type above, without
 /// `host_filled` ones. `None` for any other tool.
 pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
+    if matches!(
+        tool_id,
+        "export_local_table" | "write_local_document" | "export_spatial_vector"
+    ) {
+        return Some(crate::session::input_schema(tool_id));
+    }
     let (required, properties) = match tool_id {
         "search_start" => (
             json!(["resource_id", "aoi"]),
@@ -577,6 +710,92 @@ pub fn account_categories(raw: &Value) -> Value {
     Value::Object(output)
 }
 
+/// Shared desktop path for the three non-destructive export tools: parse the
+/// bounded input once, run the pure-Rust writer with the configured default
+/// export directory, and return the file card facts (never a raw path list).
+fn local_file_export<S: UnifiedApplication>(
+    service: &mut S,
+    tool_id: &str,
+    input: &Value,
+    batch_items: Option<&[Value]>,
+) -> Result<ToolResult, ErrorClass> {
+    let mut input = input.clone();
+    if let Some(object) = input.as_object_mut() {
+        object.remove("event_id");
+    }
+    let input = &input;
+    let default_root = service
+        .application_default_output_root()
+        .ok()
+        .flatten()
+        .map(|path| path.to_string());
+    let result = match tool_id {
+        "export_local_table" => {
+            let request: crate::local_files::ExportTableInput =
+                serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+            let (_path, exported) = match batch_items {
+                Some(items) => crate::local_files::export_local_table_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.sheet_name.as_deref(),
+                    request.output_dir.as_deref(),
+                    items,
+                    request.selected_only.unwrap_or(false),
+                    request.fields.as_deref(),
+                    default_root.as_deref(),
+                )?,
+                None => crate::local_files::export_local_table(&request, default_root.as_deref())?,
+            };
+            json!({"ok": true, "export": exported})
+        }
+        "write_local_document" => {
+            let request: crate::local_files::WriteDocumentInput =
+                serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+            let (_path, exported) = match batch_items {
+                Some(items) => crate::local_files::write_local_document_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.output_dir.as_deref(),
+                    items,
+                    request.selected_only.unwrap_or(false),
+                    default_root.as_deref(),
+                )?,
+                None => {
+                    crate::local_files::write_local_document(&request, default_root.as_deref())?
+                }
+            };
+            json!({"ok": true, "export": exported})
+        }
+        _ => {
+            let request: crate::local_files::ExportVectorInput =
+                serde_json::from_value(input.clone()).map_err(|_| ErrorClass::InvalidParameters)?;
+            let (_path, exported) = match batch_items {
+                Some(items) => crate::local_files::export_spatial_vector_from_batch(
+                    &request.filename,
+                    &request.format,
+                    request.output_dir.as_deref(),
+                    items,
+                    request.selected_only.unwrap_or(false),
+                    default_root.as_deref(),
+                )?,
+                None => {
+                    crate::local_files::export_spatial_vector(&request, default_root.as_deref())?
+                }
+            };
+            json!({"ok": true, "export": exported})
+        }
+    };
+    Ok(ToolResult {
+        summary: crate::run::safe_value(&sanitize(&result)).map_err(|_| ErrorClass::Permission)?,
+        // The desktop event card needs the real authorized path. This value
+        // stays host-local: executor::record and all model-facing boundaries
+        // continue to use only the marker-preserved `summary` above.
+        local_summary: Some(result),
+        observed_at: observed_now()?,
+        source: "local_file_export".into(),
+    })
+}
+
 /// Only tools registered by the catalog are executable. Approval is enforced by
 /// `Executor` before `submit` is reached; this port checks catalog tier and
 /// bounded arguments again so it is never a generic command passthrough.
@@ -634,6 +853,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                     .map_err(|_| ErrorClass::Permission)?,
                 observed_at: observed_now()?,
                 source: "native_gis".into(),
+                local_summary: None,
             });
         }
         self.read(target_command, input)
@@ -672,6 +892,10 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                 self.service.application_admin_boundary_search(input)?,
             ),
             "coordinate_convert" => self.service.application_coordinate_convert(input)?,
+            "scan_local_directory" => crate::run::safe_value(&sanitize(
+                &self.service.application_scan_local_directory(input)?,
+            ))
+            .map_err(|_| ErrorClass::Permission)?,
             "credential_readiness" => self.service.application_credential_categories()?,
             "workbench_page" => {
                 let page_index = number("page_index");
@@ -729,9 +953,22 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
             summary: safe,
             observed_at: observed_now()?,
             source: "application_service".into(),
+            local_summary: None,
         })
     }
     fn submit(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass> {
+        self.submit_with_context(
+            target_command,
+            input,
+            &crate::executor::SubmitContext::default(),
+        )
+    }
+    fn submit_with_context(
+        &mut self,
+        target_command: &str,
+        input: &Value,
+        context: &crate::executor::SubmitContext<'_>,
+    ) -> Result<ToolResult, ErrorClass> {
         let tool = catalog::catalog()
             .tools
             .into_iter()
@@ -743,6 +980,24 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                     )
             })
             .ok_or(ErrorClass::Permission)?;
+        let mut local_export_input = input.clone();
+        if matches!(
+            tool.tool_id.as_str(),
+            "export_local_table" | "write_local_document" | "export_spatial_vector"
+        ) {
+            if let Some(object) = local_export_input.as_object_mut() {
+                object.remove("event_id");
+            }
+            if !bounded_input(&tool.tool_id, &local_export_input) {
+                return Err(ErrorClass::InvalidParameters);
+            }
+            return local_file_export(
+                &mut self.service,
+                &tool.tool_id,
+                &local_export_input,
+                context.batch_items,
+            );
+        }
         if !bounded_input(&tool.tool_id, input) {
             return Err(ErrorClass::InvalidParameters);
         }
@@ -816,6 +1071,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                 .map_err(|_| ErrorClass::Permission)?,
             observed_at: observed_now()?,
             source: "application_service".into(),
+            local_summary: None,
         })
     }
     fn task_state(&mut self, task_id: &str, event_id: &str) -> Result<Option<Value>, ErrorClass> {

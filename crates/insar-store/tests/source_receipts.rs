@@ -638,7 +638,7 @@ fn schema_42_to_43_backfills_surviving_receipt_event_slots_and_conservatively_re
 
     // Upgrade from 42 -> 43.
     let store = TaskStore::open_existing(database.path()).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 43);
+    assert_eq!(store.health().unwrap().schema_version, 44);
     assert_eq!(
         store.source_append_receipt_status(&surviving_req).unwrap(),
         SourceAppendReceiptStatus::Committed

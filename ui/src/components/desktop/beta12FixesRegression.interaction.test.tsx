@@ -97,9 +97,10 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     clearTestDesktopShellBridge();
   });
 
-  await suite.test("#1 releaseChangelog 仅包含真实 0.1.0-beta.1 首版说明", () => {
-    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 1);
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.0-beta.1");
+  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.1-beta.1 与 0.1.0-beta.1 版本说明", () => {
+    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 2);
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.1-beta.1");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.0-beta.1");
     assert.equal(
       RELEASE_CHANGELOG_ENTRIES.some(
         (e) => e.version.startsWith("2026.11.") || e.version === "2.1.0" || e.version === "2.0.0"
@@ -333,7 +334,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     assert.ok(match2 !== null && Number.parseFloat(match2[1]) >= 8.0, `Expected >=8.0s after remount, got ${secondLabel}`);
   });
 
-  await suite.test("#10 AgentModelPicker 渠道子列表采用顶部对齐（items-start）", () => {
+  await suite.test("#10 AgentModelPicker 渠道子列表固定高度对齐（items-stretch）", () => {
     const view = render(
       <I18nProvider>
         <AgentModelPicker
@@ -365,9 +366,10 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     );
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
     const popover = view.getByTestId("agent-model-picker-popover");
-    assert.ok(popover.className.includes("items-start"), "Channel picker outer flex container must use items-start");
+    // Both panes share one fixed height so opening the provider list or
+    // browsing providers never resizes the picker vertically.
+    assert.ok(popover.className.includes("items-stretch"), "Channel picker outer flex container must stretch both fixed-height panes");
     assert.ok(view.queryByTestId("model-picker-channels-pane") !== null);
   });
 
@@ -750,6 +752,45 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       view.unmount();
       assert.equal(document.body.style.cursor, "");
       assert.equal(document.body.style.userSelect, "");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevInnerWidth });
+    }
+  });
+
+  await suite.test("docked agent-split grid track collapses with the side panel during drag and re-expands on pull-back", async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1440 });
+    try {
+      const view = render(
+        <I18nProvider>
+          <DesktopAgentWorkbench openSessionId="sess-grid-collapse" panelOpen={true} />
+        </I18nProvider>
+      );
+
+      const splitEl = await waitFor(() => view.container.querySelector(".agent-split") as HTMLElement);
+      const asideEl = await waitFor(() => view.container.querySelector("aside.side-panel") as HTMLElement);
+      const separator = await waitFor(() => view.container.querySelector('[role="separator"][aria-orientation="vertical"]') as HTMLElement);
+
+      assert.equal(splitEl.style.gridTemplateColumns, "minmax(0, 1fr) auto auto");
+      assert.equal(asideEl.getAttribute("data-panel-collapsed"), "false");
+      assert.notEqual(asideEl.style.width, "0px");
+
+      // Drag right past < 180px collapse threshold
+      fireEvent.pointerDown(separator, { button: 0, clientX: 800, pointerId: 21 });
+      fireEvent.pointerMove(window, { clientX: 1400, pointerId: 21 });
+
+      await waitFor(() => assert.equal(asideEl.getAttribute("data-panel-collapsed"), "true"));
+      assert.equal(splitEl.style.gridTemplateColumns, "minmax(0, 1fr) auto auto");
+      assert.equal(asideEl.style.width, "0px");
+      assert.ok(separator.className.includes("w-0"));
+
+      // Pull back >= 180px before pointerup -> re-expands smoothly
+      fireEvent.pointerMove(window, { clientX: 800, pointerId: 21 });
+      await waitFor(() => assert.equal(asideEl.getAttribute("data-panel-collapsed"), "false"));
+      assert.notEqual(asideEl.style.width, "0px");
+      assert.ok(separator.className.includes("w-2"));
+
+      fireEvent.pointerUp(window, { clientX: 800, pointerId: 21 });
     } finally {
       Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevInnerWidth });
     }

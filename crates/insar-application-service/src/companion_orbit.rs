@@ -684,6 +684,7 @@ mod tests {
             layout: DownloadLayout::Sentinel1Slc,
             concurrency: 1,
             include_precise_orbit: None,
+            reacquire_requested: false,
         }
     }
 

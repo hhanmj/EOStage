@@ -7,9 +7,10 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, LockKeyhole, MapPin } from "lucide-react";
+import { ChevronRight, FileText, LockKeyhole, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import type { AgentToolRoundPayload } from "@/lib/generated/v3-contracts";
 import type { StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
@@ -340,7 +341,7 @@ export function AgentToolGroupCard({
       )}
 
       {/* 展开态：EOStage 单色裸线条图标对齐轴 + 简短说明 + 单步耗时 */}
-      {isExpanded && (
+      <CollapsiblePanel open={isExpanded}>
         <div
           data-testid="agent-tool-drawer"
           className={cn("flex items-stretch", !headless && "pl-1 pt-0.5")}
@@ -370,6 +371,12 @@ export function AgentToolGroupCard({
               const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
               const displayBrief = row.summaryZh || meta.defaultBriefZh;
               const rawRec = rawRound as Record<string, unknown> | undefined;
+              const exportCard =
+                rawRec && typeof rawRec.export_card === "object" && rawRec.export_card
+                  ? (rawRec.export_card as { filename?: unknown })
+                  : null;
+              const exportedFilename =
+                exportCard && typeof exportCard.filename === "string" ? exportCard.filename : "";
               const targetLabel =
                 row.targetLabel ??
                 (typeof rawRec?.target_label === "string" && rawRec.target_label.trim()
@@ -561,7 +568,13 @@ export function AgentToolGroupCard({
                       )}
                     </div>
 
-                    {isRowDetailOpen && (inputSummary || outputSummary || displayBrief || row.summaryZh) && (
+                    <CollapsiblePanel
+                      open={Boolean(
+                        isRowDetailOpen &&
+                          (inputSummary || outputSummary || displayBrief || row.summaryZh)
+                      )}
+                      duration="fast"
+                    >
                       <div
                         data-testid="agent-tool-row-detail-drawer"
                         className="mt-1.5 rounded-md border border-sp-line bg-sp-card/70 px-2.5 py-2 space-y-1 text-xs leading-relaxed text-sp-text-secondary break-words whitespace-normal select-text"
@@ -587,6 +600,17 @@ export function AgentToolGroupCard({
                           </div>
                         )}
                       </div>
+                    </CollapsiblePanel>
+                    {exportedFilename && (
+                      <div
+                        data-testid="agent-tool-file-activity"
+                        className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-sp-text-muted"
+                      >
+                        <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate" title={exportedFilename}>
+                          {t("agent.exportedFile.activity", { name: exportedFilename })}
+                        </span>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -594,7 +618,7 @@ export function AgentToolGroupCard({
             })}
           </div>
         </div>
-      )}
+      </CollapsiblePanel>
     </div>
   );
 }

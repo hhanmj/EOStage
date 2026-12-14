@@ -488,6 +488,23 @@ test("W5-3b (h) 错误码映射与 createTaskErrorText", async (t) => {
       text: "已有相同的未完成任务，已沿用该任务",
     });
 
+    // 3b. created = false 且 created_count = 0 (全部完整已存在，跳过重复下载)
+    assert.deepStrictEqual(
+      createTaskOutcomeNotice({
+        task_id: "noop-all-match:batch-1",
+        revision: 1,
+        status: "completed",
+        created: false,
+        created_count: 0,
+        skipped_count: 116,
+        warning: "所选影像已全部存在于目标目录，已按「跳过已有文件」策略略过，未创建下载任务",
+      }),
+      {
+        tone: "neutral",
+        text: "全部文件已完整存在，已跳过重复下载",
+      },
+    );
+
     // 4. created = true (正常新建)
     assert.strictEqual(createTaskOutcomeNotice({ created: true }), null);
   });
