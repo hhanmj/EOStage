@@ -109,7 +109,7 @@ import { isSourceSearchOnly } from "@/shell/api/sourceConditions";
 import type { SearchFilterDraft } from "@/lib/searchFilterSchema";
 import type { UnifiedSearchRequest } from "@/lib/generated/v3-contracts";
 import { buildManualConditionTags, manualConditionsChanged } from "./manualSearchConditions";
-import { staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
+import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
@@ -560,18 +560,20 @@ export function ManualWorkbench({
     () => staleSearchBatchAgeLabel(activeSourceView?.searched_at),
     [activeSourceView?.searched_at, locale]
   );
-  const showStaleBatchBanner =
-    !isSearching &&
-    !deliveryLoading &&
-    !sourceViewLoading &&
-    !sourceViewError &&
-    !hasLastErrorWithBatch &&
-    scientificMode === "sar" &&
-    activeResourceId !== "atmospheric.gacos.ztd.v1" &&
-    activeResourceId !== "orbit.sentinel-1.poeorb.v1" &&
-    Boolean(activeSourceView?.batch_id) &&
-    counts.headline > 0 &&
-    staleBatchAgeLabel !== null;
+  const showStaleBatchBanner = shouldShowStaleBatchBanner({
+    searching,
+    isSearching,
+    deliveryLoading,
+    sourceViewLoading,
+    sourceViewError: Boolean(sourceViewError),
+    hasLastErrorWithBatch,
+    scientificMode,
+    activeResourceId,
+    activeSourceViewBatchId: activeSourceView?.batch_id,
+    displayedBatchId: batchDelivery?.batchId,
+    headlineCount: counts.headline,
+    staleAgeLabel: staleBatchAgeLabel,
+  });
   const canRefreshStaleBatch =
     Boolean(workingAoi) ||
     activeResourceId === "orbit.nisar.oe.v1" ||
@@ -2414,7 +2416,7 @@ export function ManualWorkbench({
             <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               <Clock className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
               <span className="truncate whitespace-nowrap">
-                {t("mapWorkbench.results.staleBatchNotice", { age: staleBatchAgeLabel })}
+                {t("mapWorkbench.results.staleBatchNotice", { age: staleBatchAgeLabel ?? "" })}
               </span>
             </div>
             <button
