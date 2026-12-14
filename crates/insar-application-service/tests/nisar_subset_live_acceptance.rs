@@ -2614,6 +2614,7 @@ fn live_v2_confirmation_and_resume_use_application_service_store_scheduler() {
             expected_workbench_revision,
             subset_draft_geometry: item.footprint_geojson.clone().unwrap(),
             selected_frequency: "A".to_owned(),
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".to_owned()],
         })
         .unwrap();
@@ -2742,6 +2743,7 @@ fn live_v2_timeout_cancellation_uses_latest_store_revision_and_reopens_cancelled
             expected_workbench_revision,
             subset_draft_geometry: item.footprint_geojson.clone().unwrap(),
             selected_frequency: "A".to_owned(),
+            selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".to_owned()],
         })
         .unwrap();
@@ -7396,6 +7398,7 @@ fn run_c2_live_validation(
             expected_workbench_revision,
             subset_draft_geometry: c2_aoi(),
             selected_frequency: "A".to_owned(),
+            selected_frequencies: Vec::new(),
             selected_polarizations: selected_polarizations.clone(),
         })
         .map_err(|_| "NISAR_C2_TASK_PREPARE_FAILED")?;

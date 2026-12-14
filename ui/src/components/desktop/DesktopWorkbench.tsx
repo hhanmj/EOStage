@@ -390,6 +390,7 @@ import {
   openApplicationTaskOutput,
   queryOpenGeodata,
   createApplicationAsfFullSceneTask,
+  submitNisarSubsetDownloadBatch,
   isTauriDesktopHost,
   getNisarRemoteSubsetCapability,
   getApplicationEffectiveCapability,
@@ -8264,6 +8265,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         expected_workbench_revision: session.sourceBatchRevision,
         subset_draft_geometry: structuredClone(draft.requestedGeometry) as DesktopJsonObject,
         selected_frequency: draft.selectedFrequency,
+        selected_frequencies: [draft.selectedFrequency],
         selected_polarizations: [...draft.selectedPolarizations],
       });
       if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
@@ -11227,24 +11229,79 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     route === "settings" ? lastNonSettingsRouteRef.current || "agent" : route;
   effectivePageRouteRef.current = effectivePageRoute;
 
-  const prevEffectiveRouteSyncRef = useRef<ShellRoute>(effectivePageRoute);
+  const prevWorkbenchRouteSyncRef = useRef<ShellRoute>(route);
   useEffect(() => {
-    const prev = prevEffectiveRouteSyncRef.current;
-    prevEffectiveRouteSyncRef.current = effectivePageRoute;
-    if (prev !== "workbench" && effectivePageRoute === "workbench" && !isFixtureBackend()) {
-      const view = batchFor(activeResourceIdRef.current);
-      if (view?.batch_id && (displayedBatchRef.current !== view.batch_id || scenesRef.current.length === 0)) {
-        const resIdAtStart = activeResourceIdRef.current;
-        void getBatchPage(view.batch_id, view.revision ?? 0, 0, RESULT_PAGE_SIZE)
-          .then((page) => {
-            if (activeResourceIdRef.current === resIdAtStart && page.batch_id === view.batch_id) {
-              applyFirstBatchPage(page);
-            }
-          })
-          .catch(() => {});
+    const prev = prevWorkbenchRouteSyncRef.current;
+    prevWorkbenchRouteSyncRef.current = route;
+    if (prev === "workbench" || route !== "workbench") return;
+
+    let cancelled = false;
+    const resourceId = activeResourceIdRef.current;
+    const loadView = async (batch: { batch_id: string; revision: number }) => {
+      const generation = sourceSwitchGenerationRef.current;
+      const searchGeneration = searchRunTokenRef.current;
+      const page = await getBatchPage(batch.batch_id, batch.revision, 0, RESULT_PAGE_SIZE);
+      if (
+        cancelled ||
+        generation !== sourceSwitchGenerationRef.current ||
+        searchGeneration !== searchRunTokenRef.current ||
+        activeResourceIdRef.current !== resourceId
+      ) {
+        return;
       }
-    }
-  }, [effectivePageRoute, batchFor, applyFirstBatchPage]);
+      const latest = batchFor(resourceId);
+      if (!latest || latest.batch_id !== batch.batch_id || latest.revision !== batch.revision) return;
+      applyFirstBatchPage(page);
+    };
+
+    void (async () => {
+      const searchGeneration = searchRunTokenRef.current;
+      try {
+        const rawViews = await getSourceViews({ fresh: true });
+        if (
+          cancelled ||
+          activeResourceIdRef.current !== resourceId ||
+          searchGeneration !== searchRunTokenRef.current
+        ) return;
+        const previousBatch = batchFor(resourceId);
+        const views = filterVisibleSourceViews(rawViews);
+        const nextView = views.find((view) => view.resource_id === resourceId);
+        sourceViewsRef.current = views;
+        setSourceViews(views);
+
+        // A running search owns the live batch. Re-reading source_views here
+        // still refreshes its metadata, but must never replace that live batch
+        // with the previous frozen snapshot. Direct (non-batch) geodata rows
+        // have no source-view authority either.
+        if (searchingRef.current || activeSearchIdRef.current || nonBatchScenesActiveRef.current) return;
+        const nextBatch = nextView?.batch_id
+          ? { batch_id: nextView.batch_id, revision: nextView.revision ?? 0 }
+          : null;
+        if (!nextBatch) return;
+        const sourceViewChanged =
+          !previousBatch ||
+          previousBatch.batch_id !== nextBatch.batch_id ||
+          previousBatch.revision !== nextBatch.revision;
+        const displayedBatchMissing = displayedBatchRef.current !== nextBatch.batch_id;
+        if (!sourceViewChanged && !displayedBatchMissing && scenesRef.current.length > 0) return;
+        await loadView(nextBatch);
+      } catch {
+        if (
+          cancelled ||
+          activeResourceIdRef.current !== resourceId ||
+          searchGeneration !== searchRunTokenRef.current
+        ) return;
+        const current = batchFor(resourceId);
+        if (!current?.batch_id || nonBatchScenesActiveRef.current) return;
+        if (displayedBatchRef.current === current.batch_id && scenesRef.current.length > 0) return;
+        await loadView(current).catch(() => {});
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [route, batchFor, applyFirstBatchPage, filterVisibleSourceViews]);
 
   // 彻底隔离对话（草稿与已有会话）与地图工作台：仅允许通过单向上图显式同步。
   // `hasActiveAgentSession` 在新对话点击的同一渲染立即为 false；工作区还按
@@ -12848,8 +12905,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             </div>
           )}
 
-          {workbenchMountReady && effectivePageRoute === "workbench" && (
-            <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden flex-col", route === "settings" && "hidden")}>
+          {workbenchMountReady && (
+            <div
+              data-testid="map-workbench-page"
+              className={cn("flex flex-1 min-w-0 h-full overflow-hidden flex-col", (route === "settings" || effectivePageRoute !== "workbench") && "hidden")}
+            >
               {/* Failover Banner */}
               {failoverBanner && (
                 <div
@@ -12887,6 +12947,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               )}
 
               <ManualWorkbench
+              isVisible={route === "workbench"}
               hideMultiProviderSelector
               forceExpandSearchSignal={tourExpandSearchSignal}
               onConditionRemoved={handleConditionRemoved}
@@ -12964,7 +13025,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFrameChange={setFrame}
               searching={searching}
               searchError={searchError}
-              onTriggerSearch={handleTriggerSearch}
+              onTriggerSearch={() => void handleTriggerSearch({ bypassCache: true })}
               onRefreshSearch={() => void handleTriggerSearch({ bypassCache: true })}
               activeSourceView={activeSourceView}
               frozenSearchRequest={activeSourceView?.batch_id ? batchSearchRequests.get(activeSourceView.batch_id) ?? null : null}
@@ -14362,7 +14423,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           onSubmitRslcBatch={
             nisarMultiLevelModalSession.batchId && typeof nisarMultiLevelModalSession.batchRevision === "number"
-              ? async ({ frequency, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
+              ? async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
                   const confirmSearchToken = searchRunTokenRef.current;
                   const confirmSourceGen = sourceSwitchGenerationRef.current;
                   const confirmModeGen = modeSwitchGenerationRef.current;
@@ -14371,7 +14432,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     source_item_ids: targetSceneIds,
                     expected_workbench_revision: nisarMultiLevelModalSession.batchRevision!,
                     subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
-                    selected_frequency: frequency,
+                    selected_frequency: subFreqs?.[0] ?? "A",
+                    selected_frequencies: subFreqs ?? ["A"],
                     selected_polarizations: [...subPols],
                   });
                   if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
@@ -14409,6 +14471,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
               : undefined
           }
+          onSubmitBackgroundBatchSubset={async ({ requests }) => {
+            const res = (await submitNisarSubsetDownloadBatch(
+              requests.map((req) => ({
+                url: req.url,
+                granule_id: req.scene.scene_id,
+                product_level: req.productLevel,
+                band: req.band,
+                bbox_wgs84: [req.bbox.west, req.bbox.south, req.bbox.east, req.bbox.north],
+                output_dir: req.outputDir,
+                frequencies: req.frequencies,
+                estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
+                datasets: req.datasets,
+              })),
+            )) as Record<string, any> | null;
+            if (!res || res.ok !== true || res.queued !== true) {
+              return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };
+            }
+            return { ok: true, queued: true };
+          }}
           onClose={() => setNisarMultiLevelModalSession(null)}
           onSubmitted={async () => {
             setDownloadDrawerOpen(true);

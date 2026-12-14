@@ -43,7 +43,7 @@ test("W5-8 R7 设置/地图/历史细节（纯逻辑与源码形状）", async (
 
   await suite.test("2. 地图浮层 Esc 处理在偏好设置打开时让位", () => {
     const src = read("../../components/desktop/ManualWorkbench.tsx");
-    const start = src.indexOf('if (panelMode !== "overlay") return;');
+    const start = src.indexOf('if (!isVisible || panelMode !== "overlay") return;');
     assert.ok(start >= 0);
     const handler = src.slice(start, src.indexOf("window.addEventListener", start));
     assert.ok(

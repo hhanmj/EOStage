@@ -230,10 +230,11 @@ export class UnifiedClient {
     });
   }
 
-  public async sourceViews(): Promise<SourceView[]> {
-    return this.deduplicateInFlight("application_source_views", async () => {
-      return (await this.invoke("application_source_views")) as SourceView[];
-    });
+  public async sourceViews(options?: { fresh?: boolean }): Promise<SourceView[]> {
+    const read = async () => (await this.invoke("application_source_views")) as SourceView[];
+    // Route reconciliation must observe its own read snapshot instead of
+    // inheriting an older in-flight response that a new search may supersede.
+    return options?.fresh ? read() : this.deduplicateInFlight("application_source_views", read);
   }
 
   public async searchStart(

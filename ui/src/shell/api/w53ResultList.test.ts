@@ -708,9 +708,35 @@ test("W5-3b 源码级门禁断言", async (t) => {
 });
 
 import {
+  shouldShowStaleBatchBanner,
   staleSearchBatchAgeDays,
   staleSearchBatchAgeLabel,
+  type StaleBatchBannerState,
 } from "./manualConditionsLogic.ts";
+
+test("shouldShowStaleBatchBanner hides stale metadata while searching and for a newer displayed batch", () => {
+  const base: StaleBatchBannerState = {
+    searching: false,
+    isSearching: false,
+    deliveryLoading: false,
+    sourceViewLoading: false,
+    sourceViewError: false,
+    hasLastErrorWithBatch: false,
+    scientificMode: "sar",
+    activeResourceId: "science.sentinel-1.standard.v1",
+    activeSourceViewBatchId: "batch-old",
+    displayedBatchId: "batch-old",
+    headlineCount: 2,
+    staleAgeLabel: "9 天前",
+  };
+  assert.equal(shouldShowStaleBatchBanner(base), true);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, searching: true }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, isSearching: true }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, deliveryLoading: true }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, displayedBatchId: "batch-new" }), false);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, displayedBatchId: null }), true);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, staleAgeLabel: null }), false);
+});
 
 test("staleSearchBatchAgeDays & staleSearchBatchAgeLabel detect batches older than 24h", () => {
   const now = new Date("2026-11-25T12:00:00Z");

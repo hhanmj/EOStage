@@ -666,6 +666,11 @@ pub struct NisarPrepareSubsetIntentV2Request {
     pub expected_workbench_revision: u64,
     pub subset_draft_geometry: serde_json::Map<String, Value>,
     pub selected_frequency: String,
+    /// All selected frequency groups (`A`/`B`); empty defaults to the single
+    /// primary frequency (backward compatible). Dual-frequency writes both
+    /// groups into the single `*_SUBSET.h5`.
+    #[serde(default)]
+    pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
 }
 
@@ -723,6 +728,10 @@ pub struct NisarPrepareSubsetBatchV2Request {
     pub expected_workbench_revision: u64,
     pub subset_draft_geometry: serde_json::Map<String, Value>,
     pub selected_frequency: String,
+    /// All selected frequency groups (`A`/`B`); empty defaults to the single
+    /// primary frequency. Dual-frequency writes both groups into one file.
+    #[serde(default)]
+    pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
 }
 
@@ -1616,6 +1625,7 @@ impl ApplicationService {
                 expected_workbench_revision: request.expected_workbench_revision,
                 subset_draft_geometry: request.subset_draft_geometry.clone(),
                 selected_frequency: request.selected_frequency.clone(),
+                selected_frequencies: request.selected_frequencies.clone(),
                 selected_polarizations: request.selected_polarizations.clone(),
             };
             let context = self.prepare_nisar_subset_context_v2(&single, false)?;
@@ -1664,6 +1674,13 @@ impl ApplicationService {
                 .clone(),
             selected_frequency: frequency_name_v2(&request.prepared_intent.selected_frequency)
                 .to_owned(),
+            selected_frequencies: request
+                .prepared_intent
+                .selected_frequencies
+                .iter()
+                .map(frequency_name_v2)
+                .map(str::to_owned)
+                .collect(),
             selected_polarizations: request.prepared_intent.selected_polarizations.clone(),
         };
         let prepared = self.prepare_nisar_subset_context_v2(&prepare_request, true)?;
@@ -1681,6 +1698,18 @@ impl ApplicationService {
         task_item.metadata.insert(
             "delivery_kind".to_owned(),
             Value::String("remote_derived_subset_v2".to_owned()),
+        );
+        // Auditable execution-mode markers: the entry's EFFECTIVE execution is
+        // HTTP Range subsetting (never the source asset's complete-hdf5
+        // archive-first strategy carried in execution_policy). The worker's
+        // fail-closed gate enforces the same invariant at execution time.
+        task_item.metadata.insert(
+            "subset_execution_mode".to_owned(),
+            Value::String("http_range".to_owned()),
+        );
+        task_item.metadata.insert(
+            "nisar_subset_transfer_mode".to_owned(),
+            Value::String("remote_range".to_owned()),
         );
         embed_nisar_subset_prepared_intent_v2_envelope(
             &mut task_item.metadata,
@@ -1768,6 +1797,13 @@ impl ApplicationService {
                     .clone(),
                 selected_frequency: frequency_name_v2(&item.prepared_intent.selected_frequency)
                     .to_owned(),
+                selected_frequencies: item
+                    .prepared_intent
+                    .selected_frequencies
+                    .iter()
+                    .map(frequency_name_v2)
+                    .map(str::to_owned)
+                    .collect(),
                 selected_polarizations: item.prepared_intent.selected_polarizations.clone(),
             };
             let prepared = self.prepare_nisar_subset_context_v2(&prepare_request, false)?;
@@ -1791,6 +1827,17 @@ impl ApplicationService {
             task_item.metadata.insert(
                 "delivery_kind".to_owned(),
                 Value::String("remote_derived_subset_v2".to_owned()),
+            );
+            // Auditable execution-mode markers (see confirm_nisar_subset_task_v2):
+            // effective execution is HTTP Range subsetting, never the
+            // complete-hdf5 archive-first strategy on the copied execution_policy.
+            task_item.metadata.insert(
+                "subset_execution_mode".to_owned(),
+                Value::String("http_range".to_owned()),
+            );
+            task_item.metadata.insert(
+                "nisar_subset_transfer_mode".to_owned(),
+                Value::String("remote_range".to_owned()),
             );
             embed_nisar_subset_prepared_intent_v2_envelope(
                 &mut task_item.metadata,
@@ -2267,11 +2314,14 @@ impl ApplicationService {
                 request.selected_polarizations.clone(),
             )?
         } else {
+            let selected_frequencies =
+                parse_v2_frequency_set(selected_frequency.clone(), &request.selected_frequencies)?;
             prepare_nisar_subset_intent_v2(
                 &source_item,
                 AsfNisarSubsetPreparedIntentDraftV2 {
                     requested_geometry: request.subset_draft_geometry.clone(),
                     selected_frequency,
+                    selected_frequencies,
                     selected_polarizations: request.selected_polarizations.clone(),
                 },
             )
@@ -2513,6 +2563,7 @@ fn build_nisar_append_task_items_v2(
                         .canonical_geojson
                         .clone(),
                     selected_frequency: authority.intent.selected_frequency.clone(),
+                    selected_frequencies: authority.intent.selected_frequencies.clone(),
                     selected_polarizations: authority.intent.selected_polarizations.clone(),
                 },
             )
@@ -2520,6 +2571,7 @@ fn build_nisar_append_task_items_v2(
         };
         if intent.requested_geometry != authority.intent.requested_geometry
             || intent.selected_frequency != authority.intent.selected_frequency
+            || intent.selected_frequencies != authority.intent.selected_frequencies
             || intent.selected_polarizations != authority.intent.selected_polarizations
         {
             return Err(ApplicationServiceError::NisarSubsetV2PreparedIntentIdentityMismatch);
@@ -2711,6 +2763,7 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
         source_footprint,
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations,
     })
     .map_err(map_v2_core_error)
@@ -2815,6 +2868,39 @@ fn parse_v2_frequency(value: &str) -> Result<NisarSubsetFrequency, ApplicationSe
         "B" => Ok(NisarSubsetFrequency::B),
         _ => Err(ApplicationServiceError::NisarSubsetV2UnsupportedFrequency),
     }
+}
+
+/// Parse the multi-select frequency set: `A`/`B` codes (and their
+/// `frequencyA`/`frequencyB` aliases), deduped in order, skipping invalid
+/// entries; falls back to the single primary frequency when empty so older
+/// single-frequency callers keep working. Dual-frequency (A+B) writes both
+/// groups into the single `*_SUBSET.h5`.
+fn parse_v2_frequency_set(
+    primary: NisarSubsetFrequency,
+    requested: &[String],
+) -> Result<Vec<NisarSubsetFrequency>, ApplicationServiceError> {
+    let mut frequencies: Vec<NisarSubsetFrequency> = Vec::new();
+    for raw in requested {
+        let normalized = raw.trim();
+        let code = if normalized.eq_ignore_ascii_case("A")
+            || normalized.eq_ignore_ascii_case("frequencyA")
+        {
+            NisarSubsetFrequency::A
+        } else if normalized.eq_ignore_ascii_case("B")
+            || normalized.eq_ignore_ascii_case("frequencyB")
+        {
+            NisarSubsetFrequency::B
+        } else {
+            continue;
+        };
+        if !frequencies.contains(&code) {
+            frequencies.push(code);
+        }
+    }
+    if frequencies.is_empty() {
+        frequencies.push(primary);
+    }
+    Ok(frequencies)
 }
 
 fn frequency_name_v2(value: &NisarSubsetFrequency) -> &'static str {

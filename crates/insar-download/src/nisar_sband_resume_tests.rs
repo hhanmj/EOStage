@@ -25,6 +25,7 @@ fn sband_work(case: &ReadyCase, source_path: &Path) -> (DownloadWork, NisarSubse
         source_footprint: seed.source_footprint_geometry.canonical_geojson,
         requested_geometry: seed.requested_geometry.canonical_geojson,
         selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
         selected_polarizations: vec!["RH".to_owned(), "RV".to_owned()],
     })
     .unwrap();

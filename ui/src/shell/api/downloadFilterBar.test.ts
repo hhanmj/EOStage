@@ -109,7 +109,7 @@ test("taskProductBadgeMeta 细分 Sentinel-1 SLC/GRD 与 NISAR S/L 裁剪/完整
       dataset: "sar.nisar.s.ssar.rslc.v1",
       task_type: "nisar_subset",
     }),
-    { label: "NISAR S · 裁剪", isSubset: true, modeLabel: "裁剪" }
+    { label: "NISAR S · 字节区间裁剪", isSubset: true, modeLabel: "字节区间裁剪 (HTTP Range Subset)" }
   );
   assert.deepEqual(
     taskProductBadgeMeta({
@@ -117,7 +117,7 @@ test("taskProductBadgeMeta 细分 Sentinel-1 SLC/GRD 与 NISAR S/L 裁剪/完整
       dataset: "sar.nisar.l.rslc.provisional.v1",
       task_type: "nisar_complete",
     }),
-    { label: "NISAR L · 完整", isSubset: false, modeLabel: "完整" }
+    { label: "NISAR L · 整档下载", isSubset: false, modeLabel: "整档下载 (Full Archive)" }
   );
 });
 

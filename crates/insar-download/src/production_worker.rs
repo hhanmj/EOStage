@@ -489,6 +489,27 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
         self.publish_with(None);
     }
 
+    /// Truthful Range V2 progress: publish the planned SUBSET transfer bytes
+    /// from the frozen plan as the item's total_bytes, so the Download
+    /// Center never shows the full-scene archive size (tens of GB) on a
+    /// Range V2 subset task. Published once, before any science byte moves.
+    fn report_planned_total_bytes(&mut self, planned_bytes: u64) {
+        if planned_bytes == 0 {
+            return;
+        }
+        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        (self.sink)(DownloadItemProgress {
+            task_id: self.task_id.clone(),
+            item_id: self.item_id.clone(),
+            status: DownloadItemStatus::Active,
+            bytes_completed: self.observed_bytes,
+            total_bytes: Some(planned_bytes),
+            bytes_per_second: self.observed_bytes as f64 / elapsed,
+            attempt: 1,
+            updated_at: timestamp_now(),
+        });
+    }
+
     fn publish_with(&mut self, bytes_per_second: Option<f64>) {
         self.publish_row(DownloadItemStatus::Active, bytes_per_second);
     }
@@ -506,6 +527,26 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
             updated_at: timestamp_now(),
         });
         self.last_published_bytes = self.observed_bytes;
+    }
+}
+
+#[cfg(all(test, feature = "nisar-subset-production"))]
+mod planned_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn planned_total_bytes_publishes_real_subset_estimate_before_transfer() {
+        let mut rows = Vec::new();
+        let planned = 158_000_000_u64;
+        let mut sink = |row| rows.push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new("task", "item", &mut sink);
+            reporter.report_planned_total_bytes(planned);
+        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total_bytes, Some(planned));
+        assert_eq!(rows[0].bytes_completed, 0);
+        assert_eq!(rows[0].status, DownloadItemStatus::Active);
     }
 }
 
@@ -1554,6 +1595,18 @@ impl ProductionDownloadWorker {
             return nisar_v2_stopped_result(&work, destination, &control);
         }
         let physical = completed.physical_execution_plan().clone();
+        // Truthful Range V2 progress: publish metadata bytes already observed
+        // plus the REAL remaining planned subset execution ranges as the
+        // item's total_bytes — never the full-scene archive size. Published
+        // before any science byte moves.
+        if let Ok(planned_bytes) = physical.estimated_execution_transfer_response_bytes() {
+            // `observed_bytes` already includes metadata/planning responses;
+            // the physical estimate covers the remaining execution ranges.
+            // Their sum is the honest end-to-end transfer total.
+            progress_reporter.report_planned_total_bytes(
+                planned_bytes.saturating_add(progress_reporter.observed_bytes),
+            );
+        }
         // Issue #8 slice 6: a frozen plan, including one frozen before output
         // admission existed, is admitted again before any science request.
         if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output(
@@ -2110,6 +2163,22 @@ impl DownloadWorker for ProductionDownloadWorker {
         store: Option<&NisarExecutionPlanFreezeAuthority>,
     ) -> crate::LocalScanVerdict {
         use crate::LocalScanVerdict as Verdict;
+        // Fail-closed consistency gate (mirrors execute_with_store): a
+        // subset intent envelope paired with a foreign/missing delivery
+        // strategy must never be released to the complete-archive route.
+        if work
+            .item
+            .metadata
+            .contains_key("nisar_subset_prepared_intent_v2_envelope")
+            && work
+                .item
+                .metadata
+                .get("delivery_kind")
+                .and_then(serde_json::Value::as_str)
+                != Some(NISAR_SUBSET_V2_DELIVERY_KIND)
+        {
+            return Verdict::Stopped;
+        }
         if work
             .item
             .metadata
@@ -2194,6 +2263,32 @@ impl ProductionDownloadWorker {
         store: Option<&NisarExecutionPlanFreezeAuthority>,
         progress: &mut dyn FnMut(DownloadItemProgress),
     ) -> DownloadItemResult {
+        // Fail-closed intent/execution-strategy consistency gate: a NISAR
+        // subset item carrying the remote_range prepared-intent envelope
+        // MUST execute through the HTTP Range subset route. If the entry
+        // metadata ever carries the subset intent together with a strategy
+        // that would route to the complete-archive download (delivery_kind
+        // missing/foreign while the envelope is present), refuse loudly —
+        // NEVER silently download the full multi-GB archive.
+        if work
+            .item
+            .metadata
+            .contains_key("nisar_subset_prepared_intent_v2_envelope")
+            && work
+                .item
+                .metadata
+                .get("delivery_kind")
+                .and_then(serde_json::Value::as_str)
+                != Some(NISAR_SUBSET_V2_DELIVERY_KIND)
+        {
+            return failure_result(
+                &work,
+                work.task.output_root.clone(),
+                "NISAR_SUBSET_V2_INTENT_STRATEGY_CONFLICT",
+                "NISAR 子集任务携带 remote_range 裁剪意图，但执行策略与 HTTP Range 裁剪不一致，已阻止整档下载。",
+                false,
+            );
+        }
         if work
             .item
             .metadata
@@ -4931,6 +5026,21 @@ fn nisar_v2_planning_failure_after(
             reason.push_str(" source=tls_certificate");
         }
         reason.push(']');
+    }
+    // Fallback disclosure for the owner: when remote Range planning genuinely
+    // fails, the structured error names the full-scene archive size that was
+    // NOT downloaded, so no silent fallback to a complete-archive download
+    // can ever be mistaken for a subset download.
+    if let Some(full_scene_bytes) = work
+        .item
+        .asset_access
+        .as_ref()
+        .and_then(|asset| asset.expected_size_bytes)
+    {
+        reason.push_str(&format!(
+            " [fallback_disclosure full_scene_bytes={} 未下载；如需完整档案下载须用户显式确认]",
+            full_scene_bytes
+        ));
     }
     failure_result(work, destination, code, &reason, retryable)
 }

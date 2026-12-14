@@ -114,7 +114,10 @@ pub use datav_geometry_verification::{
     DATAV_BATCH_GEOMETRY_RESOLVER_ID, DATAV_BATCH_RESUME_SCHEMA_VERSION,
     DATAV_EXACT_GEOMETRY_RESOLVER_ID, DATAV_GEOMETRY_VERIFICATION_SCHEMA_VERSION,
 };
-pub use external_download_task::{RecordExternalDownloadTaskRequest, RecordedExternalDownloadTask};
+pub use external_download_task::{
+    PendingExternalDownloadTaskRequest, RecordExternalDownloadTaskRequest,
+    RecordedExternalDownloadTask,
+};
 pub use gacos_import_service::GacosCreateImportTaskRequest;
 pub use gacos_result_service::{GacosCreateResultTaskRequest, GacosSupplyResultLinkRequest};
 pub use gacos_service::{GacosConfirmRequest, GacosRequestError};
@@ -4910,6 +4913,13 @@ impl ApplicationService {
                 // its arrived rows; it never silently reads as complete.
                 if self.config.is_business() {
                     store.interrupt_loading_search_batches()?;
+                    // Startup recovery for orphaned background NISAR subset
+                    // rows: a job that died with the process leaves its Store
+                    // row stuck Queued/Running forever; mark those Failed so
+                    // Download Center never shows a permanently stuck row.
+                    store.reconcile_stale_external_download_tasks(
+                        &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    )?;
                     if matches!(
                         self.business_factory,
                         Some(BusinessRuntimeFactory::Production { .. })

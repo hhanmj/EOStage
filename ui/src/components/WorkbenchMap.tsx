@@ -2793,6 +2793,8 @@ function UiSmokeMapChecks({ aoiOverlayRendered }: { aoiOverlayRendered: boolean 
 }
 
 export interface WorkbenchMapProps {
+  /** False when a kept-mounted workbench is hidden behind another shell route. */
+  isVisible?: boolean;
   bbox?: Bbox | null;
   aoiBbox?: Bbox | null;
   aoiGeometry?: Json | null;
@@ -2990,6 +2992,7 @@ function WorkbenchMapComponent({
   hideDownloadEntry = false,
   hideDefaultLegend = false,
   drawDisabled = false,
+  isVisible = true,
   topControls,
   verticalTopRightControls = false,
   topOverlayOffsetClass = "top-3",
@@ -5011,7 +5014,7 @@ function WorkbenchMapComponent({
           terrainEnabled={terrainEnabled}
           placeLabelMode={effectivePlaceLabelMode}
           drawMode={drawMode}
-          drawActive={drawDisabled ? false : drawActive}
+          drawActive={!isVisible || drawDisabled ? false : drawActive}
           clearEpoch={mapClearEpoch}
           onRectDraw={onRectDraw}
           onPolygonDraw={onPolygonDraw}
@@ -5878,7 +5881,7 @@ function WorkbenchMapComponent({
         />
         <DrawLayer
           mode={drawMode}
-          active={!drawDisabled && drawActive}
+          active={isVisible && !drawDisabled && drawActive}
           onRect={onRectDraw}
           onPolygon={onPolygonDraw}
           onPoint={onPointDraw}

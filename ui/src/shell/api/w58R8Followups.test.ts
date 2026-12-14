@@ -240,7 +240,7 @@ test("W5-8 R8 条目 1：DesktopAgentWorkbench 给确认卡传来源显示名", 
 
 test("W5-8 R8 条目 5：地图浮层 Esc 处理跳过已被消费的事件", () => {
   const src = read("../../components/desktop/ManualWorkbench.tsx");
-  const start = src.indexOf('if (panelMode !== "overlay") return;');
+  const start = src.indexOf('if (!isVisible || panelMode !== "overlay") return;');
   assert.ok(start >= 0);
   const handler = src.slice(start, src.indexOf("window.addEventListener", start));
   assert.ok(

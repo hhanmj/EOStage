@@ -638,6 +638,38 @@ export function demStartResultLine(
 
 export const STALE_SEARCH_BATCH_AGE_MS = 24 * 60 * 60 * 1000;
 
+export interface StaleBatchBannerState {
+  searching: boolean;
+  isSearching: boolean;
+  deliveryLoading: boolean;
+  sourceViewLoading: boolean;
+  sourceViewError: boolean;
+  hasLastErrorWithBatch: boolean;
+  scientificMode: string;
+  activeResourceId: string;
+  activeSourceViewBatchId?: string | null;
+  displayedBatchId?: string | null;
+  headlineCount: number;
+  staleAgeLabel: string | null;
+}
+
+/** The persisted source-view age is shown only for the batch actually displayed. */
+export function shouldShowStaleBatchBanner(state: StaleBatchBannerState): boolean {
+  return !state.searching
+    && !state.isSearching
+    && !state.deliveryLoading
+    && !state.sourceViewLoading
+    && !state.sourceViewError
+    && !state.hasLastErrorWithBatch
+    && state.scientificMode === "sar"
+    && state.activeResourceId !== "atmospheric.gacos.ztd.v1"
+    && state.activeResourceId !== "orbit.sentinel-1.poeorb.v1"
+    && Boolean(state.activeSourceViewBatchId)
+    && (!state.displayedBatchId || state.activeSourceViewBatchId === state.displayedBatchId)
+    && state.headlineCount > 0
+    && state.staleAgeLabel !== null;
+}
+
 export function staleSearchBatchAgeDays(
   searchedAt?: string | null,
   now: Date = new Date()

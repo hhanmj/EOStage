@@ -2368,7 +2368,7 @@ pub(crate) fn reject_closed_task(connection: &Connection, task_id: &str) -> Resu
     }
 }
 
-fn load_runtime_snapshot_connection(
+pub(crate) fn load_runtime_snapshot_connection(
     connection: &Connection,
     task_id: &str,
 ) -> Result<Option<TaskRuntimeSnapshot>, StoreError> {

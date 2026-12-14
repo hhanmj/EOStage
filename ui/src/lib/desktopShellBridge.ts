@@ -1301,6 +1301,7 @@ export type DesktopNisarPrepareSubsetBatchV2Request = {
   expected_workbench_revision: number;
   subset_draft_geometry: DesktopJsonObject;
   selected_frequency: "A" | "B";
+  selected_frequencies?: ("A" | "B")[];
   selected_polarizations: string[];
 };
 
@@ -1777,6 +1778,8 @@ export type DesktopApplicationBridge = {
   mapgisInspect?(request: any): Promise<any>;
   mapgisConvert?(request: any): Promise<any>;
   openGeodataQuery?(request: any): Promise<any>;
+  nisarSubsetSubmitBackground?(request: any): Promise<any>;
+  nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   fetchGeodataPreviewDataUrl?(url: string): Promise<{ ok: boolean; data_url?: string; error?: string }>;
   inspectLocalPmTiles?(path: string): Promise<LocalPmTilesInfo>;
   readLocalPmTilesTile?(

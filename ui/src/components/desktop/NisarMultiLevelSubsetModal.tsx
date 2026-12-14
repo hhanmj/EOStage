@@ -30,6 +30,18 @@ import {
 } from "@/lib/storagePathValidation";
 import type { SceneRow } from "@/shell/api/types";
 
+export interface NisarBackgroundSubsetRequest {
+  scene: SceneRow;
+  url: string;
+  productLevel: string;
+  band: "L" | "S";
+  bbox: Bbox;
+  outputDir: string;
+  frequencies: ("frequencyA" | "frequencyB")[];
+  datasets: string[];
+  estimatedSubsetBytes: number;
+}
+
 export interface NisarMultiLevelSubsetModalProps {
   productLevel: string;
   band: "L" | "S";
@@ -50,7 +62,8 @@ export interface NisarMultiLevelSubsetModalProps {
     commonPolarizations: string[];
   }>;
   onSubmitRslcBatch?: (opts: {
-    frequency: "A" | "B";
+    frequency?: "A" | "B";
+    frequencies?: ("A" | "B")[];
     polarizations: string[];
     aoiBbox: Bbox;
     aoiGeometry: Json;
@@ -58,6 +71,13 @@ export interface NisarMultiLevelSubsetModalProps {
     estimatedSubsetBytes: number;
     targetSceneIds: string[];
   }) => Promise<void>;
+  /**
+   * Non-RSLC levels (GSLC/GCOV/...) have no V2 Store task path: submit each
+   * scene's remote HDF5 HTTP Range subset as a background job and return
+   * immediately. Must NEVER execute the download inline.
+   */
+  onSubmitBackgroundSubset?: (req: NisarBackgroundSubsetRequest) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
+  onSubmitBackgroundBatchSubset?: (req: { requests: NisarBackgroundSubsetRequest[] }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   onClose: () => void;
   onSubmitted: () => Promise<void> | void;
 }
@@ -143,13 +163,24 @@ function bboxFromGeometryOrMeta(scene: SceneRow): Bbox | null {
       crs: "EPSG:4326",
     };
   }
-  const geom = scene.footprint_geojson as { coordinates?: unknown } | null;
-  const ring = Array.isArray(geom?.coordinates) ? (geom.coordinates[0] as unknown) : null;
-  if (Array.isArray(ring) && ring.length >= 3) {
-    let w = Infinity;
-    let s = Infinity;
-    let e = -Infinity;
-    let n = -Infinity;
+  const geom = scene.footprint_geojson as { type?: string; coordinates?: unknown } | null;
+  // Scan EVERY ring of EVERY polygon (Polygon / MultiPolygon / nested
+  // FeatureCollection rings), not just coordinates[0]: a MultiPolygon
+  // footprint whose second polygon lies west/south of the first would
+  // otherwise produce a too-small bbox and under-estimate the AOI overlap.
+  const rings: number[][][] = [];
+  if (geom?.type === "Polygon" && Array.isArray(geom.coordinates)) {
+    for (const ring of geom.coordinates) if (Array.isArray(ring)) rings.push(ring as number[][]);
+  } else if (geom?.type === "MultiPolygon" && Array.isArray(geom.coordinates)) {
+    for (const poly of geom.coordinates) {
+      if (Array.isArray(poly)) for (const ring of poly) if (Array.isArray(ring)) rings.push(ring as number[][]);
+    }
+  }
+  let w = Infinity;
+  let s = Infinity;
+  let e = -Infinity;
+  let n = -Infinity;
+  for (const ring of rings) {
     for (const pt of ring) {
       if (Array.isArray(pt) && pt.length >= 2) {
         const lon = Number(pt[0]);
@@ -162,9 +193,9 @@ function bboxFromGeometryOrMeta(scene: SceneRow): Bbox | null {
         }
       }
     }
-    if (Number.isFinite(w) && Number.isFinite(s)) {
-      return { west: w, south: s, east: e, north: n, crs: "EPSG:4326" };
-    }
+  }
+  if (Number.isFinite(w) && Number.isFinite(s) && e > w && n > s) {
+    return { west: w, south: s, east: e, north: n, crs: "EPSG:4326" };
   }
   return null;
 }
@@ -240,6 +271,8 @@ export function NisarMultiLevelSubsetModal({
   rslcSelections,
   onPreflightRslcBatch,
   onSubmitRslcBatch,
+  onSubmitBackgroundSubset,
+  onSubmitBackgroundBatchSubset,
   onClose,
   onSubmitted,
 }: NisarMultiLevelSubsetModalProps) {
@@ -253,30 +286,60 @@ export function NisarMultiLevelSubsetModal({
     return { west: 117.15, south: 31.78, east: 117.35, north: 31.95, crs: "EPSG:4326" };
   }, [aoiBbox, scenes]);
 
-  const initialRslcFreq =
-    rslcSelections && rslcSelections.length > 0 && rslcSelections[0].frequency === "B"
-      ? "frequencyB"
-      : "frequencyA";
+  const initialRslcFreqs: ("frequencyA" | "frequencyB")[] = (() => {
+    // Owner-approved default: BOTH frequencyA + frequencyB checked (L-band
+    // split-spectrum ionospheric correction); frequencyB is 5 MHz ~1/8 the
+    // size of frequencyA. If the batch metadata advertises neither, fall
+    // back to frequencyA only.
+    if (!rslcSelections || rslcSelections.length === 0) return ["frequencyA"];
+    const codes = new Set(
+      rslcSelections
+        .filter((sel) => sel && sel.polarizations && sel.polarizations.length > 0)
+        .map((sel) => sel.frequency),
+    );
+    const both: ("frequencyA" | "frequencyB")[] = [];
+    if (codes.has("A")) both.push("frequencyA");
+    if (codes.has("B")) both.push("frequencyB");
+    return both.length > 0 ? both : ["frequencyA"];
+  })();
   const [editBbox, setEditBbox] = useState<Bbox>(fallbackBbox);
-  const [frequency, setFrequency] = useState<"frequencyA" | "frequencyB">(initialRslcFreq);
+  const [selectedFrequencies, setSelectedFrequencies] = useState<("frequencyA" | "frequencyB")[]>(
+    initialRslcFreqs,
+  );
 
+  // Polarization choices: union across ALL selected frequencies (multi-select
+  // frequencyA + frequencyB), with smart HH default (fall back to the first
+  // available co-pol when a granule has no HH so users never submit an empty
+  // channel).
   const layerChoices = useMemo(() => {
     if (level !== "RSLC" || !rslcSelections || rslcSelections.length === 0) {
       return baseChoices;
     }
-    const freqCode = frequency === "frequencyB" ? "B" : "A";
-    const match = rslcSelections.find((sel) => sel.frequency === freqCode) ?? rslcSelections[0];
-    if (!match || match.polarizations.length === 0) {
-      return baseChoices;
+    const freqCodes = selectedFrequencies.map((f) => (f === "frequencyB" ? "B" : "A"));
+    const matches = rslcSelections.filter((sel) => freqCodes.includes(sel.frequency));
+    const allPols: string[] = [];
+    for (const match of matches) {
+      for (const pol of match.polarizations) {
+        if (!allPols.includes(pol)) allPols.push(pol);
+      }
     }
+    if (allPols.length === 0) return baseChoices;
     const baseById = new Map(baseChoices.map((c) => [c.id, c]));
-    return match.polarizations.map((pol, index) => {
+    const defaultPolId =
+      allPols.includes("HH") || allPols.includes("VV")
+        ? allPols.includes("HH")
+          ? "HH"
+          : allPols.includes("VV")
+            ? "VV"
+            : allPols[0]
+        : allPols[0];
+    return allPols.map((pol) => {
       const known = baseById.get(pol);
       return known
-        ? known
-        : { id: pol, label: `${pol} 极化复影像 (SLC)`, defaultChecked: index < 2 };
+        ? { ...known, defaultChecked: pol === defaultPolId }
+        : { id: pol, label: `${pol} 极化复影像 (SLC)`, defaultChecked: pol === defaultPolId };
     });
-  }, [baseChoices, frequency, level, rslcSelections]);
+  }, [baseChoices, level, rslcSelections, selectedFrequencies]);
 
   const [selectedLayers, setSelectedLayers] = useState<string[]>(() =>
     layerChoices.filter((c) => c.defaultChecked).map((c) => c.id),
@@ -344,10 +407,27 @@ export function NisarMultiLevelSubsetModal({
       const fp = bboxFromGeometryOrMeta(sc);
       const ratio = intersectionAreaRatio(editBbox, fp);
       if (ratio > 0) overlappingCount += 1;
+      // Frequency-aware layer factor: polarizations under frequencyA weigh 1,
+      // those under frequencyB weigh ~1/8 (5 MHz vs 20/40 MHz). HH-only = 1 pol
+      // instead of 2. Multi-frequency (A+B) is the union of both groups.
       const layerFactor =
-        layerChoices.length > 0
-          ? Math.max(0.25, Math.min(1.0, selectedLayers.length / Math.max(1, layerChoices.length)))
-          : 1.0;
+        level === "RSLC" && rslcSelections && rslcSelections.length > 0 && selectedFrequencies.length > 0
+          ? (() => {
+              let weighted = 0;
+              for (const f of selectedFrequencies) {
+                const code = f === "frequencyB" ? "B" : "A";
+                const match = rslcSelections.find((sel) => sel.frequency === code);
+                if (!match || match.polarizations.length === 0) continue;
+                const freqPols = match.polarizations;
+                const selectedInFreq = freqPols.filter((p) => selectedLayers.includes(p)).length;
+                const weight = f === "frequencyB" ? 1 / 8 : 1;
+                weighted += (selectedInFreq / freqPols.length) * weight;
+              }
+              return Math.max(0.05, Math.min(1.0, weighted));
+            })()
+          : layerChoices.length > 0
+            ? Math.max(0.25, Math.min(1.0, selectedLayers.length / Math.max(1, layerChoices.length)))
+            : 1.0;
       const effRatio = ratio > 0 ? ratio : 0;
       ratios.push(effRatio);
       fullBytesSum += sceneFull;
@@ -372,7 +452,7 @@ export function NisarMultiLevelSubsetModal({
       perSceneEstimates,
       perSceneRatios,
     };
-  }, [editBbox, layerChoices.length, level, scenes, selectedLayers.length]);
+  }, [editBbox, layerChoices.length, level, rslcSelections, scenes, selectedFrequencies, selectedLayers.length]);
 
   const footprintGeometries = useMemo<Json[]>(() => {
     return scenes
@@ -426,7 +506,8 @@ export function NisarMultiLevelSubsetModal({
           granule_id: first.scene_id,
           product_level: level,
           band,
-          frequency,
+          frequency: selectedFrequencies[0] === "frequencyB" ? "frequencyB" : "frequencyA",
+          frequencies: selectedFrequencies,
           datasets: selectedLayers,
         },
       })) as Record<string, any> | null;
@@ -470,101 +551,123 @@ export function NisarMultiLevelSubsetModal({
     setSubmitBusy(true);
     setErrorMsg(null);
     setResultNote(null);
-    let succeeded = 0;
-    let totalSavedBytes = 0;
-    const failures: string[] = [];
 
-    try {
-      if (level === "RSLC" && onSubmitRslcBatch) {
-        try {
-          const totalEst = preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum;
-          recordSubsetSizeEstimate({
-            totalEstimatedBytes: totalEst,
-            sceneEstimates: instantEstimate.perSceneEstimates,
-          });
-          await onSubmitRslcBatch({
-            frequency: frequency === "frequencyB" ? "B" : "A",
-            polarizations: selectedLayers,
-            aoiBbox: editBbox,
-            aoiGeometry: requestedGeometry,
-            outputRoot: cleanOut,
-            estimatedSubsetBytes: totalEst,
-            targetSceneIds: scenes.map((sc) => sc.scene_id),
-          });
-          await Promise.resolve(onSubmitted());
-          onClose();
-        } catch (err) {
-          setErrorMsg(formatBridgeErrorValue(err));
-        }
+    // RSLC must always go through the Store-backed V2 task path (prepare →
+    // confirm → start): task creation returns in milliseconds and all
+    // progress/waiting lives in the Download Center. NEVER fall back to an
+    // inline remote HDF5 download here — that would block the modal for the
+    // whole transfer (the subset-size-proportional stall).
+    //
+    // Dual-frequency (frequencyA + frequencyB, the Owner-Option-A default)
+    // ALSO runs through the V2 lifecycle: the prepared intent freezes BOTH
+    // frequency groups and the V2 subsetter writes both into the single
+    // *_SUBSET.h5 (gracefully skipping a granule's missing frequencyB).
+    if (level === "RSLC") {
+      if (!onSubmitRslcBatch) {
+        setErrorMsg(
+          "当前批次缺少可用的 V2 裁剪任务通道（批次或版本缺失），请重新检索 NISAR RSLC 后再试。",
+        );
+        setSubmitBusy(false);
         return;
       }
-
-      for (const sc of scenes) {
-        const url = extractNisarSubsetDownloadUrl(sc);
-        if (!url) {
-          failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
-          continue;
-        }
-        const estSceneBytes =
-          instantEstimate.perSceneEstimates[sc.scene_id] ||
-          (scenes.length > 0 && (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) > 0
-            ? Math.round((preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) / scenes.length)
-            : 0);
-        if (estSceneBytes > 0) {
-          recordSubsetSizeEstimate({
-            totalEstimatedBytes: estSceneBytes,
-            sceneEstimates: { [sc.scene_id]: estSceneBytes },
-          });
-        }
-        try {
-          const res = (await queryOpenGeodata({
-            dataset: "nisar_hdf5_subset",
-            tool_name: "download",
-            bbox: [editBbox.west, editBbox.south, editBbox.east, editBbox.north],
-            code: sc.scene_id,
-            osm_tag: url,
-            output_path: cleanOut,
-            gee_params: {
-              url,
-              granule_id: sc.scene_id,
-              product_level: level,
-              band,
-              frequency,
-              datasets: selectedLayers,
-            },
-          })) as Record<string, any> | null;
-          if (!res || !res.ok) {
-            throw new Error(formatBridgeErrorValue(res) || "HDF5 裁剪任务未返回成功结果");
-          }
-          if (typeof res.task_id === "string" && res.task_id.trim() && estSceneBytes > 0) {
-            recordSubsetSizeEstimate({
-              taskId: res.task_id.trim(),
-              totalEstimatedBytes: estSceneBytes,
-              sceneEstimates: { [sc.scene_id]: estSceneBytes },
-            });
-          }
-          succeeded += 1;
-          totalSavedBytes += Number(res.downloaded_bytes || 0);
-        } catch (err) {
-          failures.push(`${formatHumanSceneLabel(sc)}: ${formatBridgeErrorValue(err)}`);
-        }
-      }
-
-      if (succeeded > 0) {
+      try {
+        const totalEst = preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum;
+        recordSubsetSizeEstimate({
+          totalEstimatedBytes: totalEst,
+          sceneEstimates: instantEstimate.perSceneEstimates,
+        });
+        await onSubmitRslcBatch({
+          frequencies: selectedFrequencies.map((f) => (f === "frequencyB" ? "B" : "A")),
+          polarizations: selectedLayers,
+          aoiBbox: editBbox,
+          aoiGeometry: requestedGeometry,
+          outputRoot: cleanOut,
+          estimatedSubsetBytes: totalEst,
+          targetSceneIds: scenes.map((sc) => sc.scene_id),
+        });
         await Promise.resolve(onSubmitted());
-        const summaryMsg = `已完成 ${succeeded}/${scenes.length} 景 NISAR ${band}-Band ${level} AOI 在线裁剪（生成 ${formatBytes(totalSavedBytes)}）`;
-        setResultNote(summaryMsg);
-        emitTopToast({ tone: "success", text: summaryMsg });
-        if (failures.length === 0) {
-          onClose();
+        onClose();
+      } catch (err) {
+        setErrorMsg(formatBridgeErrorValue(err));
+        setSubmitBusy(false);
+      }
+      return;
+    }
+
+    // Non-RSLC levels (GSLC/GCOV/GUNW/GOFF/ROFF/RIFG) have no V2 Store task
+    // path yet: submit each scene's remote HDF5 HTTP Range subset as a
+    // BACKGROUND job and return immediately. The modal closes; the download
+    // runs off-thread and lands in the Download Center.
+    const requests: NisarBackgroundSubsetRequest[] = [];
+    const failures: string[] = [];
+    for (const sc of scenes) {
+      const url = extractNisarSubsetDownloadUrl(sc);
+      if (!url) {
+        failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
+        continue;
+      }
+      const estSceneBytes =
+        instantEstimate.perSceneEstimates[sc.scene_id] ||
+        (scenes.length > 0 &&
+        (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) > 0
+          ? Math.round(
+              (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) /
+                scenes.length,
+            )
+          : 0);
+      if (estSceneBytes > 0) {
+        recordSubsetSizeEstimate({
+          totalEstimatedBytes: estSceneBytes,
+          sceneEstimates: { [sc.scene_id]: estSceneBytes },
+        });
+      }
+      requests.push({
+        scene: sc,
+        url,
+        productLevel: level,
+        band,
+        bbox: editBbox,
+        outputDir: cleanOut,
+        frequencies: selectedFrequencies,
+        datasets: selectedLayers,
+        estimatedSubsetBytes: estSceneBytes,
+      });
+    }
+    let queued: string[] = [];
+    if (onSubmitBackgroundBatchSubset) {
+      try {
+        const res = await onSubmitBackgroundBatchSubset({ requests });
+        if (!res || res.ok !== true || res.queued !== true) {
+          throw new Error(res?.error || "AOI 裁剪任务提交失败");
+        }
+        queued = requests.map((request) => request.scene.scene_id);
+      } catch (err) {
+        failures.push(formatBridgeErrorValue(err));
+      }
+    } else {
+      for (const request of requests) {
+        try {
+          const res = await onSubmitBackgroundSubset?.(request);
+          if (!res || res.ok !== true || res.queued !== true) {
+            throw new Error(res?.error || "AOI 裁剪任务提交失败");
+          }
+          queued.push(request.scene.scene_id);
+        } catch (err) {
+          failures.push(`${formatHumanSceneLabel(request.scene)}: ${formatBridgeErrorValue(err)}`);
         }
       }
-      if (failures.length > 0) {
-        setErrorMsg(failures.slice(0, 2).join("；"));
-      }
-    } finally {
-      setSubmitBusy(false);
     }
+
+    if (queued.length > 0) {
+      const summaryMsg = `已创建 ${queued.length}/${scenes.length} 景 NISAR ${band}-Band ${level} AOI 裁剪下载任务（后台执行），请在下载中心查看进度。`;
+      setResultNote(summaryMsg);
+      emitTopToast({ tone: "success", text: summaryMsg });
+      onClose();
+    }
+    if (failures.length > 0) {
+      setErrorMsg(failures.slice(0, 2).join("；"));
+    }
+    setSubmitBusy(false);
   };
 
   return (
@@ -739,17 +842,45 @@ export function NisarMultiLevelSubsetModal({
                 <span>频段与科学图层选择</span>
               </div>
               <div className="flex flex-col gap-1">
-                <span className="text-xs text-sp-text-secondary">Frequency 频段</span>
-                <SpSelect
-                  data-testid="nisar-multilevel-frequency-select"
-                  value={frequency}
-                  onChange={(v) => setFrequency(v === "frequencyB" ? "frequencyB" : "frequencyA")}
-                  options={[
-                    { value: "frequencyA", label: "frequencyA（主科学频段 · 20/40 MHz）" },
-                    { value: "frequencyB", label: "frequencyB（次频段 · 5 MHz）" },
-                  ]}
-                  size="sm"
-                />
+                <span className="text-xs text-sp-text-secondary">Frequency 频段（可多选 · 默认双频段）</span>
+                <div className="flex flex-col gap-1">
+                  {(["frequencyA", "frequencyB"] as const).map((freq) => {
+                    const checked = selectedFrequencies.includes(freq);
+                    return (
+                      <label
+                        key={freq}
+                        className="flex items-center gap-2 rounded-lg border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs cursor-pointer hover:bg-sp-hover"
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid={`nisar-multilevel-frequency-${freq}`}
+                          checked={checked}
+                          onChange={(e) => {
+                          if (!e.target.checked) {
+                            // m1: never let the user uncheck the LAST remaining
+                            // frequency — at least one must stay selected so the
+                            // submit never silently degrades to a default.
+                            if (selectedFrequencies.length <= 1) return;
+                          }
+                          setSelectedFrequencies((prev) =>
+                            e.target.checked
+                              ? prev.includes(freq)
+                                ? prev
+                                : [...prev, freq]
+                              : prev.filter((f) => f !== freq),
+                          );
+                        }}
+                      />
+                        <span className="font-mono font-semibold text-sp-text">{freq}</span>
+                        <span className="text-sp-text-muted">
+                          {freq === "frequencyA"
+                            ? "（主科学频段 · 20/40 MHz）"
+                            : "（次频段 · 5 MHz · 约为 A 的 1/8）"}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="flex flex-col gap-1.5 mt-1">

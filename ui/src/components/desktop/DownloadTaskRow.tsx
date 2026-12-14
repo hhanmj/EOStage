@@ -78,6 +78,7 @@ import {
   taskDataChannelLabel,
   shouldHideRedundantDatasetToken,
   taskProductBadgeMeta,
+  nisarSubsetPlanSummary,
 } from "./downloadFilterLogic.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
@@ -512,6 +513,7 @@ export function DownloadTaskRow({
   const domainLabel = t(domainEntry.labelKey);
   const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
+  const subsetPlanSummary = nisarSubsetPlanSummary(task);
   const dataType =
     badgeMeta.label === "精密轨道 POEORB" && Boolean(task.source_task_id)
       ? t("downloads.row.companionOrbitBadge")
@@ -769,6 +771,17 @@ export function DownloadTaskRow({
               </div>
             )}
           </div>
+
+          {/* 行 1.5：NISAR 子集任务的脱敏计划摘要（频段/极化），可审计 */}
+          {subsetPlanSummary && (
+            <div
+              data-testid="nisar-subset-plan-summary"
+              className="text-xs text-sp-text-muted truncate"
+              title={subsetPlanSummary}
+            >
+              {subsetPlanSummary}
+            </div>
+          )}
 
           {/* 进度条：跨越主栏宽度 */}
           <div className="w-full h-1 rounded-full bg-sp-line overflow-hidden">
