@@ -597,6 +597,7 @@ fn run_sar_background_continuation(
     let mut interrupted = false;
     let mut continuation_error: Option<ApplicationServiceError> = None;
     let mut continuation_requests = 0_usize;
+    let mut dropped_new_identities = false;
 
     while loaded_count < plan.continuation_cap
         && continuation_requests < SAR_CONTINUATION_MAX_REQUESTS
@@ -645,8 +646,22 @@ fn run_sar_background_continuation(
             interrupted = !exhausted;
             break;
         }
-        let added = u64::try_from(new_items.len()).unwrap_or(0);
-        if let Err(err) = service.append_sar_continuation_candidates(&plan.request_id, &new_items) {
+        // Coverage ranking of the expanded candidate set can surface identities
+        // absent from the frozen first page, so the union of previously frozen
+        // rows and newly ranked rows may exceed the cap. Admit only what still
+        // fits below the cap and mark the batch incomplete when additional
+        // identities are discarded instead of letting the staging append fail.
+        let remaining_capacity = plan.continuation_cap.saturating_sub(loaded_count);
+        let page_new_count = u64::try_from(new_items.len()).unwrap_or(0);
+        let admitted = if page_new_count > remaining_capacity {
+            let keep = usize::try_from(remaining_capacity).unwrap_or(usize::MAX);
+            dropped_new_identities = true;
+            &new_items[..keep]
+        } else {
+            &new_items[..]
+        };
+        let added = u64::try_from(admitted.len()).unwrap_or(0);
+        if let Err(err) = service.append_sar_continuation_candidates(&plan.request_id, admitted) {
             continuation_error = Some(err);
             interrupted = true;
             break;
@@ -688,8 +703,10 @@ fn run_sar_background_continuation(
     final_stats.mapped_record_count = Some(loaded_count);
     final_stats.provider_returned_count = loaded_count;
     final_stats.matched_count = remote_total;
-    final_stats.truncated =
-        interrupted || !exhausted || remote_total.is_some_and(|total| total > loaded_count);
+    final_stats.truncated = interrupted
+        || !exhausted
+        || dropped_new_identities
+        || remote_total.is_some_and(|total| total > loaded_count);
 
     finalize_sar_continuation(
         &service,
