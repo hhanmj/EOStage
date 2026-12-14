@@ -58,11 +58,11 @@ export async function getSourceDescriptors(): Promise<SourceDescriptor[]> {
   return listSources();
 }
 
-export async function getSourceViews(): Promise<SourceView[]> {
+export async function getSourceViews(options?: { fresh?: boolean }): Promise<SourceView[]> {
   if (!isTauriDesktopHost()) {
     return [];
   }
-  return defaultUnifiedClient.sourceViews();
+  return defaultUnifiedClient.sourceViews(options);
 }
 
 export async function getSourceView(resourceId: string): Promise<SourceView | undefined> {

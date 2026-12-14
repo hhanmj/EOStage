@@ -109,7 +109,7 @@ import { isSourceSearchOnly } from "@/shell/api/sourceConditions";
 import type { SearchFilterDraft } from "@/lib/searchFilterSchema";
 import type { UnifiedSearchRequest } from "@/lib/generated/v3-contracts";
 import { buildManualConditionTags, manualConditionsChanged } from "./manualSearchConditions";
-import { staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
+import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
@@ -189,6 +189,8 @@ export function formatSourceSearchFailureReason(
 }
 
 export interface ManualWorkbenchProps {
+  /** False while another shell route owns the viewport; hidden workbench listeners must stay inert. */
+  isVisible?: boolean;
   layoutWidth?: number;
   onContainerRef?: (node: HTMLDivElement | null) => void;
   mapFootprintControls?: (selectScene: (sceneId: string) => void) => React.ReactNode;
@@ -371,6 +373,7 @@ export interface ManualWorkbenchProps {
 }
 
 export function ManualWorkbench({
+  isVisible = true,
   layoutWidth,
   onContainerRef,
   mapFootprintControls,
@@ -560,18 +563,20 @@ export function ManualWorkbench({
     () => staleSearchBatchAgeLabel(activeSourceView?.searched_at),
     [activeSourceView?.searched_at, locale]
   );
-  const showStaleBatchBanner =
-    !isSearching &&
-    !deliveryLoading &&
-    !sourceViewLoading &&
-    !sourceViewError &&
-    !hasLastErrorWithBatch &&
-    scientificMode === "sar" &&
-    activeResourceId !== "atmospheric.gacos.ztd.v1" &&
-    activeResourceId !== "orbit.sentinel-1.poeorb.v1" &&
-    Boolean(activeSourceView?.batch_id) &&
-    counts.headline > 0 &&
-    staleBatchAgeLabel !== null;
+  const showStaleBatchBanner = shouldShowStaleBatchBanner({
+    searching,
+    isSearching,
+    deliveryLoading,
+    sourceViewLoading,
+    sourceViewError: Boolean(sourceViewError),
+    hasLastErrorWithBatch,
+    scientificMode,
+    activeResourceId,
+    activeSourceViewBatchId: activeSourceView?.batch_id,
+    displayedBatchId: batchDelivery?.batchId,
+    headlineCount: counts.headline,
+    staleAgeLabel: staleBatchAgeLabel,
+  });
   const canRefreshStaleBatch =
     Boolean(workingAoi) ||
     activeResourceId === "orbit.nisar.oe.v1" ||
@@ -750,7 +755,7 @@ export function ManualWorkbench({
   }, [searching, columns.collapsed.results, columns.collapsed.search, containerWidth, expandColumn]);
 
   React.useEffect(() => {
-    if (panelMode !== "overlay") return;
+    if (!isVisible || panelMode !== "overlay") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         // 偏好设置打开时让位，否则捕获阶段的 stopPropagation 会吞掉设置弹窗的 Esc
@@ -762,7 +767,7 @@ export function ManualWorkbench({
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [panelMode]);
+  }, [isVisible, panelMode]);
 
   const cleanupSplitterDragRef = React.useRef<(() => void) | null>(null);
 
@@ -1361,6 +1366,7 @@ export function ManualWorkbench({
 
   const renderWorkbenchMap = () => (
     <WorkbenchMap
+      isVisible={isVisible}
       declutter
       chrome="panel"
       resizeSuspended={resizeSuspended || Boolean(draggingSplitter)}
@@ -2414,7 +2420,7 @@ export function ManualWorkbench({
             <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               <Clock className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
               <span className="truncate whitespace-nowrap">
-                {t("mapWorkbench.results.staleBatchNotice", { age: staleBatchAgeLabel })}
+                {t("mapWorkbench.results.staleBatchNotice", { age: staleBatchAgeLabel ?? "" })}
               </span>
             </div>
             <button
