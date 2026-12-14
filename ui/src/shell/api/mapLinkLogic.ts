@@ -399,7 +399,7 @@ export function stackKey(row?: StackableRowInput | null): string | null {
     const embeddedTrack = unit.kind === "B" ? embeddedTrackFromBurst(unit.value) : undefined;
     const orbitPart = orbit ?? embeddedTrack;
     const operaFrameNoTrack = unit.operaFrameNoTrack === true && orbit === undefined;
-    if (orbitPart !== undefined || operaFrameNoTrack) {
+    if (orbitPart != null || operaFrameNoTrack) {
       const polSuffix = pol && (unit.kind === "B" || opera) ? `:${pol}` : "";
       const resolvedOrbit = orbitPart ?? "OPERA";
       const geom = extractSarGeometrySuffix(row, meta, props);
@@ -437,7 +437,7 @@ export function describeSceneStack(row: StackableRowInput): {
     const embeddedTrack = unit.kind === "B" ? embeddedTrackFromBurst(unit.value) : undefined;
     const orbitPart = orbit ?? embeddedTrack;
     const operaFrameNoTrack = unit.operaFrameNoTrack === true && orbit === undefined;
-    if (orbitPart !== undefined || operaFrameNoTrack) {
+    if (orbitPart != null || operaFrameNoTrack) {
       const coverage =
         (typeof row.frame_coverage === "string" && row.frame_coverage.trim()) ||
         strField(meta, ["frame_coverage", "frameCoverage"]) ||
@@ -445,7 +445,7 @@ export function describeSceneStack(row: StackableRowInput): {
       const coverageTag = coverage ? ` (${coverage.toUpperCase()})` : "";
       const polTag = pol && (unit.kind === "B" || opera) ? ` · ${pol}` : "";
       const spatial = unit.kind === "F" ? `F${unit.value}` : unit.value;
-      if (orbitPart !== undefined) {
+      if (orbitPart != null) {
         const compactPrefix = `${directionTag} · P${orbitPart}`;
         return {
           groupLabel: `${compactPrefix} · ${spatial}${coverageTag}${polTag}`,

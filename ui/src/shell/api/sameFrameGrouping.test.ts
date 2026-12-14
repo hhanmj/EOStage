@@ -411,3 +411,24 @@ test("M1: datasets whose backend projects no spatial key hide the same-frame tog
   });
   assert.equal(withKey.supportsStackGrouping, true);
 });
+
+test("P2: burst id without a track prefix and no numeric orbit stays unconfirmed (never Pnull)", () => {
+  const scene = makeScene({
+    scene_id: "s1-burst-no-track",
+    file_name: "S1A_301495_IW3.tiff",
+    dataset: "SLC-BURST",
+    platform: "Sentinel-1",
+    orbit_direction: "ASCENDING",
+    relative_orbit: null,
+    path: null,
+    full_burst_id: "301495_IW3",
+  });
+  assert.equal(stackKey(scene), null, "track-less burst id with no numeric orbit must not confirm");
+  const groups = groupScenesByStack([scene]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].confirmed, false);
+  assert.equal(groups[0].key, "unconfirmed:s1-burst-no-track");
+  const label = describeSceneStack(scene).groupLabel;
+  assert.ok(!label.includes("Pnull"), "group header must never render Pnull");
+  assert.ok(isUnconfirmedStackLabel(label));
+});
