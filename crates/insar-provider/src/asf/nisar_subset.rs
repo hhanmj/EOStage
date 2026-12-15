@@ -29,10 +29,11 @@ use sha2::{Digest, Sha256};
 use crate::asf::sparse_grid::{self, SparseGeoGrid, Window2D};
 use crate::catalog::{
     NISAR_BAND, NISAR_FREQUENCY_A_POLARIZATIONS, NISAR_FREQUENCY_B_POLARIZATIONS,
-    NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
-    NISAR_P05036_CRID, NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PRODUCTION_CONFIGURATION,
-    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE,
-    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
+    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
+    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID,
+    NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_SCIENCE_LEVEL,
+    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
     NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 
@@ -638,20 +639,33 @@ fn source_product_profile(
     let provisional = asset.reference.collection_id == NISAR_NATIVE_COLLECTION_ID
         && policy.collection_profile_id.as_deref() == Some(NISAR_PROFILE_ID)
         && metadata_text(item, "collection_profile_id") == Some(NISAR_PROFILE_ID)
-        && metadata_text(item, "logical_dataset") == Some("sar.nisar.l.rslc.provisional.v1")
         && metadata_text(item, "crid") == Some(NISAR_P05023_CRID)
         && metadata_text(item, "product_specification_version")
-            == Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
-        && metadata_text(item, "quality_status") == Some(NISAR_QUALITY_STATUS);
+            == Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION);
     let validated = asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID
         && policy.collection_profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID)
         && metadata_text(item, "collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
-        && metadata_text(item, "logical_dataset") == Some(NISAR_VALIDATED_LOGICAL_DATASET)
         && metadata_text(item, "crid") == Some(NISAR_P05036_CRID)
         && metadata_text(item, "product_specification_version")
-            == Some(NISAR_P05036_PRODUCT_SPECIFICATION_VERSION)
-        && metadata_text(item, "quality_status") == Some(NISAR_VALIDATED_QUALITY_STATUS);
+            == Some(NISAR_P05036_PRODUCT_SPECIFICATION_VERSION);
     if !common_matches || (!provisional && !validated) {
+        return Err(not_supported("product_scope"));
+    }
+    // `logical_dataset` and `quality_status` are derived from the frozen
+    // collection profile bound above. Catalog snapshots may omit them, but a
+    // snapshot that carries one must still agree with its profile, so a
+    // mismatched label stays fail-closed.
+    let (logical_dataset, quality_status) = if provisional {
+        (NISAR_LOGICAL_DATASET, NISAR_QUALITY_STATUS)
+    } else {
+        (
+            NISAR_VALIDATED_LOGICAL_DATASET,
+            NISAR_VALIDATED_QUALITY_STATUS,
+        )
+    };
+    if metadata_text(item, "logical_dataset").is_some_and(|value| value != logical_dataset)
+        || metadata_text(item, "quality_status").is_some_and(|value| value != quality_status)
+    {
         return Err(not_supported("product_scope"));
     }
     if provisional {
