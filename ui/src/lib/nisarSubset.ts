@@ -115,6 +115,57 @@ export function availableNisarSubsetSelectionsForSceneRows(
   );
 }
 
+function intersectSelections(
+    groups: readonly NisarSubsetSelection[][],
+): NisarSubsetSelection[] {
+    if (groups.length === 0) return [];
+  const byFrequency = new Map<"A" | "B", Set<string>>(
+    groups[0].map((selection) => [selection.frequency, new Set(selection.polarizations)]),
+  );
+  for (const group of groups.slice(1)) {
+    for (const [frequency, common] of byFrequency) {
+      const advertised = new Set(
+        group.find((selection) => selection.frequency === frequency)?.polarizations ?? [],
+      );
+      for (const polarization of common) {
+        if (!advertised.has(polarization)) common.delete(polarization);
+      }
+    }
+  }
+  return (["A", "B"] as const)
+    .filter((frequency) => (byFrequency.get(frequency)?.size ?? 0) > 0)
+    .map((frequency) => ({
+      frequency,
+      polarizations: [...byFrequency.get(frequency)!].sort((left, right) => left.localeCompare(right)),
+    }));
+}
+
+export function commonNisarSubsetSelectionsForScenes(
+  capability: DesktopNisarRemoteSubsetCapability | null,
+  products: readonly (SarProduct | null | undefined)[],
+): NisarSubsetSelection[] {
+  return intersectSelections(
+    products.map((product) => availableNisarSubsetSelections(capability, product)),
+  );
+}
+
+export function commonNisarSubsetSelectionsForSceneRows(
+  capability: DesktopNisarRemoteSubsetCapability | null,
+  scenes: readonly SceneRow[],
+): NisarSubsetSelection[] {
+  return intersectSelections(
+    scenes.map((scene) => {
+      const metadata = (scene.native_metadata ?? {}) as Record<string, unknown>;
+      const level = metadataText(metadata, "product_level")
+        || metadataText(metadata, "product_type")
+        || scene.product_type;
+      return level.toUpperCase().includes("RSLC")
+        ? selectionsFromMetadata(capability, metadata)
+        : [];
+    }),
+  );
+}
+
 export function canExecuteNisarSubset(
   capability: DesktopNisarRemoteSubsetCapability | null,
   selection: NisarSubsetSelection | null,

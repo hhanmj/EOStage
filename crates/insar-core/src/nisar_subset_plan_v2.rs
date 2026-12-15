@@ -2035,7 +2035,8 @@ fn source_swaths_root(
         identity.collection_id.as_str(),
         identity.collection_profile_id.as_str(),
     ) {
-        ("asf.nasa.earthdata", "C2853145197-ASF", "asf.nisar.l.rslc.provisional.v1") => {
+        ("asf.nasa.earthdata", "C2853145197-ASF", "asf.nisar.l.rslc.provisional.v1")
+        | ("asf.nasa.earthdata", "C3622236985-ASF", "asf.nisar.l.rslc.validated.v1") => {
             Ok(NISAR_LSAR_SWATHS_ROOT)
         }
         ("isro.nrsc.bhoonidhi", "NISAR_SSAR_RSLC", "isro.nrsc.bhoonidhi.nisar.s.ssar.rslc.v1") => {

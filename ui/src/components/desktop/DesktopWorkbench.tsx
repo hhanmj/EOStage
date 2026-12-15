@@ -538,6 +538,8 @@ import {
 import {
   availableNisarSubsetSelectionsForSceneRows,
   availableNisarSubsetSelectionsForScenes,
+  commonNisarSubsetSelectionsForSceneRows,
+  commonNisarSubsetSelectionsForScenes,
   isNisarRslcProduct,
   type NisarSubsetSelection,
 } from "@/lib/nisarSubset";
@@ -2331,6 +2333,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     aoiName?: string;
     aoiGeojson?: Record<string, unknown> | null;
     rslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
+    commonRslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
   } | null>(null);
 
   useEffect(() => {
@@ -8085,6 +8088,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       const targetScenes = checked;
       let directRslcSelections: NisarSubsetSelection[] | undefined;
+      let directCommonRslcSelections: NisarSubsetSelection[] | undefined;
       if (activeNisarLevel === "RSLC") {
         let cap = nisarSubsetCapability;
         if (!cap && isTauriDesktopHost()) {
@@ -8095,6 +8099,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
         }
         directRslcSelections = availableNisarSubsetSelectionsForSceneRows(cap, targetScenes);
+        directCommonRslcSelections = commonNisarSubsetSelectionsForSceneRows(cap, targetScenes);
       }
       const initialOut =
         nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir) ||
@@ -8110,6 +8115,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         aoiName: aoiLabel || "当前研究区",
         aoiGeojson: workingGeometry ? structuredClone(workingGeometry) : null,
         rslcSelections: directRslcSelections,
+        commonRslcSelections: directCommonRslcSelections,
       });
       return;
     }
@@ -8156,6 +8162,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         cap,
         targetNisarScenes.map((scene) => scene.sar_product),
       );
+      const commonSelections = commonNisarSubsetSelectionsForScenes(
+        cap,
+        targetNisarScenes.map((scene) => scene.sar_product),
+      );
       const initialOut =
         nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir) ||
         nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -8169,6 +8179,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         batchId: currentView.batch_id,
         batchRevision: revision,
         rslcSelections: selections,
+        commonRslcSelections: commonSelections,
       });
       setNisarSubsetPrepareError(null);
     } finally {
@@ -14422,6 +14433,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           batchId={nisarMultiLevelModalSession.batchId}
           batchRevision={nisarMultiLevelModalSession.batchRevision}
           rslcSelections={nisarMultiLevelModalSession.rslcSelections}
+          commonRslcSelections={nisarMultiLevelModalSession.commonRslcSelections}
           onPreflightRslcBatch={
             nisarMultiLevelModalSession.batchId && typeof nisarMultiLevelModalSession.batchRevision === "number"
               ? async ({ aoiGeometry, targetSceneIds }) => {
@@ -14514,7 +14526,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               if (
                 !readyTask
                 || readyTask.output_root !== cleanOut
-                || readyTask.selected_count !== targetSceneIds.length
+                || readyTask.selected_count < 1
+                || readyTask.selected_count > targetSceneIds.length
                 || !["queued", "running", "completed"].includes(readyTask.status)
               ) {
                 throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");

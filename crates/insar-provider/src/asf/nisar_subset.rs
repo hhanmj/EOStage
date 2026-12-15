@@ -92,6 +92,50 @@ fn live_geolocation_product_profile(
     }
 }
 
+fn live_geolocation_product_profile_for_identity(
+    identity: &NisarSubsetSourceProductIdentityV2,
+    frequency: &NisarSubsetFrequency,
+    polarization: &str,
+    swath: &str,
+) -> ProviderResult<(&'static str, &'static str)> {
+    match (
+        identity.provider_id.as_str(),
+        identity.collection_id.as_str(),
+        identity.collection_profile_id.as_str(),
+        identity.quality_status,
+    ) {
+        (
+            NISAR_PROVIDER_ID,
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            NISAR_VALIDATED_PROFILE_ID,
+            NisarSubsetQualityStatusV2::Validated,
+        ) if swath == NISAR_SUBSET_SWATH
+            && identity.crid == NISAR_P05036_CRID
+            && identity.product_specification_version
+                == NISAR_P05036_PRODUCT_SPECIFICATION_VERSION
+            && supported_dataset_polarizations(frequency).contains(&polarization) =>
+        {
+            Ok((
+                NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+                NISAR_P05036_CRID,
+            ))
+        }
+        (
+            NISAR_PROVIDER_ID,
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_PROFILE_ID,
+            NisarSubsetQualityStatusV2::Provisional,
+        )
+        | (
+            "isro.nrsc.bhoonidhi",
+            "NISAR_SSAR_RSLC",
+            "isro.nrsc.bhoonidhi.nisar.s.ssar.rslc.v1",
+            NisarSubsetQualityStatusV2::Provisional,
+        ) => live_geolocation_product_profile(frequency, polarization, swath),
+        _ => Err(not_supported("source_identity")),
+    }
+}
+
 /// Parse one authoritative profile label into the canonical dataset-level
 /// polarization set used by the planner and application projections.
 ///
@@ -855,8 +899,101 @@ pub fn build_live_geolocation_evidence(
     minimum_hae_m: f64,
     maximum_hae_m: f64,
 ) -> ProviderResult<NisarSubsetGeolocationEvidenceV1> {
-    let (product_specification_version, crid) =
-        live_geolocation_product_profile(&frequency, polarization, swath)?;
+    build_live_geolocation_evidence_with_source(
+        aoi_geojson,
+        frequency,
+        polarization,
+        swath,
+        grid_zero_doppler_time,
+        grid_slant_range,
+        swath_zero_doppler_time,
+        swath_slant_range,
+        height_layers_m,
+        longitudes,
+        latitudes,
+        source_shape,
+        chunk_shape,
+        minimum_hae_m,
+        maximum_hae_m,
+        None,
+    )
+}
+
+/// Build geolocation evidence without relabeling a known Validated or
+/// Provisional source identity.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one bounded real-geolocation evidence constructor; grouping into a struct would churn the reviewed planner contract"
+)]
+pub fn build_live_geolocation_evidence_for_source(
+    aoi_geojson: &Map<String, Value>,
+    frequency: NisarSubsetFrequency,
+    polarization: &str,
+    swath: &str,
+    grid_zero_doppler_time: &[f64],
+    grid_slant_range: &[f64],
+    swath_zero_doppler_time: &[f64],
+    swath_slant_range: &[f64],
+    height_layers_m: Vec<f64>,
+    longitudes: Vec<Vec<f64>>,
+    latitudes: Vec<Vec<f64>>,
+    source_shape: [usize; 2],
+    chunk_shape: [usize; 2],
+    minimum_hae_m: f64,
+    maximum_hae_m: f64,
+    source_product_identity: &NisarSubsetSourceProductIdentityV2,
+) -> ProviderResult<NisarSubsetGeolocationEvidenceV1> {
+    build_live_geolocation_evidence_with_source(
+        aoi_geojson,
+        frequency,
+        polarization,
+        swath,
+        grid_zero_doppler_time,
+        grid_slant_range,
+        swath_zero_doppler_time,
+        swath_slant_range,
+        height_layers_m,
+        longitudes,
+        latitudes,
+        source_shape,
+        chunk_shape,
+        minimum_hae_m,
+        maximum_hae_m,
+        Some(source_product_identity),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one bounded real-geolocation evidence constructor; grouping into a struct would churn the reviewed planner contract"
+)]
+fn build_live_geolocation_evidence_with_source(
+    aoi_geojson: &Map<String, Value>,
+    frequency: NisarSubsetFrequency,
+    polarization: &str,
+    swath: &str,
+    grid_zero_doppler_time: &[f64],
+    grid_slant_range: &[f64],
+    swath_zero_doppler_time: &[f64],
+    swath_slant_range: &[f64],
+    height_layers_m: Vec<f64>,
+    longitudes: Vec<Vec<f64>>,
+    latitudes: Vec<Vec<f64>>,
+    source_shape: [usize; 2],
+    chunk_shape: [usize; 2],
+    minimum_hae_m: f64,
+    maximum_hae_m: f64,
+    source_product_identity: Option<&NisarSubsetSourceProductIdentityV2>,
+) -> ProviderResult<NisarSubsetGeolocationEvidenceV1> {
+    let (product_specification_version, crid) = match source_product_identity {
+        Some(identity) => live_geolocation_product_profile_for_identity(
+            identity,
+            &frequency,
+            polarization,
+            swath,
+        )?,
+        None => live_geolocation_product_profile(&frequency, polarization, swath)?,
+    };
     if grid_zero_doppler_time.len() < 2
         || grid_slant_range.len() < 2
         || swath_zero_doppler_time.is_empty()

@@ -140,6 +140,10 @@ pub const NISAR_FILENAME_RULE_ID: &str = "asf.nisar.rslc-hdf5.v1";
 pub const NISAR_RESOLVER_POLICY_ID_V1: &str = "asf.nisar.earthdata-complete-hdf5.v1";
 pub const NISAR_RESOLVER_POLICY_ID_V2: &str = "asf.nisar.earthdata-complete-hdf5.v2";
 pub const NISAR_RESOLVER_POLICY_ID: &str = NISAR_RESOLVER_POLICY_ID_V2;
+pub const NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID: &str =
+    "asf.nisar.l.rslc.provisional.remote-subset.v2";
+pub const NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID: &str =
+    "asf.nisar.l.rslc.validated.remote-subset.v2";
 pub const NISAR_P05023_CRID: &str = "P05023";
 pub const NISAR_P05023_PRODUCT_SPECIFICATION_VERSION: &str = "1.5.0";
 pub const NISAR_VALIDATED_PROFILE_ID: &str = "asf.nisar.l.rslc.validated.v1";

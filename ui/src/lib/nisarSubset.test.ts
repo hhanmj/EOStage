@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DesktopNisarRemoteSubsetCapability } from "./desktopShellBridge.ts";
 import type { SarProduct } from "./generated/v3-contracts.ts";
-import { availableNisarSubsetSelectionsForScenes } from "./nisarSubset.ts";
+import { availableNisarSubsetSelectionsForScenes, commonNisarSubsetSelectionsForScenes } from "./nisarSubset.ts";
 
 const capability: DesktopNisarRemoteSubsetCapability = {
   feature_id: "nisar_remote_subset_v1",
@@ -58,6 +58,16 @@ function product(frequencyB: string | null): SarProduct {
     burst: null,
   };
 }
+
+test("NISAR common subset selections keep only polarizations advertised by every scene", () => {
+  assert.deepEqual(
+    commonNisarSubsetSelectionsForScenes(capability, [
+      { ...product(null), native_metadata: { frequency_a_polarization: "HH" } },
+      { ...product("HH"), native_metadata: { frequency_a_polarization: "HH+HV", frequency_b_polarization: "HH" } },
+    ]),
+    [{ frequency: "A", polarizations: ["HH"] }],
+  );
+});
 
 test("NISAR subset selections union frequencies across every selected scene", () => {
   assert.deepEqual(

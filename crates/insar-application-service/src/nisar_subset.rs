@@ -635,7 +635,8 @@ impl NisarRemoteSubsetCapability {
             output_authority: NISAR_SUBSET_OUTPUT_AUTHORITY.to_owned(),
             supported_product_type: NISAR_REQUIRED_PRODUCT_TYPE.to_owned(),
             supported_specification_versions: vec![
-                NISAR_P05023_PRODUCT_SPECIFICATION_VERSION.to_owned()
+                NISAR_P05023_PRODUCT_SPECIFICATION_VERSION.to_owned(),
+                NISAR_P05036_PRODUCT_SPECIFICATION_VERSION.to_owned(),
             ],
             supported_frequencies: vec!["A".to_owned(), "B".to_owned()],
             supported_polarizations,

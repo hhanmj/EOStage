@@ -52,6 +52,7 @@ export interface NisarMultiLevelSubsetModalProps {
   batchId?: string | null;
   batchRevision?: number;
   rslcSelections?: ReadonlyArray<{ frequency: "A" | "B"; polarizations: string[] }>;
+  commonRslcSelections?: ReadonlyArray<{ frequency: "A" | "B"; polarizations: string[] }>;
   onPreflightRslcBatch?: (opts: {
     aoiGeometry: Json;
     targetSceneIds: string[];
@@ -269,6 +270,7 @@ export function NisarMultiLevelSubsetModal({
   aoiLabel,
   initialOutputRoot,
   rslcSelections,
+  commonRslcSelections,
   onPreflightRslcBatch,
   onSubmitRslcBatch,
   onSubmitBackgroundSubset,
@@ -325,21 +327,27 @@ export function NisarMultiLevelSubsetModal({
     }
     if (allPols.length === 0) return baseChoices;
     const baseById = new Map(baseChoices.map((c) => [c.id, c]));
+    const commonPolarizations = new Set(
+      (commonRslcSelections ?? [])
+        .filter((selection) => freqCodes.includes(selection.frequency))
+        .flatMap((selection) => selection.polarizations),
+    );
     const defaultPolId =
-      allPols.includes("HH") || allPols.includes("VV")
+      ["HH", "VV"].find((polarization) =>
+        allPols.includes(polarization)
+        && (commonPolarizations.size === 0 || commonPolarizations.has(polarization)))
+      || (allPols.includes("HH") || allPols.includes("VV")
         ? allPols.includes("HH")
           ? "HH"
-          : allPols.includes("VV")
-            ? "VV"
-            : allPols[0]
-        : allPols[0];
+          : "VV"
+        : allPols[0]);
     return allPols.map((pol) => {
       const known = baseById.get(pol);
       return known
         ? { ...known, defaultChecked: pol === defaultPolId }
         : { id: pol, label: `${pol} 极化复影像 (SLC)`, defaultChecked: pol === defaultPolId };
     });
-  }, [baseChoices, level, rslcSelections, selectedFrequencies]);
+  }, [baseChoices, commonRslcSelections, level, rslcSelections, selectedFrequencies]);
 
   const [selectedLayers, setSelectedLayers] = useState<string[]>(() =>
     layerChoices.filter((c) => c.defaultChecked).map((c) => c.id),

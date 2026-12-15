@@ -32,7 +32,9 @@ use insar_provider::catalog::{
     LANDSAT_C2_L2_NATIVE_COLLECTION_ID, LANDSAT_C2_L2_PROVIDER_ID, LANDSAT_C2_L2_SCENE_PROFILE_ID,
     MPC_HLS_IDENTITY_RULE_ID, MPC_HLS_L30_ASSET_POLICY_ID, MPC_HLS_L30_PROFILE_ID,
     MPC_HLS_PROVIDER_ID, MPC_HLS_S30_ASSET_POLICY_ID, MPC_HLS_S30_PROFILE_ID,
-    NISAR_RESOLVER_POLICY_ID_V1, NISAR_RESOLVER_POLICY_ID_V2,
+    NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID, NISAR_RESOLVER_POLICY_ID_V1,
+    NISAR_RESOLVER_POLICY_ID_V2, NISAR_VALIDATED_PROFILE_ID,
+    NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID,
     SENTINEL2_L1C_PROFILE_ID as PROVIDER_CDSE_SENTINEL2_L1C_PROFILE_ID,
     SENTINEL2_L2A_PROFILE_ID as PROVIDER_CDSE_SENTINEL2_L2A_PROFILE_ID,
     SENTINEL3_STANDARD_PROFILE_ID as PROVIDER_CDSE_SENTINEL3_STANDARD_PROFILE_ID,
@@ -48,8 +50,9 @@ use insar_provider::planetary_computer_asset::{
 };
 use insar_provider::usgs_m2m::USGS_M2M_SESSION_PROFILE_ID;
 use nisar::{
-    evaluate_nisar_resolver_cutover_eligibility, ASF_NISAR_COMPLETE_HDF5_POLICY_V1,
-    ASF_NISAR_COMPLETE_HDF5_POLICY_V2,
+    evaluate_nisar_remote_subset_resolver_eligibility, evaluate_nisar_resolver_cutover_eligibility,
+    ASF_NISAR_COMPLETE_HDF5_POLICY_V1, ASF_NISAR_COMPLETE_HDF5_POLICY_V2,
+    ASF_NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_V2, ASF_NISAR_VALIDATED_REMOTE_SUBSET_POLICY_V2,
 };
 use serde_json::Value;
 
@@ -117,6 +120,7 @@ pub enum ExecutionDeliveryModel {
     EarthSearchSentinel2BandCog,
     Alos2ArchiveFirst,
     NisarArchiveFirst,
+    NisarRemoteSubset,
     NisarSsarArchiveFirst,
 }
 
@@ -404,6 +408,7 @@ impl AsfCollectionProfileRegistry {
 
     fn has_resolver_profile(&self, profile_id: &str) -> bool {
         self.get(profile_id).is_some()
+            || profile_id == NISAR_VALIDATED_PROFILE_ID
             || profile_id == CDSE_SENTINEL2_L2A_PROFILE_ID
             || profile_id == LANDSAT_C2_L2_SCENE_PROFILE_ID
             || profile_id == MPC_SENTINEL1_GRD_PROFILE_ID
@@ -452,6 +457,12 @@ impl AssetExecutionPolicyRegistry {
             ALOS2_RESOLVER_POLICY_ID => Some(&ASF_ALOS2_COMPLETE_ZIP_POLICY),
             NISAR_RESOLVER_POLICY_ID_V1 => Some(&ASF_NISAR_COMPLETE_HDF5_POLICY_V1),
             NISAR_RESOLVER_POLICY_ID_V2 => Some(&ASF_NISAR_COMPLETE_HDF5_POLICY_V2),
+            NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID => {
+                Some(&ASF_NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_V2)
+            }
+            NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID => {
+                Some(&ASF_NISAR_VALIDATED_REMOTE_SUBSET_POLICY_V2)
+            }
             insar_provider::bhoonidhi::BHOONIDHI_RESOLVER_POLICY_ID => {
                 Some(&BHOONIDHI_SSAR_COMPLETE_POLICY)
             }
@@ -694,6 +705,9 @@ pub(crate) fn evaluate_resolver_cutover_eligibility_with_artifact_validators(
         }
         ExecutionDeliveryModel::NisarArchiveFirst => {
             evaluate_nisar_resolver_cutover_eligibility(item, policy, artifact_validators)
+        }
+        ExecutionDeliveryModel::NisarRemoteSubset => {
+            evaluate_nisar_remote_subset_resolver_eligibility(item, policy)
         }
         ExecutionDeliveryModel::NisarSsarArchiveFirst => {
             evaluate_bhoonidhi_resolver_cutover_eligibility(item, policy, artifact_validators)

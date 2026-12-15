@@ -263,6 +263,7 @@ pub fn ready_case_with_selection(
         false,
         false,
         |_| {},
+        |_| {},
     )
 }
 
@@ -288,6 +289,7 @@ pub fn ready_case_with_selection_and_source_mutation(
         false,
         true,
         mutate_source,
+        |_| {},
     )
 }
 
@@ -313,6 +315,7 @@ pub fn ready_case_with_selection_for_v2(
         true,
         true,
         mutate_source,
+        |_| {},
     )
 }
 
@@ -328,11 +331,43 @@ fn ready_case_with_selection_impl(
     compact_v2_inventory_ballast: bool,
     apply_source_mutation: bool,
     mutate_source: impl FnOnce(&File),
+    mutate_request: impl FnOnce(&mut insar_core::NisarSubsetRequestManifestV1),
+) -> ReadyCase {
+    ready_case_with_selection_impl_with_builder(
+        label,
+        component_count,
+        frequency,
+        polarization,
+        science_path,
+        mask_path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        apply_source_mutation,
+        create_source_fixture_with_science_layout,
+        mutate_source,
+        mutate_request,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ready_case_with_selection_impl_with_builder(
+    label: &str,
+    component_count: u16,
+    frequency: NisarSubsetFrequency,
+    polarization: &str,
+    science_path: &str,
+    mask_path: &str,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+    apply_source_mutation: bool,
+    source_builder: fn(&Path, bool, bool) -> super::TestSourcePin,
+    mutate_source: impl FnOnce(&File),
+    mutate_request: impl FnOnce(&mut insar_core::NisarSubsetRequestManifestV1),
 ) -> ReadyCase {
     assert!((1..=2).contains(&component_count));
     let root = TempDirectory::new(label);
     let source_path = root.0.join("source.h5");
-    let source_pin = create_source_fixture_with_science_layout(
+    let source_pin = source_builder(
         &source_path,
         deferred_science_layout,
         compact_v2_inventory_ballast,
@@ -346,6 +381,7 @@ fn ready_case_with_selection_impl(
     let source_before = fs::read(&source_path).unwrap();
     let source_size = source_before.len() as u64;
     let mut request = request(source_size, 1, &source_before);
+    mutate_request(&mut request);
     request.request.frequency = frequency.clone();
     request.request.polarization = polarization.to_owned();
     request.mapping.windows[0].frequency = frequency;
@@ -459,6 +495,42 @@ fn ready_case_with_selection_impl(
         workspace,
         metadata,
     }
+}
+
+pub(crate) fn validated_ready_case(label: &str) -> ReadyCase {
+    const VALIDATED_GRANULE: &str = "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001";
+    ready_case_with_selection_impl_with_builder(
+        label,
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        SCIENCE_PATH,
+        MASK_PATH,
+        true,
+        true,
+        true,
+        create_validated_source_fixture_with_science_layout,
+        |_file| {},
+        |request| {
+            request.source.collection_id = "C3622236985-ASF".to_owned();
+            request.source.collection_profile_id = "asf.nisar.l.rslc.validated.v1".to_owned();
+            request.source.provider_product_id = "G4417671784-ASF".to_owned();
+            request.source.provider_product_key = insar_core::provider_product_key(
+                "asf.nasa.earthdata",
+                "C3622236985-ASF",
+                "G4417671784-ASF",
+            )
+            .unwrap();
+            request.source.stable_asset_key = insar_core::stable_asset_key(
+                &request.source.provider_product_key,
+                "science-rslc-hdf5",
+            )
+            .unwrap();
+            request.source.crid = "P05036".to_owned();
+            request.source.product_specification_version = "1.0.20".to_owned();
+            request.source.file_name = format!("{VALIDATED_GRANULE}.h5");
+        },
+    )
 }
 
 #[allow(dead_code)] // Exported only to the feature-gated cross-crate acceptance test.
@@ -626,6 +698,43 @@ fn create_source_fixture_with_object_times(
     ssar: bool,
     track_object_times: bool,
 ) -> super::TestSourcePin {
+    create_source_fixture_with_identity(
+        path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        ssar,
+        track_object_times,
+        None,
+    )
+}
+
+pub(crate) fn create_validated_source_fixture_with_science_layout(
+    path: &Path,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+) -> super::TestSourcePin {
+    create_source_fixture_with_identity(
+        path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        false,
+        true,
+        Some((
+            "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001",
+            "1.0.20",
+            "NISAR_RSLC_1.0.20",
+        )),
+    )
+}
+
+fn create_source_fixture_with_identity(
+    path: &Path,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+    ssar: bool,
+    track_object_times: bool,
+    validated_identity: Option<(&'static str, &'static str, &'static str)>,
+) -> super::TestSourcePin {
     let science_root = if ssar {
         "/science/SSAR"
     } else {
@@ -639,19 +748,28 @@ fn create_source_fixture_with_object_times(
     };
     let route_ballast_polarization = if ssar { "LH" } else { "RV" };
     let radar_band = if ssar { "S" } else { "L" };
-    let product_specification_version = if ssar { "1.2.1" } else { "1.5.0" };
-    let granule_id = if ssar {
+    let product_specification_version = validated_identity
+        .map(|(_, version, _)| version)
+        .unwrap_or(if ssar { "1.2.1" } else { "1.5.0" });
+    let granule_id = validated_identity.map(|(granule, _, _)| granule).unwrap_or(if ssar {
         "NISAR_S1_PR_RSLC_029_063_D_079_2500_CRNA_A_20260829T135915_20260829T135945_P00500_M_P_I_001"
     } else {
         "NISAR_L1_PR_RSLC_026_093_D_083_2005_DHDH_A_20260726T155803_20260726T155837_P05023_N_F_J_001"
-    };
+    });
+    let convention_text = validated_identity
+        .map(|(_, _, convention)| convention)
+        .unwrap_or(if ssar {
+            "NISAR_RSLC_1.2.1"
+        } else {
+            "NISAR_RSLC_1.5.0"
+        });
     let mut builder = hdf5_fixture_file_builder();
     if !track_object_times {
         builder.with_fcpl(|fcpl| fcpl.obj_track_times(false));
     }
     let file = builder.create_excl(path).unwrap();
     let root = file.group("/").unwrap();
-    let convention = hdf5::types::FixedAscii::<32>::from_ascii("NISAR_RSLC_1.5.0").unwrap();
+    let convention = hdf5::types::FixedAscii::<32>::from_ascii(convention_text).unwrap();
     root.new_attr::<hdf5::types::FixedAscii<32>>()
         .create("Conventions")
         .unwrap()

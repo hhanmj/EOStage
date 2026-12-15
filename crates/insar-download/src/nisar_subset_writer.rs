@@ -5436,13 +5436,18 @@ fn write_v2_candidate(
     let identification_path = science_root.identification_path();
     let provenance_path = science_root.provenance_path();
     let identification = ensure_v2_group(&file, &identification_path)?;
+    let quality_status = selection
+        .frozen_plan
+        .source_product_identity
+        .quality_status
+        .as_str();
     write_ascii_scalar::<256>(&identification, "granuleId", &selection.derived_artifact_id)?;
     write_ascii_scalar::<32>(
         &identification,
         "outputAuthority",
         NISAR_SUBSET_OUTPUT_AUTHORITY,
     )?;
-    write_ascii_scalar::<32>(&identification, "qualityStatus", "PROVISIONAL")?;
+    write_ascii_scalar::<32>(&identification, "qualityStatus", quality_status)?;
     write_ascii_scalar::<64>(
         &identification,
         "derivedProductType",
@@ -5535,7 +5540,7 @@ fn write_v2_candidate(
             256,
         ),
         ("outputAuthority", NISAR_SUBSET_OUTPUT_AUTHORITY, 32),
-        ("qualityStatus", "PROVISIONAL", 32),
+        ("qualityStatus", quality_status, 32),
         ("writerId", OfflineNisarSubsetWriter::WRITER_ID, 64),
     ] {
         match capacity {
@@ -5738,10 +5743,15 @@ fn validate_v2_candidate(
     let identification = file
         .group(&identification_path)
         .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+    let quality_status = selection
+        .frozen_plan
+        .source_product_identity
+        .quality_status
+        .as_str();
     for (name, expected, capacity) in [
         ("granuleId", selection.derived_artifact_id.as_str(), 256),
         ("outputAuthority", NISAR_SUBSET_OUTPUT_AUTHORITY, 32),
-        ("qualityStatus", "PROVISIONAL", 32),
+        ("qualityStatus", quality_status, 32),
         (
             "derivedProductType",
             OfflineNisarSubsetWriter::DERIVED_PRODUCT_TYPE,
@@ -5866,7 +5876,7 @@ fn validate_v2_candidate(
             128,
         ),
         ("outputAuthority", NISAR_SUBSET_OUTPUT_AUTHORITY, 32),
-        ("qualityStatus", "PROVISIONAL", 32),
+        ("qualityStatus", quality_status, 32),
         ("writerId", OfflineNisarSubsetWriter::WRITER_ID, 64),
     ] {
         if read_ascii_with_capacity(&provenance, name, capacity)
@@ -6358,7 +6368,12 @@ fn build_v2_manifest(
         task_id: selection.task_id.clone(),
         item_id: selection.item_id.clone(),
         output_authority: NISAR_SUBSET_OUTPUT_AUTHORITY.to_owned(),
-        quality_status: "PROVISIONAL".to_owned(),
+        quality_status: selection
+            .frozen_plan
+            .source_product_identity
+            .quality_status
+            .as_str()
+            .to_owned(),
         derived_artifact_id: selection.derived_artifact_id.clone(),
         artifact_file_name: selection.artifact_file_name.clone(),
         artifact_size_bytes: validation.artifact_size_bytes,

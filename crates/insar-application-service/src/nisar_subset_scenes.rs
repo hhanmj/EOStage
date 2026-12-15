@@ -10,9 +10,10 @@ use insar_core::{
 use insar_provider::catalog::{
     NisarRslcProductSpecificationProfileRegistry, NISAR_LOGICAL_DATASET,
     NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05036_CRID, NISAR_PROFILE_ID,
-    NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_VALIDATED_COLLECTION_SHORT_NAME,
-    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
-    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
+    NISAR_PROVIDER_ID, NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID, NISAR_QUALITY_STATUS,
+    NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_LOGICAL_DATASET,
+    NISAR_VALIDATED_NATIVE_COLLECTION_ID, NISAR_VALIDATED_PROFILE_ID,
+    NISAR_VALIDATED_QUALITY_STATUS, NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -139,6 +140,11 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         ),
         _ => return Err(invalid("NISAR 裁剪来源的发布版本不受支持")),
     };
+    let remote_subset_policy_id = match crid {
+        NISAR_P05023_CRID => NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID,
+        NISAR_P05036_CRID => NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID,
+        _ => return Err(invalid("NISAR 裁剪来源的发布版本不受支持")),
+    };
     if collection_concept_id != native_collection_id
         || short_name != expected_short_name
         || release_tier != quality_status.to_ascii_lowercase()
@@ -222,7 +228,7 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
     );
     item.metadata.insert(
         "resolver_policy_id".to_owned(),
-        Value::String(specification_profile.resolver_policy_id.to_owned()),
+        Value::String(remote_subset_policy_id.to_owned()),
     );
     item.metadata
         .insert("band".to_owned(), Value::String("L".to_owned()));
@@ -282,7 +288,7 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
     });
     item.execution_policy = Some(AssetExecutionPolicy {
         authority: AssetExecutionAuthority::ResolverAuthoritative,
-        policy_id: specification_profile.resolver_policy_id.to_owned(),
+        policy_id: remote_subset_policy_id.to_owned(),
         collection_profile_id: Some(collection_profile_id.to_owned()),
     });
     item.validate()

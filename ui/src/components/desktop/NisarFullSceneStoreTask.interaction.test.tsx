@@ -304,6 +304,7 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
     availability_reason_zh: null,
   };
   const subsetRequests: Array<Record<string, any>> = [];
+  let reportedSelectedCount = 2;
   const base = createWorkbenchTestDesktopShellBridge();
   registerTestDesktopShellBridge({
     ...base,
@@ -354,8 +355,8 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
               status: "queued",
               revision: 0,
               updated_at: String(request.created_at),
-              selected_count: 2,
-              checked_count: 2,
+              selected_count: reportedSelectedCount,
+              checked_count: reportedSelectedCount,
               active_count: 0,
               paused_count: 0,
               queued_count: 2,
@@ -491,6 +492,32 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
     assert.deepEqual(subsetRequests[0].selected_polarizations, ["VV"]);
     assert.doesNotMatch(view.container.textContent ?? "", /V2 裁剪任务通道缺失|批次或版本缺失/);
     await waitFor(() => assert.equal(view.queryByTestId("nisar-multilevel-subset-modal"), null));
+
+    reportedSelectedCount = 1;
+    await act(async () => fireEvent.click(searchButton));
+    const partialRows = await waitFor(() => {
+      const first = view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001"]');
+      const second = view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742_P05036_N_P_J_001"]');
+      assert.ok(first);
+      assert.ok(second);
+      return [first, second];
+    });
+    await act(async () => {
+      for (const row of partialRows) fireEvent.click(row.querySelector('button[aria-label="勾选"]')!);
+    });
+    const partialSubsetButton = await waitFor(() => {
+      const button = Array.from(view.container.querySelectorAll("button")).find(
+        (candidate) => candidate.textContent?.includes("AOI 裁剪下载"),
+      ) as HTMLButtonElement | undefined;
+      assert.ok(button);
+      return button;
+    });
+    await act(async () => fireEvent.click(partialSubsetButton));
+    await waitFor(() => assert.ok(view.getByTestId("nisar-multilevel-subset-modal")));
+    await act(async () => fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn")));
+    await waitFor(() => assert.equal(subsetRequests.length, 2));
+    await waitFor(() => assert.equal(view.queryByTestId("nisar-multilevel-subset-modal"), null));
+    assert.doesNotMatch(view.container.textContent ?? "", /NISAR 裁剪任务尚未进入可调度状态/);
   } finally {
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     cleanup();
