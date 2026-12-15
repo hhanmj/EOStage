@@ -3,7 +3,8 @@ import { t, type MessageKey } from "../../i18n/index.ts";
 import type { SourceDescriptor } from "./types";
 import type { Bbox } from "../../lib/bridge";
 import { explainActionError, explainErrorCode, lookupErrorText } from "./errorExplanations.ts";
-import { parseSarFilterNumberOrRange } from "./sarFilterProfile.ts";
+import { parseSarFilterNumberOrRange, sarFilterProfile } from "./sarFilterProfile.ts";
+import { normalizePlatformSelection } from "../../lib/dataSourceFilterContract.ts";
 
 export type ManualConditionsGroup = "source" | "aoi" | "time" | "orbit";
 
@@ -50,6 +51,8 @@ export function conditionsToSearchParams(state: ManualConditionsState): BuildSea
   const startDate = state.startDate ?? null;
   const endDate = state.endDate ?? null;
   const productType = state.productType ?? null;
+  const availablePlatforms = sarFilterProfile(resourceId)?.platforms ?? [];
+  const platforms = normalizePlatformSelection(state.platforms, availablePlatforms);
 
   let orbitDirection: string | null = null;
   if (state.orbitDirection && state.orbitDirection !== "all") {
@@ -97,7 +100,7 @@ export function conditionsToSearchParams(state: ManualConditionsState): BuildSea
     aoiName,
     startDate,
     endDate,
-    platforms: state.platforms,
+    platforms,
     productType,
     polarizations: state.polarizations,
     ...(state.beamModes !== undefined ? { beamModes: state.beamModes } : {}),
