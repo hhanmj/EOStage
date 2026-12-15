@@ -642,6 +642,17 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
                 == Some("http_range")
     }));
     for item in &task_record.snapshot.candidates {
+        assert!(
+            matches!(
+                insar_download::evaluate_resolver_cutover_eligibility(
+                    item,
+                    &insar_download::AsfCollectionProfileRegistry,
+                    &insar_download::AssetExecutionPolicyRegistry,
+                ),
+                insar_download::ResolverCutoverEligibility::Eligible(_)
+            ),
+            "persisted direct NISAR snapshot must pass the real resolver cutover"
+        );
         let intent = parse_nisar_subset_prepared_intent_v2_envelope(&item.metadata)
             .unwrap()
             .unwrap()

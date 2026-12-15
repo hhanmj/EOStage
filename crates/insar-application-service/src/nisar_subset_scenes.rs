@@ -209,6 +209,10 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         Value::String(logical_dataset.to_owned()),
     );
     item.metadata.insert(
+        "product_family".to_owned(),
+        Value::String(expected_short_name.to_owned()),
+    );
+    item.metadata.insert(
         "native_collection_id".to_owned(),
         Value::String(native_collection_id.to_owned()),
     );
