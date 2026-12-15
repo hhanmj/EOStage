@@ -334,7 +334,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     assert.ok(match2 !== null && Number.parseFloat(match2[1]) >= 8.0, `Expected >=8.0s after remount, got ${secondLabel}`);
   });
 
-  await suite.test("#10 AgentModelPicker 渠道子列表固定高度对齐（items-stretch）", () => {
+  await suite.test("#10 AgentModelPicker 渠道子列表按内容高度顶部对齐（items-start）", () => {
     const view = render(
       <I18nProvider>
         <AgentModelPicker
@@ -367,10 +367,16 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
 
     fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
     const popover = view.getByTestId("agent-model-picker-popover");
-    // Both panes share one fixed height so opening the provider list or
-    // browsing providers never resizes the picker vertically.
-    assert.ok(popover.className.includes("items-stretch"), "Channel picker outer flex container must stretch both fixed-height panes");
-    assert.ok(view.queryByTestId("model-picker-channels-pane") !== null);
+    // Panes keep their own content height while sharing the same top edge;
+    // neither column may stretch into a fixed-height empty void.
+    assert.ok(popover.className.includes("items-start"), "Channel picker outer flex container must top-align content-sized panes");
+    assert.equal(popover.className.includes("items-stretch"), false);
+    const channelsPane = view.getByTestId("model-picker-channels-pane");
+    const modelsPane = view.getByTestId("model-picker-models-pane");
+    assert.equal(channelsPane.style.height, "");
+    assert.equal(modelsPane.style.height, "");
+    assert.ok(channelsPane.className.includes("h-auto"));
+    assert.ok(modelsPane.className.includes("h-auto"));
   });
 
   await suite.test("#11 剪贴板防重（items/files 与内容去重）及图片大图预览灯箱（缩放/重置/切图/关闭）", async () => {

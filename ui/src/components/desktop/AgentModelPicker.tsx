@@ -61,8 +61,8 @@ import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
 const GLOBAL_SESSION = GLOBAL_MODEL_SESSION_KEY;
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
 const HOVER_OPEN_DELAY_MS = 250;
-/** Fixed pane height so opening the provider list or browsing providers never resizes the picker. */
-const PANE_HEIGHT = 348;
+/** Fallback only for choosing an opening side before the portal can be measured. */
+const ESTIMATED_POPOVER_HEIGHT = 372;
 
 /** Synchronize both per-session and global default model selection from external switches (e.g. ErrorCard fallback). */
 export function syncAgentModelSelection(
@@ -238,8 +238,6 @@ export function AgentModelPicker({
     }
   }, [clearSyncStatusTimer, syncingOfficial, t]);
 
-  const paneHeight = Math.min(PANE_HEIGHT, popoverLayout.maxHeight || PANE_HEIGHT);
-
   const updatePopoverPosition = useCallback(() => {
     const triggerEl = triggerRef.current;
     if (!triggerEl || typeof window === "undefined") {
@@ -296,13 +294,11 @@ export function AgentModelPicker({
 
     const spaceAbove = rect.top - topInset - 8;
     const spaceBelow = vh - rect.bottom - safeMargin - 8;
-    const estimatedHeight = PANE_HEIGHT + 24;
+    const measuredHeight = menuRef.current?.getBoundingClientRect().height ?? 0;
+    const estimatedHeight = measuredHeight > 0 ? measuredHeight : ESTIMATED_POPOVER_HEIGHT;
     const side: "up" | "down" =
       spaceAbove >= estimatedHeight || spaceAbove >= spaceBelow ? "up" : "down";
-    const maxHeight = Math.max(
-      220,
-      Math.floor(side === "up" ? spaceAbove : spaceBelow),
-    );
+    const maxHeight = Math.max(0, Math.floor(side === "up" ? spaceAbove : spaceBelow));
 
     setPopoverLayout({
       fixed: true,
@@ -829,7 +825,7 @@ export function AgentModelPicker({
             }
       }
       className={cn(
-        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none items-stretch",
+        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none items-start",
         !popoverLayout.fixed && "absolute bottom-[calc(100%+8px)] z-50",
         compact ? "gap-1.5" : "gap-2"
       )}
@@ -838,13 +834,19 @@ export function AgentModelPicker({
       {channelsPaneOpen && (
       <div
         data-testid="model-picker-channels-pane"
-        style={{ height: `${paneHeight}px`, width: channelsPaneWidth ? `${channelsPaneWidth}px` : undefined }}
+        style={{
+          width: channelsPaneWidth ? `${channelsPaneWidth}px` : undefined,
+          maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
+        }}
         className={cn(
-          "flex shrink-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
+          "flex h-auto min-w-0 shrink-0 flex-col self-start overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
           compact ? "w-[168px]" : "w-[196px]"
         )}
       >
-        <div className="min-h-0 flex-1 overflow-y-auto p-1.5 space-y-0.5">
+        <div
+          data-testid="model-picker-channels-list"
+          className="min-h-0 max-h-[300px] shrink overflow-y-auto p-1.5 space-y-0.5"
+        >
               {groups.length === 0 ? (
                 <EmptyState
                   kind="no-results"
@@ -917,7 +919,7 @@ export function AgentModelPicker({
               )}
             </div>
 
-            <div className="border-t border-sp-divider p-1.5">
+            <div className="shrink-0 border-t border-sp-divider p-1.5">
               <button
                 type="button"
                 data-testid="model-picker-manage-btn"
@@ -938,9 +940,12 @@ export function AgentModelPicker({
             <div
               ref={modelsPaneRef}
               data-testid="model-picker-models-pane"
-              style={{ height: `${paneHeight}px`, width: modelsPaneWidth ? `${modelsPaneWidth}px` : undefined }}
+              style={{
+                width: modelsPaneWidth ? `${modelsPaneWidth}px` : undefined,
+                maxHeight: popoverLayout.fixed ? `${popoverLayout.maxHeight}px` : undefined,
+              }}
               className={cn(
-                "flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
+                "flex h-auto min-w-0 flex-col self-start overflow-hidden rounded-[12px] border border-sp-line bg-sp-surface dark:bg-sp-card shadow-overlay",
                 compact ? "w-[252px]" : "w-[292px]"
               )}
             >
@@ -949,7 +954,7 @@ export function AgentModelPicker({
                 <div
                   data-testid="model-picker-model-stale-banner"
                   role="alert"
-                  className="flex items-center gap-1.5 border-b border-sp-divider bg-sp-warning-bg/70 px-2.5 py-1.5 text-xs text-sp-warning-text"
+                  className="flex shrink-0 items-center gap-1.5 border-b border-sp-divider bg-sp-warning-bg/70 px-2.5 py-1.5 text-xs text-sp-warning-text"
                 >
                   <span className="min-w-0 truncate">
                     {t("agent.modelPicker.staleBanner", { model: health.staleIdentity.model_id })}
@@ -957,7 +962,7 @@ export function AgentModelPicker({
                 </div>
               )}
               {/* Active Channel Header (`>` to open settings) + Optional Official Model Sync */}
-              <div className="p-1.5 pb-1">
+              <div className="shrink-0 p-1.5 pb-1">
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
@@ -1016,7 +1021,7 @@ export function AgentModelPicker({
               </div>
 
               {/* Search Bar */}
-              <div className="flex items-center gap-2 border-b border-sp-divider px-3 py-2">
+              <div className="flex shrink-0 items-center gap-2 border-b border-sp-divider px-3 py-2">
                 <span className="shrink-0 text-xs text-sp-text-muted">{t("agent.modelPicker.modelLabel")}</span>
                 <Search className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
                 <input
@@ -1044,7 +1049,7 @@ export function AgentModelPicker({
               {/* Scrollable Model List */}
               <div
                 data-testid="model-picker-models-list"
-                className="min-h-0 flex-1 overflow-y-auto p-1.5 space-y-0.5"
+                className="min-h-0 max-h-[260px] shrink overflow-y-auto p-1.5 space-y-0.5"
               >
                 {filteredModels.length === 0 ? (
                   <EmptyState
