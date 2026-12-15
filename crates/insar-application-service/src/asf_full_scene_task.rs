@@ -93,7 +93,7 @@ fn validated_url(item: &AsfFullSceneTaskItem) -> Result<reqwest::Url, TypedError
     Ok(url)
 }
 
-fn snapshot_item(item: &AsfFullSceneTaskItem) -> Result<SnapshotItem, TypedError> {
+pub(crate) fn snapshot_item(item: &AsfFullSceneTaskItem) -> Result<SnapshotItem, TypedError> {
     let item_id = bounded_text(&item.item_id, "NISAR 产品编号", 512)?;
     let file_name = bounded_text(&item.file_name, "NISAR 文件名", 512)?;
     if file_name.contains('/') || file_name.contains('\\') || file_name == "." || file_name == ".."

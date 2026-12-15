@@ -52,6 +52,7 @@ export interface NisarMultiLevelSubsetModalProps {
   batchId?: string | null;
   batchRevision?: number;
   rslcSelections?: ReadonlyArray<{ frequency: "A" | "B"; polarizations: string[] }>;
+  commonRslcSelections?: ReadonlyArray<{ frequency: "A" | "B"; polarizations: string[] }>;
   onPreflightRslcBatch?: (opts: {
     aoiGeometry: Json;
     targetSceneIds: string[];
@@ -269,6 +270,7 @@ export function NisarMultiLevelSubsetModal({
   aoiLabel,
   initialOutputRoot,
   rslcSelections,
+  commonRslcSelections,
   onPreflightRslcBatch,
   onSubmitRslcBatch,
   onSubmitBackgroundSubset,
@@ -287,10 +289,10 @@ export function NisarMultiLevelSubsetModal({
   }, [aoiBbox, scenes]);
 
   const initialRslcFreqs: ("frequencyA" | "frequencyB")[] = (() => {
-    // Owner-approved default: BOTH frequencyA + frequencyB checked (L-band
-    // split-spectrum ionospheric correction); frequencyB is 5 MHz ~1/8 the
-    // size of frequencyA. If the batch metadata advertises neither, fall
-    // back to frequencyA only.
+    // Owner-approved RSLC default: both frequency groups are selected. The
+    // backend treats a missing per-scene frequencyB as unavailable and skips
+    // it without rejecting the rest of the multi-scene task.
+    if (level === "RSLC") return ["frequencyA", "frequencyB"];
     if (!rslcSelections || rslcSelections.length === 0) return ["frequencyA"];
     const codes = new Set(
       rslcSelections
@@ -325,21 +327,27 @@ export function NisarMultiLevelSubsetModal({
     }
     if (allPols.length === 0) return baseChoices;
     const baseById = new Map(baseChoices.map((c) => [c.id, c]));
+    const commonPolarizations = new Set(
+      (commonRslcSelections ?? [])
+        .filter((selection) => freqCodes.includes(selection.frequency))
+        .flatMap((selection) => selection.polarizations),
+    );
     const defaultPolId =
-      allPols.includes("HH") || allPols.includes("VV")
+      ["HH", "VV"].find((polarization) =>
+        allPols.includes(polarization)
+        && (commonPolarizations.size === 0 || commonPolarizations.has(polarization)))
+      || (allPols.includes("HH") || allPols.includes("VV")
         ? allPols.includes("HH")
           ? "HH"
-          : allPols.includes("VV")
-            ? "VV"
-            : allPols[0]
-        : allPols[0];
+          : "VV"
+        : allPols[0]);
     return allPols.map((pol) => {
       const known = baseById.get(pol);
       return known
         ? { ...known, defaultChecked: pol === defaultPolId }
         : { id: pol, label: `${pol} 极化复影像 (SLC)`, defaultChecked: pol === defaultPolId };
     });
-  }, [baseChoices, level, rslcSelections, selectedFrequencies]);
+  }, [baseChoices, commonRslcSelections, level, rslcSelections, selectedFrequencies]);
 
   const [selectedLayers, setSelectedLayers] = useState<string[]>(() =>
     layerChoices.filter((c) => c.defaultChecked).map((c) => c.id),
@@ -378,7 +386,7 @@ export function NisarMultiLevelSubsetModal({
     [scenes],
   );
   const canPreflightRslc = level === "RSLC" && Boolean(onPreflightRslcBatch);
-  const canPreflightRemoteH5 = !canPreflightRslc && Boolean(firstH5Url);
+  const canPreflightRemoteH5 = level !== "RSLC" && Boolean(firstH5Url);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {

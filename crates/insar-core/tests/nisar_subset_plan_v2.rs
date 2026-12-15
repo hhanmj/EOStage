@@ -194,6 +194,38 @@ fn prepared_intent(
     .unwrap()
 }
 
+fn validated_product_identity() -> NisarSubsetSourceProductIdentityV2 {
+    NisarSubsetSourceProductIdentityV2 {
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        collection_id: "C3622236985-ASF".to_owned(),
+        collection_profile_id: "asf.nisar.l.rslc.validated.v1".to_owned(),
+        provider_product_id: "G4417671784-ASF".to_owned(),
+        provider_product_key:
+            "PROVIDER::asf.nasa.earthdata::COLLECTION::C3622236985-ASF::ITEM::G4417671784-ASF"
+                .to_owned(),
+        product_specification_version: "1.0.20".to_owned(),
+        crid: "P05036".to_owned(),
+        quality_status: NisarSubsetQualityStatusV2::Validated,
+    }
+}
+
+fn validated_prepared_intent(
+    source_footprint: Map<String, Value>,
+    requested_geometry: Map<String, Value>,
+) -> NisarSubsetPreparedIntentV2 {
+    NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+        source_product_identity: validated_product_identity(),
+        source_asset_identity: asset_identity(),
+        source_capability: source_capability(),
+        source_footprint,
+        requested_geometry,
+        selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: Vec::new(),
+        selected_polarizations: vec!["HH".to_owned()],
+    })
+    .unwrap()
+}
+
 fn metadata_evidence(warnings: Vec<String>) -> NisarSubsetPlanMetadataEvidenceV2 {
     NisarSubsetPlanMetadataEvidenceV2 {
         source_estimate: Some(NisarSubsetByteEstimateV2 {
@@ -1294,6 +1326,37 @@ fn prepared_intent_antimeridian_fails_closed() {
             geometry: NisarSubsetGeometryRoleV2::Requested,
         })
     );
+}
+
+#[test]
+fn validated_rslc_prepared_intent_builds_lsar_plan_without_relabeling() {
+    let intent = validated_prepared_intent(
+        rectangle(0.0, 0.0, 10.0, 10.0),
+        rectangle(2.0, 2.0, 8.0, 8.0),
+    );
+    let plan = NisarSubsetPlanV2::build_from_prepared_intent(
+        intent,
+        dependency_graph(),
+        metadata_evidence(vec!["VALIDATED source product".to_owned()]),
+    )
+    .expect("Validated RSLC must use the reviewed LSAR science root");
+    assert_eq!(
+        plan.source_product_identity.collection_id,
+        "C3622236985-ASF"
+    );
+    assert_eq!(plan.source_product_identity.crid, "P05036");
+    assert_eq!(
+        plan.source_product_identity.product_specification_version,
+        "1.0.20"
+    );
+    assert_eq!(
+        plan.source_product_identity.quality_status,
+        NisarSubsetQualityStatusV2::Validated
+    );
+    assert!(plan.required_dependencies.items.iter().any(|item| {
+        item.kind == NisarSubsetDependencyKindV2::SelectedScienceDataset
+            && item.source_path == "/science/LSAR/RSLC/swaths/frequencyA/HH"
+    }));
 }
 
 #[test]

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { formatBridgeErrorValue as formatBridgeError } from "./bridgeErrorFormat.ts";
+import { setCurrentLocale } from "../i18n/index.ts";
 
 test("Bhoonidhi catalogue shows a bounded HTTP status without leaking provider diagnostics", () => {
   assert.match(formatBridgeError({ code: "BHOONIDHI_HTTP_ERROR", context: "http_status:422", error: "application_service.unavailable" }), /HTTP 422.*查询参数/);
@@ -58,6 +59,27 @@ test("new task admission requests provider login instead of a generic failure", 
     const message = formatBridgeError({ code, error: "application_service.unavailable" });
     assert.match(message, new RegExp(`需要登录 ${provider} 后才能继续`));
     assert.doesNotMatch(message, /操作失败|application_service|https?:\/\/|fixture-secret/i);
+  }
+});
+
+test("missing Earthdata credentials keep the specific actionable reason in every locale", () => {
+  const error = {
+    code: "EARTHDATA_ACCOUNT_LOGIN_REQUIRED",
+    message_zh: "未配置 NASA Earthdata 账号凭据，请先在设置中登录或配置 Earthdata 账号后再重试",
+  };
+  try {
+    setCurrentLocale("zh-CN");
+    assert.equal(formatBridgeError(error), error.message_zh);
+    setCurrentLocale("en");
+    assert.match(formatBridgeError(error), /Sign in to Earthdata.*Configure your Earthdata account in Settings/);
+    setCurrentLocale("ja");
+    assert.match(formatBridgeError(error), /Earthdata へのログインが必要です.*設定で Earthdata アカウントを構成/);
+    for (const locale of ["zh-CN", "en", "ja"] as const) {
+      setCurrentLocale(locale);
+      assert.doesNotMatch(formatBridgeError(error), /建任务失败，请检查所选数据及输出路径/);
+    }
+  } finally {
+    setCurrentLocale("zh-CN");
   }
 });
 

@@ -25,7 +25,8 @@ use insar_application_service::{
     NisarAppendSubsetContextV2, NisarAppendSubsetContextV2Request,
     NisarConfirmSubsetBatchTaskV2Request, NisarConfirmSubsetTaskV2Request,
     NisarCreateRemoteSubsetTaskRequest, NisarCreateSubsetSuccessorTaskV2Request,
-    NisarPreflightSubsetAppendV2, NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
+    NisarCreateSubsetTaskFromScenesV2Request, NisarPreflightSubsetAppendV2,
+    NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
     NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
     NisarPrepareSubsetIntentV2Request, NisarPreparedSubsetBatchV2, NisarPreparedSubsetIntentV2,
     NisarRemoteSubsetCapability, OrbitDirectoryMatchRequest, OrbitTaskRequest, PreviewAssetRequest,
@@ -4578,6 +4579,14 @@ impl ApplicationServiceState {
         request: &NisarConfirmSubsetBatchTaskV2Request,
     ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
         self.service.confirm_nisar_subset_batch_task_v2(request)
+    }
+
+    pub fn create_nisar_subset_task_from_scenes_v2(
+        &self,
+        request: &NisarCreateSubsetTaskFromScenesV2Request,
+    ) -> Result<CoreServiceSnapshot, insar_application_service::ApplicationServiceError> {
+        self.service
+            .create_nisar_subset_task_from_scenes_v2(request)
     }
 
     pub fn append_nisar_subset_batch_task_v2(

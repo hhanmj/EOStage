@@ -6993,30 +6993,32 @@ fn build_physical_execution_plan_v2(
         {
             return Err(NisarSubsetPlanningErrorV2::InventoryMismatch);
         }
-        let evidence = insar_provider::asf::nisar_subset::build_live_geolocation_evidence(
-            &frozen_plan.effective_geometry.canonical_geojson,
-            frozen_plan.selected_frequency.clone(),
-            selected.polarization(),
-            science_root.swath(),
-            &geolocation.grid_zero_doppler_time,
-            &geolocation.grid_slant_range,
-            &geolocation.swath_zero_doppler_time,
-            &geolocation.swath_slant_range,
-            geolocation.height_layers_m.clone(),
-            geolocation.longitudes.clone(),
-            geolocation.latitudes.clone(),
-            shape
-                .clone()
-                .try_into()
-                .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?,
-            chunk
-                .clone()
-                .try_into()
-                .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?,
-            geolocation.minimum_hae_m,
-            geolocation.maximum_hae_m,
-        )
-        .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
+        let evidence =
+            insar_provider::asf::nisar_subset::build_live_geolocation_evidence_for_source(
+                &frozen_plan.effective_geometry.canonical_geojson,
+                frozen_plan.selected_frequency.clone(),
+                selected.polarization(),
+                science_root.swath(),
+                &geolocation.grid_zero_doppler_time,
+                &geolocation.grid_slant_range,
+                &geolocation.swath_zero_doppler_time,
+                &geolocation.swath_slant_range,
+                geolocation.height_layers_m.clone(),
+                geolocation.longitudes.clone(),
+                geolocation.latitudes.clone(),
+                shape
+                    .clone()
+                    .try_into()
+                    .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?,
+                chunk
+                    .clone()
+                    .try_into()
+                    .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?,
+                geolocation.minimum_hae_m,
+                geolocation.maximum_hae_m,
+                &frozen_plan.source_product_identity,
+            )
+            .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
         if evidence.windows.len() != usize::from(frozen_plan.effective_geometry.component_count) {
             return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
         }

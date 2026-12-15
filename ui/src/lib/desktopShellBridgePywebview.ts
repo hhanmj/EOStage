@@ -158,6 +158,7 @@ export function createPywebviewDesktopShellBridge(
       prepareNisarSubsetBatchV2: async () => unavailableApplicationError(),
       confirmNisarSubsetTaskV2: async () => unavailableApplicationError(),
       confirmNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
+      createNisarSubsetTaskFromScenesV2: async () => unavailableApplicationError(),
       appendNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
       readNisarSubsetAppendContextV2: async () => unavailableApplicationError(),
       preflightNisarSubsetAppendV2: async () => unavailableApplicationError(),

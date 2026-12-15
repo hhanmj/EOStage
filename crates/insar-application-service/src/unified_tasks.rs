@@ -9,7 +9,7 @@ use std::time::Duration;
 use insar_core::storage_guard::{disk_low_resume_error, DiskLowPolicy};
 use insar_core::TaskPauseReason;
 use insar_core::{
-    DownloadLayout, FrozenSearchBatch, SearchBatchProgressState, SnapshotItem,
+    AccountId, DownloadLayout, FrozenSearchBatch, SearchBatchProgressState, SnapshotItem,
     StoreArchiveTaskRequest, StoreCreateTaskRequest, StoreDeleteHistoryRequest, StoreTaskCommand,
     StoreUpdateTaskRequest, TaskFailureSummary, TaskLifecycleStatus, TaskRef, TaskStateCommandKind,
     TypedError,
@@ -156,6 +156,22 @@ pub(crate) fn task_error(error: ApplicationServiceError) -> TypedError {
         return disk_low_resume_error(reason);
     }
     let code = error.code();
+    if matches!(
+        &error,
+        ApplicationServiceError::AccountLoginRequired {
+            provider: "Earthdata"
+        }
+    ) {
+        return TypedError {
+            code: "EARTHDATA_ACCOUNT_LOGIN_REQUIRED".to_owned(),
+            message_zh:
+                "未配置 NASA Earthdata 账号凭据，请先在设置中登录或配置 Earthdata 账号后再重试"
+                    .to_owned(),
+            retryable: false,
+            needs_account: Some(AccountId::Earthdata),
+            needs_user_confirmation: false,
+        };
+    }
     let (message_zh, retryable) = if code.contains("CREDENTIAL")
         || code.contains("UNAUTHORIZED")
         || code.contains("AUTH")
@@ -3636,6 +3652,20 @@ mod archive_tests {
                 archive_failed_candidates([("task".to_owned(), 1)], |_| Err(error.take().unwrap()));
             assert_eq!(result.is_ok(), should_succeed);
         }
+    }
+
+    #[test]
+    fn task_error_preserves_specific_earthdata_credential_reason() {
+        let error = task_error(ApplicationServiceError::AccountLoginRequired {
+            provider: "Earthdata",
+        });
+        assert_eq!(error.code, "EARTHDATA_ACCOUNT_LOGIN_REQUIRED");
+        assert_eq!(
+            error.message_zh,
+            "未配置 NASA Earthdata 账号凭据，请先在设置中登录或配置 Earthdata 账号后再重试"
+        );
+        assert_eq!(error.needs_account, Some(insar_core::AccountId::Earthdata));
+        assert!(!error.retryable);
     }
 
     #[test]

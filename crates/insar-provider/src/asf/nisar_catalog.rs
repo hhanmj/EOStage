@@ -943,6 +943,15 @@ pub fn parse_nisar_l_band_umm_items(
             })
             .map(str::to_owned);
         let file_size_bytes = umm_archive_size_bytes(umm, "h5");
+        let crid = umm_additional_attr(umm, "CRID")
+            .or_else(|| umm_additional_attr(umm, "COMPOSITE_RELEASE_ID"))
+            .or_else(|| {
+                id.split('_')
+                    .find(|value| value.len() == 6 && value.starts_with('P'))
+            });
+        let product_specification_version =
+            umm_additional_attr(umm, "PRODUCT_SPECIFICATION_VERSION")
+                .or_else(|| umm_additional_attr(umm, "PRODUCT_SPECIFICATION_VERSION_CONCAT"));
         let (item_bbox, geometry) = umm_spatial_polygon_and_bbox(umm, fallback_bbox);
         let preview_opt = if browse_url.is_empty() {
             None
@@ -998,6 +1007,8 @@ pub fn parse_nisar_l_band_umm_items(
             "title": id,
             "concept_id": concept_id,
             "collection_concept_id": collection_concept_id,
+            "crid": crid,
+            "product_specification_version": product_specification_version,
             "short_name": resolved_short_name,
             "collection_short_name": resolved_short_name,
             "release_tier": release_tier,
@@ -1269,7 +1280,8 @@ mod tests {
                         "TemporalExtent": {"RangeDateTime": {"BeginningDateTime": "2026-11-17T23:24:37Z"}},
                         "AdditionalAttributes": [
                             {"Name": "PROCESSING_LEVEL", "Values": ["L1"]},
-                            {"Name": "PRODUCT_TYPE", "Values": ["RSLC"]}
+                            {"Name": "PRODUCT_TYPE", "Values": ["RSLC"]},
+                            {"Name": "PRODUCT_SPECIFICATION_VERSION", "Values": ["1.0.20"]}
                         ]
                     }
                 },
@@ -1322,6 +1334,8 @@ mod tests {
         assert_eq!(parsed[0]["release_tier"], "validated");
         assert_eq!(parsed[0]["tier"], "Validated");
         assert_eq!(parsed[0]["collection_short_name"], "NISAR_L1_RSLC_V1");
+        assert_eq!(parsed[0]["crid"], "P05036");
+        assert_eq!(parsed[0]["product_specification_version"], "1.0.20");
 
         assert_eq!(parsed[1]["release_tier"], "validated");
         assert_eq!(parsed[1]["tier"], "Validated");

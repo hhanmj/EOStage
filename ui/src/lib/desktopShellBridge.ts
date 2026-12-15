@@ -1444,6 +1444,31 @@ export type DesktopCreateAsfFullSceneTaskRequest = {
   items: DesktopAsfFullSceneTaskItem[];
 };
 
+export type DesktopNisarSubsetSceneSourceV2 = DesktopAsfFullSceneTaskItem & {
+  crid: string;
+  product_specification_version?: string | null;
+  frequency_a_polarization: string;
+  frequency_b_polarization?: string | null;
+  checksum_algorithm?: string | null;
+  checksum_value?: string | null;
+};
+
+export type DesktopCreateNisarSubsetTaskFromScenesV2Request = {
+  task_id: string;
+  resource_id: string;
+  aoi_name: string;
+  aoi_geojson?: Record<string, unknown> | null;
+  output_root: string;
+  layout: DesktopDownloadLayout;
+  concurrency: number;
+  created_at: string;
+  subset_draft_geometry: Record<string, unknown>;
+  selected_frequency: "A" | "B";
+  selected_frequencies: ("A" | "B")[];
+  selected_polarizations: string[];
+  items: DesktopNisarSubsetSceneSourceV2[];
+};
+
 export type DesktopCreateDownloadTaskRequest = {
   task_id: string;
   batch_id: string;
@@ -2053,6 +2078,9 @@ export type DesktopApplicationBridge = {
   confirmNisarSubsetBatchTaskV2(
     request: DesktopNisarConfirmSubsetBatchTaskV2Request,
   ): Promise<DesktopCoreRestoreSnapshot>;
+  createNisarSubsetTaskFromScenesV2(
+    request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+  ): Promise<DesktopCoreRestoreSnapshot>;
   appendNisarSubsetBatchTaskV2(
     request: DesktopNisarAppendSubsetBatchTaskV2Request,
   ): Promise<DesktopCoreRestoreSnapshot>;
@@ -2312,6 +2340,7 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       prepareNisarSubsetBatchV2: async () => unavailableApplicationError(),
       confirmNisarSubsetTaskV2: async () => unavailableApplicationError(),
       confirmNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
+      createNisarSubsetTaskFromScenesV2: async () => unavailableApplicationError(),
       appendNisarSubsetBatchTaskV2: async () => unavailableApplicationError(),
       readNisarSubsetAppendContextV2: async () => unavailableApplicationError(),
       preflightNisarSubsetAppendV2: async () => unavailableApplicationError(),

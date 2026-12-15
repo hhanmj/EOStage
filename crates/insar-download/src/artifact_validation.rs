@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use insar_core::{DownloadFailure, DownloadOutcome};
-use insar_provider::catalog::{NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION};
+use insar_provider::catalog::{NisarRslcProductSpecificationProfileRegistry, NISAR_P05023_CRID};
 
 use crate::nisar_ssar_hdf5_validation::{NisarSsarHdf5Validator, NisarSsarRslcValidationContext};
 use crate::{nisar_hdf5_validation::NisarHdf5Validator, part_path, ResolvedAsset, TransferResult};
@@ -153,10 +153,14 @@ impl NisarRslcValidationContext {
         product_specification_version: &str,
         product_specification_profile_registry_version: u32,
     ) -> Result<Self, ArtifactValidationError> {
-        if crid != NISAR_P05023_CRID
-            || product_specification_version != NISAR_P05023_PRODUCT_SPECIFICATION_VERSION
-            || product_specification_profile_registry_version
-                != insar_provider::catalog::NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION
+        let Some(profile) = NisarRslcProductSpecificationProfileRegistry.for_crid(crid) else {
+            return Err(ArtifactValidationError::unavailable(
+                ArtifactValidationIssue::InvalidContext,
+            ));
+        };
+        if product_specification_version != profile.product_specification_version
+            || product_specification_profile_registry_version != profile.registry_version
+            || (crid != NISAR_P05023_CRID && crid != insar_provider::catalog::NISAR_P05036_CRID)
         {
             return Err(ArtifactValidationError::unavailable(
                 ArtifactValidationIssue::InvalidContext,

@@ -9,15 +9,17 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use insar_core::{
-    stable_asset_key, AssetAccessDescriptor, AssetAccessScheme, AssetRole, DownloadLayout,
-    DownloadOutcome, FrozenAssetAccess, FrozenSearchBatch, FrozenTaskSnapshot,
-    NisarSubsetChecksumAlgorithm, NisarSubsetChecksumV1, NisarSubsetFrequency,
-    NisarSubsetFrequencyCapabilityV2, NisarSubsetPreparedIntentBuildInputV2,
-    NisarSubsetPreparedIntentV2, NisarSubsetQualityStatusV2, NisarSubsetSourceAssetIdentityV2,
-    NisarSubsetSourceCapabilityV2, NisarSubsetSourceProductIdentityV2, SearchWorkbenchState,
-    SnapshotItem, StableAssetReference, StoreCreateTaskRequest, StoreSearchBatchRequest,
-    StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus, TaskStateCommandKind,
+    stable_asset_key, AssetAccessDescriptor, AssetAccessScheme, AssetExecutionAuthority,
+    AssetExecutionPolicy, AssetResolverParameters, AssetRole, DownloadLayout, DownloadOutcome,
+    FrozenAssetAccess, FrozenSearchBatch, FrozenTaskSnapshot, NisarSubsetChecksumAlgorithm,
+    NisarSubsetChecksumV1, NisarSubsetFrequency, NisarSubsetFrequencyCapabilityV2,
+    NisarSubsetPreparedIntentBuildInputV2, NisarSubsetPreparedIntentV2, NisarSubsetQualityStatusV2,
+    NisarSubsetSourceAssetIdentityV2, NisarSubsetSourceCapabilityV2,
+    NisarSubsetSourceProductIdentityV2, SearchWorkbenchState, SnapshotItem, StableAssetReference,
+    StoreCreateTaskRequest, StoreSearchBatchRequest, StoreTaskCommand, StoreUpdateTaskRequest,
+    TaskLifecycleStatus, TaskStateCommandKind,
 };
+use insar_provider::catalog::NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID;
 use insar_store::{
     embed_nisar_subset_plan_v2_envelope, embed_nisar_subset_prepared_intent_v2_envelope,
     parse_nisar_subset_plan_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
@@ -28,7 +30,8 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::nisar_subset_writer::tests::{
-    create_ssar_source_fixture_with_science_layout, ready_case_with_selection_for_v2, ReadyCase,
+    create_ssar_source_fixture_with_science_layout, ready_case_with_selection_for_v2,
+    validated_ready_case, ReadyCase,
 };
 use crate::{
     AssetResolver, AssetResolverRegistry, Clock, CredentialMaterial, CredentialProvider,
@@ -1903,6 +1906,147 @@ fn execute_v2_writer_fixture(
             &WorkerControl::default(),
         )
         .unwrap()
+}
+
+#[test]
+fn validated_rslc_v2_writer_preserves_validated_quality_in_hdf5_and_manifest() {
+    let case = validated_ready_case("writer-v2-validated-quality");
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let source_path = case.source_path.clone();
+    let hdf5_extent = fs::metadata(&source_path).unwrap().len();
+    let workspace =
+        Hdf5RangeWorkspaceV1::new(case._root.0.join("validated-quality-bootstrap")).unwrap();
+    let bootstrap = Arc::new(
+        NisarSubsetLocalHdf5MetadataBootstrapV2::new_for_test(
+            source_path.clone(),
+            hdf5_extent,
+            workspace,
+        )
+        .unwrap(),
+    );
+    let result = execute_v2_writer_fixture(
+        &case,
+        &intent,
+        &bootstrap,
+        &source_path,
+        "writer-v2-validated-quality-output",
+    );
+    assert_eq!(result.manifest().quality_status(), "VALIDATED");
+    let artifact = hdf5::File::open(result.artifact_path()).unwrap();
+    for path in [
+        "/science/LSAR/identification/qualityStatus",
+        "/science/LSAR/RSLC/metadata/remoteSubsetProvenance/qualityStatus",
+    ] {
+        let value: hdf5::types::FixedAscii<32> =
+            artifact.dataset(path).unwrap().read_scalar().unwrap();
+        assert_eq!(value.as_str(), "VALIDATED");
+    }
+}
+
+#[test]
+fn production_worker_executes_direct_validated_rslc_through_v2_range_route() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let case = validated_ready_case("production-worker-direct-validated");
+    let intent = direct_validated_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let work = direct_validated_work(&case, &intent);
+    let eligibility = crate::evaluate_resolver_cutover_eligibility(
+        &work.item,
+        &crate::AsfCollectionProfileRegistry,
+        &crate::AssetExecutionPolicyRegistry,
+    );
+    assert!(
+        matches!(eligibility, crate::ResolverCutoverEligibility::Eligible(_)),
+        "direct Validated item must pass resolver cutover: {eligibility:?}"
+    );
+    let source = fs::read(&case.source_path).unwrap();
+    let server = RouteRangeServer::start(source, ROUTE_ETAG, RouteServerMode::Exact);
+    let database = case
+        ._root
+        .0
+        .join("production-worker-direct-validated.sqlite");
+    let mut store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut store, &work);
+    resume_scheduler_task(&mut store, &work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(store));
+    let worker = Arc::new(route_worker(server.url.clone(), &case, &work.item));
+    let scheduler =
+        DownloadScheduler::start_with_store(Arc::clone(&store), worker, Duration::from_millis(25));
+    scheduler.wake();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let completed = loop {
+        let task = store
+            .lock()
+            .unwrap()
+            .load_task_record(&work.task.task_id)
+            .unwrap()
+            .unwrap();
+        if matches!(
+            task.runtime.status,
+            TaskLifecycleStatus::Completed | TaskLifecycleStatus::Failed
+        ) {
+            break task;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "production route did not terminate"
+        );
+        wait_for_route_progress();
+    };
+    scheduler.shutdown();
+    assert_eq!(
+        completed.runtime.status,
+        TaskLifecycleStatus::Completed,
+        "production route result: {:?}",
+        store
+            .lock()
+            .unwrap()
+            .load_download_snapshot(&work.task.task_id)
+    );
+    let plan = parse_nisar_subset_plan_v2_envelope(&completed.snapshot.candidates[0].metadata)
+        .unwrap()
+        .unwrap()
+        .plan()
+        .unwrap();
+    assert_eq!(
+        plan.source_product_identity.collection_id,
+        "C3622236985-ASF"
+    );
+    assert_eq!(plan.source_product_identity.crid, "P05036");
+    assert_eq!(
+        plan.source_product_identity.quality_status,
+        NisarSubsetQualityStatusV2::Validated
+    );
+    let output_root = &work.task.output_root;
+    let artifact_path = fs::read_dir(output_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().and_then(|value| value.to_str()) == Some("h5"))
+        .expect("production worker writes one subset HDF5");
+    let artifact = hdf5::File::open(&artifact_path).unwrap();
+    let quality: hdf5::types::FixedAscii<32> = artifact
+        .dataset("/science/LSAR/identification/qualityStatus")
+        .unwrap()
+        .read_scalar()
+        .unwrap();
+    assert_eq!(quality.as_str(), "VALIDATED");
+    let manifest_path = fs::read_dir(output_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| name.ends_with(".artifact-manifest-v2.json"))
+        })
+        .expect("production worker writes the V2 artifact manifest");
+    let manifest: Value = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["quality_status"], "VALIDATED");
+    assert!(server
+        .finish()
+        .iter()
+        .all(|request| { request.to_ascii_lowercase().contains("range: bytes=") }));
 }
 
 #[test]
@@ -9928,6 +10072,28 @@ fn route_prepared_intent(
     frequency: NisarSubsetFrequency,
     polarizations: &[&str],
 ) -> NisarSubsetPreparedIntentV2 {
+    route_prepared_intent_with_checksum(
+        case,
+        frequency,
+        polarizations,
+        case.request.source.checksum.clone(),
+    )
+}
+
+fn direct_validated_intent(
+    case: &ReadyCase,
+    frequency: NisarSubsetFrequency,
+    polarizations: &[&str],
+) -> NisarSubsetPreparedIntentV2 {
+    route_prepared_intent_with_checksum(case, frequency, polarizations, None)
+}
+
+fn route_prepared_intent_with_checksum(
+    case: &ReadyCase,
+    frequency: NisarSubsetFrequency,
+    polarizations: &[&str],
+    checksum: Option<NisarSubsetChecksumV1>,
+) -> NisarSubsetPreparedIntentV2 {
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: case.request.source.provider_id.clone(),
@@ -9941,13 +10107,17 @@ fn route_prepared_intent(
                 .product_specification_version
                 .clone(),
             crid: case.request.source.crid.clone(),
-            quality_status: NisarSubsetQualityStatusV2::Provisional,
+            quality_status: if case.request.source.crid == "P05036" {
+                NisarSubsetQualityStatusV2::Validated
+            } else {
+                NisarSubsetQualityStatusV2::Provisional
+            },
         },
         source_asset_identity: NisarSubsetSourceAssetIdentityV2 {
             asset_key: "science-rslc-hdf5".to_owned(),
             stable_asset_key: case.request.source.stable_asset_key.clone(),
             file_name: case.request.source.file_name.clone(),
-            checksum: case.request.source.checksum.clone(),
+            checksum,
         },
         source_capability: NisarSubsetSourceCapabilityV2 {
             evidence_sha256: "b".repeat(64),
@@ -10107,6 +10277,121 @@ fn route_ready_work(case: &ReadyCase, intent: &NisarSubsetPreparedIntentV2) -> D
     work.task.candidates = vec![item.clone()];
     work.task.initial_selected_item_ids = vec![item.item_id.clone()];
     work.task.output_root = case._root.0.join("route-output");
+    work
+}
+
+fn direct_validated_work(case: &ReadyCase, intent: &NisarSubsetPreparedIntentV2) -> DownloadWork {
+    let mut work = work(case, intent);
+    let source = &case.request.source;
+    let file_name = source.file_name.clone();
+    let display_name = file_name.trim_end_matches(".h5").to_owned();
+    let official_href = format!("https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{file_name}");
+    let mut metadata = Map::from_iter([
+        ("dataset".to_owned(), json!("sar.nisar.l.rslc.validated.v1")),
+        (
+            "logical_dataset".to_owned(),
+            json!("sar.nisar.l.rslc.validated.v1"),
+        ),
+        (
+            "native_collection_id".to_owned(),
+            json!(source.collection_id),
+        ),
+        (
+            "collection_profile_id".to_owned(),
+            json!(source.collection_profile_id),
+        ),
+        (
+            "resolver_policy_id".to_owned(),
+            json!(NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID),
+        ),
+        ("product_family".to_owned(), json!("NISAR_L1_RSLC_V1")),
+        ("processing_level".to_owned(), json!("RSLC")),
+        ("science_level".to_owned(), json!("L1")),
+        ("production_configuration".to_owned(), json!("PR")),
+        ("quality_status".to_owned(), json!("Validated")),
+        ("crid".to_owned(), json!(source.crid)),
+        (
+            "product_specification_version".to_owned(),
+            json!(source.product_specification_version),
+        ),
+        (
+            "product_specification_profile_registry_version".to_owned(),
+            json!(1),
+        ),
+        (
+            "provider_product_id".to_owned(),
+            json!(source.provider_product_id),
+        ),
+        (
+            "provider_product_key".to_owned(),
+            json!(source.provider_product_key),
+        ),
+        ("frequency_a_polarization".to_owned(), json!("HH+HV")),
+        ("frequency_b_polarization".to_owned(), json!("HH")),
+        (
+            "delivery_kind".to_owned(),
+            json!(NISAR_SUBSET_V2_DELIVERY_KIND),
+        ),
+        (
+            "source_item_id".to_owned(),
+            json!(source.provider_product_key),
+        ),
+        ("subset_frequency".to_owned(), json!("A")),
+        ("subset_polarization".to_owned(), json!("HH")),
+        (
+            "subset_aoi_geojson".to_owned(),
+            json!(intent.requested_geometry.canonical_geojson),
+        ),
+    ]);
+    embed_nisar_subset_prepared_intent_v2_envelope(&mut metadata, intent).unwrap();
+    let item = SnapshotItem {
+        item_id: source.provider_product_key.clone(),
+        provider_id: source.provider_id.clone(),
+        display_name,
+        acquisition_datetime: Some("2026-11-17T23:24:37Z".to_owned()),
+        footprint_geojson: Some(intent.source_footprint_geometry.canonical_geojson.clone()),
+        metadata,
+        payload: Map::from_iter([
+            ("download_url".to_owned(), json!(official_href)),
+            ("file_name".to_owned(), json!(file_name)),
+            (
+                "file_size_remote".to_owned(),
+                json!(source.expected_size_bytes),
+            ),
+        ]),
+        asset_access: Some(FrozenAssetAccess {
+            reference: StableAssetReference {
+                provider_id: source.provider_id.clone(),
+                collection_id: source.collection_id.clone(),
+                provider_product_id: source.provider_product_id.clone(),
+                provider_product_key: source.provider_product_key.clone(),
+                canonical_product_key: None,
+                asset_key: "science-rslc-hdf5".to_owned(),
+                stable_asset_key: source.stable_asset_key.clone(),
+            },
+            descriptor: AssetAccessDescriptor {
+                resolver_id: "earthdata_https".to_owned(),
+                scheme: AssetAccessScheme::EarthdataHttps,
+                stable_href: Some(official_href),
+                requires_credentials: true,
+                credential_profile: Some("earthdata-default".to_owned()),
+                resolver_parameters: AssetResolverParameters {},
+            },
+            role: AssetRole::Primary,
+            file_name: Some(file_name),
+            expected_size_bytes: Some(source.expected_size_bytes),
+            checksum_algorithm: None,
+            checksum_value: None,
+        }),
+        execution_policy: Some(AssetExecutionPolicy {
+            authority: AssetExecutionAuthority::ResolverAuthoritative,
+            policy_id: NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID.to_owned(),
+            collection_profile_id: Some(source.collection_profile_id.clone()),
+        }),
+    };
+    work.item = item.clone();
+    work.task.candidates = vec![item.clone()];
+    work.task.initial_selected_item_ids = vec![item.item_id.clone()];
     work
 }
 

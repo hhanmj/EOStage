@@ -314,6 +314,7 @@ fn nisar_task_type_projection_preserves_full_product_lband_and_unrelated_tasks()
     for archived in [false, true] {
         for dataset in [
             "sar.nisar.l.rslc.provisional.v1",
+            "sar.nisar.l.rslc.validated.v1",
             "sar.nisar.s.ssar.rslc.v1",
         ] {
             assert_task_type_projection(
@@ -326,6 +327,13 @@ fn nisar_task_type_projection_preserves_full_product_lband_and_unrelated_tasks()
         }
         assert_task_type_projection(
             "sar.nisar.l.rslc.provisional.v1",
+            "asf.nasa.earthdata",
+            true,
+            archived,
+            Some("nisar_subset"),
+        );
+        assert_task_type_projection(
+            "sar.nisar.l.rslc.validated.v1",
             "asf.nasa.earthdata",
             true,
             archived,

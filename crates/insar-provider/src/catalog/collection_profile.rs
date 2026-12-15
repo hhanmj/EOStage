@@ -140,8 +140,20 @@ pub const NISAR_FILENAME_RULE_ID: &str = "asf.nisar.rslc-hdf5.v1";
 pub const NISAR_RESOLVER_POLICY_ID_V1: &str = "asf.nisar.earthdata-complete-hdf5.v1";
 pub const NISAR_RESOLVER_POLICY_ID_V2: &str = "asf.nisar.earthdata-complete-hdf5.v2";
 pub const NISAR_RESOLVER_POLICY_ID: &str = NISAR_RESOLVER_POLICY_ID_V2;
+pub const NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID: &str =
+    "asf.nisar.l.rslc.provisional.remote-subset.v2";
+pub const NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID: &str =
+    "asf.nisar.l.rslc.validated.remote-subset.v2";
 pub const NISAR_P05023_CRID: &str = "P05023";
 pub const NISAR_P05023_PRODUCT_SPECIFICATION_VERSION: &str = "1.5.0";
+pub const NISAR_VALIDATED_PROFILE_ID: &str = "asf.nisar.l.rslc.validated.v1";
+pub const NISAR_VALIDATED_LOGICAL_DATASET: &str = "sar.nisar.l.rslc.validated.v1";
+pub const NISAR_VALIDATED_NATIVE_COLLECTION_ID: &str = "C3622236985-ASF";
+pub const NISAR_VALIDATED_COLLECTION_SHORT_NAME: &str = "NISAR_L1_RSLC_V1";
+pub const NISAR_VALIDATED_COLLECTION_VERSION: &str = "1";
+pub const NISAR_P05036_CRID: &str = "P05036";
+pub const NISAR_P05036_PRODUCT_SPECIFICATION_VERSION: &str = "1.0.20";
+pub const NISAR_VALIDATED_QUALITY_STATUS: &str = "Validated";
 pub const NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION: u32 = 1;
 pub const NISAR_REQUIRED_PRODUCT_TYPE: &str = "RSLC";
 pub const NISAR_SCIENCE_LEVEL: &str = "L1";
@@ -243,6 +255,14 @@ static NISAR_P05023_PRODUCT_SPECIFICATION_PROFILE: NisarRslcProductSpecification
         resolver_policy_id: NISAR_RESOLVER_POLICY_ID_V2,
     };
 
+static NISAR_P05036_PRODUCT_SPECIFICATION_PROFILE: NisarRslcProductSpecificationProfile =
+    NisarRslcProductSpecificationProfile {
+        registry_version: NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        crid: NISAR_P05036_CRID,
+        product_specification_version: NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+        resolver_policy_id: NISAR_RESOLVER_POLICY_ID_V2,
+    };
+
 /// Closed bridge for CMR records that expose a CRID but do not expose the
 /// productSpecificationVersion stored in the complete HDF5 product.
 #[derive(Clone, Copy, Debug, Default)]
@@ -256,6 +276,7 @@ impl NisarRslcProductSpecificationProfileRegistry {
     pub fn for_crid(&self, crid: &str) -> Option<&'static NisarRslcProductSpecificationProfile> {
         match crid {
             NISAR_P05023_CRID => Some(&NISAR_P05023_PRODUCT_SPECIFICATION_PROFILE),
+            NISAR_P05036_CRID => Some(&NISAR_P05036_PRODUCT_SPECIFICATION_PROFILE),
             _ => None,
         }
     }

@@ -311,6 +311,51 @@ test("Bug 2: dual-frequency default (A+B) + HH-only default polarization", () =>
 });
 
 
+test("Bug 4: multi-scene polarization default prefers the common HH channel", () => {
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[makeNisarScene(1), makeNisarScene(2)]}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH", "HV"] }]}
+      commonRslcSelections={[{ frequency: "A", polarizations: ["HH"] }]}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  const labels = Array.from(view.container.querySelectorAll("label"));
+  const hh = labels.find((label) => label.textContent?.includes("HH 同极化"))!.querySelector('input[type="checkbox"]') as HTMLInputElement;
+  const hv = labels.find((label) => label.textContent?.includes("HV"))!.querySelector('input[type="checkbox"]') as HTMLInputElement;
+  assert.equal(hh.checked, true);
+  assert.equal(hv.checked, false);
+});
+
+
+test("Bug 2: RSLC defaults both frequencies even when no scene advertises explicit B metadata", () => {
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[makeNisarScene(1), makeNisarScene(2)]}
+      aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH"] }]}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  const freqA = view.getByTestId("nisar-multilevel-frequency-frequencyA") as HTMLInputElement;
+  const freqB = view.getByTestId("nisar-multilevel-frequency-frequencyB") as HTMLInputElement;
+  assert.strictEqual(freqA.checked, true, "frequencyA must default to checked");
+  assert.strictEqual(freqB.checked, true, "frequencyB must default to checked without explicit metadata");
+});
+
+
 test("m1: the last remaining frequency cannot be unchecked", () => {
   const view = render(
     <NisarMultiLevelSubsetModal
@@ -326,7 +371,10 @@ test("m1: the last remaining frequency cannot be unchecked", () => {
     />,
   );
   const frequency = view.getByTestId("nisar-multilevel-frequency-frequencyA") as HTMLInputElement;
+  const frequencyB = view.getByTestId("nisar-multilevel-frequency-frequencyB") as HTMLInputElement;
   assert.equal(frequency.checked, true);
+  assert.equal(frequencyB.checked, true);
+  fireEvent.click(frequencyB);
   fireEvent.click(frequency);
   assert.equal(frequency.checked, true, "at least one frequency must remain selected");
 });

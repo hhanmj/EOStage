@@ -332,7 +332,7 @@ export function createBrowserFixtureDesktopShellBridge(
           supported_product_type: "RSLC",
           supported_specification_versions: ["1.5.0"],
           supported_frequencies: ["A", "B"],
-          supported_polarizations: { A: ["HH", "HV"], B: ["HH", "HV", "VV"] },
+          supported_polarizations: { A: ["HH", "HV", "VH", "VV"], B: ["HH", "HV", "VH", "VV"] },
           reason_code: "NISAR_SUBSET_NOT_ENABLED",
         },
       }),
@@ -365,6 +365,11 @@ export function createBrowserFixtureDesktopShellBridge(
         ok: false,
         error: "NISAR Remote Subset is not enabled",
         code: "NISAR_SUBSET_NOT_ENABLED",
+      }),
+      createNisarSubsetTaskFromScenesV2: async () => ({
+        ok: false,
+        error: "Browser Fixture has no application Store",
+        code: "V3_APPLICATION_UNAVAILABLE",
       }),
       appendNisarSubsetBatchTaskV2: async () => ({
         ok: false,
