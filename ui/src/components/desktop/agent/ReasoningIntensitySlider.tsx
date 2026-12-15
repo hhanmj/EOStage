@@ -148,7 +148,7 @@ export function ReasoningIntensitySlider({
     <div
       data-testid="reasoning-intensity-slider"
       data-disabled={effectiveDisabled ? "true" : "false"}
-      className="border-t border-sp-divider px-3 py-2.5 select-none"
+      className="shrink-0 border-t border-sp-divider px-3 py-2.5 select-none"
     >
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
