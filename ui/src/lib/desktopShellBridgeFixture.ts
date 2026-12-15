@@ -332,7 +332,7 @@ export function createBrowserFixtureDesktopShellBridge(
           supported_product_type: "RSLC",
           supported_specification_versions: ["1.5.0"],
           supported_frequencies: ["A", "B"],
-          supported_polarizations: { A: ["HH", "HV"], B: ["HH", "HV", "VV"] },
+          supported_polarizations: { A: ["HH", "HV", "VH", "VV"], B: ["HH", "HV", "VH", "VV"] },
           reason_code: "NISAR_SUBSET_NOT_ENABLED",
         },
       }),

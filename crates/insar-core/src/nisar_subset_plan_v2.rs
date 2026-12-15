@@ -116,6 +116,17 @@ pub struct NisarSubsetSourceAssetIdentityV2 {
 pub enum NisarSubsetQualityStatusV2 {
     #[serde(rename = "PROVISIONAL")]
     Provisional,
+    #[serde(rename = "VALIDATED")]
+    Validated,
+}
+
+impl NisarSubsetQualityStatusV2 {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provisional => "PROVISIONAL",
+            Self::Validated => "VALIDATED",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -437,6 +448,7 @@ impl NisarSubsetPreparedIntentV2 {
         validate_source_asset_identity(&input.source_asset_identity)?;
         input.source_capability = normalize_source_capability(input.source_capability)?;
         let selected_polarizations = normalize_polarizations(input.selected_polarizations)?;
+        let quality_status = input.source_product_identity.quality_status;
         validate_selected_polarizations(
             &input.source_capability,
             &input.selected_frequency,
@@ -481,7 +493,7 @@ impl NisarSubsetPreparedIntentV2 {
             selected_frequencies,
             selected_polarizations,
             transfer_mode: NisarSubsetTransferModeV2::RemoteRange,
-            quality_status: NisarSubsetQualityStatusV2::Provisional,
+            quality_status,
             derived_identity_authority: NisarSubsetDerivedIdentityAuthorityV2::ClientDerived,
             product_semantics: NISAR_SUBSET_PLAN_V2_PRODUCT_SEMANTICS.to_owned(),
             pre_metadata_scientific_requirements: canonical_pre_metadata_requirements(),
@@ -534,7 +546,10 @@ impl NisarSubsetPreparedIntentV2 {
             ));
         }
         if self.transfer_mode != NisarSubsetTransferModeV2::RemoteRange
-            || self.quality_status != NisarSubsetQualityStatusV2::Provisional
+            || !matches!(
+                self.quality_status,
+                NisarSubsetQualityStatusV2::Provisional | NisarSubsetQualityStatusV2::Validated
+            )
             || self.source_product_identity.quality_status != self.quality_status
             || self.derived_identity_authority
                 != NisarSubsetDerivedIdentityAuthorityV2::ClientDerived
@@ -2063,9 +2078,12 @@ fn validate_source_product_identity(
         validate_text(label, value)
             .map_err(|error| NisarSubsetPlanV2Error::SourceIdentityInvalid(error.to_string()))?;
     }
-    if identity.quality_status != NisarSubsetQualityStatusV2::Provisional {
+    if !matches!(
+        identity.quality_status,
+        NisarSubsetQualityStatusV2::Provisional | NisarSubsetQualityStatusV2::Validated
+    ) {
         return Err(NisarSubsetPlanV2Error::SourceIdentityInvalid(
-            "Quality Status must be PROVISIONAL".to_owned(),
+            "Quality Status must be PROVISIONAL or VALIDATED".to_owned(),
         ));
     }
     Ok(())

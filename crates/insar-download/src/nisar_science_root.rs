@@ -2,6 +2,7 @@ use insar_core::NisarSubsetSourceProductIdentityV2;
 use insar_provider::catalog::{
     BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID, BHOONIDHI_PROVIDER_ID,
     NISAR_NATIVE_COLLECTION_ID, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
+    NISAR_VALIDATED_NATIVE_COLLECTION_ID, NISAR_VALIDATED_PROFILE_ID,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,11 @@ impl NisarScienceRoot {
             identity.collection_profile_id.as_str(),
         ) {
             (NISAR_PROVIDER_ID, NISAR_NATIVE_COLLECTION_ID, NISAR_PROFILE_ID) => Some(Self::Lsar),
+            (
+                NISAR_PROVIDER_ID,
+                NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+                NISAR_VALIDATED_PROFILE_ID,
+            ) => Some(Self::Lsar),
             (BHOONIDHI_PROVIDER_ID, BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID) => {
                 Some(Self::Ssar)
             }
@@ -116,6 +122,7 @@ mod tests {
     use insar_provider::catalog::{
         BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID, BHOONIDHI_PROVIDER_ID,
         NISAR_NATIVE_COLLECTION_ID, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
+        NISAR_VALIDATED_NATIVE_COLLECTION_ID, NISAR_VALIDATED_PROFILE_ID,
     };
 
     fn identity(
@@ -149,6 +156,15 @@ mod tests {
         );
         assert_eq!(
             NisarScienceRoot::from_source_identity(&lband),
+            Some(NisarScienceRoot::Lsar)
+        );
+        let validated = identity(
+            NISAR_PROVIDER_ID,
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            NISAR_VALIDATED_PROFILE_ID,
+        );
+        assert_eq!(
+            NisarScienceRoot::from_source_identity(&validated),
             Some(NisarScienceRoot::Lsar)
         );
         assert_eq!(

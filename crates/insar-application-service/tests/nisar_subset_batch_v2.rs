@@ -20,12 +20,13 @@ use insar_core::{
     AssetResolverParameters, AssetRole, CatalogSearchQuery, CatalogSearchResponse, ContractError,
     DownloadItemProgress, DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenAssetAccess,
     FrozenSearchBatch, NisarSubsetDependencyEvidenceAuthorityV2, NisarSubsetDependencyRelationV2,
-    NisarSubsetFrequency, NisarSubsetGeometryRoleV2, NisarSubsetSourceDependencyEdgeV2,
-    NisarSubsetSourceDependencyGraphV2, NisarSubsetSourceDependencyNodeKindV2,
-    NisarSubsetSourceDependencyNodeV2, NisarSubsetTransferModeV2, ProviderResult,
-    SearchWorkbenchState, SnapshotItem, StableAssetReference, StoreArchiveTaskRequest,
-    StoreSearchBatchRequest, StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus,
-    TaskStateCommandKind, NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_CONTRACT,
+    NisarSubsetFrequency, NisarSubsetGeometryRoleV2, NisarSubsetQualityStatusV2,
+    NisarSubsetSourceDependencyEdgeV2, NisarSubsetSourceDependencyGraphV2,
+    NisarSubsetSourceDependencyNodeKindV2, NisarSubsetSourceDependencyNodeV2,
+    NisarSubsetTransferModeV2, ProviderResult, SearchWorkbenchState, SnapshotItem,
+    StableAssetReference, StoreArchiveTaskRequest, StoreSearchBatchRequest, StoreTaskCommand,
+    StoreUpdateTaskRequest, TaskLifecycleStatus, TaskStateCommandKind,
+    NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_CONTRACT,
     NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_SCHEMA_VERSION,
 };
 use insar_download::{DownloadWork, DownloadWorker, WorkerControl};
@@ -555,8 +556,8 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
         std::env::temp_dir().join(format!("direct-validated-rslc-out-{}", std::process::id()));
     fs::create_dir_all(&output_root).unwrap();
     let service = fixture_service(&database.0);
-    let first = "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743";
-    let second = "NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742";
+    let first = "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001";
+    let second = "NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742_P05036_N_P_J_001";
     let source = |item_id: &str, frequency_b: Option<&str>| NisarSubsetSceneSourceV2 {
         item_id: item_id.to_owned(),
         download_url: format!("https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{item_id}.h5"),
@@ -568,6 +569,8 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
         release_tier: "validated".to_owned(),
         short_name: "NISAR_L1_RSLC_V1".to_owned(),
         collection_concept_id: Some("C3622236985-ASF".to_owned()),
+        crid: "P05036".to_owned(),
+        product_specification_version: Some("1.0.20".to_owned()),
         frequency_a_polarization: "HH+HV".to_owned(),
         frequency_b_polarization: frequency_b.map(str::to_owned),
         checksum_algorithm: None,
@@ -604,9 +607,26 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
         .unwrap()
         .unwrap();
     assert_eq!(batch.candidates.len(), 2);
-    assert!(batch.candidates.iter().all(|item| item
-        .item_id
-        .starts_with("PROVIDER::asf.nasa.earthdata::COLLECTION::")));
+    assert!(batch.candidates.iter().all(|item| {
+        item.item_id
+            .starts_with("PROVIDER::asf.nasa.earthdata::COLLECTION::C3622236985-ASF::ITEM::")
+            && item
+                .metadata
+                .get("native_collection_id")
+                .and_then(Value::as_str)
+                == Some("C3622236985-ASF")
+            && item.metadata.get("crid").and_then(Value::as_str) == Some("P05036")
+            && item
+                .metadata
+                .get("product_specification_version")
+                .and_then(Value::as_str)
+                == Some("1.0.20")
+            && item.metadata.get("quality_status").and_then(Value::as_str) == Some("Validated")
+            && item
+                .asset_access
+                .as_ref()
+                .is_some_and(|asset| asset.reference.collection_id == "C3622236985-ASF")
+    }));
     let task_record = store
         .load_task_record("direct-validated-rslc-task")
         .unwrap()
@@ -633,6 +653,20 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
         );
         assert_eq!(intent.transfer_mode, NisarSubsetTransferModeV2::RemoteRange);
         assert_eq!(intent.selected_polarizations, ["HH"]);
+        assert_eq!(
+            intent.source_product_identity.collection_id,
+            "C3622236985-ASF"
+        );
+        assert_eq!(intent.source_product_identity.crid, "P05036");
+        assert_eq!(
+            intent.source_product_identity.product_specification_version,
+            "1.0.20"
+        );
+        assert_eq!(
+            intent.source_product_identity.quality_status,
+            NisarSubsetQualityStatusV2::Validated
+        );
+        assert_eq!(intent.quality_status, NisarSubsetQualityStatusV2::Validated);
     }
     service.shutdown().unwrap();
     let _ = fs::remove_dir_all(output_root);

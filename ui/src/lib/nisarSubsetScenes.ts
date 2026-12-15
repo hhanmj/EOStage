@@ -52,6 +52,7 @@ export function nisarSubsetSceneSourceFromScene(
   const releaseTier = metadataText(scene, "release_tier") || metadataText(scene, "tier");
   const shortName = metadataText(scene, "short_name") || metadataText(scene, "collection_short_name");
   const frequencyA = metadataText(scene, "frequency_a_polarization");
+  const crid = metadataText(scene, "crid") || fileName.split("_").find((part) => /^P\d{5}$/.test(part)) || "";
   if (
     !fileName.endsWith(".h5")
     || typeof fileSize !== "number"
@@ -61,6 +62,7 @@ export function nisarSubsetSceneSourceFromScene(
     || !releaseTier
     || !shortName
     || !frequencyA
+    || !crid
   ) {
     return null;
   }
@@ -75,6 +77,8 @@ export function nisarSubsetSceneSourceFromScene(
     release_tier: releaseTier.toLowerCase(),
     short_name: shortName,
     collection_concept_id: metadataText(scene, "collection_concept_id") || null,
+    crid,
+    product_specification_version: metadataText(scene, "product_specification_version") || null,
     frequency_a_polarization: frequencyA,
     frequency_b_polarization: metadataText(scene, "frequency_b_polarization") || null,
     checksum_algorithm: null,

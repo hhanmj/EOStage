@@ -536,8 +536,10 @@ import {
   type OpticalAoiSceneLike,
 } from "@/lib/opticalAoiClipLogic";
 import {
+  availableNisarSubsetSelectionsForSceneRows,
   availableNisarSubsetSelectionsForScenes,
   isNisarRslcProduct,
+  type NisarSubsetSelection,
 } from "@/lib/nisarSubset";
 import {
   createNisarSubsetWorkspaceDraft,
@@ -8082,6 +8084,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const targetScenes = checked;
+      let directRslcSelections: NisarSubsetSelection[] | undefined;
+      if (activeNisarLevel === "RSLC") {
+        let cap = nisarSubsetCapability;
+        if (!cap && isTauriDesktopHost()) {
+          const res = await getNisarRemoteSubsetCapability().catch(() => null);
+          if (res && res.ok) {
+            cap = res.capability;
+            setNisarSubsetCapability(cap);
+          }
+        }
+        directRslcSelections = availableNisarSubsetSelectionsForSceneRows(cap, targetScenes);
+      }
       const initialOut =
         nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir) ||
         nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -8095,6 +8109,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         resourceId: resId,
         aoiName: aoiLabel || "当前研究区",
         aoiGeojson: workingGeometry ? structuredClone(workingGeometry) : null,
+        rslcSelections: directRslcSelections,
       });
       return;
     }

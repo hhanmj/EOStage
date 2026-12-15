@@ -1445,6 +1445,8 @@ export type DesktopCreateAsfFullSceneTaskRequest = {
 };
 
 export type DesktopNisarSubsetSceneSourceV2 = DesktopAsfFullSceneTaskItem & {
+  crid: string;
+  product_specification_version?: string | null;
   frequency_a_polarization: string;
   frequency_b_polarization?: string | null;
   checksum_algorithm?: string | null;

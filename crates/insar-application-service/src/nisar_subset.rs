@@ -26,8 +26,11 @@ use insar_provider::catalog::{
     BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID,
     BHOONIDHI_PROVIDER_ID, BHOONIDHI_REQUIRED_PRODUCT_TYPE, BHOONIDHI_RESOLVER_POLICY_ID,
     NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
-    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
+    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
+    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
+    NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
+    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 use insar_store::{
     embed_nisar_subset_prepared_intent_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
@@ -2925,20 +2928,35 @@ pub(crate) fn validate_source_projection_v2(
         bhoonidhi_ssar_validation_context_v2(item)?;
         return Ok(());
     }
-    validate_source_projection(item)
-        .map_err(|_| ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let text = |key: &str| item.metadata.get(key).and_then(Value::as_str);
     let asset = item
         .asset_access
         .as_ref()
         .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
-    if item.metadata.get("quality_status").and_then(Value::as_str) != Some("Provisional")
-        || asset.reference.provider_id != item.provider_id
-        || asset.reference.provider_product_key != item.item_id
-        || asset
+    let common_matches = item.provider_id == NISAR_PROVIDER_ID
+        && text("processing_level") == Some(NISAR_REQUIRED_PRODUCT_TYPE)
+        && text("production_configuration") == Some("PR")
+        && asset.reference.provider_id == item.provider_id
+        && asset.reference.provider_product_key == item.item_id
+        && asset
             .file_name
             .as_deref()
-            .is_none_or(|value| !value.to_ascii_lowercase().ends_with(".h5"))
-    {
+            .is_some_and(|value| value.to_ascii_lowercase().ends_with(".h5"));
+    let provisional = text("logical_dataset") == Some(NISAR_LOGICAL_DATASET)
+        && text("collection_profile_id") == Some(NISAR_PROFILE_ID)
+        && text("quality_status") == Some(NISAR_QUALITY_STATUS)
+        && text("crid") == Some(NISAR_P05023_CRID)
+        && text("product_specification_version")
+            == Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
+        && asset.reference.collection_id == NISAR_NATIVE_COLLECTION_ID;
+    let validated = text("logical_dataset") == Some(NISAR_VALIDATED_LOGICAL_DATASET)
+        && text("collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
+        && text("quality_status") == Some(NISAR_VALIDATED_QUALITY_STATUS)
+        && text("crid") == Some(NISAR_P05036_CRID)
+        && text("product_specification_version")
+            == Some(NISAR_P05036_PRODUCT_SPECIFICATION_VERSION)
+        && asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID;
+    if !common_matches || (!provisional && !validated) {
         return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
     }
     Ok(())

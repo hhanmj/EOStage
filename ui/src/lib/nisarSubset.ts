@@ -3,6 +3,7 @@ import type {
   DesktopNisarRemoteSubsetCapability,
 } from "./desktopShellBridge.ts";
 import type { SarProduct } from "./generated/v3-contracts.ts";
+import type { SceneRow } from "@/shell/api/types";
 import {
   bhoonidhiSsarSubsetSelection,
   isBhoonidhiSsarCatalogProduct,
@@ -17,40 +18,39 @@ export function isNisarRslcProduct(product: SarProduct | null | undefined): bool
       && product.processing_level === "RSLC"
       && (
         product.dataset === "sar.nisar.l.rslc.provisional.v1"
+        || product.dataset === "sar.nisar.l.rslc.validated.v1"
         || isBhoonidhiSsarCatalogProduct(product)
       ),
   );
 }
 
-function metadataText(product: SarProduct, key: string): string | null {
-  const direct = product.native_metadata[key];
+function metadataText(metadata: Record<string, unknown>, key: string): string | null {
+  const direct = metadata[key];
   if (typeof direct === "string") return direct;
-  const properties = product.native_metadata.properties;
+  const properties = metadata.properties;
   if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return null;
   const nested = (properties as Record<string, unknown>)[key];
   return typeof nested === "string" ? nested : null;
 }
 
-function productPolarizations(product: SarProduct, frequency: "A" | "B"): string[] {
+function metadataPolarizations(metadata: Record<string, unknown>, frequency: "A" | "B"): string[] {
   const label = metadataText(
-    product,
+    metadata,
     frequency === "A" ? "frequency_a_polarization" : "frequency_b_polarization",
   );
   if (!label) return [];
   return label.split("+").map((item) => item.trim()).filter(Boolean);
 }
 
-export function availableNisarSubsetSelections(
+function selectionsFromMetadata(
   capability: DesktopNisarRemoteSubsetCapability | null,
-  product: SarProduct | null | undefined,
+  metadata: Record<string, unknown>,
 ): NisarSubsetSelection[] {
-  if (!capability?.visible || !isNisarRslcProduct(product)) return [];
-  const sBandSelection = bhoonidhiSsarSubsetSelection(product);
-  if (sBandSelection) return [sBandSelection];
+  if (!capability?.visible) return [];
   const selections: NisarSubsetSelection[] = [];
   for (const frequency of capability.supported_frequencies) {
     if (frequency !== "A" && frequency !== "B") continue;
-    const providerValues = new Set(productPolarizations(product!, frequency));
+    const providerValues = new Set(metadataPolarizations(metadata, frequency));
     const polarizations = [...new Set((capability.supported_polarizations[frequency] ?? [])
       .map((value) => value.trim())
       .filter((value) => value && providerValues.has(value)))]
@@ -60,13 +60,12 @@ export function availableNisarSubsetSelections(
   return selections;
 }
 
-export function availableNisarSubsetSelectionsForScenes(
-  capability: DesktopNisarRemoteSubsetCapability | null,
-  products: readonly (SarProduct | null | undefined)[],
+function unionSelections(
+  selections: readonly NisarSubsetSelection[][],
 ): NisarSubsetSelection[] {
   const byFrequency = new Map<"A" | "B", Set<string>>();
-  for (const product of products) {
-    for (const selection of availableNisarSubsetSelections(capability, product)) {
+  for (const group of selections) {
+    for (const selection of group) {
       const polarizations = byFrequency.get(selection.frequency) ?? new Set<string>();
       for (const polarization of selection.polarizations) polarizations.add(polarization);
       byFrequency.set(selection.frequency, polarizations);
@@ -78,6 +77,42 @@ export function availableNisarSubsetSelectionsForScenes(
       frequency,
       polarizations: [...byFrequency.get(frequency)!].sort((left, right) => left.localeCompare(right)),
     }));
+}
+
+export function availableNisarSubsetSelections(
+  capability: DesktopNisarRemoteSubsetCapability | null,
+  product: SarProduct | null | undefined,
+): NisarSubsetSelection[] {
+  if (!capability?.visible || !isNisarRslcProduct(product)) return [];
+  const sBandSelection = bhoonidhiSsarSubsetSelection(product);
+  if (sBandSelection) return [sBandSelection];
+  return selectionsFromMetadata(capability, product!.native_metadata);
+}
+
+export function availableNisarSubsetSelectionsForScenes(
+  capability: DesktopNisarRemoteSubsetCapability | null,
+  products: readonly (SarProduct | null | undefined)[],
+): NisarSubsetSelection[] {
+  return unionSelections(
+    products.map((product) => availableNisarSubsetSelections(capability, product)),
+  );
+}
+
+export function availableNisarSubsetSelectionsForSceneRows(
+  capability: DesktopNisarRemoteSubsetCapability | null,
+  scenes: readonly SceneRow[],
+): NisarSubsetSelection[] {
+  return unionSelections(
+    scenes.map((scene) => {
+      const metadata = (scene.native_metadata ?? {}) as Record<string, unknown>;
+      const level = metadataText(metadata, "product_level")
+        || metadataText(metadata, "product_type")
+        || scene.product_type;
+      return level.toUpperCase().includes("RSLC")
+        ? selectionsFromMetadata(capability, metadata)
+        : [];
+    }),
+  );
 }
 
 export function canExecuteNisarSubset(

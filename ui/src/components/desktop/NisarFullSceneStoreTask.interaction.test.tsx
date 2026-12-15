@@ -385,31 +385,35 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
         count: 2,
         items: [
           {
-            id: "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743",
-            title: "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743",
+            id: "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001",
+            title: "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001",
             datetime: "2026-12-06T22:57:43Z",
             product_level: "RSLC",
             product_type: "NISAR_RSLC",
             release_tier: "validated",
             short_name: "NISAR_L1_RSLC_V1",
             collection_concept_id: "C3622236985-ASF",
-            frequency_a_polarization: "HH+HV",
-            href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743.h5",
+            crid: "P05036",
+            product_specification_version: "1.0.20",
+            frequency_a_polarization: "VV+VH",
+            href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001.h5",
             size_bytes: 26_000_000_000,
             bbox: [117.1, 31.7, 117.3, 31.9],
           },
           {
-            id: "NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742",
-            title: "NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742",
+            id: "NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742_P05036_N_P_J_001",
+            title: "NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742_P05036_N_P_J_001",
             datetime: "2026-12-06T22:57:42Z",
             product_level: "RSLC",
             product_type: "NISAR_RSLC",
             release_tier: "validated",
             short_name: "NISAR_L1_RSLC_V1",
             collection_concept_id: "C3622236985-ASF",
-            frequency_a_polarization: "HH+HV",
-            frequency_b_polarization: "HH",
-            href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742.h5",
+            crid: "P05036",
+            product_specification_version: "1.0.20",
+            frequency_a_polarization: "VV+VH",
+            frequency_b_polarization: "VV",
+            href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742_P05036_N_P_J_001.h5",
             size_bytes: 26_800_000_000,
             bbox: [117.1, 31.7, 117.3, 31.9],
           },
@@ -449,8 +453,8 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
     });
     await act(async () => fireEvent.click(searchButton));
     const rows = await waitFor(() => {
-      const first = view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743"]');
-      const second = view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742"]');
+      const first = view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001"]');
+      const second = view.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742_P05036_N_P_J_001"]');
       assert.ok(first, view.container.textContent ?? "no workbench text");
       assert.ok(second, view.container.textContent ?? "no workbench text");
       return [first, second];
@@ -472,10 +476,19 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
     const frequencyB = modal.querySelector('[data-testid="nisar-multilevel-frequency-frequencyB"]') as HTMLInputElement;
     assert.equal(frequencyA.checked, true);
     assert.equal(frequencyB.checked, true);
+    const labels = Array.from(modal.querySelectorAll("label"));
+    const vvLabel = labels.find((label) => label.textContent?.includes("VV 同极化"));
+    const vhLabel = labels.find((label) => label.textContent?.includes("VH 交叉极化"));
+    assert.ok(vvLabel, "VV must be populated from direct scene metadata");
+    assert.ok(vhLabel, "VH must be populated from direct scene metadata");
+    assert.equal(labels.some((label) => label.textContent?.includes("HH 同极化")), false);
+    assert.equal((vvLabel.querySelector('input[type="checkbox"]') as HTMLInputElement).checked, true);
+    assert.equal((vhLabel.querySelector('input[type="checkbox"]') as HTMLInputElement).checked, false);
     await act(async () => fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn")));
     await waitFor(() => assert.equal(subsetRequests.length, 1, modal.textContent ?? "no modal text"));
     assert.equal((subsetRequests[0].items as unknown[]).length, 2);
     assert.deepEqual(subsetRequests[0].selected_frequencies, ["A", "B"]);
+    assert.deepEqual(subsetRequests[0].selected_polarizations, ["VV"]);
     assert.doesNotMatch(view.container.textContent ?? "", /V2 裁剪任务通道缺失|批次或版本缺失/);
     await waitFor(() => assert.equal(view.queryByTestId("nisar-multilevel-subset-modal"), null));
   } finally {

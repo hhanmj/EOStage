@@ -30,8 +30,10 @@ use crate::asf::sparse_grid::{self, SparseGeoGrid, Window2D};
 use crate::catalog::{
     NISAR_BAND, NISAR_FREQUENCY_A_POLARIZATIONS, NISAR_FREQUENCY_B_POLARIZATIONS,
     NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
-    NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS,
-    NISAR_REQUIRED_PRODUCT_TYPE, NISAR_SCIENCE_LEVEL,
+    NISAR_P05036_CRID, NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PRODUCTION_CONFIGURATION,
+    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE,
+    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 
 pub const NISAR_SUBSET_MAX_AOI_AREA_SQUARE_DEGREES: f64 = 1.0;
@@ -197,10 +199,8 @@ pub fn prepare_nisar_subset_intent_v2(
     snapshot_item: &SnapshotItem,
     draft: AsfNisarSubsetPreparedIntentDraftV2,
 ) -> ProviderResult<NisarSubsetPreparedIntentV2> {
-    validate_supported_snapshot(snapshot_item)?;
-    if metadata_text(snapshot_item, "quality_status") != Some(NISAR_QUALITY_STATUS) {
-        return Err(not_supported("quality_status"));
-    }
+    let (collection_id, collection_profile_id, crid, product_specification_version, quality_status) =
+        source_product_profile(snapshot_item)?;
     let footprint = snapshot_item
         .footprint_geojson
         .as_ref()
@@ -219,13 +219,13 @@ pub fn prepare_nisar_subset_intent_v2(
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: snapshot_item.provider_id.clone(),
-            collection_id: asset.reference.collection_id.clone(),
-            collection_profile_id: NISAR_PROFILE_ID.to_owned(),
+            collection_id: collection_id.to_owned(),
+            collection_profile_id: collection_profile_id.to_owned(),
             provider_product_id: asset.reference.provider_product_id.clone(),
             provider_product_key: asset.reference.provider_product_key.clone(),
-            product_specification_version: NISAR_P05023_PRODUCT_SPECIFICATION_VERSION.to_owned(),
-            crid: NISAR_P05023_CRID.to_owned(),
-            quality_status: NisarSubsetQualityStatusV2::Provisional,
+            product_specification_version: product_specification_version.to_owned(),
+            crid: crid.to_owned(),
+            quality_status,
         },
         source_asset_identity: NisarSubsetSourceAssetIdentityV2 {
             asset_key: asset.reference.asset_key.clone(),
@@ -233,7 +233,7 @@ pub fn prepare_nisar_subset_intent_v2(
             file_name,
             checksum: snapshot_checksum_v2(snapshot_item)?,
         },
-        source_capability: source_capability_v2(snapshot_item)?,
+        source_capability: source_capability_v2(snapshot_item, quality_status)?,
         source_footprint: footprint,
         requested_geometry: draft.requested_geometry,
         selected_frequency: draft.selected_frequency,
@@ -564,7 +564,15 @@ pub fn plan_nisar_subset(
     Ok(manifest)
 }
 
-fn validate_supported_snapshot(item: &SnapshotItem) -> ProviderResult<()> {
+fn source_product_profile(
+    item: &SnapshotItem,
+) -> ProviderResult<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    NisarSubsetQualityStatusV2,
+)> {
     if item.provider_id != NISAR_PROVIDER_ID {
         return Err(not_supported("provider"));
     }
@@ -577,22 +585,52 @@ fn validate_supported_snapshot(item: &SnapshotItem) -> ProviderResult<()> {
         .execution_policy
         .as_ref()
         .ok_or_else(|| not_supported("execution_policy"))?;
-    if asset.role != AssetRole::Primary
-        || asset.reference.provider_id != NISAR_PROVIDER_ID
-        || asset.reference.collection_id != NISAR_NATIVE_COLLECTION_ID
-        || policy.collection_profile_id.as_deref() != Some(NISAR_PROFILE_ID)
-        || metadata_text(item, "collection_profile_id") != Some(NISAR_PROFILE_ID)
-        || metadata_text(item, "band") != Some(NISAR_BAND)
-        || metadata_text(item, "processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE)
-        || metadata_text(item, "science_level") != Some(NISAR_SCIENCE_LEVEL)
-        || metadata_text(item, "production_configuration") != Some(NISAR_PRODUCTION_CONFIGURATION)
-        || metadata_text(item, "crid") != Some(NISAR_P05023_CRID)
-        || metadata_text(item, "product_specification_version")
-            != Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
-    {
+    let common_matches = asset.role == AssetRole::Primary
+        && asset.reference.provider_id == NISAR_PROVIDER_ID
+        && metadata_text(item, "band") == Some(NISAR_BAND)
+        && metadata_text(item, "processing_level") == Some(NISAR_REQUIRED_PRODUCT_TYPE)
+        && metadata_text(item, "science_level") == Some(NISAR_SCIENCE_LEVEL)
+        && metadata_text(item, "production_configuration") == Some(NISAR_PRODUCTION_CONFIGURATION);
+    let provisional = asset.reference.collection_id == NISAR_NATIVE_COLLECTION_ID
+        && policy.collection_profile_id.as_deref() == Some(NISAR_PROFILE_ID)
+        && metadata_text(item, "collection_profile_id") == Some(NISAR_PROFILE_ID)
+        && metadata_text(item, "logical_dataset") == Some("sar.nisar.l.rslc.provisional.v1")
+        && metadata_text(item, "crid") == Some(NISAR_P05023_CRID)
+        && metadata_text(item, "product_specification_version")
+            == Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
+        && metadata_text(item, "quality_status") == Some(NISAR_QUALITY_STATUS);
+    let validated = asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID
+        && policy.collection_profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID)
+        && metadata_text(item, "collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
+        && metadata_text(item, "logical_dataset") == Some(NISAR_VALIDATED_LOGICAL_DATASET)
+        && metadata_text(item, "crid") == Some(NISAR_P05036_CRID)
+        && metadata_text(item, "product_specification_version")
+            == Some(NISAR_P05036_PRODUCT_SPECIFICATION_VERSION)
+        && metadata_text(item, "quality_status") == Some(NISAR_VALIDATED_QUALITY_STATUS);
+    if !common_matches || (!provisional && !validated) {
         return Err(not_supported("product_scope"));
     }
-    Ok(())
+    if provisional {
+        Ok((
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_PROFILE_ID,
+            NISAR_P05023_CRID,
+            NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
+            NisarSubsetQualityStatusV2::Provisional,
+        ))
+    } else {
+        Ok((
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            NISAR_VALIDATED_PROFILE_ID,
+            NISAR_P05036_CRID,
+            NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+            NisarSubsetQualityStatusV2::Validated,
+        ))
+    }
+}
+
+fn validate_supported_snapshot(item: &SnapshotItem) -> ProviderResult<()> {
+    source_product_profile(item).map(|_| ())
 }
 
 fn validate_dataset_polarization(
@@ -1305,7 +1343,10 @@ fn snapshot_checksum_v2(item: &SnapshotItem) -> ProviderResult<Option<NisarSubse
     }
 }
 
-fn source_capability_v2(item: &SnapshotItem) -> ProviderResult<NisarSubsetSourceCapabilityV2> {
+fn source_capability_v2(
+    item: &SnapshotItem,
+    quality_status: NisarSubsetQualityStatusV2,
+) -> ProviderResult<NisarSubsetSourceCapabilityV2> {
     let asset = item
         .asset_access
         .as_ref()
@@ -1331,7 +1372,7 @@ fn source_capability_v2(item: &SnapshotItem) -> ProviderResult<NisarSubsetSource
     let evidence = json!({
         "provider_product_key": &asset.reference.provider_product_key,
         "stable_asset_key": &asset.reference.stable_asset_key,
-        "quality_status": "PROVISIONAL",
+        "quality_status": quality_status.as_str(),
         "frequencies": &frequencies,
     });
     Ok(NisarSubsetSourceCapabilityV2 {

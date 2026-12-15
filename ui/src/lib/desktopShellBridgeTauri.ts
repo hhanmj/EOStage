@@ -1715,6 +1715,8 @@ function validNisarCreateSubsetFromScenesRequest(
           "release_tier",
           "short_name",
           "collection_concept_id",
+          "crid",
+          "product_specification_version",
           "frequency_a_polarization",
           "frequency_b_polarization",
           "checksum_algorithm",
@@ -1737,6 +1739,9 @@ function validNisarCreateSubsetFromScenesRequest(
         && typeof item.short_name === "string"
         && item.short_name.trim().length > 0
         && (item.collection_concept_id == null || typeof item.collection_concept_id === "string")
+        && typeof item.crid === "string"
+        && item.crid.trim().length > 0
+        && (item.product_specification_version == null || typeof item.product_specification_version === "string")
         && typeof item.frequency_a_polarization === "string"
         && item.frequency_a_polarization.trim().length > 0
         && (item.frequency_b_polarization == null || typeof item.frequency_b_polarization === "string")

@@ -8,9 +8,11 @@ use insar_core::{
     StableAssetReference, StoreSearchBatchRequest,
 };
 use insar_provider::catalog::{
-    NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
-    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
-    NISAR_RESOLVER_POLICY_ID,
+    NisarRslcProductSpecificationProfileRegistry, NISAR_LOGICAL_DATASET,
+    NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05036_CRID, NISAR_PROFILE_ID,
+    NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_VALIDATED_COLLECTION_SHORT_NAME,
+    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -36,6 +38,8 @@ pub struct NisarSubsetSceneSourceV2 {
     pub release_tier: String,
     pub short_name: String,
     pub collection_concept_id: Option<String>,
+    pub crid: String,
+    pub product_specification_version: Option<String>,
     pub frequency_a_polarization: String,
     pub frequency_b_polarization: Option<String>,
     pub checksum_algorithm: Option<String>,
@@ -90,13 +94,57 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
     if product_type != "RSLC" {
         return Err(invalid("NISAR AOI 裁剪仅支持 RSLC 产品"));
     }
-    let _release_tier = bounded_text(&source.release_tier, "NISAR 发布版本", 32)?;
+    let release_tier =
+        bounded_text(&source.release_tier, "NISAR 发布版本", 32)?.to_ascii_lowercase();
     let short_name = bounded_text(&source.short_name, "NISAR 集合名称", 96)?;
     let collection_concept_id = source
         .collection_concept_id
         .as_deref()
         .map(|value| bounded_text(value, "NISAR 集合编号", 96))
-        .transpose()?;
+        .transpose()?
+        .ok_or_else(|| invalid("NISAR 裁剪来源缺少集合编号"))?;
+    let crid = bounded_text(&source.crid, "NISAR CRID", 16)?;
+    let specification_profile = NisarRslcProductSpecificationProfileRegistry
+        .for_crid(crid)
+        .ok_or_else(|| invalid("NISAR 裁剪来源的 CRID 不在当前已验证范围内"))?;
+    let product_specification_version = source
+        .product_specification_version
+        .as_deref()
+        .map(|value| bounded_text(value, "NISAR 产品规格版本", 32))
+        .transpose()?
+        .unwrap_or(specification_profile.product_specification_version);
+    if product_specification_version != specification_profile.product_specification_version {
+        return Err(invalid("NISAR 裁剪来源的产品规格版本与 CRID 不一致"));
+    }
+    let (
+        native_collection_id,
+        logical_dataset,
+        collection_profile_id,
+        quality_status,
+        expected_short_name,
+    ) = match crid {
+        NISAR_P05023_CRID => (
+            NISAR_NATIVE_COLLECTION_ID,
+            NISAR_LOGICAL_DATASET,
+            NISAR_PROFILE_ID,
+            NISAR_QUALITY_STATUS,
+            "NISAR_L1_RSLC_PROVISIONAL_V1",
+        ),
+        NISAR_P05036_CRID => (
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            NISAR_VALIDATED_LOGICAL_DATASET,
+            NISAR_VALIDATED_PROFILE_ID,
+            NISAR_VALIDATED_QUALITY_STATUS,
+            NISAR_VALIDATED_COLLECTION_SHORT_NAME,
+        ),
+        _ => return Err(invalid("NISAR 裁剪来源的发布版本不受支持")),
+    };
+    if collection_concept_id != native_collection_id
+        || short_name != expected_short_name
+        || release_tier != quality_status.to_ascii_lowercase()
+    {
+        return Err(invalid("NISAR 裁剪来源的集合、发布版本或 CRID 不一致"));
+    }
     let frequency_a = bounded_text(
         &source.frequency_a_polarization,
         "NISAR Frequency A 极化",
@@ -124,7 +172,7 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         product_type: product_type.to_owned(),
         release_tier: source.release_tier.clone(),
         short_name: short_name.to_owned(),
-        collection_concept_id: collection_concept_id.map(str::to_owned),
+        collection_concept_id: Some(collection_concept_id.to_owned()),
     };
     let mut item = super::asf_full_scene_task::snapshot_item(&full_scene)
         .map_err(|error| invalid(error.message_zh))?;
@@ -133,12 +181,12 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         .strip_suffix(".h5")
         .filter(|value| value.starts_with("NISAR_L1_PR_RSLC_"))
         .ok_or_else(|| invalid("NISAR AOI 裁剪来源不在当前已验证的 L-Band RSLC 范围"))?;
-    let provider_product_key = provider_product_key(
-        NISAR_PROVIDER_ID,
-        NISAR_NATIVE_COLLECTION_ID,
-        producer_granule_id,
-    )
-    .map_err(|_| invalid("NISAR 产品身份无效"))?;
+    if !producer_granule_id.split('_').any(|part| part == crid) {
+        return Err(invalid("NISAR 裁剪来源文件名与 CRID 不一致"));
+    }
+    let provider_product_key =
+        provider_product_key(NISAR_PROVIDER_ID, native_collection_id, producer_granule_id)
+            .map_err(|_| invalid("NISAR 产品身份无效"))?;
     let asset_key = "science-rslc-hdf5";
     let stable_asset_key = stable_asset_key(&provider_product_key, asset_key)
         .map_err(|_| invalid("NISAR 资产身份无效"))?;
@@ -148,15 +196,15 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
     item.display_name = producer_granule_id.to_owned();
     item.metadata.insert(
         "dataset".to_owned(),
-        Value::String(NISAR_LOGICAL_DATASET.to_owned()),
+        Value::String(logical_dataset.to_owned()),
     );
     item.metadata.insert(
         "logical_dataset".to_owned(),
-        Value::String(NISAR_LOGICAL_DATASET.to_owned()),
+        Value::String(logical_dataset.to_owned()),
     );
     item.metadata.insert(
         "native_collection_id".to_owned(),
-        Value::String(NISAR_NATIVE_COLLECTION_ID.to_owned()),
+        Value::String(native_collection_id.to_owned()),
     );
     item.metadata.insert(
         "provider_product_id".to_owned(),
@@ -170,11 +218,11 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         .insert("scene_id".to_owned(), Value::String(raw_item_id.to_owned()));
     item.metadata.insert(
         "collection_profile_id".to_owned(),
-        Value::String(NISAR_PROFILE_ID.to_owned()),
+        Value::String(collection_profile_id.to_owned()),
     );
     item.metadata.insert(
         "resolver_policy_id".to_owned(),
-        Value::String(NISAR_RESOLVER_POLICY_ID.to_owned()),
+        Value::String(specification_profile.resolver_policy_id.to_owned()),
     );
     item.metadata
         .insert("band".to_owned(), Value::String("L".to_owned()));
@@ -184,17 +232,19 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
         "production_configuration".to_owned(),
         Value::String("PR".to_owned()),
     );
-    item.metadata.insert(
-        "crid".to_owned(),
-        Value::String(NISAR_P05023_CRID.to_owned()),
-    );
+    item.metadata
+        .insert("crid".to_owned(), Value::String(crid.to_owned()));
     item.metadata.insert(
         "product_specification_version".to_owned(),
-        Value::String(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION.to_owned()),
+        Value::String(product_specification_version.to_owned()),
+    );
+    item.metadata.insert(
+        "product_specification_profile_registry_version".to_owned(),
+        Value::from(specification_profile.registry_version),
     );
     item.metadata.insert(
         "quality_status".to_owned(),
-        Value::String("Provisional".to_owned()),
+        Value::String(quality_status.to_owned()),
     );
     item.metadata.insert(
         "frequency_a_polarization".to_owned(),
@@ -209,7 +259,7 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
     item.asset_access = Some(FrozenAssetAccess {
         reference: StableAssetReference {
             provider_id: NISAR_PROVIDER_ID.to_owned(),
-            collection_id: NISAR_NATIVE_COLLECTION_ID.to_owned(),
+            collection_id: native_collection_id.to_owned(),
             provider_product_id: producer_granule_id.to_owned(),
             provider_product_key: provider_product_key.clone(),
             canonical_product_key: None,
@@ -232,8 +282,8 @@ fn source_item(source: &NisarSubsetSceneSourceV2) -> Result<SnapshotItem, Applic
     });
     item.execution_policy = Some(AssetExecutionPolicy {
         authority: AssetExecutionAuthority::ResolverAuthoritative,
-        policy_id: NISAR_RESOLVER_POLICY_ID.to_owned(),
-        collection_profile_id: Some(NISAR_PROFILE_ID.to_owned()),
+        policy_id: specification_profile.resolver_policy_id.to_owned(),
+        collection_profile_id: Some(collection_profile_id.to_owned()),
     });
     item.validate()
         .map_err(|reason| invalid(format!("NISAR 裁剪来源快照无效：{reason}")))?;
@@ -281,6 +331,12 @@ impl ApplicationService {
             .map(|item| item.item_id.clone())
             .collect::<Vec<_>>();
         let batch_id = format!("nisar-direct-subset-{}", request.task_id);
+        let dataset = candidates
+            .first()
+            .and_then(|item| item.metadata.get("logical_dataset"))
+            .and_then(Value::as_str)
+            .unwrap_or(request.resource_id.as_str())
+            .to_owned();
         let page_size = u64::try_from(candidates.len()).unwrap_or(250);
         let batch = FrozenSearchBatch {
             schema_version: 1,
@@ -290,10 +346,7 @@ impl ApplicationService {
             aoi_name: request.aoi_name.clone(),
             aoi_geojson: request.aoi_geojson.clone(),
             query: Map::from_iter([
-                (
-                    "dataset".to_owned(),
-                    Value::String(NISAR_LOGICAL_DATASET.to_owned()),
-                ),
+                ("dataset".to_owned(), Value::String(dataset)),
                 (
                     "resource_id".to_owned(),
                     Value::String(request.resource_id.clone()),
@@ -368,5 +421,49 @@ impl ApplicationService {
             created_at: request.created_at.clone(),
         })?;
         self.start_newly_confirmed_task(&request.task_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(crid: &str) -> NisarSubsetSceneSourceV2 {
+        NisarSubsetSceneSourceV2 {
+            item_id: "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001".to_owned(),
+            download_url: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001.h5".to_owned(),
+            file_name: "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001.h5".to_owned(),
+            file_size_bytes: 26_000_000_000,
+            acquisition_datetime: Some("2026-11-17T23:24:37Z".to_owned()),
+            footprint_geojson: Some(Map::from_iter([
+                ("type".to_owned(), Value::String("Polygon".to_owned())),
+                ("coordinates".to_owned(), serde_json::json!([[[116.0, 31.0], [119.0, 31.0], [119.0, 34.0], [116.0, 34.0], [116.0, 31.0]]])),
+            ])),
+            product_type: "RSLC".to_owned(),
+            release_tier: "validated".to_owned(),
+            short_name: "NISAR_L1_RSLC_V1".to_owned(),
+            collection_concept_id: Some("C3622236985-ASF".to_owned()),
+            crid: crid.to_owned(),
+            product_specification_version: Some("1.0.20".to_owned()),
+            frequency_a_polarization: "HH+HV".to_owned(),
+            frequency_b_polarization: None,
+            checksum_algorithm: None,
+            checksum_value: None,
+        }
+    }
+
+    #[test]
+    fn unsupported_release_identity_fails_closed_without_relabeling() {
+        let error = source_item(&source("P99999")).expect_err("unknown CRID must be rejected");
+        assert!(format!("{error:?}").contains("CRID"));
+    }
+
+    #[test]
+    fn mismatched_validated_identity_fails_closed() {
+        let mut mismatched = source("P05036");
+        mismatched.collection_concept_id = Some("C2853145197-ASF".to_owned());
+        let error =
+            source_item(&mismatched).expect_err("Validated CRID cannot use Provisional collection");
+        assert!(format!("{error:?}").contains("集合"));
     }
 }
