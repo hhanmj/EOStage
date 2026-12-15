@@ -14,6 +14,7 @@ import { buildOptionalOpticalDateRange } from "../../lib/opticalCatalogSearch.ts
 import { OPTICAL_SEARCH_CAPABILITIES } from "../../lib/opticalSearchFilters.ts";
 import type { SourceDescriptor } from "./types.ts";
 import { getCurrentLocale, t } from "../../i18n/index.ts";
+import { normalizePlatformSelection, selectedPlatforms } from "../../lib/dataSourceFilterContract.ts";
 import { CATALOG_ITEM_TRANSLATIONS } from "../../lib/dataSourceCatalogTranslations.ts";
 
 function localizedOptionLabel(d: SourceDescriptor): string {
@@ -187,11 +188,24 @@ export function opticalFilters(
     return { ok: false, error: t("mapWorkbench.results.unknownSchema", { schemaId }) };
   }
 
-  // 1. 校验与构建属性 filters（facets、fixed、numbers）
-  // 对声明了 empty_selection === "restore_all" 的多选筛选项，当用户未选或全不选（留空）时自动回填默认全选集合
+  // Empty/all platform selections are unrestricted at the API boundary; other
+  // restore_all facets retain their schema-defined default behavior.
   const normalizedDraft: Record<string, SearchFilterDraft[string]> = { ...draft };
+  const unrestrictedPlatformKeys = new Set<string>();
   for (const filter of schema.filters) {
-    if (filter.control === "multi_enum" && filter.empty_selection === "restore_all") {
+    if (filter.control !== "multi_enum") continue;
+    if (filter.filter_id === "platform") {
+      const current = normalizedDraft[filter.filter_id];
+      const available = filter.options.map((option) => option.value);
+      const normalized = normalizePlatformSelection(
+        Array.isArray(current) ? current.filter((value): value is string => typeof value === "string") : [],
+        available,
+      );
+      normalizedDraft[filter.filter_id] = selectedPlatforms(normalized, available);
+      if (normalized.length === 0 && filter.query_key) unrestrictedPlatformKeys.add(filter.query_key);
+      continue;
+    }
+    if (filter.empty_selection === "restore_all") {
       const current = normalizedDraft[filter.filter_id];
       if (!Array.isArray(current) || current.length === 0) {
         normalizedDraft[filter.filter_id] =
@@ -208,6 +222,7 @@ export function opticalFilters(
   }
 
   const filters = { ...built.filters };
+  for (const key of unrestrictedPlatformKeys) delete filters[key];
 
   // 确保 filters 不发射 schema 的 date_range 键（时间由请求顶层 time_range 提供，后端会自动注入 datetime）
   for (const filter of schema.filters) {

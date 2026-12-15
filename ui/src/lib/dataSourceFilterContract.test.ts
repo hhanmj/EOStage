@@ -6,7 +6,41 @@ import {
   buildEra5HourOptions,
   buildYearBoundOptions,
   getDataSourceFilterSpec,
+  normalizePlatformSelection,
+  selectedPlatforms,
+  togglePlatformSelection,
 } from "./dataSourceFilterContract.ts";
+
+test("Platform selection treats empty/all as unrestricted and never permits an empty explicit subset", () => {
+  const available = ["Sentinel-1A", "Sentinel-1B", "Sentinel-1C", "Sentinel-1D"];
+  assert.deepEqual(selectedPlatforms([], available), available);
+  assert.deepEqual(selectedPlatforms(available, available), available);
+  assert.deepEqual(normalizePlatformSelection([], available), []);
+  assert.deepEqual(normalizePlatformSelection(available, available), []);
+
+  const withoutA = togglePlatformSelection([], available, "Sentinel-1A");
+  assert.deepEqual(withoutA, available.slice(1));
+  assert.deepEqual(
+    togglePlatformSelection(withoutA, available, "Sentinel-1A"),
+    [],
+    "re-selecting every chip restores the unrestricted query",
+  );
+
+  let oneLeft = available.slice(0, 3);
+  for (const platform of available.slice(1, 3)) {
+    oneLeft = togglePlatformSelection(oneLeft, available, platform);
+  }
+  assert.deepEqual(oneLeft, ["Sentinel-1A"]);
+  assert.deepEqual(togglePlatformSelection(oneLeft, available, "Sentinel-1A"), []);
+  assert.deepEqual(selectedPlatforms([], available), available);
+});
+
+test("Platform selection ignores stale values and preserves available option order", () => {
+  const available = ["landsat_8", "landsat_9"];
+  assert.deepEqual(selectedPlatforms(["removed", "landsat_9"], available), ["landsat_9"]);
+  assert.deepEqual(togglePlatformSelection(["landsat_9"], available, "landsat_8"), []);
+  assert.deepEqual(togglePlatformSelection([], available, "landsat_8"), ["landsat_9"]);
+});
 
 test("ERA5 uses required AOI and date_or_utc_hour granularity", () => {
   const spec = getDataSourceFilterSpec("atmospheric.era5.reanalysis.v1");

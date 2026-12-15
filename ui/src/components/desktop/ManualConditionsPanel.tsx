@@ -43,6 +43,8 @@ import {
   buildEra5HourOptions,
   buildYearBoundOptions,
   getDataSourceFilterSpec,
+  selectedPlatforms,
+  togglePlatformSelection,
 } from "@/lib/dataSourceFilterContract";
 import { openExternalUrl, type AoiPreviewOk, type Bbox } from "@/lib/bridge";
 import type { GacosSentinel1ImportInfo } from "./GacosBatchPreviewPanel";
@@ -138,6 +140,7 @@ import { applyCatalogItemLocale, localizeGeeDatasetEntry, localizeGeeThemeLabel 
 import { parseGacosManualDatesList } from "@/lib/companionGacosFlow";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { GeeWorkbenchPanel, type GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
+import { SatellitePlatformInfo } from "./SatellitePlatformInfo";
 
 export interface WorkbenchConvertSummary {
   ok: boolean;
@@ -2452,8 +2455,11 @@ export function ManualConditionsPanel({
                   {kind === "sar" && (
                     <>
                       {profile?.platforms && profile.platforms.length > 1 && (
-                        <div className="flex flex-col gap-1">
-                          <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.satellitePlatform")}</span>
+                        <div className="flex flex-col gap-1" data-testid="sar-platform-filter">
+                          <div className="flex items-center gap-1">
+                            <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.satellitePlatform")}</span>
+                            <SatellitePlatformInfo platforms={profile.platforms} locale={locale} />
+                          </div>
                           <div
                             className={cn(
                               "pt-0.5",
@@ -2464,7 +2470,7 @@ export function ManualConditionsPanel({
                             )}
                           >
                             {profile.platforms.map((plat) => {
-                              const isSelected = (platforms || []).includes(plat);
+                              const isSelected = selectedPlatforms(platforms, profile.platforms).includes(plat);
                               const displayPlat = shortPlatformBadgeLabel(plat);
                               return (
                                 <button
@@ -2472,13 +2478,9 @@ export function ManualConditionsPanel({
                                   type="button"
                                   title={plat}
                                   aria-label={plat}
+                                  aria-pressed={isSelected}
                                   onClick={() => {
-                                    const cur = platforms || [];
-                                    if (isSelected) {
-                                      onPlatformsChange?.(cur.filter((p) => p !== plat));
-                                    } else {
-                                      onPlatformsChange?.([...cur, plat]);
-                                    }
+                                    onPlatformsChange?.(togglePlatformSelection(platforms, profile.platforms, plat));
                                   }}
                                   className={cn(
                                     "h-[26px] px-2 rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border whitespace-nowrap",
@@ -2492,14 +2494,14 @@ export function ManualConditionsPanel({
                               );
                             })}
                           </div>
-                          {(platforms || []).includes("Sentinel-1B") &&
-                            !(platforms || []).some((p) => p === "Sentinel-1A" || p === "Sentinel-1C" || p === "Sentinel-1D") && (
+                          {selectedPlatforms(platforms, profile.platforms).includes("Sentinel-1B") &&
+                            !selectedPlatforms(platforms, profile.platforms).some((p) => p === "Sentinel-1A" || p === "Sentinel-1C" || p === "Sentinel-1D") && (
                               <span className="text-xs text-sp-warning-text leading-snug">
                                 {WORKBENCH_LOCALE_TEXT[locale].sar.s1RetiredHint}
                               </span>
                             )}
-                          {(platforms || []).includes("Sentinel-1A") &&
-                            !(platforms || []).some((p) => p === "Sentinel-1C" || p === "Sentinel-1D") &&
+                          {selectedPlatforms(platforms, profile.platforms).includes("Sentinel-1A") &&
+                            !selectedPlatforms(platforms, profile.platforms).some((p) => p === "Sentinel-1C" || p === "Sentinel-1D") &&
                             (startDate || "") >= "2026-07-01" && (
                               <span className="text-xs text-sp-text-muted leading-snug">
                                 {WORKBENCH_LOCALE_TEXT[locale].sar.s1RecentSwitchHint}
@@ -2682,12 +2684,21 @@ export function ManualConditionsPanel({
                       {opticalFacets.map((facet) => {
                         if (facet.control === "multi_enum") {
                           const selected = draftSelection(opticalDraft ?? {}, facet.filter_id);
-                          const isPlatformFacet = facet.filter_id === "platform" && facet.options.length === 3;
+                          const isPlatformFacet = facet.filter_id === "platform" && facet.options.length > 1;
+                          const platformValues = facet.options.map((option) => option.value);
                           return (
-                            <div key={facet.filter_id} className="flex flex-col gap-1">
-                              <span className="text-xs text-sp-text-secondary">
-                                {localizeSearchFilterLabel(facet)}
-                              </span>
+                            <div key={facet.filter_id} className="flex flex-col gap-1" data-testid={isPlatformFacet ? "optical-platform-filter" : undefined}>
+                              <div className="flex items-center gap-1">
+                                <span className="text-xs text-sp-text-secondary">
+                                  {localizeSearchFilterLabel(facet)}
+                                </span>
+                                {isPlatformFacet && (
+                                  <SatellitePlatformInfo
+                                    platforms={platformValues.map((value) => facet.options.find((option) => option.value === value)?.label ?? value)}
+                                    locale={locale}
+                                  />
+                                )}
+                              </div>
                               <div
                                 className={cn(
                                   "pt-0.5 w-full",
@@ -2696,17 +2707,22 @@ export function ManualConditionsPanel({
                               >
                                 {facet.options.map((opt) => {
                                   const optLabel = localizeSearchFilterOptionLabel(opt);
-                                  const isSelected = selected.includes(opt.value);
+                                  const isSelected = isPlatformFacet
+                                    ? selectedPlatforms(selected, platformValues).includes(opt.value)
+                                    : selected.includes(opt.value);
                                   return (
                                     <button
                                       key={opt.value}
                                       type="button"
                                       title={optLabel}
                                       aria-label={optLabel}
+                                      aria-pressed={isSelected}
                                       onClick={() => {
-                                        const next = isSelected
-                                          ? selected.filter((v) => v !== opt.value)
-                                          : [...selected, opt.value];
+                                        const next = isPlatformFacet
+                                          ? togglePlatformSelection(selected, platformValues, opt.value)
+                                          : isSelected
+                                            ? selected.filter((v) => v !== opt.value)
+                                            : [...selected, opt.value];
                                         onOpticalDraftChange?.({
                                           ...(opticalDraft ?? {}),
                                           [facet.filter_id]: next,

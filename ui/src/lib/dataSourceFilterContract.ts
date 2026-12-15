@@ -19,6 +19,48 @@ export interface DataSourceFilterSpec {
   unregistered?: boolean;
 }
 
+export function normalizePlatformSelection(
+  selected: readonly string[] | null | undefined,
+  available: readonly string[],
+): string[] {
+  if (available.length === 0) return [];
+  const selectedSet = new Set((selected ?? []).map((value) => value.trim().toLowerCase()));
+  const normalized = available.filter((value) =>
+    selectedSet.has(value.trim().toLowerCase()),
+  );
+  return normalized.length === available.length ? [] : normalized;
+}
+
+/** Empty platform selection means "all platforms" at the API boundary. */
+export function selectedPlatforms(
+  selected: readonly string[] | null | undefined,
+  available: readonly string[],
+): string[] {
+  if (available.length === 0) return [];
+  const explicit = normalizePlatformSelection(selected, available);
+  return explicit.length > 0 ? explicit : [...available];
+}
+
+/**
+ * Toggle one platform without ever producing an empty explicit restriction.
+ * Selecting the complete set normalizes back to the unrestricted API value.
+ */
+export function togglePlatformSelection(
+  selected: readonly string[] | null | undefined,
+  available: readonly string[],
+  platform: string,
+): string[] {
+  if (available.length <= 1 || !available.includes(platform)) {
+    return normalizePlatformSelection(selected, available);
+  }
+  const current = selectedPlatforms(selected, available);
+  if (!current.includes(platform)) {
+    return normalizePlatformSelection([...current, platform], available);
+  }
+  const next = current.filter((value) => value !== platform);
+  return next.length > 0 ? next : [];
+}
+
 export interface DataSourceFilterContext {
   isStaticGeeAsset?: boolean;
   orbitSubMode?: "current" | "local";

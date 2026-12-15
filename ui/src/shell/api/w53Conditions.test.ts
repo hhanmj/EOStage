@@ -28,6 +28,17 @@ import { assertLocalizedSource } from "./i18nSourceTestUtils.test.ts";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+test("SAR platform history containing every platform normalizes to an unrestricted search", () => {
+  const resourceId = "science.sentinel-1.standard.v1";
+  const all = ["Sentinel-1A", "Sentinel-1B", "Sentinel-1C", "Sentinel-1D"];
+  assert.deepEqual(conditionsToSearchParams({ resourceId, platforms: [] }).platforms, []);
+  assert.deepEqual(conditionsToSearchParams({ resourceId, platforms: all }).platforms, []);
+  assert.deepEqual(
+    conditionsToSearchParams({ resourceId, platforms: all.slice(1) }).platforms,
+    all.slice(1),
+  );
+});
+
 test("W5-3a Conditions Logic - Pure Module Unit Tests", async (t) => {
   // (a) conditionsToSearchParams(state) -> BuildSearchRequestParams
   await t.test("(a) conditionsToSearchParams and validateConditions", () => {
