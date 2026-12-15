@@ -91,7 +91,7 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("opening the provider pane and hovering providers never moves the picker vertically", async () => {
+test("opening the provider pane and hovering providers keeps the anchor while panes hug content", async () => {
   mockPickerLayout(
     { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
     { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
@@ -113,26 +113,144 @@ test("opening the provider pane and hovering providers never moves the picker ve
     const style = popover().style;
     return style.top || style.bottom || "";
   };
-  const modelsPaneHeight = () => view.getByTestId("model-picker-models-pane").style.height;
+  const modelsPane = () => view.getByTestId("model-picker-models-pane");
 
   const anchorBefore = verticalAnchor();
-  const heightBefore = modelsPaneHeight();
   assert.ok(anchorBefore.length > 0, "picker opens with a fixed vertical anchor");
   assert.ok(
     view.getByTestId("model-picker-channels-pane"),
     "the provider list opens with the picker",
   );
+  assert.equal(modelsPane().style.height, "", "the models pane must hug its content instead of using a fixed height");
+  assert.ok(modelsPane().className.includes("h-auto"));
+  assert.ok(modelsPane().className.includes("self-start"));
 
   assert.equal(verticalAnchor(), anchorBefore, "opening the provider pane must not move the picker vertically");
-  assert.equal(modelsPaneHeight(), heightBefore, "provider pane must keep a stable pane height");
 
   const customButton = view.getByTestId("model-picker-channel-custom-provider");
   fireEvent.mouseEnter(customButton);
   assert.equal(verticalAnchor(), anchorBefore, "hovering a provider must not move the picker vertically");
-  assert.equal(modelsPaneHeight(), heightBefore, "hovering a provider must not resize the models pane");
+  assert.equal(modelsPane().style.height, "", "hovering a provider must keep the models pane content-sized");
   fireEvent.mouseEnter(view.getByTestId("model-picker-channel-eostage-official"));
   assert.equal(verticalAnchor(), anchorBefore);
-  assert.equal(modelsPaneHeight(), heightBefore);
+  assert.equal(modelsPane().style.height, "");
+});
+
+test("one provider and two models produce compact top-aligned panes with no empty void", async () => {
+  mockPickerLayout(
+    { top: 600, bottom: 626, left: 700, right: 760, width: 60, height: 26, x: 700, y: 600 },
+    { top: 0, bottom: 800, left: 320, right: 1024, width: 704, height: 800, x: 320, y: 0 },
+  );
+  const screenshotChannel: AgentChannelView = {
+    ...officialLoggedIn,
+    model: "xing4.1-preview",
+    models: [
+      {
+        id: "xing4.1-preview",
+        input_types: ["text", "image"],
+        reasoning_levels: [
+          { level: "low", value: "low" },
+          { level: "medium", value: "medium" },
+          { level: "high", value: "high" },
+        ],
+        is_free: true,
+      },
+      {
+        id: "egg-alpha-004",
+        input_types: ["text", "image"],
+        reasoning_levels: [],
+        is_free: true,
+      },
+    ],
+  };
+  const view = render(
+    <section className="chat">
+      <AgentModelPicker channels={[screenshotChannel]} sessionId="compact-two-models" ready={true} />
+    </section>,
+  );
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+
+  const popover = view.getByTestId("agent-model-picker-popover");
+  const channelsPane = view.getByTestId("model-picker-channels-pane");
+  const modelsPane = view.getByTestId("model-picker-models-pane");
+  const channelsList = view.getByTestId("model-picker-channels-list");
+  const modelsList = view.getByTestId("model-picker-models-list");
+
+  assert.ok(popover.className.includes("items-start"));
+  assert.equal(popover.className.includes("items-stretch"), false);
+  for (const pane of [channelsPane, modelsPane]) {
+    assert.equal(pane.style.height, "", "neither pane may reserve a fixed-height black void");
+    assert.ok(pane.className.includes("h-auto"));
+    assert.ok(pane.className.includes("self-start"));
+    assert.equal(/\b(?:min-h|h)-\[\d+px\]/.test(pane.className), false);
+  }
+  assert.ok(channelsList.className.includes("max-h-[300px]"));
+  assert.ok(channelsList.className.includes("overflow-y-auto"));
+  assert.ok(modelsList.className.includes("max-h-[260px]"));
+  assert.ok(modelsList.className.includes("overflow-y-auto"));
+  assert.equal(
+    modelsList.querySelectorAll("[role='menuitemradio']").length,
+    2,
+    "both models stay inside the naturally sized list",
+  );
+  assert.equal(
+    channelsPane.lastElementChild,
+    view.getByTestId("model-picker-manage-btn").parentElement,
+    "the provider footer follows the short provider list directly",
+  );
+  assert.equal(
+    modelsList.nextElementSibling,
+    view.getByTestId("reasoning-intensity-slider"),
+    "the reasoning footer follows the short model list directly",
+  );
+});
+
+test("content-hugging panes still respect the available viewport height at both edges", async () => {
+  const prevInnerHeight = window.innerHeight;
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+  try {
+    mockPickerLayout(
+      { top: 70, bottom: 96, left: 700, right: 760, width: 60, height: 26, x: 700, y: 70 },
+      { top: 52, bottom: 800, left: 320, right: 1024, width: 704, height: 748, x: 320, y: 52 },
+    );
+    const topView = render(
+      <section className="chat">
+        <AgentModelPicker channels={[officialLoggedOut, customChannel]} sessionId="near-top" ready={true} />
+      </section>,
+    );
+    fireEvent.click(topView.getByTestId("agent-model-picker-trigger"));
+    await waitFor(() => topView.getByTestId("model-picker-models-pane"));
+    const topPopover = topView.getByTestId("agent-model-picker-popover");
+    assert.equal(topPopover.getAttribute("data-placement"), "down");
+    assert.equal(parseInt(topPopover.style.top, 10), 104);
+    assert.ok(
+      parseInt(topView.getByTestId("model-picker-models-pane").style.maxHeight, 10) <= 800 - 104 - 12,
+      "the model pane must fit below a trigger near the top edge",
+    );
+    cleanup();
+
+    mockPickerLayout(
+      { top: 740, bottom: 766, left: 700, right: 760, width: 60, height: 26, x: 700, y: 740 },
+      { top: 52, bottom: 800, left: 320, right: 1024, width: 704, height: 748, x: 320, y: 52 },
+    );
+    const bottomView = render(
+      <section className="chat">
+        <AgentModelPicker channels={[officialLoggedOut, customChannel]} sessionId="near-bottom" ready={true} />
+      </section>,
+    );
+    fireEvent.click(bottomView.getByTestId("agent-model-picker-trigger"));
+    await waitFor(() => bottomView.getByTestId("model-picker-models-pane"));
+    const bottomPopover = bottomView.getByTestId("agent-model-picker-popover");
+    assert.equal(bottomPopover.getAttribute("data-placement"), "up");
+    assert.ok(
+      parseInt(bottomView.getByTestId("model-picker-models-pane").style.maxHeight, 10) <= 740 - 52 - 8,
+      "the model pane must fit above a trigger near the bottom edge",
+    );
+  } finally {
+    Object.defineProperty(window, "innerHeight", { value: prevInnerHeight, configurable: true });
+  }
 });
 
 test("the provider badge stays tight to the name and the checkmark follows it without far-right controls", async () => {
