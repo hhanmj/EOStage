@@ -111,6 +111,7 @@ export const downloads: Messages["downloads"] = {
   status: {
     converting: "Converting",
     downloading: "Downloading",
+    verifying: "Verifying",
     completed: "Completed",
     paused: "Paused",
     failed: "Failed",

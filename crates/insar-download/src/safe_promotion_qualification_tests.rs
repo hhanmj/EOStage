@@ -5,11 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::safe_promotion::{
     promote_verified_closed_artifact, promote_verified_closed_with_failpoint_for_test,
-    promotion_backup_path_for_qualification_test, PromotionError, PromotionOutcome,
+    promotion_backup_path_for_qualification_test, promotion_read_audit_for_test,
+    reset_promotion_read_audit_for_test, PromotionError, PromotionOutcome,
     SafePromotionTestFailpoint, VerifiedClosedArtifact,
 };
-#[cfg(windows)]
-use crate::safe_promotion::{promotion_read_audit_for_test, reset_promotion_read_audit_for_test};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -104,7 +103,6 @@ fn normal_install_outcome() -> PromotionOutcome {
     PromotionOutcome::Installed
 }
 
-#[cfg(windows)]
 #[test]
 fn streaming_integrity_attestation_removes_one_promotion_source_scan() {
     let contents = b"stream-verified-artifact";

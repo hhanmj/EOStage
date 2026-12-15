@@ -1870,16 +1870,24 @@ export function TaskCard({
 export function StatusBadge({
   status,
   category,
+  finalizing = false,
 }: {
   status: TaskLifecycleStatus;
   category?: string;
+  finalizing?: boolean;
 }) {
   const { t } = useI18n();
   switch (status) {
     case "running":
       return (
         <span className="rounded-full bg-sp-selected px-2 py-1 text-xs font-semibold text-sp-accent-strong shrink-0 flex items-center gap-1">
-          {t(category === "dem_convert" ? "downloads.status.converting" : "downloads.status.downloading")}
+          {t(
+            category === "dem_convert"
+              ? "downloads.status.converting"
+              : finalizing
+                ? "downloads.status.verifying"
+                : "downloads.status.downloading",
+          )}
         </span>
       );
     case "completed":

@@ -314,21 +314,30 @@ pub fn finalize_part(
     destination: &Path,
     expected_size: Option<u64>,
 ) -> Result<u64, DownloadFileError> {
+    finalize_part_cancellable(destination, expected_size, None)
+}
+
+pub(crate) fn finalize_part_cancellable(
+    destination: &Path,
+    expected_size: Option<u64>,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<u64, DownloadFileError> {
     finalize_part_with(destination, expected_size, None, |artifact, target| {
-        promote_verified_closed_artifact(artifact, target, None)
+        promote_verified_closed_artifact(artifact, target, cancelled)
     })
 }
 
-pub(crate) fn finalize_part_with_sha256(
+pub(crate) fn finalize_part_with_sha256_cancellable(
     destination: &Path,
     expected_size: Option<u64>,
     source_sha256: &str,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<u64, DownloadFileError> {
     finalize_part_with(
         destination,
         expected_size,
         Some(source_sha256),
-        |artifact, target| promote_verified_closed_artifact(artifact, target, None),
+        |artifact, target| promote_verified_closed_artifact(artifact, target, cancelled),
     )
 }
 
@@ -1131,7 +1140,7 @@ pub fn promote_staged_part_to_destination(
     final_destination: &Path,
     expected_size: Option<u64>,
     source_sha256: Option<&str>,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, DownloadFileError> {
     if let Some(parent) = final_destination.parent() {
         fs::create_dir_all(parent)?;
@@ -1178,8 +1187,13 @@ pub fn promote_staged_part_to_destination(
     drop(reader);
 
     let promoted = match source_sha256 {
-        Some(sha) => finalize_part_with_sha256(final_destination, expected_size, sha)?,
-        None => finalize_part(final_destination, expected_size)?,
+        Some(sha) => finalize_part_with_sha256_cancellable(
+            final_destination,
+            expected_size,
+            sha,
+            Some(is_cancelled),
+        )?,
+        None => finalize_part_cancellable(final_destination, expected_size, Some(is_cancelled))?,
     };
 
     let _ = fs::remove_file(&staged_part);

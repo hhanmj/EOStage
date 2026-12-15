@@ -161,3 +161,34 @@ test("DownloadTaskRow shows '估算中…' when bytes_per_second drops to 0 afte
   assert.equal(view.queryByText(/秒剩余/), null);
   assert.equal(view.queryByText(/分剩余/), null);
 });
+
+test("100%-transferred running item and task show verifying state instead of stuck downloading", async () => {
+  const finalizingTask: ApplicationTask = {
+    task_id: "nisar-finalizing-task",
+    revision: 5,
+    category: "scene_download",
+    name: "NISAR RSLC 校验测试",
+    provider: "NASA Earthdata",
+    dataset: "NISAR",
+    status: "running",
+    done_bytes: 14_629_732_352,
+    total_bytes: 14_629_732_352,
+    bytes_per_second: 0,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+    scene_items: [
+      {
+        item_id: "item-166",
+        scene_id: "NISAR_L1_PR_RSLC_166",
+        status: "running",
+        done_bytes: 14_629_732_352,
+        total_bytes: 14_629_732_352,
+      },
+    ],
+  };
+  const view = render(<DesktopDownloadDrawer open variant="page" tasks={[finalizingTask]} />);
+  assert.ok(view.getByText("校验中"));
+  assert.equal(view.queryByText("估算中…"), null);
+});

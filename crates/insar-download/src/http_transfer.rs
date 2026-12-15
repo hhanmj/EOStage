@@ -32,10 +32,11 @@ use crate::asset_resolver::{
 use crate::checksum::{ChecksumAccumulator, Sha256Accumulator};
 use crate::disk_guard::{default_free_space_probe, FreeSpaceProbe};
 use crate::file_core::{
-    check_ssd_staging_space, finalize_part_with_sha256, is_slow_target_volume,
-    open_checked_download_read, open_part_preallocated_for_segmented, part_completed_bytes,
-    part_url_sha256, promote_staged_part_to_destination, read_exact_at, save_part_meta_checkpoint,
-    staging_target_path, write_all_at, PartMetaCheckpoint, SegmentProgressEntry,
+    check_ssd_staging_space, finalize_part_cancellable, finalize_part_with_sha256_cancellable,
+    is_slow_target_volume, open_checked_download_read, open_part_preallocated_for_segmented,
+    part_completed_bytes, part_url_sha256, promote_staged_part_to_destination, read_exact_at,
+    save_part_meta_checkpoint, staging_target_path, write_all_at, PartMetaCheckpoint,
+    SegmentProgressEntry,
 };
 use crate::hdf5_range_transfer::parse_canonical_http_date;
 use crate::segment_planner::{
@@ -53,8 +54,8 @@ use crate::transfer_tuning::{
     RelativeSpeedTracker, DEFAULT_MIN_SPLIT_CHUNK_BYTES, DEFAULT_RESUME_OVERLAP_BYTES,
 };
 use crate::{
-    finalize_part, inspect_destination, inspect_resolved_destination, open_part_for_transfer,
-    part_path, transfer_admission::NormalizedOrigin, verify_file_checksum, ArtifactValidationError,
+    inspect_destination, inspect_resolved_destination, open_part_for_transfer, part_path,
+    transfer_admission::NormalizedOrigin, verify_file_checksum, ArtifactValidationError,
     ArtifactValidationPlan, AuthRefreshPolicyId, ChecksumAlgorithm, DownloadFileError,
     ExpectedChecksum, FilePreparation, RefreshDecision, RemoteValidator, ResolvedAsset,
     ResolvedMethod, ResolvedPartContext,
@@ -2955,7 +2956,7 @@ impl HttpTransfer {
                     })
                     .map_err(|e| e.failure)
                 } else {
-                    finalize_part(&request.destination, expected_size)
+                    finalize_part_cancellable(&request.destination, expected_size, Some(cancelled))
                         .map(|_| ())
                         .map_err(|e| DownloadFailure {
                             code: e.code().to_string(),
@@ -3038,6 +3039,7 @@ impl HttpTransfer {
             None
         };
 
+        let progress_continuation_cap = self.options.max_attempts.saturating_mul(3);
         let mut last_failure = transient_failure();
         while let Some(attempt) = session.attempt_ledger.try_claim() {
             if cancelled() {
@@ -3046,6 +3048,7 @@ impl HttpTransfer {
                     attempt - 1,
                 ));
             }
+            let bytes_before = part_size(&effective_request.destination);
             let next_retry_after = match self.attempt_resolved(
                 effective_request,
                 &request.destination,
@@ -3083,6 +3086,17 @@ impl HttpTransfer {
                     }
                     if error.part == PartAction::SetAside {
                         session.forget_set_aside_part();
+                    }
+                    let made_progress = part_size(&effective_request.destination) > bytes_before;
+                    if error.retryable
+                        && error.part == PartAction::Keep
+                        && made_progress
+                        && self.options.max_attempts > 1
+                        && !session.force_restart
+                        && session.attempts_remaining() == 0
+                        && session.attempts_used() < progress_continuation_cap
+                    {
+                        session.attempt_ledger.allow_one_more();
                     }
                     if !error.retryable || session.attempts_remaining() == 0 {
                         return ResolvedTransferResult::Finished(TransferResult {
@@ -3208,8 +3222,12 @@ impl HttpTransfer {
                             cancelled,
                         )?;
                     } else {
-                        finalize_part(final_destination, expected_size)
-                            .map_err(AttemptError::file)?;
+                        finalize_part_cancellable(
+                            final_destination,
+                            expected_size,
+                            Some(cancelled),
+                        )
+                        .map_err(AttemptError::file)?;
                     }
                     return Ok(ResolvedTransferResult::Finished(success(
                         DownloadOutcome::Completed,
@@ -3688,7 +3706,11 @@ impl HttpTransfer {
                 return success(DownloadOutcome::Skipped, bytes, 0);
             }
             FilePreparation::FinalizePart { bytes } => {
-                return match finalize_part(&request.destination, request.expected_size) {
+                return match finalize_part_cancellable(
+                    &request.destination,
+                    request.expected_size,
+                    Some(cancelled),
+                ) {
                     Ok(_) => success(DownloadOutcome::Completed, bytes, 0),
                     Err(error) => file_failure(error, 0),
                 };
@@ -3725,10 +3747,16 @@ impl HttpTransfer {
         let mut speed_collapse = crate::stream_health::SpeedCollapseWatchdog::new(
             self.engine_config.speed_collapse_config,
         );
-        for attempt in 1..=self.options.max_attempts {
+        let base_max_attempts = self.options.max_attempts;
+        let progress_continuation_cap = base_max_attempts.saturating_mul(3);
+        let mut allowed_attempts = base_max_attempts;
+        let mut attempt = 0_u32;
+        while attempt < allowed_attempts {
+            attempt += 1;
             if cancelled() {
                 return interrupted(&effective_request.destination, attempt - 1);
             }
+            let bytes_before = part_size(&effective_request.destination);
             let next_retry_after = match self.attempt(
                 effective_request,
                 &request.destination,
@@ -3748,7 +3776,17 @@ impl HttpTransfer {
                     if !apply_part_action(&effective_request.destination, error.part) {
                         return part_set_aside_failure(&effective_request.destination, attempt);
                     }
-                    if !error.retryable || attempt == self.options.max_attempts {
+                    let made_progress = part_size(&effective_request.destination) > bytes_before;
+                    if error.retryable
+                        && error.part == PartAction::Keep
+                        && made_progress
+                        && base_max_attempts > 1
+                        && attempt == allowed_attempts
+                        && attempt < progress_continuation_cap
+                    {
+                        allowed_attempts = allowed_attempts.saturating_add(1);
+                    }
+                    if !error.retryable || attempt == allowed_attempts {
                         return TransferResult {
                             outcome: DownloadOutcome::Failed,
                             bytes_written: part_size(&effective_request.destination),
@@ -3768,7 +3806,7 @@ impl HttpTransfer {
         TransferResult {
             outcome: DownloadOutcome::Failed,
             bytes_written: part_size(&effective_request.destination),
-            attempt_count: self.options.max_attempts,
+            attempt_count: attempt,
             failure: Some(last_failure),
         }
     }
@@ -3818,8 +3856,12 @@ impl HttpTransfer {
                             cancelled,
                         )?;
                     } else {
-                        finalize_part(final_destination, request.expected_size)
-                            .map_err(AttemptError::file)?;
+                        finalize_part_cancellable(
+                            final_destination,
+                            request.expected_size,
+                            Some(cancelled),
+                        )
+                        .map_err(AttemptError::file)?;
                     }
                     return Ok(success(DownloadOutcome::Completed, bytes, attempt - 1));
                 }
@@ -4749,8 +4791,13 @@ impl HttpTransfer {
             self.ssd_staging_promotions_count
                 .fetch_add(1, Ordering::Relaxed);
         } else {
-            finalize_part_with_sha256(final_destination, expected, &promotion_sha256)
-                .map_err(AttemptError::file)?;
+            finalize_part_with_sha256_cancellable(
+                final_destination,
+                expected,
+                &promotion_sha256,
+                Some(cancelled),
+            )
+            .map_err(AttemptError::file)?;
         }
         if let Ok(mut landed) = self.landed_sha256.lock() {
             // Bounded: entries nobody takes (callers without a ledger) cannot pile up.
@@ -5611,6 +5658,9 @@ impl HttpTransfer {
             };
             let seg_id = acquired.seg_id;
             let mut partial_eof_retries: u32 = 0;
+            let allow_segment_transient_retries = self.options.max_attempts > 1;
+            let mut segment_transient_retries: u32 = 0;
+            let mut segment_zero_progress_retries: u32 = 0;
 
             let mut speed_collapse =
                 crate::stream_health::SpeedCollapseWatchdog::new(Default::default());
@@ -5644,23 +5694,53 @@ impl HttpTransfer {
                     resp
                 } else {
                     let range_header = format!("bytes={req_start}-{}", req_end - 1);
-                    let Some(resp) = self
-                        .send_with_range_header(
-                            &self.active_streaming_client(),
-                            initial_url,
-                            Some(&range_header),
-                            if_range,
-                            cancelled,
-                            |b, u| apply_access(b, u),
-                            |a, b| redirect_allowed(a, b),
-                        )
-                        .map_err(|err| {
+                    let resp = match self.send_with_range_header(
+                        &self.active_streaming_client(),
+                        initial_url,
+                        Some(&range_header),
+                        if_range,
+                        cancelled,
+                        |b, u| apply_access(b, u),
+                        |a, b| redirect_allowed(a, b),
+                    ) {
+                        Ok(Some(resp)) => resp,
+                        Ok(None) => {
                             pool.release_segment(seg_id, worker_id, false);
-                            SegmentedWorkerOutcome::Attempt(err)
-                        })?
-                    else {
-                        pool.release_segment(seg_id, worker_id, false);
-                        return Ok(());
+                            return Ok(());
+                        }
+                        Err(attempt_err) => {
+                            save_snapshot_once();
+                            let _ = shared_file.sync_data();
+                            if allow_segment_transient_retries
+                                && attempt_err.retryable
+                                && attempt_err.part == PartAction::Keep
+                                && segment_zero_progress_retries < 2
+                                && segment_transient_retries < 6
+                            {
+                                segment_transient_retries += 1;
+                                segment_zero_progress_retries += 1;
+                                if attempt_err.failure.reason_zh.contains("network_cause=") {
+                                    self.rebuild_after_transport_error();
+                                }
+                                let base_delay = self
+                                    .options
+                                    .backoff
+                                    .min(Duration::from_millis(500))
+                                    .saturating_mul(segment_transient_retries);
+                                let delay = attempt_err
+                                    .retry_after_hint
+                                    .map_or(base_delay, |hint| base_delay.max(hint));
+                                if wait_backoff(delay, &|| {
+                                    cancelled() || worker_abort.load(Ordering::Acquire)
+                                }) {
+                                    pool.release_segment(seg_id, worker_id, false);
+                                    return Ok(());
+                                }
+                                continue 'segment;
+                            }
+                            pool.release_segment(seg_id, worker_id, false);
+                            return Err(SegmentedWorkerOutcome::Attempt(attempt_err));
+                        }
                     };
                     let status = resp.status();
                     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -5945,6 +6025,7 @@ impl HttpTransfer {
 
                 let mut stalled_this_stream = false;
                 let mut shed_this_stream = false;
+                let mut stream_read_error: Option<AttemptError> = None;
                 let mut disk_write_elapsed = Duration::ZERO;
                 let mut bytes_this_conn: u64 = 0;
                 let mut bytes_written_this_stream: u64 = 0;
@@ -6019,12 +6100,8 @@ impl HttpTransfer {
                         }
                         Err(err) => {
                             limiter.refund(grant);
-                            drop(stream_guard);
-                            speed_tracker.clear_worker(worker_id);
-                            pool.release_segment(seg_id, worker_id, false);
-                            return Err(SegmentedWorkerOutcome::Attempt(
-                                AttemptError::stream_read(&err),
-                            ));
+                            stream_read_error = Some(AttemptError::stream_read(&err));
+                            break;
                         }
                     };
                     let claim = pool.claim_write(seg_id, count as u64);
@@ -6122,6 +6199,45 @@ impl HttpTransfer {
                     save_snapshot_once();
                     thread::sleep(Duration::from_millis(25));
                     break 'segment;
+                }
+
+                if let Some(attempt_err) = stream_read_error {
+                    speed_tracker.clear_worker(worker_id);
+                    save_snapshot_once();
+                    let _ = shared_file.sync_data();
+                    if bytes_written_this_stream > 0 {
+                        segment_zero_progress_retries = 0;
+                    } else {
+                        segment_zero_progress_retries += 1;
+                    }
+                    let can_retry = allow_segment_transient_retries
+                        && attempt_err.retryable
+                        && attempt_err.part == PartAction::Keep
+                        && segment_transient_retries < 6
+                        && (bytes_written_this_stream > 0 || segment_zero_progress_retries < 2);
+                    if can_retry {
+                        segment_transient_retries += 1;
+                        if attempt_err.failure.reason_zh.contains("network_cause=") {
+                            self.rebuild_after_transport_error();
+                        }
+                        let base_delay = self
+                            .options
+                            .backoff
+                            .min(Duration::from_millis(500))
+                            .saturating_mul(segment_transient_retries);
+                        let delay = attempt_err
+                            .retry_after_hint
+                            .map_or(base_delay, |hint| base_delay.max(hint));
+                        if wait_backoff(delay, &|| {
+                            cancelled() || worker_abort.load(Ordering::Acquire)
+                        }) {
+                            pool.release_segment(seg_id, worker_id, false);
+                            return Ok(());
+                        }
+                        continue 'segment;
+                    }
+                    pool.release_segment(seg_id, worker_id, false);
+                    return Err(SegmentedWorkerOutcome::Attempt(attempt_err));
                 }
 
                 if stalled_this_stream {
@@ -7125,7 +7241,8 @@ impl AttemptError {
             _ => "stream_interrupted",
         };
         let kind_label = format!("{:?}", error.kind());
-        let reason_zh = if effective_cause == "tls" {
+        let is_tls_cert = request_error_is_tls_certificate(error);
+        let reason_zh = if is_tls_cert {
             format!(
                 "{cause_zh} stream_io_kind={kind_label} [transport_cause=tls_certificate source=tls_certificate]"
             )
@@ -7138,9 +7255,9 @@ impl AttemptError {
             DownloadFailure {
                 code: "DL005".to_string(),
                 reason_zh,
-                retryable: true,
+                retryable: !is_tls_cert,
             },
-            true,
+            !is_tls_cert,
             PartAction::Keep,
         )
     }
@@ -10295,6 +10412,35 @@ mod tests {
         assert!(!reset_failure.reason_zh.contains("https://secret.host"));
         assert!(!reset_failure.reason_zh.contains("token=abc"));
         assert!(!reset_failure.reason_zh.contains("/Users/alice"));
+
+        let tls_stream_io =
+            std::io::Error::other("peer closed connection without sending TLS close_notify");
+        let tls_stream_failure = super::AttemptError::stream_read(&tls_stream_io).failure;
+        assert_eq!(tls_stream_failure.code, "DL005");
+        assert!(
+            tls_stream_failure
+                .reason_zh
+                .contains("network_cause=tls [source=network]"),
+            "non-cert TLS stream I/O must emit network_cause=tls [source=network], got: {}",
+            tls_stream_failure.reason_zh
+        );
+        assert!(
+            !tls_stream_failure
+                .reason_zh
+                .contains("source=tls_certificate"),
+            "non-cert TLS stream I/O must not masquerade as tls_certificate: {}",
+            tls_stream_failure.reason_zh
+        );
+
+        let tls_cert_io = std::io::Error::other("invalid peer certificate: UnknownIssuer");
+        let tls_cert_failure = super::AttemptError::stream_read(&tls_cert_io).failure;
+        assert!(
+            tls_cert_failure
+                .reason_zh
+                .contains("[transport_cause=tls_certificate source=tls_certificate]"),
+            "invalid peer certificate must keep tls_certificate tag: {}",
+            tls_cert_failure.reason_zh
+        );
 
         let stall_failure = super::AttemptError::stall_exhausted(4, 3).failure;
         assert_eq!(stall_failure.code, "DL005");

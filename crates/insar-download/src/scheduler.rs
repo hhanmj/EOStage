@@ -4015,6 +4015,7 @@ fn isolated_remote_hiccup_cause(result: &DownloadItemResult) -> Option<&'static 
     }
     network_cause_token(result).and_then(|cause| match cause {
         "timeout" | "stream_interrupted" => Some(cause),
+        "tls" if result.bytes_written > 0 => Some("tls"),
         _ => None,
     })
 }
@@ -4038,6 +4039,7 @@ fn network_cause_token(result: &DownloadItemResult) -> Option<&'static str> {
         "dns" => Some("dns"),
         "timeout" => Some("timeout"),
         "stream_interrupted" => Some("stream_interrupted"),
+        "tls" => Some("tls"),
         _ => None,
     }
 }
@@ -4073,6 +4075,7 @@ fn is_transient_network_pause_cause_token(cause: &str) -> Option<&'static str> {
         "dns" => Some("dns"),
         "timeout" => Some("timeout"),
         "stream_interrupted" => Some("stream_interrupted"),
+        "tls" => Some("tls"),
         _ => None,
     }
 }
@@ -4513,40 +4516,48 @@ fn finish_runtime(
     store: &mut TaskStore,
     result: &DownloadItemResult,
 ) -> Option<TaskRuntimeSnapshot> {
-    let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
-        return None;
-    };
-    let terminal = runtime.completed_item_ids.contains(&result.item_id)
-        || runtime.failed_item_ids.contains(&result.item_id)
-        || runtime.skipped_item_ids.contains(&result.item_id)
-        || runtime.cancelled_item_ids.contains(&result.item_id);
-    if terminal {
-        return None;
-    }
+    finish_runtime_with_hook(store, result, |_| {})
+}
+
+fn finish_runtime_with_hook(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+    mut after_load_hook: impl FnMut(&mut TaskStore),
+) -> Option<TaskRuntimeSnapshot> {
     if result.outcome == DownloadOutcome::Interrupted {
-        // Task-level pause sets task_paused while the active worker is still in
-        // flight. When that worker cooperatively stops, make the durable item
-        // state match the recoverable transfer/science checkpoint. Item-level
-        // PauseItems has already performed this move before the worker exits.
-        if runtime.paused_item_ids.contains(&result.item_id) {
-            return None;
-        }
-        if runtime.task_paused && runtime.active_item_ids.contains(&result.item_id) {
-            return store
-                .update_scheduler_runtime(&StoreUpdateTaskRequest {
-                    task_id: result.task_id.clone(),
-                    expected_revision: runtime.revision,
-                    command: StoreTaskCommand {
-                        kind: TaskStateCommandKind::PauseItems,
-                        item_ids: vec![result.item_id.clone()],
-                    },
-                    event_id: event_id(&result.task_id, &format!("{}:pause", result.item_id)),
-                    occurred_at: result.finished_at.clone(),
-                })
-                .ok();
+        for attempt in 0..4 {
+            let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+                return None;
+            };
+            after_load_hook(store);
+            let terminal = runtime.completed_item_ids.contains(&result.item_id)
+                || runtime.failed_item_ids.contains(&result.item_id)
+                || runtime.skipped_item_ids.contains(&result.item_id)
+                || runtime.cancelled_item_ids.contains(&result.item_id);
+            if terminal || runtime.paused_item_ids.contains(&result.item_id) {
+                return None;
+            }
+            if !(runtime.task_paused && runtime.active_item_ids.contains(&result.item_id)) {
+                return None;
+            }
+            match store.update_scheduler_runtime(&StoreUpdateTaskRequest {
+                task_id: result.task_id.clone(),
+                expected_revision: runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::PauseItems,
+                    item_ids: vec![result.item_id.clone()],
+                },
+                event_id: event_id(&result.task_id, &format!("{}:pause", result.item_id)),
+                occurred_at: result.finished_at.clone(),
+            }) {
+                Ok(updated) => return Some(updated),
+                Err(insar_store::StoreError::RevisionConflict) if attempt + 1 < 4 => continue,
+                Err(_) => return None,
+            }
         }
         return None;
     }
+
     let kind = match result.outcome {
         DownloadOutcome::Completed => TaskStateCommandKind::MarkCompleted,
         DownloadOutcome::Skipped => TaskStateCommandKind::MarkSkipped,
@@ -4554,18 +4565,34 @@ fn finish_runtime(
         DownloadOutcome::Cancelled => TaskStateCommandKind::CancelItems,
         DownloadOutcome::Interrupted => return None,
     };
-    store
-        .update_scheduler_runtime(&StoreUpdateTaskRequest {
+    for attempt in 0..4 {
+        let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
+            return None;
+        };
+        after_load_hook(store);
+        let terminal = runtime.completed_item_ids.contains(&result.item_id)
+            || runtime.failed_item_ids.contains(&result.item_id)
+            || runtime.skipped_item_ids.contains(&result.item_id)
+            || runtime.cancelled_item_ids.contains(&result.item_id);
+        if terminal {
+            return None;
+        }
+        match store.update_scheduler_runtime(&StoreUpdateTaskRequest {
             task_id: result.task_id.clone(),
             expected_revision: runtime.revision,
             command: StoreTaskCommand {
-                kind,
+                kind: kind.clone(),
                 item_ids: vec![result.item_id.clone()],
             },
             event_id: event_id(&result.task_id, &result.item_id),
             occurred_at: result.finished_at.clone(),
-        })
-        .ok()
+        }) {
+            Ok(updated) => return Some(updated),
+            Err(insar_store::StoreError::RevisionConflict) if attempt + 1 < 4 => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn event_id(task_id: &str, label: &str) -> String {
@@ -5051,5 +5078,137 @@ mod tests {
             transfer_checkpoint_retry_delay(u32::MAX),
             TRANSFER_CHECKPOINT_RETRY_MAX
         );
+    }
+
+    #[test]
+    fn finish_runtime_retries_on_concurrent_revision_conflict_and_settles_parent() {
+        use insar_core::{
+            DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenSearchBatch, SnapshotItem,
+            StoreCreateTaskRequest, StoreSearchBatchRequest, TaskLifecycleStatus,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "insar-sched-rev-conflict-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+        let mut store = TaskStore::open(&db_path).unwrap();
+        let make_cand = |item_id: &str| SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: item_id.to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-rev".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-15T00:00:00Z".to_owned(),
+                    aoi_name: "fixture".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![make_cand("item-1"), make_cand("item-2")],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "batch-rev".to_owned(),
+                    checked_item_ids: vec![],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .unwrap();
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: "task-rev".to_owned(),
+                batch_id: "batch-rev".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned(), "item-2".to_owned()],
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 25,
+                output_root: out_dir.clone(),
+                layout: DownloadLayout::Direct,
+                concurrency: 2,
+                created_at: "2026-12-15T00:00:00Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                task_id: "task-rev".to_owned(),
+                expected_revision: 0,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::ActivateItems,
+                    item_ids: vec!["item-1".to_owned(), "item-2".to_owned()],
+                },
+                event_id: "activate-both".to_owned(),
+                occurred_at: "2026-12-15T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                task_id: "task-rev".to_owned(),
+                expected_revision: 1,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkFailed,
+                    item_ids: vec!["item-2".to_owned()],
+                },
+                event_id: "fail-item-2".to_owned(),
+                occurred_at: "2026-12-15T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+
+        // Simulate a concurrent writer bumping revision right between
+        // `load_scheduler_control_runtime` and `update_scheduler_runtime`
+        // (for instance, a sibling item update or IPC command landing first).
+        let mut bumped = false;
+        let result = DownloadItemResult {
+            task_id: "task-rev".to_owned(),
+            item_id: "item-1".to_owned(),
+            outcome: DownloadOutcome::Completed,
+            destination: out_dir.join("item-1.h5"),
+            bytes_written: 100,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-15T00:00:03Z".to_owned(),
+        };
+        let updated = finish_runtime_with_hook(&mut store, &result, |hook_store| {
+            if !bumped {
+                bumped = true;
+                hook_store
+                    .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                        task_id: "task-rev".to_owned(),
+                        expected_revision: 2,
+                        command: StoreTaskCommand {
+                            kind: TaskStateCommandKind::PauseItems,
+                            item_ids: vec!["item-1".to_owned()],
+                        },
+                        event_id: "concurrent-pause".to_owned(),
+                        occurred_at: "2026-12-15T00:00:02.500Z".to_owned(),
+                    })
+                    .unwrap();
+            }
+        })
+        .expect("finish_runtime must retry RevisionConflict and settle item-1");
+        assert_eq!(updated.completed_item_ids, vec!["item-1".to_owned()]);
+        assert_eq!(updated.failed_item_ids, vec!["item-2".to_owned()]);
+        assert!(updated.active_item_ids.is_empty());
+        assert_eq!(updated.status, TaskLifecycleStatus::Failed);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
