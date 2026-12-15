@@ -390,6 +390,7 @@ import {
   openApplicationTaskOutput,
   queryOpenGeodata,
   createApplicationAsfFullSceneTask,
+  createNisarSubsetTaskFromScenesV2,
   submitNisarSubsetDownloadBatch,
   isTauriDesktopHost,
   getNisarRemoteSubsetCapability,
@@ -535,7 +536,7 @@ import {
   type OpticalAoiSceneLike,
 } from "@/lib/opticalAoiClipLogic";
 import {
-  availableNisarSubsetSelections,
+  availableNisarSubsetSelectionsForScenes,
   isNisarRslcProduct,
 } from "@/lib/nisarSubset";
 import {
@@ -544,6 +545,7 @@ import {
   type NisarSubsetWorkspaceRow,
 } from "@/lib/nisarSubsetWorkspace";
 import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeometry";
+import { nisarSubsetSceneSourceFromScene } from "@/lib/nisarSubsetScenes";
 import type {
   DesktopEffectiveCapabilityStatus,
   DesktopJsonObject,
@@ -2323,6 +2325,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     outputRoot: string;
     batchId?: string | null;
     batchRevision?: number;
+    resourceId?: string;
+    aoiName?: string;
+    aoiGeojson?: Record<string, unknown> | null;
     rslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
   } | null>(null);
 
@@ -8087,6 +8092,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         band: isNisarSBandResourceId(resId) ? "S" : "L",
         scenes: targetScenes,
         outputRoot: initialOut,
+        resourceId: resId,
+        aoiName: aoiLabel || "当前研究区",
+        aoiGeojson: workingGeometry ? structuredClone(workingGeometry) : null,
       });
       return;
     }
@@ -8129,7 +8137,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const targetNisarScenes = checkedNisar;
-      const firstSelections = availableNisarSubsetSelections(cap, targetNisarScenes[0].sar_product!);
+      const selections = availableNisarSubsetSelectionsForScenes(
+        cap,
+        targetNisarScenes.map((scene) => scene.sar_product),
+      );
       const initialOut =
         nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir) ||
         nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -8142,7 +8153,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         outputRoot: initialOut,
         batchId: currentView.batch_id,
         batchRevision: revision,
-        rslcSelections: firstSelections,
+        rslcSelections: selections,
       });
       setNisarSubsetPrepareError(null);
     } finally {
@@ -14421,56 +14432,93 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
               : undefined
           }
-          onSubmitRslcBatch={
-            nisarMultiLevelModalSession.batchId && typeof nisarMultiLevelModalSession.batchRevision === "number"
-              ? async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
-                  const confirmSearchToken = searchRunTokenRef.current;
-                  const confirmSourceGen = sourceSwitchGenerationRef.current;
-                  const confirmModeGen = modeSwitchGenerationRef.current;
-                  const preparedResult = await prepareNisarSubsetBatchV2({
-                    source_batch_id: nisarMultiLevelModalSession.batchId!,
-                    source_item_ids: targetSceneIds,
-                    expected_workbench_revision: nisarMultiLevelModalSession.batchRevision!,
-                    subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
-                    selected_frequency: subFreqs?.[0] ?? "A",
-                    selected_frequencies: subFreqs ?? ["A"],
-                    selected_polarizations: [...subPols],
-                  });
-                  if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
-                  const taskId = `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-                  if (typeof estimatedSubsetBytes === "number" && estimatedSubsetBytes > 0) {
-                    recordSubsetSizeEstimate({
-                      taskId,
-                      totalEstimatedBytes: estimatedSubsetBytes,
-                    });
-                  }
-                  await handleConfirmNisarSubsetBatch({
-                    source_batch_id: preparedResult.prepared.source_batch_id,
-                    expected_workbench_revision: preparedResult.prepared.workbench_revision,
-                    items: preparedResult.prepared.intents.map((item) => ({
-                      source_item_id: item.source_item_id,
-                      prepared_intent: structuredClone(item.intent),
-                    })),
-                    task_id: taskId,
-                    output_root: cleanOut,
-                    layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
-                    concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
-                    created_at: new Date().toISOString(),
-                  });
-                  if (
-                    searchRunTokenRef.current === confirmSearchToken &&
-                    sourceSwitchGenerationRef.current === confirmSourceGen &&
-                    modeSwitchGenerationRef.current === confirmModeGen
-                  ) {
-                    setCheckedSceneIds((previous) => {
-                      const next = new Set(previous);
-                      for (const id of targetSceneIds) next.delete(id);
-                      return next;
-                    });
-                  }
-                }
-              : undefined
-          }
+          onSubmitRslcBatch={async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
+            const session = nisarMultiLevelModalSession;
+            if (!session) throw new Error("NISAR 裁剪会话已失效，请重新打开。");
+            const confirmSearchToken = searchRunTokenRef.current;
+            const confirmSourceGen = sourceSwitchGenerationRef.current;
+            const confirmModeGen = modeSwitchGenerationRef.current;
+            const taskId = `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+            if (typeof estimatedSubsetBytes === "number" && estimatedSubsetBytes > 0) {
+              recordSubsetSizeEstimate({
+                taskId,
+                totalEstimatedBytes: estimatedSubsetBytes,
+              });
+            }
+            if (session.batchId && typeof session.batchRevision === "number") {
+              const preparedResult = await prepareNisarSubsetBatchV2({
+                source_batch_id: session.batchId,
+                source_item_ids: targetSceneIds,
+                expected_workbench_revision: session.batchRevision,
+                subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
+                selected_frequency: subFreqs?.[0] ?? "A",
+                selected_frequencies: subFreqs ?? ["A"],
+                selected_polarizations: [...subPols],
+              });
+              if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
+              await handleConfirmNisarSubsetBatch({
+                source_batch_id: preparedResult.prepared.source_batch_id,
+                expected_workbench_revision: preparedResult.prepared.workbench_revision,
+                items: preparedResult.prepared.intents.map((item) => ({
+                  source_item_id: item.source_item_id,
+                  prepared_intent: structuredClone(item.intent),
+                })),
+                task_id: taskId,
+                output_root: cleanOut,
+                layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
+                concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
+                created_at: new Date().toISOString(),
+              });
+            } else {
+              const items = session.scenes
+                .map(nisarSubsetSceneSourceFromScene)
+                .filter((item): item is NonNullable<typeof item> => Boolean(item));
+              if (items.length !== targetSceneIds.length) {
+                throw new Error(translate("mapWorkbench.desktop.selectionMetadataUnavailable"));
+              }
+              const snapshot = await createNisarSubsetTaskFromScenesV2({
+                task_id: taskId,
+                resource_id: session.resourceId ?? activeResourceIdRef.current,
+                aoi_name: session.aoiName ?? aoiLabel ?? "当前研究区",
+                aoi_geojson: session.aoiGeojson ?? (aoiGeometry as Record<string, unknown>),
+                output_root: cleanOut,
+                layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
+                concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
+                created_at: new Date().toISOString(),
+                subset_draft_geometry: aoiGeometry as Record<string, unknown>,
+                selected_frequency: subFreqs?.[0] ?? "A",
+                selected_frequencies: subFreqs ?? ["A"],
+                selected_polarizations: [...subPols],
+                items,
+              });
+              if (!snapshot.ok) throw new Error(formatBridgeError(snapshot));
+              const projected = projectApplicationCoreSnapshot(snapshot);
+              const readyTask = projected.ok
+                ? projected.core.tasks.find((task) => task.task_id === taskId)
+                : null;
+              if (
+                !readyTask
+                || readyTask.output_root !== cleanOut
+                || readyTask.selected_count !== targetSceneIds.length
+                || !["queued", "running", "completed"].includes(readyTask.status)
+              ) {
+                throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+              }
+              setTaskOutcomeNotice({ tone: "neutral", text: "NISAR AOI 裁剪任务已创建并进入下载队列。" });
+              await taskOverviewSource.refreshNow();
+            }
+            if (
+              searchRunTokenRef.current === confirmSearchToken &&
+              sourceSwitchGenerationRef.current === confirmSourceGen &&
+              modeSwitchGenerationRef.current === confirmModeGen
+            ) {
+              setCheckedSceneIds((previous) => {
+                const next = new Set(previous);
+                for (const id of targetSceneIds) next.delete(id);
+                return next;
+              });
+            }
+          }}
           onSubmitBackgroundBatchSubset={async ({ requests }) => {
             const res = (await submitNisarSubsetDownloadBatch(
               requests.map((req) => ({

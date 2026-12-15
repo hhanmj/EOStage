@@ -8,9 +8,10 @@ use insar_application_service::{
     ApplicationService, ApplicationServiceConfig, BhoonidhiAssetSizeRequest,
     NisarAppendSubsetBatchTaskV2Request, NisarAppendSubsetContextV2Request,
     NisarConfirmSubsetBatchItemV2, NisarConfirmSubsetBatchTaskV2Request,
-    NisarCreateSubsetSuccessorTaskV2Request, NisarPreflightSubsetAppendV2Request,
-    NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
-    NisarSubsetBatchExclusionReason, NisarSubsetDependencyEvidenceV2Fixture,
+    NisarCreateSubsetSuccessorTaskV2Request, NisarCreateSubsetTaskFromScenesV2Request,
+    NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2Request,
+    NisarPrepareSubsetBatchV2Request, NisarSubsetBatchExclusionReason,
+    NisarSubsetDependencyEvidenceV2Fixture, NisarSubsetSceneSourceV2,
     PendingExternalDownloadTaskRequest,
 };
 use insar_core::{
@@ -19,12 +20,12 @@ use insar_core::{
     AssetResolverParameters, AssetRole, CatalogSearchQuery, CatalogSearchResponse, ContractError,
     DownloadItemProgress, DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenAssetAccess,
     FrozenSearchBatch, NisarSubsetDependencyEvidenceAuthorityV2, NisarSubsetDependencyRelationV2,
-    NisarSubsetGeometryRoleV2, NisarSubsetSourceDependencyEdgeV2,
+    NisarSubsetFrequency, NisarSubsetGeometryRoleV2, NisarSubsetSourceDependencyEdgeV2,
     NisarSubsetSourceDependencyGraphV2, NisarSubsetSourceDependencyNodeKindV2,
-    NisarSubsetSourceDependencyNodeV2, ProviderResult, SearchWorkbenchState, SnapshotItem,
-    StableAssetReference, StoreArchiveTaskRequest, StoreSearchBatchRequest, StoreTaskCommand,
-    StoreUpdateTaskRequest, TaskLifecycleStatus, TaskStateCommandKind,
-    NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_CONTRACT,
+    NisarSubsetSourceDependencyNodeV2, NisarSubsetTransferModeV2, ProviderResult,
+    SearchWorkbenchState, SnapshotItem, StableAssetReference, StoreArchiveTaskRequest,
+    StoreSearchBatchRequest, StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus,
+    TaskStateCommandKind, NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_CONTRACT,
     NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_SCHEMA_VERSION,
 };
 use insar_download::{DownloadWork, DownloadWorker, WorkerControl};
@@ -545,6 +546,96 @@ fn create_paused_subset_task(service: &ApplicationService, task_id: &str) {
             created_at: "2026-09-05T00:00:00Z".to_owned(),
         })
         .unwrap();
+}
+
+#[test]
+fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
+    let database = TempStore::new("direct-validated-rslc");
+    let output_root =
+        std::env::temp_dir().join(format!("direct-validated-rslc-out-{}", std::process::id()));
+    fs::create_dir_all(&output_root).unwrap();
+    let service = fixture_service(&database.0);
+    let first = "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743";
+    let second = "NISAR_L1_PR_RSLC_036_112_A_016_4005_DHDH_A_20261206T225742";
+    let source = |item_id: &str, frequency_b: Option<&str>| NisarSubsetSceneSourceV2 {
+        item_id: item_id.to_owned(),
+        download_url: format!("https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{item_id}.h5"),
+        file_name: format!("{item_id}.h5"),
+        file_size_bytes: 26_000_000_000,
+        acquisition_datetime: Some("2026-12-06T22:57:43Z".to_owned()),
+        footprint_geojson: Some(rectangle(116.0, 31.0, 119.0, 34.0)),
+        product_type: "RSLC".to_owned(),
+        release_tier: "validated".to_owned(),
+        short_name: "NISAR_L1_RSLC_V1".to_owned(),
+        collection_concept_id: Some("C3622236985-ASF".to_owned()),
+        frequency_a_polarization: "HH+HV".to_owned(),
+        frequency_b_polarization: frequency_b.map(str::to_owned),
+        checksum_algorithm: None,
+        checksum_value: None,
+    };
+    let snapshot = service
+        .create_nisar_subset_task_from_scenes_v2(&NisarCreateSubsetTaskFromScenesV2Request {
+            task_id: "direct-validated-rslc-task".to_owned(),
+            resource_id: "science.nisar.l.rslc.validated.v1".to_owned(),
+            aoi_name: "Nyingchi".to_owned(),
+            aoi_geojson: Some(rectangle(117.1, 31.7, 117.3, 31.9)),
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-12-06T22:58:00Z".to_owned(),
+            subset_draft_geometry: rectangle(117.1, 31.7, 117.3, 31.9),
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned(), "B".to_owned()],
+            selected_polarizations: vec!["HH".to_owned()],
+            items: vec![source(first, Some("HH")), source(second, None)],
+        })
+        .expect("direct Validated scenes use the standard V2 lifecycle");
+    assert_eq!(snapshot.core.tasks.len(), 1);
+    let task = &snapshot.core.tasks[0];
+    assert_eq!(task.task_id, "direct-validated-rslc-task");
+    assert_eq!(task.selected_count, 2);
+    assert!(matches!(
+        task.status,
+        TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running | TaskLifecycleStatus::Completed
+    ));
+    let store = TaskStore::open(&database.0).unwrap();
+    let batch = store
+        .load_search_batch("nisar-direct-subset-direct-validated-rslc-task")
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.candidates.len(), 2);
+    assert!(batch.candidates.iter().all(|item| item
+        .item_id
+        .starts_with("PROVIDER::asf.nasa.earthdata::COLLECTION::")));
+    let task_record = store
+        .load_task_record("direct-validated-rslc-task")
+        .unwrap()
+        .unwrap();
+    assert_eq!(task_record.snapshot.candidates.len(), 2);
+    assert!(task_record.snapshot.candidates.iter().all(|item| {
+        item.metadata.get("delivery_kind").and_then(Value::as_str)
+            == Some("remote_derived_subset_v2")
+            && item
+                .metadata
+                .get("subset_execution_mode")
+                .and_then(Value::as_str)
+                == Some("http_range")
+    }));
+    for item in &task_record.snapshot.candidates {
+        let intent = parse_nisar_subset_prepared_intent_v2_envelope(&item.metadata)
+            .unwrap()
+            .unwrap()
+            .intent()
+            .unwrap();
+        assert_eq!(
+            intent.selected_frequencies,
+            vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B]
+        );
+        assert_eq!(intent.transfer_mode, NisarSubsetTransferModeV2::RemoteRange);
+        assert_eq!(intent.selected_polarizations, ["HH"]);
+    }
+    service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(output_root);
 }
 
 #[test]

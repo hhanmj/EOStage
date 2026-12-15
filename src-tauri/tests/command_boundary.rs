@@ -218,6 +218,28 @@ fn explicit_agent_workbench_batch_import_is_typed_and_registered() {
 }
 
 #[test]
+fn direct_nisar_subset_command_is_typed_async_and_registered() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    let application = include_str!("../src/application.rs");
+    let command = "application_create_nisar_subset_task_from_scenes_v2";
+    assert_eq!(
+        nearest_tauri_command_attribute(commands, command),
+        "#[tauri::command]"
+    );
+    let body = commands
+        .split("pub async fn application_create_nisar_subset_task_from_scenes_v2")
+        .nth(1)
+        .unwrap();
+    assert!(body.contains("validate_application_window(&window)?"));
+    assert!(body.contains("tauri::async_runtime::spawn_blocking"));
+    assert!(body.contains("NisarCreateSubsetTaskFromScenesV2Request"));
+    assert!(body.contains("map_err(application_error)"));
+    assert!(shell.contains(&format!("commands::{command}")));
+    assert!(application.contains("pub fn create_nisar_subset_task_from_scenes_v2"));
+}
+
+#[test]
 fn external_urls_use_the_registered_native_os_opener() {
     let commands = include_str!("../src/commands.rs");
     let external_url = include_str!("../src/external_url.rs");

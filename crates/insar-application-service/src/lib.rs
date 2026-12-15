@@ -30,6 +30,7 @@ mod geo_boundaries;
 mod hls_catalogue;
 mod network_routes;
 mod nisar_subset;
+mod nisar_subset_scenes;
 mod optical_delivery;
 pub mod optical_derived;
 mod optical_preparation;
@@ -161,6 +162,7 @@ pub use nisar_subset::{
     NisarSubsetDependencyEvidenceV2Fixture, NisarSubsetSelectionV2, NISAR_REMOTE_SUBSET_FEATURE_ID,
     NISAR_REMOTE_SUBSET_OFFLINE_POLICY_ID,
 };
+pub use nisar_subset_scenes::{NisarCreateSubsetTaskFromScenesV2Request, NisarSubsetSceneSourceV2};
 pub use resource_capabilities::{
     CapabilityRuntimeObservations, EffectiveCapabilityService, EffectiveCapabilityStatus,
     KnownResourceSummary, ResourceDeliveryCapability, ResourceDescriptorKind,

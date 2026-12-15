@@ -287,10 +287,10 @@ export function NisarMultiLevelSubsetModal({
   }, [aoiBbox, scenes]);
 
   const initialRslcFreqs: ("frequencyA" | "frequencyB")[] = (() => {
-    // Owner-approved default: BOTH frequencyA + frequencyB checked (L-band
-    // split-spectrum ionospheric correction); frequencyB is 5 MHz ~1/8 the
-    // size of frequencyA. If the batch metadata advertises neither, fall
-    // back to frequencyA only.
+    // Owner-approved RSLC default: both frequency groups are selected. The
+    // backend treats a missing per-scene frequencyB as unavailable and skips
+    // it without rejecting the rest of the multi-scene task.
+    if (level === "RSLC") return ["frequencyA", "frequencyB"];
     if (!rslcSelections || rslcSelections.length === 0) return ["frequencyA"];
     const codes = new Set(
       rslcSelections
@@ -378,7 +378,7 @@ export function NisarMultiLevelSubsetModal({
     [scenes],
   );
   const canPreflightRslc = level === "RSLC" && Boolean(onPreflightRslcBatch);
-  const canPreflightRemoteH5 = !canPreflightRslc && Boolean(firstH5Url);
+  const canPreflightRemoteH5 = level !== "RSLC" && Boolean(firstH5Url);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {

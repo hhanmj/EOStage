@@ -452,6 +452,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_preflight_nisar_subset_batch_v2",
         "application_prepare_nisar_subset_batch_v2",
         "application_confirm_nisar_subset_batch_task_v2",
+        "application_create_nisar_subset_task_from_scenes_v2",
         "application_append_nisar_subset_batch_task_v2",
         "application_read_nisar_subset_append_context_v2",
         "application_preflight_nisar_subset_append_v2",
@@ -711,6 +712,7 @@ fn bounded_restore_and_page_commands_are_thin_typed_adapters() {
     assert!(application.contains("pub fn preflight_nisar_subset_batch_v2"));
     assert!(application.contains("pub fn prepare_nisar_subset_batch_v2"));
     assert!(application.contains("pub fn confirm_nisar_subset_batch_task_v2"));
+    assert!(application.contains("pub fn create_nisar_subset_task_from_scenes_v2"));
     assert!(application.contains("pub fn append_nisar_subset_batch_task_v2"));
     assert!(application.contains("pub fn read_nisar_subset_append_context_v2"));
     assert!(application.contains("pub fn preflight_nisar_subset_append_v2"));

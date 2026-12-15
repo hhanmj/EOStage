@@ -84,6 +84,7 @@ import type {
   DesktopCredentialStatusResult,
   DesktopCreateDownloadTaskRequest,
   DesktopCreateAsfFullSceneTaskRequest,
+  DesktopCreateNisarSubsetTaskFromScenesV2Request,
   DesktopCreateTaskFromWorkbenchRequest,
   DesktopAppendTaskFromWorkbenchRequest,
   DesktopAppendTaskFromSourceBatchRequest,
@@ -743,6 +744,7 @@ type ApplicationCommand =
   | "application_prepare_nisar_subset_batch_v2"
   | "application_confirm_nisar_subset_task_v2"
   | "application_confirm_nisar_subset_batch_task_v2"
+  | "application_create_nisar_subset_task_from_scenes_v2"
   | "application_append_nisar_subset_batch_task_v2"
   | "application_create_nisar_subset_successor_task_v2"
   | "application_read_nisar_archived_recovery_context_v2"
@@ -1650,6 +1652,106 @@ function validNisarConfirmBatchRequest(request: DesktopNisarConfirmSubsetBatchTa
   return !hasForbiddenTransportField(record);
 }
 
+function validNisarCreateSubsetFromScenesRequest(
+  request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+): boolean {
+  const record = asRecord(request);
+  if (
+    !record
+    || !hasOnlyKeys(record, [
+      "task_id",
+      "resource_id",
+      "aoi_name",
+      "aoi_geojson",
+      "output_root",
+      "layout",
+      "concurrency",
+      "created_at",
+      "subset_draft_geometry",
+      "selected_frequency",
+      "selected_frequencies",
+      "selected_polarizations",
+      "items",
+    ])
+    || typeof record.task_id !== "string"
+    || record.task_id.trim().length === 0
+    || typeof record.resource_id !== "string"
+    || record.resource_id.trim().length === 0
+    || typeof record.aoi_name !== "string"
+    || record.aoi_name.trim().length === 0
+    || !(record.aoi_geojson == null || boundedSafeNisarObject(record.aoi_geojson))
+    || !absoluteNisarOutputRoot(record.output_root)
+    || !["direct", "sentinel1_slc", "sentinel_orbit_aux_poeorb", "sar_dataset_processing"].includes(record.layout as string)
+    || typeof record.concurrency !== "number"
+    || !Number.isSafeInteger(record.concurrency)
+    || record.concurrency < 1
+    || record.concurrency > 8
+    || !validNisarCreatedAt(record.created_at)
+    || !boundedSafeNisarObject(record.subset_draft_geometry)
+    || !["A", "B"].includes(record.selected_frequency as string)
+    || !Array.isArray(record.selected_frequencies)
+    || record.selected_frequencies.length < 1
+    || record.selected_frequencies.length > 2
+    || !record.selected_frequencies.every((value) => value === "A" || value === "B")
+    || !Array.isArray(record.selected_polarizations)
+    || record.selected_polarizations.length < 1
+    || record.selected_polarizations.length > 4
+    || !record.selected_polarizations.every((value) => typeof value === "string" && value.trim().length > 0)
+    || !Array.isArray(record.items)
+    || record.items.length < 1
+    || record.items.length > 250
+    || !record.items.every((raw) => {
+      const item = asRecord(raw);
+      return Boolean(
+        item
+        && hasOnlyKeys(item, [
+          "item_id",
+          "download_url",
+          "file_name",
+          "file_size_bytes",
+          "acquisition_datetime",
+          "footprint_geojson",
+          "product_type",
+          "release_tier",
+          "short_name",
+          "collection_concept_id",
+          "frequency_a_polarization",
+          "frequency_b_polarization",
+          "checksum_algorithm",
+          "checksum_value",
+        ])
+        && typeof item.item_id === "string"
+        && item.item_id.trim().length > 0
+        && typeof item.download_url === "string"
+        && /^https:\/\//.test(item.download_url)
+        && typeof item.file_name === "string"
+        && item.file_name.endsWith(".h5")
+        && typeof item.file_size_bytes === "number"
+        && Number.isSafeInteger(item.file_size_bytes)
+        && item.file_size_bytes > 0
+        && (item.acquisition_datetime == null || typeof item.acquisition_datetime === "string")
+        && (item.footprint_geojson == null || boundedSafeNisarObject(item.footprint_geojson))
+        && item.product_type === "RSLC"
+        && typeof item.release_tier === "string"
+        && item.release_tier.trim().length > 0
+        && typeof item.short_name === "string"
+        && item.short_name.trim().length > 0
+        && (item.collection_concept_id == null || typeof item.collection_concept_id === "string")
+        && typeof item.frequency_a_polarization === "string"
+        && item.frequency_a_polarization.trim().length > 0
+        && (item.frequency_b_polarization == null || typeof item.frequency_b_polarization === "string")
+        && (item.checksum_algorithm == null || typeof item.checksum_algorithm === "string")
+        && (item.checksum_value == null || typeof item.checksum_value === "string")
+      );
+    })
+  ) return false;
+  try {
+    return new TextEncoder().encode(JSON.stringify(record)).byteLength <= 8 * 1024 * 1024;
+  } catch {
+    return false;
+  }
+}
+
 function validNisarAppendBatchRequest(request: DesktopNisarAppendSubsetBatchTaskV2Request): boolean {
   const record = asRecord(request);
   return Boolean(
@@ -2462,6 +2564,7 @@ export function createTauriDesktopShellBridge(
         prepareNisarSubsetBatchV2: async () => applicationFailed(),
         confirmNisarSubsetTaskV2: async () => applicationFailed(),
         confirmNisarSubsetBatchTaskV2: async () => applicationFailed(),
+        createNisarSubsetTaskFromScenesV2: async () => applicationFailed(),
         appendNisarSubsetBatchTaskV2: async () => applicationFailed(),
         readNisarSubsetAppendContextV2: async () => applicationFailed(),
         preflightNisarSubsetAppendV2: async () => applicationFailed(),
@@ -4687,6 +4790,12 @@ export function createTauriDesktopShellBridge(
       ): Promise<DesktopCoreRestoreSnapshot> => {
         if (!validNisarConfirmBatchRequest(request)) return nisarSubsetRequestFailed();
         return coreSnapshot("application_confirm_nisar_subset_batch_task_v2", { request });
+      },
+      createNisarSubsetTaskFromScenesV2: async (
+        request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+      ): Promise<DesktopCoreRestoreSnapshot> => {
+        if (!validNisarCreateSubsetFromScenesRequest(request)) return nisarSubsetRequestFailed();
+        return coreSnapshot("application_create_nisar_subset_task_from_scenes_v2", { request });
       },
       appendNisarSubsetBatchTaskV2: (request: DesktopNisarAppendSubsetBatchTaskV2Request) => {
         if (!validNisarAppendBatchRequest(request)) return Promise.resolve(nisarSubsetRequestFailed());

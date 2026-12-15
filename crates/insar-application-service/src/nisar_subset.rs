@@ -2910,7 +2910,7 @@ fn frequency_name_v2(value: &NisarSubsetFrequency) -> &'static str {
     }
 }
 
-fn validate_v2_draft_geometry(
+pub(crate) fn validate_v2_draft_geometry(
     geometry: &serde_json::Map<String, Value>,
 ) -> Result<(), ApplicationServiceError> {
     canonicalize_nisar_subset_geojson_v2(geometry, NisarSubsetGeometryRoleV2::Requested)
@@ -2918,7 +2918,7 @@ fn validate_v2_draft_geometry(
         .map_err(map_v2_core_error)
 }
 
-fn validate_source_projection_v2(
+pub(crate) fn validate_source_projection_v2(
     item: &insar_core::SnapshotItem,
 ) -> Result<(), ApplicationServiceError> {
     if item.provider_id == BHOONIDHI_PROVIDER_ID {

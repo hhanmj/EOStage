@@ -366,6 +366,11 @@ export function createBrowserFixtureDesktopShellBridge(
         error: "NISAR Remote Subset is not enabled",
         code: "NISAR_SUBSET_NOT_ENABLED",
       }),
+      createNisarSubsetTaskFromScenesV2: async () => ({
+        ok: false,
+        error: "Browser Fixture has no application Store",
+        code: "V3_APPLICATION_UNAVAILABLE",
+      }),
       appendNisarSubsetBatchTaskV2: async () => ({
         ok: false,
         error: "Browser Fixture has no application Store",

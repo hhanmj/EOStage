@@ -2552,6 +2552,7 @@ fn run_desktop_with_application_service(
             commands::application_preflight_nisar_subset_batch_v2,
             commands::application_prepare_nisar_subset_batch_v2,
             commands::application_confirm_nisar_subset_batch_task_v2,
+            commands::application_create_nisar_subset_task_from_scenes_v2,
             commands::application_append_nisar_subset_batch_task_v2,
             commands::application_read_nisar_subset_append_context_v2,
             commands::application_preflight_nisar_subset_append_v2,

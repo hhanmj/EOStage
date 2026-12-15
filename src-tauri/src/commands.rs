@@ -32,8 +32,8 @@ use insar_application_service::{
     NisarAppendSubsetBatchTaskV2Request, NisarAppendSubsetContextV2,
     NisarAppendSubsetContextV2Request, NisarConfirmSubsetBatchTaskV2Request,
     NisarConfirmSubsetTaskV2Request, NisarCreateRemoteSubsetTaskRequest,
-    NisarCreateSubsetSuccessorTaskV2Request, NisarPreflightSubsetAppendV2,
-    NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
+    NisarCreateSubsetSuccessorTaskV2Request, NisarCreateSubsetTaskFromScenesV2Request,
+    NisarPreflightSubsetAppendV2, NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
     NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
     NisarPrepareSubsetIntentV2Request, NisarPreparedSubsetBatchV2, NisarPreparedSubsetIntentV2,
     NisarRemoteSubsetCapability, OrbitDirectoryMatchRequest, OrbitTaskRequest, PreviewAssetRequest,
@@ -2553,6 +2553,22 @@ pub fn application_confirm_nisar_subset_batch_task_v2(
     state
         .confirm_nisar_subset_batch_task_v2(&request)
         .map_err(application_error)
+}
+
+#[tauri::command]
+pub async fn application_create_nisar_subset_task_from_scenes_v2(
+    window: tauri::WebviewWindow,
+    request: NisarCreateSubsetTaskFromScenesV2Request,
+) -> Result<CoreServiceSnapshot, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .create_nisar_subset_task_from_scenes_v2(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]

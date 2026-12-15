@@ -27,6 +27,7 @@ import {
   type DesktopPreviewAssetRequest,
   type DesktopCreateDownloadTaskRequest,
   type DesktopCreateAsfFullSceneTaskRequest,
+  type DesktopCreateNisarSubsetTaskFromScenesV2Request,
   type DesktopCreateTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromWorkbenchRequest,
   type DesktopAppendTaskFromSourceBatchRequest,
@@ -3212,6 +3213,12 @@ export async function confirmNisarSubsetBatchTaskV2(
   request: DesktopNisarConfirmSubsetBatchTaskV2Request,
 ) {
   return getDesktopShellBridge().application.confirmNisarSubsetBatchTaskV2(request);
+}
+
+export async function createNisarSubsetTaskFromScenesV2(
+  request: DesktopCreateNisarSubsetTaskFromScenesV2Request,
+) {
+  return getDesktopShellBridge().application.createNisarSubsetTaskFromScenesV2(request);
 }
 
 export async function appendNisarSubsetBatchTaskV2(

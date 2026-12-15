@@ -60,6 +60,26 @@ export function availableNisarSubsetSelections(
   return selections;
 }
 
+export function availableNisarSubsetSelectionsForScenes(
+  capability: DesktopNisarRemoteSubsetCapability | null,
+  products: readonly (SarProduct | null | undefined)[],
+): NisarSubsetSelection[] {
+  const byFrequency = new Map<"A" | "B", Set<string>>();
+  for (const product of products) {
+    for (const selection of availableNisarSubsetSelections(capability, product)) {
+      const polarizations = byFrequency.get(selection.frequency) ?? new Set<string>();
+      for (const polarization of selection.polarizations) polarizations.add(polarization);
+      byFrequency.set(selection.frequency, polarizations);
+    }
+  }
+  return (["A", "B"] as const)
+    .filter((frequency) => byFrequency.has(frequency))
+    .map((frequency) => ({
+      frequency,
+      polarizations: [...byFrequency.get(frequency)!].sort((left, right) => left.localeCompare(right)),
+    }));
+}
+
 export function canExecuteNisarSubset(
   capability: DesktopNisarRemoteSubsetCapability | null,
   selection: NisarSubsetSelection | null,
