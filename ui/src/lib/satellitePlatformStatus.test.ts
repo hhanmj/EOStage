@@ -30,7 +30,10 @@ test("Optical platform status recognizes schema values and localizes status copy
   assert.equal(satellitePlatformStatus("sentinel_2c", "en").status, "operational");
   assert.equal(satellitePlatformStatus("landsat_7", "zh-CN").status, "retired");
   assert.equal(satellitePlatformStatus("Landsat 9 OLI-2/TIRS-2", "ja").status, "operational");
-  assert.equal(satellitePlatformStatus("Sentinel-3A", "en").status, "retired");
+  assert.equal(satellitePlatformStatus("Sentinel-3A", "en").status, "operational");
+  assert.equal(satellitePlatformStatus("Sentinel-3A", "en").period, "2016-02 ~ present");
+  assert.equal(satellitePlatformStatus("Sentinel-3A", "zh-CN").period, "2016-02 ~ 至今");
+  assert.equal(satellitePlatformStatus("Sentinel-3A", "ja").period, "2016-02 ~ 現在");
   assert.equal(satellitePlatformStatus("Sentinel-1D", "ja").period, "2025-11 ~ 現在");
   assert.match(satellitePlatformStatus("Sentinel-1D", "ja").statusLabel, /運用中/);
   assert.equal(satellitePlatformStatus("future-platform", "en").status, "unknown");

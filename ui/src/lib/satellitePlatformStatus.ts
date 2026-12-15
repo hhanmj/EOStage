@@ -11,8 +11,9 @@ export interface SatellitePlatformStatus {
 
 /**
  * Mission-status reference for every multi-platform selector in the workbench.
- * Aggregate coverage cross-checks live in dataSourceCatalogRegistry.json; the
- * individual mission dates below follow ESA Copernicus and USGS Landsat records.
+ * Individual mission dates and operational status are maintained here from ESA
+ * Copernicus and USGS Landsat records. dataSourceCatalogRegistry.json contains
+ * aggregate discovery metadata, not authoritative per-mission status dates.
  * A missing entry is rendered as unknown rather than inferred from availability.
  */
 const SATELLITE_STATUS: Readonly<Record<string, Omit<SatellitePlatformStatus, "statusLabel">>> = {
@@ -23,7 +24,7 @@ const SATELLITE_STATUS: Readonly<Record<string, Omit<SatellitePlatformStatus, "s
   s2a: { period: "2015-06 ~ present", status: "operational" },
   s2b: { period: "2017-03 ~ present", status: "operational" },
   s2c: { period: "2025-01 ~ present", status: "operational" },
-  s3a: { period: "2016-02 ~ 2025-09", status: "retired" },
+  s3a: { period: "2016-02 ~ present", status: "operational" },
   s3b: { period: "2018-04 ~ present", status: "operational" },
   landsat4: { period: "1982-07 ~ 1985-06", status: "retired" },
   landsat5: { period: "1984-03 ~ 2013-06", status: "retired" },
