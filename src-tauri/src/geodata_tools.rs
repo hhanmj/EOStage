@@ -27709,7 +27709,8 @@ pub fn execute_open_geodata_query_with_progress(
                     .map(str::to_owned);
                 items.push(json!({
                     "id": id,
-                    "title": scene_identifier,
+                    "title": id,
+                    "scene_identifier": scene_identifier,
                     "short_name": sband_meta.collection_id,
                     "collection": sband_meta.collection_id,
                     "product_level": req_level,

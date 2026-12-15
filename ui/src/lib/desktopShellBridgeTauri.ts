@@ -1582,6 +1582,7 @@ function validNisarPrepareBatchRequest(request: DesktopNisarPrepareSubsetBatchV2
       "expected_workbench_revision",
       "subset_draft_geometry",
       "selected_frequency",
+      ...(record.selected_frequencies === undefined ? [] : ["selected_frequencies"]),
       "selected_polarizations",
     ])
     && typeof record.source_batch_id === "string"
@@ -1590,6 +1591,16 @@ function validNisarPrepareBatchRequest(request: DesktopNisarPrepareSubsetBatchV2
     && validNisarRevision(record.expected_workbench_revision)
     && boundedSafeNisarObject(record.subset_draft_geometry)
     && (record.selected_frequency === "A" || record.selected_frequency === "B")
+    && (
+      record.selected_frequencies === undefined
+      || (
+        Array.isArray(record.selected_frequencies)
+        && record.selected_frequencies.length >= 1
+        && record.selected_frequencies.length <= 2
+        && new Set(record.selected_frequencies).size === record.selected_frequencies.length
+        && record.selected_frequencies.every((item) => item === "A" || item === "B")
+      )
+    )
     && Array.isArray(record.selected_polarizations)
     && record.selected_polarizations.length > 0
     && record.selected_polarizations.every((item) => typeof item === "string" && item.trim().length > 0)

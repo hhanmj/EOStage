@@ -668,6 +668,7 @@ impl TaskStore {
         if let Some(authority) = prepare_dem_source_authority(&task)? {
             insert_dem_source_authority(&transaction, &request.task_id, &authority)?;
         }
+        clear_task_pin_in_transaction(&transaction, &request.task_id)?;
         transaction.commit()?;
         Ok(StoredHistory {
             archived_at: canonical_archived_at,
@@ -852,17 +853,26 @@ impl TaskStore {
              ) STRICT;",
         )?;
         if pinned {
-            let exists: bool = transaction.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM task_snapshots s
+            let status: Option<String> = transaction
+                .query_row(
+                    "SELECT r.status
+                     FROM task_snapshots s
+                     JOIN task_runtime r ON r.task_id = s.task_id
                      LEFT JOIN task_tombstones d ON d.task_id = s.task_id
-                     WHERE s.task_id = ?1 AND d.task_id IS NULL
-                 )",
-                [task_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
+                     LEFT JOIN task_history h ON h.task_id = s.task_id
+                     WHERE s.task_id = ?1 AND d.task_id IS NULL AND h.task_id IS NULL",
+                    [task_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(status) = status else {
                 return Err(StoreError::NotFound);
+            };
+            if !matches!(status.as_str(), "queued" | "running" | "paused") {
+                transaction.execute("DELETE FROM task_pins WHERE task_id = ?1", [task_id])?;
+                return Err(StoreError::invalid(
+                    "only active queued, running, or paused tasks can be pinned",
+                ));
             }
             transaction.execute(
                 "INSERT INTO task_pins(task_id, pinned_at) VALUES (?1, ?2)
@@ -936,6 +946,33 @@ impl TaskStore {
     }
 }
 
+pub(crate) fn clear_task_pin_in_transaction(
+    connection: &Connection,
+    task_id: &str,
+) -> Result<(), StoreError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_pins')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    connection.execute("DELETE FROM task_pins WHERE task_id = ?1", [task_id])?;
+    Ok(())
+}
+
+pub(crate) fn clear_task_pin_if_terminal_in_transaction(
+    connection: &Connection,
+    task_id: &str,
+    status: &TaskLifecycleStatus,
+) -> Result<(), StoreError> {
+    if is_terminal(status) {
+        clear_task_pin_in_transaction(connection, task_id)?;
+    }
+    Ok(())
+}
+
 fn list_pinned_ids_tx(connection: &Connection) -> Result<Vec<String>, StoreError> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'task_pins')",
@@ -947,8 +984,12 @@ fn list_pinned_ids_tx(connection: &Connection) -> Result<Vec<String>, StoreError
     }
     let mut statement = connection.prepare(
         "SELECT p.task_id FROM task_pins p
+         JOIN task_runtime r ON r.task_id = p.task_id
          LEFT JOIN task_tombstones d ON d.task_id = p.task_id
+         LEFT JOIN task_history h ON h.task_id = p.task_id
          WHERE d.task_id IS NULL
+           AND h.task_id IS NULL
+           AND r.status IN ('queued', 'running', 'paused')
          ORDER BY p.pinned_at DESC, p.task_id ASC",
     )?;
     let rows = statement

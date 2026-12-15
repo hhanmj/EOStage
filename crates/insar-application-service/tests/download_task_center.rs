@@ -770,6 +770,16 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
         .expect_err("active task cannot be deleted");
     assert_eq!(active_err.code, "TASK_DELETE_HISTORY_ACTIVE");
 
+    // Pin active task before scheduler runs it to completion.
+    let initial_pins = service
+        .set_task_pinned("active-task".to_owned(), true)
+        .unwrap();
+    assert_eq!(initial_pins, vec!["active-task".to_owned()]);
+    assert_eq!(
+        service.list_pinned_tasks().unwrap(),
+        vec!["active-task".to_owned()]
+    );
+
     // Create a completed task producing a file on disk inside ws.out_dir().
     service
         .create_download_task_legacy(&StoreCreateTaskRequest {
@@ -788,20 +798,31 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
 
     wait_until(|| {
         let store = TaskStore::open(ws.db_path()).unwrap();
-        store
+        let active_done = store
+            .load_task_record("active-task")
+            .unwrap()
+            .is_some_and(|r| r.runtime.status == TaskLifecycleStatus::Completed);
+        let done_done = store
             .load_task_record("done-task")
             .unwrap()
-            .is_some_and(|r| r.runtime.status == TaskLifecycleStatus::Completed)
+            .is_some_and(|r| r.runtime.status == TaskLifecycleStatus::Completed);
+        active_done && done_done
     });
 
-    // Pin order & unpin persistence.
-    let pins = service
+    // Pinning is strictly queue priority: auto-cleared when active-task completed, and rejected on done-task.
+    assert!(
+        service.list_pinned_tasks().unwrap().is_empty(),
+        "completed task must auto-clear from pinned queue priorities"
+    );
+    let done_err = service
         .set_task_pinned("done-task".to_owned(), true)
-        .unwrap();
-    assert_eq!(pins, vec!["done-task".to_owned()]);
-    assert_eq!(
-        service.list_pinned_tasks().unwrap(),
-        vec!["done-task".to_owned()]
+        .expect_err("completed task cannot be pinned");
+    assert!(
+        done_err.message_zh.contains("queued, running, or paused")
+            || done_err.code.contains("INVALID")
+            || done_err.code.contains("STORE")
+            || done_err.code.contains("PIN"),
+        "unexpected error: {done_err:?}"
     );
 
     // Duplicate detection finds completed Store destination even when target_dir is another folder,

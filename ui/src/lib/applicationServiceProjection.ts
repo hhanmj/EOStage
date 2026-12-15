@@ -488,9 +488,11 @@ function bhoonidhiPropertiesMatch(
     return false;
   }
   if (properties.Scene_Identifier !== undefined) {
+    const sceneIdentifier = frozenText(properties.Scene_Identifier);
     if (
-      frozenText(properties.Scene_Identifier) !== displayName
-      || frozenText(properties.scene_identifier) !== displayName
+      !sceneIdentifier
+      || frozenText(properties.scene_identifier) !== sceneIdentifier
+      || (displayName !== productId && displayName !== sceneIdentifier)
     ) return false;
   }
   for (const key of ["AcquistionMode", "AcquisitionMode"] as const) {

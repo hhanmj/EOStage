@@ -290,13 +290,7 @@ pub fn map_bhoonidhi_feature(value: &Value) -> ProviderResult<ProviderProduct> {
         false,
     )?;
     let acquisition_datetime = normalize_datetime(datetime)?;
-    let display_name = text_alias(
-        properties,
-        &["Scene_Identifier", "scene_identifier"],
-        "scene_identifier",
-        false,
-    )?
-    .unwrap_or_else(|| item_id.to_owned());
+    let display_name = item_id.to_owned();
 
     let mut mapped_properties = properties.clone();
     for (aliases, normalized) in [

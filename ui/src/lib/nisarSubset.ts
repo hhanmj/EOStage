@@ -98,20 +98,42 @@ export function availableNisarSubsetSelectionsForScenes(
   );
 }
 
+function selectionsForSceneRow(
+  capability: DesktopNisarRemoteSubsetCapability | null,
+  scene: SceneRow,
+): NisarSubsetSelection[] {
+  const metadata = (scene.native_metadata ?? {}) as Record<string, unknown>;
+  const providerId = scene.provider ?? metadataText(metadata, "provider_id") ?? "";
+  if (providerId === "bhoonidhi" && capability?.visible) {
+    const productId = scene.product_id
+      ?? metadataText(metadata, "provider_product_id")
+      ?? scene.scene_id;
+    const ssar = bhoonidhiSsarSubsetSelection({
+      provider: providerId,
+      dataset: scene.dataset ?? metadataText(metadata, "dataset") ?? "",
+      platform: scene.platform || "NISAR",
+      instrument: scene.instrument ?? "SSAR",
+      processing_level: scene.processing_level ?? scene.product_type ?? "RSLC",
+      provider_product_id: productId,
+      product_id: productId,
+      native_metadata: metadata,
+    } as SarProduct);
+    if (ssar) return [ssar];
+  }
+  const level = metadataText(metadata, "product_level")
+    || metadataText(metadata, "product_type")
+    || scene.product_type;
+  return level.toUpperCase().includes("RSLC")
+    ? selectionsFromMetadata(capability, metadata)
+    : [];
+}
+
 export function availableNisarSubsetSelectionsForSceneRows(
   capability: DesktopNisarRemoteSubsetCapability | null,
   scenes: readonly SceneRow[],
 ): NisarSubsetSelection[] {
   return unionSelections(
-    scenes.map((scene) => {
-      const metadata = (scene.native_metadata ?? {}) as Record<string, unknown>;
-      const level = metadataText(metadata, "product_level")
-        || metadataText(metadata, "product_type")
-        || scene.product_type;
-      return level.toUpperCase().includes("RSLC")
-        ? selectionsFromMetadata(capability, metadata)
-        : [];
-    }),
+    scenes.map((scene) => selectionsForSceneRow(capability, scene)),
   );
 }
 
@@ -154,15 +176,7 @@ export function commonNisarSubsetSelectionsForSceneRows(
   scenes: readonly SceneRow[],
 ): NisarSubsetSelection[] {
   return intersectSelections(
-    scenes.map((scene) => {
-      const metadata = (scene.native_metadata ?? {}) as Record<string, unknown>;
-      const level = metadataText(metadata, "product_level")
-        || metadataText(metadata, "product_type")
-        || scene.product_type;
-      return level.toUpperCase().includes("RSLC")
-        ? selectionsFromMetadata(capability, metadata)
-        : [];
-    }),
+    scenes.map((scene) => selectionsForSceneRow(capability, scene)),
   );
 }
 

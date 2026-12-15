@@ -453,3 +453,32 @@ test("non-RSLC two-scene submit calls the batch bridge exactly once", async () =
   assert.equal(submittedCount, 2);
   assert.equal(singleCalls, 0);
 });
+
+test("NISAR S-Band (ISRO Bhoonidhi) RSLC defaults only to frequencyA and omits frequencyB", async () => {
+  const submitted: Array<{ frequencies: string[]; polarizations: string[] }> = [];
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[makeNisarScene(1, { scene_id: "NISAR_S1_PR_RSLC_2026345T132156" })]}
+      aoiBbox={{ west: 75.1, south: 5.6, east: 75.9, north: 6.4, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["RH"] }]}
+      onSubmitRslcBatch={async (request) => {
+        submitted.push({ frequencies: request.frequencies ?? [], polarizations: request.polarizations });
+        return { ok: true };
+      }}
+      onClose={() => { closed += 1; }}
+      onSubmitted={() => {}}
+    />,
+  );
+  const freqA = view.getByTestId("nisar-multilevel-frequency-frequencyA") as HTMLInputElement;
+  assert.equal(freqA.checked, true);
+  assert.ok(view.queryByTestId("nisar-multilevel-frequency-frequencyB") === null);
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.deepEqual(submitted, [{ frequencies: ["A"], polarizations: ["RH"] }]);
+});

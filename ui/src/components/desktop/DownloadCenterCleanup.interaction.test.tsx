@@ -12,7 +12,7 @@ import { DownloadTaskRow } from "./DownloadTaskRow";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import { NISAR_RECOVERY_STORAGE_PREFIX } from "@/lib/sourceOperationCoordination";
 import { taskProgressPercent, taskStatusLabel } from "../../shell/api/agentWork";
-import { registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
+import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
 import {
   classifyDetailTaskKind,
@@ -820,5 +820,83 @@ test("Normative contract: every entry in dataSourceCatalogRegistry.json maps to 
       `Catalog resource '${resourceId}' must not fall back to 'other'`,
     );
     assert.equal(classified.catalogResourceId, resourceId);
+  }
+});
+
+test("Pinning is active-queue priority only: legacy/completed tasks never render pin badge/button or pin-sort in history", async () => {
+  window.localStorage.setItem("eostage.downloadPriorityTaskIds.v1", JSON.stringify(["done-old", "queue-1"]));
+  registerTestDesktopShellBridge({
+    application: {
+      unified: {
+        listPinnedTasks: async () => ["done-old", "queue-1"],
+        taskRetryFallbackEligibility: async () => ({}),
+      },
+    },
+  } as unknown as Parameters<typeof registerTestDesktopShellBridge>[0]);
+
+  try {
+    const activeQueued = makeParentSarTask({
+      task_id: "queue-1",
+      name: "Queue Task",
+      status: "queued",
+      created_at: "2026-12-01T00:00:00Z",
+    });
+    const olderCompleted = makeParentSarTask({
+      task_id: "done-old",
+      name: "Older Completed Task",
+      status: "completed",
+      created_at: "2026-12-01T00:01:00Z",
+      updated_at: "2026-12-01T00:05:00Z",
+    });
+    const newerCompleted = makeParentSarTask({
+      task_id: "done-new",
+      name: "Newer Completed Task",
+      status: "completed",
+      created_at: "2026-12-02T00:00:00Z",
+      updated_at: "2026-12-02T00:05:00Z",
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer
+          open
+          variant="page"
+          tasks={[activeQueued, olderCompleted, newerCompleted]}
+        />
+      </I18nProvider>,
+    );
+
+    // Active queued task retains pin badge; completed tasks do NOT even if listed in legacy storage/bridge.
+    await waitFor(() => {
+      const stored = JSON.parse(window.localStorage.getItem("eostage.downloadPriorityTaskIds.v1") || "[]");
+      assert.deepEqual(stored, ["queue-1"]);
+    });
+
+    assert.equal(view.getAllByTestId("task-priority-badge").length, 1);
+    const doneOldRow = view.container.querySelector('[data-task-id="done-old"]') as HTMLElement;
+    assert.ok(doneOldRow !== null);
+    assert.ok(doneOldRow.querySelector('[data-testid="task-priority-badge"]') === null);
+    assert.ok(doneOldRow.querySelector('button[aria-label="置顶任务"]') === null);
+    assert.ok(doneOldRow.querySelector('button[aria-label="取消置顶"]') === null);
+
+    // History order stays reverse-chronological (done-new before done-old), never pin-sorted.
+    const renderedIds = Array.from(
+      view.container.querySelectorAll("[data-task-id]"),
+    ).map((el) => el.getAttribute("data-task-id"));
+    assert.deepEqual(renderedIds, ["queue-1", "done-new", "done-old"]);
+    cleanup();
+
+    // Direct DownloadTaskRow guard: even if caller passes priority="high" to a completed task, never render pin badge.
+    const directDoneView = render(
+      <I18nProvider>
+        <DownloadTaskRow task={olderCompleted} priority="high" onTogglePriority={() => {}} />
+      </I18nProvider>,
+    );
+    assert.ok(directDoneView.queryByTestId("task-priority-badge") === null);
+    assert.ok(directDoneView.queryByRole("button", { name: "取消置顶" }) === null);
+    assert.ok(directDoneView.queryByRole("button", { name: "置顶任务" }) === null);
+  } finally {
+    clearTestDesktopShellBridge();
+    window.localStorage.removeItem("eostage.downloadPriorityTaskIds.v1");
   }
 });

@@ -199,10 +199,25 @@ function AccountEditor({ account, onChanged }: { account: AccountDefinition; onC
           for (const field of account.fields) if (errors[field]) edit(field,values[field] ?? "");
         }}>{t("settings.accounts.retrySave")}</Button>}
       </div>
-      {loadState === "failed" && <p role="alert" className="text-xs text-destructive">{t("settings.accounts.readFailed")}</p>}
-      {priorSaveFailures.length > 0 && <p role="alert" className="break-words text-xs text-destructive">{t("settings.accounts.previousSaveFailed")}</p>}
-      {errorMessages.length > 0 && <p role="alert" className="break-words text-xs text-destructive">{[...new Set(errorMessages)].join(" ")}</p>}
-      {feedback && <p role="alert" className="break-words text-xs text-destructive">{feedback}</p>}
+      {(() => {
+        const inlineAlert =
+          loadState === "failed"
+            ? t("settings.accounts.readFailed")
+            : priorSaveFailures.length > 0
+              ? t("settings.accounts.previousSaveFailed")
+              : errorMessages.length > 0
+                ? [...new Set(errorMessages)].join(" ")
+                : feedback;
+        return (
+          <div data-testid={`account-feedback-slot-${account.id}`} className="flex h-5 min-w-0 items-center">
+            {inlineAlert && (
+              <p role="alert" title={inlineAlert} className="min-w-0 truncate text-xs text-destructive">
+                {inlineAlert}
+              </p>
+            )}
+          </div>
+        );
+      })()}
     </div>
   </details>;
 }

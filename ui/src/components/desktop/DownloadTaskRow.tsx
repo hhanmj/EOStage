@@ -49,7 +49,7 @@ import {
 import { explainErrorCode } from "../../shell/api/errorExplanations.ts";
 import { resolveAccountActionFromError } from "../../shell/api/opticalCreateError.ts";
 import { openTaskOutputErrorText, resolveTaskActionErrorText } from "../../shell/api/taskActionFlow.ts";
-import { taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
+import { formatReadableSceneId, taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
 import {
   demDeliverableRoleI18nKey,
   extractDemDeliverables,
@@ -534,10 +534,13 @@ export function DownloadTaskRow({
   );
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
-  const singleSceneName =
+  const rawSingleSceneName =
     !isGacosWebform && sceneCount === 1
       ? sceneItems?.[0]?.scene_id || cachedSingleSceneId || task.scene_ids?.[0] || null
       : null;
+  const singleSceneName = rawSingleSceneName
+    ? formatReadableSceneId(rawSingleSceneName) || rawSingleSceneName
+    : null;
 
   const hasTotalBytes =
     typeof task.total_bytes === "number" &&
@@ -752,7 +755,7 @@ export function DownloadTaskRow({
                   {dataChannelLabel}
                 </span>
               )}
-              {priority === "high" && (
+              {isTaskInQueue(task.status) && !isHistoryRow && priority === "high" && (
                 <span
                   data-testid="task-priority-badge"
                   className="shrink-0 rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-xs font-semibold text-sp-warning-text leading-tight"
@@ -975,7 +978,7 @@ export function DownloadTaskRow({
                 aria-label={priority === "high" ? "取消置顶" : "置顶任务"}
                 title={
                   priority === "high"
-                    ? "已置顶（点击取消置顶；在队列与历史列表中固定置顶显示）"
+                    ? "已置顶（在执行队列中优先显示并优先调度；点击取消置顶）"
                     : "置顶任务（在列表中置顶显示；暂停中的任务同时恢复并优先调度）"
                 }
                 className={cn(
@@ -1325,15 +1328,18 @@ export function DownloadTaskRow({
                   total: task.items_count || task.scene_ids.length,
                 })}
               </div>
-              {task.scene_ids.map((id) => (
+              {task.scene_ids.map((id) => {
+                const readableId = formatReadableSceneId(id) || id;
+                return (
                 <div key={id} className="flex h-7 items-center gap-2.5 rounded-sp-sm px-2 text-xs hover:bg-sp-hover transition-colors duration-fast ease-sp">
                   <span className="h-1.5 w-1.5 rounded-full bg-sp-text-disabled shrink-0" />
                   <MiddleTruncateText
-                    text={id}
+                    text={readableId}
                     className="font-mono text-xs flex-1 text-sp-text"
                   />
                 </div>
-              ))}
+                );
+              })}
               {orbitPageMessages()}
             </>
           ) : detailExpanded ? (
