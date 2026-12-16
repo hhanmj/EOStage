@@ -1139,6 +1139,10 @@ enum NisarSubsetScienceCheckpointStateV2 {
     Complete,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct CompletedScienceRangeV2 {
@@ -1146,6 +1150,8 @@ struct CompletedScienceRangeV2 {
     start: u64,
     end_exclusive: u64,
     request_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coalesced_with_range_index: Option<u16>,
     response_sha256: String,
     allocated_range_evidence: NisarScienceAllocatedRangeEvidenceV2,
 }
@@ -1166,6 +1172,8 @@ struct NisarSubsetSciencePendingAttemptV2 {
     // Absence preserves the canonical identity and one-slot reservation of legacy records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_request_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coalesced_cluster_indices: Option<Vec<u16>>,
     state: NisarSubsetSciencePendingAttemptStateV2,
     request_issued: bool,
     request_count: u64,
@@ -1212,6 +1220,10 @@ struct NisarSubsetScienceCheckpointV2 {
     indeterminate_science_response_body_bytes: u64,
     committed_science_request_count: u64,
     committed_science_response_body_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    coalesced_gap_response_body_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    coalesced_follower_range_count: u64,
     resumed_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budget_upgrade_receipt: Option<NisarScienceBudgetUpgradeReceiptV2>,
@@ -1276,6 +1288,8 @@ impl NisarSubsetScienceCheckpointV2 {
             indeterminate_science_response_body_bytes: 0,
             committed_science_request_count: 0,
             committed_science_response_body_bytes: 0,
+            coalesced_gap_response_body_bytes: 0,
+            coalesced_follower_range_count: 0,
             resumed_bytes: 0,
             budget_upgrade_receipt: None,
             state: NisarSubsetScienceCheckpointStateV2::Planned,
@@ -1330,6 +1344,10 @@ impl NisarSubsetScienceCheckpointV2 {
             indeterminate_science_response_body_bytes: u64,
             committed_science_request_count: u64,
             committed_science_response_body_bytes: u64,
+            #[serde(skip_serializing_if = "is_zero_u64")]
+            coalesced_gap_response_body_bytes: u64,
+            #[serde(skip_serializing_if = "is_zero_u64")]
+            coalesced_follower_range_count: u64,
             resumed_bytes: u64,
             #[serde(skip_serializing_if = "Option::is_none")]
             budget_upgrade_receipt: &'a Option<NisarScienceBudgetUpgradeReceiptV2>,
@@ -1374,6 +1392,8 @@ impl NisarSubsetScienceCheckpointV2 {
                 .indeterminate_science_response_body_bytes,
             committed_science_request_count: self.committed_science_request_count,
             committed_science_response_body_bytes: self.committed_science_response_body_bytes,
+            coalesced_gap_response_body_bytes: self.coalesced_gap_response_body_bytes,
+            coalesced_follower_range_count: self.coalesced_follower_range_count,
             resumed_bytes: self.resumed_bytes,
             budget_upgrade_receipt: &self.budget_upgrade_receipt,
             state: self.state,
@@ -1462,17 +1482,31 @@ impl NisarSubsetScienceCheckpointV2 {
         }
         let mut completed_bytes = 0_u64;
         let mut completed_request_count = 0_u64;
+        let mut coalesced_follower_count = 0_u64;
         let mut previous_index = None;
+        let mut seen_leader_indices = std::collections::BTreeSet::new();
         for completed in &self.completed_ranges {
             let index = usize::from(completed.index);
             let planned = self
                 .planned_ranges
                 .get(index)
                 .ok_or(NisarSubsetScienceTransferErrorV2::RecoveryInvalid)?;
+            let request_count_valid = match completed.coalesced_with_range_index {
+                Some(leader_idx) => {
+                    coalesced_follower_count += 1;
+                    completed.request_count == 0
+                        && leader_idx < completed.index
+                        && seen_leader_indices.contains(&leader_idx)
+                }
+                None => {
+                    seen_leader_indices.insert(completed.index);
+                    completed.request_count > 0
+                }
+            };
             if previous_index.is_some_and(|previous| previous >= completed.index)
                 || completed.start != planned.start()
                 || completed.end_exclusive != planned.end_exclusive()
-                || completed.request_count == 0
+                || !request_count_valid
                 || !valid_sha256(&completed.response_sha256)
                 || !completed
                     .allocated_range_evidence
@@ -1509,17 +1543,48 @@ impl NisarSubsetScienceCheckpointV2 {
                 .planned_ranges
                 .get(usize::from(pending.range_index))
                 .ok_or(NisarSubsetScienceTransferErrorV2::RecoveryInvalid)?;
-            if pending.start != planned.start()
-                || pending.end_exclusive != planned.end_exclusive()
+            let expected_span_ok = if let Some(cluster_indices) = &pending.coalesced_cluster_indices
+            {
+                if cluster_indices.len() < 2
+                    || cluster_indices[0] != pending.range_index
+                    || cluster_indices.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    false
+                } else {
+                    let all_in_bounds_and_uncompleted = cluster_indices.iter().all(|&idx| {
+                        usize::from(idx) < self.planned_ranges.len()
+                            && !self
+                                .completed_ranges
+                                .iter()
+                                .any(|completed| completed.index == idx)
+                    });
+                    let last = cluster_indices
+                        .last()
+                        .and_then(|&idx| self.planned_ranges.get(usize::from(idx)));
+                    match last {
+                        Some(last_range) if all_in_bounds_and_uncompleted => {
+                            pending.start == planned.start()
+                                && pending.end_exclusive == last_range.end_exclusive()
+                                && pending.end_exclusive.checked_sub(pending.start)
+                                    == Some(pending.reserved_response_body_bytes)
+                                && pending.reserved_response_body_bytes > 0
+                        }
+                        _ => false,
+                    }
+                }
+            } else {
+                pending.start == planned.start()
+                    && pending.end_exclusive == planned.end_exclusive()
+                    && planned
+                        .len()
+                        .is_ok_and(|len| pending.reserved_response_body_bytes == len)
+            };
+            if !expected_span_ok
                 || pending.reserved_request_count.is_some_and(|reserved| {
                     reserved == 0
                         || reserved > MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT
                         || pending.request_count > reserved
                 })
-                || pending.reserved_response_body_bytes
-                    != planned
-                        .len()
-                        .map_err(|_| NisarSubsetScienceTransferErrorV2::RecoveryInvalid)?
                 || pending.observed_response_body_bytes > pending.reserved_response_body_bytes
                 || (pending.state == NisarSubsetSciencePendingAttemptStateV2::Reserved
                     && (pending.request_issued
@@ -1535,6 +1600,8 @@ impl NisarSubsetScienceCheckpointV2 {
             && self.pending_attempt.is_none();
         if self.committed_science_request_count != completed_request_count
             || self.committed_science_response_body_bytes != completed_bytes
+            || self.coalesced_follower_range_count != coalesced_follower_count
+            || (self.coalesced_gap_response_body_bytes > 0 && coalesced_follower_count == 0)
             || self.resumed_bytes > completed_bytes
             || matches!(self.state, NisarSubsetScienceCheckpointStateV2::Complete) != all_complete
             || self.reserved_science_request_count
@@ -1555,8 +1622,10 @@ impl NisarSubsetScienceCheckpointV2 {
                 > self.reserved_science_response_body_bytes
             || (self.indeterminate_science_request_count == 0)
                 != (self.indeterminate_science_response_body_bytes == 0)
-            || self.committed_science_response_body_bytes
-                > self.observed_science_response_body_bytes
+            || self
+                .committed_science_response_body_bytes
+                .checked_add(self.coalesced_gap_response_body_bytes)
+                .is_none_or(|total| total > self.observed_science_response_body_bytes)
             || self.reserved_science_request_count > effective_budget.max_science_request_count()
             || self
                 .committed_planning_request_count
@@ -1586,6 +1655,8 @@ pub(crate) struct NisarSubsetScienceAccountingV2 {
     failed_science_request_count: u64,
     indeterminate_science_request_count: u64,
     indeterminate_science_response_body_bytes: u64,
+    coalesced_gap_response_body_bytes: u64,
+    coalesced_follower_range_count: u64,
     resumed_bytes: u64,
 }
 
@@ -1628,6 +1699,12 @@ impl NisarSubsetScienceAccountingV2 {
     }
     pub(crate) const fn indeterminate_science_response_body_bytes(&self) -> u64 {
         self.indeterminate_science_response_body_bytes
+    }
+    pub(crate) const fn coalesced_gap_response_body_bytes(&self) -> u64 {
+        self.coalesced_gap_response_body_bytes
+    }
+    pub(crate) const fn coalesced_follower_range_count(&self) -> u64 {
+        self.coalesced_follower_range_count
     }
     pub(crate) const fn resumed_bytes(&self) -> u64 {
         self.resumed_bytes
@@ -2653,105 +2730,307 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     remaining_req_slots,
                     extra_gap_slack,
                 ) {
-                    let batch_precheck_ok = authority
-                        .revalidate_before_range(work, completed, &plan, control)
-                        .is_ok()
-                        && authority
-                            .remote_source()
-                            .validate(work, completed, &plan)
-                            .is_ok()
-                        && validate_asset_binding(&current_asset, &plan, authority.remote_source())
-                            .is_ok();
-                    if batch_precheck_ok {
-                        let cluster_start = cluster[0].1.start();
-                        let cluster_end = cluster[cluster.len() - 1].1.end_exclusive();
-                        let cluster_range = NisarSubsetPhysicalRangeV2::for_cluster_prefetch(
-                            cluster_start,
-                            cluster_end,
-                            cluster[0].1.logical_owners().to_vec(),
-                        );
-                        let mut cluster_attempt = 0_u32;
-                        let cluster_success = loop {
-                            cluster_attempt += 1;
-                            stop_if_requested(
-                                control,
+                    drop(part);
+                    match authority.revalidate_before_range(work, completed, &plan, control) {
+                        Ok(()) => {}
+                        Err(error)
+                            if error == NisarSubsetPlanningErrorV2::ExecutionStopped
+                                || control.is_cancelled()
+                                || control.is_paused() =>
+                        {
+                            persist_anchored_transition(
                                 anchor,
                                 &lineage_key_sha256,
                                 workspace,
                                 &mut checkpoint,
-                            )?;
-                            match self.fetch_exact_range(
-                                &mut current_asset,
-                                NisarSubsetExactRangeFetchContextV2 {
-                                    plan: &plan,
-                                    remote_source: authority.remote_source(),
-                                    range: &cluster_range,
-                                    control,
-                                    reserved_request_count: MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT,
+                                |checkpoint| {
+                                    checkpoint.state =
+                                        NisarSubsetScienceCheckpointStateV2::Interrupted;
+                                    Ok(())
                                 },
-                                transfer_progress,
-                                auth_refresh.as_deref_mut(),
-                            ) {
-                                Ok(success) => break Some(success),
-                                Err(failure) => {
-                                    if matches!(
-                                        failure.error,
-                                        NisarSubsetScienceTransferErrorV2::Paused
-                                            | NisarSubsetScienceTransferErrorV2::Cancelled
-                                    ) {
-                                        return Err(failure.error);
-                                    }
-                                    if !failure.is_transient()
-                                        || cluster_attempt >= SCIENCE_RANGE_MAX_ATTEMPTS
-                                        || automatic_retries
-                                            >= SCIENCE_EXECUTION_MAX_AUTOMATIC_RETRIES
-                                    {
-                                        break None;
-                                    }
-                                    automatic_retries += 1;
-                                    if (self.retry_wait)(
-                                        (self.retry_backoff)(cluster_attempt, failure.http_status),
-                                        control,
-                                    ) {
-                                        return Err(stop_error(control));
-                                    }
+                            )?;
+                            return Err(if control.is_cancelled() || control.is_paused() {
+                                stop_error(control)
+                            } else {
+                                map_planning_error(error, control)
+                            });
+                        }
+                        Err(error) => return Err(map_planning_error(error, control)),
+                    }
+                    authority.remote_source().validate(work, completed, &plan)?;
+                    validate_asset_binding(&current_asset, &plan, authority.remote_source())?;
+                    let (mut reopened_part, reopened_identity) = workspace
+                        .open_science_part_v2(plan.source_size())
+                        .map_err(map_workspace_error)?;
+                    if reopened_identity != part_identity_sha256 {
+                        return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+                    }
+                    let cluster_start = cluster[0].1.start();
+                    let cluster_end = cluster[cluster.len() - 1].1.end_exclusive();
+                    let cluster_expected = cluster_end
+                        .checked_sub(cluster_start)
+                        .ok_or(NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?;
+                    let cluster_indices = cluster
+                        .iter()
+                        .map(|(slice_idx, _)| {
+                            u16::try_from(*slice_idx)
+                                .map_err(|_| NisarSubsetScienceTransferErrorV2::AuthorityMismatch)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let planned_bytes_sum = cluster.iter().try_fold(0_u64, |acc, (_, range)| {
+                        range
+                            .len()
+                            .ok()
+                            .and_then(|len| acc.checked_add(len))
+                            .ok_or(NisarSubsetScienceTransferErrorV2::AuthorityMismatch)
+                    })?;
+                    let gap_bytes = cluster_expected
+                        .checked_sub(planned_bytes_sum)
+                        .ok_or(NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?;
+                    let cluster_range = NisarSubsetPhysicalRangeV2::for_cluster_prefetch(
+                        cluster_start,
+                        cluster_end,
+                        cluster[0].1.logical_owners().to_vec(),
+                    );
+                    let mut cluster_attempt = 0_u32;
+                    let mut cluster_last_transient: Option<NisarScienceFailureDiagnosticV2> = None;
+                    let cluster_success = loop {
+                        cluster_attempt += 1;
+                        stop_if_requested(
+                            control,
+                            anchor,
+                            &lineage_key_sha256,
+                            workspace,
+                            &mut checkpoint,
+                        )?;
+                        let reserved_request_count =
+                            match reserve_budget(&budget, &checkpoint, cluster_expected) {
+                                Ok(count) => count,
+                                Err(error) => {
+                                    return Err(match cluster_last_transient.take() {
+                                        Some(mut last) => {
+                                            last.budget_stopped = true;
+                                            self.end_with_failure(error, last)
+                                        }
+                                        None => error,
+                                    });
                                 }
-                            }
-                        };
-                        if let Some(success) = cluster_success {
-                            if success.body.len() as u64
-                                == cluster_end.saturating_sub(cluster_start)
-                            {
-                                for (pos, (slice_idx, slice_range)) in cluster.iter().enumerate() {
-                                    let rel_start =
-                                        usize::try_from(slice_range.start() - cluster_start)
-                                            .map_err(|_| {
-                                                NisarSubsetScienceTransferErrorV2::RecoveryInvalid
-                                            })?;
-                                    let rel_end = usize::try_from(
-                                        slice_range.end_exclusive() - cluster_start,
-                                    )
-                                    .map_err(|_| {
-                                        NisarSubsetScienceTransferErrorV2::RecoveryInvalid
-                                    })?;
-                                    let slice_body = success.body[rel_start..rel_end].to_vec();
-                                    let slice_len = slice_body.len() as u64;
-                                    prefetched_slices.insert(
-                                        *slice_idx,
-                                        NisarSubsetScienceFetchSuccessV2 {
-                                            body: slice_body,
-                                            request_count: if pos == 0 {
-                                                success.request_count.max(1)
-                                            } else {
-                                                1
-                                            },
-                                            observed_response_body_bytes: slice_len,
-                                        },
-                                    );
+                            };
+                        persist_anchored_transition(
+                            anchor,
+                            &lineage_key_sha256,
+                            workspace,
+                            &mut checkpoint,
+                            |checkpoint| {
+                                begin_science_cluster_attempt(
+                                    checkpoint,
+                                    &cluster_indices,
+                                    cluster_start,
+                                    cluster_end,
+                                    cluster_expected,
+                                    reserved_request_count,
+                                )
+                            },
+                        )?;
+                        match self.fetch_exact_range(
+                            &mut current_asset,
+                            NisarSubsetExactRangeFetchContextV2 {
+                                plan: &plan,
+                                remote_source: authority.remote_source(),
+                                range: &cluster_range,
+                                control,
+                                reserved_request_count,
+                            },
+                            transfer_progress,
+                            auth_refresh.as_deref_mut(),
+                        ) {
+                            Ok(success) => break success,
+                            Err(failure) => {
+                                let error = failure.error;
+                                persist_anchored_transition(
+                                    anchor,
+                                    &lineage_key_sha256,
+                                    workspace,
+                                    &mut checkpoint,
+                                    |checkpoint| {
+                                        record_failed_science_attempt(checkpoint, &failure)
+                                    },
+                                )?;
+                                if matches!(
+                                    error,
+                                    NisarSubsetScienceTransferErrorV2::Paused
+                                        | NisarSubsetScienceTransferErrorV2::Cancelled
+                                ) {
+                                    return Err(error);
                                 }
+                                let diagnostic = NisarScienceFailureDiagnosticV2 {
+                                    range_index: index,
+                                    range_count,
+                                    attempts: cluster_attempt,
+                                    automatic_retries,
+                                    http_status: failure.http_status,
+                                    transport_cause: failure.transport_cause,
+                                    transient: failure.is_transient(),
+                                    auth_refresh_failure: matches!(
+                                        error,
+                                        NisarSubsetScienceTransferErrorV2::AuthRefreshFailed
+                                            | NisarSubsetScienceTransferErrorV2::AuthRefreshTransient
+                                    ),
+                                    budget_stopped: false,
+                                };
+                                if !diagnostic.transient
+                                    || cluster_attempt >= SCIENCE_RANGE_MAX_ATTEMPTS
+                                    || automatic_retries >= SCIENCE_EXECUTION_MAX_AUTOMATIC_RETRIES
+                                {
+                                    return Err(self.end_with_failure(error, diagnostic));
+                                }
+                                automatic_retries += 1;
+                                if (self.retry_wait)(
+                                    (self.retry_backoff)(cluster_attempt, failure.http_status),
+                                    control,
+                                ) {
+                                    return Err(stop_error(control));
+                                }
+                                cluster_last_transient = Some(diagnostic);
                             }
                         }
+                    };
+                    persist_anchored_transition(
+                        anchor,
+                        &lineage_key_sha256,
+                        workspace,
+                        &mut checkpoint,
+                        |checkpoint| {
+                            record_successful_science_response(checkpoint, &cluster_success)
+                        },
+                    )?;
+                    let cluster_body = cluster_success.body;
+                    if cluster_body.len() as u64 != cluster_expected {
+                        return Err(NisarSubsetScienceTransferErrorV2::ScienceTransferIncomplete);
                     }
+                    let mut written_slices = Vec::with_capacity(cluster.len());
+                    for (slice_idx, slice_range) in &cluster {
+                        let rel_start = usize::try_from(slice_range.start() - cluster_start)
+                            .map_err(|_| NisarSubsetScienceTransferErrorV2::RecoveryInvalid)?;
+                        let rel_end = usize::try_from(slice_range.end_exclusive() - cluster_start)
+                            .map_err(|_| NisarSubsetScienceTransferErrorV2::RecoveryInvalid)?;
+                        let slice_bytes = &cluster_body[rel_start..rel_end];
+                        let response_sha256 = sha256(slice_bytes);
+                        reopened_part
+                            .seek(SeekFrom::Start(slice_range.start()))
+                            .and_then(|_| reopened_part.write_all(slice_bytes))
+                            .map_err(|_| NisarSubsetScienceTransferErrorV2::Persistence)?;
+                        written_slices.push((*slice_idx, slice_range.clone(), response_sha256));
+                    }
+                    reopened_part
+                        .sync_data()
+                        .map_err(|_| NisarSubsetScienceTransferErrorV2::Persistence)?;
+                    let mut verified_slices = Vec::with_capacity(written_slices.len());
+                    for (slice_idx, slice_range, response_sha256) in written_slices {
+                        let allocated_range_evidence = science_allocated_range_evidence_v2(
+                            &mut reopened_part,
+                            slice_range.start(),
+                            slice_range.end_exclusive(),
+                        )
+                        .map_err(map_allocation_error)?;
+                        if !allocated_range_evidence
+                            .covers_exactly(slice_range.start(), slice_range.end_exclusive())
+                        {
+                            return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+                        }
+                        if digest_file_range(
+                            &mut reopened_part,
+                            slice_range.start(),
+                            slice_range.end_exclusive(),
+                            &digest_runs_to_the_end,
+                        )? != response_sha256
+                        {
+                            return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+                        }
+                        verified_slices.push((
+                            slice_idx,
+                            slice_range,
+                            response_sha256,
+                            allocated_range_evidence,
+                        ));
+                    }
+                    part = reopened_part;
+                    let leader_index = u16::try_from(cluster[0].0)
+                        .map_err(|_| NisarSubsetScienceTransferErrorV2::AuthorityMismatch)?;
+                    persist_anchored_transition(
+                        anchor,
+                        &lineage_key_sha256,
+                        workspace,
+                        &mut checkpoint,
+                        |checkpoint| {
+                            let pending = checkpoint
+                                .pending_attempt
+                                .take()
+                                .ok_or(NisarSubsetScienceTransferErrorV2::RecoveryInvalid)?;
+                            if pending.state
+                                != NisarSubsetSciencePendingAttemptStateV2::ResponseRecorded
+                                || usize::from(pending.range_index) != index
+                                || pending.coalesced_cluster_indices.as_ref()
+                                    != Some(&cluster_indices)
+                                || !pending.request_issued
+                                || pending.observed_response_body_bytes != cluster_expected
+                            {
+                                return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+                            }
+                            for (
+                                pos,
+                                (slice_idx, slice_range, response_sha256, allocated_range_evidence),
+                            ) in verified_slices.into_iter().enumerate()
+                            {
+                                checkpoint.completed_ranges.push(CompletedScienceRangeV2 {
+                                    index: u16::try_from(slice_idx).map_err(|_| {
+                                        NisarSubsetScienceTransferErrorV2::AuthorityMismatch
+                                    })?,
+                                    start: slice_range.start(),
+                                    end_exclusive: slice_range.end_exclusive(),
+                                    request_count: if pos == 0 { pending.request_count } else { 0 },
+                                    coalesced_with_range_index: (pos > 0).then_some(leader_index),
+                                    response_sha256,
+                                    allocated_range_evidence,
+                                });
+                            }
+                            checkpoint.committed_science_request_count = checkpoint
+                                .committed_science_request_count
+                                .checked_add(pending.request_count)
+                                .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                            checkpoint.committed_science_response_body_bytes = checkpoint
+                                .committed_science_response_body_bytes
+                                .checked_add(planned_bytes_sum)
+                                .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                            checkpoint.coalesced_gap_response_body_bytes = checkpoint
+                                .coalesced_gap_response_body_bytes
+                                .checked_add(gap_bytes)
+                                .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                            checkpoint.coalesced_follower_range_count = checkpoint
+                                .coalesced_follower_range_count
+                                .checked_add((cluster.len().saturating_sub(1)) as u64)
+                                .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+                            checkpoint.state = if checkpoint.completed_ranges.len()
+                                == checkpoint.planned_ranges.len()
+                            {
+                                NisarSubsetScienceCheckpointStateV2::Complete
+                            } else {
+                                NisarSubsetScienceCheckpointStateV2::InProgress
+                            };
+                            Ok(())
+                        },
+                    )?;
+                    checkpoint.validate_with_budget(
+                        work,
+                        &plan,
+                        &workspace_canonical_path,
+                        &workspace_identity,
+                        &lineage_key_sha256,
+                        &execution_binding_sha256,
+                        &part_identity_sha256,
+                        &budget,
+                    )?;
+                    continue;
                 }
             }
             if effective_parallel_workers > 1 && !prefetched_slices.contains_key(&index) {
@@ -3116,6 +3395,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         start: planned.start(),
                         end_exclusive: planned.end_exclusive(),
                         request_count: success.request_count,
+                        coalesced_with_range_index: None,
                         response_sha256,
                         allocated_range_evidence,
                     });
@@ -3727,6 +4007,51 @@ fn begin_science_attempt(
         end_exclusive: planned.end_exclusive(),
         reserved_response_body_bytes,
         reserved_request_count: Some(reserved_request_count),
+        coalesced_cluster_indices: None,
+        state: NisarSubsetSciencePendingAttemptStateV2::Reserved,
+        request_issued: false,
+        request_count: 0,
+        observed_response_body_bytes: 0,
+    });
+    checkpoint.state = NisarSubsetScienceCheckpointStateV2::InProgress;
+    Ok(())
+}
+
+fn begin_science_cluster_attempt(
+    checkpoint: &mut NisarSubsetScienceCheckpointV2,
+    cluster_indices: &[u16],
+    cluster_start: u64,
+    cluster_end: u64,
+    reserved_response_body_bytes: u64,
+    reserved_request_count: u64,
+) -> Result<(), NisarSubsetScienceTransferErrorV2> {
+    let Some(&leader_index) = cluster_indices.first() else {
+        return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+    };
+    if checkpoint.pending_attempt.is_some()
+        || cluster_indices.len() < 2
+        || reserved_request_count == 0
+        || reserved_request_count > MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT
+        || reserved_response_body_bytes == 0
+        || cluster_end.checked_sub(cluster_start) != Some(reserved_response_body_bytes)
+    {
+        return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+    }
+    checkpoint.reserved_science_request_count = checkpoint
+        .reserved_science_request_count
+        .checked_add(reserved_request_count)
+        .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+    checkpoint.reserved_science_response_body_bytes = checkpoint
+        .reserved_science_response_body_bytes
+        .checked_add(reserved_response_body_bytes)
+        .ok_or(NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded)?;
+    checkpoint.pending_attempt = Some(NisarSubsetSciencePendingAttemptV2 {
+        range_index: leader_index,
+        start: cluster_start,
+        end_exclusive: cluster_end,
+        reserved_response_body_bytes,
+        reserved_request_count: Some(reserved_request_count),
+        coalesced_cluster_indices: Some(cluster_indices.to_vec()),
         state: NisarSubsetSciencePendingAttemptStateV2::Reserved,
         request_issued: false,
         request_count: 0,
@@ -4354,6 +4679,8 @@ fn result_from_checkpoint(
             indeterminate_science_request_count: checkpoint.indeterminate_science_request_count,
             indeterminate_science_response_body_bytes: checkpoint
                 .indeterminate_science_response_body_bytes,
+            coalesced_gap_response_body_bytes: checkpoint.coalesced_gap_response_body_bytes,
+            coalesced_follower_range_count: checkpoint.coalesced_follower_range_count,
             resumed_bytes: checkpoint.resumed_bytes,
         },
         physical_plan_sha256: checkpoint.physical_plan_sha256.clone(),
@@ -4504,6 +4831,7 @@ pub(crate) fn advance_legacy_science_state_v2_for_test(
                     end_exclusive: planned.end_exclusive(),
                     reserved_response_body_bytes: bytes,
                     reserved_request_count,
+                    coalesced_cluster_indices: None,
                     state: NisarSubsetSciencePendingAttemptStateV2::Reserved,
                     request_issued: false,
                     request_count: 0,
@@ -4525,6 +4853,7 @@ pub(crate) fn advance_legacy_science_state_v2_for_test(
                     end_exclusive: planned.end_exclusive(),
                     reserved_response_body_bytes: bytes,
                     reserved_request_count: Some(request_count),
+                    coalesced_cluster_indices: None,
                     state: NisarSubsetSciencePendingAttemptStateV2::ResponseRecorded,
                     request_issued: true,
                     request_count,
@@ -4902,6 +5231,7 @@ mod tests {
             end_exclusive: 32,
             reserved_response_body_bytes: 32,
             reserved_request_count: Some(22),
+            coalesced_cluster_indices: None,
             state: NisarSubsetSciencePendingAttemptStateV2::Reserved,
             request_issued: false,
             request_count: 0,

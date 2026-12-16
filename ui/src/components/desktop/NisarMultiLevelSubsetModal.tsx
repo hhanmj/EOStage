@@ -413,6 +413,7 @@ export function NisarMultiLevelSubsetModal({
   const [outputDir, setOutputDir] = useState<string>(initialOutputRoot);
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightInfo, setPreflightInfo] = useState<{
+    sceneId: string;
     gridKind: string;
     epsg: number | null;
     sourceDims: [number, number];
@@ -458,6 +459,7 @@ export function NisarMultiLevelSubsetModal({
     const ratios: number[] = [];
     const perSceneEstimates: Record<string, number> = {};
     const perSceneRatios: Record<string, number> = {};
+    const sceneFullBytesMap: Record<string, number> = {};
 
     for (const sc of scenes) {
       const meta = (sc.native_metadata || {}) as Record<string, unknown>;
@@ -510,6 +512,7 @@ export function NisarMultiLevelSubsetModal({
       estSubsetSum += sceneUnified.totalTransferBytes;
       if (sc.scene_id) {
         perSceneRatios[sc.scene_id] = effRatio;
+        sceneFullBytesMap[sc.scene_id] = sceneFull;
         if (effRatio > 0) {
           perSceneEstimates[sc.scene_id] = sceneUnified.totalTransferBytes;
         }
@@ -528,8 +531,46 @@ export function NisarMultiLevelSubsetModal({
       hasNoOverlap: overlappingCount === 0 && scenes.length > 0,
       perSceneEstimates,
       perSceneRatios,
+      sceneFullBytesMap,
     };
   }, [editBbox, layerChoices.length, level, rslcSelections, scenes, selectedFrequencies, selectedLayers.length]);
+
+  const activePreflight = useMemo(() => {
+    const firstId = scenes[0]?.scene_id ?? "";
+    if (!preflightInfo || !firstId || preflightInfo.sceneId !== firstId) {
+      return null;
+    }
+    return preflightInfo;
+  }, [preflightInfo, scenes]);
+
+  const resolvedEstimate = useMemo(() => {
+    const perSceneEstimates: Record<string, number> = { ...instantEstimate.perSceneEstimates };
+    const firstSceneId = scenes[0]?.scene_id ?? "";
+    if (activePreflight && activePreflight.estimatedBytes > 0 && firstSceneId) {
+      const firstSceneFull =
+        instantEstimate.sceneFullBytesMap[firstSceneId] ?? instantEstimate.fullBytesSum;
+      const firstUnified = computeUnifiedNisarSceneTransferEstimate({
+        scienceBytes: activePreflight.estimatedBytes,
+        sceneFullBytes: firstSceneFull,
+      });
+      perSceneEstimates[firstSceneId] = firstUnified.totalTransferBytes;
+      const sumAcrossScenes = scenes.reduce(
+        (sum, sc) => sum + (sc.scene_id ? (perSceneEstimates[sc.scene_id] ?? 0) : 0),
+        0,
+      );
+      return {
+        totalTransferBytes: Math.min(
+          instantEstimate.fullBytesSum,
+          sumAcrossScenes > 0 ? sumAcrossScenes : firstUnified.totalTransferBytes,
+        ),
+        perSceneEstimates,
+      };
+    }
+    return {
+      totalTransferBytes: instantEstimate.estSubsetSum,
+      perSceneEstimates,
+    };
+  }, [activePreflight, instantEstimate, scenes]);
 
   const footprintGeometries = useMemo<Json[]>(() => {
     return scenes
@@ -592,6 +633,7 @@ export function NisarMultiLevelSubsetModal({
         throw new Error(formatBridgeErrorValue(res) || "远端 HDF5 探测未返回有效结构");
       }
       setPreflightInfo({
+        sceneId: first.scene_id,
         gridKind: String(res.grid_kind || "geocoded_grid"),
         epsg: typeof res.projection_epsg === "number" ? res.projection_epsg : null,
         sourceDims: (res.source_dims as [number, number]) || [0, 0],
@@ -648,15 +690,10 @@ export function NisarMultiLevelSubsetModal({
         return;
       }
       try {
-        const totalEst = preflightInfo?.estimatedBytes
-          ? Math.min(
-              instantEstimate.fullBytesSum,
-              preflightInfo.estimatedBytes + instantEstimate.estMetadataOverheadSum,
-            )
-          : instantEstimate.estSubsetSum;
+        const totalEst = resolvedEstimate.totalTransferBytes;
         recordSubsetSizeEstimate({
           totalEstimatedBytes: totalEst,
-          sceneEstimates: instantEstimate.perSceneEstimates,
+          sceneEstimates: resolvedEstimate.perSceneEstimates,
         });
         await onSubmitRslcBatch({
           frequencies: selectedFrequencies.map((f) => (f === "frequencyB" ? "B" : "A")),
@@ -688,16 +725,10 @@ export function NisarMultiLevelSubsetModal({
         failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
         continue;
       }
-      const unifiedPreflightTotal = preflightInfo?.estimatedBytes
-        ? Math.min(
-            instantEstimate.fullBytesSum,
-            preflightInfo.estimatedBytes + instantEstimate.estMetadataOverheadSum,
-          )
-        : instantEstimate.estSubsetSum;
       const estSceneBytes =
-        instantEstimate.perSceneEstimates[sc.scene_id] ||
-        (scenes.length > 0 && unifiedPreflightTotal > 0
-          ? Math.round(unifiedPreflightTotal / scenes.length)
+        resolvedEstimate.perSceneEstimates[sc.scene_id] ??
+        (scenes.length > 0 && resolvedEstimate.totalTransferBytes > 0
+          ? Math.round(resolvedEstimate.totalTransferBytes / scenes.length)
           : 0);
       if (estSceneBytes > 0) {
         recordSubsetSizeEstimate({
@@ -875,14 +906,7 @@ export function NisarMultiLevelSubsetModal({
                     data-testid="nisar-multilevel-unified-estimate"
                     className="font-mono font-semibold text-sp-text tabular-nums"
                   >
-                    {preflightInfo?.estimatedBytes
-                      ? `~${formatBytes(
-                          Math.min(
-                            instantEstimate.fullBytesSum,
-                            preflightInfo.estimatedBytes + instantEstimate.estMetadataOverheadSum,
-                          ),
-                        )}`
-                      : `~${formatBytes(instantEstimate.estSubsetSum)}`}
+                    {`~${formatBytes(resolvedEstimate.totalTransferBytes)}`}
                   </div>
                 </div>
               </div>

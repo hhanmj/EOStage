@@ -2696,7 +2696,13 @@ fn record_nisar_v2_science_evidence(
     let physical = completed.physical_execution_plan();
     let accounting = science.accounting();
     if science.completed_ranges().len() != science.completed_range_request_counts().len()
-        || science.completed_range_request_counts().contains(&0)
+        || science.completed_range_request_counts().first().copied() == Some(0)
+        || (science
+            .completed_range_request_counts()
+            .iter()
+            .filter(|&&count| count == 0)
+            .count() as u64)
+            != accounting.coalesced_follower_range_count()
         || science
             .completed_range_request_counts()
             .iter()
@@ -2719,16 +2725,18 @@ fn record_nisar_v2_science_evidence(
         committed_bytes = committed_bytes
             .checked_add(response_bytes)
             .ok_or_else(|| std::io::Error::other("NISAR V2 science byte counter overflow"))?;
-        evidence.record_range_observation(NisarLiveRangeObservationInput {
-            stage: "science",
-            start,
-            end_exclusive,
-            source_size_bytes: physical.source_size(),
-            request_count,
-            http_status: 206,
-            response_body_bytes: response_bytes,
-            validator_sha256: physical.source_validator_sha256(),
-        })?;
+        if request_count > 0 {
+            evidence.record_range_observation(NisarLiveRangeObservationInput {
+                stage: "science",
+                start,
+                end_exclusive,
+                source_size_bytes: physical.source_size(),
+                request_count,
+                http_status: 206,
+                response_body_bytes: response_bytes,
+                validator_sha256: physical.source_validator_sha256(),
+            })?;
+        }
     }
     if committed_bytes != accounting.committed_science_response_body_bytes() {
         return Err(std::io::Error::other(
@@ -2737,7 +2745,11 @@ fn record_nisar_v2_science_evidence(
     }
     let failed_bytes = accounting
         .observed_science_response_body_bytes()
-        .checked_sub(accounting.committed_science_response_body_bytes())
+        .checked_sub(
+            accounting
+                .committed_science_response_body_bytes()
+                .saturating_add(accounting.coalesced_gap_response_body_bytes()),
+        )
         .ok_or_else(|| {
             std::io::Error::other("science observed byte count below committed bytes")
         })?;

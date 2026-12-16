@@ -15,7 +15,7 @@ import {
 } from "@/lib/longWorkRegistry";
 import type { DesktopPendingDownloadPreparation } from "@/components/desktop/DesktopDownloadDrawer";
 import { lookupSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
-import { isNisarSubsetTaskLike } from "@/shell/api/taskCardLogic";
+import { isDownloadSpeedStale, isNisarSubsetTaskLike } from "@/shell/api/taskCardLogic";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { stripInternalDiagnosticSuffix } from "@/shell/api/resultListLogic";
 
@@ -100,6 +100,9 @@ export function ProgressNotificationHost({
     runningSinceMs: number;
     baselineDoneBytes: number;
     baselineCompletedItems: number;
+    lastDoneBytes: number;
+    lastNetworkBytes: number | null;
+    lastByteAdvanceAtMs: number;
   };
   type ProgressTrackingState = {
     seenTaskStarted: Map<string, number>;
@@ -250,6 +253,11 @@ export function ProgressNotificationHost({
             changed = true;
           }
           const curDoneBytes = Number.isFinite(task.done_bytes) ? Math.max(0, task.done_bytes) : 0;
+          const curNetworkBytes =
+            typeof task.network_bytes_received === "number" &&
+            Number.isFinite(task.network_bytes_received)
+              ? Math.max(0, task.network_bytes_received)
+              : null;
           const curDoneItems =
             typeof task.completed_items_count === "number" && Number.isFinite(task.completed_items_count)
               ? Math.max(0, task.completed_items_count)
@@ -267,6 +275,22 @@ export function ProgressNotificationHost({
                 runningSinceMs: syncNow,
                 baselineDoneBytes: curDoneBytes,
                 baselineCompletedItems: curDoneItems,
+                lastDoneBytes: curDoneBytes,
+                lastNetworkBytes: curNetworkBytes,
+                lastByteAdvanceAtMs: syncNow,
+              });
+              changed = true;
+            } else if (
+              curDoneBytes > prevSession.lastDoneBytes ||
+              (curNetworkBytes !== null &&
+                (prevSession.lastNetworkBytes === null ||
+                  curNetworkBytes > prevSession.lastNetworkBytes))
+            ) {
+              taskEtaSession.set(task.task_id, {
+                ...prevSession,
+                lastDoneBytes: curDoneBytes,
+                lastNetworkBytes: curNetworkBytes,
+                lastByteAdvanceAtMs: syncNow,
               });
               changed = true;
             }
@@ -276,6 +300,9 @@ export function ProgressNotificationHost({
               runningSinceMs: syncNow,
               baselineDoneBytes: curDoneBytes,
               baselineCompletedItems: curDoneItems,
+              lastDoneBytes: curDoneBytes,
+              lastNetworkBytes: curNetworkBytes,
+              lastByteAdvanceAtMs: syncNow,
             });
             changed = true;
           }
@@ -446,10 +473,18 @@ export function ProgressNotificationHost({
             : null;
 
       const etaSession = tracking.taskEtaSession.get(task.task_id);
-      const hasLiveRate =
+      const rawHasPositiveSpeed =
         typeof task.bytes_per_second === "number" &&
         Number.isFinite(task.bytes_per_second) &&
         task.bytes_per_second > 0;
+      const speedIsStale = isDownloadSpeedStale({
+        isRunning: task.status === "running",
+        hasPositiveSpeed: rawHasPositiveSpeed,
+        lastByteAdvanceAtMs: etaSession?.lastByteAdvanceAtMs ?? nowMs,
+        nowMs,
+      });
+      const effectiveSpeedFormatted = speedIsStale ? undefined : task.speed_formatted;
+      const hasLiveRate = rawHasPositiveSpeed && !speedIsStale;
       const etaStartedAt = hasLiveRate
         ? startedAt
         : (etaSession?.runningSinceMs ?? nowMs);
@@ -464,7 +499,7 @@ export function ProgressNotificationHost({
                 nowMs,
                 completed: task.done_bytes,
                 total: task.total_bytes!,
-                ratePerSecond: task.bytes_per_second ?? null,
+                ratePerSecond: hasLiveRate ? task.bytes_per_second! : null,
                 baselineCompleted: baselineDoneBytes,
               })
             : hasEstimatedBytes && !isPrePlanNisarSubset
@@ -473,10 +508,10 @@ export function ProgressNotificationHost({
                   nowMs,
                   completed: task.done_bytes,
                   total: estimatedBytes!,
-                  ratePerSecond: task.bytes_per_second ?? null,
+                  ratePerSecond: hasLiveRate ? task.bytes_per_second! : null,
                   baselineCompleted: baselineDoneBytes,
                 })
-              : hasItemTotal
+              : hasItemTotal && !isPrePlanNisarSubset
                 ? estimateRemainingEta({
                     startedAtMs: etaStartedAt,
                     nowMs,
@@ -500,7 +535,7 @@ export function ProgressNotificationHost({
                 ? `等待队列调度 · 预计 ~${formatBytes(estimatedBytes!)}`
                 : "等待队列调度…"
               : percent !== null
-                ? `${percent}%${hasEstimatedBytes && !hasBytesTotal ? ` · 预计 ~${formatBytes(estimatedBytes!)}` : ""}${task.speed_formatted ? ` · ${task.speed_formatted}` : ""}`
+                ? `${percent}%${hasEstimatedBytes && !hasBytesTotal ? ` · 预计 ~${formatBytes(estimatedBytes!)}` : ""}${effectiveSpeedFormatted ? ` · ${effectiveSpeedFormatted}` : ""}`
                 : isPrePlanNisarSubset
                   ? hasEstimatedBytes
                     ? `规划裁剪中 · 预计总传输 ~${formatBytes(estimatedBytes!)}`

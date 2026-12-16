@@ -3200,7 +3200,16 @@ struct VerifiedScienceAccountingBindingV2 {
     failed_science_request_count: u64,
     indeterminate_science_request_count: u64,
     indeterminate_science_response_body_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_v2_u64")]
+    coalesced_gap_response_body_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_v2_u64")]
+    coalesced_follower_range_count: u64,
     resumed_bytes: u64,
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn is_zero_v2_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -3266,6 +3275,8 @@ impl VerifiedSubsetWriteSelection {
                     .indeterminate_science_request_count(),
                 indeterminate_science_response_body_bytes: accounting
                     .indeterminate_science_response_body_bytes(),
+                coalesced_gap_response_body_bytes: accounting.coalesced_gap_response_body_bytes(),
+                coalesced_follower_range_count: accounting.coalesced_follower_range_count(),
                 resumed_bytes: accounting.resumed_bytes(),
             },
             derived_artifact_id,
@@ -3343,7 +3354,13 @@ impl VerifiedSubsetWriteSelection {
             || !valid_v2_sha256(&self.selection_sha256)
             || self.recompute_sha256()? != self.selection_sha256
             || self.completed_range_request_counts.len() != execution_transfer_ranges.len()
-            || self.completed_range_request_counts.contains(&0)
+            || self.completed_range_request_counts.first().copied() == Some(0)
+            || (self
+                .completed_range_request_counts
+                .iter()
+                .filter(|&&count| count == 0)
+                .count() as u64)
+                != self.science_accounting.coalesced_follower_range_count
             || completed_science_request_count
                 != Some(self.science_accounting.committed_science_request_count)
             || self
@@ -3354,6 +3371,7 @@ impl VerifiedSubsetWriteSelection {
                 < self
                     .science_accounting
                     .committed_science_response_body_bytes
+                    .saturating_add(self.science_accounting.coalesced_gap_response_body_bytes)
             || self.science_accounting.reserved_science_response_body_bytes
                 < self.science_accounting.observed_science_response_body_bytes
             // Owner decision 2026-10-17 (option B): an indeterminate charge is

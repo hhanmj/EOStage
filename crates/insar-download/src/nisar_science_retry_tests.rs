@@ -1081,12 +1081,412 @@ fn coalesced_science_execution_fetches_500_plus_chunks_across_26_clusters_and_ex
     done.store(true, Ordering::SeqCst);
     handle.join().unwrap();
 
+    let actual_requests = request_count.load(Ordering::SeqCst) as u64;
     assert_eq!(result.completed_range_request_counts().len(), ranges.len());
-    assert!(request_count.load(Ordering::SeqCst) <= ranges.len());
+    assert_eq!(
+        result.completed_range_request_counts().iter().sum::<u64>(),
+        actual_requests,
+        "1 actual HTTP request must count as 1 request without fabricating per-slice requests"
+    );
+    assert_eq!(
+        result.accounting().committed_science_request_count(),
+        actual_requests
+    );
+    assert_eq!(result.accounting().science_request_count(), actual_requests);
+    assert!(
+        actual_requests < ranges.len() as u64,
+        "expected coalesced requests ({actual_requests}) < total planned ranges ({})",
+        ranges.len()
+    );
+    assert!(
+        result.accounting().coalesced_follower_range_count() > 0,
+        "expected coalesced follower ranges"
+    );
+    let expected_committed_bytes: u64 = ranges.iter().map(|r| r.len().unwrap()).sum();
+    assert_eq!(
+        result.accounting().committed_science_response_body_bytes(),
+        expected_committed_bytes
+    );
+    assert_eq!(
+        result.accounting().observed_science_response_body_bytes(),
+        expected_committed_bytes + result.accounting().coalesced_gap_response_body_bytes()
+    );
+    assert_eq!(
+        result.accounting().reserved_science_response_body_bytes(),
+        result.accounting().observed_science_response_body_bytes()
+    );
     let part = fs::read(case.bootstrap.science_workspace_v2().part_path()).unwrap();
     for range in &ranges {
         let s = range.start() as usize;
         let e = range.end_exclusive() as usize;
         assert_eq!(&part[s..e], &source[s..e], "corrupted bytes in [{s}, {e})");
     }
+}
+
+#[test]
+fn coalesced_science_cluster_persists_durable_reservation_before_send_and_records_gap_bytes() {
+    let case = retry_case("coalesced-science-durable-reservation");
+    let source = fs::read(&case.source_path).unwrap();
+    let physical = case.physical().clone();
+    let ranges = case.ranges.clone();
+    let budget = physical.budget_projection();
+    let total_planned_bytes: u64 = ranges.iter().map(|r| r.len().unwrap()).sum();
+    let initial_extra_gap_slack = budget
+        .max_response_body_bytes()
+        .saturating_sub(budget.committed_planning_response_body_bytes())
+        .saturating_sub(total_planned_bytes);
+    let remaining_req_slots = budget.remaining_science_request_count().min(
+        budget
+            .max_request_count()
+            .saturating_sub(budget.committed_planning_request_count()),
+    );
+    let empty_handled = std::collections::BTreeSet::new();
+    let first_cluster = crate::nisar_science_transfer_v2::select_science_coalesced_cluster_v2(
+        &ranges,
+        &empty_handled,
+        0,
+        crate::nisar_science_transfer_v2::NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+        crate::nisar_science_transfer_v2::NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+        remaining_req_slots,
+        initial_extra_gap_slack,
+    )
+    .expect("fixture ranges must form at least one coalesced cluster");
+    let expected_cluster_start = first_cluster[0].1.start();
+    let expected_cluster_end = first_cluster.last().unwrap().1.end_exclusive();
+    let expected_cluster_len = expected_cluster_end - expected_cluster_start;
+    let planned_sum: u64 = first_cluster.iter().map(|(_, r)| r.len().unwrap()).sum();
+    let expected_gap_bytes = expected_cluster_len - planned_sum;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url_root = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let worker_done = Arc::clone(&done);
+    let source_bytes = source.clone();
+    let source_len = source_bytes.len();
+    let etag = physical.source_validator().value.clone();
+    let workspace_for_server = case.bootstrap.science_workspace_v2().clone();
+    let saw_durable_reservation_before_reply = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_durable_reservation_before_reply);
+    let handle = thread::spawn(move || {
+        let mut req_idx = 0_usize;
+        while !worker_done.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_science_request(&mut stream);
+                    if req_idx == 0 {
+                        let cp: Value = serde_json::from_str(
+                            &workspace_for_server
+                                .load_science_checkpoint_v2()
+                                .unwrap()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        let pending = cp["pending_attempt"].as_object();
+                        if let Some(p) = pending {
+                            let ok = p["state"].as_str() == Some("Reserved")
+                                && p["start"].as_u64() == Some(expected_cluster_start)
+                                && p["end_exclusive"].as_u64() == Some(expected_cluster_end)
+                                && p["reserved_response_body_bytes"].as_u64()
+                                    == Some(expected_cluster_len)
+                                && p["coalesced_cluster_indices"]
+                                    .as_array()
+                                    .is_some_and(|arr| arr.len() == first_cluster.len())
+                                && cp["reserved_science_response_body_bytes"].as_u64()
+                                    == Some(expected_cluster_len)
+                                && cp["reserved_science_request_count"].as_u64().unwrap_or(0) >= 1;
+                            saw_flag.store(ok, Ordering::SeqCst);
+                        }
+                    }
+                    req_idx += 1;
+                    let range_hdr = science_request_header(&req, "Range").unwrap();
+                    let span = range_hdr.strip_prefix("bytes=").unwrap();
+                    let (s_str, e_str) = span.split_once('-').unwrap();
+                    let start: usize = s_str.parse().unwrap();
+                    let end_incl: usize = e_str.parse().unwrap();
+                    let end_excl = end_incl + 1;
+                    let slice = &source_bytes[start..end_excl];
+                    let body = science_response(
+                        "206 Partial Content",
+                        &[
+                            ("ETag", etag.clone()),
+                            ("Content-Length", slice.len().to_string()),
+                            (
+                                "Content-Range",
+                                format!("bytes {start}-{end_incl}/{source_len}"),
+                            ),
+                        ],
+                        slice,
+                    );
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    });
+
+    let server_asset = science_asset(
+        &url_root,
+        &physical,
+        Some(&physical.source_validator().value),
+        None,
+        None,
+    );
+    let authority = StaticScienceAuthorityFixture {
+        plan: physical.clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            server_asset.effective_url(),
+            &case.work,
+            &case.completed,
+            &physical,
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), server_asset)
+        .unwrap()
+        .with_science_coalesce_max_span_bytes(
+            crate::nisar_science_transfer_v2::NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+        )
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let result = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .expect("coalesced execution must succeed");
+    done.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    assert!(
+        saw_durable_reservation_before_reply.load(Ordering::SeqCst),
+        "cluster reservation must be durably persisted before HTTP send"
+    );
+    assert!(
+        result.accounting().coalesced_gap_response_body_bytes() >= expected_gap_bytes,
+        "bridged gap bytes must be preserved in accounting"
+    );
+}
+
+#[test]
+fn coalesced_science_cluster_retries_after_transient_failure_and_records_failed_attempt() {
+    let case = retry_case("coalesced-science-retry-503");
+    let source = fs::read(&case.source_path).unwrap();
+    let physical = case.physical().clone();
+    let ranges = case.ranges.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url_root = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_done = Arc::clone(&done);
+    let req_counter = Arc::clone(&request_count);
+    let source_bytes = source.clone();
+    let source_len = source_bytes.len();
+    let etag = physical.source_validator().value.clone();
+    let handle = thread::spawn(move || {
+        while !worker_done.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_science_request(&mut stream);
+                    let n = req_counter.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = stream.write_all(&status_only("503 Service Unavailable"));
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    let range_hdr = science_request_header(&req, "Range").unwrap();
+                    let span = range_hdr.strip_prefix("bytes=").unwrap();
+                    let (s_str, e_str) = span.split_once('-').unwrap();
+                    let start: usize = s_str.parse().unwrap();
+                    let end_incl: usize = e_str.parse().unwrap();
+                    let end_excl = end_incl + 1;
+                    let slice = &source_bytes[start..end_excl];
+                    let body = science_response(
+                        "206 Partial Content",
+                        &[
+                            ("ETag", etag.clone()),
+                            ("Content-Length", slice.len().to_string()),
+                            (
+                                "Content-Range",
+                                format!("bytes {start}-{end_incl}/{source_len}"),
+                            ),
+                        ],
+                        slice,
+                    );
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    });
+
+    let server_asset = science_asset(
+        &url_root,
+        &physical,
+        Some(&physical.source_validator().value),
+        None,
+        None,
+    );
+    let authority = StaticScienceAuthorityFixture {
+        plan: physical.clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            server_asset.effective_url(),
+            &case.work,
+            &case.completed,
+            &physical,
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let two_chunk_span_cap = ranges[1].end_exclusive() - ranges[0].start();
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), server_asset)
+        .unwrap()
+        .with_science_coalesce_max_span_bytes(two_chunk_span_cap)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let result = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .expect("coalesced cluster must succeed on retry after 503");
+    done.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    let total_http = request_count.load(Ordering::SeqCst) as u64;
+    assert_eq!(result.accounting().failed_science_request_count(), 1);
+    assert_eq!(result.accounting().science_request_count(), total_http);
+    assert_eq!(
+        result.accounting().committed_science_request_count(),
+        total_http - 1
+    );
+    assert_eq!(
+        result.completed_range_request_counts().iter().sum::<u64>(),
+        result.accounting().committed_science_request_count()
+    );
+    let part = fs::read(case.bootstrap.science_workspace_v2().part_path()).unwrap();
+    for range in &ranges {
+        let s = range.start() as usize;
+        let e = range.end_exclusive() as usize;
+        assert_eq!(&part[s..e], &source[s..e]);
+    }
+}
+
+#[test]
+fn coalesced_science_cluster_aborts_on_validator_mismatch_without_falling_through() {
+    let case = retry_case("coalesced-science-validator-mismatch");
+    let source = fs::read(&case.source_path).unwrap();
+    let physical = case.physical().clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url_root = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_done = Arc::clone(&done);
+    let req_counter = Arc::clone(&request_count);
+    let source_bytes = source;
+    let source_len = source_bytes.len();
+    let handle = thread::spawn(move || {
+        while !worker_done.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_science_request(&mut stream);
+                    req_counter.fetch_add(1, Ordering::SeqCst);
+                    let range_hdr = science_request_header(&req, "Range").unwrap();
+                    let span = range_hdr.strip_prefix("bytes=").unwrap();
+                    let (s_str, e_str) = span.split_once('-').unwrap();
+                    let start: usize = s_str.parse().unwrap();
+                    let end_incl: usize = e_str.parse().unwrap();
+                    let end_excl = end_incl + 1;
+                    let slice = &source_bytes[start..end_excl];
+                    let body = science_response(
+                        "206 Partial Content",
+                        &[
+                            ("ETag", "\"mutated-cluster-etag\"".to_owned()),
+                            ("Content-Length", slice.len().to_string()),
+                            (
+                                "Content-Range",
+                                format!("bytes {start}-{end_incl}/{source_len}"),
+                            ),
+                        ],
+                        slice,
+                    );
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    });
+
+    let server_asset = science_asset(
+        &url_root,
+        &physical,
+        Some(&physical.source_validator().value),
+        None,
+        None,
+    );
+    let authority = StaticScienceAuthorityFixture {
+        plan: physical.clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            server_asset.effective_url(),
+            &case.work,
+            &case.completed,
+            &physical,
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), server_asset)
+        .unwrap()
+        .with_science_coalesce_max_span_bytes(
+            crate::nisar_science_transfer_v2::NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+        )
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let err = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    done.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    assert_eq!(err, Error::StrongValidatorChanged);
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        1,
+        "validator mismatch on cluster must abort immediately instead of falling through"
+    );
+    let cp = case.checkpoint();
+    assert_eq!(counter(&cp, "failed_science_request_count"), 1);
+    assert_eq!(counter(&cp, "issued_science_request_count"), 1);
 }

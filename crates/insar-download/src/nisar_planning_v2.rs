@@ -3633,14 +3633,12 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         &self,
         retry: u32,
         http_status: Option<u16>,
-        operation_wait_deadline: std::time::Instant,
+        remaining_wait_budget: std::time::Duration,
         control: &WorkerControl,
     ) -> PlanningRetryWaitOutcome {
         if control.is_cancelled() || control.is_paused() {
             return PlanningRetryWaitOutcome::Stopped;
         }
-        let now = std::time::Instant::now();
-        let remaining_wait_budget = operation_wait_deadline.saturating_duration_since(now);
         if http_status == Some(429) {
             if let Some(url) = self.effective_url_for_rate_limit() {
                 if let Some(remaining) =
@@ -3788,7 +3786,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         // 20 s; an HTTP 429 at least 30 s). Each failed attempt is charged to
         // the planning budget and recorded as a failure observation.
         let mut attempt = 0_u32;
-        let preflight_wait_deadline = wait_budget.next_range_deadline();
+        let mut range_wait_remaining = wait_budget.next_range_allowance();
         let (reservation, (body, etag, request_count)) = loop {
             attempt += 1;
             let reservation = ledger.reserve(BootstrapCategory::Preflight, 0, 1, 1)?;
@@ -3801,17 +3799,18 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                     .as_ref()
                     .ok_or(NisarSubsetPlanningErrorV2::BootstrapFailed)?;
                 let mut rate_limit_waited = std::time::Duration::ZERO;
+                let attempt_wait_budget = wait_budget.remaining_for_range(range_wait_remaining);
                 let outcome = self
                     .http
-                    .send_resolved_preflight_range_once_trusted_redirect_with_deadline_tracked(
+                    .send_resolved_preflight_range_once_trusted_redirect_with_wait_budget_tracked(
                         asset,
                         0,
                         1,
                         &|| control.is_cancelled() || control.is_paused(),
-                        preflight_wait_deadline,
+                        attempt_wait_budget,
                         &mut rate_limit_waited,
                     );
-                wait_budget.charge_wait(rate_limit_waited);
+                wait_budget.charge_range_wait(&mut range_wait_remaining, rate_limit_waited);
                 outcome
             };
             match parse_exact_range_response(
@@ -3834,14 +3833,17 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                     if attempt < crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
                         && metadata_prefix_failure_is_retryable_v2(&failure)
                     {
+                        let retry_wait_budget =
+                            wait_budget.remaining_for_range(range_wait_remaining);
                         let wait_started = std::time::Instant::now();
                         let wait_outcome = self.wait_before_planning_retry_with_budget(
                             attempt,
                             failure.observation.http_status,
-                            preflight_wait_deadline,
+                            retry_wait_budget,
                             control,
                         );
-                        wait_budget.charge_wait(wait_started.elapsed());
+                        wait_budget
+                            .charge_range_wait(&mut range_wait_remaining, wait_started.elapsed());
                         match wait_outcome {
                             PlanningRetryWaitOutcome::Proceed => {}
                             PlanningRetryWaitOutcome::Stopped => {
@@ -3875,7 +3877,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         stage: &str,
         (start, end_exclusive): (u64, u64),
         source_validator: &NisarSubsetSourceValidatorV1,
-        range_wait_deadline: std::time::Instant,
+        range_wait_remaining: &mut std::time::Duration,
         wait_budget: &mut PlanningWaitBudget,
         control: &WorkerControl,
         transfer_progress: &mut dyn FnMut(u64),
@@ -3884,18 +3886,19 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             .resolved_asset_v2()
             .map_err(NisarSubsetRangeFetchFailureV2::Planning)?;
         let mut rate_limit_waited = std::time::Duration::ZERO;
+        let attempt_wait_budget = wait_budget.remaining_for_range(*range_wait_remaining);
         let outcome = self
             .http
-            .send_resolved_exact_range_once_trusted_redirect_with_deadline_tracked(
+            .send_resolved_exact_range_once_trusted_redirect_with_wait_budget_tracked(
                 &asset,
                 start,
                 end_exclusive,
                 &source_validator.value,
                 &|| control.is_cancelled() || control.is_paused(),
-                range_wait_deadline,
+                attempt_wait_budget,
                 &mut rate_limit_waited,
             );
-        wait_budget.charge_wait(rate_limit_waited);
+        wait_budget.charge_range_wait(range_wait_remaining, rate_limit_waited);
         let (body, _, request_count) = match parse_exact_range_response(
             outcome,
             start,
@@ -3931,7 +3934,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             .checked_sub(start)
             .ok_or(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid)?;
         let reservation = ledger.reserve(category, start, end_exclusive, expected)?;
-        let range_wait_deadline = wait_budget.next_range_deadline();
+        let mut range_wait_remaining = wait_budget.next_range_allowance();
         let mut attempt = 0_u32;
         let (body, request_count) = loop {
             attempt += 1;
@@ -3946,7 +3949,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 category.evidence_stage(),
                 (start, end_exclusive),
                 source_validator,
-                range_wait_deadline,
+                &mut range_wait_remaining,
                 wait_budget,
                 control,
                 transfer_progress,
@@ -3960,14 +3963,17 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                         crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
                     };
                     if attempt < max_attempts && metadata_prefix_failure_is_retryable_v2(&failure) {
+                        let retry_wait_budget =
+                            wait_budget.remaining_for_range(range_wait_remaining);
                         let wait_started = std::time::Instant::now();
                         let wait_outcome = self.wait_before_planning_retry_with_budget(
                             attempt,
                             failure.observation.http_status,
-                            range_wait_deadline,
+                            retry_wait_budget,
                             control,
                         );
-                        wait_budget.charge_wait(wait_started.elapsed());
+                        wait_budget
+                            .charge_range_wait(&mut range_wait_remaining, wait_started.elapsed());
                         match wait_outcome {
                             PlanningRetryWaitOutcome::Proceed => {}
                             PlanningRetryWaitOutcome::Stopped => {
@@ -4175,7 +4181,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
             if consumed_attempts >= NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
                 return Err(NisarSubsetPlanningErrorV2::BootstrapTransport);
             }
-            let range_wait_deadline = wait_budget.next_range_deadline();
+            let mut range_wait_remaining = wait_budget.next_range_allowance();
             for attempt in (consumed_attempts + 1)..=NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
                 // A single logical attempt may follow the bounded redirect chain.
                 // Reserve its worst-case request count and full accepted body before
@@ -4189,7 +4195,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                     BootstrapCategory::MetadataPrefix.evidence_stage(),
                     (start, end_exclusive),
                     &source_validator,
-                    range_wait_deadline,
+                    &mut range_wait_remaining,
                     &mut wait_budget,
                     control,
                     transfer_progress,
@@ -4205,14 +4211,19 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                         prefix_session.record_failed_attempt(&failure.observation, retryable)?;
                         let wait_outcome =
                             if retryable && attempt < NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
+                                let retry_wait_budget =
+                                    wait_budget.remaining_for_range(range_wait_remaining);
                                 let wait_started = std::time::Instant::now();
                                 let outcome = self.wait_before_planning_retry_with_budget(
                                     u32::from(attempt),
                                     failure.observation.http_status,
-                                    range_wait_deadline,
+                                    retry_wait_budget,
                                     control,
                                 );
-                                wait_budget.charge_wait(wait_started.elapsed());
+                                wait_budget.charge_range_wait(
+                                    &mut range_wait_remaining,
+                                    wait_started.elapsed(),
+                                );
                                 Some(outcome)
                             } else {
                                 None
@@ -4262,6 +4273,8 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
         drop(target);
         if science_root == NisarScienceRoot::Ssar {
             let mut discovery_response_bytes = 0_u64;
+            let mut remaining_midfile_readahead_extra =
+                NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2;
             let mut converged = false;
             for _pass in 0..NISAR_SSAR_METADATA_DISCOVERY_MAX_PASSES_V2 {
                 ensure_active(control)?;
@@ -4298,8 +4311,17 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                         midfile_readahead_bytes,
                         max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
                         max_total_bytes: pass_budget,
+                        max_midfile_readahead_extra_bytes: remaining_midfile_readahead_extra,
                     },
                 )?;
+                let pass_midfile_extra = midfile_readahead_extra_bytes_for_pass_v2(
+                    &fetch_ranges,
+                    &discovery.missing,
+                    source_validator.content_length,
+                    eof_readahead_window_bytes,
+                );
+                remaining_midfile_readahead_extra =
+                    remaining_midfile_readahead_extra.saturating_sub(pass_midfile_extra);
                 let pass_bytes = fetch_ranges.iter().try_fold(0_u64, |total, (start, end)| {
                     total
                         .checked_add(end - start)
@@ -4461,12 +4483,12 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
     ) -> Result<NisarSubsetBootstrapRevalidationV2, NisarSubsetPlanningErrorV2> {
         let validator = self.source_validator()?;
         let mut wait_budget = self.new_planning_wait_budget();
-        let range_wait_deadline = wait_budget.next_range_deadline();
+        let mut range_wait_remaining = wait_budget.next_range_allowance();
         let (body, request_count) = match self.fetch_exact_range(
             "planning_revalidation",
             (0, 1),
             &validator,
-            range_wait_deadline,
+            &mut range_wait_remaining,
             &mut wait_budget,
             control,
             &mut |_| {},
@@ -4957,22 +4979,42 @@ impl NisarPrefixMaterializationSessionV2 {
             .load_planning_prefix_checkpoint_v2()
             .map_err(map_workspace_load_error)?;
         let (part, checkpoint) = if let Some(canonical) = stored {
-            let checkpoint =
+            let mut checkpoint =
                 parse_prefix_materialization_checkpoint(&canonical, allow_deferred_test_fixture)?;
             if checkpoint.source_size != source_size
                 || checkpoint.source_validator_sha256 != source_validator_sha256
             {
                 return Err(NisarSubsetPlanningErrorV2::SourceValidatorChanged);
             }
-            if checkpoint.source_identity_sha256 != source_identity_sha256
-                || checkpoint.planned_ranges != planned_ranges
-            {
+            if checkpoint.source_identity_sha256 != source_identity_sha256 {
+                return Err(NisarSubsetPlanningErrorV2::RecoveryInvalid);
+            }
+            let partitions_compatible = checkpoint.planned_ranges == planned_ranges
+                || compatible_contiguous_prefix_partitions(
+                    &checkpoint.planned_ranges,
+                    &planned_ranges,
+                    source_size,
+                );
+            if !partitions_compatible {
                 return Err(NisarSubsetPlanningErrorV2::RecoveryInvalid);
             }
             let mut part = workspace
                 .reopen_planning_prefix_part_v2(source_size)
                 .map_err(map_workspace_load_error)?;
             verify_prefix_completed_ranges(&checkpoint, &mut part)?;
+            if checkpoint.planned_ranges != planned_ranges {
+                let target_chunk_bytes = planned_ranges
+                    .iter()
+                    .map(NisarSubsetBootstrapRangeV2::len)
+                    .max()
+                    .filter(|chunk| *chunk > 0)
+                    .ok_or(NisarSubsetPlanningErrorV2::RecoveryInvalid)?;
+                repartition_unstarted_prefix_tail(&mut checkpoint, target_chunk_bytes)?;
+                checkpoint.checkpoint_sha256 = checkpoint.recompute_sha256()?;
+                workspace
+                    .persist_planning_prefix_checkpoint_v2(&checkpoint.canonical_json()?)
+                    .map_err(map_workspace_load_error)?;
+            }
             (part, checkpoint)
         } else {
             if !allow_initialize {
@@ -5295,6 +5337,94 @@ impl NisarPrefixMaterializationSessionV2 {
     fn into_file(self) -> File {
         self.part
     }
+}
+
+fn compatible_contiguous_prefix_partitions(
+    stored: &[NisarSubsetBootstrapRangeV2],
+    requested: &[NisarSubsetBootstrapRangeV2],
+    source_size: u64,
+) -> bool {
+    let is_contiguous = |ranges: &[NisarSubsetBootstrapRangeV2]| -> Option<u64> {
+        let first = ranges.first()?;
+        let last = ranges.last()?;
+        if first.start != 0 || last.end_exclusive > source_size {
+            return None;
+        }
+        if ranges
+            .iter()
+            .any(|range| range.start >= range.end_exclusive)
+            || ranges
+                .windows(2)
+                .any(|pair| pair[0].end_exclusive != pair[1].start)
+        {
+            return None;
+        }
+        Some(last.end_exclusive)
+    };
+    matches!(
+        (is_contiguous(stored), is_contiguous(requested)),
+        (Some(stored_end), Some(requested_end)) if stored_end == requested_end
+    )
+}
+
+fn repartition_unstarted_prefix_tail(
+    checkpoint: &mut NisarPrefixMaterializationCheckpointV2,
+    target_chunk_bytes: u64,
+) -> Result<(), NisarSubsetPlanningErrorV2> {
+    if target_chunk_bytes == 0 || checkpoint.planned_ranges.is_empty() {
+        return Err(NisarSubsetPlanningErrorV2::RecoveryInvalid);
+    }
+    let prefix_end = checkpoint
+        .planned_ranges
+        .last()
+        .map(|range| range.end_exclusive)
+        .ok_or(NisarSubsetPlanningErrorV2::RecoveryInvalid)?;
+    let mut preserved = checkpoint
+        .completed_ranges
+        .iter()
+        .map(|range| (range.start, range.end_exclusive))
+        .chain(
+            checkpoint
+                .attempt_states
+                .iter()
+                .map(|state| (state.start, state.end_exclusive)),
+        )
+        .collect::<Vec<_>>();
+    preserved.sort_unstable();
+    for pair in preserved.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(NisarSubsetPlanningErrorV2::RecoveryInvalid);
+        }
+    }
+    let mut rebuilt = Vec::<NisarSubsetBootstrapRangeV2>::new();
+    let mut cursor = 0_u64;
+    let push_gap = |from: u64,
+                    to: u64,
+                    out: &mut Vec<NisarSubsetBootstrapRangeV2>|
+     -> Result<(), NisarSubsetPlanningErrorV2> {
+        let mut offset = from;
+        while offset < to {
+            let end = offset.saturating_add(target_chunk_bytes).min(to);
+            out.push(NisarSubsetBootstrapRangeV2::new(offset, end)?);
+            offset = end;
+        }
+        Ok(())
+    };
+    for (start, end_exclusive) in preserved {
+        if start < cursor || end_exclusive > prefix_end {
+            return Err(NisarSubsetPlanningErrorV2::RecoveryInvalid);
+        }
+        if start > cursor {
+            push_gap(cursor, start, &mut rebuilt)?;
+        }
+        rebuilt.push(NisarSubsetBootstrapRangeV2::new(start, end_exclusive)?);
+        cursor = end_exclusive;
+    }
+    if cursor < prefix_end {
+        push_gap(cursor, prefix_end, &mut rebuilt)?;
+    }
+    checkpoint.planned_ranges = rebuilt;
+    Ok(())
 }
 
 fn validate_prefix_materialization_plan(
@@ -5685,12 +5815,20 @@ impl PlanningWaitBudget {
         }
     }
 
-    fn next_range_deadline(&self) -> std::time::Instant {
-        let allowance = self.per_range_limit.min(self.cumulative_remaining);
-        std::time::Instant::now() + allowance
+    fn next_range_allowance(&self) -> std::time::Duration {
+        self.per_range_limit.min(self.cumulative_remaining)
     }
 
-    fn charge_wait(&mut self, waited: std::time::Duration) {
+    fn remaining_for_range(&self, range_remaining: std::time::Duration) -> std::time::Duration {
+        range_remaining.min(self.cumulative_remaining)
+    }
+
+    fn charge_range_wait(
+        &mut self,
+        range_remaining: &mut std::time::Duration,
+        waited: std::time::Duration,
+    ) {
+        *range_remaining = range_remaining.saturating_sub(waited);
         self.cumulative_remaining = self.cumulative_remaining.saturating_sub(waited);
     }
 }
@@ -6747,6 +6885,35 @@ struct SsarDiscoveryExpandPolicyV2 {
     midfile_readahead_bytes: u64,
     max_span_bytes: u64,
     max_total_bytes: u64,
+    max_midfile_readahead_extra_bytes: u64,
+}
+
+fn midfile_readahead_extra_bytes_for_pass_v2(
+    fetch_ranges: &[(u64, u64)],
+    missing: &[(u64, u64)],
+    source_size: u64,
+    eof_readahead_window_bytes: u64,
+) -> u64 {
+    let mut total_extra = 0_u64;
+    for &(start, end) in fetch_ranges {
+        if eof_readahead_window_bytes > 0
+            && source_size.saturating_sub(start) <= eof_readahead_window_bytes
+        {
+            continue;
+        }
+        let span = end.saturating_sub(start);
+        let mut covered_missing = 0_u64;
+        for &(m_start, m_end) in missing {
+            let overlap_start = start.max(m_start);
+            let overlap_end = end.min(m_end);
+            if overlap_end > overlap_start {
+                covered_missing =
+                    covered_missing.saturating_add(overlap_end.saturating_sub(overlap_start));
+            }
+        }
+        total_extra = total_extra.saturating_add(span.saturating_sub(covered_missing));
+    }
+    total_extra
 }
 
 fn expand_ssar_metadata_discovery_ranges_v2(
@@ -6770,6 +6937,7 @@ fn expand_ssar_metadata_discovery_ranges_v2(
     }
     let max_span_bytes = policy.max_span_bytes.max(1);
     let mut remaining_extra_budget = policy.max_total_bytes.saturating_sub(raw_missing_bytes);
+    let mut remaining_midfile_extra = policy.max_midfile_readahead_extra_bytes;
     let mut expanded = Vec::<(u64, u64)>::new();
 
     for (index, &(raw_start, raw_end)) in missing.iter().enumerate() {
@@ -6790,7 +6958,7 @@ fn expand_ssar_metadata_discovery_ranges_v2(
         }
         let is_eof_tail = policy.eof_readahead_window_bytes > 0
             && source_size.saturating_sub(start) <= policy.eof_readahead_window_bytes;
-        if !is_eof_tail && policy.midfile_readahead_bytes == 0 {
+        if !is_eof_tail && (policy.midfile_readahead_bytes == 0 || remaining_midfile_extra == 0) {
             expanded.push((start, raw_end));
             continue;
         }
@@ -6821,36 +6989,47 @@ fn expand_ssar_metadata_discovery_ranges_v2(
         let desired_limit = corridor_end.min(start.saturating_add(target_span));
         let span_limit = start.saturating_add(max_span_bytes).min(desired_limit);
         let mut cursor = raw_end;
+        let mut extra_budget = if is_eof_tail {
+            remaining_extra_budget
+        } else {
+            remaining_extra_budget.min(remaining_midfile_extra)
+        };
+        let initial_extra_budget = extra_budget;
         if cursor < span_limit {
             let mut covered_tail = false;
             for &(next_start, next_end) in &missing[index + 1..] {
                 if next_start > span_limit {
-                    let take = (span_limit - cursor).min(remaining_extra_budget);
+                    let take = (span_limit - cursor).min(extra_budget);
                     cursor = cursor.saturating_add(take);
-                    remaining_extra_budget = remaining_extra_budget.saturating_sub(take);
+                    extra_budget = extra_budget.saturating_sub(take);
                     covered_tail = true;
                     break;
                 }
                 let gap = next_start.saturating_sub(cursor);
-                if gap <= remaining_extra_budget {
-                    remaining_extra_budget = remaining_extra_budget.saturating_sub(gap);
+                if gap <= extra_budget {
+                    extra_budget = extra_budget.saturating_sub(gap);
                     cursor = next_end.min(span_limit);
                     if cursor == span_limit {
                         covered_tail = true;
                         break;
                     }
                 } else {
-                    cursor = cursor.saturating_add(remaining_extra_budget);
-                    remaining_extra_budget = 0;
+                    cursor = cursor.saturating_add(extra_budget);
+                    extra_budget = 0;
                     covered_tail = true;
                     break;
                 }
             }
             if !covered_tail && cursor < span_limit {
-                let take = (span_limit - cursor).min(remaining_extra_budget);
+                let take = (span_limit - cursor).min(extra_budget);
                 cursor = cursor.saturating_add(take);
-                remaining_extra_budget = remaining_extra_budget.saturating_sub(take);
+                extra_budget = extra_budget.saturating_sub(take);
             }
+        }
+        let spent_extra = initial_extra_budget.saturating_sub(extra_budget);
+        remaining_extra_budget = remaining_extra_budget.saturating_sub(spent_extra);
+        if !is_eof_tail {
+            remaining_midfile_extra = remaining_midfile_extra.saturating_sub(spent_extra);
         }
         expanded.push((start, cursor));
     }

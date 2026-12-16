@@ -10,7 +10,15 @@ import {
   extractNisarSubsetDownloadUrl,
   NisarMultiLevelSubsetModal,
 } from "./NisarMultiLevelSubsetModal";
-import { lookupSubsetSizeEstimate, NISAR_SUBSET_METADATA_OVERHEAD_BYTES } from "../../lib/subsetSizeEstimateRegistry.ts";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "../../lib/desktopShellBridge";
+import {
+  computeUnifiedNisarSceneTransferEstimate,
+  lookupSubsetSizeEstimate,
+  NISAR_SUBSET_METADATA_OVERHEAD_BYTES,
+} from "../../lib/subsetSizeEstimateRegistry.ts";
 import { taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
 
@@ -590,4 +598,88 @@ test("Bhoonidhi S-Band RSLC without remote size uses ~35GB S-SAR full default an
     submittedBytes[0] > 450 * 1024 * 1024,
     `Expected realistic S-Band estimate (>450 MiB), got ${submittedBytes[0]}`,
   );
+});
+
+test("Preflight probe on first scene reconciles multi-scene display and per-scene submission identically", async () => {
+  const preflightBytes = 12_000_000;
+  const fullBytes = 2_600_000_000;
+  const scene1 = makeNisarScene(1, {
+    file_size_remote: fullBytes,
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_01.h5",
+        file_name: "NISAR_L1_PR_GSLC_01.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  const scene2 = makeNisarScene(2, {
+    file_size_remote: fullBytes,
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_02.h5",
+        file_name: "NISAR_L1_PR_GSLC_02.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async () => ({
+        ok: true,
+        grid_kind: "geocoded_grid",
+        projection_epsg: 32643,
+        source_dims: [10_000, 10_000],
+        subset_dims: [1_000, 1_000],
+        estimated_subset_bytes: preflightBytes,
+        available_datasets: ["HH"],
+      }),
+    },
+  } as any);
+  try {
+    const submitted: Array<{ sceneId: string; estimatedBytes: number }> = [];
+    let closed = 0;
+    const view = render(
+      <NisarMultiLevelSubsetModal
+        productLevel="GSLC"
+        band="L"
+        scenes={[scene1, scene2]}
+        aoiBbox={{ west: 82.0, south: 32.5, east: 82.25, north: 32.7, crs: "EPSG:4326" }}
+        aoiLabel="PreflightReconcile"
+        initialOutputRoot="/data/eostage-test-output"
+        onSubmitBackgroundSubset={async (req) => {
+          submitted.push({ sceneId: req.scene.scene_id, estimatedBytes: req.estimatedSubsetBytes });
+          return { ok: true, queued: true };
+        }}
+        onClose={() => {
+          closed += 1;
+        }}
+        onSubmitted={() => {}}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("nisar-multilevel-preflight-btn"));
+    await waitFor(() => assert.ok(view.getByText(/EPSG:32643/)));
+
+    const totalText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+    await waitFor(() => assert.equal(closed, 1));
+
+    assert.equal(submitted.length, 2);
+    const expectedFirst = computeUnifiedNisarSceneTransferEstimate({
+      scienceBytes: preflightBytes,
+      sceneFullBytes: fullBytes,
+    }).totalTransferBytes;
+    assert.equal(submitted[0].estimatedBytes, expectedFirst);
+    const sumSubmitted = submitted[0].estimatedBytes + submitted[1].estimatedBytes;
+    assert.equal(totalText, `~${formatBytes(sumSubmitted)}`);
+    assert.equal(lookupSubsetSizeEstimate(undefined, [scene1.scene_id]), expectedFirst);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
 });
