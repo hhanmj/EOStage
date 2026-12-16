@@ -587,3 +587,129 @@ fn writer_v2_streaming_peak_memory_probe() {
         assert!(largest_tile <= budget.max(256 * 256 * 8));
     }
 }
+
+#[test]
+fn writer_v2_preserves_uint16_mask_values_above_255_through_full_write_and_validation() {
+    let anchor = ScienceCheckpointAnchorFixture::default();
+    let cells = EDGE_CHUNK_LAYOUT.rows * EDGE_CHUNK_LAYOUT.cols;
+    let expected_mask = (0..cells)
+        .map(|index| {
+            if index == 0 {
+                0x0101_u16
+            } else if index == cells - 1 {
+                u16::MAX
+            } else {
+                256_u16 + ((index * 37) % 60_000) as u16
+            }
+        })
+        .collect::<Vec<_>>();
+    let written_mask = expected_mask.clone();
+    let fixture = science_complete_fixture_with(
+        "writer-v2-uint16-mask",
+        &["HH"],
+        Some(EDGE_CHUNK_LAYOUT),
+        move |file| {
+            let group = file.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            group.unlink("inputDataExceptionMask").unwrap();
+            let mask = group
+                .new_dataset::<u16>()
+                .shape((EDGE_CHUNK_LAYOUT.rows, EDGE_CHUNK_LAYOUT.cols))
+                .chunk(EDGE_CHUNK_LAYOUT.mask_chunk)
+                .create("inputDataExceptionMask")
+                .unwrap();
+            mask.write_raw(&written_mask).unwrap();
+        },
+        &anchor,
+    );
+
+    // Verify u16 tile budgeting accounts for 2 bytes per mask sample (70 bytes fits 6x8 u8=48B
+    // in one tile, whereas u16=96B must split across rows).
+    let mask_row_bytes = EDGE_CHUNK_LAYOUT.mask_chunk.0 * EDGE_CHUNK_LAYOUT.mask_chunk.1;
+    let tight_budget = mask_row_bytes + 16;
+    let u16_tiles = crate::nisar_subset_stream_v2::v2_stream_tiles(
+        [
+            EDGE_CHUNK_LAYOUT.mask_chunk.0 as u64 * 2,
+            EDGE_CHUNK_LAYOUT.mask_chunk.1 as u64,
+        ],
+        [
+            EDGE_CHUNK_LAYOUT.mask_chunk.0 as u64,
+            EDGE_CHUNK_LAYOUT.mask_chunk.1 as u64,
+        ],
+        std::mem::size_of::<u16>(),
+        tight_budget,
+    )
+    .unwrap();
+    assert_eq!(
+        u16_tiles.len(),
+        2,
+        "2-byte uint16 budget must split two mask chunks that would fit in a single 1-byte u8 tile"
+    );
+
+    // Exercise both tiny 1-byte budget and full default budget through the complete V2 write + validation pipeline.
+    for (label, budget) in [("1b", 1_usize), ("default", usize::MAX)] {
+        let _budget = V2StreamBudgetForTest::set(budget);
+        reset_v2_stream_observation_for_test();
+        let output = fixture
+            .case
+            .root
+            .0
+            .join(format!("writer-v2-uint16-mask-out-{label}"));
+        let written = write_fixture(
+            &fixture,
+            &anchor,
+            &output,
+            &WorkerControl::default(),
+            WriterFailpointV2::None,
+        )
+        .expect("full V2 writer + validation pipeline must succeed for uint16 mask");
+        if budget == 1 {
+            let (largest, _) = v2_stream_observation_for_test();
+            assert!(
+                largest
+                    >= (EDGE_CHUNK_LAYOUT.mask_chunk.0 * EDGE_CHUNK_LAYOUT.mask_chunk.1)
+                        * std::mem::size_of::<u16>()
+            );
+        }
+        let artifact = hdf5::File::open(written.artifact_path()).unwrap();
+        let derived_mask = artifact
+            .dataset("/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/inputDataExceptionMask")
+            .unwrap();
+        assert!(
+            derived_mask.dtype().unwrap().is::<u16>(),
+            "derived output mask must keep uint16 dtype"
+        );
+        let actual_mask: Vec<u16> = derived_mask.read_raw().unwrap();
+        assert_eq!(actual_mask, expected_mask);
+        assert_eq!(actual_mask[0], 0x0101_u16);
+        assert_eq!(*actual_mask.last().unwrap(), u16::MAX);
+    }
+
+    // An output limit sized only for a 1-byte u8 mask must reject the uint16 mask fixture
+    // once capture_v2_window_materials budgets 2 bytes per uint16 mask sample.
+    let u8_sized_limit =
+        (cells as u64) * 9 + ((EDGE_CHUNK_LAYOUT.rows + EDGE_CHUNK_LAYOUT.cols) as u64) * 8;
+    {
+        let _limit = crate::nisar_subset_stream_v2::V2OutputLimitForTest::set(u8_sized_limit);
+        let limit_output = fixture.case.root.0.join("writer-v2-uint16-mask-limit");
+        let error = write_fixture(
+            &fixture,
+            &anchor,
+            &limit_output,
+            &WorkerControl::default(),
+            WriterFailpointV2::None,
+        )
+        .unwrap_err();
+        assert_eq!(error, Error::LogicalCaptureLimitExceeded);
+    }
+
+    let tamper_output = fixture.case.root.0.join("writer-v2-uint16-mask-tamper");
+    let error = write_fixture(
+        &fixture,
+        &anchor,
+        &tamper_output,
+        &WorkerControl::default(),
+        WriterFailpointV2::CorruptLastMaskSampleBeforeValidation,
+    )
+    .unwrap_err();
+    assert_eq!(error, Error::PostWriteScienceValidation);
+}

@@ -4173,7 +4173,7 @@ fn compressed_edge_block(
         Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
             "science/LSAR/RSLC/swaths/frequencyA/HH".to_owned()
         }
-        Hdf5ChunkDatatypeV1::UnsignedU8 => {
+        Hdf5ChunkDatatypeV1::UnsignedU8 | Hdf5ChunkDatatypeV1::UnsignedU16 => {
             "science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask".to_owned()
         }
     };
@@ -6152,6 +6152,7 @@ fn v2_writer_output_bound_admits_june29_and_rejects_huge_windows_with_stable_cod
         line_end_exclusive: rows,
         sample_start: 0,
         sample_end_exclusive: cols,
+        mask_element_bytes: 1,
     };
     // The retained June29 window (14848 x 8192, one polarization) needed about
     // 1044 MiB of science and mask and failed the old 384 MiB capture limit.
@@ -6211,4 +6212,102 @@ fn v2_axis_windows_never_read_the_full_source_axis_and_cancel_between_bounded_sl
         super::v2_axis_max_read_values_for_test(),
         super::V2_AXIS_READ_CHUNK_VALUES
     );
+}
+
+#[test]
+fn uint16_mask_streaming_write_and_validate_preserves_values_and_dtype() {
+    let root = TempDirectory::new("uint16-mask-writer");
+    let source_path = root.0.join("source_u16_mask.h5");
+    let output_path = root.0.join("subset_u16_mask.h5");
+    let mask_values = [
+        0x0101_u16, 0x0202, 0x0303, 0x0404, 0x0505, 0x0606, 0x0707, 0x0808, 0x0909, 0x0a0a, 0x0b0b,
+        0x0c0c, 0x0d0d, 0x0e0e, 0x0f0f, 0x1010,
+    ];
+    {
+        let file = File::create_excl(&source_path).unwrap();
+        let group = file
+            .create_group("/science/SSAR/RSLC/swaths/frequencyA")
+            .unwrap();
+        group
+            .new_dataset::<u16>()
+            .shape((4, 4))
+            .chunk((4, 4))
+            .deflate(4)
+            .create("inputDataExceptionMask")
+            .and_then(|ds| ds.write_raw(&mask_values))
+            .unwrap();
+        file.flush().unwrap();
+    }
+
+    let mask_source_dataset = "/science/SSAR/RSLC/swaths/frequencyA/inputDataExceptionMask";
+    let block = VerifiedHdf5ChunkBlockV1 {
+        dataset_path: mask_source_dataset.to_owned(),
+        component_id: 0,
+        logical_chunk: [0, 0],
+        dataset_shape: [4, 4],
+        chunk_shape: [4, 4],
+        datatype: Hdf5ChunkDatatypeV1::UnsignedU16,
+        datatype_sha256: supported_datatype_sha256(Hdf5ChunkDatatypeV1::UnsignedU16).unwrap(),
+        fill_value_definition: Hdf5FillValueDefinitionV1::Default,
+        fill_value_hex: Some("0000".to_owned()),
+        filter_pipeline: Hdf5ChunkFilterPipelineV1::ShuffleDeflate { level: 4 },
+        part_path: source_path.clone(),
+        allocation: VerifiedHdf5ChunkAllocationV1::Allocated {
+            bytes: Arc::from(vec![0_u8; 0]),
+        },
+    };
+    let material = super::DerivedWindowMaterial {
+        window: insar_core::NisarSubsetLogicalWindowV1 {
+            component_id: 0,
+            frequency: NisarSubsetFrequency::A,
+            polarization: "HH".to_owned(),
+            swath: "SSAR_RSLC".to_owned(),
+            dataset_path: "/science/SSAR/RSLC/swaths/frequencyA/HH".to_owned(),
+            source_shape: [4, 4],
+            chunk_shape: [4, 4],
+            dtype: "CFloat32".to_owned(),
+            line_start: 1,
+            line_end_exclusive: 3,
+            sample_start: 1,
+            sample_end_exclusive: 4,
+            expected_shape: [2, 3],
+            margin_lines: 0,
+            margin_samples: 0,
+            mapping_confidence: insar_core::NisarSubsetMappingConfidence::ReferenceBounded,
+            validity_mask_required: true,
+        },
+        root_path: "/science/SSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA"
+            .to_owned(),
+        science_path:
+            "/science/SSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/HH"
+                .to_owned(),
+        mask_path: Some(
+            "/science/SSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/inputDataExceptionMask"
+                .to_owned(),
+        ),
+        mask_chunk_shape: Some([2, 3]),
+        line_coordinates: vec![0.0, 1.0],
+        sample_coordinates: vec![10.0, 20.0, 30.0],
+    };
+
+    let out_file = File::create_excl(&output_path).unwrap();
+    let out_group = out_file.create_group(&material.root_path).unwrap();
+    let out_mask = out_group
+        .new_dataset::<u16>()
+        .shape((2, 3))
+        .chunk((2, 3))
+        .create("inputDataExceptionMask")
+        .unwrap();
+    let blocks = [block];
+    super::write_mask_window_streaming(&out_mask, &material, &blocks, &|| false)
+        .expect("write_mask_window_streaming must support uint16 mask chunks");
+    out_file.flush().unwrap();
+    let written: Vec<u16> = out_mask.read_raw().unwrap();
+    assert_eq!(
+        written,
+        vec![0x0606, 0x0707, 0x0808, 0x0a0a, 0x0b0b, 0x0c0c]
+    );
+
+    super::validate_mask_window_streaming(&out_mask, &material, &blocks, &|| false)
+        .expect("validate_mask_window_streaming must verify uint16 mask dataset");
 }

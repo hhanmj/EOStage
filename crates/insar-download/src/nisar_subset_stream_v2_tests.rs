@@ -101,6 +101,7 @@ fn extent(component_id: u16, ordinal: usize, rows: u64, cols: u64) -> V2DerivedW
         line_end_exclusive: 10 + rows,
         sample_start: 20,
         sample_end_exclusive: 20 + cols,
+        mask_element_bytes: 1,
     }
 }
 
@@ -124,6 +125,28 @@ fn output_volume_counts_one_mask_and_one_scale_pair_per_shared_window() {
     let mut inverted = extent(0, 0, 3, 5);
     inverted.line_end_exclusive = 0;
     assert_eq!(v2_derived_output_logical_bytes_of([inverted]), None);
+}
+
+#[test]
+fn uint16_mask_extent_budgets_two_bytes_per_sample_and_enforces_bound() {
+    let mut single_u16 = extent(0, 0, 3, 5);
+    single_u16.mask_element_bytes = 2;
+    assert_eq!(
+        v2_derived_output_logical_bytes_of([single_u16]),
+        Some(3 * 5 * (8 + 2) + (3 + 5) * 8)
+    );
+    // Shared HH/HV with uint16 mask: 8 + 8 + 2 = 18 bytes per cell plus scales.
+    assert_eq!(
+        v2_derived_output_logical_bytes_of([single_u16, single_u16]),
+        Some(3 * 5 * (8 + 8 + 2) + (3 + 5) * 8)
+    );
+    // Unknown element size conservatively reserves 2 bytes per sample.
+    let mut unknown = extent(0, 0, 3, 5);
+    unknown.mask_element_bytes = 0;
+    assert_eq!(
+        v2_derived_output_logical_bytes_of([unknown]),
+        v2_derived_output_logical_bytes_of([single_u16])
+    );
 }
 
 #[test]

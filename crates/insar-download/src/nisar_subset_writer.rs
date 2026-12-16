@@ -74,9 +74,10 @@ use crate::nisar_science_transfer_v2::{
 };
 #[cfg(feature = "nisar-subset-production")]
 use crate::nisar_subset_stream_v2::{
-    v2_check_disk_space, v2_check_output_limit, v2_stream_band_budget, v2_stream_copy,
-    v2_stream_tiles, v2_stream_verify, V2OutputAdmissionRefusal, V2StreamElement, V2StreamError,
-    V2StreamTile,
+    v2_check_disk_space, v2_check_output_bytes, v2_check_output_limit,
+    v2_derived_output_logical_bytes_of, v2_plan_window_extents, v2_stream_band_budget,
+    v2_stream_copy, v2_stream_tiles, v2_stream_verify, V2OutputAdmissionRefusal, V2StreamElement,
+    V2StreamError, V2StreamTile,
 };
 #[cfg(feature = "nisar-subset-production")]
 use crate::nisar_writer_admission_v2::{
@@ -3890,6 +3891,7 @@ struct CapturedDerivedWindowMaterialV2 {
     line_axis: Vec<f64>,
     sample_axis: Vec<f64>,
     mask_chunk_shape: [u64; 2],
+    mask_datatype: Hdf5ChunkDatatypeV1,
     science_tiles: Vec<V2StreamTile>,
     mask_tiles: Vec<V2StreamTile>,
 }
@@ -4272,15 +4274,35 @@ impl OfflineNisarSubsetWriter {
         // the scheduler clears when the item is resumed at once (review of
         // D1/D2, downloader enhancement D1b).
         let metadata = metadata?;
-        let required_output_bytes = output_bytes
-            .checked_add(v2_metadata_closure_bytes(&metadata)?)
-            .ok_or(NisarSubsetWriteError::LogicalCaptureLimitExceeded)?;
+        let metadata_bytes = v2_metadata_closure_bytes(&metadata)?;
+        let _ = output_bytes;
         first
             .verify_part_identity()
             .map_err(|_| NisarSubsetWriteError::IncompleteScienceAuthority)?;
         timer.enter(NisarWriterStageV2::WindowCapture);
         let materials =
             capture_v2_window_materials(&selection, &pinned_source_path, descriptors, &cancelled)?;
+        let actual_extents = v2_plan_window_extents(&selection.physical_plan)
+            .into_iter()
+            .map(|mut extent| {
+                if let Some(material) = materials.iter().find(|material| {
+                    material.component_id == extent.component_id
+                        && material.line_start == extent.line_start
+                        && material.line_end_exclusive == extent.line_end_exclusive
+                        && material.sample_start == extent.sample_start
+                        && material.sample_end_exclusive == extent.sample_end_exclusive
+                }) {
+                    extent.mask_element_bytes =
+                        u64::try_from(material.mask_datatype.element_size()).unwrap_or(2);
+                }
+                extent
+            });
+        let actual_output_bytes =
+            v2_check_output_bytes(v2_derived_output_logical_bytes_of(actual_extents))
+                .map_err(map_v2_output_refusal)?;
+        let required_output_bytes = actual_output_bytes
+            .checked_add(metadata_bytes)
+            .ok_or(NisarSubsetWriteError::LogicalCaptureLimitExceeded)?;
         first
             .verify_part_identity()
             .map_err(|_| NisarSubsetWriteError::IncompleteScienceAuthority)?;
@@ -5326,6 +5348,20 @@ fn open_v2_source_mask(
         .map_err(|_| NisarSubsetWriteError::SelectedScienceMissing)
 }
 
+#[cfg(feature = "nisar-subset-production")]
+fn v2_mask_datatype(dataset: &Dataset) -> Result<Hdf5ChunkDatatypeV1, NisarSubsetWriteError> {
+    let dtype = dataset
+        .dtype()
+        .map_err(|_| NisarSubsetWriteError::WriterBinding)?;
+    if dtype.is::<u8>() {
+        Ok(Hdf5ChunkDatatypeV1::UnsignedU8)
+    } else if dtype.is::<u16>() {
+        Ok(Hdf5ChunkDatatypeV1::UnsignedU16)
+    } else {
+        Err(NisarSubsetWriteError::WriterBinding)
+    }
+}
+
 /// A source dataset must hold the whole window that the writer streams.
 #[cfg(feature = "nisar-subset-production")]
 fn v2_dataset_covers_window(dataset: &Dataset, material: &DerivedWindowMaterialV2) -> bool {
@@ -5439,6 +5475,7 @@ fn capture_v2_window_materials(
         if !v2_dataset_covers_window(source_mask, &descriptor) {
             return Err(NisarSubsetWriteError::SelectedScienceMissing);
         }
+        let mask_datatype = v2_mask_datatype(source_mask)?;
         let mask_chunk_shape = derived_v2_mask_chunk_shape(source_mask, descriptor.chunk_shape)?;
         let science_tiles = v2_stream_tiles(
             descriptor.shape,
@@ -5450,7 +5487,7 @@ fn capture_v2_window_materials(
         let mask_tiles = v2_stream_tiles(
             descriptor.shape,
             mask_chunk_shape,
-            std::mem::size_of::<u8>(),
+            mask_datatype.element_size(),
             budget,
         )
         .ok_or(NisarSubsetWriteError::LogicalCaptureLimitExceeded)?;
@@ -5459,6 +5496,7 @@ fn capture_v2_window_materials(
             line_axis,
             sample_axis,
             mask_chunk_shape,
+            mask_datatype,
             science_tiles,
             mask_tiles,
         });
@@ -5715,15 +5753,6 @@ fn write_v2_candidate(
             .map_err(|_| NisarSubsetWriteError::Persistence)?;
         let mask_path = format!("{}/{}", material.root_path, material.mask_name);
         if file.dataset(&mask_path).is_err() {
-            let mask = group
-                .new_dataset::<u8>()
-                .shape((rows, cols))
-                .chunk((
-                    rows.min(usize::try_from(material.mask_chunk_shape[0]).unwrap_or(rows)),
-                    cols.min(usize::try_from(material.mask_chunk_shape[1]).unwrap_or(cols)),
-                ))
-                .create(material.mask_name.as_str())
-                .map_err(|_| NisarSubsetWriteError::Persistence)?;
             if !source_masks.contains_key(&material.descriptor.frequency_label) {
                 source_masks.insert(
                     material.descriptor.frequency_label.clone(),
@@ -5737,14 +5766,49 @@ fn write_v2_candidate(
             let source_mask = source_masks
                 .get(&material.descriptor.frequency_label)
                 .ok_or(NisarSubsetWriteError::WriterBinding)?;
-            v2_stream_copy::<u8>(
-                source_mask,
-                [material.line_start, material.sample_start],
-                &mask,
-                &material.mask_tiles,
-                cancelled,
-            )
-            .map_err(map_v2_stream_write_error)?;
+            let mask_chunk = (
+                rows.min(usize::try_from(material.mask_chunk_shape[0]).unwrap_or(rows)),
+                cols.min(usize::try_from(material.mask_chunk_shape[1]).unwrap_or(cols)),
+            );
+            let mask = match material.mask_datatype {
+                Hdf5ChunkDatatypeV1::UnsignedU8 => {
+                    let mask = group
+                        .new_dataset::<u8>()
+                        .shape((rows, cols))
+                        .chunk(mask_chunk)
+                        .create(material.mask_name.as_str())
+                        .map_err(|_| NisarSubsetWriteError::Persistence)?;
+                    v2_stream_copy::<u8>(
+                        source_mask,
+                        [material.line_start, material.sample_start],
+                        &mask,
+                        &material.mask_tiles,
+                        cancelled,
+                    )
+                    .map_err(map_v2_stream_write_error)?;
+                    mask
+                }
+                Hdf5ChunkDatatypeV1::UnsignedU16 => {
+                    let mask = group
+                        .new_dataset::<u16>()
+                        .shape((rows, cols))
+                        .chunk(mask_chunk)
+                        .create(material.mask_name.as_str())
+                        .map_err(|_| NisarSubsetWriteError::Persistence)?;
+                    v2_stream_copy::<u16>(
+                        source_mask,
+                        [material.line_start, material.sample_start],
+                        &mask,
+                        &material.mask_tiles,
+                        cancelled,
+                    )
+                    .map_err(map_v2_stream_write_error)?;
+                    mask
+                }
+                Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                    return Err(NisarSubsetWriteError::WriterBinding);
+                }
+            };
             dimension_scales::set_label(&mask, 0, "zeroDopplerTime")
                 .and_then(|_| dimension_scales::set_label(&mask, 1, "slantRange"))
                 .and_then(|_| dimension_scales::attach_scale(&file, &mask, &line_path, 0))
@@ -6079,8 +6143,27 @@ fn validate_v2_candidate(
         let mask_dataset = file
             .dataset(&mask_path)
             .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
-        validate_dataset_shape_type::<u8>(&mask_dataset, material.shape, material.mask_chunk_shape)
-            .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+        match material.mask_datatype {
+            Hdf5ChunkDatatypeV1::UnsignedU8 => {
+                validate_dataset_shape_type::<u8>(
+                    &mask_dataset,
+                    material.shape,
+                    material.mask_chunk_shape,
+                )
+                .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+            }
+            Hdf5ChunkDatatypeV1::UnsignedU16 => {
+                validate_dataset_shape_type::<u16>(
+                    &mask_dataset,
+                    material.shape,
+                    material.mask_chunk_shape,
+                )
+                .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+            }
+            Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+            }
+        }
         let mask_graph = dimension_scales::read_graph(&mask_dataset)
             .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
         if mask_graph.labels != ["zeroDopplerTime", "slantRange"]
@@ -6108,14 +6191,27 @@ fn validate_v2_candidate(
         let source_mask = source_masks
             .get(&material.descriptor.frequency_label)
             .ok_or(NisarSubsetWriteError::PostWriteScienceValidation)?;
-        v2_stream_verify::<u8>(
-            source_mask,
-            [material.line_start, material.sample_start],
-            &mask_dataset,
-            &material.mask_tiles,
-            cancelled,
-        )
-        .map_err(map_v2_stream_verify_error)?;
+        match material.mask_datatype {
+            Hdf5ChunkDatatypeV1::UnsignedU8 => v2_stream_verify::<u8>(
+                source_mask,
+                [material.line_start, material.sample_start],
+                &mask_dataset,
+                &material.mask_tiles,
+                cancelled,
+            )
+            .map_err(map_v2_stream_verify_error)?,
+            Hdf5ChunkDatatypeV1::UnsignedU16 => v2_stream_verify::<u16>(
+                source_mask,
+                [material.line_start, material.sample_start],
+                &mask_dataset,
+                &material.mask_tiles,
+                cancelled,
+            )
+            .map_err(map_v2_stream_verify_error)?,
+            Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+            }
+        }
         if read_scalar_exact::<u16>(&group, "componentId")
             .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
             != material.component_id
@@ -7096,7 +7192,7 @@ fn build_window_materials(
         );
         let science_path = format!("{root_path}/{}", window.polarization);
         let (mask_path, mask_chunk_shape) = if window.validity_mask_required {
-            let source_mask_path = source_mask_path(&window.frequency);
+            let source_mask_path = source_mask_path_for_window(&window);
             let mask_chunk_shape = block_map
                 .values()
                 .find(|block| {
@@ -7281,13 +7377,38 @@ fn reconstruct_science_band(
     Ok(result)
 }
 
+enum DecodedMaskValues {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+}
+
+fn mask_datatype_for_band(
+    material: &DerivedWindowMaterial,
+    dataset_path: &str,
+    blocks: &[VerifiedHdf5ChunkBlockV1],
+) -> Result<Hdf5ChunkDatatypeV1, NisarSubsetWriteError> {
+    let layout = blocks
+        .iter()
+        .find(|block| {
+            block.component_id == material.window.component_id && block.dataset_path == dataset_path
+        })
+        .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+    if !matches!(
+        layout.datatype,
+        Hdf5ChunkDatatypeV1::UnsignedU8 | Hdf5ChunkDatatypeV1::UnsignedU16
+    ) {
+        return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+    }
+    Ok(layout.datatype)
+}
+
 fn reconstruct_mask_band(
     material: &DerivedWindowMaterial,
     dataset_path: &str,
     blocks: &[VerifiedHdf5ChunkBlockV1],
     line_start: u64,
     line_end_exclusive: u64,
-) -> Result<Vec<u8>, NisarSubsetWriteError> {
+) -> Result<DecodedMaskValues, NisarSubsetWriteError> {
     let mut window = material.window.clone();
     window.line_start = line_start;
     window.line_end_exclusive = line_end_exclusive;
@@ -7301,7 +7422,6 @@ fn reconstruct_mask_band(
     let length = rows
         .checked_mul(cols)
         .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-    let mut result = vec![0_u8; length];
     let layout = blocks
         .iter()
         .find(|block| {
@@ -7309,39 +7429,89 @@ fn reconstruct_mask_band(
         })
         .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
     let mut written = 0_usize;
-    for block in blocks.iter().filter(|block| {
-        block.component_id == window.component_id
-            && block.dataset_path == dataset_path
-            && block.logical_chunk[0].saturating_mul(block.chunk_shape[0])
-                < window.line_end_exclusive
-            && block.logical_chunk[0]
-                .saturating_add(1)
-                .saturating_mul(block.chunk_shape[0])
-                > window.line_start
-    }) {
-        if block.dataset_shape != layout.dataset_shape
-            || block.chunk_shape != layout.chunk_shape
-            || window.line_end_exclusive > block.dataset_shape[0]
-            || window.sample_end_exclusive > block.dataset_shape[1]
-        {
-            return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+    match layout.datatype {
+        Hdf5ChunkDatatypeV1::UnsignedU8 => {
+            let mut result = vec![0_u8; length];
+            for block in blocks.iter().filter(|block| {
+                block.component_id == window.component_id
+                    && block.dataset_path == dataset_path
+                    && block.logical_chunk[0].saturating_mul(block.chunk_shape[0])
+                        < window.line_end_exclusive
+                    && block.logical_chunk[0]
+                        .saturating_add(1)
+                        .saturating_mul(block.chunk_shape[0])
+                        > window.line_start
+            }) {
+                if block.dataset_shape != layout.dataset_shape
+                    || block.chunk_shape != layout.chunk_shape
+                    || block.datatype != layout.datatype
+                    || window.line_end_exclusive > block.dataset_shape[0]
+                    || window.sample_end_exclusive > block.dataset_shape[1]
+                {
+                    return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+                }
+                let DecodedMaskValues::U8(values) = decode_mask_chunk_values(block)? else {
+                    return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+                };
+                written = written
+                    .checked_add(copy_chunk_overlap(
+                        &window,
+                        block,
+                        &values,
+                        &mut result,
+                        rows,
+                        cols,
+                    )?)
+                    .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            }
+            if written != length {
+                return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+            }
+            Ok(DecodedMaskValues::U8(result))
         }
-        let values = decode_mask_chunk(block)?;
-        written = written
-            .checked_add(copy_chunk_overlap(
-                &window,
-                block,
-                &values,
-                &mut result,
-                rows,
-                cols,
-            )?)
-            .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+        Hdf5ChunkDatatypeV1::UnsignedU16 => {
+            let mut result = vec![0_u16; length];
+            for block in blocks.iter().filter(|block| {
+                block.component_id == window.component_id
+                    && block.dataset_path == dataset_path
+                    && block.logical_chunk[0].saturating_mul(block.chunk_shape[0])
+                        < window.line_end_exclusive
+                    && block.logical_chunk[0]
+                        .saturating_add(1)
+                        .saturating_mul(block.chunk_shape[0])
+                        > window.line_start
+            }) {
+                if block.dataset_shape != layout.dataset_shape
+                    || block.chunk_shape != layout.chunk_shape
+                    || block.datatype != layout.datatype
+                    || window.line_end_exclusive > block.dataset_shape[0]
+                    || window.sample_end_exclusive > block.dataset_shape[1]
+                {
+                    return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+                }
+                let DecodedMaskValues::U16(values) = decode_mask_chunk_values(block)? else {
+                    return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+                };
+                written = written
+                    .checked_add(copy_chunk_overlap(
+                        &window,
+                        block,
+                        &values,
+                        &mut result,
+                        rows,
+                        cols,
+                    )?)
+                    .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            }
+            if written != length {
+                return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+            }
+            Ok(DecodedMaskValues::U16(result))
+        }
+        Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+            Err(NisarSubsetWriteError::BlockEvidenceInvalid)
+        }
     }
-    if written != length {
-        return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
-    }
-    Ok(result)
 }
 
 fn copy_chunk_overlap<T: Copy>(
@@ -7473,18 +7643,54 @@ fn decode_science_chunk(
 }
 
 fn decode_mask_chunk(block: &VerifiedHdf5ChunkBlockV1) -> Result<Vec<u8>, NisarSubsetWriteError> {
-    if !block_has_supported_datatype(block, Hdf5ChunkDatatypeV1::UnsignedU8) {
+    match decode_mask_chunk_values(block)? {
+        DecodedMaskValues::U8(values) => Ok(values),
+        DecodedMaskValues::U16(_) => Err(NisarSubsetWriteError::BlockEvidenceInvalid),
+    }
+}
+
+fn decode_mask_chunk_values(
+    block: &VerifiedHdf5ChunkBlockV1,
+) -> Result<DecodedMaskValues, NisarSubsetWriteError> {
+    if !matches!(
+        block.datatype,
+        Hdf5ChunkDatatypeV1::UnsignedU8 | Hdf5ChunkDatatypeV1::UnsignedU16
+    ) || !block_has_supported_datatype(block, block.datatype)
+    {
         return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
     }
     if block.filter_pipeline != Hdf5ChunkFilterPipelineV1::None {
-        return read_hdf5_chunk_u8(block);
+        let raw = read_hdf5_chunk_u8(block)?;
+        return match block.datatype {
+            Hdf5ChunkDatatypeV1::UnsignedU8 => Ok(DecodedMaskValues::U8(raw)),
+            Hdf5ChunkDatatypeV1::UnsignedU16 => {
+                if !raw.len().is_multiple_of(2) {
+                    return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+                }
+                Ok(DecodedMaskValues::U16(
+                    raw.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| u16::from_le_bytes(*chunk))
+                        .collect(),
+                ))
+            }
+            Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                Err(NisarSubsetWriteError::BlockEvidenceInvalid)
+            }
+        };
     }
     let elements = chunk_elements(block)?;
-    match &block.allocation {
-        VerifiedHdf5ChunkAllocationV1::Allocated { bytes } if bytes.len() == elements => {
-            Ok(bytes.to_vec())
+    match (&block.datatype, &block.allocation) {
+        (Hdf5ChunkDatatypeV1::UnsignedU8, VerifiedHdf5ChunkAllocationV1::Allocated { bytes })
+            if bytes.len() == elements =>
+        {
+            Ok(DecodedMaskValues::U8(bytes.to_vec()))
         }
-        VerifiedHdf5ChunkAllocationV1::Fill { element_fill_hex } => {
+        (
+            Hdf5ChunkDatatypeV1::UnsignedU8,
+            VerifiedHdf5ChunkAllocationV1::Fill { element_fill_hex },
+        ) => {
             if block.fill_value_hex.as_deref() != Some(element_fill_hex) {
                 return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
             }
@@ -7492,7 +7698,37 @@ fn decode_mask_chunk(block: &VerifiedHdf5ChunkBlockV1) -> Result<Vec<u8>, NisarS
             if fill.len() != 1 {
                 return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
             }
-            Ok(vec![fill[0]; elements])
+            Ok(DecodedMaskValues::U8(vec![fill[0]; elements]))
+        }
+        (Hdf5ChunkDatatypeV1::UnsignedU16, VerifiedHdf5ChunkAllocationV1::Allocated { bytes })
+            if bytes.len() == elements.saturating_mul(2) =>
+        {
+            Ok(DecodedMaskValues::U16(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| u16::from_le_bytes(*chunk))
+                    .collect(),
+            ))
+        }
+        (
+            Hdf5ChunkDatatypeV1::UnsignedU16,
+            VerifiedHdf5ChunkAllocationV1::Fill { element_fill_hex },
+        ) => {
+            if block.fill_value_hex.as_deref() != Some(element_fill_hex) {
+                return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+            }
+            let fill = decode_hex(element_fill_hex)?;
+            if fill.len() != 2 {
+                return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+            }
+            Ok(DecodedMaskValues::U16(vec![
+                u16::from_le_bytes([
+                    fill[0], fill[1]
+                ]);
+                elements
+            ]))
         }
         _ => Err(NisarSubsetWriteError::BlockEvidenceInvalid),
     }
@@ -7559,6 +7795,16 @@ fn read_hdf5_chunk_u8(block: &VerifiedHdf5ChunkBlockV1) -> Result<Vec<u8>, Nisar
                 .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
             Ok(values.iter().copied().collect())
         }
+        Hdf5ChunkDatatypeV1::UnsignedU16 => {
+            let values: ndarray::Array2<u16> = dataset
+                .read_slice_2d((row_start..row_start + rows, col_start..col_start + cols))
+                .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
+            let mut bytes = Vec::with_capacity(rows * cols * 2);
+            for value in values.iter() {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            Ok(bytes)
+        }
     }
 }
 
@@ -7604,6 +7850,19 @@ fn source_mask_path(frequency: &NisarSubsetFrequency) -> String {
     format!(
         "/science/LSAR/RSLC/swaths/frequency{}/inputDataExceptionMask",
         frequency_label(frequency)
+    )
+}
+
+fn source_mask_path_for_window(window: &NisarSubsetLogicalWindowV1) -> String {
+    let science_root =
+        if window.swath == "SSAR_RSLC" || window.dataset_path.starts_with("/science/SSAR/") {
+            "/science/SSAR"
+        } else {
+            "/science/LSAR"
+        };
+    format!(
+        "{science_root}/RSLC/swaths/frequency{}/inputDataExceptionMask",
+        frequency_label(&window.frequency)
     )
 }
 
@@ -7743,12 +8002,24 @@ fn write_candidate(
                 .rsplit_once('/')
                 .map(|(_, name)| name)
                 .ok_or(NisarSubsetWriteError::Persistence)?;
-            let mask = group
-                .new_dataset::<u8>()
-                .shape((rows, cols))
-                .chunk((rows.min(mask_chunk_rows), cols.min(mask_chunk_cols)))
-                .create(mask_name)
-                .map_err(|_| NisarSubsetWriteError::Persistence)?;
+            let source_path = source_mask_path_for_window(&material.window);
+            let mask = match mask_datatype_for_band(material, &source_path, blocks)? {
+                Hdf5ChunkDatatypeV1::UnsignedU8 => group
+                    .new_dataset::<u8>()
+                    .shape((rows, cols))
+                    .chunk((rows.min(mask_chunk_rows), cols.min(mask_chunk_cols)))
+                    .create(mask_name)
+                    .map_err(|_| NisarSubsetWriteError::Persistence)?,
+                Hdf5ChunkDatatypeV1::UnsignedU16 => group
+                    .new_dataset::<u16>()
+                    .shape((rows, cols))
+                    .chunk((rows.min(mask_chunk_rows), cols.min(mask_chunk_cols)))
+                    .create(mask_name)
+                    .map_err(|_| NisarSubsetWriteError::Persistence)?,
+                Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                    return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+                }
+            };
             write_mask_window_streaming(&mask, material, blocks, cancelled)?;
         }
         write_vector(&group, "zeroDopplerTime", &material.line_coordinates)?;
@@ -7820,8 +8091,9 @@ fn write_mask_window_streaming(
         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
     let cols = usize::try_from(material.window.expected_shape[1])
         .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
-    let band_rows = stream_band_rows(cols, std::mem::size_of::<u8>())?;
-    let source_path = source_mask_path(&material.window.frequency);
+    let source_path = source_mask_path_for_window(&material.window);
+    let datatype = mask_datatype_for_band(material, &source_path, blocks)?;
+    let band_rows = stream_band_rows(cols, datatype.element_size())?;
     for output_start in (0..rows).step_by(band_rows) {
         if cancelled() {
             return Err(NisarSubsetWriteError::Cancelled);
@@ -7837,12 +8109,24 @@ fn write_mask_window_streaming(
             .line_start
             .checked_add(output_end as u64)
             .ok_or(NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        let values = reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)?;
-        let view = ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
-            .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
-        dataset
-            .write_slice(view, (output_start..output_end, 0..cols))
-            .map_err(|_| NisarSubsetWriteError::Persistence)?;
+        match reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)? {
+            DecodedMaskValues::U8(values) => {
+                let view =
+                    ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
+                        .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
+                dataset
+                    .write_slice(view, (output_start..output_end, 0..cols))
+                    .map_err(|_| NisarSubsetWriteError::Persistence)?;
+            }
+            DecodedMaskValues::U16(values) => {
+                let view =
+                    ndarray::ArrayView2::from_shape((output_end - output_start, cols), &values)
+                        .map_err(|_| NisarSubsetWriteError::BlockEvidenceInvalid)?;
+                dataset
+                    .write_slice(view, (output_start..output_end, 0..cols))
+                    .map_err(|_| NisarSubsetWriteError::Persistence)?;
+            }
+        }
     }
     Ok(())
 }
@@ -7988,17 +8272,24 @@ fn write_source_standard_dataset(
         }
         SourceDatasetActionV1::FrequencyMask => {
             let material = unique_mask_material(materials, &binding.path)?;
-            let dataset = create_typed_dataset_like_empty::<u8>(
-                &parent,
-                name,
-                binding,
-                &[
-                    usize::try_from(material.window.expected_shape[0])
-                        .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?,
-                    usize::try_from(material.window.expected_shape[1])
-                        .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?,
-                ],
-            )?;
+            let source_path = source_mask_path_for_window(&material.window);
+            let mask_shape = [
+                usize::try_from(material.window.expected_shape[0])
+                    .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?,
+                usize::try_from(material.window.expected_shape[1])
+                    .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?,
+            ];
+            let dataset = match mask_datatype_for_band(material, &source_path, blocks)? {
+                Hdf5ChunkDatatypeV1::UnsignedU8 => {
+                    create_typed_dataset_like_empty::<u8>(&parent, name, binding, &mask_shape)?
+                }
+                Hdf5ChunkDatatypeV1::UnsignedU16 => {
+                    create_typed_dataset_like_empty::<u16>(&parent, name, binding, &mask_shape)?
+                }
+                Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                    return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
+                }
+            };
             write_mask_window_streaming(&dataset, material, blocks, cancelled)?;
             dataset
         }
@@ -9031,9 +9322,11 @@ fn validate_mask_window_streaming(
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
     let cols = usize::try_from(material.window.expected_shape[1])
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
-    let band_rows = stream_band_rows(cols, std::mem::size_of::<u8>())
+    let source_path = source_mask_path_for_window(&material.window);
+    let datatype = mask_datatype_for_band(material, &source_path, blocks)
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
-    let source_path = source_mask_path(&material.window.frequency);
+    let band_rows = stream_band_rows(cols, datatype.element_size())
+        .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
     let mut digest = Sha256::new();
     for output_start in (0..rows).step_by(band_rows) {
         if cancelled() {
@@ -9050,24 +9343,44 @@ fn validate_mask_window_streaming(
             .line_start
             .checked_add(output_end as u64)
             .ok_or(NisarSubsetWriteError::ValidationFailed)?;
-        let expected = reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)
-            .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
-        let actual: ndarray::Array2<u8> = dataset
-            .read_slice_2d((output_start..output_end, 0..cols))
-            .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
-        if actual.len() != expected.len()
-            || actual
-                .iter()
-                .zip(&expected)
-                .any(|(left, right)| left != right)
+        match reconstruct_mask_band(material, &source_path, blocks, line_start, line_end)
+            .map_err(|_| NisarSubsetWriteError::ValidationFailed)?
         {
-            return Err(NisarSubsetWriteError::ValidationFailed);
+            DecodedMaskValues::U8(expected) => {
+                let actual: ndarray::Array2<u8> = dataset
+                    .read_slice_2d((output_start..output_end, 0..cols))
+                    .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
+                if actual.len() != expected.len()
+                    || actual
+                        .iter()
+                        .zip(&expected)
+                        .any(|(left, right)| left != right)
+                {
+                    return Err(NisarSubsetWriteError::ValidationFailed);
+                }
+                digest.update(
+                    actual
+                        .as_slice()
+                        .ok_or(NisarSubsetWriteError::ValidationFailed)?,
+                );
+            }
+            DecodedMaskValues::U16(expected) => {
+                let actual: ndarray::Array2<u16> = dataset
+                    .read_slice_2d((output_start..output_end, 0..cols))
+                    .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
+                if actual.len() != expected.len()
+                    || actual
+                        .iter()
+                        .zip(&expected)
+                        .any(|(left, right)| left != right)
+                {
+                    return Err(NisarSubsetWriteError::ValidationFailed);
+                }
+                for value in actual.iter() {
+                    digest.update(value.to_le_bytes());
+                }
+            }
         }
-        digest.update(
-            actual
-                .as_slice()
-                .ok_or(NisarSubsetWriteError::ValidationFailed)?,
-        );
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -9155,13 +9468,27 @@ fn validate_candidate(
             let mask = file
                 .dataset(mask_path)
                 .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
-            validate_dataset_shape_type::<u8>(
-                &mask,
-                material.window.expected_shape,
-                material
-                    .mask_chunk_shape
-                    .ok_or(NisarSubsetWriteError::ValidationFailed)?,
-            )?;
+            let source_path = source_mask_path_for_window(&material.window);
+            let mask_chunk_shape = material
+                .mask_chunk_shape
+                .ok_or(NisarSubsetWriteError::ValidationFailed)?;
+            match mask_datatype_for_band(material, &source_path, blocks)
+                .map_err(|_| NisarSubsetWriteError::ValidationFailed)?
+            {
+                Hdf5ChunkDatatypeV1::UnsignedU8 => validate_dataset_shape_type::<u8>(
+                    &mask,
+                    material.window.expected_shape,
+                    mask_chunk_shape,
+                )?,
+                Hdf5ChunkDatatypeV1::UnsignedU16 => validate_dataset_shape_type::<u16>(
+                    &mask,
+                    material.window.expected_shape,
+                    mask_chunk_shape,
+                )?,
+                Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                    return Err(NisarSubsetWriteError::ValidationFailed);
+                }
+            }
             mask_sha256.push(validate_mask_window_streaming(
                 &mask, material, blocks, cancelled,
             )?);
@@ -11458,9 +11785,25 @@ fn mutate_v2_candidate_before_seal_for_test(
             })
         }
         WriterFailpointV2::CorruptLastMaskSampleBeforeValidation => {
-            corrupt_v2_last_sample_for_test::<u8>(path, materials, |material| {
-                format!("{}/{}", material.root_path, material.mask_name)
-            })
+            let datatype = materials
+                .first()
+                .map(|material| material.mask_datatype)
+                .ok_or(NisarSubsetWriteError::InjectedFailure)?;
+            match datatype {
+                Hdf5ChunkDatatypeV1::UnsignedU8 => {
+                    corrupt_v2_last_sample_for_test::<u8>(path, materials, |material| {
+                        format!("{}/{}", material.root_path, material.mask_name)
+                    })
+                }
+                Hdf5ChunkDatatypeV1::UnsignedU16 => {
+                    corrupt_v2_last_sample_for_test::<u16>(path, materials, |material| {
+                        format!("{}/{}", material.root_path, material.mask_name)
+                    })
+                }
+                Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
+                    Err(NisarSubsetWriteError::InjectedFailure)
+                }
+            }
         }
         WriterFailpointV2::CorruptCoordinateBeforeValidation => {
             corrupt_v2_coordinate_for_test(path, materials)
@@ -11613,6 +11956,13 @@ impl V2LastSampleCorruptionForTest for CFloat32 {
 
 #[cfg(all(test, feature = "nisar-subset-production"))]
 impl V2LastSampleCorruptionForTest for u8 {
+    fn flip_one_bit(&mut self) {
+        *self ^= 1;
+    }
+}
+
+#[cfg(all(test, feature = "nisar-subset-production"))]
+impl V2LastSampleCorruptionForTest for u16 {
     fn flip_one_bit(&mut self) {
         *self ^= 1;
     }

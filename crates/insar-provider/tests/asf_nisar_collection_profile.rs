@@ -7,7 +7,8 @@ use insar_provider::catalog::{
     NISAR_FILENAME_RULE_ID, NISAR_FLIGHT_DIRECTIONS, NISAR_FRAME_COVERAGES,
     NISAR_FREQUENCY_A_POLARIZATIONS, NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_IDENTITY_RULE_ID,
     NISAR_LOGICAL_DATASET, NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
-    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_PRODUCTION_CONFIGURATION,
+    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
+    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PRODUCTION_CONFIGURATION,
     NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
     NISAR_QUALITY_STATUS, NISAR_RANGE_BANDWIDTHS, NISAR_REQUIRED_PRODUCT_TYPE,
     NISAR_RESOLVER_POLICY_ID, NISAR_RESOLVER_POLICY_ID_V1, NISAR_RESOLVER_POLICY_ID_V2,
@@ -151,4 +152,50 @@ fn p05023_product_specification_profile_is_bounded_versioned_and_v2_bound() {
     assert!(registry.for_crid("").is_none());
     assert!(registry.for_crid("P05022").is_none());
     assert!(registry.for_crid("p05023").is_none());
+}
+
+#[test]
+fn schema_driven_v2_release_resolution_accepts_future_crid_and_spec_without_whitelisting() {
+    let registry = NisarRslcProductSpecificationProfileRegistry;
+
+    let future = registry
+        .resolve_v2_release("P05099", Some("1.7.0"), registry.version())
+        .expect("future valid CRID + V2 spec version should resolve dynamically");
+    assert_eq!(future.crid, "P05099");
+    assert_eq!(future.product_specification_version, "1.7.0");
+    assert_eq!(future.resolver_policy_id, NISAR_RESOLVER_POLICY_ID_V2);
+
+    let p05023 = registry
+        .resolve_v2_release(
+            NISAR_P05023_CRID,
+            Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION),
+            registry.version(),
+        )
+        .expect("registered P05023 resolves");
+    assert_eq!(p05023.crid, NISAR_P05023_CRID);
+
+    let p05036 = registry
+        .resolve_v2_release(
+            NISAR_P05036_CRID,
+            Some(NISAR_P05036_PRODUCT_SPECIFICATION_VERSION),
+            registry.version(),
+        )
+        .expect("registered P05036 resolves");
+    assert_eq!(p05036.crid, NISAR_P05036_CRID);
+
+    assert!(registry
+        .resolve_v2_release("P05099", Some("1.2.1"), registry.version())
+        .is_none());
+    assert!(registry
+        .resolve_v2_release("P05099", None, registry.version())
+        .is_none());
+    assert!(registry
+        .resolve_v2_release("p05099", Some("1.7.0"), registry.version())
+        .is_none());
+    assert!(registry
+        .resolve_v2_release("P05099", Some("1.7.0"), registry.version() + 1)
+        .is_none());
+    assert!(registry
+        .resolve_v2_release(NISAR_P05023_CRID, Some("1.6.0"), registry.version())
+        .is_none());
 }

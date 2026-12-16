@@ -33,6 +33,24 @@ impl NisarScienceRoot {
         }
     }
 
+    pub(crate) fn from_swath(swath: &str) -> Option<Self> {
+        match swath {
+            "LSAR_RSLC" => Some(Self::Lsar),
+            "SSAR_RSLC" => Some(Self::Ssar),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_dataset_path(path: &str) -> Option<Self> {
+        if path.starts_with("/science/LSAR/") {
+            Some(Self::Lsar)
+        } else if path.starts_with("/science/SSAR/") {
+            Some(Self::Ssar)
+        } else {
+            None
+        }
+    }
+
     pub(crate) const fn science_root(self) -> &'static str {
         match self {
             Self::Lsar => "/science/LSAR",

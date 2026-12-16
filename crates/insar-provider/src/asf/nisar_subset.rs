@@ -28,12 +28,13 @@ use sha2::{Digest, Sha256};
 
 use crate::asf::sparse_grid::{self, SparseGeoGrid, Window2D};
 use crate::catalog::{
-    NISAR_BAND, NISAR_FREQUENCY_A_POLARIZATIONS, NISAR_FREQUENCY_B_POLARIZATIONS,
-    NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
-    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
-    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID,
-    NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_SCIENCE_LEVEL,
-    NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+    is_valid_nisar_crid, is_valid_nisar_product_specification_version, nisar_granule_crid_matches,
+    NisarRslcProductSpecificationProfileRegistry, NISAR_BAND, NISAR_FREQUENCY_A_POLARIZATIONS,
+    NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID,
+    NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
+    NISAR_PRODUCTION_CONFIGURATION, NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE,
+    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
     NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
 };
 
@@ -93,12 +94,12 @@ fn live_geolocation_product_profile(
     }
 }
 
-fn live_geolocation_product_profile_for_identity(
-    identity: &NisarSubsetSourceProductIdentityV2,
+fn live_geolocation_product_profile_for_identity<'a>(
+    identity: &'a NisarSubsetSourceProductIdentityV2,
     frequency: &NisarSubsetFrequency,
     polarization: &str,
     swath: &str,
-) -> ProviderResult<(&'static str, &'static str)> {
+) -> ProviderResult<(&'a str, &'a str)> {
     match (
         identity.provider_id.as_str(),
         identity.collection_id.as_str(),
@@ -111,14 +112,19 @@ fn live_geolocation_product_profile_for_identity(
             NISAR_VALIDATED_PROFILE_ID,
             NisarSubsetQualityStatusV2::Validated,
         ) if swath == NISAR_SUBSET_SWATH
-            && identity.crid == NISAR_P05036_CRID
-            && identity.product_specification_version
-                == NISAR_P05036_PRODUCT_SPECIFICATION_VERSION
+            && identity.crid != NISAR_P05023_CRID
+            && NisarRslcProductSpecificationProfileRegistry
+                .resolve_v2_release(
+                    &identity.crid,
+                    Some(&identity.product_specification_version),
+                    NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+                )
+                .is_some()
             && supported_dataset_polarizations(frequency).contains(&polarization) =>
         {
             Ok((
-                NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
-                NISAR_P05036_CRID,
+                identity.product_specification_version.as_str(),
+                identity.crid.as_str(),
             ))
         }
         (
@@ -126,13 +132,39 @@ fn live_geolocation_product_profile_for_identity(
             NISAR_NATIVE_COLLECTION_ID,
             NISAR_PROFILE_ID,
             NisarSubsetQualityStatusV2::Provisional,
-        )
-        | (
+        ) if swath == NISAR_SUBSET_SWATH
+            && identity.crid != NISAR_P05036_CRID
+            && NisarRslcProductSpecificationProfileRegistry
+                .resolve_v2_release(
+                    &identity.crid,
+                    Some(&identity.product_specification_version),
+                    NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+                )
+                .is_some()
+            && supported_dataset_polarizations(frequency).contains(&polarization) =>
+        {
+            Ok((
+                identity.product_specification_version.as_str(),
+                identity.crid.as_str(),
+            ))
+        }
+        (
             "isro.nrsc.bhoonidhi",
             "NISAR_SSAR_RSLC",
             "isro.nrsc.bhoonidhi.nisar.s.ssar.rslc.v1",
             NisarSubsetQualityStatusV2::Provisional,
-        ) => live_geolocation_product_profile(frequency, polarization, swath),
+        ) if swath == NISAR_SSAR_SUBSET_SWATH
+            && supported_ssar_dataset_polarizations().contains(&polarization)
+            && is_valid_nisar_crid(&identity.crid)
+            && is_valid_nisar_product_specification_version(
+                &identity.product_specification_version,
+            ) =>
+        {
+            Ok((
+                identity.product_specification_version.as_str(),
+                identity.crid.as_str(),
+            ))
+        }
         _ => Err(not_supported("source_identity")),
     }
 }
@@ -268,8 +300,8 @@ pub fn prepare_nisar_subset_intent_v2(
             collection_profile_id: collection_profile_id.to_owned(),
             provider_product_id: asset.reference.provider_product_id.clone(),
             provider_product_key: asset.reference.provider_product_key.clone(),
-            product_specification_version: product_specification_version.to_owned(),
-            crid: crid.to_owned(),
+            product_specification_version,
+            crid,
             quality_status,
         },
         source_asset_identity: NisarSubsetSourceAssetIdentityV2 {
@@ -614,8 +646,8 @@ fn source_product_profile(
 ) -> ProviderResult<(
     &'static str,
     &'static str,
-    &'static str,
-    &'static str,
+    String,
+    String,
     NisarSubsetQualityStatusV2,
 )> {
     if item.provider_id != NISAR_PROVIDER_ID {
@@ -636,18 +668,31 @@ fn source_product_profile(
         && metadata_text(item, "processing_level") == Some(NISAR_REQUIRED_PRODUCT_TYPE)
         && metadata_text(item, "science_level") == Some(NISAR_SCIENCE_LEVEL)
         && metadata_text(item, "production_configuration") == Some(NISAR_PRODUCTION_CONFIGURATION);
+    let crid = metadata_text(item, "crid").ok_or_else(|| not_supported("product_scope"))?;
+    let resolved = NisarRslcProductSpecificationProfileRegistry
+        .resolve_v2_release(
+            crid,
+            metadata_text(item, "product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+        .ok_or_else(|| not_supported("product_scope"))?;
+    let file_name = asset
+        .file_name
+        .as_deref()
+        .unwrap_or(item.display_name.as_str());
+    if !nisar_granule_crid_matches(file_name, &resolved.crid)
+        || !nisar_granule_crid_matches(&item.display_name, &resolved.crid)
+    {
+        return Err(not_supported("product_scope"));
+    }
     let provisional = asset.reference.collection_id == NISAR_NATIVE_COLLECTION_ID
         && policy.collection_profile_id.as_deref() == Some(NISAR_PROFILE_ID)
         && metadata_text(item, "collection_profile_id") == Some(NISAR_PROFILE_ID)
-        && metadata_text(item, "crid") == Some(NISAR_P05023_CRID)
-        && metadata_text(item, "product_specification_version")
-            == Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION);
+        && resolved.crid != NISAR_P05036_CRID;
     let validated = asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID
         && policy.collection_profile_id.as_deref() == Some(NISAR_VALIDATED_PROFILE_ID)
         && metadata_text(item, "collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
-        && metadata_text(item, "crid") == Some(NISAR_P05036_CRID)
-        && metadata_text(item, "product_specification_version")
-            == Some(NISAR_P05036_PRODUCT_SPECIFICATION_VERSION);
+        && resolved.crid != NISAR_P05023_CRID;
     if !common_matches || (!provisional && !validated) {
         return Err(not_supported("product_scope"));
     }
@@ -672,16 +717,16 @@ fn source_product_profile(
         Ok((
             NISAR_NATIVE_COLLECTION_ID,
             NISAR_PROFILE_ID,
-            NISAR_P05023_CRID,
-            NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
+            resolved.crid,
+            resolved.product_specification_version,
             NisarSubsetQualityStatusV2::Provisional,
         ))
     } else {
         Ok((
             NISAR_VALIDATED_NATIVE_COLLECTION_ID,
             NISAR_VALIDATED_PROFILE_ID,
-            NISAR_P05036_CRID,
-            NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+            resolved.crid,
+            resolved.product_specification_version,
             NisarSubsetQualityStatusV2::Validated,
         ))
     }
