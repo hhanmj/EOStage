@@ -2143,7 +2143,34 @@ fn is_polarization_code(name: &str) -> bool {
 }
 
 fn is_covariance_term_name(name: &str) -> bool {
-    name.len() == 4 && is_polarization_code(&name[0..2]) && is_polarization_code(&name[2..4])
+    name.is_ascii()
+        && name.len() == 4
+        && is_polarization_code(&name[0..2])
+        && is_polarization_code(&name[2..4])
+}
+
+fn order_strings_by_source(
+    src_ds: Option<hdf5::Dataset>,
+    mut items: BTreeSet<String>,
+    canonical_order: &[&str],
+) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(items.len());
+    if let Some(ds) = src_ds {
+        if let Ok(src_list) = read_string_list(&ds) {
+            for item in src_list {
+                if items.remove(&item) {
+                    ordered.push(item);
+                }
+            }
+        }
+    }
+    for &cand in canonical_order {
+        if items.remove(cand) {
+            ordered.push(cand.to_owned());
+        }
+    }
+    ordered.extend(items);
+    ordered
 }
 
 fn discover_geocoded_containers(
@@ -2949,139 +2976,125 @@ fn update_derived_identification_metadata(
         }
     }
 
-    // 2. zeroDopplerStartTime / zeroDopplerEndTime & GUNW reference/secondary times (where present)
-    let (frac_start, frac_end) = if let Some(grid) = radar_grid {
-        let zdt = &grid.swath_zdt;
-        if zdt.len() >= 2 && zdt[zdt.len() - 1] > zdt[0] {
-            let span = zdt[zdt.len() - 1] - zdt[0];
-            let fs = ((zdt[primary_container.row_start] - zdt[0]) / span).clamp(0.0, 1.0);
-            let fe = ((zdt[primary_container.row_end - 1] - zdt[0]) / span).clamp(0.0, 1.0);
-            (fs.min(fe), fs.max(fe))
-        } else if primary_container.ny > 1 {
-            let denom = (primary_container.ny - 1) as f64;
-            (
-                primary_container.row_start as f64 / denom,
-                (primary_container.row_end - 1) as f64 / denom,
-            )
-        } else {
-            (0.0, 1.0)
-        }
-    } else if primary_container.ny > 1 {
-        let denom = (primary_container.ny - 1) as f64;
-        (
-            (primary_container.row_start as f64 / denom).clamp(0.0, 1.0),
-            ((primary_container.row_end - 1) as f64 / denom).clamp(0.0, 1.0),
-        )
-    } else {
-        (0.0, 1.0)
-    };
+    // 2. zeroDopplerStartTime / zeroDopplerEndTime & GUNW reference/secondary times (where present).
+    // Only derive subset acquisition timestamps when actual zero-Doppler radar-time coordinates are
+    // available; for geocoded products without radar-time mapping, preserve source timestamps intact
+    // rather than interpolating with projected Y-row fractions.
+    if !is_geocoded {
+        if let Some(grid) = radar_grid {
+            let zdt = &grid.swath_zdt;
+            if primary_container.row_start < primary_container.row_end
+                && primary_container.row_end <= zdt.len()
+            {
+                let radar_time_frac = if zdt.len() >= 2 && zdt[zdt.len() - 1] > zdt[0] {
+                    let span = zdt[zdt.len() - 1] - zdt[0];
+                    let fs = ((zdt[primary_container.row_start] - zdt[0]) / span).clamp(0.0, 1.0);
+                    let fe = ((zdt[primary_container.row_end - 1] - zdt[0]) / span).clamp(0.0, 1.0);
+                    Some((fs.min(fe), fs.max(fe)))
+                } else {
+                    None
+                };
 
-    for (start_key, end_key) in [
-        ("zeroDopplerStartTime", "zeroDopplerEndTime"),
-        (
-            "referenceZeroDopplerStartTime",
-            "referenceZeroDopplerEndTime",
-        ),
-        (
-            "secondaryZeroDopplerStartTime",
-            "secondaryZeroDopplerEndTime",
-        ),
-    ] {
-        let start_ds = identification.dataset(start_key).ok();
-        let end_ds = identification.dataset(end_key).ok();
-        match (start_ds, end_ds) {
-            (Some(s_ds), Some(e_ds)) => {
-                if let (Ok(s_str), Ok(e_str)) =
-                    (read_scalar_string(&s_ds), read_scalar_string(&e_ds))
-                {
-                    if let (Ok(s_ns), Ok(e_ns)) = (
-                        parse_utc_rfc3339_nanos(s_str.trim()),
-                        parse_utc_rfc3339_nanos(e_str.trim()),
-                    ) {
-                        if let Some(grid) = radar_grid {
-                            if start_key == "zeroDopplerStartTime"
-                                && primary_container.row_start < primary_container.row_end
-                                && primary_container.row_end <= grid.swath_zdt.len()
+                for (start_key, end_key) in [
+                    ("zeroDopplerStartTime", "zeroDopplerEndTime"),
+                    (
+                        "referenceZeroDopplerStartTime",
+                        "referenceZeroDopplerEndTime",
+                    ),
+                    (
+                        "secondaryZeroDopplerStartTime",
+                        "secondaryZeroDopplerEndTime",
+                    ),
+                ] {
+                    let start_ds = identification.dataset(start_key).ok();
+                    let end_ds = identification.dataset(end_key).ok();
+                    match (start_ds, end_ds) {
+                        (Some(s_ds), Some(e_ds)) => {
+                            if let (Ok(s_str), Ok(e_str)) =
+                                (read_scalar_string(&s_ds), read_scalar_string(&e_ds))
                             {
-                                let d0 = ((grid.swath_zdt[primary_container.row_start]
-                                    - grid.swath_zdt[0])
-                                    * 1_000_000_000.0)
-                                    .round() as i128;
-                                let d1 = ((grid.swath_zdt[primary_container.row_end - 1]
-                                    - grid.swath_zdt[0])
-                                    * 1_000_000_000.0)
-                                    .round() as i128;
-                                if let (Some(ns0), Some(ns1)) =
-                                    (s_ns.checked_add(d0), s_ns.checked_add(d1))
-                                {
-                                    if let (Ok(out_s), Ok(out_e)) = (
-                                        format_utc_rfc3339_nanos(ns0),
-                                        format_utc_rfc3339_nanos(ns1),
-                                    ) {
-                                        write_scalar_string_preserving_kind(
-                                            identification,
-                                            start_key,
-                                            &out_s,
-                                        )?;
-                                        write_scalar_string_preserving_kind(
-                                            identification,
-                                            end_key,
-                                            &out_e,
-                                        )?;
-                                        continue;
+                                if let (Ok(s_ns), Ok(e_ns)) = (
+                                    parse_utc_rfc3339_nanos(s_str.trim()),
+                                    parse_utc_rfc3339_nanos(e_str.trim()),
+                                ) {
+                                    if start_key == "zeroDopplerStartTime" {
+                                        let d0 = ((zdt[primary_container.row_start] - zdt[0])
+                                            * 1_000_000_000.0)
+                                            .round()
+                                            as i128;
+                                        let d1 = ((zdt[primary_container.row_end - 1] - zdt[0])
+                                            * 1_000_000_000.0)
+                                            .round()
+                                            as i128;
+                                        if let (Some(ns0), Some(ns1)) =
+                                            (s_ns.checked_add(d0), s_ns.checked_add(d1))
+                                        {
+                                            if let (Ok(out_s), Ok(out_e)) = (
+                                                format_utc_rfc3339_nanos(ns0),
+                                                format_utc_rfc3339_nanos(ns1),
+                                            ) {
+                                                write_scalar_string_preserving_kind(
+                                                    identification,
+                                                    start_key,
+                                                    &out_s,
+                                                )?;
+                                                write_scalar_string_preserving_kind(
+                                                    identification,
+                                                    end_key,
+                                                    &out_e,
+                                                )?;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if let Some((frac_start, frac_end)) = radar_time_frac {
+                                        if e_ns >= s_ns {
+                                            let span = (e_ns - s_ns) as f64;
+                                            let new_s = s_ns + (span * frac_start).round() as i128;
+                                            let new_e = s_ns + (span * frac_end).round() as i128;
+                                            if let (Ok(out_s), Ok(out_e)) = (
+                                                format_utc_rfc3339_nanos(new_s),
+                                                format_utc_rfc3339_nanos(new_e),
+                                            ) {
+                                                write_scalar_string_preserving_kind(
+                                                    identification,
+                                                    start_key,
+                                                    &out_s,
+                                                )?;
+                                                write_scalar_string_preserving_kind(
+                                                    identification,
+                                                    end_key,
+                                                    &out_e,
+                                                )?;
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                        if e_ns >= s_ns {
-                            let span = (e_ns - s_ns) as f64;
-                            let new_s = s_ns + (span * frac_start).round() as i128;
-                            let new_e = s_ns + (span * frac_end).round() as i128;
-                            if let (Ok(out_s), Ok(out_e)) = (
-                                format_utc_rfc3339_nanos(new_s),
-                                format_utc_rfc3339_nanos(new_e),
-                            ) {
-                                write_scalar_string_preserving_kind(
-                                    identification,
-                                    start_key,
-                                    &out_s,
-                                )?;
-                                write_scalar_string_preserving_kind(
-                                    identification,
-                                    end_key,
-                                    &out_e,
-                                )?;
-                            }
-                        }
-                    }
-                }
-            }
-            (Some(s_ds), None) => {
-                if let Some(grid) = radar_grid {
-                    if primary_container.row_start < primary_container.row_end
-                        && primary_container.row_end <= grid.swath_zdt.len()
-                    {
-                        if let Ok(s_str) = read_scalar_string(&s_ds) {
-                            if let Ok(s_ns) = parse_utc_rfc3339_nanos(s_str.trim()) {
-                                let d0 = ((grid.swath_zdt[primary_container.row_start]
-                                    - grid.swath_zdt[0])
-                                    * 1_000_000_000.0)
-                                    .round() as i128;
-                                if let Some(ns0) = s_ns.checked_add(d0) {
-                                    if let Ok(out_s) = format_utc_rfc3339_nanos(ns0) {
-                                        write_scalar_string_preserving_kind(
-                                            identification,
-                                            start_key,
-                                            &out_s,
-                                        )?;
+                        (Some(s_ds), None) => {
+                            if let Ok(s_str) = read_scalar_string(&s_ds) {
+                                if let Ok(s_ns) = parse_utc_rfc3339_nanos(s_str.trim()) {
+                                    let d0 = ((zdt[primary_container.row_start] - zdt[0])
+                                        * 1_000_000_000.0)
+                                        .round()
+                                        as i128;
+                                    if let Some(ns0) = s_ns.checked_add(d0) {
+                                        if let Ok(out_s) = format_utc_rfc3339_nanos(ns0) {
+                                            write_scalar_string_preserving_kind(
+                                                identification,
+                                                start_key,
+                                                &out_s,
+                                            )?;
+                                        }
                                     }
                                 }
                             }
                         }
+                        _ => {}
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -3979,28 +3992,36 @@ fn run_subset_internal(
                 }
             }
 
+            if written_polarizations.is_empty() && !written_cov_terms.is_empty() {
+                for term in &written_cov_terms {
+                    if let (Some(p1), Some(p2)) = (term.get(0..2), term.get(2..4)) {
+                        if is_polarization_code(p1) {
+                            written_polarizations.insert(p1.to_owned());
+                        }
+                        if is_polarization_code(p2) {
+                            written_polarizations.insert(p2.to_owned());
+                        }
+                    }
+                }
+            }
             if !written_polarizations.is_empty() {
-                let pols: Vec<String> = written_polarizations.into_iter().collect();
-                write_fixed_ascii_list(&dst_freq_grp, "listOfPolarizations", &pols)?;
+                let pols = order_strings_by_source(
+                    freq_grp.dataset("listOfPolarizations").ok(),
+                    written_polarizations,
+                    &["HH", "HV", "VH", "VV", "RH", "RV", "LH", "LV"],
+                );
+                if !pols.is_empty() {
+                    write_fixed_ascii_list(&dst_freq_grp, "listOfPolarizations", &pols)?;
+                }
             }
             if !written_cov_terms.is_empty()
                 && (level == "GCOV" || freq_grp.dataset("listOfCovarianceTerms").is_ok())
             {
-                let terms: Vec<String> =
-                    if let Ok(src_cov) = freq_grp.dataset("listOfCovarianceTerms") {
-                        let mut ordered = Vec::new();
-                        if let Ok(src_list) = read_string_list(&src_cov) {
-                            for item in src_list {
-                                if written_cov_terms.remove(&item) {
-                                    ordered.push(item);
-                                }
-                            }
-                        }
-                        ordered.extend(written_cov_terms);
-                        ordered
-                    } else {
-                        written_cov_terms.into_iter().collect()
-                    };
+                let terms = order_strings_by_source(
+                    freq_grp.dataset("listOfCovarianceTerms").ok(),
+                    written_cov_terms,
+                    &[],
+                );
                 if !terms.is_empty() {
                     write_fixed_ascii_list(&dst_freq_grp, "listOfCovarianceTerms", &terms)?;
                 }
@@ -5700,8 +5721,8 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_ne!(ref_t0, "2026-05-01T00:00:00.000000Z");
-        assert_ne!(sec_t0, "2026-05-13T00:00:00.000000Z");
+        assert_eq!(ref_t0, "2026-05-01T00:00:00.000000Z");
+        assert_eq!(sec_t0, "2026-05-13T00:00:00.000000Z");
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -6842,6 +6863,202 @@ mod tests {
             "HDF5 chunk {actual_chunk:?} ({actual_chunk_bytes} B) exceeded 8192 B budget"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn geocoded_subset_preserves_source_acquisition_timestamps() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("geocoded_preserve_timestamps");
+        let src_path = root.join("src_gslc.h5");
+        let ny = 40usize;
+        let nx = 40usize;
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 40.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 1_600.0 - j as f64 * 40.0)
+            .collect();
+        let src_zdt_start = "2026-01-15T12:00:00.000000000Z";
+        let src_zdt_end = "2026-01-15T12:00:10.000000000Z";
+        let src_ref_start = "2026-01-03T12:00:00.000000000Z";
+        let src_ref_end = "2026-01-03T12:00:10.000000000Z";
+        let src_sec_start = "2026-01-15T12:00:00.000000000Z";
+        let src_sec_end = "2026-01-15T12:00:10.000000000Z";
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            for (k, v) in [
+                ("zeroDopplerStartTime", src_zdt_start),
+                ("zeroDopplerEndTime", src_zdt_end),
+                ("referenceZeroDopplerStartTime", src_ref_start),
+                ("referenceZeroDopplerEndTime", src_ref_end),
+                ("secondaryZeroDopplerStartTime", src_sec_start),
+                ("secondaryZeroDopplerEndTime", src_sec_end),
+            ] {
+                let fa = hdf5::types::FixedAscii::<30>::from_ascii(v).unwrap();
+                ident
+                    .new_dataset::<hdf5::types::FixedAscii<30>>()
+                    .create(k)
+                    .unwrap()
+                    .write_scalar(&fa)
+                    .unwrap();
+            }
+            let fa = lsar.create_group("GSLC/grids/frequencyA").unwrap();
+            fa.new_dataset::<i32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650i32)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            fa.new_dataset::<TestCplx32>()
+                .shape([ny, nx])
+                .create("HH")
+                .unwrap()
+                .write(&ndarray::Array2::from_elem(
+                    (ny, nx),
+                    TestCplx32 { r: 1.0, i: 0.0 },
+                ))
+                .unwrap();
+        }
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_GEOCODED_ZDT".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "L".to_owned(),
+            // Interior bbox so row_start > 0 and row_end < ny (would differ if Y-fraction were used).
+            bbox_wgs84: [117.255, 31.855, 117.260, 31.860],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("geocoded subset");
+        let _ = srv.join();
+        assert!(res.row_range[0] > 0 && res.row_range[1] < ny);
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let ident_out = out_h5.group("/science/LSAR/identification").unwrap();
+        for (k, expected) in [
+            ("zeroDopplerStartTime", src_zdt_start),
+            ("zeroDopplerEndTime", src_zdt_end),
+            ("referenceZeroDopplerStartTime", src_ref_start),
+            ("referenceZeroDopplerEndTime", src_ref_end),
+            ("secondaryZeroDopplerStartTime", src_sec_start),
+            ("secondaryZeroDopplerEndTime", src_sec_end),
+        ] {
+            let actual = read_scalar_string(&ident_out.dataset(k).unwrap()).unwrap();
+            assert_eq!(
+                actual, expected,
+                "{k} must remain verbatim on geocoded subset"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gcov_subset_reconstructs_list_of_polarizations_from_covariance_terms() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("gcov_pols_from_cov");
+        let src_path = root.join("src_gcov.h5");
+        let ny = 32usize;
+        let nx = 32usize;
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 40.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 1_280.0 - j as f64 * 40.0)
+            .collect();
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GCOV/grids/frequencyA").unwrap();
+            fa.new_dataset::<i32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650i32)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            write_fixed_ascii_list(
+                &fa,
+                "listOfPolarizations",
+                &["HH".to_owned(), "HV".to_owned(), "VV".to_owned()],
+            )
+            .unwrap();
+            write_fixed_ascii_list(
+                &fa,
+                "listOfCovarianceTerms",
+                &["HHHH".to_owned(), "HVHV".to_owned(), "VVVV".to_owned()],
+            )
+            .unwrap();
+            for (name, val) in [("HHHH", 1.0_f32), ("HVHV", 2.0_f32), ("VVVV", 3.0_f32)] {
+                fa.new_dataset::<f32>()
+                    .chunk((16, 16))
+                    .shape((ny, nx))
+                    .create(name)
+                    .unwrap()
+                    .write(&ndarray::Array2::from_elem((ny, nx), val))
+                    .unwrap();
+            }
+        }
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_GCOV_POLS".to_owned(),
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.253, 31.853, 117.258, 31.858],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: Some(vec!["HHHH".to_owned(), "HVHV".to_owned()]),
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("gcov subset");
+        let _ = srv.join();
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let cov_terms = read_string_list(
+            &out_h5
+                .dataset("/science/LSAR/GCOV/grids/frequencyA/listOfCovarianceTerms")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cov_terms, vec!["HHHH".to_owned(), "HVHV".to_owned()]);
+        let pols = read_string_list(
+            &out_h5
+                .dataset("/science/LSAR/GCOV/grids/frequencyA/listOfPolarizations")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pols, vec!["HH".to_owned(), "HV".to_owned()]);
         let _ = fs::remove_dir_all(&root);
     }
 }
