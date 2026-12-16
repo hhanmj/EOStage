@@ -290,3 +290,204 @@ test("Stage1MosaicCanvas recovers from rejected decode, blank baked bitmap, and 
     globalThis.Image = origGlobalImage;
   }
 });
+
+test("Stage1MosaicCanvas gates decode() strictly after onload even when cached images set complete synchronously", async () => {
+  const OrigImage = window.Image;
+  const origGlobalImage = globalThis.Image;
+  const origCreateElement = document.createElement.bind(document);
+  const OrigOffscreenCanvas = globalThis.OffscreenCanvas;
+  const OrigCreateImageBitmap = globalThis.createImageBitmap;
+  const eventOrder: string[] = [];
+  let decodeCallsBeforeOnload = 0;
+
+  class MockCachedImage {
+    decoding = "async";
+    complete = false;
+    naturalWidth = 0;
+    naturalHeight = 0;
+    onloadFired = false;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    private url = "";
+
+    set src(value: string) {
+      this.url = value;
+      // Cached images can report complete/naturalWidth synchronously while onload queues as a task.
+      this.complete = true;
+      this.naturalWidth = value.includes("hero-tile") ? 800 : 1800;
+      this.naturalHeight = 800;
+      setTimeout(() => {
+        this.onloadFired = true;
+        eventOrder.push(`onload:${this.url}`);
+        this.onload?.();
+      }, 15);
+    }
+
+    decode(): Promise<void> {
+      if (!this.onloadFired) {
+        decodeCallsBeforeOnload += 1;
+      }
+      eventOrder.push(`decode:${this.url}`);
+      return Promise.resolve();
+    }
+  }
+
+  (globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas = undefined;
+  globalThis.createImageBitmap = (async () => ({
+    width: 1800,
+    height: 800,
+    close: () => {},
+  })) as unknown as typeof createImageBitmap;
+  (document as unknown as { createElement: (tag: string) => unknown }).createElement = (tag: string) => {
+    if (tag !== "canvas") return origCreateElement(tag);
+    return {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        clearRect: () => {},
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        rect: () => {},
+        roundRect: () => {},
+        clip: () => {},
+        fillRect: () => {},
+        stroke: () => {},
+        drawImage: () => {},
+        getImageData: () => ({ data: new Uint8ClampedArray([200, 180, 120, 255]) }),
+      }),
+    };
+  };
+  window.Image = MockCachedImage as unknown as typeof window.Image;
+  globalThis.Image = MockCachedImage as unknown as typeof globalThis.Image;
+
+  try {
+    const prewarmTask = prewarmStage1Deck0();
+    // Yield a microtask before the 15ms onload task fires: decode() must not have been called yet.
+    await Promise.resolve();
+    assert.equal(decodeCallsBeforeOnload, 0, "decode() must not fire before onload on cached images");
+
+    await prewarmTask;
+    assert.equal(decodeCallsBeforeOnload, 0, "all 5 cached images must run decode() only after onload");
+    assert.equal(eventOrder.filter((e) => e.startsWith("decode:")).length, 5);
+  } finally {
+    (document as unknown as { createElement: typeof document.createElement }).createElement = origCreateElement;
+    (globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas = OrigOffscreenCanvas;
+    globalThis.createImageBitmap = OrigCreateImageBitmap;
+    window.Image = OrigImage;
+    globalThis.Image = origGlobalImage;
+  }
+});
+
+test("Stage1MosaicCanvas closes late ImageBitmap allocations that resolve after the safety timeout", async () => {
+  const OrigImage = window.Image;
+  const origGlobalImage = globalThis.Image;
+  const OrigCreateImageBitmap = globalThis.createImageBitmap;
+  const OrigOffscreenCanvas = globalThis.OffscreenCanvas;
+  const origCreateElement = document.createElement.bind(document);
+  const origSetTimeout = globalThis.setTimeout;
+  const safetyCallbacks: Array<() => void> = [];
+  const pendingBitmaps: Array<{ closeCount: number; resolve: (bmp: unknown) => void }> = [];
+
+  class MockSlowBakeImage {
+    decoding = "async";
+    complete = false;
+    naturalWidth = 0;
+    naturalHeight = 0;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    set src(value: string) {
+      queueMicrotask(() => {
+        this.complete = true;
+        this.naturalWidth = value.includes("hero-tile") ? 800 : 1800;
+        this.naturalHeight = 800;
+        this.onload?.();
+      });
+    }
+    decode(): Promise<void> {
+      return Promise.resolve();
+    }
+  }
+
+  (document as unknown as { createElement: (tag: string) => unknown }).createElement = (tag: string) => {
+    if (tag !== "canvas") return origCreateElement(tag);
+    return {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        clearRect: () => {},
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        rect: () => {},
+        roundRect: () => {},
+        clip: () => {},
+        fillRect: () => {},
+        stroke: () => {},
+        drawImage: () => {},
+        getImageData: () => ({ data: new Uint8ClampedArray([200, 180, 120, 255]) }),
+      }),
+    };
+  };
+
+  (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((
+    fn: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (ms === 4000) {
+      safetyCallbacks.push(() => fn(...args));
+      return safetyCallbacks.length as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  }) as unknown as typeof setTimeout;
+
+  (globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas = undefined;
+  globalThis.createImageBitmap = (() =>
+    new Promise((resolve) => {
+      const record = {
+        closeCount: 0,
+        resolve: (bmp: unknown) => resolve(bmp),
+      };
+      pendingBitmaps.push(record);
+    })) as unknown as typeof createImageBitmap;
+  window.Image = MockSlowBakeImage as unknown as typeof window.Image;
+  globalThis.Image = MockSlowBakeImage as unknown as typeof globalThis.Image;
+
+  try {
+    const prewarmTask = prewarmStage1Deck0();
+    // Wait for onload -> decode() -> createImageBitmap() to all reach pending state.
+    await new Promise((r) => origSetTimeout(r, 20));
+    assert.equal(safetyCallbacks.length, 5);
+    assert.equal(pendingBitmaps.length, 5);
+
+    // Fire the 4000ms safety timeout before createImageBitmap resolves.
+    for (const triggerTimeout of safetyCallbacks) {
+      triggerTimeout();
+    }
+    await prewarmTask;
+
+    // Now resolve the late createImageBitmap promises; each late ImageBitmap must be .close()d.
+    for (const rec of pendingBitmaps) {
+      rec.resolve({
+        width: 1800,
+        height: 800,
+        close: () => {
+          rec.closeCount += 1;
+        },
+      });
+    }
+    await new Promise((r) => origSetTimeout(r, 20));
+    assert.ok(
+      pendingBitmaps.every((rec) => rec.closeCount === 1),
+      `expected every late ImageBitmap to be closed once, got ${JSON.stringify(pendingBitmaps.map((r) => r.closeCount))}`
+    );
+  } finally {
+    (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+    (document as unknown as { createElement: typeof document.createElement }).createElement = origCreateElement;
+    (globalThis as unknown as { OffscreenCanvas: unknown }).OffscreenCanvas = OrigOffscreenCanvas;
+    globalThis.createImageBitmap = OrigCreateImageBitmap;
+    window.Image = OrigImage;
+    globalThis.Image = origGlobalImage;
+  }
+});
