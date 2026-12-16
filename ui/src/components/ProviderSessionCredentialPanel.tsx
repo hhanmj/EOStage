@@ -30,10 +30,13 @@ type SharedProps = {
 
 function Feedback({ error, note }: { error: string | null; note: string | null }) {
   return (
-    <>
-      {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
-      {note && <p role="status" className="break-words text-xs text-muted-foreground">{note}</p>}
-    </>
+    <div data-testid="provider-session-feedback-slot" className="flex h-5 min-w-0 items-center">
+      {error ? (
+        <p role="alert" title={error} className="min-w-0 truncate text-xs text-destructive">{error}</p>
+      ) : note ? (
+        <p role="status" title={note} className="min-w-0 truncate text-xs text-muted-foreground">{note}</p>
+      ) : null}
+    </div>
   );
 }
 

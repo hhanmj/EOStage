@@ -175,8 +175,16 @@ export function BhoonidhiCredentialPanel({
           { key: "clear", label: t("accounts.clearCredentials"), icon: <Trash2 className="h-3.5 w-3.5" />, busy: busy === "clear", disabled: busy !== null || !configured, onClick: () => void run("clear") },
         ]}
       />
-      {displayedError && <p role="alert" className="break-words text-xs text-destructive">{displayedError}</p>}
-      {note && <p role="status" className="break-words text-xs text-muted-foreground">{note}</p>}
+      <div
+        data-testid="bhoonidhi-feedback-slot"
+        className="flex h-5 min-w-0 items-center"
+      >
+        {displayedError ? (
+          <p role="alert" title={displayedError} className="min-w-0 truncate text-xs text-destructive">{displayedError}</p>
+        ) : note ? (
+          <p role="status" title={note} className="min-w-0 truncate text-xs text-muted-foreground">{note}</p>
+        ) : null}
+      </div>
       </div>
       </ProviderCredentialSurface>
     </form>

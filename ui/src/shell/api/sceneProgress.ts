@@ -51,13 +51,39 @@ export function sceneItemLifecycleStatus(status: string): TaskLifecycleStatus {
   }
 }
 
+const NUMERIC_SCENE_IDENTIFIER_RE = /^\d+_\d+_\d+$/;
+
+export function formatReadableSceneId(
+  rawId: string | null | undefined,
+  metadata?: Record<string, unknown> | null,
+  itemId?: string | null,
+): string {
+  const productFromMeta =
+    metadata && typeof metadata.provider_product_id === "string"
+      ? metadata.provider_product_id.trim()
+      : "";
+  const normalizedItemTail = (() => {
+    const candidate = (itemId ?? rawId ?? "").trim();
+    const marker = "::ITEM::";
+    const idx = candidate.lastIndexOf(marker);
+    return idx >= 0 ? candidate.slice(idx + marker.length).trim() : "";
+  })();
+  const trimmed = (rawId ?? "").trim();
+  if (trimmed && !NUMERIC_SCENE_IDENTIFIER_RE.test(trimmed) && !trimmed.includes("::ITEM::")) {
+    return trimmed;
+  }
+  if (productFromMeta) return productFromMeta;
+  if (normalizedItemTail) return normalizedItemTail;
+  return trimmed || (itemId ?? "").trim();
+}
+
 export function taskPageToSceneItems(
   page: { items: SceneProgressPageItem[] },
 ): TaskSceneItem[] {
   return page.items.map((entry) => {
     const demDeliverables = extractDemDeliverablesFromMetadata(entry.item.metadata);
     return {
-      scene_id: entry.item.display_name.trim() || entry.item.item_id,
+      scene_id: formatReadableSceneId(entry.item.display_name, entry.item.metadata, entry.item.item_id),
       status: sceneItemLifecycleStatus(entry.status),
       done_bytes: entry.bytes_completed ?? 0,
       total_bytes: entry.total_bytes ?? entry.source_total_bytes ?? null,

@@ -2285,7 +2285,7 @@ impl ProductionDownloadWorker {
                 &work,
                 work.task.output_root.clone(),
                 "NISAR_SUBSET_V2_INTENT_STRATEGY_CONFLICT",
-                "NISAR 子集任务携带 remote_range 裁剪意图，但执行策略与 HTTP Range 裁剪不一致，已阻止整档下载。",
+                "NISAR 子集任务携带 remote_range 裁剪意图，但执行策略与 HTTP Range 裁剪不一致，已阻止整景下载。",
                 false,
             );
         }

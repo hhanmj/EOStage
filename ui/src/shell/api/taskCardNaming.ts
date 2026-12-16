@@ -122,7 +122,7 @@ export function humanTaskLabel(params: {
     if (taskType === "nisar_subset") {
       datasetLabel = `${bandLabel} · 字节区间裁剪`;
     } else if (taskType === "nisar_complete") {
-      datasetLabel = `${bandLabel} · 整档下载`;
+      datasetLabel = `${bandLabel} · 整景下载`;
     } else {
       datasetLabel = bandLabel;
     }

@@ -18137,7 +18137,9 @@ fn map_bhoonidhi_catalogue_product(
         ));
     }
     if let Some(scene_identifier) = bhoonidhi_product_text(properties, "Scene_Identifier") {
-        if product.display_name != scene_identifier
+        let display_matches =
+            product.display_name == product.product_id || product.display_name == scene_identifier;
+        if !display_matches
             || bhoonidhi_product_text(properties, "scene_identifier") != Some(scene_identifier)
         {
             return Err(catalogue_provider_error(
@@ -22372,7 +22374,14 @@ mod tests {
         let item = map_bhoonidhi_catalogue_product(product, &bhoonidhi_query())
             .expect("application mapper freezes the reviewed S-RSLC product");
         assert_eq!(item.provider_id, BHOONIDHI_PROVIDER_ID);
-        assert_eq!(item.display_name, "2026242132100_77_86");
+        assert_eq!(
+            item.display_name,
+            "NISAR_S1_PR_RSLC_029_077_D_086_2500_CRNA_A_20260830T132132_20260830T132141_P00500_N_P_I_001"
+        );
+        assert_eq!(
+            item.metadata["properties"]["Scene_Identifier"],
+            "2026242132100_77_86"
+        );
         assert_eq!(
             item.metadata["native_collection_id"],
             BHOONIDHI_NATIVE_COLLECTION_ID

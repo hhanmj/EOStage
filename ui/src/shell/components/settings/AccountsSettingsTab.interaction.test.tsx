@@ -880,3 +880,115 @@ test("AccountsSettingsTab + NetworkProxySettingsTab queue token save synchronous
   assert.equal(backendState.tianditu_token, "TOKEN_B");
   assert.equal(input.value, "TOKEN_C");
 });
+
+test("OpenTopography, GACOS, GEE, and Tianditu cards render status feedback inline without mounting extra rows", async () => {
+  const fixture = createAccountSettingsFixture();
+  (fixture.bridge.application as any).unified = {
+    ...(fixture.bridge.application as any).unified,
+    accountSessionStatuses: async () => [
+      { provider: "cdse", state: "credentials_missing" },
+      { provider: "usgs_m2m", state: "credentials_missing" },
+      { provider: "earthdata", state: "credentials_missing" },
+      { provider: "bhoonidhi", state: "credentials_missing" },
+      { provider: "mpc", state: "not_required" },
+      { provider: "opentopography", state: "logged_in" },
+      { provider: "gacos", state: "logged_in" },
+    ],
+  };
+  fixture.bridge.credentials!.clearOpentopographyApiKey = async () => ({
+    ok: false,
+    error: "OpenTopography clear rejected by mock",
+  });
+  fixture.bridge.credentials!.clearGacosEmail = async () => ({
+    ok: false,
+    error: "GACOS clear rejected by mock",
+  });
+  const baseQueryOpenGeodata = fixture.bridge.application.queryOpenGeodata!;
+  fixture.bridge.application.queryOpenGeodata = async (request) => {
+    if (request.dataset === "gee_account_status") {
+      return {
+        ok: true,
+        configured: true,
+        project_id: "proj-1",
+        auth_mode: "service_account",
+        secret_masked: true,
+        client_email: "sa@proj-1.iam.gserviceaccount.com",
+      };
+    }
+    if (request.dataset === "gee_account_verify") {
+      return {
+        ok: false,
+        error: "GEE service account verification timed out",
+      };
+    }
+    return baseQueryOpenGeodata(request);
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<AccountsSettingsTab />);
+
+  // Expand all four built-in cards
+  const otgCard = view.container.querySelector("#account-card-opentopography") as HTMLElement;
+  assert.ok(otgCard !== null);
+  fireEvent.click(otgCard.querySelector("button") as HTMLButtonElement);
+  const gacosCard = view.container.querySelector("#account-card-gacos") as HTMLElement;
+  assert.ok(gacosCard !== null);
+  fireEvent.click(gacosCard.querySelector("button") as HTMLButtonElement);
+  fireEvent.click(view.getByTestId("gee-account-expand-btn"));
+  fireEvent.click(view.getByTestId("tianditu-account-expand-btn"));
+
+  // 1. OpenTopography: inline feedback slot sits on the Clear button row
+  const otgSlot = await view.findByTestId("opentopography-inline-feedback");
+  const otgRow = otgSlot.parentElement as HTMLElement;
+  const otgClearBtn = otgRow.querySelector("button") as HTMLButtonElement;
+  await waitFor(() => assert.equal(otgClearBtn.disabled, false));
+  const otgBody = otgRow.parentElement as HTMLElement;
+  const otgInitialChildren = otgBody.children.length;
+  fireEvent.click(otgClearBtn);
+  await waitFor(() => {
+    assert.ok((otgSlot.textContent ?? "").length > 0);
+  });
+  assert.equal(otgBody.children.length, otgInitialChildren);
+
+  // 2. GACOS: inline feedback slot sits on the Clear button row
+  const gacosSlot = view.getByTestId("gacos-inline-feedback");
+  const gacosRow = gacosSlot.parentElement as HTMLElement;
+  const gacosClearBtn = gacosRow.querySelector("button") as HTMLButtonElement;
+  await waitFor(() => assert.equal(gacosClearBtn.disabled, false));
+  const gacosBody = gacosRow.parentElement as HTMLElement;
+  const gacosInitialChildren = gacosBody.children.length;
+  fireEvent.click(gacosClearBtn);
+  await waitFor(() => {
+    assert.ok((gacosSlot.textContent ?? "").length > 0);
+  });
+  assert.equal(gacosBody.children.length, gacosInitialChildren);
+
+  // 3. GEE: inline feedback slot shares the action buttons row
+  const geeSlot = view.getByTestId("gee-inline-feedback");
+  const geeActionRow = geeSlot.parentElement as HTMLElement;
+  const geeBody = geeActionRow.parentElement as HTMLElement;
+  const geeInitialChildren = geeBody.children.length;
+  fireEvent.click(view.getByTestId("gee-auth-mode-oauth"));
+  fireEvent.change(view.getByTestId("gee-project-id"), { target: { value: "proj-1" } });
+  fireEvent.change(view.getByTestId("gee-secret-input"), { target: { value: "ya29.test-token" } });
+  const geeVerifyBtn = await waitFor(() => {
+    const btn = view.getByTestId("gee-account-verify-btn") as HTMLButtonElement;
+    assert.equal(btn.disabled, false);
+    return btn;
+  });
+  fireEvent.click(geeVerifyBtn);
+  const geeMsg = await view.findByTestId("gee-feedback-msg");
+  assert.equal(geeSlot.contains(geeMsg), true);
+  assert.equal(geeBody.children.length, geeInitialChildren);
+
+  // 4. Tianditu: inline feedback slot shares the Save/Clear row
+  const tdtSlot = view.getByTestId("tianditu-inline-feedback");
+  const tdtActionRow = tdtSlot.parentElement as HTMLElement;
+  const tdtBody = tdtActionRow.parentElement as HTMLElement;
+  const tdtInitialChildren = tdtBody.children.length;
+  fireEvent.change(view.getByTestId("network-tianditu-token-input"), { target: { value: "token-xyz" } });
+  fireEvent.click(view.getByTestId("network-tianditu-save-btn"));
+  const tdtMsg = await view.findByTestId("network-tianditu-feedback");
+  assert.equal(tdtSlot.contains(tdtMsg), true);
+  assert.equal(tdtBody.children.length, tdtInitialChildren);
+});

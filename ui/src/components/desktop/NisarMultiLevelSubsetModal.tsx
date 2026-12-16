@@ -288,8 +288,14 @@ export function NisarMultiLevelSubsetModal({
     return { west: 117.15, south: 31.78, east: 117.35, north: 31.95, crs: "EPSG:4326" };
   }, [aoiBbox, scenes]);
 
+  const availableFreqOptions = useMemo(
+    () => (band === "S" ? (["frequencyA"] as const) : (["frequencyA", "frequencyB"] as const)),
+    [band],
+  );
   const initialRslcFreqs: ("frequencyA" | "frequencyB")[] = (() => {
-    // Owner-approved RSLC default: both frequency groups are selected. The
+    // S-Band (ISRO Bhoonidhi SSAR) only provides frequencyA.
+    if (band === "S") return ["frequencyA"];
+    // Owner-approved L-Band RSLC default: both frequency groups are selected. The
     // backend treats a missing per-scene frequencyB as unavailable and skips
     // it without rejecting the rest of the multi-scene task.
     if (level === "RSLC") return ["frequencyA", "frequencyB"];
@@ -850,9 +856,13 @@ export function NisarMultiLevelSubsetModal({
                 <span>频段与科学图层选择</span>
               </div>
               <div className="flex flex-col gap-1">
-                <span className="text-xs text-sp-text-secondary">Frequency 频段（可多选 · 默认双频段）</span>
+                <span className="text-xs text-sp-text-secondary">
+                  {band === "S"
+                    ? "Frequency 频段（S 波段仅支持 frequencyA）"
+                    : "Frequency 频段（可多选 · 默认双频段）"}
+                </span>
                 <div className="flex flex-col gap-1">
-                  {(["frequencyA", "frequencyB"] as const).map((freq) => {
+                  {availableFreqOptions.map((freq) => {
                     const checked = selectedFrequencies.includes(freq);
                     return (
                       <label

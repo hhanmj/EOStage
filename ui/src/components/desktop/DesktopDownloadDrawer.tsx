@@ -37,6 +37,7 @@ import {
   isGacosWebformTask,
   isTaskFallbackEligible,
   isTaskHistoryRow,
+  isTaskInQueue,
   sortTasksByPinAndCreatedAt,
   formatTaskTimestamp,
   taskOutputDir,
@@ -76,6 +77,7 @@ import {
   resolveTaskDetailProviderLabel,
 } from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
+import { formatReadableSceneId } from "@/shell/api/sceneProgress";
 import { failureReasonLine, taskCardSizeLine, pauseReasonLine } from "@/shell/api/taskCardLogic";
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { resolveAccountActionFromError } from "@/shell/api/opticalCreateError";
@@ -557,8 +559,40 @@ export function DesktopDownloadDrawer({
     }
   });
 
+  const activeQueueTaskIds = useMemo(
+    () =>
+      new Set(
+        allTasks
+          .filter((t) => isTaskInQueue(t.status) && !isTaskHistoryRow(t))
+          .map((t) => t.task_id)
+      ),
+    [allTasks]
+  );
+
+  // Completed/terminal/history tasks never keep queue pin priority.
+  useEffect(() => {
+    if (allTasks.length === 0) return;
+    setPrioritizedTaskIds((prev) => {
+      const pruned = prev.filter((id) => activeQueueTaskIds.has(id));
+      if (pruned.length === prev.length) return prev;
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem("eostage.downloadPriorityTaskIds.v1", JSON.stringify(pruned));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      return pruned;
+    });
+  }, [allTasks.length, activeQueueTaskIds]);
+
   const toggleTaskPriority = useCallback(
     async (taskId: string) => {
+      const target = allTasks.find((t) => t.task_id === taskId);
+      if (target && (!isTaskInQueue(target.status) || isTaskHistoryRow(target))) {
+        setPrioritizedTaskIds((prev) => prev.filter((id) => id !== taskId));
+        return;
+      }
       const wasHigh = prioritizedTaskIds.includes(taskId);
       const next = wasHigh
         ? prioritizedTaskIds.filter((id) => id !== taskId)
@@ -609,10 +643,12 @@ export function DesktopDownloadDrawer({
         .listPinnedTasks()
         .then((pins) => {
           if (cancelled || !Array.isArray(pins)) return;
-          setPrioritizedTaskIds(pins);
+          const sanitizedPins =
+            allTasks.length > 0 ? pins.filter((id) => activeQueueTaskIds.has(id)) : pins;
+          setPrioritizedTaskIds(sanitizedPins);
           if (typeof window !== "undefined") {
             try {
-              window.localStorage.setItem("eostage.downloadPriorityTaskIds.v1", JSON.stringify(pins));
+              window.localStorage.setItem("eostage.downloadPriorityTaskIds.v1", JSON.stringify(sanitizedPins));
             } catch {
               // ignore storage quota errors
             }
@@ -655,7 +691,7 @@ export function DesktopDownloadDrawer({
   }, [open, failedTaskIdsKey]);
 
   const filterAndSortTaskGroups = useCallback(
-    (source: OrbitTaskGroup[]) => {
+    (source: OrbitTaskGroup[], applyPinSort: boolean) => {
       const grouped = source.filter(
         (group) =>
           (typeFilter === "all" || taskDataTypeKey(group.task) === typeFilter) &&
@@ -664,7 +700,7 @@ export function DesktopDownloadDrawer({
       const byTaskId = new Map(grouped.map((group) => [group.task.task_id, group]));
       const orderedTasks = sortTasksByPinAndCreatedAt(
         grouped.map((group) => group.task),
-        prioritizedTaskIds
+        applyPinSort ? prioritizedTaskIds : []
       );
       return orderedTasks
         .map((task) => byTaskId.get(task.task_id))
@@ -674,12 +710,12 @@ export function DesktopDownloadDrawer({
   );
 
   const queueRows = useMemo(
-    () => filterAndSortTaskGroups(queue),
+    () => filterAndSortTaskGroups(queue, true),
     [filterAndSortTaskGroups, queue]
   );
 
   const historyRows = useMemo(
-    () => filterAndSortTaskGroups(history),
+    () => filterAndSortTaskGroups(history, false),
     [filterAndSortTaskGroups, history]
   );
   const [orbitAnnouncement, setOrbitAnnouncement] = useState("");
@@ -1279,7 +1315,6 @@ export function DesktopDownloadDrawer({
                 ) : (
                   <div className="space-y-1">
                     {historyRows.map(({ task, companions }) => {
-                      const isHighPriority = prioritizedTaskIds.includes(task.task_id);
                       const row = (
                         <DownloadTaskRow
                           task={task}
@@ -1287,8 +1322,8 @@ export function DesktopDownloadDrawer({
                           canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
                           companions={companions}
                           independentOrbit={isOrbitCompanion(task)}
-                          priority={isHighPriority ? "high" : "normal"}
-                          onTogglePriority={isPage ? () => toggleTaskPriority(task.task_id) : undefined}
+                          priority="normal"
+                          onTogglePriority={undefined}
                           onPause={() => handlePause(task.task_id)}
                           onResume={() => handleResume(task.task_id)}
                           onRetry={() => handleRetry(task.task_id)}
@@ -3179,7 +3214,12 @@ export function TaskDetailView({
                   {filteredPageItems.map((entry) => {
                     const canPreview = hasPreviewableQuicklook(entry.item);
                     const quicklookUrl = extractSnapshotItemQuicklookUrl(entry.item);
-                    const fileLabel = extractPathBasename(entry.destination) ?? entry.item.display_name;
+                    const readableSceneName = formatReadableSceneId(
+                      entry.item.display_name,
+                      entry.item.metadata,
+                      entry.item.item_id,
+                    );
+                    const fileLabel = extractPathBasename(entry.destination) ?? readableSceneName;
                     const metaBadges = extractItemMetadataBadges(entry.item);
                     const itemCopyNameKey = `name:${entry.item.item_id}`;
                     const itemCopyPathKey = `path:${entry.item.item_id}`;
@@ -3219,7 +3259,7 @@ export function TaskDetailView({
                                 onClick={() =>
                                   setPreviewItem({
                                     itemId: entry.item.item_id,
-                                    title: entry.item.display_name,
+                                    title: readableSceneName,
                                     url: quicklookUrl,
                                   })
                                 }
@@ -3283,11 +3323,14 @@ export function TaskDetailView({
               </div>
             ) : task.scene_ids && task.scene_ids.length > 0 ? (
               <div className="max-h-48 overflow-y-auto space-y-1 rounded-sp-sm bg-sp-canvas p-2 font-mono text-xs text-sp-text-secondary">
-                {task.scene_ids.map((id, idx) => (
-                  <div key={idx} className="truncate" title={id}>
-                    {id}
+                {task.scene_ids.map((id, idx) => {
+                  const readableId = formatReadableSceneId(id) || id;
+                  return (
+                  <div key={idx} className="truncate" title={readableId}>
+                    {readableId}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <div className="text-xs text-sp-text-muted">{t("downloads.detail.imageryEmpty")}</div>

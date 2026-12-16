@@ -425,25 +425,30 @@ export function NetworkProxySettingsTab() {
 
           {/* Concentric SettingsCardBeard: 自动保存状态提示（静默就地反馈，不使用底部浮动成功弹窗） */}
           <div className="eo-settings-card-beard">
-            <div>
+            <div className="flex h-5 min-w-0 items-center">
               {showSavingSpinner ? (
-                <span role="status" className="text-xs text-sp-text-secondary flex items-center gap-1">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  {t("settings.network.saving")}
+                <span role="status" className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-sp-text-secondary">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <span className="min-w-0 truncate">{t("settings.network.saving")}</span>
                 </span>
               ) : toast && toast.kind !== "error" ? (
                 <span
                   role="status"
                   data-testid="network-autosave-toast"
-                  className="text-xs text-sp-success-text flex items-center gap-1"
+                  title={toast.message}
+                  className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-sp-success-text"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>{toast.message}</span>
+                  <span className="min-w-0 truncate">{toast.message}</span>
                 </span>
               ) : validationError ? (
-                <span role="alert" className="text-xs text-sp-danger-text flex items-center gap-1">
-                  <AlertCircle className="h-3.5 w-3.5" />
-                  {validationError}
+                <span
+                  role="alert"
+                  title={validationError}
+                  className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-sp-danger-text"
+                >
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0 truncate">{validationError}</span>
                 </span>
               ) : null}
             </div>

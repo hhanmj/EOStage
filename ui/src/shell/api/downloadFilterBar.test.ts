@@ -118,7 +118,7 @@ test("taskProductBadgeMeta 细分 Sentinel-1 SLC/GRD 与 NISAR S/L 裁剪/完整
       dataset: "sar.nisar.l.rslc.provisional.v1",
       task_type: "nisar_complete",
     }),
-    { label: "NISAR L · 整档下载", isSubset: false, modeLabel: "整档下载 (Full Archive)" }
+    { label: "NISAR L · 整景下载", isSubset: false, modeLabel: "整景下载 (Full Archive)" }
   );
 });
 
@@ -206,7 +206,7 @@ test("asf.catalog NISAR full-scene tasks never misclassify as Sentinel-1 while r
     dataset: "NISAR",
     source_provider_id: "asf.catalog",
     task_type: "nisar_complete",
-    name: "NISAR L-Band SAR · 整档下载 (2个产品)",
+    name: "NISAR L-Band SAR · 整景下载 (2个产品)",
   });
   assert.ok(nisarFullKey.startsWith("NISAR"), `expected NISAR badge, got: ${nisarFullKey}`);
   assert.ok(!nisarFullKey.includes("Sentinel-1"));
@@ -261,4 +261,15 @@ test("nisarSubsetPlanSummary decodes canonical_intent_json frequency/polarizatio
   });
   assert.equal(withoutEnvelope, "字节区间裁剪 (HTTP Range Subset)");
   assert.ok(!withoutEnvelope!.includes("见任务详情"));
+});
+
+test("NISAR S-Band complete download uses 整景下载 wording instead of 整档下载", () => {
+  assert.deepEqual(
+    taskProductBadgeMeta({
+      category: "scene_download",
+      dataset: "sar.nisar.s.rslc.provisional.v1",
+      task_type: "nisar_complete",
+    }),
+    { label: "NISAR S · 整景下载", isSubset: false, modeLabel: "整景下载 (Full Archive)" },
+  );
 });

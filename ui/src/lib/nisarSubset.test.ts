@@ -2,7 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { DesktopNisarRemoteSubsetCapability } from "./desktopShellBridge.ts";
 import type { SarProduct } from "./generated/v3-contracts.ts";
-import { availableNisarSubsetSelectionsForScenes, commonNisarSubsetSelectionsForScenes } from "./nisarSubset.ts";
+import type { SceneRow } from "../shell/api/types.ts";
+import {
+  BHOONIDHI_COLLECTION_ID,
+  BHOONIDHI_LOGICAL_DATASET,
+  BHOONIDHI_PROFILE_ID,
+  BHOONIDHI_PROVIDER_ID,
+} from "./bhoonidhiSsarCatalog.ts";
+import {
+  availableNisarSubsetSelectionsForSceneRows,
+  availableNisarSubsetSelectionsForScenes,
+  commonNisarSubsetSelectionsForSceneRows,
+  commonNisarSubsetSelectionsForScenes,
+} from "./nisarSubset.ts";
 
 const capability: DesktopNisarRemoteSubsetCapability = {
   feature_id: "nisar_remote_subset_v1",
@@ -79,5 +91,55 @@ test("NISAR subset selections union frequencies across every selected scene", ()
       { frequency: "A", polarizations: ["HH", "HV"] },
       { frequency: "B", polarizations: ["HH"] },
     ],
+  );
+});
+
+test("Bhoonidhi S-Band SceneRow with isro.nrsc.bhoonidhi and prefixed product_id derives S-Band polarizations", () => {
+  const rawProductId =
+    "NISAR_S1_PR_RSLC_029_077_D_086_2500_CRNA_A_20260830T132132_20260830T132141_P00500_N_P_I_001";
+  const prefixedKey =
+    `PROVIDER::${BHOONIDHI_PROVIDER_ID}::COLLECTION::${BHOONIDHI_COLLECTION_ID}::ITEM::${rawProductId}`;
+  const scene: SceneRow = {
+    scene_id: rawProductId,
+    product_key: prefixedKey,
+    product_id: prefixedKey,
+    provider: BHOONIDHI_PROVIDER_ID,
+    dataset: BHOONIDHI_LOGICAL_DATASET,
+    instrument: "SSAR",
+    processing_level: "RSLC",
+    platform: "NISAR",
+    product_type: "RSLC",
+    beam_mode: "W",
+    polarization: "CP",
+    acquisition_datetime: "2026-08-30T13:21:32Z",
+    absolute_orbit: 5712,
+    relative_orbit: 77,
+    path: 77,
+    frame: 86,
+    orbit_direction: "DESCENDING",
+    has_url: true,
+    native_metadata: {
+      logical_dataset: BHOONIDHI_LOGICAL_DATASET,
+      native_collection_id: BHOONIDHI_COLLECTION_ID,
+      collection_profile_id: BHOONIDHI_PROFILE_ID,
+      properties: {
+        Platform: "NISAR",
+        Instrument: "SSAR",
+        Mode: "W",
+        mode: "W",
+        Polarization: "CP",
+        polarization: "CP",
+        provider_collection: BHOONIDHI_COLLECTION_ID,
+        collection_profile_id: BHOONIDHI_PROFILE_ID,
+      },
+    },
+  };
+  assert.deepEqual(
+    availableNisarSubsetSelectionsForSceneRows(capability, [scene]),
+    [{ frequency: "A", polarizations: ["RH", "RV"] }],
+  );
+  assert.deepEqual(
+    commonNisarSubsetSelectionsForSceneRows(capability, [scene]),
+    [{ frequency: "A", polarizations: ["RH", "RV"] }],
   );
 });

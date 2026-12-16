@@ -860,6 +860,11 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        crate::history::clear_task_pin_if_terminal_in_transaction(
+            &transaction,
+            &task.runtime.task_id,
+            &task.runtime.status,
+        )?;
         transaction.execute(
             "INSERT INTO task_events( \
                 event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
@@ -1111,6 +1116,11 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
     if changed != 1 {
         return Err(StoreError::RevisionConflict);
     }
+    crate::history::clear_task_pin_if_terminal_in_transaction(
+        transaction,
+        &runtime.task_id,
+        &runtime.status,
+    )?;
     transaction.execute(
         "INSERT INTO task_events( \
             event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
@@ -1470,6 +1480,11 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        crate::history::clear_task_pin_if_terminal_in_transaction(
+            &transaction,
+            &next.task_id,
+            &next.status,
+        )?;
         transaction.execute(
             "INSERT INTO task_events(event_id,task_id,sequence,occurred_at,event_type,item_id,payload_json,error_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
@@ -2059,6 +2074,11 @@ fn update_task_in_transaction_with_options(
     if changed != 1 {
         return Err(StoreError::RevisionConflict);
     }
+    crate::history::clear_task_pin_if_terminal_in_transaction(
+        transaction,
+        &task.runtime.task_id,
+        &task.runtime.status,
+    )?;
     transaction.execute(
         "INSERT INTO task_events( \
             event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
@@ -2616,6 +2636,11 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        crate::history::clear_task_pin_if_terminal_in_transaction(
+            &transaction,
+            &task.runtime.task_id,
+            &task.runtime.status,
+        )?;
         let payload = serde_json::json!({ "items": items.len(), "grades": grades });
         transaction.execute(
             "INSERT INTO task_events( \
