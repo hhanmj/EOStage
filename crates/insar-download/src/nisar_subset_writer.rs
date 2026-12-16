@@ -871,6 +871,8 @@ struct V2CandidateBootstrap {
     named_path: Option<PathBuf>,
     file: Option<fs::File>,
     identity: CandidateFileIdentity,
+    #[cfg(target_os = "macos")]
+    persisted: bool,
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -915,7 +917,7 @@ impl V2CandidateBootstrap {
 #[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
 impl Drop for V2CandidateBootstrap {
     fn drop(&mut self) {
-        if self.file.take().is_some() {
+        if !self.persisted && self.file.take().is_some() {
             if let Some(path) = &self.named_path {
                 let _ = remove_candidate_if_identity_matches(path, &self.identity);
             }
@@ -10807,6 +10809,47 @@ fn seal_v2_candidate_bootstrap(
 }
 
 #[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+fn is_ephemeral_fskit_exfat_inode(file_id: u64) -> bool {
+    (file_id as i64) < 0
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+fn macos_statfs_is_exfat(stat: &libc::statfs) -> bool {
+    // SAFETY: `stat.f_fstypename` is a NUL-terminated ASCII C string populated by `statfs`/`fstatfs`.
+    let fs_type = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+    fs_type.to_bytes().eq_ignore_ascii_case(b"exfat")
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+fn macos_fd_is_exfat(fd: std::os::fd::RawFd) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `fd` is a live file descriptor and `stat` is writable storage for `fstatfs`.
+    if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstatfs` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    macos_statfs_is_exfat(&stat)
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+fn macos_candidate_identity_compatible(
+    recorded: &CandidateFileIdentity,
+    current: &CandidateFileIdentity,
+    fd: std::os::fd::RawFd,
+) -> bool {
+    if current.same_object(recorded) {
+        return true;
+    }
+    recorded.platform == "unix"
+        && current.platform == "unix"
+        && current.device_id == recorded.device_id
+        && is_ephemeral_fskit_exfat_inode(recorded.file_id)
+        && !is_ephemeral_fskit_exfat_inode(current.file_id)
+        && macos_fd_is_exfat(fd)
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
 fn create_v2_candidate_bootstrap(
     path: &Path,
 ) -> Result<V2CandidateBootstrap, NisarSubsetWriteError> {
@@ -10825,6 +10868,7 @@ fn create_v2_candidate_bootstrap(
         named_path: Some(path.to_path_buf()),
         file: Some(file),
         identity,
+        persisted: false,
     })
 }
 
@@ -10832,11 +10876,13 @@ fn create_v2_candidate_bootstrap(
 fn persist_v2_candidate_bootstrap(
     bootstrap: &mut V2CandidateBootstrap,
 ) -> Result<(), NisarSubsetWriteError> {
-    let file = bootstrap
-        .file
-        .take()
-        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-    drop(file);
+    if bootstrap.file.is_none() || bootstrap.persisted {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
+    // Retain the O_CREAT|O_EXCL open descriptor across HDF5 truncation and write
+    // so macOS FSKit exFAT keeps the kernel vnode pinned while transitioning
+    // from its initial ephemeral 0-byte inode to the committed cluster inode.
+    bootstrap.persisted = true;
     Ok(())
 }
 
@@ -10844,19 +10890,33 @@ fn persist_v2_candidate_bootstrap(
 fn sync_v2_candidate_bootstrap(
     bootstrap: &V2CandidateBootstrap,
 ) -> Result<(), NisarSubsetWriteError> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
     let path = bootstrap
         .named_path
         .as_deref()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let retained = bootstrap
+        .file
+        .as_ref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let retained_identity =
+        candidate_file_identity(retained).map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(CANDIDATE_O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|_| NisarSubsetWriteError::Persistence)?;
-    if !candidate_file_identity(&file)?.same_object(&bootstrap.identity) {
+    let reopened_identity = candidate_file_identity(&file)?;
+    if !reopened_identity.same_object(&retained_identity)
+        || !macos_candidate_identity_compatible(
+            &bootstrap.identity,
+            &reopened_identity,
+            file.as_raw_fd(),
+        )
+    {
         return Err(NisarSubsetWriteError::RecoveryInvalid);
     }
     file.sync_all()
@@ -10867,15 +10927,29 @@ fn sync_v2_candidate_bootstrap(
 fn seal_v2_candidate_bootstrap(
     mut bootstrap: V2CandidateBootstrap,
 ) -> Result<V2CandidateFileGuard, NisarSubsetWriteError> {
+    use std::os::fd::AsRawFd;
+
     bootstrap.sync()?;
     let path = bootstrap
         .named_path
         .take()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let retained = bootstrap
+        .file
+        .take()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let retained_identity = candidate_file_identity(&retained)?;
     let sealed = V2CandidateFileGuard::open_named_immutable(&path)?;
-    if !sealed.identity.same_object(&bootstrap.identity) {
+    if !sealed.identity.same_object(&retained_identity)
+        || !macos_candidate_identity_compatible(
+            &bootstrap.identity,
+            &sealed.identity,
+            sealed.file.as_raw_fd(),
+        )
+    {
         return Err(NisarSubsetWriteError::RecoveryInvalid);
     }
+    drop(retained);
     Ok(sealed)
 }
 
@@ -11043,11 +11117,18 @@ fn remove_candidate_if_identity_matches(
     // SAFETY: `fstatat` returned 0, so `status` is initialized.
     let status = unsafe { status.assume_init() };
     #[allow(clippy::unnecessary_cast)]
+    let inode = status.st_ino as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let inode_matches = inode == expected.file_id
+        || (is_ephemeral_fskit_exfat_inode(expected.file_id)
+            && !is_ephemeral_fskit_exfat_inode(inode)
+            && macos_fd_is_exfat(directory.as_raw_fd()));
+    #[allow(clippy::unnecessary_cast)]
     let same_single_link = status.st_mode & libc::S_IFMT == libc::S_IFREG
         && status.st_nlink == 1
         && expected.platform == "unix"
         && status.st_dev as u64 == expected.device_id
-        && status.st_ino as u64 == expected.file_id;
+        && inode_matches;
     if !same_single_link {
         return Ok(false);
     }

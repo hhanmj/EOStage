@@ -192,3 +192,54 @@ test("100%-transferred running item and task show verifying state instead of stu
   assert.ok(view.getByText("校验中"));
   assert.equal(view.queryByText("估算中…"), null);
 });
+
+test("pre-plan NISAR subset shows planning phase without full-scene denominator or ETA, and completed subset reconciles to output bytes", () => {
+  const prePlanSubset: ApplicationTask = {
+    task_id: "nisar-sband-preplan-ui",
+    revision: 2,
+    category: "scene_download",
+    task_type: "nisar_subset",
+    name: "Bhoonidhi S-Band 裁剪",
+    provider: "Bhoonidhi",
+    dataset: "NISAR_HDF5_SUBSET",
+    status: "running",
+    done_bytes: 190_864_981,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+    network_bytes_received: 190_864_981,
+    bytes_per_second: 0,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const prePlanView = render(<DesktopDownloadDrawer open variant="page" tasks={[prePlanSubset]} />);
+  assert.ok(prePlanView.getByText(/正在准备裁剪任务/));
+  assert.ok(prePlanView.getByText(/网络已接收 182\.0 MB/));
+  assert.equal(prePlanView.queryByText(/35\.4 GB/), null);
+  assert.equal(prePlanView.queryByText(/剩余/), null);
+  prePlanView.unmount();
+
+  const completedSubset: ApplicationTask = {
+    task_id: "nisar-lband-done-ui",
+    revision: 8,
+    category: "scene_download",
+    task_type: "nisar_subset",
+    name: "NISAR L-Band 裁剪完成",
+    provider: "ASF",
+    dataset: "NISAR_HDF5_SUBSET",
+    status: "completed",
+    done_bytes: 365_848_166,
+    total_bytes: 705_481_932,
+    source_total_bytes: 14_252_244_992,
+    network_bytes_received: 247_988_224,
+    items_count: 1,
+    completed_items_count: 1,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const completedView = render(<DesktopDownloadDrawer open variant="page" tasks={[completedSubset]} />);
+  assert.ok(completedView.getByText(/348\.9 MB \/ 348\.9 MB/));
+  assert.ok(completedView.getByText(/网络已接收 236\.5 MB/));
+  assert.equal(completedView.queryByText(/672\.8 MB/), null);
+});

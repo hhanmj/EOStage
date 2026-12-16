@@ -13822,3 +13822,95 @@ fn nisar_v2_inventory_mismatch_never_persists_hostile_identity_values() {
         assert!(reason.chars().count() < 600, "{field}: {reason}");
     }
 }
+
+#[test]
+fn ssar_metadata_planning_coalesces_fragmented_ranges_across_safe_gaps_only() {
+    let mut required = Vec::new();
+    let base = crate::NISAR_LIVE_METADATA_PREFIX_BYTES + 1_000_000;
+    for index in 0..20_u64 {
+        let start = base + index * 40_000;
+        let end = start + 8_192;
+        let category = if index % 3 == 0 {
+            BootstrapCategory::AdditionalGeolocation
+        } else {
+            BootstrapCategory::MetadataDiscovery
+        };
+        required.push(((start, end), category));
+    }
+
+    // Separate cluster where a science chunk sits directly inside a 64 KiB gap,
+    // and another where an already-materialized range sits in a 32 KiB gap.
+    let science_left = (base + 5_000_000, base + 5_008_192);
+    let blocked_science = (base + 5_016_000, base + 5_024_000);
+    let science_right = (base + 5_040_000, base + 5_048_192);
+    required.push((science_left, BootstrapCategory::MetadataDiscovery));
+    required.push((science_right, BootstrapCategory::MetadataDiscovery));
+
+    let mat_left = (base + 6_000_000, base + 6_008_192);
+    let blocked_mat = (base + 6_012_000, base + 6_020_000);
+    let mat_right = (base + 6_032_000, base + 6_040_192);
+    required.push((mat_left, BootstrapCategory::MetadataDiscovery));
+    required.push((mat_right, BootstrapCategory::MetadataDiscovery));
+
+    let materialized = [(0, crate::NISAR_LIVE_METADATA_PREFIX_BYTES), blocked_mat];
+    let all_science = [blocked_science];
+
+    let uncoalesced = coalesce_planning_required_ranges_v2(
+        required.clone(),
+        &materialized,
+        &all_science,
+        0,
+        u64::MAX,
+        0,
+    );
+    assert_eq!(uncoalesced.len(), 24);
+
+    let coalesced = coalesce_planning_required_ranges_v2(
+        required,
+        &materialized,
+        &all_science,
+        512 * 1024,
+        8 * 1024 * 1024,
+        16 * 1024 * 1024,
+    );
+    assert_eq!(
+        coalesced.len(),
+        5,
+        "20 safe fragmented chunks collapse into 1 span while science/materialized bridges stay separated: {coalesced:?}"
+    );
+    assert_eq!(
+        coalesced[0],
+        (
+            (base, base + 19 * 40_000 + 8_192),
+            BootstrapCategory::AdditionalGeolocation
+        )
+    );
+    assert_eq!(coalesced[1].0, science_left);
+    assert_eq!(coalesced[2].0, science_right);
+    assert_eq!(coalesced[3].0, mat_left);
+    assert_eq!(coalesced[4].0, mat_right);
+    assert!(
+        coalesced
+            .iter()
+            .all(|&(range, _)| !tuple_ranges_overlap(range, blocked_science)),
+        "coalesced planning ranges must never touch science bytes"
+    );
+    assert!(
+        coalesced
+            .iter()
+            .all(|&(range, _)| !tuple_ranges_overlap(range, blocked_mat)),
+        "coalesced planning ranges must never overlap already-materialized bytes"
+    );
+}
+
+#[test]
+fn bhoonidhi_rate_limit_remaining_tracks_active_window_and_clears_when_expired() {
+    let url = reqwest::Url::parse("https://bhoonidhi-api.nrsc.gov.in/data/test.h5").unwrap();
+    let other = reqwest::Url::parse("https://datapool.asf.alaska.edu/test.h5").unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "2".parse().unwrap());
+    crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(&url, 206, &headers);
+    assert!(crate::asset_resolver::bhoonidhi::bhoonidhi_rate_limit_remaining(&url).is_some());
+    assert!(crate::asset_resolver::bhoonidhi::bhoonidhi_rate_limit_remaining(&other).is_none());
+}

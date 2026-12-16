@@ -446,6 +446,7 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
         }
     }
 
+    #[cfg(test)]
     fn observed_bytes(&self) -> u64 {
         self.observed_bytes
     }
@@ -1909,18 +1910,14 @@ impl ProductionDownloadWorker {
                 failure.retryable,
             );
         }
-        let accounted_network_bytes = science.accounting().combined_response_body_bytes();
-        let observed_network_bytes = progress_reporter.observed_bytes();
+        let _ = science.accounting().combined_response_body_bytes();
         drop(progress_reporter);
-        let completed_bytes = accounted_network_bytes
-            .max(observed_network_bytes)
-            .saturating_add(artifact_size);
         progress(DownloadItemProgress {
             task_id: work.task.task_id.clone(),
             item_id: work.item.item_id.clone(),
             status: DownloadItemStatus::Completed,
-            bytes_completed: completed_bytes,
-            total_bytes: Some(completed_bytes),
+            bytes_completed: artifact_size,
+            total_bytes: Some(artifact_size),
             bytes_per_second: 0.0,
             attempt: 1,
             updated_at: timestamp_now(),

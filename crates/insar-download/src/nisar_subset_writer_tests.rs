@@ -6415,3 +6415,78 @@ fn uint16_mask_streaming_write_and_validate_preserves_values_and_dtype() {
     super::validate_mask_window_streaming(&out_mask, &material, &blocks, &|| false)
         .expect("validate_mask_window_streaming must verify uint16 mask dataset");
 }
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_candidate_bootstrap_retains_open_fd_across_persist_and_rejects_swapped_path() {
+    let dir = TempDirectory::new("nisar-macos-bootstrap");
+    let candidate_path = dir.0.join("candidate.part");
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    assert!(
+        bootstrap.file.is_some(),
+        "macOS bootstrap must retain its O_CREAT|O_EXCL fd across HDF5 write"
+    );
+    assert!(bootstrap.persisted);
+    fs::write(&candidate_path, b"committed-subset-bytes").unwrap();
+    let sealed = bootstrap.seal().expect("sync and seal succeed");
+    assert_eq!(sealed.identity.size, b"committed-subset-bytes".len() as u64);
+    drop(sealed);
+
+    let swapped_path = dir.0.join("swapped.part");
+    let mut swapped_bootstrap = super::V2CandidateBootstrap::create(&swapped_path).unwrap();
+    swapped_bootstrap.persist_for_write().unwrap();
+    fs::remove_file(&swapped_path).unwrap();
+    fs::write(&swapped_path, b"attacker-swapped-file").unwrap();
+    assert_eq!(
+        swapped_bootstrap.sync(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert!(matches!(
+        swapped_bootstrap.seal(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    ));
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_exfat_ephemeral_inode_rule_is_gated_to_exfat_and_signed_negative_inodes() {
+    use std::os::fd::AsRawFd;
+
+    assert!(super::is_ephemeral_fskit_exfat_inode(
+        18_446_744_073_707_711_155_u64
+    ));
+    assert!(!super::is_ephemeral_fskit_exfat_inode(3_647_517_u64));
+
+    let mut exfat_stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    for (idx, byte) in b"exfat\0".iter().enumerate() {
+        exfat_stat.f_fstypename[idx] = *byte as libc::c_char;
+    }
+    assert!(super::macos_statfs_is_exfat(&exfat_stat));
+
+    let mut apfs_stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    for (idx, byte) in b"apfs\0".iter().enumerate() {
+        apfs_stat.f_fstypename[idx] = *byte as libc::c_char;
+    }
+    assert!(!super::macos_statfs_is_exfat(&apfs_stat));
+
+    let dir = TempDirectory::new("nisar-macos-non-exfat");
+    let path = dir.0.join("probe.h5");
+    let file = fs::File::create(&path).unwrap();
+    let recorded = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: 99,
+        file_id: 18_446_744_073_707_711_155_u64,
+        size: 0,
+    };
+    let committed = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: 99,
+        file_id: 3_647_517_u64,
+        size: 1024,
+    };
+    assert!(
+        !super::macos_candidate_identity_compatible(&recorded, &committed, file.as_raw_fd()),
+        "ephemeral-to-committed inode transition must be rejected on non-exfat mounts"
+    );
+}

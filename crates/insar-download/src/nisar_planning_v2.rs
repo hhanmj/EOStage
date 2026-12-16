@@ -1602,6 +1602,12 @@ impl BootstrapLedger {
         Ok(())
     }
 
+    fn remaining_response_body_budget(&self) -> Result<u64, NisarSubsetPlanningErrorV2> {
+        let (_, accepted_response_bytes) = self.accepted_totals()?;
+        let used = accepted_response_bytes.saturating_add(self.charged_failure_response_bytes);
+        Ok(self.max_response_body_bytes.saturating_sub(used))
+    }
+
     fn check_attempt_budget(
         &self,
         token: &BootstrapReservationToken,
@@ -3494,6 +3500,23 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         http_status: Option<u16>,
         control: &WorkerControl,
     ) -> bool {
+        if http_status == Some(429)
+            && self
+                .resolved_asset_v2()
+                .ok()
+                .and_then(|asset| {
+                    crate::asset_resolver::bhoonidhi::bhoonidhi_rate_limit_remaining(
+                        asset.effective_url(),
+                    )
+                })
+                .is_some()
+        {
+            // Bhoonidhi's APISIX rate-limit deadline is already recorded; let
+            // `wait_for_bhoonidhi_rate_limit_window` sleep the exact window on the
+            // next send instead of stacking an extra 30s backoff wait first.
+            let _ = retry;
+            return control.is_cancelled() || control.is_paused();
+        }
         let backoff = (self.planning_retry_backoff)(retry, http_status);
         crate::nisar_science_transfer_v2::wait_for_science_retry(backoff, control)
     }
@@ -3745,9 +3768,13 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             ) {
                 Ok(result) => break result,
                 Err(NisarSubsetRangeFetchFailureV2::Parse(failure)) => {
-                    if attempt < crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
-                        && metadata_prefix_failure_is_retryable_v2(&failure)
-                    {
+                    let max_attempts = if failure.observation.http_status == Some(429) {
+                        NISAR_PLANNING_RATE_LIMIT_MAX_ATTEMPTS_V2
+                            .max(crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS)
+                    } else {
+                        crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
+                    };
+                    if attempt < max_attempts && metadata_prefix_failure_is_retryable_v2(&failure) {
                         let (charged_requests, charged_response_body_bytes) =
                             actual_failure_charge_v2(&failure.observation);
                         if charged_requests != 0 {
@@ -4134,20 +4161,30 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                 required.push((gap, BootstrapCategory::AdditionalGeolocation));
             }
         }
-        required.sort_unstable_by_key(|(range, _)| *range);
-        let mut canonical_required = Vec::<((u64, u64), BootstrapCategory)>::new();
-        for ((start, end), category) in required {
-            if let Some(((_, previous_end), previous_category)) = canonical_required.last_mut() {
-                if start <= *previous_end {
-                    *previous_end = (*previous_end).max(end);
-                    if matches!(category, BootstrapCategory::AdditionalGeolocation) {
-                        *previous_category = BootstrapCategory::AdditionalGeolocation;
-                    }
-                    continue;
-                }
-            }
-            canonical_required.push(((start, end), category));
-        }
+        let raw_required_bytes = required.iter().fold(0_u64, |acc, ((start, end), _)| {
+            acc.saturating_add(end.saturating_sub(*start))
+        });
+        let remaining_slack = ledger
+            .remaining_response_body_budget()?
+            .saturating_sub(raw_required_bytes);
+        let (max_gap_bytes, max_span_bytes, max_extra_gap_bytes) =
+            if source_validator.content_length >= crate::NISAR_LIVE_METADATA_PREFIX_BYTES {
+                (
+                    NISAR_PLANNING_REQUIRED_COALESCE_MAX_GAP_BYTES_V2,
+                    NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+                    NISAR_PLANNING_REQUIRED_COALESCE_MAX_EXTRA_GAP_BYTES_V2.min(remaining_slack),
+                )
+            } else {
+                (0, u64::MAX, 0)
+            };
+        let canonical_required = coalesce_planning_required_ranges_v2(
+            required,
+            &materialized_ranges,
+            &catalog.all_science_ranges,
+            max_gap_bytes,
+            max_span_bytes,
+            max_extra_gap_bytes,
+        );
         for ((start, end), category) in canonical_required {
             if catalog
                 .all_science_ranges
@@ -5385,6 +5422,61 @@ fn total_request_limit_v2(
     }
 }
 const NISAR_SSAR_V1_DEFAULT_INDEXED_STORAGE_K_V2: usize = 32;
+const NISAR_PLANNING_REQUIRED_COALESCE_MAX_GAP_BYTES_V2: u64 = 512 * 1024;
+const NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2: u64 = 8 * 1024 * 1024;
+const NISAR_PLANNING_REQUIRED_COALESCE_MAX_EXTRA_GAP_BYTES_V2: u64 = 16 * 1024 * 1024;
+const NISAR_PLANNING_RATE_LIMIT_MAX_ATTEMPTS_V2: u32 = 5;
+
+fn coalesce_planning_required_ranges_v2(
+    mut required: Vec<((u64, u64), BootstrapCategory)>,
+    materialized_ranges: &[(u64, u64)],
+    blocked_science_ranges: &[(u64, u64)],
+    max_gap_bytes: u64,
+    max_span_bytes: u64,
+    max_extra_gap_bytes: u64,
+) -> Vec<((u64, u64), BootstrapCategory)> {
+    required.sort_unstable_by_key(|(range, _)| *range);
+    let mut canonical_required = Vec::<((u64, u64), BootstrapCategory)>::new();
+    let mut extra_gap_used = 0_u64;
+    for ((start, end), category) in required {
+        if let Some(((current_start, previous_end), previous_category)) =
+            canonical_required.last_mut()
+        {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                if matches!(category, BootstrapCategory::AdditionalGeolocation) {
+                    *previous_category = BootstrapCategory::AdditionalGeolocation;
+                }
+                continue;
+            }
+            let gap = start.saturating_sub(*previous_end);
+            let candidate_end = (*previous_end).max(end);
+            let candidate_span = candidate_end.saturating_sub(*current_start);
+            let bridge = (*previous_end, start);
+            let overlaps_materialized = materialized_ranges
+                .iter()
+                .any(|range| tuple_ranges_overlap(bridge, *range));
+            let overlaps_science = blocked_science_ranges
+                .iter()
+                .any(|range| tuple_ranges_overlap(bridge, *range));
+            if gap <= max_gap_bytes
+                && candidate_span <= max_span_bytes
+                && extra_gap_used.saturating_add(gap) <= max_extra_gap_bytes
+                && !overlaps_materialized
+                && !overlaps_science
+            {
+                extra_gap_used = extra_gap_used.saturating_add(gap);
+                *previous_end = candidate_end;
+                if matches!(category, BootstrapCategory::AdditionalGeolocation) {
+                    *previous_category = BootstrapCategory::AdditionalGeolocation;
+                }
+                continue;
+            }
+        }
+        canonical_required.push(((start, end), category));
+    }
+    canonical_required
+}
 #[cfg(test)]
 const NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2: [(u64, u64); 3] =
     [(0, 4_015), (4_031, 34_915), (35_627, 96_625)];

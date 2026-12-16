@@ -165,19 +165,20 @@ pub(crate) fn persist_download_result(
             u64::try_from(value).map_err(|_| StoreError::invalid("negative last known total bytes"))
         })
         .transpose()?;
-    let last_known_total_bytes = previous_progress_total_sql
-        .map(|value| {
-            u64::try_from(value).map_err(|_| StoreError::invalid("negative last known total bytes"))
-        })
-        .transpose()?
-        .or(previous_result_total)
-        .or_else(|| {
-            matches!(
-                result.outcome,
-                DownloadOutcome::Completed | DownloadOutcome::Skipped
-            )
-            .then_some(result.bytes_written)
-        });
+    let last_known_total_bytes = if matches!(
+        result.outcome,
+        DownloadOutcome::Completed | DownloadOutcome::Skipped
+    ) {
+        Some(result.bytes_written)
+    } else {
+        previous_progress_total_sql
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| StoreError::invalid("negative last known total bytes"))
+            })
+            .transpose()?
+            .or(previous_result_total)
+    };
     let last_known_total_sql = last_known_total_bytes
         .map(|value| sqlite_integer(value, "last known total bytes"))
         .transpose()?;

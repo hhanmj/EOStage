@@ -280,7 +280,14 @@ impl DesktopCredentialError {
 
     pub const fn reason_zh(&self) -> &'static str {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::StoreUnavailable => {
+                "无法访问系统凭证存储，请检查当前 macOS 用户的钥匙串访问权限。"
+            }
+            #[cfg(target_os = "windows")]
             Self::StoreUnavailable => "无法访问系统凭证存储，请检查当前 Windows 用户的凭证管理器。",
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            Self::StoreUnavailable => "无法访问系统凭证存储，请检查当前用户的系统密钥环服务。",
             Self::InvalidInput => "凭证内容为空或格式不正确，请检查后重新保存。",
         }
     }
@@ -4432,5 +4439,26 @@ mod chunked_secret_tests {
         assert_eq!(fresh_store.writes.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_unavailable_reason_zh_matches_target_os() {
+        let reason = super::DesktopCredentialError::StoreUnavailable.reason_zh();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(reason.contains("macOS"), "unexpected reason: {reason}");
+            assert!(reason.contains("钥匙串"), "unexpected reason: {reason}");
+            assert!(!reason.contains("Windows"), "unexpected reason: {reason}");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(reason.contains("Windows"), "unexpected reason: {reason}");
+            assert!(reason.contains("凭证管理器"), "unexpected reason: {reason}");
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            assert!(!reason.contains("Windows"), "unexpected reason: {reason}");
+            assert!(!reason.contains("macOS"), "unexpected reason: {reason}");
+        }
     }
 }

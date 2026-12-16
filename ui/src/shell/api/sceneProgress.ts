@@ -82,11 +82,21 @@ export function taskPageToSceneItems(
 ): TaskSceneItem[] {
   return page.items.map((entry) => {
     const demDeliverables = extractDemDeliverablesFromMetadata(entry.item.metadata);
+    const isNisarSubset = entry.item.metadata?.delivery_kind === "remote_derived_subset_v2";
+    const status = sceneItemLifecycleStatus(entry.status);
+    const doneBytes = entry.bytes_completed ?? 0;
+    const totalBytes =
+      isNisarSubset &&
+      status === "completed" &&
+      typeof entry.bytes_completed === "number" &&
+      entry.bytes_completed > 0
+        ? entry.bytes_completed
+        : (entry.total_bytes ?? (isNisarSubset ? null : (entry.source_total_bytes ?? null)));
     return {
       scene_id: formatReadableSceneId(entry.item.display_name, entry.item.metadata, entry.item.item_id),
-      status: sceneItemLifecycleStatus(entry.status),
-      done_bytes: entry.bytes_completed ?? 0,
-      total_bytes: entry.total_bytes ?? entry.source_total_bytes ?? null,
+      status,
+      done_bytes: doneBytes,
+      total_bytes: totalBytes,
       ...(entry.orbit_recheck || entry.failure || entry.destination || demDeliverables.length > 0
         ? { item_id: entry.item.item_id }
         : {}),

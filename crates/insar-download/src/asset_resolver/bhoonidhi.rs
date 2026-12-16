@@ -339,6 +339,27 @@ fn rate_limit_deadline() -> &'static Mutex<Option<Instant>> {
     BHOONIDHI_RATE_LIMIT_UNTIL.get_or_init(|| Mutex::new(None))
 }
 
+pub(crate) fn bhoonidhi_rate_limit_remaining(url: &Url) -> Option<Duration> {
+    if !is_bhoonidhi_download_host(url) {
+        return None;
+    }
+    let mut guard = rate_limit_deadline()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match *guard {
+        Some(deadline) => {
+            let now = Instant::now();
+            if deadline > now {
+                Some(deadline.saturating_duration_since(now))
+            } else {
+                *guard = None;
+                None
+            }
+        }
+        None => None,
+    }
+}
+
 /// Waits outside any download slot or mutex if a prior Bhoonidhi response
 /// reported an exhausted rate-limit window. Returns `true` when cancelled.
 pub(crate) fn wait_for_bhoonidhi_rate_limit_window(

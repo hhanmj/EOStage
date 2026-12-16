@@ -176,3 +176,45 @@ test("Bhoonidhi S-Band numeric Scene_Identifier falls back to readable NISAR pro
   });
   assert.equal(items[0].scene_id, productId);
 });
+
+test("NISAR subset items never fall back to full-scene source_total_bytes while active and reconcile completed total_bytes to written bytes", () => {
+  const prePlanActive = pageItem("active", {
+    item: {
+      ...pageItem("active").item,
+      item_id: "nisar-sband-preplan",
+      display_name: "NISAR_S1_PR_RSLC_TEST",
+      metadata: { delivery_kind: "remote_derived_subset_v2" },
+    },
+    bytes_completed: 190_864_981,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+  });
+  const completedStaleTotal = pageItem("completed", {
+    item: {
+      ...pageItem("completed").item,
+      item_id: "nisar-lband-done",
+      display_name: "NISAR_L1_PR_RSLC_TEST",
+      metadata: { delivery_kind: "remote_derived_subset_v2" },
+    },
+    bytes_completed: 365_848_166,
+    total_bytes: 705_481_932,
+    source_total_bytes: 14_252_244_992,
+  });
+
+  const items = taskPageToSceneItems({
+    items: [prePlanActive, completedStaleTotal],
+  });
+
+  assert.deepEqual(items[0], {
+    scene_id: "NISAR_S1_PR_RSLC_TEST",
+    status: "running",
+    done_bytes: 190_864_981,
+    total_bytes: null,
+  });
+  assert.deepEqual(items[1], {
+    scene_id: "NISAR_L1_PR_RSLC_TEST",
+    status: "completed",
+    done_bytes: 365_848_166,
+    total_bytes: 365_848_166,
+  });
+});

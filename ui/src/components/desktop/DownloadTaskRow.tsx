@@ -50,6 +50,7 @@ import { explainErrorCode } from "../../shell/api/errorExplanations.ts";
 import { resolveAccountActionFromError } from "../../shell/api/opticalCreateError.ts";
 import { openTaskOutputErrorText, resolveTaskActionErrorText } from "../../shell/api/taskActionFlow.ts";
 import { formatReadableSceneId, taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
+import { nisarSubsetRunningPhaseLabel } from "../../lib/nisarSubsetTaskPhase.ts";
 import {
   demDeliverableRoleI18nKey,
   extractDemDeliverables,
@@ -673,7 +674,11 @@ export function DownloadTaskRow({
             : t("downloads.row.sceneCount", { done, total: task.items_count }),
       });
     }
-    const sizeText = taskCardSizeLine(task, formatBytes);
+    const effectiveSizeTask =
+      isNisarSubsetTask && task.status === "completed" && task.done_bytes > 0
+        ? { ...task, total_bytes: task.done_bytes }
+        : task;
+    const sizeText = taskCardSizeLine(effectiveSizeTask, formatBytes);
     const showFinalSize = (!isDem || task.status === "completed") && (!isOrbitTask || hasTotalBytes);
     if (showFinalSize && sizeText) line2Parts.push({ text: sizeText });
     if (typeof task.network_bytes_received === "number" || isDem) {
@@ -681,6 +686,11 @@ export function DownloadTaskRow({
         text: t("downloads.row.networkReceived", {
           bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
         }),
+      });
+    }
+    if (isNisarSubsetTask && task.status === "running" && !hasTotalBytes) {
+      line2Parts.push({
+        text: nisarSubsetRunningPhaseLabel({ active_downloads: [{ bytes: 0 }] }),
       });
     }
     if (task.status === "running" && !isTaskFinalizing) {
@@ -1159,10 +1169,14 @@ export function DownloadTaskRow({
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
               {sceneItems.map((item) => {
-                const itemTotal =
+                const rawItemTotal =
                   typeof item.total_bytes === "number" && item.total_bytes > 0
                     ? item.total_bytes
                     : null;
+                const itemTotal =
+                  isNisarSubsetTask && item.status === "completed" && item.done_bytes > 0
+                    ? item.done_bytes
+                    : rawItemTotal;
                 const fallbackItemEst =
                   itemTotal === null && item.status !== "completed"
                     ? (lookupSceneItemSubsetEstimate(task.task_id, item.scene_id) ??
@@ -1198,13 +1212,20 @@ export function DownloadTaskRow({
                           className="font-mono text-xs flex-1 text-sp-text"
                         />
                         <div className="w-24 h-1 rounded-full bg-sp-line overflow-hidden shrink-0">
-                          <div
-                            className={cn(
-                              "h-full rounded-full transition-[width] duration-base",
-                              sceneProgressBarFill(item.status)
-                            )}
-                            style={{ width: `${itemPercent}%` }}
-                          />
+                          {item.status === "running" && !itemDenominator ? (
+                            <div
+                              data-testid="scene-indeterminate-bar"
+                              className="h-full w-1/3 bg-sp-accent rounded-full progress-indeterminate-bar"
+                            />
+                          ) : (
+                            <div
+                              className={cn(
+                                "h-full rounded-full transition-[width] duration-base",
+                                sceneProgressBarFill(item.status)
+                              )}
+                              style={{ width: `${itemPercent}%` }}
+                            />
+                          )}
                         </div>
                         <span className="font-mono tabular-nums text-xs text-sp-text-muted shrink-0 text-right min-w-[7.75rem] whitespace-nowrap">
                           {itemTotal ? (
