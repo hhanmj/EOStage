@@ -1592,6 +1592,27 @@ fn compute_bounded_tile_shape(
     tile
 }
 
+fn compute_bounded_hdf5_chunk_shape(
+    out_count: &[hsize_t],
+    elem_size: usize,
+    max_chunk_bytes: usize,
+) -> Vec<hsize_t> {
+    let capped: Vec<hsize_t> = out_count.iter().map(|&c| c.clamp(1, 512)).collect();
+    compute_bounded_tile_shape(&capped, elem_size, max_chunk_bytes)
+}
+
+fn is_ancillary_mask_dataset(rel_path: &str) -> bool {
+    let leaf = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    leaf == "mask" || leaf == "inputDataExceptionMask" || leaf.ends_with("Mask")
+}
+
+fn container_has_science_datasets(container: &GridContainerWindow) -> bool {
+    container
+        .sliced_2d
+        .iter()
+        .any(|rel| !is_ancillary_mask_dataset(rel))
+}
+
 fn copy_dataset_hyperslab_raw(
     src_ds: &hdf5::Dataset,
     dst_parent: &H5Group,
@@ -1833,7 +1854,7 @@ fn copy_dataset_hyperslab_with_budget(
     }
     let total_bytes = total_elems.saturating_mul(ty_size as u64);
     if total_bytes > 64 * 1024 && out_count.iter().all(|&c| c > 0) {
-        let chunks: Vec<hsize_t> = out_count.iter().map(|&c| c.clamp(1, 512)).collect();
+        let chunks = compute_bounded_hdf5_chunk_shape(&out_count, ty_size.max(1), max_buf_bytes);
         hdf5::sync::sync(|| unsafe {
             let _ = H5Pset_chunk(dcpl.id(), ndims, chunks.as_ptr());
             let _ = H5Pset_deflate(dcpl.id(), 4);
@@ -3581,8 +3602,7 @@ fn run_subset_internal(
         .map(|c| (c.ny, c.nx))
         .unwrap_or((0, 0));
     for plan in &mut freq_plans {
-        plan.containers
-            .retain(|c| !c.sliced_2d.is_empty() || !c.anomalous_mask_datasets.is_empty());
+        plan.containers.retain(container_has_science_datasets);
     }
     freq_plans.retain(|p| !p.containers.is_empty());
     if freq_plans.is_empty() {
@@ -6647,6 +6667,180 @@ mod tests {
                 }
             }
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mask_only_secondary_frequency_is_dropped_when_filter_selects_other_pol_plus_mask() {
+        let root = test_temp_root("mask_only_freq_b");
+        let source = root.join("src.h5");
+        let ny = 24usize;
+        let nx = 24usize;
+        let xc: Vec<f64> = (0..nx).map(|i| 525_000.0 + i as f64 * 80.0).collect();
+        let yc: Vec<f64> = (0..ny).map(|i| 3_526_000.0 - i as f64 * 80.0).collect();
+        {
+            let h5 = H5File::create(&source).unwrap();
+            let lsar = h5
+                .create_group("science")
+                .unwrap()
+                .create_group("LSAR")
+                .unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            ident
+                .new_dataset::<hdf5::types::FixedAscii<2>>()
+                .shape([2])
+                .create("listOfFrequencies")
+                .unwrap()
+                .write(&[
+                    hdf5::types::FixedAscii::<2>::from_ascii("A").unwrap(),
+                    hdf5::types::FixedAscii::<2>::from_ascii("B").unwrap(),
+                ])
+                .unwrap();
+
+            let gslc = lsar.create_group("GSLC").unwrap();
+            let grids = gslc.create_group("grids").unwrap();
+            for (fname, sci_ds) in [("frequencyA", "HH"), ("frequencyB", "VV")] {
+                let fg = grids.create_group(fname).unwrap();
+                fg.new_dataset::<i32>()
+                    .create("projection")
+                    .unwrap()
+                    .write_scalar(&32650i32)
+                    .unwrap();
+                fg.new_dataset::<f64>()
+                    .shape([nx])
+                    .create("xCoordinates")
+                    .unwrap()
+                    .write(&xc)
+                    .unwrap();
+                fg.new_dataset::<f64>()
+                    .shape([ny])
+                    .create("yCoordinates")
+                    .unwrap()
+                    .write(&yc)
+                    .unwrap();
+                fg.new_dataset::<TestCplx32>()
+                    .shape([ny, nx])
+                    .create(sci_ds)
+                    .unwrap()
+                    .write(
+                        &ndarray::Array2::from_shape_vec(
+                            (ny, nx),
+                            vec![TestCplx32 { r: 1.0, i: 0.25 }; ny * nx],
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                fg.new_dataset::<u16>()
+                    .shape([ny, nx])
+                    .create("inputDataExceptionMask")
+                    .unwrap()
+                    .write(&ndarray::Array2::<u16>::from_elem((ny, nx), 3))
+                    .unwrap();
+            }
+        }
+
+        let raw = Arc::new(fs::read(&source).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw.clone());
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_MASK_ONLY_B".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.275, 31.875],
+            output_dir: root.join("out"),
+            frequency: None,
+            datasets: Some(vec!["HH".to_owned(), "inputDataExceptionMask".to_owned()]),
+            estimated_subset_bytes: None,
+            frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+        };
+        let res = execute_remote_nisar_subset(&req)
+            .expect("frequencyA with HH + inputDataExceptionMask must succeed");
+        let _ = srv.join();
+
+        assert_eq!(res.frequency, "frequencyA");
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let listed = read_string_list(
+            &out_h5
+                .dataset("/science/LSAR/identification/listOfFrequencies")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed, vec!["A".to_owned()]);
+        assert!(out_h5
+            .dataset("/science/LSAR/GSLC/grids/frequencyA/HH")
+            .is_ok());
+        assert!(out_h5
+            .dataset("/science/LSAR/GSLC/grids/frequencyA/inputDataExceptionMask")
+            .is_ok());
+        assert!(
+            out_h5.group("/science/LSAR/GSLC/grids/frequencyB").is_err(),
+            "frequencyB with only ancillary inputDataExceptionMask must be dropped"
+        );
+
+        let (url_mask_only, _, srv_mask_only) = spawn_range_http_server(raw);
+        let req_mask_only = NisarMultilevelSubsetRequest {
+            url: url_mask_only,
+            datasets: Some(vec!["inputDataExceptionMask".to_owned()]),
+            output_dir: root.join("out_mask_only"),
+            ..req
+        };
+        let err = execute_remote_nisar_subset(&req_mask_only).unwrap_err();
+        let _ = srv_mask_only.join();
+        assert!(err.contains("NISAR_NO_MATCHING_DATASETS"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_hdf5_chunk_shape_caps_large_metadata_cube_within_budget() {
+        let cube_3d = compute_bounded_hdf5_chunk_shape(&[32, 4096, 4096], 8, MAX_COPY_BUFFER_BYTES);
+        assert_eq!(cube_3d, vec![24, 512, 512]);
+        let chunk_bytes_3d = cube_3d.iter().copied().product::<u64>() * 8;
+        assert!(
+            chunk_bytes_3d <= MAX_COPY_BUFFER_BYTES as u64,
+            "decoded 3D chunk bytes {chunk_bytes_3d} exceeded {MAX_COPY_BUFFER_BYTES}"
+        );
+
+        let cube_4d =
+            compute_bounded_hdf5_chunk_shape(&[16, 32, 1024, 1024], 8, MAX_COPY_BUFFER_BYTES);
+        let chunk_bytes_4d = cube_4d.iter().copied().product::<u64>() * 8;
+        assert!(
+            chunk_bytes_4d <= MAX_COPY_BUFFER_BYTES as u64,
+            "decoded 4D chunk bytes {chunk_bytes_4d} exceeded {MAX_COPY_BUFFER_BYTES}"
+        );
+
+        // End-to-end check: dataset > 64 KiB gets HDF5 deflate chunking bounded by `max_buf_bytes`.
+        let root = test_temp_root("bounded_h5_chunk");
+        let src_path = root.join("src.h5");
+        let dst_path = root.join("dst.h5");
+        let shape = [4usize, 40usize, 64usize]; // 81,920 bytes (> 64 KiB threshold)
+        {
+            let src_h5 = H5File::create(&src_path).unwrap();
+            src_h5
+                .new_dataset::<f64>()
+                .shape(shape)
+                .create("cube")
+                .unwrap()
+                .write(&ndarray::Array3::<f64>::zeros(shape))
+                .unwrap();
+        }
+        {
+            let src_h5 = H5File::open(&src_path).unwrap();
+            let src_ds = src_h5.dataset("cube").unwrap();
+            let dst_h5 = H5File::create(&dst_path).unwrap();
+            let dst_root = dst_h5.group("/").unwrap();
+            copy_dataset_hyperslab_with_budget(&src_ds, &dst_root, "cube", None, 8192)
+                .expect("chunked copy under 8 KiB budget must succeed");
+            dst_h5.flush().unwrap();
+        }
+        let dst_h5 = H5File::open(&dst_path).unwrap();
+        let actual_chunk = dst_h5.dataset("cube").unwrap().chunk().unwrap();
+        let actual_chunk_bytes = actual_chunk.iter().product::<usize>() * 8;
+        assert!(
+            actual_chunk_bytes <= 8192,
+            "HDF5 chunk {actual_chunk:?} ({actual_chunk_bytes} B) exceeded 8192 B budget"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
