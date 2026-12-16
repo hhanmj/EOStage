@@ -697,3 +697,38 @@ fn auth_refresh_reuses_the_identical_policy_plan_and_transfer_session() {
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0], sessions[1]);
 }
+
+#[test]
+fn frozen_product_profile_accepts_future_v2_crid_and_spec_without_whitelist() {
+    let context = crate::NisarRslcValidationContext::from_frozen_product_profile(
+        "NISAR_L1_PR_RSLC_001_001_A_001_4005_QPDH_A_20260101T000000_20260101T000010_P05099_F_N_J_001",
+        Some("HH+HV"),
+        None,
+        "P05099",
+        "1.7.0",
+        insar_provider::catalog::NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+    )
+    .expect("future valid V2 CRID and specification version resolve cleanly");
+    assert_eq!(context.crid(), Some("P05099"));
+    assert_eq!(context.product_specification_version(), "1.7.0");
+
+    assert!(crate::NisarRslcValidationContext::from_frozen_product_profile(
+        "NISAR_L1_PR_RSLC_001_001_A_001_4005_QPDH_A_20260101T000000_20260101T000010_P05023_F_N_J_001",
+        Some("HH+HV"),
+        None,
+        "P05099",
+        "1.7.0",
+        insar_provider::catalog::NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+    )
+    .is_err());
+
+    assert!(crate::NisarRslcValidationContext::from_frozen_product_profile(
+        "NISAR_L1_PR_RSLC_001_001_A_001_4005_QPDH_A_20260101T000000_20260101T000010_P05099_F_N_J_001",
+        Some("HH+HV"),
+        None,
+        "P05099",
+        "1.2.1",
+        insar_provider::catalog::NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+    )
+    .is_err());
+}

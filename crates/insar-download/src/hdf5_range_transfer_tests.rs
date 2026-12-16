@@ -1861,3 +1861,37 @@ fn cross_origin_loopback_redirect_drops_runtime_access_and_never_persists_it() {
         assert!(!sidecar.contains(forbidden));
     }
 }
+
+#[test]
+fn sband_v1_validity_mask_dataset_path_resolves_ssar_dynamically() {
+    let mut sband_request = request();
+    sband_request.mapping.windows[0].swath = "SSAR_RSLC".to_owned();
+    sband_request.mapping.windows[0].dataset_path =
+        "/science/SSAR/RSLC/swaths/frequencyA/HH".to_owned();
+    sband_request.mapping.windows[0].validity_mask_required = true;
+    sband_request.expected_output.estimated_remote_bytes = 24;
+
+    assert_eq!(
+        super::validity_mask_dataset_path(&sband_request.mapping.windows[0]).unwrap(),
+        "/science/SSAR/RSLC/swaths/frequencyA/inputDataExceptionMask"
+    );
+
+    let mut ssar_science = physical(0, 8, 20);
+    ssar_science.dataset_path = "/science/SSAR/RSLC/swaths/frequencyA/HH".to_owned();
+    let lsar_mask = mask_physical(0, 24, 36);
+    let mut ssar_mask = lsar_mask.clone();
+    ssar_mask.dataset_path =
+        "/science/SSAR/RSLC/swaths/frequencyA/inputDataExceptionMask".to_owned();
+
+    assert!(super::chunk_maps_to_request(&sband_request, &ssar_mask));
+    assert!(!super::chunk_maps_to_request(&sband_request, &lsar_mask));
+    super::validate_science_chunk_coverage(&sband_request, &[ssar_science.clone(), ssar_mask])
+        .expect("SSAR chunk coverage must resolve SSAR inputDataExceptionMask dynamically");
+
+    let mismatched =
+        super::validate_science_chunk_coverage(&sband_request, &[ssar_science, lsar_mask]);
+    assert_eq!(
+        mismatched.unwrap_err(),
+        Hdf5RangeTransferError::WindowIdentityMismatch
+    );
+}

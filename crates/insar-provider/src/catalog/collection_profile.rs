@@ -265,8 +265,70 @@ static NISAR_P05036_PRODUCT_SPECIFICATION_PROFILE: NisarRslcProductSpecification
         resolver_policy_id: NISAR_RESOLVER_POLICY_ID_V2,
     };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NisarRslcResolvedSpecificationProfile {
+    pub registry_version: u32,
+    pub crid: String,
+    pub product_specification_version: String,
+    pub resolver_policy_id: &'static str,
+}
+
+impl From<&NisarRslcProductSpecificationProfile> for NisarRslcResolvedSpecificationProfile {
+    fn from(profile: &NisarRslcProductSpecificationProfile) -> Self {
+        Self {
+            registry_version: profile.registry_version,
+            crid: profile.crid.to_owned(),
+            product_specification_version: profile.product_specification_version.to_owned(),
+            resolver_policy_id: profile.resolver_policy_id,
+        }
+    }
+}
+
+pub fn is_valid_nisar_crid(crid: &str) -> bool {
+    let bytes = crid.as_bytes();
+    (5..=8).contains(&bytes.len())
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+        && bytes[1..].iter().any(|byte| byte.is_ascii_digit())
+}
+
+pub fn parse_nisar_semver(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_valid_nisar_product_specification_version(version: &str) -> bool {
+    parse_nisar_semver(version).is_some()
+}
+
+/// Extracts the CRID token (e.g. `P05023`, `P00500`) from a standard NISAR
+/// granule identifier or HDF5 filename when present.
+pub fn extract_nisar_granule_crid(identifier: &str) -> Option<&str> {
+    let stem = identifier.strip_suffix(".h5").unwrap_or(identifier);
+    let mut parts = stem.split('_');
+    if parts.next()? != "NISAR" {
+        return None;
+    }
+    stem.split('_')
+        .skip(4)
+        .find(|part| is_valid_nisar_crid(part))
+}
+
+pub fn nisar_granule_crid_matches(identifier: &str, crid: &str) -> bool {
+    extract_nisar_granule_crid(identifier).is_none_or(|embedded| embedded == crid)
+}
+
 /// Closed bridge for CMR records that expose a CRID but do not expose the
-/// productSpecificationVersion stored in the complete HDF5 product.
+/// productSpecificationVersion stored in the complete HDF5 product, plus
+/// schema-driven V2 release resolution for explicit CRID + specification version pairs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NisarRslcProductSpecificationProfileRegistry;
 
@@ -281,6 +343,36 @@ impl NisarRslcProductSpecificationProfileRegistry {
             NISAR_P05036_CRID => Some(&NISAR_P05036_PRODUCT_SPECIFICATION_PROFILE),
             _ => None,
         }
+    }
+
+    pub fn resolve_v2_release(
+        &self,
+        crid: &str,
+        product_specification_version: Option<&str>,
+        registry_version: u32,
+    ) -> Option<NisarRslcResolvedSpecificationProfile> {
+        if registry_version != self.version() || !is_valid_nisar_crid(crid) {
+            return None;
+        }
+        if let Some(known) = self.for_crid(crid) {
+            if let Some(spec_version) = product_specification_version {
+                if spec_version != known.product_specification_version {
+                    return None;
+                }
+            }
+            return Some(NisarRslcResolvedSpecificationProfile::from(known));
+        }
+        let spec_version = product_specification_version?;
+        let parsed = parse_nisar_semver(spec_version)?;
+        if parsed < (1, 5, 0) {
+            return None;
+        }
+        Some(NisarRslcResolvedSpecificationProfile {
+            registry_version,
+            crid: crid.to_owned(),
+            product_specification_version: spec_version.to_owned(),
+            resolver_policy_id: NISAR_RESOLVER_POLICY_ID_V2,
+        })
     }
 }
 

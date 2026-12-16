@@ -10,17 +10,17 @@ use insar_provider::asf::nisar::{
     NISAR_MAX_NATIVE_ROLE_BYTES, NISAR_MAX_RAW_RESOURCE_ENTRIES,
 };
 use insar_provider::catalog::{
-    CollectionProfileRegistry, NisarRslcProductSpecificationProfileRegistry, NISAR_BAND,
-    NISAR_COLLECTION_SHORT_NAME, NISAR_COLLECTION_VERSION, NISAR_FILENAME_RULE_ID,
-    NISAR_FLIGHT_DIRECTIONS, NISAR_FRAME_COVERAGES, NISAR_FREQUENCY_A_POLARIZATIONS,
-    NISAR_FREQUENCY_B_POLARIZATIONS, NISAR_IDENTITY_RULE_ID, NISAR_LOGICAL_DATASET,
-    NISAR_LOOK_DIRECTIONS, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
-    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
-    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PRODUCTION_CONFIGURATION, NISAR_PROFILE_ID,
-    NISAR_PROVIDER_ID, NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID, NISAR_QUALITY_STATUS,
-    NISAR_RANGE_BANDWIDTHS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
-    NISAR_RESOLVER_POLICY_ID_V1, NISAR_RESOLVER_POLICY_ID_V2, NISAR_SCIENCE_LEVEL,
-    NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_LOGICAL_DATASET,
+    nisar_granule_crid_matches, CollectionProfileRegistry,
+    NisarRslcProductSpecificationProfileRegistry, NISAR_BAND, NISAR_COLLECTION_SHORT_NAME,
+    NISAR_COLLECTION_VERSION, NISAR_FILENAME_RULE_ID, NISAR_FLIGHT_DIRECTIONS,
+    NISAR_FRAME_COVERAGES, NISAR_FREQUENCY_A_POLARIZATIONS, NISAR_FREQUENCY_B_POLARIZATIONS,
+    NISAR_IDENTITY_RULE_ID, NISAR_LOGICAL_DATASET, NISAR_LOOK_DIRECTIONS,
+    NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05036_CRID,
+    NISAR_PRODUCTION_CONFIGURATION, NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+    NISAR_PROFILE_ID, NISAR_PROVIDER_ID, NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID,
+    NISAR_QUALITY_STATUS, NISAR_RANGE_BANDWIDTHS, NISAR_REQUIRED_PRODUCT_TYPE,
+    NISAR_RESOLVER_POLICY_ID, NISAR_RESOLVER_POLICY_ID_V1, NISAR_RESOLVER_POLICY_ID_V2,
+    NISAR_SCIENCE_LEVEL, NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_LOGICAL_DATASET,
     NISAR_VALIDATED_NATIVE_COLLECTION_ID, NISAR_VALIDATED_PROFILE_ID,
     NISAR_VALIDATED_QUALITY_STATUS, NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID,
 };
@@ -106,8 +106,7 @@ pub(super) fn evaluate_nisar_remote_subset_resolver_eligibility(
         expected_collection_id,
         expected_product_family,
         expected_quality_status,
-        expected_crid,
-        expected_specification_version,
+        disallowed_known_crid,
     ) = match policy.policy_id {
         NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID => (
             NISAR_PROVISIONAL_REMOTE_SUBSET_POLICY_ID,
@@ -116,8 +115,7 @@ pub(super) fn evaluate_nisar_remote_subset_resolver_eligibility(
             NISAR_NATIVE_COLLECTION_ID,
             NISAR_COLLECTION_SHORT_NAME,
             NISAR_QUALITY_STATUS,
-            NISAR_P05023_CRID,
-            NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
+            NISAR_P05036_CRID,
         ),
         NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID => (
             NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID,
@@ -126,8 +124,7 @@ pub(super) fn evaluate_nisar_remote_subset_resolver_eligibility(
             NISAR_VALIDATED_NATIVE_COLLECTION_ID,
             NISAR_VALIDATED_COLLECTION_SHORT_NAME,
             NISAR_VALIDATED_QUALITY_STATUS,
-            NISAR_P05036_CRID,
-            NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+            NISAR_P05023_CRID,
         ),
         _ => return invalid(ExecutionPolicyError::ResolverProfileMismatch),
     };
@@ -154,12 +151,23 @@ pub(super) fn evaluate_nisar_remote_subset_resolver_eligibility(
     {
         return ResolverCutoverEligibility::Ineligible(EligibilityReason::CollectionProfile);
     }
+    let Some(resolved_release) = metadata_text(item, "crid").and_then(|crid| {
+        NisarRslcProductSpecificationProfileRegistry.resolve_v2_release(
+            crid,
+            metadata_text(item, "product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+    }) else {
+        return ResolverCutoverEligibility::Ineligible(EligibilityReason::ProductType);
+    };
+    if resolved_release.crid == disallowed_known_crid
+        || !nisar_granule_crid_matches(&item.display_name, &resolved_release.crid)
+    {
+        return ResolverCutoverEligibility::Ineligible(EligibilityReason::ProductType);
+    }
     if metadata_text(item, "product_family") != Some(expected_product_family)
         || metadata_text(item, "processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE)
         || metadata_text(item, "quality_status") != Some(expected_quality_status)
-        || metadata_text(item, "crid") != Some(expected_crid)
-        || metadata_text(item, "product_specification_version")
-            != Some(expected_specification_version)
         || !["frequency_a_polarization", "frequency_b_polarization"]
             .into_iter()
             .any(|key| metadata_text(item, key).is_some_and(|value| !value.is_empty()))
@@ -522,15 +530,24 @@ fn valid_nisar_scope(
     let product_specification_profile_matches = policy_id == NISAR_RESOLVER_POLICY_ID_V1
         || (policy_id == NISAR_RESOLVER_POLICY_ID_V2
             && property_text("crid")
-                .and_then(|crid| NisarRslcProductSpecificationProfileRegistry.for_crid(crid))
+                .zip(
+                    properties
+                        .get("product_specification_profile_registry_version")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok()),
+                )
+                .and_then(|(crid, registry_version)| {
+                    NisarRslcProductSpecificationProfileRegistry.resolve_v2_release(
+                        crid,
+                        property_text("product_specification_version"),
+                        registry_version,
+                    )
+                })
                 .is_some_and(|profile| {
                     property_text("product_specification_version")
-                        == Some(profile.product_specification_version)
-                        && properties
-                            .get("product_specification_profile_registry_version")
-                            .and_then(Value::as_u64)
-                            == Some(u64::from(profile.registry_version))
+                        == Some(profile.product_specification_version.as_str())
                         && profile.resolver_policy_id == policy_id
+                        && nisar_granule_crid_matches(&item.display_name, &profile.crid)
                 }));
     identity_matches
         && scope_matches
@@ -1003,4 +1020,137 @@ fn forbidden_scope_text(value: &str) -> bool {
 
 fn exact_keys(map: &Map<String, Value>, expected: &[&str]) -> bool {
     map.len() == expected.len() && expected.iter().all(|key| map.contains_key(*key))
+}
+
+#[cfg(test)]
+mod tests {
+    use insar_core::{
+        provider_product_key, stable_asset_key, AssetAccessDescriptor, AssetAccessScheme,
+        AssetExecutionAuthority, AssetExecutionPolicy, AssetResolverParameters, AssetRole,
+        FrozenAssetAccess, SnapshotItem, StableAssetReference,
+    };
+    use insar_provider::catalog::{
+        NISAR_PROVIDER_ID, NISAR_VALIDATED_COLLECTION_SHORT_NAME, NISAR_VALIDATED_LOGICAL_DATASET,
+        NISAR_VALIDATED_NATIVE_COLLECTION_ID, NISAR_VALIDATED_PROFILE_ID,
+        NISAR_VALIDATED_QUALITY_STATUS, NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID,
+    };
+    use serde_json::{Map, Value};
+
+    use crate::execution_policy::{
+        evaluate_resolver_cutover_eligibility, AsfCollectionProfileRegistry,
+        AssetExecutionPolicyRegistry, ResolverCutoverEligibility,
+    };
+    use crate::NISAR_SUBSET_V2_DELIVERY_KIND;
+
+    #[test]
+    fn remote_subset_v2_eligibility_accepts_future_crid_and_spec_without_whitelist() {
+        let granule = "NISAR_L1_PR_RSLC_001_001_A_001_4005_QPDH_A_20260101T000000_20260101T000010_P05099_F_N_J_001";
+        let file_name = format!("{granule}.h5");
+        let href = format!("https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{file_name}");
+        let product_key = provider_product_key(
+            NISAR_PROVIDER_ID,
+            NISAR_VALIDATED_NATIVE_COLLECTION_ID,
+            granule,
+        )
+        .unwrap();
+        let stable_key = stable_asset_key(&product_key, "data").unwrap();
+        let item = SnapshotItem {
+            provider_id: NISAR_PROVIDER_ID.to_owned(),
+            item_id: product_key.clone(),
+            display_name: granule.to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            payload: Map::new(),
+            execution_policy: Some(AssetExecutionPolicy {
+                authority: AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: NISAR_VALIDATED_REMOTE_SUBSET_POLICY_ID.to_owned(),
+                collection_profile_id: Some(NISAR_VALIDATED_PROFILE_ID.to_owned()),
+            }),
+            asset_access: Some(FrozenAssetAccess {
+                reference: StableAssetReference {
+                    provider_id: NISAR_PROVIDER_ID.to_owned(),
+                    collection_id: NISAR_VALIDATED_NATIVE_COLLECTION_ID.to_owned(),
+                    provider_product_id: granule.to_owned(),
+                    provider_product_key: product_key.clone(),
+                    canonical_product_key: None,
+                    asset_key: "data".to_owned(),
+                    stable_asset_key: stable_key,
+                },
+                descriptor: AssetAccessDescriptor {
+                    resolver_id: "earthdata_https".to_owned(),
+                    scheme: AssetAccessScheme::EarthdataHttps,
+                    stable_href: Some(href),
+                    requires_credentials: true,
+                    credential_profile: Some("earthdata-default".to_owned()),
+                    resolver_parameters: AssetResolverParameters {},
+                },
+                role: AssetRole::Primary,
+                file_name: Some(file_name),
+                expected_size_bytes: Some(26_000_000_000),
+                checksum_algorithm: None,
+                checksum_value: None,
+            }),
+            metadata: Map::from_iter([
+                (
+                    "delivery_kind".to_owned(),
+                    Value::String(NISAR_SUBSET_V2_DELIVERY_KIND.to_owned()),
+                ),
+                (
+                    "dataset".to_owned(),
+                    Value::String(NISAR_VALIDATED_LOGICAL_DATASET.to_owned()),
+                ),
+                (
+                    "logical_dataset".to_owned(),
+                    Value::String(NISAR_VALIDATED_LOGICAL_DATASET.to_owned()),
+                ),
+                (
+                    "native_collection_id".to_owned(),
+                    Value::String(NISAR_VALIDATED_NATIVE_COLLECTION_ID.to_owned()),
+                ),
+                (
+                    "collection_profile_id".to_owned(),
+                    Value::String(NISAR_VALIDATED_PROFILE_ID.to_owned()),
+                ),
+                (
+                    "product_family".to_owned(),
+                    Value::String(NISAR_VALIDATED_COLLECTION_SHORT_NAME.to_owned()),
+                ),
+                (
+                    "processing_level".to_owned(),
+                    Value::String("RSLC".to_owned()),
+                ),
+                (
+                    "quality_status".to_owned(),
+                    Value::String(NISAR_VALIDATED_QUALITY_STATUS.to_owned()),
+                ),
+                ("crid".to_owned(), Value::String("P05099".to_owned())),
+                (
+                    "product_specification_version".to_owned(),
+                    Value::String("1.7.0".to_owned()),
+                ),
+                (
+                    "frequency_a_polarization".to_owned(),
+                    Value::String("HH+HV".to_owned()),
+                ),
+                (
+                    "provider_product_id".to_owned(),
+                    Value::String(granule.to_owned()),
+                ),
+                (
+                    "provider_product_key".to_owned(),
+                    Value::String(product_key),
+                ),
+            ]),
+        };
+
+        let result = evaluate_resolver_cutover_eligibility(
+            &item,
+            &AsfCollectionProfileRegistry,
+            &AssetExecutionPolicyRegistry,
+        );
+        assert!(
+            matches!(result, ResolverCutoverEligibility::Eligible(_)),
+            "expected P05099 / 1.7.0 remote subset eligibility, got {result:?}"
+        );
+    }
 }

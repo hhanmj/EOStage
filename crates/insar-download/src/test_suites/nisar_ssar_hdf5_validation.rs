@@ -2,7 +2,8 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::nisar_ssar_hdf5_support::{
-    create_valid, create_valid_with_geolocation_shape, item_for_coverage, item_for_pole, mutate,
+    add_valid_frequency_b, create_valid, create_valid_with_geolocation_shape, item_for_coverage,
+    item_for_crid, item_for_pole, mutate, replace_mask_with_uint16, set_release_metadata,
     FixtureDirectory, Mutation, BASE_ITEM,
 };
 use crate::nisar_ssar_hdf5_validation::{NisarSsarHdf5Validator, NisarSsarRslcValidationContext};
@@ -212,6 +213,10 @@ fn identification_frequency_and_channel_contract_fail_closed() {
         Mutation::WrongImageType,
         Mutation::WrongImageRank,
         Mutation::LsarRoot,
+        Mutation::MissingSwathZeroDoppler,
+        Mutation::MissingFrequencySlantRange,
+        Mutation::MissingOrbitMetadata,
+        Mutation::InvalidMaskDtype,
     ];
     for mutation in mutations {
         let fixtures = FixtureDirectory::new("semantic-contract");
@@ -456,4 +461,24 @@ fn production_registry_keeps_ssar_binding_separate_and_requires_remote_size() {
             .issue(),
         ArtifactValidationIssue::InvalidContext,
     );
+}
+
+#[test]
+fn schema_driven_ssar_validation_accepts_newer_releases_uint16_mask_and_frequency_b() {
+    for (spec_version, crid, product_version) in
+        [("1.3.0", "P00612", "1.3.0"), ("1.6.0", "P05036", "1.0.20")]
+    {
+        let fixtures = FixtureDirectory::new("schema-driven-ssar");
+        let item = item_for_crid(crid);
+        let path = fixtures.item_path(&item);
+        create_valid(&path, &item);
+        set_release_metadata(&path, spec_version, crid, product_version);
+        replace_mask_with_uint16(&path);
+        add_valid_frequency_b(&path);
+
+        let validation_context = context(&path, &item);
+        assert_eq!(validation_context.crid(), crid);
+        validate(&path, &item)
+            .expect("newer SSAR release with uint16 mask and frequencyB should pass validation");
+    }
 }

@@ -11,7 +11,9 @@ pub const BASE_ITEM: &str =
     "NISAR_S1_PR_RSLC_029_063_D_079_2500_CRNA_A_20260829T135915_20260829T135945_P00500_N_P_I_001";
 
 const IDENTIFICATION_PATH: &str = "/science/SSAR/identification";
+const SWATHS_PATH: &str = "/science/SSAR/RSLC/swaths";
 const FREQUENCY_A_PATH: &str = "/science/SSAR/RSLC/swaths/frequencyA";
+const ORBIT_PATH: &str = "/science/SSAR/RSLC/metadata/orbit";
 const GEOLOCATION_PATH: &str = "/science/SSAR/RSLC/metadata/geolocationGrid";
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
@@ -74,6 +76,13 @@ pub fn item_for_coverage(coverage: &str) -> String {
     parts.join("_")
 }
 
+pub fn item_for_crid(crid: &str) -> String {
+    let mut parts = BASE_ITEM.split('_').map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(parts.len(), 18, "fixture item grammar");
+    parts[13] = crid.to_owned();
+    parts.join("_")
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Mutation {
     WrongMission,
@@ -104,6 +113,10 @@ pub enum Mutation {
     WrongZeroDopplerLength,
     WrongHeightRank,
     WrongHeightLength,
+    MissingSwathZeroDoppler,
+    MissingFrequencySlantRange,
+    MissingOrbitMetadata,
+    InvalidMaskDtype,
     ExtraOpaqueField,
 }
 
@@ -123,9 +136,13 @@ pub fn create_valid_with_geolocation_shape(
     let identification = file
         .create_group(IDENTIFICATION_PATH)
         .expect("create SSAR identification");
+    let swaths = file.create_group(SWATHS_PATH).expect("create SSAR swaths");
     let frequency = file
         .create_group(FREQUENCY_A_PATH)
         .expect("create SSAR frequency A");
+    let _orbit = file
+        .create_group(ORBIT_PATH)
+        .expect("create SSAR orbit metadata");
     let geolocation = file
         .create_group(GEOLOCATION_PATH)
         .expect("create SSAR geolocation grid");
@@ -137,12 +154,22 @@ pub fn create_valid_with_geolocation_shape(
         ("productLevel", "L1"),
         ("granuleId", item),
         ("productSpecificationVersion", "1.2.1"),
-        ("compositeReleaseId", "P00500"),
+        ("compositeReleaseId", parts[13]),
         ("productVersion", "1.2.1"),
     ] {
         write_ascii_scalar::<160>(&identification, name, value);
     }
     write_ascii_list::<4>(&identification, "listOfFrequencies", &["A"]);
+    swaths
+        .new_dataset::<f64>()
+        .shape((2,))
+        .create("zeroDopplerTime")
+        .expect("create SSAR swath zeroDopplerTime");
+    frequency
+        .new_dataset::<f64>()
+        .shape((3,))
+        .create("slantRange")
+        .expect("create SSAR frequency A slantRange");
     write_ascii_list::<4>(&frequency, "listOfPolarizations", &polarizations);
     for polarization in &polarizations {
         frequency
@@ -151,6 +178,11 @@ pub fn create_valid_with_geolocation_shape(
             .create(*polarization)
             .expect("create SSAR complex image");
     }
+    frequency
+        .new_dataset::<u8>()
+        .shape((2, 3))
+        .create("inputDataExceptionMask")
+        .expect("create SSAR u8 mask");
 
     let epsg = geolocation
         .new_dataset::<i32>()
@@ -200,13 +232,13 @@ pub fn mutate(path: &Path, item: &str, mutation: Mutation) {
         Mutation::WrongProductType => replace_ascii::<160>(&identification, "productType", "GSLC"),
         Mutation::WrongProductLevel => replace_ascii::<160>(&identification, "productLevel", "L2"),
         Mutation::WrongSpecification => {
-            replace_ascii::<160>(&identification, "productSpecificationVersion", "1.5.0")
+            replace_ascii::<160>(&identification, "productSpecificationVersion", "invalid")
         }
         Mutation::WrongRelease => {
-            replace_ascii::<160>(&identification, "compositeReleaseId", "P05023")
+            replace_ascii::<160>(&identification, "compositeReleaseId", "bad-crid")
         }
         Mutation::WrongProductVersion => {
-            replace_ascii::<160>(&identification, "productVersion", "1.4.1")
+            replace_ascii::<160>(&identification, "productVersion", "")
         }
         Mutation::WrongGranule => replace_ascii::<160>(&identification, "granuleId", "UNKNOWN"),
         Mutation::WrongFrequencies => {
@@ -298,11 +330,96 @@ pub fn mutate(path: &Path, item: &str, mutation: Mutation) {
         Mutation::WrongZeroDopplerLength => replace_vector(&geolocation, "zeroDopplerTime", (6,)),
         Mutation::WrongHeightRank => replace_vector(&geolocation, "heightAboveEllipsoid", (4, 1)),
         Mutation::WrongHeightLength => replace_vector(&geolocation, "heightAboveEllipsoid", (5,)),
+        Mutation::MissingSwathZeroDoppler => {
+            file.group(SWATHS_PATH)
+                .expect("swaths")
+                .unlink("zeroDopplerTime")
+                .expect("remove swaths zeroDopplerTime");
+        }
+        Mutation::MissingFrequencySlantRange => {
+            frequency
+                .unlink("slantRange")
+                .expect("remove frequency slantRange");
+        }
+        Mutation::MissingOrbitMetadata => {
+            file.group("/science/SSAR/RSLC/metadata")
+                .expect("metadata")
+                .unlink("orbit")
+                .expect("remove orbit metadata group");
+        }
+        Mutation::InvalidMaskDtype => {
+            frequency
+                .unlink("inputDataExceptionMask")
+                .expect("unlink u8 mask");
+            frequency
+                .new_dataset::<f32>()
+                .shape((2, 3))
+                .create("inputDataExceptionMask")
+                .expect("create invalid f32 mask");
+        }
         Mutation::ExtraOpaqueField => {
             write_ascii_scalar::<32>(&identification, "opaqueField", "CP")
         }
     }
     file.flush().expect("flush mutated SSAR fixture");
+}
+
+pub fn set_release_metadata(
+    path: &Path,
+    product_spec_version: &str,
+    crid: &str,
+    product_version: &str,
+) {
+    let file = File::open_rw(path).expect("open SSAR fixture");
+    let identification = file.group(IDENTIFICATION_PATH).expect("identification");
+    replace_ascii::<160>(
+        &identification,
+        "productSpecificationVersion",
+        product_spec_version,
+    );
+    replace_ascii::<160>(&identification, "compositeReleaseId", crid);
+    replace_ascii::<160>(&identification, "productVersion", product_version);
+    file.flush().expect("flush release metadata update");
+}
+
+pub fn replace_mask_with_uint16(path: &Path) {
+    let file = File::open_rw(path).expect("open SSAR fixture");
+    let frequency = file.group(FREQUENCY_A_PATH).expect("frequency A");
+    frequency
+        .unlink("inputDataExceptionMask")
+        .expect("unlink existing mask");
+    frequency
+        .new_dataset::<u16>()
+        .shape((2, 3))
+        .create("inputDataExceptionMask")
+        .expect("create u16 mask");
+    file.flush().expect("flush u16 mask update");
+}
+
+pub fn add_valid_frequency_b(path: &Path) {
+    let file = File::open_rw(path).expect("open SSAR fixture");
+    let identification = file.group(IDENTIFICATION_PATH).expect("identification");
+    replace_ascii_list::<4>(&identification, "listOfFrequencies", &["A", "B"]);
+    let frequency_b = file
+        .create_group("/science/SSAR/RSLC/swaths/frequencyB")
+        .expect("create frequency B");
+    frequency_b
+        .new_dataset::<f64>()
+        .shape((3,))
+        .create("slantRange")
+        .expect("create frequency B slantRange");
+    write_ascii_list::<4>(&frequency_b, "listOfPolarizations", &["HH"]);
+    frequency_b
+        .new_dataset::<CFloat32>()
+        .shape((2, 3))
+        .create("HH")
+        .expect("create frequency B image");
+    frequency_b
+        .new_dataset::<u16>()
+        .shape((2, 3))
+        .create("inputDataExceptionMask")
+        .expect("create frequency B u16 mask");
+    file.flush().expect("flush frequency B update");
 }
 
 fn polarizations_for_pole(pole: &str) -> Option<Vec<&'static str>> {

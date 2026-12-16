@@ -30,10 +30,10 @@ use hdf5_sys::h5t::H5Tencode;
 use hdf5_sys::h5t::{H5Tclose, H5Topen2};
 use insar_core::{
     validate_request_against_snapshot_item, NisarSubsetByteRangeV1, NisarSubsetChecksumAlgorithm,
-    NisarSubsetFrequency, NisarSubsetRangeState, NisarSubsetRequestManifestV1,
-    NisarSubsetSourceIdentityV1, NisarSubsetSourceValidatorV1, NisarSubsetTransferManifestV1,
-    NisarSubsetTransferState, NisarSubsetValidatorKind, ProxyPolicy, SnapshotItem,
-    NISAR_SUBSET_MAX_TRANSFER_CANONICAL_JSON_BYTES,
+    NisarSubsetFrequency, NisarSubsetLogicalWindowV1, NisarSubsetRangeState,
+    NisarSubsetRequestManifestV1, NisarSubsetSourceIdentityV1, NisarSubsetSourceValidatorV1,
+    NisarSubsetTransferManifestV1, NisarSubsetTransferState, NisarSubsetValidatorKind, ProxyPolicy,
+    SnapshotItem, NISAR_SUBSET_MAX_TRANSFER_CANONICAL_JSON_BYTES,
 };
 use reqwest::header::{HeaderName, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG};
 use reqwest::StatusCode;
@@ -44,10 +44,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(feature = "nisar-subset-production")]
-use insar_provider::asf::nisar_subset::{plan_nisar_subset, supported_dataset_polarizations};
+use insar_provider::asf::nisar_subset::{
+    plan_nisar_subset, supported_dataset_polarizations, supported_ssar_dataset_polarizations,
+};
 
 use crate::http_transfer::ExactRangeSendOutcome;
-#[cfg(feature = "nisar-subset-production")]
 use crate::nisar_science_root::NisarScienceRoot;
 use crate::pinned_directory::PinnedDirectory;
 use crate::safe_promotion::{promote_verified_closed_artifact, VerifiedClosedArtifact};
@@ -784,17 +785,22 @@ pub fn build_live_nisar_subset_request(
     // prefix, builds real geolocation evidence, and delegates request planning
     // to the provider `plan_nisar_subset` so there is exactly one geometry
     // implementation and one manifest builder.
-    if swath != "LSAR_RSLC" || !supported_dataset_polarizations(&frequency).contains(&polarization)
-    {
+    let root = NisarScienceRoot::from_swath(swath).ok_or(Hdf5RangeTransferError::RangeInvalid)?;
+    let supported_pol = match root {
+        NisarScienceRoot::Lsar => {
+            supported_dataset_polarizations(&frequency).contains(&polarization)
+        }
+        NisarScienceRoot::Ssar => {
+            frequency == NisarSubsetFrequency::A
+                && supported_ssar_dataset_polarizations().contains(&polarization)
+        }
+    };
+    if !supported_pol {
         return Err(Hdf5RangeTransferError::RangeInvalid);
     }
     let file =
         crate::hdf5_file::open(sparse_path).map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
-    let science_path = format!(
-        "/science/LSAR/RSLC/swaths/frequency{}/{}",
-        frequency_label(&frequency),
-        polarization
-    );
+    let science_path = root.selected_science_path(frequency_label(&frequency), polarization);
     let science = file
         .dataset(&science_path)
         .map_err(|_| Hdf5RangeTransferError::WindowIdentityMismatch)?;
@@ -816,8 +822,9 @@ pub fn build_live_nisar_subset_request(
     // [height, line, sample]; node axes are the line/sample indices (sparse
     // node rows/columns are the full radar line/sample grid at the grid
     // spacing). We use the complete coordinate axes as the sparse grid nodes.
+    let geolocation_path = root.geolocation_path();
     let group = file
-        .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+        .group(&geolocation_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
     let height_values: Vec<f64> = group
         .dataset("heightAboveEllipsoid")
@@ -872,15 +879,13 @@ pub fn build_live_nisar_subset_request(
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
         .read_raw()
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
+    let swath_zero_doppler_path = root.zero_doppler_time_path();
     let swath_zero_doppler_time: Vec<f64> = file
-        .dataset("/science/LSAR/RSLC/swaths/zeroDopplerTime")
+        .dataset(&swath_zero_doppler_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
         .read_raw()
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
-    let swath_slant_range_path = format!(
-        "/science/LSAR/RSLC/swaths/frequency{}/slantRange",
-        frequency_label(&frequency),
-    );
+    let swath_slant_range_path = root.slant_range_path(frequency_label(&frequency));
     let swath_slant_range: Vec<f64> = file
         .dataset(&swath_slant_range_path)
         .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?
@@ -955,10 +960,7 @@ fn estimate_live_nisar_remote_bytes(
     for window in &request.mapping.windows {
         let mut paths = vec![window.dataset_path.clone()];
         if window.validity_mask_required {
-            paths.push(format!(
-                "/science/LSAR/RSLC/swaths/frequency{}/inputDataExceptionMask",
-                frequency_label(&window.frequency)
-            ));
+            paths.push(validity_mask_dataset_path(window)?);
         }
         for path in paths {
             if !datasets.insert((window.component_id, path.clone())) {
@@ -2213,7 +2215,7 @@ pub fn live_nisar_range_plan_from_sparse_hdf5(
         )];
         if window.validity_mask_required {
             required.push((
-                validity_mask_dataset_path(&window.frequency),
+                validity_mask_dataset_path(window)?,
                 Hdf5ChunkDatatypeV1::UnsignedU8,
             ));
         }
@@ -3170,7 +3172,7 @@ fn chunk_maps_to_request(
         }
         let science = window.dataset_path == chunk.dataset_path;
         let mask = window.validity_mask_required
-            && validity_mask_dataset_path(&window.frequency) == chunk.dataset_path;
+            && validity_mask_dataset_path(window).is_ok_and(|path| path == chunk.dataset_path);
         if !science && !mask {
             return false;
         }
@@ -3206,12 +3208,22 @@ fn chunk_maps_to_request(
     })
 }
 
-fn validity_mask_dataset_path(frequency: &NisarSubsetFrequency) -> String {
-    let frequency = match frequency {
+fn validity_mask_dataset_path(
+    window: &NisarSubsetLogicalWindowV1,
+) -> Result<String, Hdf5RangeTransferError> {
+    let by_swath = NisarScienceRoot::from_swath(&window.swath);
+    let by_path = NisarScienceRoot::from_dataset_path(&window.dataset_path);
+    let root = match (by_swath, by_path) {
+        (Some(swath_root), Some(path_root)) if swath_root == path_root => swath_root,
+        (Some(swath_root), None) => swath_root,
+        (None, Some(path_root)) => path_root,
+        _ => return Err(Hdf5RangeTransferError::WindowIdentityMismatch),
+    };
+    let frequency = match window.frequency {
         NisarSubsetFrequency::A => "A",
         NisarSubsetFrequency::B => "B",
     };
-    format!("/science/LSAR/RSLC/swaths/frequency{frequency}/inputDataExceptionMask")
+    Ok(root.mask_path(frequency))
 }
 
 fn validate_science_chunk_coverage(
@@ -3231,7 +3243,7 @@ fn validate_science_chunk_coverage(
             window.chunk_shape,
         )?;
         if window.validity_mask_required {
-            let mask_path = validity_mask_dataset_path(&window.frequency);
+            let mask_path = validity_mask_dataset_path(window)?;
             let mask_layout = chunks
                 .iter()
                 .find(|chunk| {

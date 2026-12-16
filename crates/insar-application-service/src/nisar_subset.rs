@@ -23,11 +23,13 @@ use insar_provider::asf::nisar_subset::{
     AsfNisarSubsetPreparedIntentDraftV2,
 };
 use insar_provider::catalog::{
+    nisar_granule_crid_matches, NisarRslcProductSpecificationProfileRegistry,
     BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID,
     BHOONIDHI_PROVIDER_ID, BHOONIDHI_REQUIRED_PRODUCT_TYPE, BHOONIDHI_RESOLVER_POLICY_ID,
     NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
     NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
-    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
+    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+    NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
     NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
     NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
     NISAR_VALIDATED_PROFILE_ID, NISAR_VALIDATED_QUALITY_STATUS,
@@ -62,7 +64,6 @@ pub struct NisarArchivedRecoveryContextV2 {
 }
 pub const NISAR_REMOTE_SUBSET_OFFLINE_POLICY_ID: &str = "nisar.remote-subset.offline-only.v1";
 
-const BHOONIDHI_SSAR_CRID: &str = "P00500";
 const MAX_NISAR_SUBSET_SOURCE_ITEM_ID_BYTES: usize = 1024;
 
 /// Source-free failures for the acceptance-only Frequency A/HH projection.
@@ -2757,7 +2758,7 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
             provider_product_id: asset.reference.provider_product_id.clone(),
             provider_product_key: asset.reference.provider_product_key.clone(),
             product_specification_version: context.product_version().to_owned(),
-            crid: BHOONIDHI_SSAR_CRID.to_owned(),
+            crid: context.crid().to_owned(),
             quality_status: NisarSubsetQualityStatusV2::Provisional,
         },
         source_asset_identity: NisarSubsetSourceAssetIdentityV2 {
@@ -2940,28 +2941,35 @@ pub(crate) fn validate_source_projection_v2(
         .asset_access
         .as_ref()
         .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let crid = text("crid").ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let resolved = NisarRslcProductSpecificationProfileRegistry
+        .resolve_v2_release(
+            crid,
+            text("product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+        .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let file_name = asset
+        .file_name
+        .as_deref()
+        .filter(|value| value.to_ascii_lowercase().ends_with(".h5"))
+        .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
     let common_matches = item.provider_id == NISAR_PROVIDER_ID
         && text("processing_level") == Some(NISAR_REQUIRED_PRODUCT_TYPE)
         && text("production_configuration") == Some("PR")
         && asset.reference.provider_id == item.provider_id
         && asset.reference.provider_product_key == item.item_id
-        && asset
-            .file_name
-            .as_deref()
-            .is_some_and(|value| value.to_ascii_lowercase().ends_with(".h5"));
+        && nisar_granule_crid_matches(file_name, &resolved.crid)
+        && nisar_granule_crid_matches(&item.display_name, &resolved.crid);
     let provisional = text("logical_dataset") == Some(NISAR_LOGICAL_DATASET)
         && text("collection_profile_id") == Some(NISAR_PROFILE_ID)
         && text("quality_status") == Some(NISAR_QUALITY_STATUS)
-        && text("crid") == Some(NISAR_P05023_CRID)
-        && text("product_specification_version")
-            == Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
+        && resolved.crid != NISAR_P05036_CRID
         && asset.reference.collection_id == NISAR_NATIVE_COLLECTION_ID;
     let validated = text("logical_dataset") == Some(NISAR_VALIDATED_LOGICAL_DATASET)
         && text("collection_profile_id") == Some(NISAR_VALIDATED_PROFILE_ID)
         && text("quality_status") == Some(NISAR_VALIDATED_QUALITY_STATUS)
-        && text("crid") == Some(NISAR_P05036_CRID)
-        && text("product_specification_version")
-            == Some(NISAR_P05036_PRODUCT_SPECIFICATION_VERSION)
+        && resolved.crid != NISAR_P05023_CRID
         && asset.reference.collection_id == NISAR_VALIDATED_NATIVE_COLLECTION_ID;
     if !common_matches || (!provisional && !validated) {
         return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
@@ -3073,13 +3081,22 @@ fn validate_source_projection(
     item: &insar_core::SnapshotItem,
 ) -> Result<(), ApplicationServiceError> {
     let text = |key: &str| item.metadata.get(key).and_then(Value::as_str);
+    let resolved = text("crid").and_then(|crid| {
+        NisarRslcProductSpecificationProfileRegistry.resolve_v2_release(
+            crid,
+            text("product_specification_version"),
+            NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION,
+        )
+    });
     if item.provider_id != NISAR_PROVIDER_ID
         || item.metadata.get("logical_dataset").and_then(Value::as_str)
             != Some(NISAR_LOGICAL_DATASET)
         || text("processing_level") != Some(NISAR_REQUIRED_PRODUCT_TYPE)
         || text("production_configuration") != Some("PR")
-        || text("crid") != Some(NISAR_P05023_CRID)
-        || text("product_specification_version") != Some(NISAR_P05023_PRODUCT_SPECIFICATION_VERSION)
+        || !resolved.is_some_and(|profile| {
+            profile.crid != NISAR_P05036_CRID
+                && nisar_granule_crid_matches(&item.display_name, &profile.crid)
+        })
     {
         return Err(ApplicationServiceError::NisarSubsetSourceInvalid);
     }

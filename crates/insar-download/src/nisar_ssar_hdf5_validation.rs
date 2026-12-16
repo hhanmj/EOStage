@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use hdf5::{File, Group};
 
+use insar_provider::catalog::{is_valid_nisar_crid, is_valid_nisar_product_specification_version};
+
 use crate::artifact_validation::{ArtifactValidationError, ArtifactValidationIssue};
 use crate::nisar_hdf5_validation::{
     bounded_extents, checked_link_exists, read_fixed_list, read_fixed_scalar, required_dataset,
@@ -27,9 +29,12 @@ const SSAR_ROOT_PATH: &str = "/science/SSAR";
 const RSLC_PATH: &str = "/science/SSAR/RSLC";
 const SWATHS_PATH: &str = "/science/SSAR/RSLC/swaths";
 const FREQUENCY_A_PATH: &str = "/science/SSAR/RSLC/swaths/frequencyA";
+const FREQUENCY_B_PATH: &str = "/science/SSAR/RSLC/swaths/frequencyB";
+const METADATA_PATH: &str = "/science/SSAR/RSLC/metadata";
+const ORBIT_PATH: &str = "/science/SSAR/RSLC/metadata/orbit";
 const GEOLOCATION_PATH: &str = "/science/SSAR/RSLC/metadata/geolocationGrid";
-// The reviewed SSAR metadata body contains productVersion=1.2.1. Keep this
-// HDF5 identity value independent from the provider's SoftwareVersion field.
+// Retained as a fallback context label independent from the provider's
+// SoftwareVersion field; HDF5 identification versions are validated dynamically.
 const HDF5_PRODUCT_VERSION: &str = "1.2.1";
 const VALIDATION_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -84,6 +89,7 @@ impl NisarSsarPolarization {
 pub struct NisarSsarRslcValidationContext {
     item_id: String,
     filename: String,
+    crid: String,
     expected_size: Option<u64>,
     /// The provider's catalog spelling is retained as evidence. It is not
     /// interpreted as the HDF5 `productVersion` field.
@@ -173,11 +179,11 @@ impl NisarSsarRslcValidationContext {
         Ok(Self {
             item_id,
             filename,
+            crid: identity.crid,
             expected_size,
             catalog_software_version,
-            // The reviewed live catalog records `SoftwareVersion=1.4.00`,
-            // while the real SSAR metadata body contains
-            // `productVersion=1.2.1`. Keep those fields independent.
+            // Fallback context label; HDF5 identification fields are validated
+            // schema-driven against non-empty semver/CRID rules.
             product_version: HDF5_PRODUCT_VERSION.to_owned(),
             polarizations: identity.polarizations,
         })
@@ -189,6 +195,10 @@ impl NisarSsarRslcValidationContext {
 
     pub fn filename(&self) -> &str {
         &self.filename
+    }
+
+    pub fn crid(&self) -> &str {
+        &self.crid
     }
 
     pub const fn expected_size(&self) -> Option<u64> {
@@ -219,6 +229,7 @@ impl NisarSsarRslcValidationContext {
 }
 
 struct SsarFilenameIdentity {
+    crid: String,
     polarizations: Vec<NisarSsarPolarization>,
     provider_polarization: &'static str,
     coverage_partial: bool,
@@ -238,13 +249,14 @@ impl SsarFilenameIdentity {
             return None;
         }
         if parts.iter().any(|part| part.is_empty())
-            || parts[13] != "P00500"
+            || !is_valid_nisar_crid(parts[13])
             || !matches!(parts[15], "F" | "P")
         {
             return None;
         }
         let (polarizations, provider_polarization) = parse_polarization_code(parts[9])?;
         Some(Self {
+            crid: parts[13].to_owned(),
             polarizations,
             provider_polarization,
             coverage_partial: parts[15] == "P",
@@ -385,7 +397,9 @@ fn validate_ssar_file(
         IDENTIFICATION_PATH,
         RSLC_PATH,
         SWATHS_PATH,
-        "/science/SSAR/RSLC/metadata",
+        FREQUENCY_A_PATH,
+        METADATA_PATH,
+        ORBIT_PATH,
         GEOLOCATION_PATH,
     ] {
         file.group(path)
@@ -410,9 +424,6 @@ fn validate_ssar_file(
         ("productType", "RSLC"),
         ("productLevel", "L1"),
         ("granuleId", context.item_id.as_str()),
-        ("productSpecificationVersion", "1.2.1"),
-        ("compositeReleaseId", "P00500"),
-        ("productVersion", context.product_version.as_str()),
     ] {
         let value = read_fixed_scalar(
             &required_dataset(
@@ -429,6 +440,35 @@ fn validate_ssar_file(
         check_stage(expires_at, cancelled)?;
     }
 
+    for (name, validator) in [
+        (
+            "productSpecificationVersion",
+            is_valid_nisar_product_specification_version as fn(&str) -> bool,
+        ),
+        ("compositeReleaseId", is_valid_nisar_crid),
+        ("productVersion", is_valid_version_token),
+    ] {
+        if checked_link_exists(
+            identification.id(),
+            name,
+            ArtifactValidationIssue::IdentificationMismatch,
+        )? {
+            let value = read_fixed_scalar(
+                &required_dataset(
+                    &identification,
+                    name,
+                    ArtifactValidationIssue::IdentificationMismatch,
+                )?,
+                &mut strings,
+                ArtifactValidationIssue::IdentificationMismatch,
+            )?;
+            if !validator(&value) {
+                return Err(invalid(ArtifactValidationIssue::IdentificationMismatch));
+            }
+            check_stage(expires_at, cancelled)?;
+        }
+    }
+
     let frequencies = read_fixed_list(
         &required_dataset(
             &identification,
@@ -438,15 +478,58 @@ fn validate_ssar_file(
         &mut strings,
         ArtifactValidationIssue::FrequencyMismatch,
     )?;
-    if frequencies.as_slice() != ["A"] {
-        return Err(invalid(ArtifactValidationIssue::FrequencyMismatch));
-    }
+    let has_frequency_b = match frequencies
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["A"] => false,
+        ["A", "B"] => true,
+        _ => return Err(invalid(ArtifactValidationIssue::FrequencyMismatch)),
+    };
     check_stage(expires_at, cancelled)?;
 
     let swaths = file
         .group(SWATHS_PATH)
         .map_err(|_| invalid(ArtifactValidationIssue::RequiredObjectMissing))?;
-    if checked_link_exists(
+    validate_float64_vector(
+        &swaths,
+        "zeroDopplerTime",
+        ArtifactValidationIssue::RequiredObjectMissing,
+    )?;
+    check_stage(expires_at, cancelled)?;
+
+    let frequency_a = file
+        .group(FREQUENCY_A_PATH)
+        .map_err(|_| invalid(ArtifactValidationIssue::FrequencyMismatch))?;
+    let expected_pols = context
+        .polarizations
+        .iter()
+        .map(|polarization| polarization.as_str().to_owned())
+        .collect::<Vec<_>>();
+    validate_frequency_group(
+        &frequency_a,
+        Some(&expected_pols),
+        &mut strings,
+        deadline,
+        expires_at,
+        cancelled,
+    )?;
+
+    if has_frequency_b {
+        let frequency_b = file
+            .group(FREQUENCY_B_PATH)
+            .map_err(|_| invalid(ArtifactValidationIssue::FrequencyMismatch))?;
+        validate_frequency_group(
+            &frequency_b,
+            None,
+            &mut strings,
+            deadline,
+            expires_at,
+            cancelled,
+        )?;
+    } else if checked_link_exists(
         swaths.id(),
         "frequencyB",
         ArtifactValidationIssue::FrequencyMismatch,
@@ -454,29 +537,55 @@ fn validate_ssar_file(
         return Err(invalid(ArtifactValidationIssue::FrequencyMismatch));
     }
 
-    let frequency = file
-        .group(FREQUENCY_A_PATH)
-        .map_err(|_| invalid(ArtifactValidationIssue::FrequencyMismatch))?;
+    validate_geolocation(file, deadline, expires_at, cancelled)
+}
+
+fn validate_frequency_group(
+    frequency: &Group,
+    expected_polarizations: Option<&[String]>,
+    strings: &mut StringBudget,
+    deadline: &Deadline,
+    expires_at: Instant,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), ArtifactValidationError> {
+    validate_float64_vector(
+        frequency,
+        "slantRange",
+        ArtifactValidationIssue::RequiredObjectMissing,
+    )?;
+    check_stage(expires_at, cancelled)?;
+
     let actual = read_fixed_list(
         &required_dataset(
-            &frequency,
+            frequency,
             "listOfPolarizations",
             ArtifactValidationIssue::PolarizationMismatch,
         )?,
-        &mut strings,
+        strings,
         ArtifactValidationIssue::PolarizationMismatch,
     )?;
-    let expected = context
-        .polarizations
-        .iter()
-        .map(|polarization| polarization.as_str().to_owned())
-        .collect::<Vec<_>>();
-    if actual != expected {
+    if actual.is_empty() {
         return Err(invalid(ArtifactValidationIssue::PolarizationMismatch));
+    }
+    if let Some(expected) = expected_polarizations {
+        if actual.as_slice() != expected {
+            return Err(invalid(ArtifactValidationIssue::PolarizationMismatch));
+        }
+    }
+
+    let mut declared_polarizations = Vec::with_capacity(actual.len());
+    for label in &actual {
+        let parsed = NisarSsarPolarization::all()
+            .into_iter()
+            .find(|candidate| candidate.as_str() == label)
+            .ok_or_else(|| invalid(ArtifactValidationIssue::PolarizationMismatch))?;
+        if !declared_polarizations.contains(&parsed) {
+            declared_polarizations.push(parsed);
+        }
     }
 
     for candidate in NisarSsarPolarization::all() {
-        let declared = context.polarizations.contains(&candidate);
+        let declared = declared_polarizations.contains(&candidate);
         if checked_link_exists(
             frequency.id(),
             candidate.as_str(),
@@ -490,7 +599,7 @@ fn validate_ssar_file(
             // compound (`r`/`i`, each 32-bit little-endian float).
             validate_image_dataset(
                 &required_dataset(
-                    &frequency,
+                    frequency,
                     candidate.as_str(),
                     ArtifactValidationIssue::ImageDatasetInvalid,
                 )?,
@@ -500,7 +609,73 @@ fn validate_ssar_file(
         }
     }
 
-    validate_geolocation(file, deadline, expires_at, cancelled)
+    if checked_link_exists(
+        frequency.id(),
+        "inputDataExceptionMask",
+        ArtifactValidationIssue::ImageDatasetInvalid,
+    )? {
+        let mask = required_dataset(
+            frequency,
+            "inputDataExceptionMask",
+            ArtifactValidationIssue::ImageDatasetInvalid,
+        )?;
+        let extents = bounded_extents(&mask, ArtifactValidationIssue::ImageDatasetInvalid)?;
+        let dtype = mask
+            .dtype()
+            .map_err(|_| invalid(ArtifactValidationIssue::ImageDatasetInvalid))?;
+        if extents.scalar
+            || extents.dims.len() != 2
+            || extents.dims.contains(&0)
+            || !(dtype.is::<u8>() || dtype.is::<u16>())
+        {
+            return Err(invalid(ArtifactValidationIssue::ImageDatasetInvalid));
+        }
+        check_stage(expires_at, cancelled)?;
+    }
+
+    Ok(())
+}
+
+fn validate_float64_vector(
+    group: &Group,
+    name: &str,
+    issue: ArtifactValidationIssue,
+) -> Result<Vec<usize>, ArtifactValidationError> {
+    let dataset = required_dataset(group, name, issue)?;
+    let extents = bounded_extents(&dataset, issue)?;
+    if extents.scalar
+        || extents.dims.len() != 1
+        || extents.dims.contains(&0)
+        || !dataset.dtype().map_err(|_| invalid(issue))?.is::<f64>()
+    {
+        return Err(invalid(issue));
+    }
+    Ok(extents.dims)
+}
+
+fn is_valid_version_token(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 64
+        || !value.is_ascii()
+        || value.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return false;
+    }
+    let mut parts = value.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    if first.is_empty()
+        || !first.bytes().all(|byte| byte.is_ascii_digit())
+        || second.is_empty()
+        || !second.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    parts.all(|segment| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn validate_geolocation(

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use insar_core::{DownloadFailure, DownloadOutcome};
-use insar_provider::catalog::{NisarRslcProductSpecificationProfileRegistry, NISAR_P05023_CRID};
+use insar_provider::catalog::{
+    nisar_granule_crid_matches, NisarRslcProductSpecificationProfileRegistry,
+};
 
 use crate::nisar_ssar_hdf5_validation::{NisarSsarHdf5Validator, NisarSsarRslcValidationContext};
 use crate::{nisar_hdf5_validation::NisarHdf5Validator, part_path, ResolvedAsset, TransferResult};
@@ -153,15 +155,17 @@ impl NisarRslcValidationContext {
         product_specification_version: &str,
         product_specification_profile_registry_version: u32,
     ) -> Result<Self, ArtifactValidationError> {
-        let Some(profile) = NisarRslcProductSpecificationProfileRegistry.for_crid(crid) else {
+        let granule_id = granule_id.into();
+        let Some(profile) = NisarRslcProductSpecificationProfileRegistry.resolve_v2_release(
+            crid,
+            Some(product_specification_version),
+            product_specification_profile_registry_version,
+        ) else {
             return Err(ArtifactValidationError::unavailable(
                 ArtifactValidationIssue::InvalidContext,
             ));
         };
-        if product_specification_version != profile.product_specification_version
-            || product_specification_profile_registry_version != profile.registry_version
-            || (crid != NISAR_P05023_CRID && crid != insar_provider::catalog::NISAR_P05036_CRID)
-        {
+        if !nisar_granule_crid_matches(&granule_id, &profile.crid) {
             return Err(ArtifactValidationError::unavailable(
                 ArtifactValidationIssue::InvalidContext,
             ));
@@ -170,9 +174,9 @@ impl NisarRslcValidationContext {
             granule_id,
             frequency_a_polarization,
             frequency_b_polarization,
-            Some(crid),
-            product_specification_version,
-            Some(product_specification_profile_registry_version),
+            Some(profile.crid.as_str()),
+            &profile.product_specification_version,
+            Some(profile.registry_version),
             NISAR_RSLC_STRUCTURE_VALIDATOR_V2_VERSION,
         )
     }

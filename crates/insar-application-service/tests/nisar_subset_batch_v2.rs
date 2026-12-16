@@ -684,6 +684,145 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
 }
 
 #[test]
+fn direct_sband_bhoonidhi_rslc_scenes_create_store_backed_task_without_lband_assumptions() {
+    let database = TempStore::new("direct-sband-rslc");
+    let output_root =
+        std::env::temp_dir().join(format!("direct-sband-rslc-out-{}", std::process::id()));
+    fs::create_dir_all(&output_root).unwrap();
+    let service = sband_fixture_service(&database.0);
+    let product_id =
+        "NISAR_S1_PR_RSLC_029_053_A_140_2500_CRNA_A_20260831T053450_20260831T053520_P00612_N_P_I_001";
+    let snapshot = service
+        .create_nisar_subset_task_from_scenes_v2(&NisarCreateSubsetTaskFromScenesV2Request {
+            task_id: "direct-sband-rslc-task".to_owned(),
+            resource_id: "science.nisar.s.rslc.v1".to_owned(),
+            aoi_name: "Delhi".to_owned(),
+            aoi_geojson: Some(rectangle(77.1, 28.2, 77.3, 28.4)),
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-08-31T06:00:00Z".to_owned(),
+            subset_draft_geometry: rectangle(77.1, 28.2, 77.3, 28.4),
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned()],
+            selected_polarizations: vec!["RH".to_owned()],
+            items: vec![NisarSubsetSceneSourceV2 {
+                item_id: product_id.to_owned(),
+                download_url: "https://bhoonidhi-api.nrsc.gov.in/download".to_owned(),
+                file_name: format!("{product_id}.h5"),
+                file_size_bytes: 21_700_000_000,
+                acquisition_datetime: Some("2026-08-31T05:34:50Z".to_owned()),
+                footprint_geojson: Some(rectangle(77.0, 28.0, 78.0, 29.0)),
+                product_type: "RSLC".to_owned(),
+                release_tier: "agencystandard".to_owned(),
+                short_name: "NISAR_SSAR_RSLC".to_owned(),
+                collection_concept_id: None,
+                crid: "P00612".to_owned(),
+                product_specification_version: Some("1.3.0".to_owned()),
+                frequency_a_polarization: "RH+RV".to_owned(),
+                frequency_b_polarization: None,
+                checksum_algorithm: None,
+                checksum_value: None,
+            }],
+        })
+        .expect("direct ISRO Bhoonidhi S-Band RSLC scene must succeed");
+    assert_eq!(snapshot.core.tasks.len(), 1);
+    let store = TaskStore::open(&database.0).unwrap();
+    let batch = store
+        .load_search_batch("nisar-direct-subset-direct-sband-rslc-task")
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.provider_id, BHOONIDHI_PROVIDER_ID);
+    assert_eq!(batch.candidates.len(), 1);
+    let task_record = store
+        .load_task_record("direct-sband-rslc-task")
+        .unwrap()
+        .unwrap();
+    let intent = parse_nisar_subset_prepared_intent_v2_envelope(
+        &task_record.snapshot.candidates[0].metadata,
+    )
+    .unwrap()
+    .unwrap()
+    .intent()
+    .unwrap();
+    assert_eq!(
+        intent.source_product_identity.provider_id,
+        BHOONIDHI_PROVIDER_ID
+    );
+    assert_eq!(intent.source_product_identity.crid, "P00612");
+    assert_eq!(intent.selected_frequency, NisarSubsetFrequency::A);
+    assert_eq!(intent.selected_polarizations, vec!["RH".to_owned()]);
+    service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(output_root);
+}
+
+#[test]
+fn direct_future_crid_lband_rslc_scenes_succeed_without_whitelist() {
+    let database = TempStore::new("direct-future-lband-rslc");
+    let output_root =
+        std::env::temp_dir().join(format!("direct-future-lband-out-{}", std::process::id()));
+    fs::create_dir_all(&output_root).unwrap();
+    let service = fixture_service(&database.0);
+    let product_id = "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05099_N_P_J_001";
+    let snapshot = service
+        .create_nisar_subset_task_from_scenes_v2(&NisarCreateSubsetTaskFromScenesV2Request {
+            task_id: "direct-future-lband-task".to_owned(),
+            resource_id: "science.nisar.l.rslc.validated.v1".to_owned(),
+            aoi_name: "Nyingchi".to_owned(),
+            aoi_geojson: Some(rectangle(117.1, 31.7, 117.3, 31.9)),
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-12-06T22:58:00Z".to_owned(),
+            subset_draft_geometry: rectangle(117.1, 31.7, 117.3, 31.9),
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned()],
+            selected_polarizations: vec!["HH".to_owned()],
+            items: vec![NisarSubsetSceneSourceV2 {
+                item_id: product_id.to_owned(),
+                download_url: format!(
+                    "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/{product_id}.h5"
+                ),
+                file_name: format!("{product_id}.h5"),
+                file_size_bytes: 26_000_000_000,
+                acquisition_datetime: Some("2026-12-06T22:57:43Z".to_owned()),
+                footprint_geojson: Some(rectangle(116.0, 31.0, 119.0, 34.0)),
+                product_type: "RSLC".to_owned(),
+                release_tier: "validated".to_owned(),
+                short_name: "NISAR_L1_RSLC_V1".to_owned(),
+                collection_concept_id: Some("C3622236985-ASF".to_owned()),
+                crid: "P05099".to_owned(),
+                product_specification_version: Some("1.7.0".to_owned()),
+                frequency_a_polarization: "HH+HV".to_owned(),
+                frequency_b_polarization: None,
+                checksum_algorithm: None,
+                checksum_value: None,
+            }],
+        })
+        .expect("future Validated L-band CRID P05099 / 1.7.0 succeeds");
+    assert_eq!(snapshot.core.tasks.len(), 1);
+    let store = TaskStore::open(&database.0).unwrap();
+    let task_record = store
+        .load_task_record("direct-future-lband-task")
+        .unwrap()
+        .unwrap();
+    let intent = parse_nisar_subset_prepared_intent_v2_envelope(
+        &task_record.snapshot.candidates[0].metadata,
+    )
+    .unwrap()
+    .unwrap()
+    .intent()
+    .unwrap();
+    assert_eq!(intent.source_product_identity.crid, "P05099");
+    assert_eq!(
+        intent.source_product_identity.product_specification_version,
+        "1.7.0"
+    );
+    service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(output_root);
+}
+
+#[test]
 fn bhoonidhi_sband_asset_size_fails_closed_before_fixture_auth_or_network() {
     let database = TempStore::new("sband-asset-size-fail-closed");
     let item_ids = freeze_sband_source(&database.0);
