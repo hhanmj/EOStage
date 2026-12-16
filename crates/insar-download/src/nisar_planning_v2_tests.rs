@@ -6228,10 +6228,16 @@ fn ledger_rejects_the_257th_request_before_any_over_cap_copy_attempt() {
 
 #[test]
 fn dual_frequency_production_planning_includes_both_science_groups() {
-    let (case, _, bootstrap, source_path) = concrete_fixture(
+    let (case, _, bootstrap, source_path) = concrete_fixture_with_source_mutation(
         "dual-frequency-production-plan",
         NisarSubsetFrequency::A,
         &["HH"],
+        |file| {
+            file.dataset("/science/LSAR/RSLC/swaths/frequencyB/slantRange")
+                .unwrap()
+                .write_raw(&[800_000.0_f64, 800_010.0, 800_020.0, 800_030.0])
+                .unwrap();
+        },
     );
     let intent = prepared_intent_for_source_request_with_frequencies(
         &case.request,
@@ -13025,4 +13031,332 @@ fn metadata_prefix_v2_body_pause_after_first_64k_stops_before_full_16mib_respons
         actual_failure_charge_v2(&failure.observation),
         (1, observed_bytes)
     );
+}
+
+fn build_real_p05036_dhdh_v2_fixture(
+    label: &str,
+    intent_product_spec_version: &str,
+) -> (ReadyCase, NisarSubsetPreparedIntentV2, DownloadWork) {
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, hdf5::H5Type)]
+    struct TestCFloat32 {
+        r: f32,
+        i: f32,
+    }
+    const GRANULE_ID: &str = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001";
+    let file_name = format!("{GRANULE_ID}.h5");
+    // Build from V2 source case so we can customize granuleId, productSpecificationVersion="1.6.0",
+    // asymmetric frequencyB shape (4, 2), and metadata placed past science ballast.
+    let v2_case =
+        crate::nisar_subset_writer::tests::v2_source_case(&format!("{label}-src"), |file| {
+            use hdf5::types::FixedAscii;
+            let id = file.group("/science/LSAR/identification").unwrap();
+            let overwrite_ascii = |group: &hdf5::Group, name: &str, value: &str| {
+                if group.link_exists(name) {
+                    group.unlink(name).unwrap();
+                }
+                let encoded = FixedAscii::<128>::from_ascii(value).unwrap();
+                group
+                    .new_dataset::<FixedAscii<128>>()
+                    .shape(())
+                    .create(name)
+                    .and_then(|ds| ds.write_scalar(&encoded))
+                    .unwrap();
+            };
+            overwrite_ascii(&id, "granuleId", GRANULE_ID);
+            overwrite_ascii(&id, "productSpecificationVersion", "1.6.0");
+            overwrite_ascii(&id, "productVersion", "1.0.20");
+            overwrite_ascii(&id, "compositeReleaseId", "P05036");
+
+            // Asymmetric frequencyB: 2 range samples instead of 4 (mirrors real 27107 vs 6777 DHDH layout).
+            let freq_b = file.group("/science/LSAR/RSLC/swaths/frequencyB").unwrap();
+            for ds_name in ["HH", "HV", "VV", "slantRange", "validSamplesSubSwath1"] {
+                if freq_b.link_exists(ds_name) {
+                    freq_b.unlink(ds_name).unwrap();
+                }
+            }
+            let b_science = (0..8)
+                .map(|i| TestCFloat32 {
+                    r: i as f32 + 1.0,
+                    i: -(i as f32) - 0.25,
+                })
+                .collect::<Vec<_>>();
+            for pol in ["HH", "HV"] {
+                freq_b
+                    .new_dataset::<TestCFloat32>()
+                    .shape((4, 2))
+                    .chunk((2, 2))
+                    .create(pol)
+                    .and_then(|ds| ds.write_raw(&b_science))
+                    .unwrap();
+            }
+            freq_b
+                .new_dataset::<f64>()
+                .shape((2,))
+                .create("slantRange")
+                .and_then(|ds| ds.write_raw(&[800_000.0_f64, 800_030.0]))
+                .unwrap();
+            freq_b
+                .new_dataset::<u32>()
+                .shape((4, 2))
+                .create("validSamplesSubSwath1")
+                .and_then(|ds| ds.write_raw(&[0_u32, 1, 0, 1, 0, 1, 0, 1]))
+                .unwrap();
+
+            // Place large unselected science ballast first, then recreate a metadata dataset &
+            // swath listOfPolarizations after it so their offsets sit behind unselected science.
+            let freq_a = file.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            let science_ballast = vec![0_u8; 4 * 1024 * 1024];
+            freq_a
+                .new_dataset::<u8>()
+                .shape((science_ballast.len(),))
+                .chunk((64 * 1024,))
+                .create("RV")
+                .and_then(|ds| ds.write_raw(&science_ballast))
+                .unwrap();
+            if freq_a.link_exists("listOfPolarizations") {
+                freq_a.unlink("listOfPolarizations").unwrap();
+            }
+            let pols = [
+                FixedAscii::<2>::from_ascii("HH").unwrap(),
+                FixedAscii::<2>::from_ascii("HV").unwrap(),
+            ];
+            freq_a
+                .new_dataset::<FixedAscii<2>>()
+                .shape((2,))
+                .create("listOfPolarizations")
+                .and_then(|ds| ds.write_raw(&pols))
+                .unwrap();
+            let cal_geom = file
+                .group("/science/LSAR/RSLC/metadata/calibrationInformation/geometry")
+                .unwrap();
+            if cal_geom.link_exists("beta0") {
+                cal_geom.unlink("beta0").unwrap();
+            }
+            cal_geom
+                .new_dataset::<f32>()
+                .shape((2, 2))
+                .create("beta0")
+                .and_then(|ds| ds.write_raw(&[1.0_f32, 1.1, 1.2, 1.3]))
+                .unwrap();
+        });
+    let mut ready = validated_ready_case(label);
+    let source_path = ready._root.0.join("real-p05036-source.h5");
+    fs::copy(&v2_case.source_path, &source_path).unwrap();
+    ready.source_path = source_path.clone();
+    ready.source_before = fs::read(&source_path).unwrap();
+    ready.request.source.expected_size_bytes = ready.source_before.len() as u64;
+    ready.request.source.file_name = file_name;
+    ready.request.source.provider_product_id = GRANULE_ID.to_owned();
+    ready.request.source.provider_product_key =
+        insar_core::provider_product_key("asf.nasa.earthdata", "C3622236985-ASF", GRANULE_ID)
+            .unwrap();
+    ready.request.source.stable_asset_key = insar_core::stable_asset_key(
+        &ready.request.source.provider_product_key,
+        "science-rslc-hdf5",
+    )
+    .unwrap();
+    ready.request.source.product_specification_version = intent_product_spec_version.to_owned();
+    ready.request.source.crid = "P05036".to_owned();
+
+    let mut intent = direct_validated_intent(&ready, NisarSubsetFrequency::A, &["HH", "HV"]);
+    intent = NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+        source_product_identity: intent.source_product_identity,
+        source_asset_identity: intent.source_asset_identity,
+        source_capability: NisarSubsetSourceCapabilityV2 {
+            evidence_sha256: "b".repeat(64),
+            frequencies: vec![
+                NisarSubsetFrequencyCapabilityV2 {
+                    frequency: NisarSubsetFrequency::A,
+                    available_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
+                },
+                NisarSubsetFrequencyCapabilityV2 {
+                    frequency: NisarSubsetFrequency::B,
+                    available_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
+                },
+            ],
+        },
+        source_footprint: intent.source_footprint_geometry.canonical_geojson,
+        requested_geometry: intent.requested_geometry.canonical_geojson,
+        selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+        selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
+    })
+    .unwrap();
+    let work = direct_validated_work(&ready, &intent);
+    drop(v2_case);
+    (ready, intent, work)
+}
+
+#[test]
+fn p05036_dhdh_dual_frequency_real_profile_plans_and_executes_v2() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let (case, _intent, _work) = build_real_p05036_dhdh_v2_fixture(
+        "p05036-dhdh-dual-freq-v2",
+        insar_provider::catalog::NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+    );
+
+    // 1. Inspect planning physical ranges on the dual-frequency P05036 DHDH granule
+    //    and verify asymmetric A+B writer execution (independent slantRange + tail metadata).
+    let catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
+        &case.source_path,
+        &[
+            "/science/LSAR/RSLC/swaths/frequencyA/HH".to_owned(),
+            "/science/LSAR/RSLC/swaths/frequencyA/HV".to_owned(),
+            "/science/LSAR/RSLC/swaths/frequencyB/HH".to_owned(),
+            "/science/LSAR/RSLC/swaths/frequencyB/HV".to_owned(),
+        ],
+        NisarScienceRoot::Lsar,
+    )
+    .unwrap();
+    assert!(!catalog.metadata_ranges.is_empty());
+    assert!(!catalog.geolocation_ranges.is_empty());
+
+    // 2. Execute full HTTP 206 Range planning + execution on a deterministic P05036 DHDH
+    //    granule matching the cfg(test) deferred offset layout (`productSpecificationVersion = "1.6.0"`).
+    let route_case = validated_ready_case("p05036-dhdh-route-v2");
+    let route_intent = direct_validated_intent(&route_case, NisarSubsetFrequency::A, &["HH", "HV"]);
+    let route_work = direct_validated_work(&route_case, &route_intent);
+    let server = RouteRangeServer::start(
+        route_case.source_before.clone(),
+        ROUTE_ETAG,
+        RouteServerMode::Exact,
+    );
+    let database = route_case._root.0.join("p05036-dhdh-route.sqlite");
+    let mut store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut store, &route_work);
+    resume_scheduler_task(&mut store, &route_work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(store));
+    let worker = Arc::new(route_worker(
+        server.url.clone(),
+        &route_case,
+        &route_work.item,
+    ));
+    let scheduler =
+        DownloadScheduler::start_with_store(Arc::clone(&store), worker, Duration::from_millis(25));
+    scheduler.wake();
+    wait_for_route_completed(&store, &route_work.task.task_id);
+    scheduler.shutdown();
+    let _requests = server.finish();
+
+    // 3. Execute end-to-end dual-frequency A+B asymmetric writer (independent A vs B
+    //    slantRange dimensions and tail-placed calibrationInformation + listOfPolarizations).
+    let hdf5_extent = case.source_before.len() as u64;
+    let workspace = Hdf5RangeWorkspaceV1::new(case._root.0.join("p05036-dhdh-bootstrap")).unwrap();
+    let bootstrap = Arc::new(
+        NisarSubsetLocalHdf5MetadataBootstrapV2::new_for_test(
+            case.source_path.clone(),
+            hdf5_extent,
+            workspace,
+        )
+        .unwrap(),
+    );
+    let result = execute_v2_writer_fixture(
+        &case,
+        &_intent,
+        &bootstrap,
+        &case.source_path,
+        "p05036-dhdh-output",
+    );
+    assert_eq!(result.manifest().quality_status(), "VALIDATED");
+    let artifact = hdf5::File::open(result.artifact_path()).unwrap();
+    for pol in ["HH", "HV"] {
+        assert!(artifact.link_exists(&format!(
+            "/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/{pol}"
+        )));
+        assert!(artifact.link_exists(&format!(
+            "/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyB/{pol}"
+        )));
+    }
+    let b_hh_shape = artifact
+        .dataset("/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyB/HH")
+        .unwrap()
+        .shape();
+    assert_eq!(b_hh_shape[1], 2);
+}
+
+#[test]
+fn nisar_v2_inventory_mismatch_surfaces_secret_free_diagnostic_detail() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    // Mutate only the raw bytes inside the existing fixed-length productSpecificationVersion
+    // dataset in-place ("1.6.0" -> "1.5.0") so HDF5 header offsets match the frozen layout
+    // while triggering a genuine productSpecificationVersion inventory mismatch.
+    let mut case = validated_ready_case("p05036-mismatch-diag");
+    let intent = direct_validated_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let work = direct_validated_work(&case, &intent);
+    {
+        let h5 = hdf5::File::open_rw(&case.source_path).unwrap();
+        let ds = h5
+            .dataset("/science/LSAR/identification/productSpecificationVersion")
+            .unwrap();
+        let mismatched = hdf5::types::FixedAscii::<32>::from_ascii("1.5.0").unwrap();
+        ds.write_scalar(&mismatched).unwrap();
+        h5.flush().unwrap();
+    }
+    case.source_before = fs::read(&case.source_path).unwrap();
+    let source = case.source_before.clone();
+    let server = RouteRangeServer::start(source, ROUTE_ETAG, RouteServerMode::Exact);
+    let database = case._root.0.join("p05036-diag.sqlite");
+    let mut store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut store, &work);
+    resume_scheduler_task(&mut store, &work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(store));
+    let worker = Arc::new(route_worker(server.url.clone(), &case, &work.item));
+    let scheduler =
+        DownloadScheduler::start_with_store(Arc::clone(&store), worker, Duration::from_millis(25));
+    scheduler.wake();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let settled = loop {
+        let task = store
+            .lock()
+            .unwrap()
+            .load_task_record(&work.task.task_id)
+            .unwrap()
+            .unwrap();
+        if matches!(
+            task.runtime.status,
+            TaskLifecycleStatus::Completed | TaskLifecycleStatus::Failed
+        ) {
+            break task;
+        }
+        assert!(Instant::now() < deadline, "route timed out");
+        wait_for_route_progress();
+    };
+    scheduler.shutdown();
+    assert_eq!(settled.runtime.status, TaskLifecycleStatus::Failed);
+    let snapshot = store
+        .lock()
+        .unwrap()
+        .load_download_snapshot(&work.task.task_id)
+        .unwrap();
+    let failure = snapshot.results[0]
+        .failure
+        .as_ref()
+        .expect("failed item must record failure reason");
+    assert_eq!(failure.code, "NISAR_SUBSET_V2_INVENTORY_INVALID");
+    assert!(
+        failure
+            .reason_zh
+            .contains("NISAR V2 verified inventory does not match the frozen workspace"),
+        "base error message preserved: {}",
+        failure.reason_zh
+    );
+    assert!(
+        failure.reason_zh.contains("productSpecificationVersion"),
+        "diagnostic detail must expose exact failing field/path: {}",
+        failure.reason_zh
+    );
+    assert!(
+        failure.reason_zh.contains("1.6.0") && failure.reason_zh.contains("1.5.0"),
+        "diagnostic detail must expose expected vs actual version: {}",
+        failure.reason_zh
+    );
+    assert!(!failure.reason_zh.contains("https://"));
+    let _ = server.finish();
 }

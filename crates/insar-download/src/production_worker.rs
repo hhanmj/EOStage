@@ -4958,6 +4958,10 @@ fn nisar_v2_planning_failure_after(
         crate::NisarSubsetPlanningErrorV2::ExecutionStopped => unreachable!(),
     };
     let mut reason = error.to_string();
+    if let Some(diagnostic) = crate::take_last_nisar_v2_planning_diagnostic() {
+        let truncated: String = diagnostic.chars().take(240).collect();
+        reason.push_str(&format!(" ({truncated})"));
+    }
     if let Some((observation, diagnostic)) = observation
         .and_then(|observation| {
             observation

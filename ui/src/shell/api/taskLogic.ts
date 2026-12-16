@@ -118,12 +118,11 @@ export function partitionTasks(tasks: ApplicationTask[]): {
 /**
  * 严格按照 TaskLifecycleStatus 和输出目录存在性派生可用操作
  * 规则：
- * - 队列中 (queued / running) -> 暂停
- * - 暂停 (paused) -> 继续
+ * - 队列中 (queued / running) -> 暂停、取消、详情、打开目录(若有输出目录)
+ * - 暂停 (paused) -> 继续、取消、详情、打开目录(若有输出目录)
  * - 失败 (failed) -> 重试、重新检索后重试、详情、打开目录(若有输出目录)
  * - 完成 (completed) -> 详情、打开目录(若有输出目录)
  * - 已取消/中断 (cancelled / interrupted) -> 重试、详情、打开目录(若有输出目录)
- * - queued / running / paused 也可在有输出目录时打开目录
  */
 export function getAvailableTaskActions(
   status: TaskLifecycleStatus,
@@ -133,9 +132,13 @@ export function getAvailableTaskActions(
   switch (status) {
     case "queued":
     case "running":
-      return hasOutputDir ? ["pause", "cancel", "open_folder"] : ["pause", "cancel"];
+      return hasOutputDir
+        ? ["pause", "cancel", "details", "open_folder"]
+        : ["pause", "cancel", "details"];
     case "paused":
-      return hasOutputDir ? ["resume", "cancel", "open_folder"] : ["resume", "cancel"];
+      return hasOutputDir
+        ? ["resume", "cancel", "details", "open_folder"]
+        : ["resume", "cancel", "details"];
     case "failed": {
       const actions: TaskItemAction[] = hasReplayableSearch
         ? ["retry", "retry_fallback", "details"]

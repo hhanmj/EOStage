@@ -54,13 +54,42 @@ export function taskDataTypeKey(
     return "精密轨道 POEORB";
   }
 
+  const dsLower = dataset.toLowerCase();
+  const dsUpper = dataset.toUpperCase();
+  const nameUpper = name.toUpperCase();
+  if (
+    !dsUpper.includes("NISAR_DEM") &&
+    !providerLower.includes("compat.dem") &&
+    !sourceProviderLower.includes("compat.dem") &&
+    (dsLower.includes("nisar") ||
+      taskType.startsWith("nisar") ||
+      nameUpper.includes("NISAR"))
+  ) {
+    if (
+      dsUpper.includes("NISAR L") ||
+      dsLower.includes("nisar.l.") ||
+      nameUpper.includes("NISAR L") ||
+      name.includes("L波段") // i18n-exempt: matches backend task names, not display text
+    ) {
+      return "NISAR L";
+    }
+    if (
+      dsUpper.includes("NISAR S") ||
+      dsLower.includes("nisar.s.") ||
+      dsLower.includes("ssar") ||
+      nameUpper.includes("NISAR S") ||
+      name.includes("S波段") // i18n-exempt: matches backend task names, not display text
+    ) {
+      return "NISAR S";
+    }
+    return "NISAR";
+  }
+
   if (
     taskType.startsWith("sentinel1") ||
     sourceProviderLower === "asf.catalog" ||
     sourceProviderLower === "asf.sentinel1"
   ) {
-    const dsUpper = dataset.toUpperCase();
-    const nameUpper = name.toUpperCase();
     if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
       return "Sentinel-1 GRD";
     }
@@ -544,6 +573,7 @@ export function nisarSubsetPlanSummary(
     dataset?: string | null;
     items?: Array<{ metadata?: Record<string, unknown> | null }> | null;
   } | null | undefined,
+  loadedEnvelope?: unknown,
 ): string | null {
   const taskType = String(task?.task_type || "").trim().toLowerCase();
   const dsLower = String(task?.dataset || "").trim().toLowerCase();
@@ -551,18 +581,33 @@ export function nisarSubsetPlanSummary(
     taskType === "nisar_subset" || dsLower.includes("nisar_hdf5_subset");
   if (!isSubset) return null;
   const item = task?.items?.[0];
-  const envelope = item?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-  if (!envelope || typeof envelope !== "object") {
-    return "字节区间裁剪 (HTTP Range Subset) · 频段/极化见任务详情";
+  const rawEnvelope =
+    loadedEnvelope && typeof loadedEnvelope === "object"
+      ? loadedEnvelope
+      : item?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+  if (!rawEnvelope || typeof rawEnvelope !== "object") {
+    return "字节区间裁剪 (HTTP Range Subset)";
   }
-  const env = envelope as Record<string, unknown>;
-  const frequencies = Array.isArray(env.selected_frequencies)
-    ? (env.selected_frequencies as unknown[]).map((v) => String(v)).filter(Boolean)
-    : env.selected_frequency != null
-      ? [String(env.selected_frequency)]
+  const env = rawEnvelope as Record<string, unknown>;
+  let intentRecord: Record<string, unknown> | null = null;
+  if (typeof env.canonical_intent_json === "string" && env.canonical_intent_json.length <= 2_000_000) {
+    try {
+      const parsed = JSON.parse(env.canonical_intent_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        intentRecord = parsed as Record<string, unknown>;
+      }
+    } catch {
+      intentRecord = null;
+    }
+  }
+  const freqSource = intentRecord ?? env;
+  const frequencies = Array.isArray(freqSource.selected_frequencies)
+    ? (freqSource.selected_frequencies as unknown[]).map((v) => String(v)).filter(Boolean)
+    : freqSource.selected_frequency != null
+      ? [String(freqSource.selected_frequency)]
       : [];
-  const polarizations = Array.isArray(env.selected_polarizations)
-    ? (env.selected_polarizations as unknown[]).map((v) => String(v)).filter(Boolean)
+  const polarizations = Array.isArray(freqSource.selected_polarizations)
+    ? (freqSource.selected_polarizations as unknown[]).map((v) => String(v)).filter(Boolean)
     : [];
   const parts: string[] = ["字节区间裁剪 (HTTP Range Subset)"];
   if (frequencies.length > 0) parts.push(`频段 ${frequencies.join("+")}`);

@@ -93,24 +93,6 @@ export function humanTaskLabel(params: {
   } else if (rawLower.includes("gacos")) {
     datasetLabel = "GACOS 大气延迟";
   } else if (
-    rawUpper.includes("SENTINEL-1") ||
-    rawUpper.includes("S1") ||
-    taskType.startsWith("sentinel1") ||
-    providerLower === "asf.catalog" ||
-    providerLower === "asf.sentinel1"
-  ) {
-    if (taskType === "sentinel1_slc") {
-      datasetLabel = "Sentinel-1 SLC";
-    } else if (taskType === "sentinel1_grd") {
-      datasetLabel = "Sentinel-1 GRD";
-    } else if (taskType === "sentinel1_raw") {
-      datasetLabel = "Sentinel-1 RAW";
-    } else if (taskType === "sentinel1_ocn") {
-      datasetLabel = "Sentinel-1 OCN";
-    } else {
-      datasetLabel = "Sentinel-1";
-    }
-  } else if (
     isCanonicalDemDatasetId(rawDataset) ||
     providerLower === "compat.dem" ||
     providerLower.startsWith("dem.")
@@ -128,19 +110,39 @@ export function humanTaskLabel(params: {
         datasetLabel = t("shared.taskCardNaming.demLabel");
       }
     }
-  } else if (rawUpper.includes("NISAR")) {
+  } else if (rawUpper.includes("NISAR") || taskType.startsWith("nisar")) {
     const bandLabel =
       rawLower.includes("nisar.s.") || rawLower.includes("ssar")
         ? "NISAR S-Band RSLC"
         : rawLower.includes("nisar.l.")
           ? "NISAR L-Band RSLC"
-          : "NISAR";
+          : rawUpper === "NISAR"
+            ? "NISAR L-Band SAR"
+            : "NISAR";
     if (taskType === "nisar_subset") {
       datasetLabel = `${bandLabel} · 字节区间裁剪`;
     } else if (taskType === "nisar_complete") {
       datasetLabel = `${bandLabel} · 整档下载`;
     } else {
       datasetLabel = bandLabel;
+    }
+  } else if (
+    rawUpper.includes("SENTINEL-1") ||
+    rawUpper.includes("S1") ||
+    taskType.startsWith("sentinel1") ||
+    providerLower === "asf.catalog" ||
+    providerLower === "asf.sentinel1"
+  ) {
+    if (taskType === "sentinel1_slc") {
+      datasetLabel = "Sentinel-1 SLC";
+    } else if (taskType === "sentinel1_grd") {
+      datasetLabel = "Sentinel-1 GRD";
+    } else if (taskType === "sentinel1_raw") {
+      datasetLabel = "Sentinel-1 RAW";
+    } else if (taskType === "sentinel1_ocn") {
+      datasetLabel = "Sentinel-1 OCN";
+    } else {
+      datasetLabel = "Sentinel-1";
     }
   } else if (rawUpper.includes("ALOS")) {
     datasetLabel = "ALOS PALSAR";

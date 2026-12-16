@@ -203,7 +203,7 @@ fn validated_product_identity() -> NisarSubsetSourceProductIdentityV2 {
         provider_product_key:
             "PROVIDER::asf.nasa.earthdata::COLLECTION::C3622236985-ASF::ITEM::G4417671784-ASF"
                 .to_owned(),
-        product_specification_version: "1.0.20".to_owned(),
+        product_specification_version: "1.6.0".to_owned(),
         crid: "P05036".to_owned(),
         quality_status: NisarSubsetQualityStatusV2::Validated,
     }
@@ -1347,7 +1347,7 @@ fn validated_rslc_prepared_intent_builds_lsar_plan_without_relabeling() {
     assert_eq!(plan.source_product_identity.crid, "P05036");
     assert_eq!(
         plan.source_product_identity.product_specification_version,
-        "1.0.20"
+        "1.6.0"
     );
     assert_eq!(
         plan.source_product_identity.quality_status,

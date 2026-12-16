@@ -335,7 +335,7 @@ test("轨道文件 tooltip 支持点击、键盘 Escape 和真实 EOF，行级�
   // Dual filter bars (status + dataset) both expose an "全部" pill; folded AUX_POEORB companion counts with its parent group so the dataset filter bar shows "全部1". Start keyboard tabbing from that pill preceding the task rows.
   within(view.getByTestId("download-dataset-filter-bar")).getByRole("button", { name: "全部1" }).focus();
   let reachedFileInfo = false;
-  for (let index = 0; index < 8; index += 1) {
+  for (let index = 0; index < 12; index += 1) {
     await user.tab();
     if (fileInfo.matches(":focus")) {
       reachedFileInfo = true;

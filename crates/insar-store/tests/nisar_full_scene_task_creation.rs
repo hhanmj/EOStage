@@ -99,6 +99,16 @@ fn nisar_full_scene_batch_creation_accepts_large_scenes_and_windows_output_root(
     assert_eq!(task.runtime.selected_item_ids, selected_item_ids);
     assert_eq!(task.runtime.status, insar_core::TaskLifecycleStatus::Queued);
 
+    let projection = store.core_restore(true).expect("core restore projection");
+    let summary = projection
+        .tasks
+        .iter()
+        .find(|entry| entry.task_id == "nisar-full-scene-task")
+        .expect("projected full-scene NISAR summary");
+    assert_eq!(summary.provider_id, "asf.catalog");
+    assert_eq!(summary.dataset_id.as_deref(), Some("NISAR"));
+    assert_eq!(summary.task_type.as_deref(), Some("nisar_complete"));
+
     drop(store);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{}", database.display(), suffix));

@@ -527,7 +527,7 @@ pub(crate) fn validated_ready_case(label: &str) -> ReadyCase {
             )
             .unwrap();
             request.source.crid = "P05036".to_owned();
-            request.source.product_specification_version = "1.0.20".to_owned();
+            request.source.product_specification_version = "1.6.0".to_owned();
             request.source.file_name = format!("{VALIDATED_GRANULE}.h5");
         },
     )
@@ -721,8 +721,8 @@ pub(crate) fn create_validated_source_fixture_with_science_layout(
         true,
         Some((
             "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001",
-            "1.0.20",
-            "NISAR_RSLC_1.0.20",
+            "1.6.0",
+            "NISAR_RSLC_1.6.0",
         )),
     )
 }

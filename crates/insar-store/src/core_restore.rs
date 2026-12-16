@@ -1078,7 +1078,7 @@ impl TaskStore {
                         ELSE NULL
                     END AS concurrency,
                     CASE
-                        WHEN lower(h.dataset_id) IN ('sar.nisar.l.rslc.provisional.v1', 'sar.nisar.l.rslc.validated.v1', 'sar.nisar.s.ssar.rslc.v1') THEN
+                        WHEN lower(h.dataset_id) IN ('nisar', 'sar.nisar.l.rslc.provisional.v1', 'sar.nisar.l.rslc.validated.v1', 'sar.nisar.s.ssar.rslc.v1') THEN
                             CASE
                                 WHEN EXISTS(
                                     SELECT 1
@@ -3239,7 +3239,8 @@ fn task_type_for(dataset_id: Option<&str>, products: &[SnapshotItem]) -> Option<
         return None;
     }
     if !dataset_id.is_some_and(|value| {
-        value.eq_ignore_ascii_case("sar.nisar.l.rslc.provisional.v1")
+        value.eq_ignore_ascii_case("NISAR")
+            || value.eq_ignore_ascii_case("sar.nisar.l.rslc.provisional.v1")
             || value.eq_ignore_ascii_case("sar.nisar.l.rslc.validated.v1")
             || value.eq_ignore_ascii_case("sar.nisar.s.ssar.rslc.v1")
     }) {

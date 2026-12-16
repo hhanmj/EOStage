@@ -40,6 +40,46 @@ use crate::{
     NISAR_SUBSET_V2_DELIVERY_KIND,
 };
 
+thread_local! {
+    static NISAR_V2_PLANNING_DIAGNOSTIC: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clear_nisar_v2_planning_diagnostic() {
+    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn set_nisar_v2_planning_diagnostic(detail: impl Into<String>) {
+    let text = detail.into();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = Some(trimmed.to_owned()));
+}
+
+pub(crate) fn take_last_nisar_v2_planning_diagnostic() -> Option<String> {
+    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take())
+}
+
+fn format_metadata_capture_diagnostic() -> Option<String> {
+    let diag = crate::nisar_subset_writer::last_metadata_capture_diagnostic();
+    if diag.stage.is_empty() && diag.object_path.is_none() && diag.detail.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !diag.stage.is_empty() {
+        parts.push(format!("stage={}", diag.stage));
+    }
+    if let Some(path) = diag.object_path.as_deref() {
+        parts.push(format!("path={path}"));
+    }
+    if let Some(detail) = diag.detail.as_deref() {
+        parts.push(format!("detail={detail}"));
+    }
+    Some(parts.join(" "))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NisarSubsetBootstrapRangeV2 {
     start: u64,
@@ -4046,20 +4086,27 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                 return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
             }
         }
-        let selected_paths = selected_science_paths_from_selection(
+        let selected_paths = selected_science_paths_for_live_part(
+            &self.workspace.part_path(),
             science_root,
+            &prepared_intent.selected_frequency,
             &selected_frequencies(
                 &prepared_intent.selected_frequency,
                 &prepared_intent.selected_frequencies,
             ),
             &prepared_intent.selected_polarizations,
-        );
+        )?;
         let catalog = inspect_nisar_planning_physical_ranges_v2(
             &self.workspace.part_path(),
             &selected_paths,
             science_root,
         )
-        .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
+        .map_err(|error| {
+            set_nisar_v2_planning_diagnostic(format!(
+                "physical range inspection failed on part HDF5 ({error:?})"
+            ));
+            NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
+        })?;
         ledger.bind_selected_science_ranges(catalog.selected_science_ranges.clone())?;
         // HDF5 may place a science chunk inside the mandatory metadata prefix.
         // Those bytes are fetched once as part of the prefix; no logical science
@@ -6567,6 +6614,7 @@ fn plan_and_freeze_nisar_subset_v2_with_transfer_progress(
     ) -> Result<NisarSubsetPlanV2, NisarSubsetPlanningErrorV2>,
     transfer_progress: &mut dyn FnMut(u64),
 ) -> Result<NisarSubsetPlanningCompleteV2, NisarSubsetPlanningErrorV2> {
+    clear_nisar_v2_planning_diagnostic();
     let prepared_envelope = read_prepared_intent(work)?;
     let prepared_intent = prepared_envelope
         .intent()
@@ -6957,8 +7005,7 @@ fn build_physical_execution_plan_v2(
     }
     let file = crate::hdf5_file::open(sparse_path)
         .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
-    let geolocation =
-        read_physical_geolocation_inputs_v2(&file, science_root, &frozen_plan.selected_frequency)?;
+    let mut geolocation_by_frequency = BTreeMap::new();
     let mut dataset_mappings = Vec::new();
     let mut science_candidates = Vec::new();
     let mut derived_science_bytes = 0_u64;
@@ -6967,6 +7014,14 @@ fn build_physical_execution_plan_v2(
         if stop() {
             return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
         }
+        let frequency = selected.frequency().clone();
+        if !geolocation_by_frequency.contains_key(&frequency) {
+            let loaded = read_physical_geolocation_inputs_v2(&file, science_root, &frequency)?;
+            geolocation_by_frequency.insert(frequency.clone(), loaded);
+        }
+        let geolocation = geolocation_by_frequency
+            .get(&frequency)
+            .ok_or(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
         let dataset_path = selected.source_path().to_owned();
         let dataset = file
             .dataset(&dataset_path)
@@ -6991,12 +7046,15 @@ fn build_physical_execution_plan_v2(
         if inventory_dataset.shape() != dataset_shape
             || !valid_sha256(inventory_dataset.datatype_sha256())
         {
+            set_nisar_v2_planning_diagnostic(format!(
+                "dataset shape/datatype mismatch on {dataset_path}"
+            ));
             return Err(NisarSubsetPlanningErrorV2::InventoryMismatch);
         }
         let evidence =
             insar_provider::asf::nisar_subset::build_live_geolocation_evidence_for_source(
                 &frozen_plan.effective_geometry.canonical_geojson,
-                frozen_plan.selected_frequency.clone(),
+                frequency.clone(),
                 selected.polarization(),
                 science_root.swath(),
                 &geolocation.grid_zero_doppler_time,
@@ -7018,7 +7076,12 @@ fn build_physical_execution_plan_v2(
                 geolocation.maximum_hae_m,
                 &frozen_plan.source_product_identity,
             )
-            .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
+            .map_err(|error| {
+                set_nisar_v2_planning_diagnostic(format!(
+                    "geolocation mapping failed for {dataset_path} ({error:?})"
+                ));
+                NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
+            })?;
         if evidence.windows.len() != usize::from(frozen_plan.effective_geometry.component_count) {
             return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
         }
@@ -7090,7 +7153,11 @@ fn build_physical_execution_plan_v2(
             windows,
         });
     }
-    dataset_mappings.sort_by(|left, right| left.polarization.cmp(&right.polarization));
+    dataset_mappings.sort_by(|left, right| {
+        left.polarization
+            .cmp(&right.polarization)
+            .then_with(|| left.source_dataset_path.cmp(&right.source_dataset_path))
+    });
     let exact_selected_science_dataset_paths = dataset_mappings
         .iter()
         .map(|mapping| mapping.source_dataset_path.clone())
@@ -8010,18 +8077,33 @@ fn validate_inventory_against_frozen_plan_v2(
         .all(|polarization| {
             actual.contains(&(frozen_plan.selected_frequency.clone(), polarization.clone()))
         });
-    if !primary_complete
-        || !actual.is_subset(&expected)
-        || inventory.evidence().prepared_intent_sha256() != frozen_plan.prepared_intent_sha256
-        || inventory.evidence().evidence_sha256()
-            != frozen_plan.source_dependency_graph.evidence_sha256
-        || inventory.evidence().source_size()
-            != frozen_plan
-                .source_estimate
-                .as_ref()
-                .map(|estimate| estimate.bytes)
-                .unwrap_or_default()
+    let mut reasons = Vec::new();
+    if !primary_complete {
+        reasons.push("primary frequency polarizations missing".to_owned());
+    }
+    if !actual.is_subset(&expected) {
+        reasons.push("unexpected extra science polarizations or frequencies".to_owned());
+    }
+    if inventory.evidence().prepared_intent_sha256() != frozen_plan.prepared_intent_sha256 {
+        reasons.push("prepared_intent_sha256 mismatch".to_owned());
+    }
+    if inventory.evidence().evidence_sha256() != frozen_plan.source_dependency_graph.evidence_sha256
     {
+        reasons.push("evidence_sha256 mismatch".to_owned());
+    }
+    let expected_size = frozen_plan
+        .source_estimate
+        .as_ref()
+        .map(|estimate| estimate.bytes)
+        .unwrap_or_default();
+    if inventory.evidence().source_size() != expected_size {
+        reasons.push(format!(
+            "source_size expected {expected_size}, actual {}",
+            inventory.evidence().source_size()
+        ));
+    }
+    if !reasons.is_empty() {
+        set_nisar_v2_planning_diagnostic(reasons.join("; "));
         return Err(NisarSubsetPlanningErrorV2::InventoryMismatch);
     }
     Ok(())
@@ -8104,8 +8186,46 @@ fn map_live_inventory_error(
     if error == NisarSubsetWriteError::Cancelled {
         NisarSubsetPlanningErrorV2::ExecutionStopped
     } else {
+        if let Some(detail) = format_metadata_capture_diagnostic() {
+            set_nisar_v2_planning_diagnostic(format!("inventory read error ({error:?}): {detail}"));
+        } else {
+            set_nisar_v2_planning_diagnostic(format!("inventory read error ({error:?})"));
+        }
         fallback
     }
+}
+
+fn selected_science_paths_for_live_part(
+    part_path: &Path,
+    science_root: NisarScienceRoot,
+    primary_frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
+    polarizations: &[String],
+) -> Result<Vec<String>, NisarSubsetPlanningErrorV2> {
+    let file = crate::hdf5_file::open(part_path).map_err(|error| {
+        set_nisar_v2_planning_diagnostic(format!(
+            "cannot reopen sparse part HDF5 for range inspection ({error})"
+        ));
+        NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
+    })?;
+    let mut paths = Vec::new();
+    for frequency in frequencies {
+        let label = match frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        let is_primary = frequency == primary_frequency;
+        for polarization in polarizations {
+            let path = science_root.selected_science_path(label, polarization);
+            if is_primary || file.link_exists(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Err(NisarSubsetPlanningErrorV2::SelectedScienceMissing);
+    }
+    Ok(paths)
 }
 
 fn science_root_for_identity(

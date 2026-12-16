@@ -454,7 +454,7 @@ mod tests {
             short_name: "NISAR_L1_RSLC_V1".to_owned(),
             collection_concept_id: Some("C3622236985-ASF".to_owned()),
             crid: crid.to_owned(),
-            product_specification_version: Some("1.0.20".to_owned()),
+            product_specification_version: Some("1.6.0".to_owned()),
             frequency_a_polarization: "HH+HV".to_owned(),
             frequency_b_polarization: None,
             checksum_algorithm: None,
