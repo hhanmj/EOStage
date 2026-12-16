@@ -14399,9 +14399,12 @@ fn ssar_metadata_discovery_tail_miss_expands_to_eof_and_eliminates_subsequent_ti
         &materialized,
         &blocked_science,
         source_size,
-        NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
-        NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
-        NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+        SsarDiscoveryExpandPolicyV2 {
+            eof_readahead_window_bytes: NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+            midfile_readahead_bytes: 0,
+            max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+            max_total_bytes: NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+        },
     )
     .expect("tail miss must expand cleanly");
 
@@ -14451,9 +14454,12 @@ fn ssar_metadata_discovery_readahead_applies_to_eof_tail_only_and_keeps_midfile_
         &materialized,
         &blocked_science,
         source_size,
-        NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
-        NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
-        max_total_bytes,
+        SsarDiscoveryExpandPolicyV2 {
+            eof_readahead_window_bytes: NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+            midfile_readahead_bytes: 0,
+            max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+            max_total_bytes,
+        },
     )
     .expect("clamped readahead must respect mid-file exactness, EOF tail, and budget");
 
@@ -14515,7 +14521,7 @@ fn ssar_metadata_discovery_exempts_bounded_eof_tail_overlap_but_rejects_midfile_
         .statistics()
         .expect("EOF-tail exemption must hold in statistics()");
 
-    // 2. Mid-file MetadataDiscovery (> 2 MiB from EOF) overlapping a science chunk MUST still fail closed.
+    // 2. Mid-file MetadataDiscovery (> 2 MiB from EOF) exceeding 512 KiB overlapping a science chunk MUST fail closed.
     let mut mid_ledger = init_ssar_ledger(&"b".repeat(64));
     let mid_start = 200 * mib;
     let mid_end = mid_start + 4 * mib;
@@ -14532,4 +14538,90 @@ fn ssar_metadata_discovery_exempts_bounded_eof_tail_overlap_but_rejects_midfile_
         .bind_selected_science_ranges(vec![(mid_start + 4096, mid_start + 8192)])
         .unwrap_err();
     assert_eq!(err, NisarSubsetPlanningErrorV2::ScienceTransferObserved);
+
+    // 3. Bounded mid-file B-tree cluster read-ahead (<= 512 KiB) incidentally touching a science chunk
+    //    succeeds within the cumulative overlap cap, while exceeding the cumulative cap (> 8 MiB) still fails.
+    let mut bounded_mid_ledger = init_ssar_ledger(&"c".repeat(64));
+    let mut overlap_science = Vec::new();
+    for i in 0..4_u64 {
+        let start = (10 + i * 20) * mib;
+        let len = NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2;
+        let tok = bounded_mid_ledger
+            .reserve(
+                BootstrapCategory::MetadataDiscovery,
+                start,
+                start + len,
+                len,
+            )
+            .unwrap();
+        bounded_mid_ledger.commit(tok, len).unwrap();
+        overlap_science.push((start + len - 1024, start + len + 4096));
+    }
+    bounded_mid_ledger
+        .bind_selected_science_ranges(overlap_science)
+        .expect("4 bounded <= 512 KiB mid-file cluster reads (2 MiB total) must succeed");
+    bounded_mid_ledger
+        .statistics()
+        .expect("bounded mid-file overlap must hold in statistics()");
+
+    let mut unbounded_cumulative_ledger = init_ssar_ledger(&"d".repeat(64));
+    let mut many_science = Vec::new();
+    for i in 0..17_u64 {
+        let start = (10 + i * 2) * mib;
+        let len = NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2;
+        let tok = unbounded_cumulative_ledger
+            .reserve(
+                BootstrapCategory::MetadataDiscovery,
+                start,
+                start + len,
+                len,
+            )
+            .unwrap();
+        unbounded_cumulative_ledger.commit(tok, len).unwrap();
+        many_science.push((start + len - 1024, start + len + 1024));
+    }
+    let cap_err = unbounded_cumulative_ledger
+        .bind_selected_science_ranges(many_science)
+        .unwrap_err();
+    assert_eq!(cap_err, NisarSubsetPlanningErrorV2::ScienceTransferObserved);
+}
+
+#[test]
+fn ssar_metadata_discovery_midfile_cluster_readahead_collapses_nearby_misses_within_512kib_cap() {
+    let mib = 1024_u64 * 1024;
+    let kib = 1024_u64;
+    let source_size = 500 * mib;
+    let materialized = vec![(0, 186 * mib)];
+    let blocked_science = vec![(210 * mib + 300 * kib, 220 * mib)];
+    let missing = vec![
+        (200 * mib, 200 * mib + 4096),
+        (200 * mib + 128 * kib, 200 * mib + 132 * kib),
+        (200 * mib + 260 * kib, 200 * mib + 264 * kib),
+        (210 * mib, 210 * mib + 4096), // clipped at 210 MiB + 300 KiB by blocked_science
+    ];
+
+    let expanded = expand_ssar_metadata_discovery_ranges_v2(
+        &missing,
+        &materialized,
+        &blocked_science,
+        source_size,
+        SsarDiscoveryExpandPolicyV2 {
+            eof_readahead_window_bytes: NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+            midfile_readahead_bytes: NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2,
+            max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+            max_total_bytes: NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+        },
+    )
+    .expect("mid-file B-tree cluster read-ahead must coalesce cleanly");
+
+    assert_eq!(
+        expanded,
+        vec![
+            (
+                200 * mib,
+                200 * mib + NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2,
+            ),
+            (210 * mib, 210 * mib + 300 * kib),
+        ]
+    );
 }

@@ -8965,7 +8965,19 @@ fn write_derived_selection_list(
         TypeDescriptor::FixedAscii(_) | TypeDescriptor::FixedUnicode(_) => {
             let bytes = derived_selection_list_bytes(binding)?;
             let mut derived = binding.clone();
-            derived.shape = vec![values.len() as u64];
+            let target_shape = vec![values.len() as u64];
+            if let Some(chunk_shape) = &mut derived.chunk_shape {
+                if chunk_shape.len() != target_shape.len() {
+                    return Err(NisarSubsetWriteError::MetadataInvalid);
+                }
+                for (chunk_dim, target_dim) in chunk_shape.iter_mut().zip(&target_shape) {
+                    if *target_dim == 0 || *chunk_dim == 0 {
+                        return Err(NisarSubsetWriteError::MetadataInvalid);
+                    }
+                    *chunk_dim = (*chunk_dim).min(*target_dim);
+                }
+            }
+            derived.shape = target_shape;
             create_raw_dataset_like(parent, name, &derived, &bytes)
         }
         TypeDescriptor::VarLenAscii => {

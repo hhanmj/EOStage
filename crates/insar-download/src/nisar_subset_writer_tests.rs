@@ -3656,6 +3656,73 @@ fn varlen_unicode_selection_lists_write_and_validate_end_to_end() {
 }
 
 #[test]
+fn fixed_ascii_chunked_selection_list_subsets_cleanly_for_single_polarization() {
+    let case = ready_case_with_selection_and_source_mutation(
+        "fixed-ascii-chunked-selection-list",
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        "/science/LSAR/RSLC/swaths/frequencyA/HH",
+        "/science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask",
+        false,
+        |file| {
+            let identification = file.group("/science/LSAR/identification").unwrap();
+            if identification.link_exists("listOfFrequencies") {
+                identification.unlink("listOfFrequencies").unwrap();
+            }
+            let freq_vals = [hdf5::types::FixedAscii::<1>::from_ascii("A").unwrap()];
+            identification
+                .new_dataset::<hdf5::types::FixedAscii<1>>()
+                .shape([1])
+                .chunk([1])
+                .create("listOfFrequencies")
+                .unwrap()
+                .write_raw(&freq_vals)
+                .unwrap();
+
+            let group = file.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            if group.link_exists("listOfPolarizations") {
+                group.unlink("listOfPolarizations").unwrap();
+            }
+            let pol_vals = ["HH", "HV"]
+                .iter()
+                .map(|v| hdf5::types::FixedAscii::<2>::from_ascii(v).unwrap())
+                .collect::<Vec<_>>();
+            group
+                .new_dataset::<hdf5::types::FixedAscii<2>>()
+                .shape([2])
+                .chunk([2])
+                .create("listOfPolarizations")
+                .unwrap()
+                .write_raw(&pol_vals)
+                .unwrap();
+        },
+    );
+    let output_root = case._root.0.join("output");
+    let result = writer(&output_root)
+        .write_and_validate(
+            &case.request,
+            &case.plan,
+            &case.transfer,
+            &case.workspace,
+            &case.metadata,
+            &|| false,
+        )
+        .expect("chunked FixedAscii selection list subsetting to 1 pol must succeed");
+    let output = File::open(result.artifact_path()).unwrap();
+    let pol_ds = output
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/listOfPolarizations")
+        .unwrap();
+    assert_eq!(pol_ds.shape(), vec![1]);
+    assert_eq!(pol_ds.chunk(), Some(vec![1]));
+    let written = pol_ds.read_raw::<hdf5::types::FixedAscii<2>>().unwrap();
+    assert_eq!(
+        written,
+        vec![hdf5::types::FixedAscii::<2>::from_ascii("HH").unwrap()]
+    );
+}
+
+#[test]
 fn request_identity_never_controls_temporary_output_paths() {
     let case = ready_case("request-path-identity");
     let (_workspace_lock, blocks) = case

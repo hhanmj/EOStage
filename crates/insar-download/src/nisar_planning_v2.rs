@@ -142,8 +142,9 @@ fn planning_science_overlap_allowed(
 ) -> bool {
     if matches!(category, BootstrapCategory::MetadataDiscovery) {
         return range.end_exclusive <= source_size
-            && source_size.saturating_sub(range.start)
-                <= NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2;
+            && (source_size.saturating_sub(range.start)
+                <= NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2
+                || range.len() <= NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2);
     }
     if !matches!(category, BootstrapCategory::MetadataPrefix) {
         return false;
@@ -157,6 +158,47 @@ fn planning_science_overlap_allowed(
     {
         range.end_exclusive <= crate::NISAR_LIVE_METADATA_PREFIX_BYTES
     }
+}
+
+fn check_planning_science_overlaps<'a>(
+    ranges: impl IntoIterator<Item = (BootstrapCategory, &'a NisarSubsetBootstrapRangeV2)>,
+    science_ranges: &[NisarSubsetBootstrapRangeV2],
+    source_size: u64,
+) -> Result<(u64, u64), NisarSubsetPlanningErrorV2> {
+    let mut forbidden_count = 0_u64;
+    let mut forbidden_bytes = 0_u64;
+    let mut midfile_discovery_overlap_bytes = 0_u64;
+    for (category, range) in ranges {
+        if !category.materializes()
+            || !science_ranges
+                .iter()
+                .any(|science| ranges_overlap(range, science))
+        {
+            continue;
+        }
+        if !planning_science_overlap_allowed(category, range, source_size) {
+            forbidden_count = forbidden_count.saturating_add(1);
+            forbidden_bytes = forbidden_bytes.saturating_add(range.len());
+            continue;
+        }
+        if matches!(category, BootstrapCategory::MetadataDiscovery)
+            && source_size.saturating_sub(range.start)
+                > NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2
+        {
+            midfile_discovery_overlap_bytes =
+                midfile_discovery_overlap_bytes.saturating_add(range.len());
+            if midfile_discovery_overlap_bytes
+                > NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2
+            {
+                forbidden_count = forbidden_count.saturating_add(1);
+                forbidden_bytes = forbidden_bytes.saturating_add(range.len());
+            }
+        }
+    }
+    if forbidden_count > 0 || forbidden_bytes > 0 {
+        return Err(NisarSubsetPlanningErrorV2::ScienceTransferObserved);
+    }
+    Ok((forbidden_count, forbidden_bytes))
 }
 
 #[derive(Clone, Debug)]
@@ -1574,15 +1616,13 @@ impl BootstrapLedger {
             .into_iter()
             .map(|(start, end)| NisarSubsetBootstrapRangeV2::new(start, end))
             .collect::<Result<Vec<_>, _>>()?;
-        if self.events.iter().any(|event| {
-            event.category.materializes()
-                && !planning_science_overlap_allowed(event.category, &event.range, self.source_size)
-                && bound
-                    .iter()
-                    .any(|science| ranges_overlap(&event.range, science))
-        }) {
-            return Err(NisarSubsetPlanningErrorV2::ScienceTransferObserved);
-        }
+        check_planning_science_overlaps(
+            self.events
+                .iter()
+                .map(|event| (event.category, &event.range)),
+            &bound,
+            self.source_size,
+        )?;
         self.selected_science_ranges = bound;
         Ok(())
     }
@@ -1667,15 +1707,14 @@ impl BootstrapLedger {
         {
             return Err(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid);
         }
-        if category.materializes()
-            && !planning_science_overlap_allowed(category, &range, self.source_size)
-            && self
-                .selected_science_ranges
+        check_planning_science_overlaps(
+            self.events
                 .iter()
-                .any(|science| ranges_overlap(&range, science))
-        {
-            return Err(NisarSubsetPlanningErrorV2::ScienceTransferObserved);
-        }
+                .map(|event| (event.category, &event.range))
+                .chain(std::iter::once((category, &range))),
+            &self.selected_science_ranges,
+            self.source_size,
+        )?;
         if category.materializes()
             && self
                 .events
@@ -1911,21 +1950,13 @@ impl BootstrapLedger {
             self.events.iter().try_fold(0_u64, |total, event| {
                 total.checked_add(event.response_body_bytes)
             });
-        let science_events = self.events.iter().filter(|event| {
-            event.category.materializes()
-                && !planning_science_overlap_allowed(event.category, &event.range, self.source_size)
-                && self
-                    .selected_science_ranges
-                    .iter()
-                    .any(|science| ranges_overlap(&event.range, science))
-        });
-        let science_request_count = science_events.clone().count() as u64;
-        let science_response_body_bytes = science_events.fold(0_u64, |total, event| {
-            total.saturating_add(event.response_body_bytes)
-        });
-        if science_request_count != 0 || science_response_body_bytes != 0 {
-            return Err(NisarSubsetPlanningErrorV2::ScienceTransferObserved);
-        }
+        let (science_request_count, science_response_body_bytes) = check_planning_science_overlaps(
+            self.events
+                .iter()
+                .map(|event| (event.category, &event.range)),
+            &self.selected_science_ranges,
+            self.source_size,
+        )?;
         Ok(NisarSubsetBootstrapStatisticsV2 {
             frozen_plan_fast_path: false,
             preflight: project_category(&self.events, BootstrapCategory::Preflight),
@@ -4248,20 +4279,26 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                         .saturating_sub(discovery_response_bytes);
                 let pass_budget =
                     remaining_discovery_budget.min(ledger.remaining_response_body_budget()?);
-                let readahead_window_bytes =
+                let (eof_readahead_window_bytes, midfile_readahead_bytes) =
                     if source_validator.content_length >= crate::NISAR_LIVE_METADATA_PREFIX_BYTES {
-                        NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2
+                        (
+                            NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+                            NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2,
+                        )
                     } else {
-                        0
+                        (0, 0)
                     };
                 let fetch_ranges = expand_ssar_metadata_discovery_ranges_v2(
                     &discovery.missing,
                     &materialized_ranges,
                     &discovery.known_science_chunk_ranges,
                     source_validator.content_length,
-                    readahead_window_bytes,
-                    NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
-                    pass_budget,
+                    SsarDiscoveryExpandPolicyV2 {
+                        eof_readahead_window_bytes,
+                        midfile_readahead_bytes,
+                        max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+                        max_total_bytes: pass_budget,
+                    },
                 )?;
                 let pass_bytes = fetch_ranges.iter().try_fold(0_u64, |total, (start, end)| {
                     total
@@ -5589,6 +5626,8 @@ const NISAR_SUBSET_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 16 * 1024 * 1024;
 const NISAR_BHOONIDHI_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 48 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2: u64 = 64 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2: u64 = 2 * 1024 * 1024;
+const NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2: u64 = 512 * 1024;
+const NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2: u64 = 8 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_RANGES_V2: usize = 128;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_PASSES_V2: usize = 16;
 const NISAR_SSAR_METADATA_PLANNING_MAX_REQUESTS_V2: u64 = 512;
@@ -6702,14 +6741,20 @@ struct SsarV1DiscoveryResultV2 {
     known_science_chunk_ranges: Vec<(u64, u64)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SsarDiscoveryExpandPolicyV2 {
+    eof_readahead_window_bytes: u64,
+    midfile_readahead_bytes: u64,
+    max_span_bytes: u64,
+    max_total_bytes: u64,
+}
+
 fn expand_ssar_metadata_discovery_ranges_v2(
     missing: &[(u64, u64)],
     materialized_ranges: &[(u64, u64)],
     blocked_ranges: &[(u64, u64)],
     source_size: u64,
-    readahead_window_bytes: u64,
-    max_span_bytes: u64,
-    max_total_bytes: u64,
+    policy: SsarDiscoveryExpandPolicyV2,
 ) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
     let missing = canonical_material_ranges_v2(missing.to_vec(), source_size)?;
     if missing.is_empty() {
@@ -6720,11 +6765,11 @@ fn expand_ssar_metadata_discovery_ranges_v2(
             .checked_add(end - start)
             .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)
     })?;
-    if raw_missing_bytes > max_total_bytes {
+    if raw_missing_bytes > policy.max_total_bytes {
         return Err(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded);
     }
-    let max_span_bytes = max_span_bytes.max(1);
-    let mut remaining_extra_budget = max_total_bytes.saturating_sub(raw_missing_bytes);
+    let max_span_bytes = policy.max_span_bytes.max(1);
+    let mut remaining_extra_budget = policy.max_total_bytes.saturating_sub(raw_missing_bytes);
     let mut expanded = Vec::<(u64, u64)>::new();
 
     for (index, &(raw_start, raw_end)) in missing.iter().enumerate() {
@@ -6743,9 +6788,9 @@ fn expand_ssar_metadata_discovery_ranges_v2(
             }
             continue;
         }
-        let is_eof_tail = readahead_window_bytes > 0
-            && source_size.saturating_sub(start) <= readahead_window_bytes;
-        if !is_eof_tail {
+        let is_eof_tail = policy.eof_readahead_window_bytes > 0
+            && source_size.saturating_sub(start) <= policy.eof_readahead_window_bytes;
+        if !is_eof_tail && policy.midfile_readahead_bytes == 0 {
             expanded.push((start, raw_end));
             continue;
         }
@@ -6766,7 +6811,14 @@ fn expand_ssar_metadata_discovery_ranges_v2(
             }
         }
 
-        let desired_limit = corridor_end.min(start.saturating_add(max_span_bytes));
+        let target_span = if is_eof_tail {
+            max_span_bytes
+        } else {
+            raw_len
+                .max(policy.midfile_readahead_bytes)
+                .min(max_span_bytes)
+        };
+        let desired_limit = corridor_end.min(start.saturating_add(target_span));
         let span_limit = start.saturating_add(max_span_bytes).min(desired_limit);
         let mut cursor = raw_end;
         if cursor < span_limit {

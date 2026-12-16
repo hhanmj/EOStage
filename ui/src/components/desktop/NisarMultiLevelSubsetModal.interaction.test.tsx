@@ -517,9 +517,7 @@ test("Plan B: NisarMultiLevelSubsetModal and Download Center share unified total
 
   assert.ok(view.getByText(/预计总传输量（含元数据）/));
   const totalEl = view.getByTestId("nisar-multilevel-unified-estimate");
-  const breakdownEl = view.getByTestId("nisar-multilevel-estimate-breakdown");
-  assert.ok(breakdownEl.textContent?.includes("科学数据 ~"));
-  assert.ok(breakdownEl.textContent?.includes("元数据 ~186.0 MB"));
+  assert.equal(view.queryByTestId("nisar-multilevel-estimate-breakdown"), null);
   const modalTotalText = (totalEl.textContent ?? "").trim();
 
   fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
@@ -545,4 +543,51 @@ test("Plan B: NisarMultiLevelSubsetModal and Download Center share unified total
     formatBytes,
   );
   assert.equal(cardLine, `规划裁剪中 · 预计总传输 ${modalTotalText}`);
+});
+
+test("Bhoonidhi S-Band RSLC without remote size uses ~35GB S-SAR full default and planar footprint area without breakdown line", async () => {
+  const submittedBytes: number[] = [];
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[
+        makeNisarScene(1, {
+          scene_id: "PROVIDER::isro.nrsc.bhoonidhi::COLLECTION::NISAR_SSAR_RSLC::ITEM::NISAR_S1_PR_RSLC_TEST",
+          dataset: "sar.nisar.s.ssar.rslc.v1",
+          file_size_remote: null,
+          footprint_geojson: {
+            type: "Polygon",
+            coordinates: [[[73.658, 21.965], [71.304, 21.387], [70.667, 23.551], [73.053, 24.141], [73.658, 21.965]]],
+          },
+          native_metadata: {},
+        }),
+      ]}
+      aoiBbox={{ west: 72.047, south: 22.753, east: 72.399, north: 23.076, crs: "EPSG:4326" }}
+      aoiLabel="Ahmedabad"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH", "HV"] }]}
+      onSubmitRslcBatch={async (request) => {
+        submittedBytes.push(request.estimatedSubsetBytes);
+        return { ok: true };
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  assert.equal(view.queryByTestId("nisar-multilevel-estimate-breakdown"), null);
+  assert.ok(!view.getByTestId("nisar-multilevel-subset-modal").textContent?.includes("2.6 GB"));
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(submittedBytes.length, 1);
+  // 37.5 GB * ~1.9% tilted-swath overlap * 0.5 pol * 1.1 + 195 MB metadata > 450 MB
+  assert.ok(
+    submittedBytes[0] > 450 * 1024 * 1024,
+    `Expected realistic S-Band estimate (>450 MiB), got ${submittedBytes[0]}`,
+  );
 });

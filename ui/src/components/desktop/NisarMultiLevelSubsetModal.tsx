@@ -204,14 +204,54 @@ function bboxFromGeometryOrMeta(scene: SceneRow): Bbox | null {
   return null;
 }
 
-function intersectionAreaRatio(aoi: Bbox, footprint: Bbox | null): number {
+const DEFAULT_SSAR_RSLC_FULL_BYTES = 37_500_000_000;
+
+function footprintPolygonAreaDeg2(scene: SceneRow): number | null {
+  const geom = scene.footprint_geojson as { type?: string; coordinates?: unknown } | null;
+  const ringArea = (ring: unknown): number => {
+    if (!Array.isArray(ring) || ring.length < 3) return 0;
+    let sum = 0;
+    for (let i = 0; i < ring.length; i += 1) {
+      const a = ring[i];
+      const b = ring[(i + 1) % ring.length];
+      if (Array.isArray(a) && Array.isArray(b) && a.length >= 2 && b.length >= 2) {
+        sum += Number(a[0]) * Number(b[1]) - Number(b[0]) * Number(a[1]);
+      }
+    }
+    return Math.abs(sum) / 2;
+  };
+  if (geom?.type === "Polygon" && Array.isArray(geom.coordinates) && geom.coordinates.length > 0) {
+    const outer = ringArea(geom.coordinates[0]);
+    return Number.isFinite(outer) && outer > 1e-9 ? outer : null;
+  }
+  if (geom?.type === "MultiPolygon" && Array.isArray(geom.coordinates)) {
+    let total = 0;
+    for (const poly of geom.coordinates) {
+      if (Array.isArray(poly) && poly.length > 0) total += ringArea(poly[0]);
+    }
+    return Number.isFinite(total) && total > 1e-9 ? total : null;
+  }
+  return null;
+}
+
+function intersectionAreaRatio(
+  aoi: Bbox,
+  footprint: Bbox | null,
+  polygonAreaDeg2: number | null = null,
+): number {
   if (!footprint) {
     return 0.25;
   }
-  const fpArea = Math.max(
+  const bboxArea = Math.max(
     1e-9,
     (footprint.east - footprint.west) * (footprint.north - footprint.south),
   );
+  // Tilted SAR swaths cover less area than their axis-aligned bbox; use actual
+  // footprint polygon area when available so corner whitespace does not dilute the ratio.
+  const fpArea =
+    polygonAreaDeg2 !== null && polygonAreaDeg2 > 0
+      ? Math.min(bboxArea, polygonAreaDeg2)
+      : bboxArea;
   const iw = Math.max(0, Math.min(aoi.east, footprint.east) - Math.max(aoi.west, footprint.west));
   const ih = Math.max(0, Math.min(aoi.north, footprint.north) - Math.max(aoi.south, footprint.south));
   const inter = iw * ih;
@@ -422,9 +462,16 @@ export function NisarMultiLevelSubsetModal({
     for (const sc of scenes) {
       const meta = (sc.native_metadata || {}) as Record<string, unknown>;
       const rawSize = Number(meta.size_bytes ?? meta.file_size ?? sc.file_size_remote ?? 0);
-      const sceneFull = Number.isFinite(rawSize) && rawSize > 1_000_000 ? rawSize : defaultFull;
+      const isSsarScene =
+        band === "S" ||
+        String(meta.product_family ?? "").toUpperCase().includes("SSAR") ||
+        String(sc.dataset ?? "").toLowerCase().includes("ssar") ||
+        String(sc.scene_id ?? "").toUpperCase().includes("NISAR_S");
+      const sceneDefaultFull =
+        level === "RSLC" && isSsarScene ? DEFAULT_SSAR_RSLC_FULL_BYTES : defaultFull;
+      const sceneFull = Number.isFinite(rawSize) && rawSize > 1_000_000 ? rawSize : sceneDefaultFull;
       const fp = bboxFromGeometryOrMeta(sc);
-      const ratio = intersectionAreaRatio(editBbox, fp);
+      const ratio = intersectionAreaRatio(editBbox, fp, footprintPolygonAreaDeg2(sc));
       if (ratio > 0) overlappingCount += 1;
       // Frequency-aware layer factor: polarizations under frequencyA weigh 1,
       // those under frequencyB weigh ~1/8 (5 MHz vs 20/40 MHz). HH-only = 1 pol
@@ -837,16 +884,6 @@ export function NisarMultiLevelSubsetModal({
                         )}`
                       : `~${formatBytes(instantEstimate.estSubsetSum)}`}
                   </div>
-                  {(preflightInfo?.estimatedBytes ?? instantEstimate.estScienceSum) > 0 && (
-                    <div
-                      data-testid="nisar-multilevel-estimate-breakdown"
-                      className="text-[11px] text-sp-text-muted font-mono tabular-nums mt-0.5"
-                    >
-                      科学数据 ~
-                      {formatBytes(preflightInfo?.estimatedBytes ?? instantEstimate.estScienceSum)} +
-                      元数据 ~{formatBytes(instantEstimate.estMetadataOverheadSum)}
-                    </div>
-                  )}
                 </div>
               </div>
               {instantEstimate.hasNoOverlap && (
