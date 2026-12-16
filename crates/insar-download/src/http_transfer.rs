@@ -2954,23 +2954,21 @@ impl HttpTransfer {
                             cancelled,
                         )
                     })
-                    .map_err(|e| e.failure)
                 } else {
                     finalize_part_cancellable(&request.destination, expected_size, Some(cancelled))
                         .map(|_| ())
-                        .map_err(|e| DownloadFailure {
-                            code: e.code().to_string(),
-                            reason_zh: e.reason_zh().to_string(),
-                            retryable: false,
-                        })
+                        .map_err(AttemptError::file)
                 };
                 return ResolvedTransferResult::Finished(match fin_result {
                     Ok(()) => success(DownloadOutcome::Completed, bytes, session.attempts_used()),
-                    Err(failure) => TransferResult {
+                    Err(err) if err.cancelled => {
+                        interrupted(&effective_request.destination, session.attempts_used())
+                    }
+                    Err(err) => TransferResult {
                         outcome: DownloadOutcome::Failed,
                         bytes_written: 0,
                         attempt_count: session.attempts_used(),
-                        failure: Some(failure),
+                        failure: Some(err.failure),
                     },
                 });
             }
@@ -3074,6 +3072,12 @@ impl HttpTransfer {
                     return self.clear_completed_checkpoint(effective_request, session, result);
                 }
                 Err(error) => {
+                    if error.cancelled {
+                        return ResolvedTransferResult::Finished(interrupted(
+                            &effective_request.destination,
+                            session.attempts_used(),
+                        ));
+                    }
                     if error.failure.reason_zh.contains("network_cause=") {
                         self.rebuild_after_transport_error();
                     }
@@ -3712,6 +3716,7 @@ impl HttpTransfer {
                     Some(cancelled),
                 ) {
                     Ok(_) => success(DownloadOutcome::Completed, bytes, 0),
+                    Err(DownloadFileError::Cancelled) => interrupted(&request.destination, 0),
                     Err(error) => file_failure(error, 0),
                 };
             }
@@ -3769,6 +3774,9 @@ impl HttpTransfer {
             ) {
                 Ok(result) => return result,
                 Err(error) => {
+                    if error.cancelled {
+                        return interrupted(&effective_request.destination, attempt);
+                    }
                     if error.failure.reason_zh.contains("network_cause=") {
                         self.rebuild_after_transport_error();
                     }
@@ -6546,10 +6554,7 @@ fn verify_and_hash_part(
     let mut buf = vec![0_u8; 1024 * 1024];
     loop {
         if cancelled() {
-            return Err(AttemptError::file_io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "checksum verification cancelled",
-            )));
+            return Err(AttemptError::cancelled());
         }
         let n = match file.read(&mut buf) {
             Ok(0) => break,
@@ -6947,6 +6952,7 @@ fn safe_xml_reference(reference: &[u8]) -> bool {
 struct AttemptError {
     failure: DownloadFailure,
     retryable: bool,
+    cancelled: bool,
     part: PartAction,
     stall_resume_offset: Option<u64>,
     retry_after_hint: Option<Duration>,
@@ -7139,7 +7145,23 @@ impl AttemptError {
         Self {
             failure,
             retryable,
+            cancelled: false,
             part,
+            stall_resume_offset: None,
+            retry_after_hint: None,
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            failure: DownloadFailure {
+                code: "DL001".to_string(),
+                reason_zh: "下载已中断，已保留 .part 文件，可继续断点续传。".to_string(),
+                retryable: true,
+            },
+            retryable: true,
+            cancelled: true,
+            part: PartAction::Keep,
             stall_resume_offset: None,
             retry_after_hint: None,
         }
@@ -7153,6 +7175,7 @@ impl AttemptError {
                 retryable: true,
             },
             retryable: true,
+            cancelled: false,
             part: PartAction::Keep,
             stall_resume_offset: Some(resume_offset),
             retry_after_hint: None,
@@ -7295,6 +7318,7 @@ impl AttemptError {
         Self {
             failure,
             retryable: true,
+            cancelled: false,
             part: PartAction::Keep,
             stall_resume_offset: None,
             retry_after_hint: retry_after,
@@ -7479,6 +7503,9 @@ impl AttemptError {
     }
 
     fn file(error: DownloadFileError) -> Self {
+        if matches!(error, DownloadFileError::Cancelled) {
+            return Self::cancelled();
+        }
         Self::from_parts(
             DownloadFailure {
                 code: error.code().to_string(),

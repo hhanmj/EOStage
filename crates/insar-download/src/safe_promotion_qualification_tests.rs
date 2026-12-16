@@ -206,7 +206,7 @@ fn scientific_token_binds_sha_and_promotes_only_matching_identity() {
     assert_eq!(
         VerifiedClosedArtifact::after_scientific_validation(cancelled, digest, &|| true)
             .unwrap_err(),
-        PromotionError::SourceUnavailable
+        PromotionError::Cancelled
     );
 
     let rewritten = root.path().join("rewritten.bin");

@@ -854,3 +854,77 @@ fn progress_making_transient_truncations_continue_resuming_beyond_flat_attempt_c
     assert_eq!(failed.attempt_count, 3);
     assert_eq!(failing_server.finish().len(), 3);
 }
+
+#[test]
+fn finalization_cancellation_preserves_interrupted_outcome_and_part() {
+    use insar_download::{
+        AuthRefreshPolicyId, ResolvedAsset, ResolvedMethod, ResolvedTransferResult,
+    };
+
+    let temp = TempDirectory::new();
+    let payload = b"0123456789abcdef";
+
+    // 1. Direct download cancelled right as the body finishes before promotion hashing.
+    let destination = temp.0.join("cancelled-finalization.bin");
+    let server = LocalServer::new(vec![response(
+        "200 OK",
+        &[("Content-Length", "16")],
+        payload,
+    )]);
+    let cancelled = AtomicBool::new(false);
+    let result = transfer(2).download(
+        &request(&server.url, &destination, Some(payload.len() as u64)),
+        &|| cancelled.load(Ordering::Acquire),
+        &|| false,
+        &mut |update| {
+            if matches!(update, TransferUpdate::BodyStopped { .. }) {
+                cancelled.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(server.finish().len(), 1);
+    assert_eq!(result.outcome, DownloadOutcome::Interrupted);
+    assert_eq!(result.bytes_written, payload.len() as u64);
+    assert!(!destination.exists());
+    assert_eq!(fs::read(part_path(&destination)).unwrap(), payload);
+
+    // 2. Same cancellation behavior via resolved transfer (`download_resolved`).
+    let resolved_dest = temp.0.join("resolved-cancelled-finalization.bin");
+    let resolved_server = LocalServer::new(vec![response(
+        "200 OK",
+        &[("Content-Length", "16")],
+        payload,
+    )]);
+    let asset = ResolvedAsset::new(&resolved_server.url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(payload.len() as u64));
+    let req = request(
+        &resolved_server.url,
+        &resolved_dest,
+        Some(payload.len() as u64),
+    );
+    let client = transfer(2);
+    let mut session = client.resolved_session();
+    let resolved_cancelled = AtomicBool::new(false);
+    let resolved_outcome = client.download_resolved(
+        &req,
+        &asset,
+        AuthRefreshPolicyId::PublicAnonymousHttpsV1,
+        &mut session,
+        &|| resolved_cancelled.load(Ordering::Acquire),
+        &|| false,
+        &mut |update| {
+            if matches!(update, TransferUpdate::BodyStopped { .. }) {
+                resolved_cancelled.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(resolved_server.finish().len(), 1);
+    let ResolvedTransferResult::Finished(resolved_result) = resolved_outcome else {
+        panic!("expected Finished result");
+    };
+    assert_eq!(resolved_result.outcome, DownloadOutcome::Interrupted);
+    assert_eq!(resolved_result.bytes_written, payload.len() as u64);
+    assert!(!resolved_dest.exists());
+    assert_eq!(fs::read(part_path(&resolved_dest)).unwrap(), payload);
+}
