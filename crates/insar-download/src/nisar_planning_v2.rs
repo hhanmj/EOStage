@@ -6957,8 +6957,15 @@ fn build_physical_execution_plan_v2(
     }
     let file = crate::hdf5_file::open(sparse_path)
         .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
+    let active_frequencies: Vec<NisarSubsetFrequency> = inventory
+        .selected_science()
+        .iter()
+        .map(|selected| selected.frequency().clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let geolocation =
-        read_physical_geolocation_inputs_v2(&file, science_root, &frozen_plan.selected_frequency)?;
+        read_physical_geolocation_inputs_v2(&file, science_root, &active_frequencies)?;
     let mut dataset_mappings = Vec::new();
     let mut science_candidates = Vec::new();
     let mut derived_science_bytes = 0_u64;
@@ -6993,16 +7000,18 @@ fn build_physical_execution_plan_v2(
         {
             return Err(NisarSubsetPlanningErrorV2::InventoryMismatch);
         }
+        let selected_frequency = selected.frequency().clone();
+        let swath_slant_range = geolocation.swath_slant_range(&selected_frequency)?;
         let evidence =
             insar_provider::asf::nisar_subset::build_live_geolocation_evidence_for_source(
                 &frozen_plan.effective_geometry.canonical_geojson,
-                frozen_plan.selected_frequency.clone(),
+                selected_frequency,
                 selected.polarization(),
                 science_root.swath(),
                 &geolocation.grid_zero_doppler_time,
                 &geolocation.grid_slant_range,
                 &geolocation.swath_zero_doppler_time,
-                &geolocation.swath_slant_range,
+                swath_slant_range,
                 geolocation.height_layers_m.clone(),
                 geolocation.longitudes.clone(),
                 geolocation.latitudes.clone(),
@@ -7090,7 +7099,11 @@ fn build_physical_execution_plan_v2(
             windows,
         });
     }
-    dataset_mappings.sort_by(|left, right| left.polarization.cmp(&right.polarization));
+    dataset_mappings.sort_by(|left, right| {
+        left.polarization
+            .cmp(&right.polarization)
+            .then_with(|| left.source_dataset_path.cmp(&right.source_dataset_path))
+    });
     let exact_selected_science_dataset_paths = dataset_mappings
         .iter()
         .map(|mapping| mapping.source_dataset_path.clone())
@@ -7277,7 +7290,7 @@ struct NisarSubsetPhysicalGeolocationInputsV2 {
     grid_zero_doppler_time: Vec<f64>,
     grid_slant_range: Vec<f64>,
     swath_zero_doppler_time: Vec<f64>,
-    swath_slant_range: Vec<f64>,
+    swath_slant_range_by_frequency: BTreeMap<NisarSubsetFrequency, Vec<f64>>,
     height_layers_m: Vec<f64>,
     longitudes: Vec<Vec<f64>>,
     latitudes: Vec<Vec<f64>>,
@@ -7285,10 +7298,22 @@ struct NisarSubsetPhysicalGeolocationInputsV2 {
     maximum_hae_m: f64,
 }
 
+impl NisarSubsetPhysicalGeolocationInputsV2 {
+    fn swath_slant_range(
+        &self,
+        frequency: &NisarSubsetFrequency,
+    ) -> Result<&[f64], NisarSubsetPlanningErrorV2> {
+        self.swath_slant_range_by_frequency
+            .get(frequency)
+            .map(Vec::as_slice)
+            .ok_or(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)
+    }
+}
+
 fn read_physical_geolocation_inputs_v2(
     file: &hdf5::File,
     science_root: NisarScienceRoot,
-    frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
 ) -> Result<NisarSubsetPhysicalGeolocationInputsV2, NisarSubsetPlanningErrorV2> {
     let group = file
         .group(&science_root.geolocation_path())
@@ -7333,15 +7358,25 @@ fn read_physical_geolocation_inputs_v2(
         longitudes.push(x_values[start..start + stride].to_vec());
         latitudes.push(y_values[start..start + stride].to_vec());
     }
-    let frequency_label = match frequency {
-        NisarSubsetFrequency::A => "A",
-        NisarSubsetFrequency::B => "B",
-    };
     let read_vector = |path: &str| {
         file.dataset(path)
             .and_then(|dataset| dataset.read_raw::<f64>())
             .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)
     };
+    let mut swath_slant_range_by_frequency = BTreeMap::new();
+    for frequency in frequencies {
+        let frequency_label = match frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        swath_slant_range_by_frequency.insert(
+            frequency.clone(),
+            read_vector(&science_root.slant_range_path(frequency_label))?,
+        );
+    }
+    if swath_slant_range_by_frequency.is_empty() {
+        return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
+    }
     let minimum_hae_m = height_layers_m
         .iter()
         .copied()
@@ -7360,7 +7395,7 @@ fn read_physical_geolocation_inputs_v2(
         ))?,
         grid_slant_range: read_vector(&format!("{}/slantRange", science_root.geolocation_path()))?,
         swath_zero_doppler_time: read_vector(&science_root.zero_doppler_time_path())?,
-        swath_slant_range: read_vector(&science_root.slant_range_path(frequency_label))?,
+        swath_slant_range_by_frequency,
         height_layers_m,
         longitudes,
         latitudes,
@@ -8479,7 +8514,7 @@ mod large_grid_mapping_tests {
         let inputs = read_physical_geolocation_inputs_v2(
             &file,
             NisarScienceRoot::Lsar,
-            &NisarSubsetFrequency::A,
+            &[NisarSubsetFrequency::A],
         )
         .expect("geolocation inputs should load from HDF5");
         let aoi: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
@@ -8487,6 +8522,10 @@ mod large_grid_mapping_tests {
             "coordinates": [[[84.004, 28.004], [84.274, 28.004], [84.274, 28.274], [84.004, 28.274], [84.004, 28.004]]]
         }))
         .unwrap();
+        let swath_slant_range = inputs
+            .swath_slant_range(&NisarSubsetFrequency::A)
+            .unwrap()
+            .to_vec();
         let evidence = insar_provider::asf::nisar_subset::build_live_geolocation_evidence(
             &aoi,
             NisarSubsetFrequency::A,
@@ -8495,7 +8534,7 @@ mod large_grid_mapping_tests {
             &inputs.grid_zero_doppler_time,
             &inputs.grid_slant_range,
             &inputs.swath_zero_doppler_time,
-            &inputs.swath_slant_range,
+            &swath_slant_range,
             inputs.height_layers_m,
             inputs.longitudes,
             inputs.latitudes,

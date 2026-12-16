@@ -6228,10 +6228,45 @@ fn ledger_rejects_the_257th_request_before_any_over_cap_copy_attempt() {
 
 #[test]
 fn dual_frequency_production_planning_includes_both_science_groups() {
-    let (case, _, bootstrap, source_path) = concrete_fixture(
+    let (case, _, bootstrap, source_path) = concrete_fixture_with_source_mutation(
         "dual-frequency-production-plan",
         NisarSubsetFrequency::A,
         &["HH"],
+        |file| {
+            // Give frequencyB a distinct 7-sample slantRange axis and (4, 7) HH grid
+            // while frequencyA remains 4-sample (4, 4) so independent per-frequency
+            // column windows are exercised end-to-end.
+            let fb = file.group("/science/LSAR/RSLC/swaths/frequencyB").unwrap();
+            fb.unlink("slantRange").unwrap();
+            fb.new_dataset::<f64>()
+                .shape([7])
+                .create("slantRange")
+                .unwrap()
+                .write_raw(&[
+                    800_000.0_f64,
+                    800_005.0,
+                    800_010.0,
+                    800_015.0,
+                    800_020.0,
+                    800_025.0,
+                    800_030.0,
+                ])
+                .unwrap();
+            fb.unlink("HH").unwrap();
+            let b_hh = (0..28)
+                .map(|index| crate::test_suites::nisar_hdf5_support::CFloat32 {
+                    r: index as f32 + 0.5,
+                    i: -(index as f32) - 0.25,
+                })
+                .collect::<Vec<_>>();
+            fb.new_dataset::<crate::test_suites::nisar_hdf5_support::CFloat32>()
+                .shape((4, 7))
+                .chunk((2, 4))
+                .create("HH")
+                .unwrap()
+                .write_raw(&b_hh)
+                .unwrap();
+        },
     );
     let intent = prepared_intent_for_source_request_with_frequencies(
         &case.request,
@@ -6281,6 +6316,27 @@ fn dual_frequency_production_planning_includes_both_science_groups() {
             .map(|mapping| mapping.source_dataset_path())
             .collect::<std::collections::BTreeSet<_>>(),
         science_paths
+    );
+    let map_a = physical
+        .dataset_mappings()
+        .iter()
+        .find(|m| m.source_dataset_path() == "/science/LSAR/RSLC/swaths/frequencyA/HH")
+        .unwrap();
+    let map_b = physical
+        .dataset_mappings()
+        .iter()
+        .find(|m| m.source_dataset_path() == "/science/LSAR/RSLC/swaths/frequencyB/HH")
+        .unwrap();
+    let win_a = &map_a.windows()[0];
+    let win_b = &map_b.windows()[0];
+    assert!(win_a.sample_start() < win_a.sample_end_exclusive());
+    assert!(win_a.sample_end_exclusive() <= 4);
+    assert!(win_b.sample_start() < win_b.sample_end_exclusive());
+    assert!(win_b.sample_end_exclusive() <= 7);
+    assert_ne!(
+        (win_a.sample_start(), win_a.sample_end_exclusive()),
+        (win_b.sample_start(), win_b.sample_end_exclusive()),
+        "frequencyA and frequencyB must solve independent column windows from their own slantRange"
     );
     assert!(source_path.exists());
     assert!(
@@ -8535,15 +8591,21 @@ fn ssar_real_sparse_physical_mapping_probe() {
     let science_root = science_root_for_identity(&frozen_plan.source_product_identity).unwrap();
     assert_eq!(science_root, NisarScienceRoot::Ssar);
     let file = hdf5::File::open(&sparse_path).unwrap();
-    let geolocation =
-        read_physical_geolocation_inputs_v2(&file, science_root, &frozen_plan.selected_frequency)
-            .unwrap_or_else(|error| panic!("SSAR_PHYSICAL_PROBE_GEO error={error:?}"));
+    let geolocation = read_physical_geolocation_inputs_v2(
+        &file,
+        science_root,
+        std::slice::from_ref(&frozen_plan.selected_frequency),
+    )
+    .unwrap_or_else(|error| panic!("SSAR_PHYSICAL_PROBE_GEO error={error:?}"));
+    let swath_slant_range = geolocation
+        .swath_slant_range(&frozen_plan.selected_frequency)
+        .unwrap();
     eprintln!(
         "SSAR_PHYSICAL_PROBE_GEO_OK grid_time={} grid_range={} swath_time={} swath_range={} layers={}",
         geolocation.grid_zero_doppler_time.len(),
         geolocation.grid_slant_range.len(),
         geolocation.swath_zero_doppler_time.len(),
-        geolocation.swath_slant_range.len(),
+        swath_slant_range.len(),
         geolocation.height_layers_m.len()
     );
     for (label, grid, swath) in [
@@ -8555,7 +8617,7 @@ fn ssar_real_sparse_physical_mapping_probe() {
         (
             "range",
             geolocation.grid_slant_range.as_slice(),
-            geolocation.swath_slant_range.as_slice(),
+            swath_slant_range,
         ),
     ] {
         let grid_inc = grid.windows(2).all(|pair| pair[0] < pair[1]);
@@ -8598,7 +8660,7 @@ fn ssar_real_sparse_physical_mapping_probe() {
             &geolocation.grid_zero_doppler_time,
             &geolocation.grid_slant_range,
             &geolocation.swath_zero_doppler_time,
-            &geolocation.swath_slant_range,
+            swath_slant_range,
             geolocation.height_layers_m.clone(),
             geolocation.longitudes.clone(),
             geolocation.latitudes.clone(),

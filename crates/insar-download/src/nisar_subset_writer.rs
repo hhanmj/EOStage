@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hdf5::filters::Filter;
 use hdf5::globals::H5P_DATASET_CREATE;
 use hdf5::plist::dataset_create::Layout;
-use hdf5::types::{FixedAscii, H5Type, TypeDescriptor};
+use hdf5::types::{FixedAscii, H5Type, TypeDescriptor, VarLenAscii, VarLenUnicode};
 use hdf5::{Dataset, File, Group, Location, LocationType};
 use hdf5_sys::h5a::{H5Aclose, H5Acreate2, H5Aread, H5Awrite};
 use hdf5_sys::h5d::{H5Dclose, H5Dcreate2, H5Dread, H5Dwrite};
@@ -6100,6 +6100,48 @@ fn validate_v2_candidate(
     })
 }
 
+fn validate_derived_selection_list_dataset(
+    dataset: &Dataset,
+    binding: &SourceMetadataDatasetBindingV1,
+    err: NisarSubsetWriteError,
+) -> Result<(), NisarSubsetWriteError> {
+    let expected = binding.derived_string_list.as_ref().ok_or(err)?;
+    match &binding.datatype {
+        TypeDescriptor::FixedAscii(_) | TypeDescriptor::FixedUnicode(_) => {
+            let expected_bytes = derived_selection_list_bytes(binding).map_err(|_| err)?;
+            if hash_dataset_values(dataset, &|| false).map_err(|_| err)?
+                != sha256_bytes(&expected_bytes)
+            {
+                return Err(err);
+            }
+        }
+        TypeDescriptor::VarLenAscii => {
+            let actual = dataset.read_raw::<VarLenAscii>().map_err(|_| err)?;
+            if actual.len() != expected.len()
+                || actual
+                    .iter()
+                    .zip(expected)
+                    .any(|(left, right)| left.as_str() != right.as_str())
+            {
+                return Err(err);
+            }
+        }
+        TypeDescriptor::VarLenUnicode => {
+            let actual = dataset.read_raw::<VarLenUnicode>().map_err(|_| err)?;
+            if actual.len() != expected.len()
+                || actual
+                    .iter()
+                    .zip(expected)
+                    .any(|(left, right)| left.as_str() != right.as_str())
+            {
+                return Err(err);
+            }
+        }
+        _ => return Err(err),
+    }
+    Ok(())
+}
+
 #[cfg(feature = "nisar-subset-production")]
 fn validate_v2_metadata_closure(
     file: &File,
@@ -6149,22 +6191,6 @@ fn validate_v2_metadata_closure(
             || read_attribute_bindings(&dataset)
                 .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
                 != binding.attributes
-            || if binding.action == SourceDatasetActionV1::DerivedSelectionList {
-                hash_dataset_values(&dataset, &|| false)
-                    .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
-                    != sha256_bytes(
-                        &derived_selection_list_bytes(binding)
-                            .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?,
-                    )
-            } else {
-                hash_dataset_values(&dataset, &|| false)
-                    .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
-                    != binding
-                        .value
-                        .as_deref()
-                        .map(sha256_bytes)
-                        .ok_or(NisarSubsetWriteError::PostWriteScienceValidation)?
-            }
             || read_dimension_scale_graph(&dataset)
                 .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
                 != (
@@ -6173,6 +6199,22 @@ fn validate_v2_metadata_closure(
                     binding.scale_name.clone(),
                     binding.is_dimension_scale,
                 )
+        {
+            return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+        }
+        if binding.action == SourceDatasetActionV1::DerivedSelectionList {
+            validate_derived_selection_list_dataset(
+                &dataset,
+                binding,
+                NisarSubsetWriteError::PostWriteScienceValidation,
+            )?;
+        } else if hash_dataset_values(&dataset, &|| false)
+            .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?
+            != binding
+                .value
+                .as_deref()
+                .map(sha256_bytes)
+                .ok_or(NisarSubsetWriteError::PostWriteScienceValidation)?
         {
             return Err(NisarSubsetWriteError::PostWriteScienceValidation);
         }
@@ -8377,16 +8419,18 @@ fn derived_selection_list_bytes(
         .derived_string_list
         .as_ref()
         .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-    let TypeDescriptor::FixedAscii(capacity) = &binding.datatype else {
-        return Err(NisarSubsetWriteError::MetadataInvalid);
+    let (capacity, require_ascii) = match &binding.datatype {
+        TypeDescriptor::FixedAscii(capacity) => (*capacity, true),
+        TypeDescriptor::FixedUnicode(capacity) => (*capacity, false),
+        _ => return Err(NisarSubsetWriteError::MetadataInvalid),
     };
-    let mut bytes = Vec::with_capacity(values.len().saturating_mul(*capacity));
+    let mut bytes = Vec::with_capacity(values.len().saturating_mul(capacity));
     for value in values {
-        if value.len() > *capacity || !value.is_ascii() {
+        if value.len() > capacity || (require_ascii && !value.is_ascii()) {
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
         bytes.extend_from_slice(value.as_bytes());
-        bytes.resize(bytes.len() + *capacity - value.len(), 0);
+        bytes.resize(bytes.len() + capacity - value.len(), 0);
     }
     Ok(bytes)
 }
@@ -8400,10 +8444,37 @@ fn write_derived_selection_list(
         .derived_string_list
         .as_ref()
         .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-    let bytes = derived_selection_list_bytes(binding)?;
-    let mut derived = binding.clone();
-    derived.shape = vec![values.len() as u64];
-    create_raw_dataset_like(parent, name, &derived, &bytes)
+    match &binding.datatype {
+        TypeDescriptor::FixedAscii(_) | TypeDescriptor::FixedUnicode(_) => {
+            let bytes = derived_selection_list_bytes(binding)?;
+            let mut derived = binding.clone();
+            derived.shape = vec![values.len() as u64];
+            create_raw_dataset_like(parent, name, &derived, &bytes)
+        }
+        TypeDescriptor::VarLenAscii => {
+            let encoded = values
+                .iter()
+                .map(|value| {
+                    VarLenAscii::from_ascii(value.as_str())
+                        .map_err(|_| NisarSubsetWriteError::MetadataInvalid)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            create_typed_dataset_like(parent, name, binding, &[values.len()], &encoded)
+        }
+        TypeDescriptor::VarLenUnicode => {
+            let encoded = values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .parse::<VarLenUnicode>()
+                        .map_err(|_| NisarSubsetWriteError::MetadataInvalid)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            create_typed_dataset_like(parent, name, binding, &[values.len()], &encoded)
+        }
+        _ => Err(NisarSubsetWriteError::MetadataInvalid),
+    }
 }
 
 fn write_derived_identification(
@@ -8622,7 +8693,7 @@ fn restore_dimension_scale_graph(
     Ok(())
 }
 
-fn parse_utc_rfc3339_nanos(value: &str) -> Result<i128, NisarSubsetWriteError> {
+pub(crate) fn parse_utc_rfc3339_nanos(value: &str) -> Result<i128, NisarSubsetWriteError> {
     let bytes = value.as_bytes();
     if bytes.len() < 20
         || bytes.get(4) != Some(&b'-')
@@ -8693,7 +8764,7 @@ fn parse_utc_rfc3339_nanos(value: &str) -> Result<i128, NisarSubsetWriteError> {
         .ok_or(NisarSubsetWriteError::MetadataInvalid)
 }
 
-fn format_utc_rfc3339_nanos(nanoseconds: i128) -> Result<String, NisarSubsetWriteError> {
+pub(crate) fn format_utc_rfc3339_nanos(nanoseconds: i128) -> Result<String, NisarSubsetWriteError> {
     let seconds = nanoseconds.div_euclid(1_000_000_000);
     let nanos = nanoseconds.rem_euclid(1_000_000_000) as u32;
     let days = seconds.div_euclid(86_400);
@@ -9272,13 +9343,11 @@ fn validate_source_inventory(
             }
             SourceDatasetActionV1::DerivedIdentification => {}
             SourceDatasetActionV1::DerivedSelectionList => {
-                let expected = derived_selection_list_bytes(binding)?;
-                if hash_dataset_values(&dataset, &|| false)
-                    .map_err(|_| NisarSubsetWriteError::ValidationFailed)?
-                    != sha256_bytes(&expected)
-                {
-                    return Err(NisarSubsetWriteError::ValidationFailed);
-                }
+                validate_derived_selection_list_dataset(
+                    &dataset,
+                    binding,
+                    NisarSubsetWriteError::ValidationFailed,
+                )?;
             }
         }
     }
@@ -12455,7 +12524,11 @@ fn bind_source_dataset(
         NisarSubsetWriteError::MetadataInvalid
     })?;
     metadata_capture_stage!("inventory.dataset.validate_datatype", path);
-    validate_fixed_datatype(&datatype)?;
+    if action == SourceDatasetActionV1::DerivedSelectionList {
+        validate_selection_list_datatype(&datatype)?;
+    } else {
+        validate_fixed_datatype(&datatype)?;
+    }
     let shape = dataset
         .shape()
         .into_iter()
@@ -12688,6 +12761,27 @@ fn source_filter_bindings(
             _ => Err(NisarSubsetWriteError::MetadataInvalid),
         })
         .collect()
+}
+
+fn validate_selection_list_datatype(
+    datatype: &hdf5::Datatype,
+) -> Result<(), NisarSubsetWriteError> {
+    let descriptor = datatype
+        .to_descriptor()
+        .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
+    if matches!(
+        descriptor,
+        TypeDescriptor::FixedAscii(_)
+            | TypeDescriptor::FixedUnicode(_)
+            | TypeDescriptor::VarLenAscii
+            | TypeDescriptor::VarLenUnicode
+    ) && datatype.size() > 0
+        && datatype.size() <= 64 * 1024
+    {
+        Ok(())
+    } else {
+        Err(NisarSubsetWriteError::MetadataInvalid)
+    }
 }
 
 fn validate_fixed_datatype(datatype: &hdf5::Datatype) -> Result<(), NisarSubsetWriteError> {
