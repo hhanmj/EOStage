@@ -750,6 +750,24 @@ fn direct_sband_bhoonidhi_rslc_scenes_create_store_backed_task_without_lband_ass
         BHOONIDHI_PROVIDER_ID
     );
     assert_eq!(intent.source_product_identity.crid, "P00612");
+    assert_eq!(
+        intent.source_product_identity.product_specification_version,
+        "1.3.0"
+    );
+    assert_eq!(
+        batch.candidates[0]
+            .metadata
+            .get("product_specification_version")
+            .and_then(Value::as_str),
+        Some("1.3.0")
+    );
+    assert_eq!(
+        task_record.snapshot.candidates[0]
+            .metadata
+            .get("product_specification_version")
+            .and_then(Value::as_str),
+        Some("1.3.0")
+    );
     assert_eq!(intent.selected_frequency, NisarSubsetFrequency::A);
     assert_eq!(intent.selected_polarizations, vec!["RH".to_owned()]);
     service.shutdown().unwrap();

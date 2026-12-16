@@ -1895,3 +1895,75 @@ fn sband_v1_validity_mask_dataset_path_resolves_ssar_dynamically() {
         Hdf5RangeTransferError::WindowIdentityMismatch
     );
 }
+
+#[test]
+fn uint16_mask_qualifies_and_plans_chunk_ranges_dynamically() {
+    let root = std::env::temp_dir().join(format!("insar-uint16-mask-plan-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("ssar_uint16_mask.h5");
+    {
+        let file = hdf5::File::create_excl(&path).unwrap();
+        let group = file
+            .create_group("/science/SSAR/RSLC/swaths/frequencyA")
+            .unwrap();
+        let mask_u16 = group
+            .new_dataset::<u16>()
+            .shape((4, 4))
+            .chunk((2, 2))
+            .create("inputDataExceptionMask")
+            .unwrap();
+        mask_u16
+            .write_raw(&[1_u16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+            .unwrap();
+        let bad_mask = group
+            .new_dataset::<f32>()
+            .shape((4, 4))
+            .chunk((2, 2))
+            .create("badMaskF32")
+            .unwrap();
+        bad_mask.write_raw(&[0.0_f32; 16]).unwrap();
+        file.flush().unwrap();
+    }
+
+    let file = hdf5::File::open(&path).unwrap();
+    let dataset = file
+        .dataset("/science/SSAR/RSLC/swaths/frequencyA/inputDataExceptionMask")
+        .unwrap();
+    let (kind, sha, _, _, _) = super::qualify_mask_source_dataset_identity(&dataset)
+        .expect("uint16 mask dataset should qualify dynamically");
+    assert_eq!(kind, Hdf5ChunkDatatypeV1::UnsignedU16);
+    assert_eq!(kind.element_size(), 2);
+    assert_eq!(
+        sha,
+        supported_datatype_sha256(Hdf5ChunkDatatypeV1::UnsignedU16).unwrap()
+    );
+
+    let bad_dataset = file
+        .dataset("/science/SSAR/RSLC/swaths/frequencyA/badMaskF32")
+        .unwrap();
+    assert_eq!(
+        super::qualify_mask_source_dataset_identity(&bad_dataset).unwrap_err(),
+        Hdf5RangeTransferError::RangeInvalid
+    );
+
+    let mut mask_req = request();
+    mask_req.mapping.windows[0].validity_mask_required = true;
+    mask_req.expected_output.estimated_remote_bytes = 24;
+    let science_chunk = physical(0, 8, 20);
+    let mut u16_mask_chunk = mask_physical(0, 24, 36);
+    u16_mask_chunk.datatype = Hdf5ChunkDatatypeV1::UnsignedU16;
+    u16_mask_chunk.datatype_sha256 = sha;
+    u16_mask_chunk.fill_value_definition = Hdf5FillValueDefinitionV1::Default;
+    u16_mask_chunk.fill_value_hex = Some("0000".to_owned());
+
+    let plan = Hdf5RangePlanV1::from_offline_evidence(
+        &mask_req,
+        evidence(&mask_req, vec![science_chunk, u16_mask_chunk]),
+    )
+    .expect("range plan must accept uint16 inputDataExceptionMask");
+    assert_eq!(plan.chunks().len(), 2);
+
+    drop(file);
+    let _ = fs::remove_dir_all(&root);
+}

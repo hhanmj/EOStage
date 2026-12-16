@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use hdf5::{File, Group};
 
-use insar_provider::catalog::{is_valid_nisar_crid, is_valid_nisar_product_specification_version};
+use insar_provider::catalog::{
+    is_valid_nisar_crid, is_valid_nisar_product_specification_version, nisar_granule_crid_matches,
+};
 
 use crate::artifact_validation::{ArtifactValidationError, ArtifactValidationIssue};
 use crate::nisar_hdf5_validation::{
@@ -440,33 +442,55 @@ fn validate_ssar_file(
         check_stage(expires_at, cancelled)?;
     }
 
-    for (name, validator) in [
-        (
+    let spec_version = read_fixed_scalar(
+        &required_dataset(
+            &identification,
             "productSpecificationVersion",
-            is_valid_nisar_product_specification_version as fn(&str) -> bool,
-        ),
-        ("compositeReleaseId", is_valid_nisar_crid),
-        ("productVersion", is_valid_version_token),
-    ] {
-        if checked_link_exists(
-            identification.id(),
-            name,
             ArtifactValidationIssue::IdentificationMismatch,
-        )? {
-            let value = read_fixed_scalar(
-                &required_dataset(
-                    &identification,
-                    name,
-                    ArtifactValidationIssue::IdentificationMismatch,
-                )?,
-                &mut strings,
+        )?,
+        &mut strings,
+        ArtifactValidationIssue::IdentificationMismatch,
+    )?;
+    if !is_valid_nisar_product_specification_version(&spec_version) {
+        return Err(invalid(ArtifactValidationIssue::IdentificationMismatch));
+    }
+    check_stage(expires_at, cancelled)?;
+
+    let composite_release_id = read_fixed_scalar(
+        &required_dataset(
+            &identification,
+            "compositeReleaseId",
+            ArtifactValidationIssue::IdentificationMismatch,
+        )?,
+        &mut strings,
+        ArtifactValidationIssue::IdentificationMismatch,
+    )?;
+    if !is_valid_nisar_crid(&composite_release_id)
+        || !nisar_granule_crid_matches(&context.item_id, &composite_release_id)
+        || composite_release_id != context.crid
+    {
+        return Err(invalid(ArtifactValidationIssue::IdentificationMismatch));
+    }
+    check_stage(expires_at, cancelled)?;
+
+    if checked_link_exists(
+        identification.id(),
+        "productVersion",
+        ArtifactValidationIssue::IdentificationMismatch,
+    )? {
+        let value = read_fixed_scalar(
+            &required_dataset(
+                &identification,
+                "productVersion",
                 ArtifactValidationIssue::IdentificationMismatch,
-            )?;
-            if !validator(&value) {
-                return Err(invalid(ArtifactValidationIssue::IdentificationMismatch));
-            }
-            check_stage(expires_at, cancelled)?;
+            )?,
+            &mut strings,
+            ArtifactValidationIssue::IdentificationMismatch,
+        )?;
+        if !is_valid_version_token(&value) {
+            return Err(invalid(ArtifactValidationIssue::IdentificationMismatch));
         }
+        check_stage(expires_at, cancelled)?;
     }
 
     let frequencies = read_fixed_list(

@@ -1090,6 +1090,7 @@ pub(crate) struct Hdf5ChunkPhysicalRangeV1 {
 pub(crate) enum Hdf5ChunkDatatypeV1 {
     ComplexF32LittleEndianRi,
     UnsignedU8,
+    UnsignedU16,
 }
 
 impl Hdf5ChunkDatatypeV1 {
@@ -1097,6 +1098,7 @@ impl Hdf5ChunkDatatypeV1 {
         match self {
             Self::ComplexF32LittleEndianRi => 8,
             Self::UnsignedU8 => 1,
+            Self::UnsignedU16 => 2,
         }
     }
 }
@@ -2209,17 +2211,11 @@ pub fn live_nisar_range_plan_from_sparse_hdf5(
     let mut datasets = BTreeSet::<(u16, String)>::new();
     for window in &request.mapping.windows {
         let component_id = window.component_id;
-        let mut required = vec![(
-            window.dataset_path.clone(),
-            Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi,
-        )];
+        let mut required = vec![(window.dataset_path.clone(), true)];
         if window.validity_mask_required {
-            required.push((
-                validity_mask_dataset_path(window)?,
-                Hdf5ChunkDatatypeV1::UnsignedU8,
-            ));
+            required.push((validity_mask_dataset_path(window)?, false));
         }
-        for (dataset_path, datatype) in required {
+        for (dataset_path, is_science) in required {
             if !datasets.insert((window.component_id, dataset_path.clone())) {
                 continue;
             }
@@ -2238,8 +2234,15 @@ pub fn live_nisar_range_plan_from_sparse_hdf5(
             }
             let dataset_shape = [shape[0] as u64, shape[1] as u64];
             let chunk_shape = [chunk_shape[0] as u64, chunk_shape[1] as u64];
-            let (datatype_sha256, fill_value_definition, fill_value_hex, filter_pipeline) =
-                qualify_source_dataset_identity(&dataset, datatype)?;
+            let (datatype, datatype_sha256, fill_value_definition, fill_value_hex, filter_pipeline) =
+                if is_science {
+                    let kind = Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi;
+                    let (sha, def, hex, pipeline) =
+                        qualify_source_dataset_identity(&dataset, kind)?;
+                    (kind, sha, def, hex, pipeline)
+                } else {
+                    qualify_mask_source_dataset_identity(&dataset)?
+                };
             if dataset_shape.contains(&0)
                 || chunk_shape.contains(&0)
                 || dataset_shape[0] < window.line_end_exclusive
@@ -3007,17 +3010,47 @@ fn validate_chunk_dataset_identity(
     {
         return Err(Hdf5RangeTransferError::RangeInvalid);
     }
-    let expected_kind = if request.mapping.windows.iter().any(|window| {
+    let is_science_dataset = request.mapping.windows.iter().any(|window| {
         window.component_id == chunk.component_id && window.dataset_path == chunk.dataset_path
-    }) {
-        Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi
+    });
+    let valid_kind = if is_science_dataset {
+        chunk.datatype == Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi
     } else {
-        Hdf5ChunkDatatypeV1::UnsignedU8
+        matches!(
+            chunk.datatype,
+            Hdf5ChunkDatatypeV1::UnsignedU8 | Hdf5ChunkDatatypeV1::UnsignedU16
+        )
     };
-    if chunk.datatype != expected_kind {
+    if !valid_kind {
         return Err(Hdf5RangeTransferError::RangeInvalid);
     }
     Ok(())
+}
+
+pub(crate) fn qualify_mask_source_dataset_identity(
+    dataset: &Dataset,
+) -> Result<
+    (
+        Hdf5ChunkDatatypeV1,
+        String,
+        Hdf5FillValueDefinitionV1,
+        Option<String>,
+        Hdf5ChunkFilterPipelineV1,
+    ),
+    Hdf5RangeTransferError,
+> {
+    let actual = dataset
+        .dtype()
+        .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;
+    let kind = if actual.is::<u8>() {
+        Hdf5ChunkDatatypeV1::UnsignedU8
+    } else if actual.is::<u16>() {
+        Hdf5ChunkDatatypeV1::UnsignedU16
+    } else {
+        return Err(Hdf5RangeTransferError::RangeInvalid);
+    };
+    let (sha, def, hex, pipeline) = qualify_source_dataset_identity(dataset, kind)?;
+    Ok((kind, sha, def, hex, pipeline))
 }
 
 pub(crate) fn qualify_source_dataset_identity(
@@ -3064,6 +3097,7 @@ pub(crate) fn qualify_source_dataset_identity(
             }))
         }
         Hdf5ChunkDatatypeV1::UnsignedU8 => Datatype::from_type::<u8>(),
+        Hdf5ChunkDatatypeV1::UnsignedU16 => Datatype::from_type::<u16>(),
     }
     .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;
     if actual != expected || actual.size() != expected_kind.element_size() {
@@ -3095,6 +3129,7 @@ pub(crate) fn supported_datatype_sha256(
             }))
         }
         Hdf5ChunkDatatypeV1::UnsignedU8 => Datatype::from_type::<u8>(),
+        Hdf5ChunkDatatypeV1::UnsignedU16 => Datatype::from_type::<u16>(),
     }
     .map_err(|_| Hdf5RangeTransferError::RangeInvalid)?;
     hdf5_datatype_sha256(&datatype)
@@ -3249,12 +3284,12 @@ fn validate_science_chunk_coverage(
                 .find(|chunk| {
                     chunk.component_id == window.component_id && chunk.dataset_path == mask_path
                 })
-                .map(|chunk| (chunk.dataset_shape, chunk.chunk_shape))
+                .map(|chunk| (chunk.dataset_shape, chunk.chunk_shape, chunk.datatype))
                 .ok_or(Hdf5RangeTransferError::WindowIdentityMismatch)?;
             if chunks.iter().any(|chunk| {
                 chunk.component_id == window.component_id
                     && chunk.dataset_path == mask_path
-                    && (chunk.dataset_shape, chunk.chunk_shape) != mask_layout
+                    && (chunk.dataset_shape, chunk.chunk_shape, chunk.datatype) != mask_layout
             }) {
                 return Err(Hdf5RangeTransferError::WindowIdentityMismatch);
             }

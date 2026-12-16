@@ -90,7 +90,10 @@ pub enum Mutation {
     WrongProductType,
     WrongProductLevel,
     WrongSpecification,
+    MissingSpecification,
     WrongRelease,
+    MissingRelease,
+    MismatchedRelease,
     WrongProductVersion,
     WrongGranule,
     WrongFrequencies,
@@ -234,8 +237,21 @@ pub fn mutate(path: &Path, item: &str, mutation: Mutation) {
         Mutation::WrongSpecification => {
             replace_ascii::<160>(&identification, "productSpecificationVersion", "invalid")
         }
+        Mutation::MissingSpecification => {
+            identification
+                .unlink("productSpecificationVersion")
+                .expect("remove productSpecificationVersion");
+        }
         Mutation::WrongRelease => {
             replace_ascii::<160>(&identification, "compositeReleaseId", "bad-crid")
+        }
+        Mutation::MissingRelease => {
+            identification
+                .unlink("compositeReleaseId")
+                .expect("remove compositeReleaseId");
+        }
+        Mutation::MismatchedRelease => {
+            replace_ascii::<160>(&identification, "compositeReleaseId", "P00612")
         }
         Mutation::WrongProductVersion => {
             replace_ascii::<160>(&identification, "productVersion", "")

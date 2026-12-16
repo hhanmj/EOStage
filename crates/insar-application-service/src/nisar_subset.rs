@@ -23,12 +23,12 @@ use insar_provider::asf::nisar_subset::{
     AsfNisarSubsetPreparedIntentDraftV2,
 };
 use insar_provider::catalog::{
-    nisar_granule_crid_matches, NisarRslcProductSpecificationProfileRegistry,
-    BHOONIDHI_LOGICAL_DATASET, BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID,
-    BHOONIDHI_PROVIDER_ID, BHOONIDHI_REQUIRED_PRODUCT_TYPE, BHOONIDHI_RESOLVER_POLICY_ID,
-    NISAR_LOGICAL_DATASET, NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID,
-    NISAR_P05023_PRODUCT_SPECIFICATION_VERSION, NISAR_P05036_CRID,
-    NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
+    is_valid_nisar_product_specification_version, nisar_granule_crid_matches,
+    NisarRslcProductSpecificationProfileRegistry, BHOONIDHI_LOGICAL_DATASET,
+    BHOONIDHI_NATIVE_COLLECTION_ID, BHOONIDHI_PROFILE_ID, BHOONIDHI_PROVIDER_ID,
+    BHOONIDHI_REQUIRED_PRODUCT_TYPE, BHOONIDHI_RESOLVER_POLICY_ID, NISAR_LOGICAL_DATASET,
+    NISAR_NATIVE_COLLECTION_ID, NISAR_P05023_CRID, NISAR_P05023_PRODUCT_SPECIFICATION_VERSION,
+    NISAR_P05036_CRID, NISAR_P05036_PRODUCT_SPECIFICATION_VERSION,
     NISAR_PRODUCT_SPECIFICATION_PROFILE_REGISTRY_VERSION, NISAR_PROFILE_ID, NISAR_PROVIDER_ID,
     NISAR_QUALITY_STATUS, NISAR_REQUIRED_PRODUCT_TYPE, NISAR_RESOLVER_POLICY_ID,
     NISAR_VALIDATED_LOGICAL_DATASET, NISAR_VALIDATED_NATIVE_COLLECTION_ID,
@@ -2673,7 +2673,7 @@ fn bhoonidhi_ssar_validation_context_v2(
         return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
     }
 
-    NisarSsarRslcValidationContext::from_frozen_bhoonidhi_deferred_size(
+    let context = NisarSsarRslcValidationContext::from_frozen_bhoonidhi_deferred_size(
         provider_product_id.to_owned(),
         file_name.to_owned(),
         bhoonidhi_ssar_property_text(item, "SoftwareVersion")
@@ -2684,18 +2684,40 @@ fn bhoonidhi_ssar_validation_context_v2(
             .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?,
         provider_partial,
     )
-    .map_err(|_| ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)
+    .map_err(|_| ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    if metadata_text(item, "crid").is_some_and(|crid| crid != context.crid()) {
+        return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
+    }
+    Ok(context)
+}
+
+fn bhoonidhi_ssar_product_specification_version(
+    item: &SnapshotItem,
+    context: &NisarSsarRslcValidationContext,
+) -> Result<String, ApplicationServiceError> {
+    if let Some(spec) = metadata_text(item, "product_specification_version")
+        .or_else(|| bhoonidhi_ssar_property_text(item, "product_specification_version"))
+        .or_else(|| bhoonidhi_ssar_property_text(item, "productSpecificationVersion"))
+    {
+        if !is_valid_nisar_product_specification_version(spec) {
+            return Err(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch);
+        }
+        return Ok(spec.to_owned());
+    }
+    Ok(context.product_version().to_owned())
 }
 
 pub(crate) fn validate_bhoonidhi_ssar_frozen_item(
     item: &SnapshotItem,
 ) -> Result<(), ApplicationServiceError> {
-    bhoonidhi_ssar_validation_context_v2(item).map(|_| ())
+    let context = bhoonidhi_ssar_validation_context_v2(item)?;
+    bhoonidhi_ssar_product_specification_version(item, &context).map(|_| ())
 }
 
 fn bhoonidhi_ssar_source_capability_v2(
     item: &SnapshotItem,
     context: &NisarSsarRslcValidationContext,
+    product_specification_version: &str,
 ) -> Result<NisarSubsetSourceCapabilityV2, ApplicationServiceError> {
     let asset = item
         .asset_access
@@ -2720,7 +2742,7 @@ fn bhoonidhi_ssar_source_capability_v2(
     let bytes = serde_json::to_vec(&Evidence {
         provider_product_key: &asset.reference.provider_product_key,
         stable_asset_key: &asset.reference.stable_asset_key,
-        product_version: context.product_version(),
+        product_version: product_specification_version,
         frequency: "A",
         frequencies: &frequencies,
     })
@@ -2741,6 +2763,8 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
         return Err(ApplicationServiceError::NisarSubsetV2UnsupportedFrequency);
     }
     let context = bhoonidhi_ssar_validation_context_v2(item)?;
+    let product_specification_version =
+        bhoonidhi_ssar_product_specification_version(item, &context)?;
     let asset = item
         .asset_access
         .as_ref()
@@ -2750,6 +2774,8 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
         .as_ref()
         .cloned()
         .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?;
+    let source_capability =
+        bhoonidhi_ssar_source_capability_v2(item, &context, &product_specification_version)?;
     NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
         source_product_identity: NisarSubsetSourceProductIdentityV2 {
             provider_id: item.provider_id.clone(),
@@ -2757,7 +2783,7 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
             collection_profile_id: BHOONIDHI_PROFILE_ID.to_owned(),
             provider_product_id: asset.reference.provider_product_id.clone(),
             provider_product_key: asset.reference.provider_product_key.clone(),
-            product_specification_version: context.product_version().to_owned(),
+            product_specification_version,
             crid: context.crid().to_owned(),
             quality_status: NisarSubsetQualityStatusV2::Provisional,
         },
@@ -2770,7 +2796,7 @@ fn prepare_bhoonidhi_ssar_subset_intent_v2(
                 .ok_or(ApplicationServiceError::NisarSubsetV2SourceIdentityMismatch)?,
             checksum: projected_source_checksum(asset),
         },
-        source_capability: bhoonidhi_ssar_source_capability_v2(item, &context)?,
+        source_capability,
         source_footprint,
         requested_geometry,
         selected_frequency: NisarSubsetFrequency::A,
