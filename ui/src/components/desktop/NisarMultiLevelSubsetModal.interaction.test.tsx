@@ -780,3 +780,140 @@ test("Zero-overlap scene keeps 0 estimate on submit and layer changes invalidate
     clearTestDesktopShellBridge();
   }
 });
+
+test("Pending RSLC preflight discards late summary when AOI changes mid-flight", async () => {
+  const previousFileReader = Object.getOwnPropertyDescriptor(globalThis, "FileReader");
+  const win = window as unknown as Record<string, unknown>;
+  const previousDesktopCompat = win.__insarDesktopCompatibility;
+  class TestFileReader {
+    result: string | ArrayBuffer | null = null;
+    error: DOMException | null = null;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    readAsDataURL(file: File) {
+      void file.text().then((text) => {
+        this.result = `data:application/octet-stream;base64,${Buffer.from(text).toString("base64")}`;
+        this.onload?.();
+      });
+    }
+  }
+  const shiftedGeometry = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [82.0, 32.6],
+        [82.4, 32.6],
+        [82.4, 32.9],
+        [82.0, 32.9],
+        [82.0, 32.6],
+      ],
+    ],
+  };
+  const shiftedBbox = { west: 82.0, south: 32.6, east: 82.4, north: 32.9, crs: "EPSG:4326" };
+  Object.defineProperty(globalThis, "FileReader", { configurable: true, value: TestFileReader });
+  win.__insarDesktopCompatibility = {
+    api: {
+      preview_aoi_file_bytes: async () => ({
+        ok: true,
+        path: "shifted-aoi.geojson",
+        file_name: "shifted-aoi.geojson",
+        source_kind: "content",
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              id: "f0",
+              properties: { name: "Shifted AOI" },
+              geometry: shiftedGeometry,
+            },
+          ],
+        },
+        total_features: 1,
+        fields: ["name"],
+        display_field: "name",
+        features: [
+          {
+            id: "f0",
+            index: 1,
+            name: "Shifted AOI",
+            properties: { name: "Shifted AOI" },
+            bbox: shiftedBbox,
+          },
+        ],
+      }),
+    },
+  };
+
+  try {
+    let resolvePreflight!: (summary: {
+      eligibleCount: number;
+      excludedCount: number;
+      commonFrequencies: string[];
+      commonPolarizations: string[];
+    }) => void;
+    const view = render(
+      <NisarMultiLevelSubsetModal
+        productLevel="RSLC"
+        band="S"
+        scenes={[makeNisarScene(1), makeNisarScene(2)]}
+        aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+        aoiLabel="PendingAoiChange"
+        initialOutputRoot="/data/eostage-test-output"
+        rslcSelections={[{ frequency: "A", polarizations: ["RH", "RV"] }]}
+        onPreflightRslcBatch={
+          () =>
+            new Promise((resolve) => {
+              resolvePreflight = resolve;
+            })
+        }
+        onSubmitRslcBatch={async () => {}}
+        onClose={() => {}}
+        onSubmitted={() => {}}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("nisar-multilevel-preflight-btn"));
+    await waitFor(() => {
+      assert.equal(typeof resolvePreflight, "function");
+    });
+
+    // Change the AOI via GeoJSON drop while the RSLC preflight request is still pending.
+    const mapDropTarget = view.getByTestId("aoi-draw-map-legend").parentElement!;
+    const shiftedGeoJson = new File(
+      [JSON.stringify(shiftedGeometry)],
+      "shifted-aoi.geojson",
+      { type: "application/geo+json" },
+    );
+    fireEvent.drop(mapDropTarget, {
+      dataTransfer: {
+        files: [shiftedGeoJson],
+        types: ["Files"],
+      },
+    });
+    await waitFor(() => {
+      assert.ok(view.getAllByText(/82\.0000°E/).length > 0);
+    });
+
+    // Resolve the superseded preflight request and verify stale eligibility/bands stay hidden.
+    resolvePreflight({
+      eligibleCount: 2,
+      excludedCount: 0,
+      commonFrequencies: ["Frequency A"],
+      commonPolarizations: ["RH", "RV"],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(view.queryByTestId("nisar-multilevel-rslc-preflight-info"), null);
+  } finally {
+    if (previousFileReader) {
+      Object.defineProperty(globalThis, "FileReader", previousFileReader);
+    } else {
+      Reflect.deleteProperty(globalThis, "FileReader");
+    }
+    if (previousDesktopCompat !== undefined) {
+      win.__insarDesktopCompatibility = previousDesktopCompat;
+    } else {
+      Reflect.deleteProperty(win, "__insarDesktopCompatibility");
+    }
+  }
+});

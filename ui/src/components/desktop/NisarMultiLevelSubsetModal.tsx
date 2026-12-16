@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -423,6 +423,7 @@ export function NisarMultiLevelSubsetModal({
     availableDatasets: string[];
   } | null>(null);
   const [rslcPreflightSummary, setRslcPreflightSummary] = useState<{
+    requestKey: string;
     eligibleCount: number;
     excludedCount: number;
     commonFrequencies: string[];
@@ -538,7 +539,7 @@ export function NisarMultiLevelSubsetModal({
   const currentPreflightKey = useMemo(
     () =>
       JSON.stringify({
-        sceneId: scenes[0]?.scene_id ?? "",
+        sceneIds: scenes.map((sc) => sc.scene_id),
         level,
         band,
         bbox: [editBbox.west, editBbox.south, editBbox.east, editBbox.north],
@@ -557,6 +558,8 @@ export function NisarMultiLevelSubsetModal({
       selectedLayers,
     ],
   );
+  const latestPreflightKeyRef = useRef(currentPreflightKey);
+  latestPreflightKeyRef.current = currentPreflightKey;
 
   useEffect(() => {
     setPreflightInfo(null);
@@ -569,6 +572,13 @@ export function NisarMultiLevelSubsetModal({
     }
     return preflightInfo;
   }, [currentPreflightKey, preflightInfo]);
+
+  const activeRslcPreflightSummary = useMemo(() => {
+    if (!rslcPreflightSummary || rslcPreflightSummary.requestKey !== currentPreflightKey) {
+      return null;
+    }
+    return rslcPreflightSummary;
+  }, [currentPreflightKey, rslcPreflightSummary]);
 
   const resolvedEstimate = useMemo(() => {
     const perSceneEstimates: Record<string, number> = { ...instantEstimate.perSceneEstimates };
@@ -624,6 +634,7 @@ export function NisarMultiLevelSubsetModal({
   const handlePreflightRemote = async () => {
     const first = scenes[0];
     if (!first) return;
+    const probeKey = currentPreflightKey;
     setPreflightBusy(true);
     setErrorMsg(null);
     try {
@@ -632,7 +643,13 @@ export function NisarMultiLevelSubsetModal({
           aoiGeometry: requestedGeometry,
           targetSceneIds: scenes.map((sc) => sc.scene_id),
         });
-        setRslcPreflightSummary(summary);
+        if (latestPreflightKeyRef.current !== probeKey) {
+          return;
+        }
+        setRslcPreflightSummary({
+          ...summary,
+          requestKey: probeKey,
+        });
         setPreflightInfo(null);
         return;
       }
@@ -640,7 +657,6 @@ export function NisarMultiLevelSubsetModal({
         setErrorMsg("当前所选产品缺少直接 HDF5 下载链接，将按覆盖面积比例估算并在队列执行时自动解析分片。");
         return;
       }
-      const probeKey = currentPreflightKey;
       const res = (await queryOpenGeodata({
         dataset: "nisar_hdf5_subset",
         tool_name: "preflight",
@@ -657,6 +673,9 @@ export function NisarMultiLevelSubsetModal({
           datasets: selectedLayers,
         },
       })) as Record<string, any> | null;
+      if (latestPreflightKeyRef.current !== probeKey) {
+        return;
+      }
       if (!res || !res.ok) {
         throw new Error(formatBridgeErrorValue(res) || "远端 HDF5 探测未返回有效结构");
       }
@@ -951,21 +970,21 @@ export function NisarMultiLevelSubsetModal({
                   <span>当前 AOI 与景边界足迹未检测到重叠，请在地图上重绘覆盖该景影像的区域。</span>
                 </div>
               )}
-              {rslcPreflightSummary && (
+              {activeRslcPreflightSummary && (
                 <div
                   data-testid="nisar-multilevel-rslc-preflight-info"
                   className="text-xs font-mono text-sp-text-secondary bg-sp-surface border border-sp-line rounded-lg px-2.5 py-1.5 space-y-0.5"
                 >
                   <div>
-                    有效相交：{rslcPreflightSummary.eligibleCount}/{scenes.length} 景
-                    {rslcPreflightSummary.excludedCount > 0
-                      ? `（已过滤不相交 ${rslcPreflightSummary.excludedCount} 景）`
+                    有效相交：{activeRslcPreflightSummary.eligibleCount}/{scenes.length} 景
+                    {activeRslcPreflightSummary.excludedCount > 0
+                      ? `（已过滤不相交 ${activeRslcPreflightSummary.excludedCount} 景）`
                       : ""}
                   </div>
-                  {rslcPreflightSummary.commonFrequencies.length > 0 && (
+                  {activeRslcPreflightSummary.commonFrequencies.length > 0 && (
                     <div>
-                      共同可用频段：{rslcPreflightSummary.commonFrequencies.join(" / ")} · 极化：
-                      {rslcPreflightSummary.commonPolarizations.join(" / ") || "按默认"}
+                      共同可用频段：{activeRslcPreflightSummary.commonFrequencies.join(" / ")} · 极化：
+                      {activeRslcPreflightSummary.commonPolarizations.join(" / ") || "按默认"}
                     </div>
                   )}
                 </div>
