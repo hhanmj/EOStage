@@ -9,6 +9,10 @@ import type { TaskLifecycleStatus } from "./types.ts";
 import { formatReadableSceneId, sceneItemLifecycleStatus, taskPageToSceneItems } from "./sceneProgress.ts";
 import { formatBytes } from "./rowProjection.ts";
 import { isDownloadSpeedStale, STALE_SPEED_IDLE_MS, taskCardSizeLine } from "./taskCardLogic.ts";
+import {
+  computeUnifiedNisarSceneTransferEstimate,
+  NISAR_SUBSET_METADATA_OVERHEAD_BYTES,
+} from "../../lib/subsetSizeEstimateRegistry.ts";
 
 function pageItem(
   status: DownloadItemStatus,
@@ -222,6 +226,13 @@ test("NISAR subset items never fall back to full-scene source_total_bytes while 
 });
 
 test("pre-plan NISAR subset never renders done_bytes / estimatedTotal ratio and detects stale speed after 10s without progress", () => {
+  const unified = computeUnifiedNisarSceneTransferEstimate({
+    scienceBytes: 21_286_000,
+    sceneFullBytes: 37_961_198_973,
+  });
+  assert.equal(unified.metadataOverheadBytes, NISAR_SUBSET_METADATA_OVERHEAD_BYTES);
+  assert.equal(unified.totalTransferBytes, 21_286_000 + NISAR_SUBSET_METADATA_OVERHEAD_BYTES);
+
   const line = taskCardSizeLine(
     {
       task_id: "nisar-sband-est",
@@ -233,9 +244,9 @@ test("pre-plan NISAR subset never renders done_bytes / estimatedTotal ratio and 
       source_total_bytes: 37_961_198_973,
     },
     formatBytes,
-    25_480_396,
+    unified.totalTransferBytes,
   );
-  assert.match(line, /规划裁剪中（预估产出 ~24\.3 MB）/);
+  assert.match(line, /规划裁剪中 · 预计总传输 ~206\.3 MB/);
   assert.equal(line.includes("181.0 MB / 预计"), false);
 
   assert.equal(

@@ -10,6 +10,9 @@ import {
   extractNisarSubsetDownloadUrl,
   NisarMultiLevelSubsetModal,
 } from "./NisarMultiLevelSubsetModal";
+import { lookupSubsetSizeEstimate, NISAR_SUBSET_METADATA_OVERHEAD_BYTES } from "../../lib/subsetSizeEstimateRegistry.ts";
+import { taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
+import { formatBytes } from "../../shell/api/rowProjection.ts";
 
 test.afterEach(() => cleanup());
 
@@ -481,4 +484,65 @@ test("NISAR S-Band (ISRO Bhoonidhi) RSLC defaults only to frequencyA and omits f
   fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
   await waitFor(() => assert.equal(closed, 1));
   assert.deepEqual(submitted, [{ frequencies: ["A"], polarizations: ["RH"] }]);
+});
+
+test("Plan B: NisarMultiLevelSubsetModal and Download Center share unified total transfer estimate including metadata overhead", async () => {
+  const submittedBytes: number[] = [];
+  let closed = 0;
+  const sceneId = "NISAR_S1_PR_RSLC_PLAN_B_TEST";
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[
+        makeNisarScene(1, {
+          scene_id: sceneId,
+          file_size_remote: 37_961_198_973,
+        }),
+      ]}
+      aoiBbox={{ west: 82.0, south: 32.5, east: 82.25, north: 32.7, crs: "EPSG:4326" }}
+      aoiLabel="Ahmedabad"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH"] }]}
+      onSubmitRslcBatch={async (request) => {
+        submittedBytes.push(request.estimatedSubsetBytes);
+        return { ok: true };
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  assert.ok(view.getByText(/预计总传输量（含元数据）/));
+  const totalEl = view.getByTestId("nisar-multilevel-unified-estimate");
+  const breakdownEl = view.getByTestId("nisar-multilevel-estimate-breakdown");
+  assert.ok(breakdownEl.textContent?.includes("科学数据 ~"));
+  assert.ok(breakdownEl.textContent?.includes("元数据 ~186.0 MB"));
+  const modalTotalText = (totalEl.textContent ?? "").trim();
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(submittedBytes.length, 1);
+  assert.ok(
+    submittedBytes[0] > NISAR_SUBSET_METADATA_OVERHEAD_BYTES,
+    `Unified Plan B estimate must include 186 MiB metadata overhead, got ${submittedBytes[0]}`,
+  );
+  assert.equal(lookupSubsetSizeEstimate(undefined, [sceneId]), submittedBytes[0]);
+
+  const cardLine = taskCardSizeLine(
+    {
+      task_id: "plan-b-task-1",
+      task_type: "nisar_subset",
+      dataset: "NISAR_HDF5_SUBSET",
+      scene_ids: [sceneId],
+      status: "running",
+      done_bytes: 150_994_944,
+      total_bytes: null,
+      source_total_bytes: 37_961_198_973,
+    },
+    formatBytes,
+  );
+  assert.equal(cardLine, `规划裁剪中 · 预计总传输 ${modalTotalText}`);
 });

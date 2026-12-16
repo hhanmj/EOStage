@@ -1,6 +1,46 @@
 const STORAGE_KEY = "eostage.subsetSizeEstimates.v1";
 const MAX_ENTRIES = 200;
 
+/**
+ * Standard NISAR HDF5 metadata prefix/discovery overhead per overlapping scene (~186 MiB,
+ * matching backend `NISAR_LIVE_METADATA_PREFIX_BYTES`).
+ */
+export const NISAR_SUBSET_METADATA_OVERHEAD_BYTES = 195_035_136;
+
+export function nisarMetadataOverheadBytesForScene(sceneFullBytes: number): number {
+  if (!Number.isFinite(sceneFullBytes) || sceneFullBytes <= 0) {
+    return 0;
+  }
+  return Math.min(Math.round(sceneFullBytes), NISAR_SUBSET_METADATA_OVERHEAD_BYTES);
+}
+
+/**
+ * Unified Plan B estimator shared between the Online AOI Subset Modal and the
+ * Download Center pre-plan card so both report total transfer (science + metadata).
+ */
+export function computeUnifiedNisarSceneTransferEstimate(input: {
+  scienceBytes: number;
+  sceneFullBytes: number;
+}): {
+  scienceBytes: number;
+  metadataOverheadBytes: number;
+  totalTransferBytes: number;
+} {
+  const scienceBytes = Math.max(0, Math.round(input.scienceBytes));
+  const metadataOverheadBytes =
+    scienceBytes > 0 ? nisarMetadataOverheadBytesForScene(input.sceneFullBytes) : 0;
+  const rawTotal = scienceBytes + metadataOverheadBytes;
+  const totalTransferBytes =
+    Number.isFinite(input.sceneFullBytes) && input.sceneFullBytes > 0
+      ? Math.min(Math.round(input.sceneFullBytes), rawTotal)
+      : rawTotal;
+  return {
+    scienceBytes,
+    metadataOverheadBytes,
+    totalTransferBytes,
+  };
+}
+
 interface SubsetEstimateRecord {
   estimatedBytes: number;
   perItemBytes?: Record<string, number>;

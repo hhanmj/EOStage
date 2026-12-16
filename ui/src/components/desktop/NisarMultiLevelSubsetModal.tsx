@@ -18,8 +18,11 @@ import {
 import { AoiDrawMap } from "@/components/AoiDrawMap";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
-import { recordSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
-import { formatBytes } from "@/shell/api/agentStreamLogic";
+import {
+  computeUnifiedNisarSceneTransferEstimate,
+  recordSubsetSizeEstimate,
+} from "@/lib/subsetSizeEstimateRegistry";
+import { formatBytes } from "@/shell/api/rowProjection";
 import { SubsetScissorsIcon } from "./SubsetScissorsIcon";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
@@ -408,6 +411,8 @@ export function NisarMultiLevelSubsetModal({
   const instantEstimate = useMemo(() => {
     const defaultFull = DEFAULT_LEVEL_FULL_BYTES[level] || 2_000_000_000;
     let fullBytesSum = 0;
+    let estScienceSum = 0;
+    let estMetadataOverheadSum = 0;
     let estSubsetSum = 0;
     let overlappingCount = 0;
     const ratios: number[] = [];
@@ -445,12 +450,21 @@ export function NisarMultiLevelSubsetModal({
       const effRatio = ratio > 0 ? ratio : 0;
       ratios.push(effRatio);
       fullBytesSum += sceneFull;
-      const sceneEst = Math.max(64 * 1024, Math.round(sceneFull * effRatio * layerFactor * 1.1));
-      estSubsetSum += effRatio > 0 ? sceneEst : 0;
+      const sceneScienceEst = Math.max(64 * 1024, Math.round(sceneFull * effRatio * layerFactor * 1.1));
+      const sceneUnified =
+        effRatio > 0
+          ? computeUnifiedNisarSceneTransferEstimate({
+              scienceBytes: sceneScienceEst,
+              sceneFullBytes: sceneFull,
+            })
+          : { scienceBytes: 0, metadataOverheadBytes: 0, totalTransferBytes: 0 };
+      estScienceSum += sceneUnified.scienceBytes;
+      estMetadataOverheadSum += sceneUnified.metadataOverheadBytes;
+      estSubsetSum += sceneUnified.totalTransferBytes;
       if (sc.scene_id) {
         perSceneRatios[sc.scene_id] = effRatio;
         if (effRatio > 0) {
-          perSceneEstimates[sc.scene_id] = sceneEst;
+          perSceneEstimates[sc.scene_id] = sceneUnified.totalTransferBytes;
         }
       }
     }
@@ -459,6 +473,8 @@ export function NisarMultiLevelSubsetModal({
       ratios.length > 0 ? ratios.reduce((a, b) => a + b, 0) / ratios.length : 0;
     return {
       fullBytesSum,
+      estScienceSum,
+      estMetadataOverheadSum,
       estSubsetSum,
       overlappingCount,
       avgRatioPct: Math.round(avgRatio * 1000) / 10,
@@ -585,7 +601,12 @@ export function NisarMultiLevelSubsetModal({
         return;
       }
       try {
-        const totalEst = preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum;
+        const totalEst = preflightInfo?.estimatedBytes
+          ? Math.min(
+              instantEstimate.fullBytesSum,
+              preflightInfo.estimatedBytes + instantEstimate.estMetadataOverheadSum,
+            )
+          : instantEstimate.estSubsetSum;
         recordSubsetSizeEstimate({
           totalEstimatedBytes: totalEst,
           sceneEstimates: instantEstimate.perSceneEstimates,
@@ -620,14 +641,16 @@ export function NisarMultiLevelSubsetModal({
         failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
         continue;
       }
+      const unifiedPreflightTotal = preflightInfo?.estimatedBytes
+        ? Math.min(
+            instantEstimate.fullBytesSum,
+            preflightInfo.estimatedBytes + instantEstimate.estMetadataOverheadSum,
+          )
+        : instantEstimate.estSubsetSum;
       const estSceneBytes =
         instantEstimate.perSceneEstimates[sc.scene_id] ||
-        (scenes.length > 0 &&
-        (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) > 0
-          ? Math.round(
-              (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) /
-                scenes.length,
-            )
+        (scenes.length > 0 && unifiedPreflightTotal > 0
+          ? Math.round(unifiedPreflightTotal / scenes.length)
           : 0);
       if (estSceneBytes > 0) {
         recordSubsetSizeEstimate({
@@ -800,12 +823,30 @@ export function NisarMultiLevelSubsetModal({
                   </div>
                 </div>
                 <div className="rounded-lg bg-sp-surface border border-sp-line px-2.5 py-1.5">
-                  <div className="text-sp-text-muted">预估裁剪后下载体积</div>
-                  <div className="font-mono font-semibold text-sp-text tabular-nums">
+                  <div className="text-sp-text-muted">预计总传输量（含元数据）</div>
+                  <div
+                    data-testid="nisar-multilevel-unified-estimate"
+                    className="font-mono font-semibold text-sp-text tabular-nums"
+                  >
                     {preflightInfo?.estimatedBytes
-                      ? formatBytes(preflightInfo.estimatedBytes)
+                      ? `~${formatBytes(
+                          Math.min(
+                            instantEstimate.fullBytesSum,
+                            preflightInfo.estimatedBytes + instantEstimate.estMetadataOverheadSum,
+                          ),
+                        )}`
                       : `~${formatBytes(instantEstimate.estSubsetSum)}`}
                   </div>
+                  {(preflightInfo?.estimatedBytes ?? instantEstimate.estScienceSum) > 0 && (
+                    <div
+                      data-testid="nisar-multilevel-estimate-breakdown"
+                      className="text-[11px] text-sp-text-muted font-mono tabular-nums mt-0.5"
+                    >
+                      科学数据 ~
+                      {formatBytes(preflightInfo?.estimatedBytes ?? instantEstimate.estScienceSum)} +
+                      元数据 ~{formatBytes(instantEstimate.estMetadataOverheadSum)}
+                    </div>
+                  )}
                 </div>
               </div>
               {instantEstimate.hasNoOverlap && (

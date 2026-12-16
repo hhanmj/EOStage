@@ -391,6 +391,7 @@ struct NisarSubsetTransferProgressReporter<'a> {
     started: Instant,
     observed_bytes: u64,
     last_published_bytes: u64,
+    planned_total_bytes: Option<u64>,
     transfer_complete_published: bool,
     waiting_for_output_published: bool,
     sink: &'a mut dyn FnMut(DownloadItemProgress),
@@ -409,6 +410,7 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
             started: Instant::now(),
             observed_bytes: 0,
             last_published_bytes: 0,
+            planned_total_bytes: None,
             transfer_complete_published: false,
             waiting_for_output_published: false,
             sink,
@@ -493,22 +495,14 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     /// Truthful Range V2 progress: publish the planned SUBSET transfer bytes
     /// from the frozen plan as the item's total_bytes, so the Download
     /// Center never shows the full-scene archive size (tens of GB) on a
-    /// Range V2 subset task. Published once, before any science byte moves.
+    /// Range V2 subset task. Published once immediately when the plan attaches,
+    /// and retained on subsequent active transfer updates until completion.
     fn report_planned_total_bytes(&mut self, planned_bytes: u64) {
         if planned_bytes == 0 {
             return;
         }
-        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
-        (self.sink)(DownloadItemProgress {
-            task_id: self.task_id.clone(),
-            item_id: self.item_id.clone(),
-            status: DownloadItemStatus::Active,
-            bytes_completed: self.observed_bytes,
-            total_bytes: Some(planned_bytes),
-            bytes_per_second: self.observed_bytes as f64 / elapsed,
-            attempt: 1,
-            updated_at: timestamp_now(),
-        });
+        self.planned_total_bytes = Some(planned_bytes);
+        self.publish();
     }
 
     fn publish_with(&mut self, bytes_per_second: Option<f64>) {
@@ -517,12 +511,18 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
 
     fn publish_row(&mut self, status: DownloadItemStatus, bytes_per_second: Option<f64>) {
         let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        let row_total_bytes =
+            if status == DownloadItemStatus::Active && !self.transfer_complete_published {
+                self.planned_total_bytes
+            } else {
+                None
+            };
         (self.sink)(DownloadItemProgress {
             task_id: self.task_id.clone(),
             item_id: self.item_id.clone(),
             status,
             bytes_completed: self.observed_bytes,
-            total_bytes: None,
+            total_bytes: row_total_bytes,
             bytes_per_second: bytes_per_second.unwrap_or(self.observed_bytes as f64 / elapsed),
             attempt: 1,
             updated_at: timestamp_now(),
@@ -542,12 +542,20 @@ mod planned_bytes_tests {
         let mut sink = |row| rows.push(row);
         {
             let mut reporter = NisarSubsetTransferProgressReporter::new("task", "item", &mut sink);
+            reporter.observe(1024 * 1024);
             reporter.report_planned_total_bytes(planned);
+            reporter.observe(1024 * 1024);
+            reporter.mark_transfer_complete();
         }
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].total_bytes, Some(planned));
-        assert_eq!(rows[0].bytes_completed, 0);
-        assert_eq!(rows[0].status, DownloadItemStatus::Active);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].total_bytes, None);
+        assert_eq!(rows[1].total_bytes, Some(planned));
+        assert_eq!(rows[1].bytes_completed, 1024 * 1024);
+        assert_eq!(rows[2].total_bytes, Some(planned));
+        assert_eq!(rows[2].bytes_completed, 2 * 1024 * 1024);
+        assert_eq!(rows[2].status, DownloadItemStatus::Active);
+        assert_eq!(rows[3].total_bytes, None);
+        assert_eq!(rows[3].bytes_per_second, 0.0);
     }
 }
 
@@ -1695,9 +1703,13 @@ impl ProductionDownloadWorker {
                 Ok(executor) => {
                     let executor = executor.with_body_activity(body_activity);
                     if !cfg!(test) {
-                        executor.with_parallel_range_workers(nisar_science_parallel_range_workers(
-                            &work.item.provider_id,
-                        ))
+                        executor
+                            .with_parallel_range_workers(nisar_science_parallel_range_workers(
+                                &work.item.provider_id,
+                            ))
+                            .with_science_coalesce_max_span_bytes(
+                                nisar_science_coalesce_max_span_bytes(&work.item.provider_id),
+                            )
                     } else {
                         executor
                     }
@@ -5054,6 +5066,15 @@ fn nisar_science_parallel_range_workers(provider_id: &str) -> usize {
         1
     } else {
         4
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn nisar_science_coalesce_max_span_bytes(provider_id: &str) -> u64 {
+    if provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
+        crate::nisar_science_transfer_v2::NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2
+    } else {
+        crate::nisar_science_transfer_v2::NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2
     }
 }
 

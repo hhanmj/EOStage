@@ -1862,3 +1862,140 @@ fn completed_nisar_subset_v2_reconciles_total_bytes_to_actual_written_output() {
     assert_eq!(item["total_bytes"], json!(ACTUAL_OUTPUT_BYTES));
     assert_eq!(item["source_total_bytes"], json!(FULL_SCENE_BYTES));
 }
+
+#[test]
+fn nisar_subset_v2_total_bytes_transitions_from_none_to_planned_to_actual_output() {
+    let database = TempDatabase::new("nisar-subset-total-transition");
+    let output_root = database.path().with_extension("output");
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    const FULL_SCENE_BYTES: u64 = 37_961_198_973;
+    const PREPLAN_METADATA_BYTES: u64 = 197_856_346;
+    const PLANNED_TOTAL_BYTES: u64 = 1_591_956_265;
+    const SCIENCE_PROGRESS_BYTES: u64 = 757_173_240;
+    const ACTUAL_OUTPUT_BYTES: u64 = 365_848_166;
+    seed_single_nisar_subset_v2_task(
+        &mut store,
+        &output_root,
+        "subset-transition-task",
+        "subset-transition-batch",
+        "NISAR-SSAR-TRANSITION",
+        FULL_SCENE_BYTES,
+    );
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "subset-transition-task".to_owned(),
+            expected_revision: 0,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ActivateItems,
+                item_ids: vec!["NISAR-SSAR-TRANSITION".to_owned()],
+            },
+            event_id: "activate-transition-item".to_owned(),
+            occurred_at: "2026-12-16T14:35:00Z".to_owned(),
+        })
+        .expect("activate subset item");
+
+    // Phase 1: pre-plan active row keeps total_bytes = None (never full-scene 35.4 GB).
+    store
+        .save_download_progress(
+            &DownloadItemProgress {
+                task_id: "subset-transition-task".to_owned(),
+                item_id: "NISAR-SSAR-TRANSITION".to_owned(),
+                status: DownloadItemStatus::Active,
+                bytes_completed: PREPLAN_METADATA_BYTES,
+                total_bytes: None,
+                bytes_per_second: 2_800_000.0,
+                attempt: 1,
+                updated_at: "2026-12-16T14:37:43Z".to_owned(),
+            },
+            0,
+        )
+        .expect("save preplan progress");
+    let preplan_summary = store
+        .core_restore(false)
+        .expect("core restore")
+        .tasks
+        .into_iter()
+        .find(|task| task.task_id == "subset-transition-task")
+        .expect("preplan summary");
+    assert_eq!(preplan_summary.total_bytes, None);
+
+    // Phase 2: execution plan attaches -> total_bytes transitions to planned subset total.
+    store
+        .save_download_progress(
+            &DownloadItemProgress {
+                task_id: "subset-transition-task".to_owned(),
+                item_id: "NISAR-SSAR-TRANSITION".to_owned(),
+                status: DownloadItemStatus::Active,
+                bytes_completed: SCIENCE_PROGRESS_BYTES,
+                total_bytes: Some(PLANNED_TOTAL_BYTES),
+                bytes_per_second: 1_200_000.0,
+                attempt: 1,
+                updated_at: "2026-12-16T14:47:34Z".to_owned(),
+            },
+            1,
+        )
+        .expect("save post-plan progress");
+    let planned_summary = store
+        .core_restore(false)
+        .expect("core restore")
+        .tasks
+        .into_iter()
+        .find(|task| task.task_id == "subset-transition-task")
+        .expect("planned summary");
+    assert_eq!(planned_summary.total_bytes, Some(PLANNED_TOTAL_BYTES));
+    assert_eq!(
+        planned_summary
+            .active_item
+            .as_ref()
+            .and_then(|item| item.total_bytes),
+        Some(PLANNED_TOTAL_BYTES)
+    );
+    let planned_page = task_page_json(&store, "subset-transition-task", 1, 0, 10);
+    assert_eq!(
+        planned_page["items"][0]["total_bytes"],
+        json!(PLANNED_TOTAL_BYTES)
+    );
+
+    // Phase 3: completion reconciles to actual written .h5 size on disk.
+    store
+        .save_download_result(
+            &DownloadItemResult {
+                task_id: "subset-transition-task".to_owned(),
+                item_id: "NISAR-SSAR-TRANSITION".to_owned(),
+                outcome: DownloadOutcome::Completed,
+                destination: output_root.join("nisar-ssar-subset-test.h5"),
+                bytes_written: ACTUAL_OUTPUT_BYTES,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-12-16T14:52:00Z".to_owned(),
+            },
+            2,
+        )
+        .expect("save completed subset result");
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "subset-transition-task".to_owned(),
+            expected_revision: 1,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::MarkCompleted,
+                item_ids: vec!["NISAR-SSAR-TRANSITION".to_owned()],
+            },
+            event_id: "complete-subset-transition".to_owned(),
+            occurred_at: "2026-12-16T14:52:01Z".to_owned(),
+        })
+        .expect("complete subset task");
+    let completed_summary = store
+        .core_restore(false)
+        .expect("core restore")
+        .tasks
+        .into_iter()
+        .find(|task| task.task_id == "subset-transition-task")
+        .expect("completed summary");
+    assert_eq!(completed_summary.total_bytes, Some(ACTUAL_OUTPUT_BYTES));
+    assert_eq!(completed_summary.transferred_bytes, ACTUAL_OUTPUT_BYTES);
+    let completed_page = task_page_json(&store, "subset-transition-task", 1, 0, 10);
+    assert_eq!(
+        completed_page["items"][0]["total_bytes"],
+        json!(ACTUAL_OUTPUT_BYTES)
+    );
+}

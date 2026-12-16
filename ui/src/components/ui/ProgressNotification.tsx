@@ -503,7 +503,7 @@ export function ProgressNotificationHost({
                 ? `${percent}%${hasEstimatedBytes && !hasBytesTotal ? ` · 预计 ~${formatBytes(estimatedBytes!)}` : ""}${task.speed_formatted ? ` · ${task.speed_formatted}` : ""}`
                 : isPrePlanNisarSubset
                   ? hasEstimatedBytes
-                    ? `规划裁剪中（预估产出 ~${formatBytes(estimatedBytes!)}）`
+                    ? `规划裁剪中 · 预计总传输 ~${formatBytes(estimatedBytes!)}`
                     : "规划裁剪中…"
                   : "正在准备传输通道…";
 

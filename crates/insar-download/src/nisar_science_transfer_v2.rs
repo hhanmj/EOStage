@@ -2058,6 +2058,10 @@ struct NisarSubsetScienceFetchFailureV2 {
     transport_cause: Option<&'static str>,
 }
 
+pub(crate) const NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2: u64 = 512 * 1024;
+pub(crate) const NISAR_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2: u64 = 32 * 1024 * 1024;
+pub(crate) const NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2: u64 = 48 * 1024 * 1024;
+
 /// Bounded automatic retry of one science Range after a transient failure
 /// (design 2026-10-17 §3): the first attempt plus two automatic retries per
 /// Range, and at most eight automatic retries per execution.
@@ -2207,6 +2211,7 @@ pub(crate) struct NisarSubsetScienceRangeExecutorV2 {
     retry_backoff: std::sync::Arc<ScienceRetryBackoff>,
     retry_wait: std::sync::Arc<ScienceRetryWait>,
     parallel_range_workers: usize,
+    science_coalesce_max_span_bytes: u64,
     /// The failure that ended the last execution, recorded together with the
     /// exact error it describes immediately before that error is returned.
     last_failure: std::sync::Mutex<
@@ -2246,6 +2251,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
             retry_backoff: std::sync::Arc::new(science_retry_backoff),
             retry_wait: std::sync::Arc::new(wait_for_science_retry),
             parallel_range_workers: if cfg!(test) { 1 } else { 4 },
+            science_coalesce_max_span_bytes: 0,
             last_failure: std::sync::Mutex::new(None),
         })
     }
@@ -2254,6 +2260,13 @@ impl NisarSubsetScienceRangeExecutorV2 {
     #[allow(dead_code)]
     pub(crate) fn with_parallel_range_workers(mut self, workers: usize) -> Self {
         self.parallel_range_workers = workers.clamp(1, 4);
+        self
+    }
+
+    /// Coalesces consecutive uncompleted contiguous or small-gap science ranges
+    /// into bounded multi-chunk HTTP Range requests up to `max_span_bytes`.
+    pub(crate) fn with_science_coalesce_max_span_bytes(mut self, max_span_bytes: u64) -> Self {
+        self.science_coalesce_max_span_bytes = max_span_bytes;
         self
     }
 
@@ -2586,6 +2599,160 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 .any(|completed| usize::from(completed.index) == index)
             {
                 continue;
+            }
+            if !has_after_commit_hook
+                && self.science_coalesce_max_span_bytes > 0
+                && !prefetched_slices.contains_key(&index)
+            {
+                stop_if_requested(
+                    control,
+                    anchor,
+                    &lineage_key_sha256,
+                    workspace,
+                    &mut checkpoint,
+                )?;
+                let remaining_req_slots = budget
+                    .max_science_request_count()
+                    .min(
+                        budget
+                            .max_request_count()
+                            .saturating_sub(checkpoint.committed_planning_request_count),
+                    )
+                    .saturating_sub(checkpoint.reserved_science_request_count);
+                let mut remaining_planned_bytes = 0_u64;
+                for (cand_idx, cand) in checkpoint.planned_ranges.iter().enumerate() {
+                    let already_handled = checkpoint
+                        .completed_ranges
+                        .iter()
+                        .any(|c| usize::from(c.index) == cand_idx)
+                        || prefetched_slices.contains_key(&cand_idx);
+                    if !already_handled {
+                        if let Ok(len) = cand.len() {
+                            remaining_planned_bytes = remaining_planned_bytes.saturating_add(len);
+                        }
+                    }
+                }
+                let remaining_response_budget_bytes = budget
+                    .max_response_body_bytes()
+                    .saturating_sub(checkpoint.committed_planning_response_body_bytes)
+                    .saturating_sub(checkpoint.reserved_science_response_body_bytes);
+                let extra_gap_slack =
+                    remaining_response_budget_bytes.saturating_sub(remaining_planned_bytes);
+                let mut already_handled = checkpoint
+                    .completed_ranges
+                    .iter()
+                    .map(|completed| usize::from(completed.index))
+                    .collect::<std::collections::BTreeSet<_>>();
+                already_handled.extend(prefetched_slices.keys().copied());
+                if let Some(cluster) = select_science_coalesced_cluster_v2(
+                    &checkpoint.planned_ranges,
+                    &already_handled,
+                    index,
+                    self.science_coalesce_max_span_bytes,
+                    NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+                    remaining_req_slots,
+                    extra_gap_slack,
+                ) {
+                    let batch_precheck_ok = authority
+                        .revalidate_before_range(work, completed, &plan, control)
+                        .is_ok()
+                        && authority
+                            .remote_source()
+                            .validate(work, completed, &plan)
+                            .is_ok()
+                        && validate_asset_binding(&current_asset, &plan, authority.remote_source())
+                            .is_ok();
+                    if batch_precheck_ok {
+                        let cluster_start = cluster[0].1.start();
+                        let cluster_end = cluster[cluster.len() - 1].1.end_exclusive();
+                        let cluster_range = NisarSubsetPhysicalRangeV2::for_cluster_prefetch(
+                            cluster_start,
+                            cluster_end,
+                            cluster[0].1.logical_owners().to_vec(),
+                        );
+                        let mut cluster_attempt = 0_u32;
+                        let cluster_success = loop {
+                            cluster_attempt += 1;
+                            stop_if_requested(
+                                control,
+                                anchor,
+                                &lineage_key_sha256,
+                                workspace,
+                                &mut checkpoint,
+                            )?;
+                            match self.fetch_exact_range(
+                                &mut current_asset,
+                                NisarSubsetExactRangeFetchContextV2 {
+                                    plan: &plan,
+                                    remote_source: authority.remote_source(),
+                                    range: &cluster_range,
+                                    control,
+                                    reserved_request_count: MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT,
+                                },
+                                transfer_progress,
+                                auth_refresh.as_deref_mut(),
+                            ) {
+                                Ok(success) => break Some(success),
+                                Err(failure) => {
+                                    if matches!(
+                                        failure.error,
+                                        NisarSubsetScienceTransferErrorV2::Paused
+                                            | NisarSubsetScienceTransferErrorV2::Cancelled
+                                    ) {
+                                        return Err(failure.error);
+                                    }
+                                    if !failure.is_transient()
+                                        || cluster_attempt >= SCIENCE_RANGE_MAX_ATTEMPTS
+                                        || automatic_retries
+                                            >= SCIENCE_EXECUTION_MAX_AUTOMATIC_RETRIES
+                                    {
+                                        break None;
+                                    }
+                                    automatic_retries += 1;
+                                    if (self.retry_wait)(
+                                        (self.retry_backoff)(cluster_attempt, failure.http_status),
+                                        control,
+                                    ) {
+                                        return Err(stop_error(control));
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(success) = cluster_success {
+                            if success.body.len() as u64
+                                == cluster_end.saturating_sub(cluster_start)
+                            {
+                                for (pos, (slice_idx, slice_range)) in cluster.iter().enumerate() {
+                                    let rel_start =
+                                        usize::try_from(slice_range.start() - cluster_start)
+                                            .map_err(|_| {
+                                                NisarSubsetScienceTransferErrorV2::RecoveryInvalid
+                                            })?;
+                                    let rel_end = usize::try_from(
+                                        slice_range.end_exclusive() - cluster_start,
+                                    )
+                                    .map_err(|_| {
+                                        NisarSubsetScienceTransferErrorV2::RecoveryInvalid
+                                    })?;
+                                    let slice_body = success.body[rel_start..rel_end].to_vec();
+                                    let slice_len = slice_body.len() as u64;
+                                    prefetched_slices.insert(
+                                        *slice_idx,
+                                        NisarSubsetScienceFetchSuccessV2 {
+                                            body: slice_body,
+                                            request_count: if pos == 0 {
+                                                success.request_count.max(1)
+                                            } else {
+                                                1
+                                            },
+                                            observed_response_body_bytes: slice_len,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if effective_parallel_workers > 1 && !prefetched_slices.contains_key(&index) {
                 stop_if_requested(
@@ -3454,6 +3621,48 @@ pub(crate) fn resolved_asset_identity_matches(
         .path_segments()
         .and_then(|mut segments| segments.next_back())
         == Some(plan.source_asset_identity().file_name.as_str())
+}
+
+pub(crate) fn select_science_coalesced_cluster_v2(
+    planned_ranges: &[NisarSubsetPhysicalRangeV2],
+    already_handled_indices: &std::collections::BTreeSet<usize>,
+    start_index: usize,
+    max_span_bytes: u64,
+    max_gap_bytes: u64,
+    remaining_req_slots: u64,
+    mut extra_gap_slack: u64,
+) -> Option<Vec<(usize, NisarSubsetPhysicalRangeV2)>> {
+    if max_span_bytes == 0 || start_index >= planned_ranges.len() {
+        return None;
+    }
+    let first = planned_ranges.get(start_index)?.clone();
+    let cluster_start = first.start();
+    let mut cluster_end = first.end_exclusive();
+    if cluster_end.saturating_sub(cluster_start) >= max_span_bytes {
+        return None;
+    }
+    let mut cluster = vec![(start_index, first)];
+    for (candidate_idx, cand) in planned_ranges.iter().enumerate().skip(start_index + 1) {
+        if already_handled_indices.contains(&candidate_idx) {
+            break;
+        }
+        let gap = cand.start().saturating_sub(cluster_end);
+        if gap > max_gap_bytes || gap > extra_gap_slack {
+            break;
+        }
+        let new_span = cand.end_exclusive().saturating_sub(cluster_start);
+        if new_span > max_span_bytes {
+            break;
+        }
+        let next_count = cluster.len() as u64 + 1;
+        if next_count.saturating_add(MAX_SCIENCE_HTTP_REQUESTS_PER_ATTEMPT) > remaining_req_slots {
+            break;
+        }
+        cluster_end = cand.end_exclusive();
+        extra_gap_slack = extra_gap_slack.saturating_sub(gap);
+        cluster.push((candidate_idx, cand.clone()));
+    }
+    (cluster.len() >= 2).then_some(cluster)
 }
 
 fn reserve_budget(
@@ -4943,5 +5152,58 @@ mod tests {
             NisarSubsetScienceCheckpointAnchorRecordV2::from_canonical_json(&canonical),
             Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid)
         );
+    }
+
+    #[test]
+    fn coalesced_science_clusters_respect_gap_span_completed_ranges_and_slots() {
+        let mib = 1024_u64 * 1024;
+        let make_range = |_index: u64, start: u64, end_exclusive: u64| {
+            NisarSubsetPhysicalRangeV2::for_cluster_prefetch(start, end_exclusive, Vec::new())
+        };
+        // Band 0: 25 contiguous ~1.8 MiB chunks (~45 MiB total <= 48 MiB -> 1 cluster)
+        let mut planned = Vec::new();
+        let mut cursor = 5_000_000_000_u64;
+        let chunk_len = 1_800_000_u64;
+        for idx in 0..25_u64 {
+            planned.push(make_range(idx, cursor, cursor + chunk_len));
+            cursor += chunk_len;
+        }
+        // Small 128 KiB gap followed by 2 more chunks, then a 4 MiB gap (> 512 KiB) separating band 1.
+        cursor += 128 * 1024;
+        planned.push(make_range(25, cursor, cursor + chunk_len));
+        cursor += chunk_len;
+        planned.push(make_range(26, cursor, cursor + chunk_len));
+        cursor += chunk_len + 4 * mib;
+        planned.push(make_range(27, cursor, cursor + chunk_len));
+
+        let empty_handled = std::collections::BTreeSet::new();
+        let cluster = select_science_coalesced_cluster_v2(
+            &planned,
+            &empty_handled,
+            0,
+            NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+            NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+            100,
+            10 * mib,
+        )
+        .expect("contiguous + small-gap ranges <= 48 MiB must coalesce");
+        // Chunks 0..26 total ~48.6M bytes (46.3 MiB) <= 48 MiB, stopping before index 27 across 4 MiB gap.
+        assert_eq!(cluster.len(), 27);
+        assert_eq!(cluster[0].0, 0);
+        assert_eq!(cluster[26].0, 26);
+
+        // If candidate index 2 is already completed, cluster stops cleanly at 0..2 (never re-fetching gap).
+        let completed = std::collections::BTreeSet::from([2_usize]);
+        let bounded = select_science_coalesced_cluster_v2(
+            &planned,
+            &completed,
+            0,
+            NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
+            NISAR_SCIENCE_COALESCE_MAX_GAP_BYTES_V2,
+            100,
+            10 * mib,
+        )
+        .expect("cluster up to index 1");
+        assert_eq!(bounded.len(), 2);
     }
 }

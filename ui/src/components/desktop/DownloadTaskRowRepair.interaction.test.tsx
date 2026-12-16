@@ -7,7 +7,10 @@ import { cleanup, render } from "../../test-utils/render-harness";
 import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
 import type { ApplicationTask } from "../../shell/api/types";
 import { setCurrentLocale } from "../../i18n/index.ts";
-import { recordSubsetSizeEstimate } from "../../lib/subsetSizeEstimateRegistry.ts";
+import {
+  computeUnifiedNisarSceneTransferEstimate,
+  recordSubsetSizeEstimate,
+} from "../../lib/subsetSizeEstimateRegistry.ts";
 import { STALE_SPEED_IDLE_MS } from "../../shell/api/taskCardLogic.ts";
 
 test.afterEach(() => {
@@ -225,10 +228,14 @@ test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic pha
   prePlanView.unmount();
 
   const estimatedTaskId = "nisar-sband-preplan-estimated-ui";
+  const unifiedEst = computeUnifiedNisarSceneTransferEstimate({
+    scienceBytes: 21_286_000,
+    sceneFullBytes: 37_961_198_973,
+  });
   recordSubsetSizeEstimate({
     taskId: estimatedTaskId,
-    totalEstimatedBytes: 25_480_396,
-    sceneEstimates: { NISAR_S1_PR_RSLC_TEST: 25_480_396 },
+    totalEstimatedBytes: unifiedEst.totalTransferBytes,
+    sceneEstimates: { NISAR_S1_PR_RSLC_TEST: unifiedEst.totalTransferBytes },
   });
   const prePlanWithEstimate: ApplicationTask = {
     task_id: estimatedTaskId,
@@ -239,10 +246,10 @@ test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic pha
     provider: "ISRO Bhoonidhi",
     dataset: "NISAR_HDF5_SUBSET",
     status: "running",
-    done_bytes: 189_792_256,
+    done_bytes: 150_994_944,
     total_bytes: null,
     source_total_bytes: 37_961_198_973,
-    network_bytes_received: 195_035_136,
+    network_bytes_received: 150_994_944,
     bytes_per_second: 0,
     items_count: 1,
     completed_items_count: 0,
@@ -252,7 +259,7 @@ test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic pha
       {
         scene_id: "NISAR_S1_PR_RSLC_TEST",
         status: "running",
-        done_bytes: 189_792_256,
+        done_bytes: 150_994_944,
         total_bytes: null,
       },
     ],
@@ -260,14 +267,14 @@ test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic pha
   const estimatedView = render(
     <DesktopDownloadDrawer open variant="page" tasks={[prePlanWithEstimate]} />,
   );
-  assert.ok(estimatedView.getByText(/规划裁剪中（预估产出 ~24\.3 MB）/));
-  assert.ok(estimatedView.getByText(/网络已接收 186\.0 MB/));
-  assert.equal(estimatedView.queryByText(/181\.0 MB \/ 预计/), null);
+  assert.ok(estimatedView.getByText(/规划裁剪中 · 预计总传输 ~206\.3 MB/));
+  assert.ok(estimatedView.getByText(/网络已接收 144\.0 MB/));
+  assert.equal(estimatedView.queryByText(/144\.0 MB \/ 预计/), null);
   fireEvent.click(estimatedView.getByRole("button", { name: /展开分景进度/ }));
   assert.ok(estimatedView.getByTestId("scene-indeterminate-bar"));
-  assert.ok(estimatedView.getByText(/规划元数据 181\.0 MB/));
+  assert.ok(estimatedView.getByText(/规划元数据 144\.0 MB/));
   assert.ok(estimatedView.getByText("规划中"));
-  assert.equal(estimatedView.queryByText(/181\.0 MB \/ 预计/), null);
+  assert.equal(estimatedView.queryByText(/144\.0 MB \/ 预计/), null);
   estimatedView.unmount();
 
   const completedSubset: ApplicationTask = {

@@ -523,7 +523,7 @@ export const shared: Messages["shared"] = {
     transferredWithEstimatedTotal: "{done} / 推定 ~{total}",
     planningSubset: "切り抜き計画中",
     planningSubsetBytes: "切り抜き計画中 · 読込済み {done}",
-    planningSubsetWithEstimate: "切り抜き計画中（推定出力 ~{total}）",
+    planningSubsetWithEstimate: "切り抜き計画中 · 推定総転送量 ~{total}",
     failureReasonNotReturned: "失敗理由が返されませんでした",
   },
   taskCardNaming: {

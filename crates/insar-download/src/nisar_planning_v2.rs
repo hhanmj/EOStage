@@ -444,6 +444,18 @@ impl NisarSubsetPhysicalRangeV2 {
         &self.logical_owners
     }
 
+    pub(crate) fn for_cluster_prefetch(
+        start: u64,
+        end_exclusive: u64,
+        logical_owners: Vec<NisarSubsetPhysicalLogicalOwnerV2>,
+    ) -> Self {
+        Self {
+            start,
+            end_exclusive,
+            logical_owners,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn remove_logical_owner_for_test(&mut self) {
         self.logical_owners.pop();
