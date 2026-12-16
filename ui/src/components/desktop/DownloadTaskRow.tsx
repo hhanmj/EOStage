@@ -676,7 +676,9 @@ export function DownloadTaskRow({
     const effectiveSizeTask =
       isNisarSubsetTask && task.status === "completed" && task.done_bytes > 0
         ? { ...task, total_bytes: task.done_bytes }
-        : task;
+        : isNisarSubsetTask && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
+          ? { ...task, source_total_bytes: null }
+          : task;
     const sizeText = taskCardSizeLine(effectiveSizeTask, formatBytes);
     const showFinalSize = (!isDem || task.status === "completed") && (!isOrbitTask || hasTotalBytes);
     if (showFinalSize && sizeText) line2Parts.push({ text: sizeText });

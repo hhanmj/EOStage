@@ -3488,6 +3488,7 @@ pub(crate) struct NisarSubsetHttpMetadataBootstrapV2 {
     /// additional geolocation since D1d): the bounded science backoff.
     planning_retry_backoff: Arc<crate::nisar_science_transfer_v2::ScienceRetryBackoff>,
     planning_retry_wait_budget: std::time::Duration,
+    planning_cumulative_wait_budget: Option<std::time::Duration>,
 }
 
 impl sealed::Sealed for NisarSubsetHttpMetadataBootstrapV2 {}
@@ -3515,6 +3516,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 crate::nisar_science_transfer_v2::science_retry_backoff,
             ),
             planning_retry_wait_budget: NISAR_PLANNING_RATE_LIMIT_RETRY_BUDGET_V2,
+            planning_cumulative_wait_budget: None,
         })
     }
 
@@ -3532,7 +3534,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         self
     }
 
-    /// Overrides the shared planning rate-limit / retry wait budget in tests.
+    /// Overrides the per-range planning rate-limit / retry wait budget in tests.
     #[cfg(test)]
     pub(crate) fn with_planning_retry_wait_budget_for_test(
         mut self,
@@ -3540,6 +3542,28 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
     ) -> Self {
         self.planning_retry_wait_budget = budget;
         self
+    }
+
+    /// Overrides the cumulative planning rate-limit / retry wait budget in tests.
+    #[cfg(test)]
+    pub(crate) fn with_planning_cumulative_wait_budget_for_test(
+        mut self,
+        budget: std::time::Duration,
+    ) -> Self {
+        self.planning_cumulative_wait_budget = Some(budget);
+        self
+    }
+
+    fn new_planning_wait_budget(&self) -> PlanningWaitBudget {
+        let cumulative = self.planning_cumulative_wait_budget.unwrap_or_else(|| {
+            if self.planning_retry_wait_budget >= NISAR_PLANNING_RATE_LIMIT_RETRY_BUDGET_V2 {
+                NISAR_PLANNING_CUMULATIVE_WAIT_BUDGET_V2.max(self.planning_retry_wait_budget)
+            } else {
+                // Keep small test budgets tightly bounded unless overridden.
+                self.planning_retry_wait_budget
+            }
+        });
+        PlanningWaitBudget::new(self.planning_retry_wait_budget, cumulative)
     }
 
     fn effective_url_for_rate_limit(&self) -> Option<reqwest::Url> {
@@ -3701,7 +3725,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
     fn preflight_and_bind(
         &self,
         max_request_count: u64,
-        operation_wait_deadline: std::time::Instant,
+        wait_budget: &mut PlanningWaitBudget,
         control: &WorkerControl,
         transfer_progress: &mut dyn FnMut(u64),
     ) -> Result<(NisarSubsetSourceValidatorV1, BootstrapLedger), NisarSubsetPlanningErrorV2> {
@@ -3715,6 +3739,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         // 20 s; an HTTP 429 at least 30 s). Each failed attempt is charged to
         // the planning budget and recorded as a failure observation.
         let mut attempt = 0_u32;
+        let preflight_wait_deadline = wait_budget.next_range_deadline();
         let (reservation, (body, etag, request_count)) = loop {
             attempt += 1;
             let reservation = ledger.reserve(BootstrapCategory::Preflight, 0, 1, 1)?;
@@ -3726,14 +3751,19 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 let asset = guard
                     .as_ref()
                     .ok_or(NisarSubsetPlanningErrorV2::BootstrapFailed)?;
-                self.http
-                    .send_resolved_preflight_range_once_trusted_redirect_with_deadline(
+                let mut rate_limit_waited = std::time::Duration::ZERO;
+                let outcome = self
+                    .http
+                    .send_resolved_preflight_range_once_trusted_redirect_with_deadline_tracked(
                         asset,
                         0,
                         1,
                         &|| control.is_cancelled() || control.is_paused(),
-                        operation_wait_deadline,
-                    )
+                        preflight_wait_deadline,
+                        &mut rate_limit_waited,
+                    );
+                wait_budget.charge_wait(rate_limit_waited);
+                outcome
             };
             match parse_exact_range_response(
                 outcome,
@@ -3755,12 +3785,15 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                     if attempt < crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
                         && metadata_prefix_failure_is_retryable_v2(&failure)
                     {
-                        match self.wait_before_planning_retry_with_budget(
+                        let wait_started = std::time::Instant::now();
+                        let wait_outcome = self.wait_before_planning_retry_with_budget(
                             attempt,
                             failure.observation.http_status,
-                            operation_wait_deadline,
+                            preflight_wait_deadline,
                             control,
-                        ) {
+                        );
+                        wait_budget.charge_wait(wait_started.elapsed());
+                        match wait_outcome {
                             PlanningRetryWaitOutcome::Proceed => {}
                             PlanningRetryWaitOutcome::Stopped => {
                                 return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
@@ -3787,28 +3820,33 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         Ok((validator, ledger))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_exact_range(
         &self,
         stage: &str,
         (start, end_exclusive): (u64, u64),
         source_validator: &NisarSubsetSourceValidatorV1,
-        operation_wait_deadline: std::time::Instant,
+        range_wait_deadline: std::time::Instant,
+        wait_budget: &mut PlanningWaitBudget,
         control: &WorkerControl,
         transfer_progress: &mut dyn FnMut(u64),
     ) -> Result<(Vec<u8>, u64), NisarSubsetRangeFetchFailureV2> {
         let asset = self
             .resolved_asset_v2()
             .map_err(NisarSubsetRangeFetchFailureV2::Planning)?;
+        let mut rate_limit_waited = std::time::Duration::ZERO;
         let outcome = self
             .http
-            .send_resolved_exact_range_once_trusted_redirect_with_deadline(
+            .send_resolved_exact_range_once_trusted_redirect_with_deadline_tracked(
                 &asset,
                 start,
                 end_exclusive,
                 &source_validator.value,
                 &|| control.is_cancelled() || control.is_paused(),
-                operation_wait_deadline,
+                range_wait_deadline,
+                &mut rate_limit_waited,
             );
+        wait_budget.charge_wait(rate_limit_waited);
         let (body, _, request_count) = match parse_exact_range_response(
             outcome,
             start,
@@ -3835,7 +3873,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         target: &mut File,
         reserved_range: (BootstrapCategory, (u64, u64)),
         source_validator: &NisarSubsetSourceValidatorV1,
-        operation_wait_deadline: std::time::Instant,
+        wait_budget: &mut PlanningWaitBudget,
         control: &WorkerControl,
         transfer_progress: &mut dyn FnMut(u64),
     ) -> Result<(), NisarSubsetPlanningErrorV2> {
@@ -3844,6 +3882,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             .checked_sub(start)
             .ok_or(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid)?;
         let reservation = ledger.reserve(category, start, end_exclusive, expected)?;
+        let range_wait_deadline = wait_budget.next_range_deadline();
         let mut attempt = 0_u32;
         let (body, request_count) = loop {
             attempt += 1;
@@ -3858,7 +3897,8 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 category.evidence_stage(),
                 (start, end_exclusive),
                 source_validator,
-                operation_wait_deadline,
+                range_wait_deadline,
+                wait_budget,
                 control,
                 transfer_progress,
             ) {
@@ -3871,12 +3911,15 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                         crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
                     };
                     if attempt < max_attempts && metadata_prefix_failure_is_retryable_v2(&failure) {
-                        match self.wait_before_planning_retry_with_budget(
+                        let wait_started = std::time::Instant::now();
+                        let wait_outcome = self.wait_before_planning_retry_with_budget(
                             attempt,
                             failure.observation.http_status,
-                            operation_wait_deadline,
+                            range_wait_deadline,
                             control,
-                        ) {
+                        );
+                        wait_budget.charge_wait(wait_started.elapsed());
+                        match wait_outcome {
                             PlanningRetryWaitOutcome::Proceed => {}
                             PlanningRetryWaitOutcome::Stopped => {
                                 ledger.cancel(reservation)?;
@@ -3994,11 +4037,11 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
         transfer_progress: &mut dyn FnMut(u64),
     ) -> Result<NisarSubsetMetadataBootstrapOutputV2, NisarSubsetPlanningErrorV2> {
         ensure_active(control)?;
-        let operation_wait_deadline = std::time::Instant::now() + self.planning_retry_wait_budget;
+        let mut wait_budget = self.new_planning_wait_budget();
         let science_root = science_root_for_identity(&prepared_intent.source_product_identity)?;
         let (source_validator, mut ledger) = self.preflight_and_bind(
             planning_request_limit_v2(science_root),
-            operation_wait_deadline,
+            &mut wait_budget,
             control,
             transfer_progress,
         )?;
@@ -4015,8 +4058,10 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
         {
             return Err(NisarSubsetPlanningErrorV2::InventoryBindingInvalid);
         }
-        let initial_material_ranges =
-            remote_planning_initial_material_ranges(source_validator.content_length)?;
+        let initial_material_ranges = remote_planning_initial_material_ranges_for_policy(
+            source_validator.content_length,
+            asset.host_policy(),
+        )?;
         let mut materialized_ranges = canonical_material_ranges_v2(
             initial_material_ranges.clone(),
             source_validator.content_length,
@@ -4081,6 +4126,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
             if consumed_attempts >= NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
                 return Err(NisarSubsetPlanningErrorV2::BootstrapTransport);
             }
+            let range_wait_deadline = wait_budget.next_range_deadline();
             for attempt in (consumed_attempts + 1)..=NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
                 // A single logical attempt may follow the bounded redirect chain.
                 // Reserve its worst-case request count and full accepted body before
@@ -4094,7 +4140,8 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                     BootstrapCategory::MetadataPrefix.evidence_stage(),
                     (start, end_exclusive),
                     &source_validator,
-                    operation_wait_deadline,
+                    range_wait_deadline,
+                    &mut wait_budget,
                     control,
                     transfer_progress,
                 ) {
@@ -4109,12 +4156,15 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                         prefix_session.record_failed_attempt(&failure.observation, retryable)?;
                         let wait_outcome =
                             if retryable && attempt < NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
-                                Some(self.wait_before_planning_retry_with_budget(
+                                let wait_started = std::time::Instant::now();
+                                let outcome = self.wait_before_planning_retry_with_budget(
                                     u32::from(attempt),
                                     failure.observation.http_status,
-                                    operation_wait_deadline,
+                                    range_wait_deadline,
                                     control,
-                                ))
+                                );
+                                wait_budget.charge_wait(wait_started.elapsed());
+                                Some(outcome)
                             } else {
                                 None
                             };
@@ -4197,7 +4247,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                         &mut target,
                         (BootstrapCategory::MetadataDiscovery, (start, end)),
                         &source_validator,
-                        operation_wait_deadline,
+                        &mut wait_budget,
                         control,
                         transfer_progress,
                     )?;
@@ -4304,7 +4354,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                 &mut target,
                 (category, (start, end)),
                 &source_validator,
-                operation_wait_deadline,
+                &mut wait_budget,
                 control,
                 transfer_progress,
             )?;
@@ -4333,12 +4383,14 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
         control: &WorkerControl,
     ) -> Result<NisarSubsetBootstrapRevalidationV2, NisarSubsetPlanningErrorV2> {
         let validator = self.source_validator()?;
-        let operation_wait_deadline = std::time::Instant::now() + self.planning_retry_wait_budget;
+        let mut wait_budget = self.new_planning_wait_budget();
+        let range_wait_deadline = wait_budget.next_range_deadline();
         let (body, request_count) = match self.fetch_exact_range(
             "planning_revalidation",
             (0, 1),
             &validator,
-            operation_wait_deadline,
+            range_wait_deadline,
+            &mut wait_budget,
             control,
             &mut |_| {},
         ) {
@@ -5494,6 +5546,7 @@ fn prefix_file_range_sha256(
 }
 
 const NISAR_SUBSET_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 16 * 1024 * 1024;
+const NISAR_BHOONIDHI_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 48 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2: u64 = 16 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_RANGES_V2: usize = 128;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_PASSES_V2: usize = 16;
@@ -5536,6 +5589,31 @@ const NISAR_PLANNING_REQUIRED_COALESCE_MAX_EXTRA_GAP_BYTES_V2: u64 = 16 * 1024 *
 const NISAR_PLANNING_RATE_LIMIT_MAX_ATTEMPTS_V2: u32 = 5;
 const NISAR_PLANNING_RATE_LIMIT_RETRY_BUDGET_V2: std::time::Duration =
     std::time::Duration::from_secs(185);
+const NISAR_PLANNING_CUMULATIVE_WAIT_BUDGET_V2: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+struct PlanningWaitBudget {
+    per_range_limit: std::time::Duration,
+    cumulative_remaining: std::time::Duration,
+}
+
+impl PlanningWaitBudget {
+    fn new(per_range_limit: std::time::Duration, cumulative_limit: std::time::Duration) -> Self {
+        Self {
+            per_range_limit,
+            cumulative_remaining: cumulative_limit,
+        }
+    }
+
+    fn next_range_deadline(&self) -> std::time::Instant {
+        let allowance = self.per_range_limit.min(self.cumulative_remaining);
+        std::time::Instant::now() + allowance
+    }
+
+    fn charge_wait(&mut self, waited: std::time::Duration) {
+        self.cumulative_remaining = self.cumulative_remaining.saturating_sub(waited);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlanningRetryWaitOutcome {
@@ -5682,17 +5760,18 @@ fn deferred_fixture_expected_ranges_v2(source_size: u64) -> Option<Vec<(u64, u64
     Some(ranges)
 }
 
-fn partition_metadata_prefix_subranges_v2(
+fn partition_metadata_prefix_subranges_with_chunk_v2(
     prefix_end_exclusive: u64,
+    chunk_bytes: u64,
 ) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
-    if prefix_end_exclusive == 0 {
+    if prefix_end_exclusive == 0 || chunk_bytes == 0 {
         return Err(NisarSubsetPlanningErrorV2::BootstrapFailed);
     }
     let mut ranges = Vec::new();
     let mut start = 0_u64;
     while start < prefix_end_exclusive {
         let end_exclusive = start
-            .checked_add(NISAR_SUBSET_METADATA_PREFIX_SUBRANGE_BYTES_V2)
+            .checked_add(chunk_bytes)
             .map(|end| end.min(prefix_end_exclusive))
             .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)?;
         ranges.push((start, end_exclusive));
@@ -5701,20 +5780,49 @@ fn partition_metadata_prefix_subranges_v2(
     Ok(ranges)
 }
 
-fn production_metadata_prefix_ranges_v2(
+#[cfg(test)]
+fn partition_metadata_prefix_subranges_v2(
+    prefix_end_exclusive: u64,
+) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
+    partition_metadata_prefix_subranges_with_chunk_v2(
+        prefix_end_exclusive,
+        NISAR_SUBSET_METADATA_PREFIX_SUBRANGE_BYTES_V2,
+    )
+}
+
+fn production_metadata_prefix_ranges_for_policy_v2(
     source_size: u64,
+    host_policy: Option<crate::asset_resolver::ResolvedHostPolicy>,
 ) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
     if source_size < crate::NISAR_LIVE_METADATA_PREFIX_BYTES {
         return Err(NisarSubsetPlanningErrorV2::BootstrapResponseInvalid);
     }
-    partition_metadata_prefix_subranges_v2(crate::NISAR_LIVE_METADATA_PREFIX_BYTES)
+    let chunk_bytes =
+        if host_policy == Some(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1) {
+            NISAR_BHOONIDHI_METADATA_PREFIX_SUBRANGE_BYTES_V2
+        } else {
+            NISAR_SUBSET_METADATA_PREFIX_SUBRANGE_BYTES_V2
+        };
+    partition_metadata_prefix_subranges_with_chunk_v2(
+        crate::NISAR_LIVE_METADATA_PREFIX_BYTES,
+        chunk_bytes,
+    )
 }
 
-fn remote_planning_initial_material_ranges(
+#[cfg(test)]
+fn production_metadata_prefix_ranges_v2(
     source_size: u64,
+) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
+    production_metadata_prefix_ranges_for_policy_v2(source_size, None)
+}
+
+fn remote_planning_initial_material_ranges_for_policy(
+    source_size: u64,
+    host_policy: Option<crate::asset_resolver::ResolvedHostPolicy>,
 ) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
     #[cfg(test)]
     {
+        let _ = host_policy;
         // The cfg(test) deferred-layout RSLC fixture intentionally leaves its
         // selected science, exception-mask, and orbit-axis payload allocations
         // outside these bounded structural extents. The bytes still travel through
@@ -5738,8 +5846,15 @@ fn remote_planning_initial_material_ranges(
     }
     #[cfg(not(test))]
     {
-        production_metadata_prefix_ranges_v2(source_size)
+        production_metadata_prefix_ranges_for_policy_v2(source_size, host_policy)
     }
+}
+
+#[cfg(test)]
+fn remote_planning_initial_material_ranges(
+    source_size: u64,
+) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
+    remote_planning_initial_material_ranges_for_policy(source_size, None)
 }
 
 fn canonical_material_ranges_v2(

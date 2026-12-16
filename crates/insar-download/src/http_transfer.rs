@@ -2083,6 +2083,7 @@ impl HttpTransfer {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -2106,10 +2107,11 @@ impl HttpTransfer {
             None,
             true,
             None,
+            None,
         )
     }
 
-    #[cfg(feature = "nisar-subset-production")]
+    #[cfg(all(test, feature = "nisar-subset-production"))]
     pub(crate) fn send_resolved_exact_range_once_trusted_redirect_with_deadline(
         &self,
         asset: &ResolvedAsset,
@@ -2130,6 +2132,34 @@ impl HttpTransfer {
             None,
             true,
             Some(rate_limit_deadline),
+            None,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_resolved_exact_range_once_trusted_redirect_with_deadline_tracked(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        if_range: &str,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        rate_limit_deadline: std::time::Instant,
+        rate_limit_waited: &mut std::time::Duration,
+    ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_inner(
+            asset,
+            start,
+            end_exclusive,
+            Some(if_range),
+            cancelled,
+            1,
+            true,
+            None,
+            true,
+            Some(rate_limit_deadline),
+            Some(rate_limit_waited),
         )
     }
 
@@ -2155,6 +2185,7 @@ impl HttpTransfer {
             Some(reserve_request),
             true,
             None,
+            None,
         )
     }
 
@@ -2177,17 +2208,19 @@ impl HttpTransfer {
             None,
             true,
             None,
+            None,
         )
     }
 
     #[cfg(feature = "nisar-subset-production")]
-    pub(crate) fn send_resolved_preflight_range_once_trusted_redirect_with_deadline(
+    pub(crate) fn send_resolved_preflight_range_once_trusted_redirect_with_deadline_tracked(
         &self,
         asset: &ResolvedAsset,
         start: u64,
         end_exclusive: u64,
         cancelled: &(dyn Fn() -> bool + Sync),
         rate_limit_deadline: std::time::Instant,
+        rate_limit_waited: &mut std::time::Duration,
     ) -> ExactRangeSendOutcome {
         self.send_resolved_exact_range_inner(
             asset,
@@ -2200,6 +2233,7 @@ impl HttpTransfer {
             None,
             true,
             Some(rate_limit_deadline),
+            Some(rate_limit_waited),
         )
     }
 
@@ -2221,6 +2255,7 @@ impl HttpTransfer {
             true,
             None,
             false,
+            None,
             None,
         )
     }
@@ -2246,6 +2281,7 @@ impl HttpTransfer {
             Some(&|| budget.reserve_request().is_ok()),
             false,
             None,
+            None,
         )
     }
 
@@ -2269,6 +2305,7 @@ impl HttpTransfer {
             Some(&|| budget.reserve_request().is_ok()),
             false,
             None,
+            None,
         )
     }
 
@@ -2286,6 +2323,7 @@ impl HttpTransfer {
         #[cfg(not(feature = "nisar-subset-production"))] _request_budget: Option<()>,
         capture_trusted_redirect_evidence: bool,
         rate_limit_deadline: Option<std::time::Instant>,
+        mut rate_limit_waited: Option<&mut std::time::Duration>,
     ) -> ExactRangeSendOutcome {
         if asset.method() != ResolvedMethod::Get
             || start >= end_exclusive
@@ -2309,11 +2347,16 @@ impl HttpTransfer {
                 }
                 if let Some(deadline) = rate_limit_deadline {
                     let remaining_budget = deadline.saturating_duration_since(Instant::now());
-                    match crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window_with_budget(
+                    let wait_started = Instant::now();
+                    let wait_outcome = crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window_with_budget(
                         &current,
                         remaining_budget,
                         cancelled,
-                    ) {
+                    );
+                    if let Some(tracked) = rate_limit_waited.as_deref_mut() {
+                        *tracked = tracked.saturating_add(wait_started.elapsed());
+                    }
+                    match wait_outcome {
                         crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::Ready => {}
                         crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::Cancelled => {
                             return ExactRangeSendOutcome::Cancelled { request_count };

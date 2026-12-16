@@ -14254,3 +14254,130 @@ fn prefix_retry_wait_exhausted_charges_failed_attempt_once() {
     let requests = server.finish();
     assert_eq!(requests_for_range(&requests, third), 1);
 }
+
+#[test]
+fn bhoonidhi_prefix_range_partition_uses_48mib_contiguous_chunks() {
+    let bhoonidhi_ranges = production_metadata_prefix_ranges_for_policy_v2(
+        crate::NISAR_LIVE_METADATA_PREFIX_BYTES,
+        Some(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1),
+    )
+    .unwrap();
+    assert_eq!(bhoonidhi_ranges.len(), 4);
+    assert_eq!(
+        bhoonidhi_ranges,
+        vec![
+            (0, 48 * 1024 * 1024),
+            (48 * 1024 * 1024, 96 * 1024 * 1024),
+            (96 * 1024 * 1024, 144 * 1024 * 1024),
+            (144 * 1024 * 1024, crate::NISAR_LIVE_METADATA_PREFIX_BYTES),
+        ]
+    );
+    let default_ranges = production_metadata_prefix_ranges_for_policy_v2(
+        crate::NISAR_LIVE_METADATA_PREFIX_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(default_ranges.len(), 12);
+}
+
+#[test]
+fn planning_wait_budget_separates_active_transfer_from_cumulative_wait_and_bounds_retries() {
+    use super::PlanningWaitBudget;
+
+    // Active download elapsed time outside wait tracking must NOT consume
+    // subsequent planning stages' per-range or cumulative wait budgets.
+    let mut budget = PlanningWaitBudget::new(Duration::from_millis(60), Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(75));
+    let before_discovery = budget.next_range_deadline();
+    let remaining_after_active =
+        before_discovery.saturating_duration_since(std::time::Instant::now());
+    assert!(
+        remaining_after_active >= Duration::from_millis(45),
+        "active transfer time starved next stage wait budget: {remaining_after_active:?}"
+    );
+
+    // Charging actual rate-limit wait reduces cumulative allowance until bounded exhaustion.
+    budget.charge_wait(Duration::from_millis(70));
+    let next_allowance = budget
+        .next_range_deadline()
+        .saturating_duration_since(std::time::Instant::now());
+    assert!(next_allowance <= Duration::from_millis(31));
+    budget.charge_wait(Duration::from_millis(35));
+    let exhausted_allowance = budget
+        .next_range_deadline()
+        .saturating_duration_since(std::time::Instant::now());
+    assert!(exhausted_allowance.is_zero());
+
+    // End-to-end: S-Band deferred metadata/geolocation range succeeds across a
+    // transient reset retry under `with_planning_retry_wait_budget_for_test` + cumulative wait budget.
+    let (case, intent, _, source_path, _pin) =
+        concrete_sband_fixture("ssar-discovery-fresh-budget");
+    let selected_path =
+        crate::nisar_science_root::NisarScienceRoot::Ssar.selected_science_path("A", "RH");
+    let physical_catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
+        &source_path,
+        &[selected_path],
+        crate::nisar_science_root::NisarScienceRoot::Ssar,
+    )
+    .unwrap();
+    let deferred_meta_range = physical_catalog
+        .geolocation_ranges
+        .last()
+        .copied()
+        .or_else(|| physical_catalog.metadata_ranges.last().copied())
+        .expect("SSAR fixture must include deferred metadata/geolocation extent");
+    let mut initial_blocked = physical_catalog.all_science_ranges.clone();
+    initial_blocked.push(deferred_meta_range);
+    let source = fs::read(&source_path).unwrap();
+    let source_size = source.len() as u64;
+    let initial_blocked =
+        super::canonical_material_ranges_v2(initial_blocked, source_size).unwrap();
+    let initial_prefix_ranges = complement_ranges(&initial_blocked, source_size).unwrap();
+    let _layout_guard = super::override_deferred_fixture_structural_ranges_for_test(
+        source_size,
+        initial_prefix_ranges,
+    );
+    let server = RouteRangeServer::start(
+        source,
+        ROUTE_ETAG,
+        RouteServerMode::MetadataDiscoveryResetOnce,
+    );
+    let workspace_root = case._root.0.join("ssar-discovery-fresh-budget-workspace");
+    let url = format!(
+        "{}{}",
+        server.url.trim_end_matches("source.h5"),
+        intent.source_asset_identity.file_name
+    );
+    let mut work = work(&case, &intent);
+    if let Some(access) = work.item.asset_access.as_mut() {
+        access.expected_size_bytes = Some(source_size);
+    }
+    let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(source_size))
+        .with_suggested_filename(Some(intent.source_asset_identity.file_name.clone()));
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let http = Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let workspace = Hdf5RangeWorkspaceV1::new(workspace_root).unwrap();
+    let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(http, asset, workspace)
+        .unwrap()
+        .with_planning_retry_backoff_for_test(Arc::new(|_, _| Duration::from_millis(20)))
+        .with_planning_retry_wait_budget_for_test(Duration::from_millis(50))
+        .with_planning_cumulative_wait_budget_for_test(Duration::from_millis(150));
+    let output = bootstrap
+        .bootstrap_with_progress(&work, &intent, &WorkerControl::default(), &mut |_| {})
+        .unwrap();
+    let stats = output.ledger.statistics().unwrap();
+    assert!(
+        stats.metadata_discovery().request_count() + stats.additional_geolocation().request_count()
+            >= 1
+    );
+    assert!(stats.charged_failure_requests() >= 1);
+    assert!(!server.finish().is_empty());
+}

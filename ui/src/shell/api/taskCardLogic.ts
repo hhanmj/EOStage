@@ -32,6 +32,8 @@ export function pauseReasonLine(reason?: TaskPauseReason | null): string | null 
 export function taskCardSizeLine(
   task: Pick<ApplicationTask, "status" | "done_bytes" | "total_bytes" | "source_total_bytes" | "bytes_reported"> & {
     task_id?: string | null;
+    task_type?: string | null;
+    dataset?: string | null;
     scene_ids?: readonly string[] | null;
     estimated_bytes?: number | null;
   },
@@ -48,14 +50,21 @@ export function taskCardSizeLine(
     return `${formatBytesFn(task.done_bytes)} / ${formatBytesFn(task.total_bytes!)}`;
   }
 
-  // 终态回退至冻结清单总量 (source_total_bytes)
+  // 终态回退至冻结清单总量 (source_total_bytes)；NISAR 在线裁剪在未进入科学规划前
+  // total_bytes 尚未知，不得将整景归档大小回退显示为「冻结总量」
+  const isNisarSubset =
+    (task.task_type || "").trim().toLowerCase() === "nisar_subset" ||
+    (task.dataset || "").trim().toLowerCase().includes("nisar_hdf5_subset");
   const isTerminal =
     task.status === "cancelled" ||
     task.status === "interrupted" ||
     task.status === "failed" ||
     task.status === "completed";
 
-  const hasSourceTotal = typeof task.source_total_bytes === "number" && task.source_total_bytes > 0;
+  const hasSourceTotal =
+    !isNisarSubset &&
+    typeof task.source_total_bytes === "number" &&
+    task.source_total_bytes > 0;
 
   if (isTerminal && hasSourceTotal) {
     return t("shared.taskCard.transferredWithFrozenTotal", {

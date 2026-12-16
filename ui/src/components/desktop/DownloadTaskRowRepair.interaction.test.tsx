@@ -243,4 +243,32 @@ test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic pha
   assert.ok(completedView.getByText(/348\.9 MB \/ 348\.9 MB/));
   assert.ok(completedView.getByText(/网络已接收 236\.5 MB/));
   assert.equal(completedView.queryByText(/672\.8 MB/), null);
+  completedView.unmount();
+
+  const failedPreScienceSubset: ApplicationTask = {
+    task_id: "nisar-sband-failed-preplan-ui",
+    revision: 4,
+    category: "scene_download",
+    task_type: "nisar_subset",
+    name: "Bhoonidhi S-Band 失败裁剪",
+    provider: "ISRO Bhoonidhi",
+    dataset: "NISAR_HDF5_SUBSET",
+    status: "failed",
+    done_bytes: 0,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+    network_bytes_received: 195_035_136,
+    bytes_per_second: 0,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 1,
+    output_dir: "fixture-output",
+  };
+  const failedView = render(
+    <DesktopDownloadDrawer open variant="history" tasks={[failedPreScienceSubset]} />,
+  );
+  assert.ok(failedView.getByText(/大小未知/));
+  assert.ok(failedView.getByText(/网络已接收 186\.0 MB/));
+  assert.equal(failedView.queryByText(/冻结总量/), null);
+  assert.equal(failedView.queryByText(/35\.4 GB/), null);
 });
