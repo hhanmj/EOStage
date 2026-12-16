@@ -41,6 +41,7 @@ mod local_scan;
 // B15: task-scoped, user-confirmed cleanup of renamed-aside conflict files.
 pub mod conflict_cleanup;
 mod long_path;
+mod nisar_diagnostic_text;
 mod nisar_hdf5_dimension_scales;
 mod nisar_hdf5_validation;
 #[cfg(feature = "nisar-subset-live-acceptance")]
@@ -306,6 +307,8 @@ pub use nisar_plan_authority::{
     NisarLivePlanSemanticAuthorityV1, NisarSemanticPlanAuthorityError,
     NisarSemanticPlanCanonicalSnapshotV1, NISAR_LIVE_PLAN_SEMANTIC_AUTHORITY_CONTRACT_V1,
 };
+#[cfg(feature = "nisar-subset-production")]
+pub(crate) use nisar_planning_v2::take_last_nisar_v2_planning_diagnostic;
 #[cfg(feature = "nisar-subset-production")]
 pub use nisar_planning_v2::{
     plan_and_freeze_nisar_subset_v2, plan_and_freeze_nisar_subset_v2_with_progress,

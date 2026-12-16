@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { setCurrentLocale } from "../../i18n/index.ts";
 import {
   isInternalDatasetId,
+  nisarSubsetPlanSummary,
   normalizeTaskDisplayName,
   shouldHideRedundantDatasetToken,
   taskDataTypeKey,
@@ -197,6 +198,69 @@ test("GEM Active Faults taskDataTypeLabel localizes cleanly across zh-CN, en, an
   } finally {
     setCurrentLocale("zh-CN");
   }
+});
+
+test("asf.catalog NISAR full-scene tasks never misclassify as Sentinel-1 while real Sentinel-1 stays Sentinel-1", () => {
+  const nisarFullKey = taskDataTypeKey({
+    category: "scene_download",
+    dataset: "NISAR",
+    source_provider_id: "asf.catalog",
+    task_type: "nisar_complete",
+    name: "NISAR L-Band SAR · 整景下载 (2个产品)",
+  });
+  assert.ok(nisarFullKey.startsWith("NISAR"), `expected NISAR badge, got: ${nisarFullKey}`);
+  assert.ok(!nisarFullKey.includes("Sentinel-1"));
+
+  const nisarLegacyKey = taskDataTypeKey({
+    category: "scene_download",
+    dataset: "NISAR",
+    source_provider_id: "asf.catalog",
+    name: "Sentinel-1 (2个产品)",
+    task_type: null,
+  });
+  assert.equal(nisarLegacyKey, "NISAR");
+
+  const s1Key = taskDataTypeKey({
+    category: "scene_download",
+    dataset: "SENTINEL-1",
+    source_provider_id: "asf.catalog",
+    name: "Sentinel-1 (2个产品)",
+  });
+  assert.equal(s1Key, "Sentinel-1");
+});
+
+test("nisarSubsetPlanSummary decodes canonical_intent_json frequency/polarization and avoids dead detail copy", () => {
+  const canonicalIntentJson = JSON.stringify({
+    selected_frequency: "A",
+    selected_frequencies: ["A", "B"],
+    selected_polarizations: ["HH", "HV"],
+  });
+  const withCanonical = nisarSubsetPlanSummary({
+    task_type: "nisar_subset",
+    dataset: "sar.nisar.l.rslc.validated.v1",
+    items: [
+      {
+        metadata: {
+          nisar_subset_prepared_intent_v2_envelope: {
+            envelope_contract: "NisarSubsetPreparedIntentEnvelopeV2",
+            schema_version: 2,
+            canonical_intent_json: canonicalIntentJson,
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(
+    withCanonical,
+    "字节区间裁剪 (HTTP Range Subset) · 频段 A+B · 极化 HH+HV",
+  );
+
+  const withoutEnvelope = nisarSubsetPlanSummary({
+    task_type: "nisar_subset",
+    dataset: "sar.nisar.l.rslc.validated.v1",
+  });
+  assert.equal(withoutEnvelope, "字节区间裁剪 (HTTP Range Subset)");
+  assert.ok(!withoutEnvelope!.includes("见任务详情"));
 });
 
 test("NISAR S-Band complete download uses 整景下载 wording instead of 整档下载", () => {

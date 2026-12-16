@@ -264,8 +264,8 @@ test("W5-2b Agent Conversation Logic Specification", async (t) => {
     assert.strictEqual(model1.statusLabel, "传输中");
     assert.strictEqual(model1.percent, 46);
     assert.strictEqual(model1.remainingMinutesZh, "剩余约 6 分钟");
-    // W5-10 R4: 带保存目录的任务映射保留打开目录能力。
-    assert.deepStrictEqual(model1.actions, ["pause", "cancel", "open_folder"]);
+    // W5-10 R4: 带保存目录的任务映射保留详情与打开目录能力。
+    assert.deepStrictEqual(model1.actions, ["pause", "cancel", "details", "open_folder"]);
     assert.strictEqual(model1.sizeLine.includes("1.9 GB / 4.1 GB"), true);
 
     // 任务 2: 暂停中，无速率 -> remainingMinutesZh 为 null，操作包含 resume/cancel
@@ -274,7 +274,7 @@ test("W5-2b Agent Conversation Logic Specification", async (t) => {
     assert.strictEqual(model2.statusLabel, "已暂停");
     assert.strictEqual(model2.percent, 50);
     assert.strictEqual(model2.remainingMinutesZh, null);
-    assert.deepStrictEqual(model2.actions, ["resume", "cancel", "open_folder"]);
+    assert.deepStrictEqual(model2.actions, ["resume", "cancel", "details", "open_folder"]);
   });
 
   // ==========================================================================

@@ -823,6 +823,168 @@ test("Normative contract: every entry in dataSourceCatalogRegistry.json maps to 
   }
 });
 
+test("Bug 2 regression: ASF full-scene NISAR task renders NISAR title & badge, while Sentinel-1 keeps Sentinel-1", () => {
+  const { title: nisarTitle, subtitle: nisarProvider } = humanTaskLabel({
+    provider_id: "asf.catalog",
+    dataset_id: "NISAR",
+    selected_count: 2,
+    task_type: "nisar_complete",
+  });
+  assert.ok(nisarTitle.includes("NISAR"), `Expected NISAR title, got ${nisarTitle}`);
+  assert.ok(!nisarTitle.includes("Sentinel-1"));
+
+  const nisarFullTask = makeParentSarTask({
+    task_id: "nisar-full-2",
+    name: nisarTitle,
+    provider: nisarProvider,
+    source_provider_id: "asf.catalog",
+    dataset: "NISAR",
+    task_type: "nisar_complete",
+    status: "running",
+    items_count: 2,
+    completed_items_count: 0,
+    scene_ids: [
+      "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001.h5",
+      "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001.h5",
+    ],
+  });
+  const sentinel1Task = makeParentSarTask({
+    task_id: "s1-full-2",
+    name: "Sentinel-1 (2个产品)",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SENTINEL-1",
+    status: "running",
+    items_count: 2,
+    completed_items_count: 0,
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer open variant="page" tasks={[nisarFullTask, sentinel1Task]} />
+    </I18nProvider>,
+  );
+
+  const cardHeaders = Array.from(
+    view.container.querySelectorAll('[data-testid="task-domain-badge"]'),
+  ).map((badge) => badge.parentElement?.textContent || "");
+  assert.equal(cardHeaders.length, 2);
+  const nisarCardText = cardHeaders[0];
+  assert.ok(nisarCardText.includes("NISAR"), nisarCardText);
+  assert.ok(!nisarCardText.includes("Sentinel-1"), nisarCardText);
+
+  const sentinelCardText = cardHeaders[1];
+  assert.ok(sentinelCardText.includes("Sentinel-1"), sentinelCardText);
+});
+
+test("Bug 3 regression: active/running NISAR subset task exposes clickable i detail button and displays freq/pol summary without dead detail copy", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const canonicalIntentJson = JSON.stringify({
+    selected_frequency: "A",
+    selected_frequencies: ["A", "B"],
+    selected_polarizations: ["HH", "HV"],
+  });
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: {
+          task_id: request.task_id,
+          revision: 1,
+          page_index: 0,
+          page_size: request.page_size,
+          total_count: 2,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "active",
+              bytes_completed: 1_024_000,
+              total_bytes: null,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "nisar-item-1",
+                provider_id: "asf.nasa.earthdata",
+                display_name: "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001",
+                acquisition_datetime: "2026-12-13T21:11:39Z",
+                footprint_geojson: null,
+                metadata: {
+                  nisar_subset_prepared_intent_v2_envelope: {
+                    envelope_contract: "NisarSubsetPreparedIntentEnvelopeV2",
+                    schema_version: 2,
+                    canonical_intent_json: canonicalIntentJson,
+                  },
+                },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    },
+  });
+
+  const runningSubsetTask = makeParentSarTask({
+    task_id: "nisar-subset-running-1",
+    revision: 1,
+    name: "NISAR L-Band RSLC · 字节区间裁剪 (2个产品)",
+    provider: "ASF",
+    source_provider_id: "asf.nasa.earthdata",
+    dataset: "sar.nisar.l.rslc.validated.v1",
+    task_type: "nisar_subset",
+    status: "running",
+    items_count: 2,
+    completed_items_count: 0,
+  });
+
+  let openedDetailTaskId: string | null = null;
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={runningSubsetTask}
+        compact={false}
+        onPause={() => {}}
+        onCancel={() => {}}
+        onOpenFolder={() => {}}
+        onViewDetails={() => {
+          openedDetailTaskId = runningSubsetTask.task_id;
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const planEl = view.getByTestId("nisar-subset-plan-summary");
+    assert.ok(
+      planEl.textContent?.includes("频段 A+B") && planEl.textContent?.includes("极化 HH+HV"),
+      `Expected inline frequency/polarization summary, got: ${planEl.textContent}`,
+    );
+  });
+  assert.ok(
+    !view.container.textContent?.includes("频段/极化见任务详情"),
+    "Must never render dead detail pointer copy",
+  );
+
+  const detailsBtn = view.getByRole("button", { name: /详情|Details/i });
+  assert.ok(detailsBtn !== null, "Active/running task row must expose clickable i detail button");
+  fireEvent.click(detailsBtn);
+  assert.equal(openedDetailTaskId, "nisar-subset-running-1");
+});
+
 test("Pinning is active-queue priority only: legacy/completed tasks never render pin badge/button or pin-sort in history", async () => {
   window.localStorage.setItem("eostage.downloadPriorityTaskIds.v1", JSON.stringify(["done-old", "queue-1"]));
   registerTestDesktopShellBridge({

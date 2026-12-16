@@ -4958,6 +4958,12 @@ fn nisar_v2_planning_failure_after(
         crate::NisarSubsetPlanningErrorV2::ExecutionStopped => unreachable!(),
     };
     let mut reason = error.to_string();
+    if let Some(diagnostic) = crate::take_last_nisar_v2_planning_diagnostic() {
+        // The planning diagnostic is built from allowlisted fields; filter and
+        // truncate again so no URL, path or token can reach persistence.
+        let sanitized = crate::nisar_diagnostic_text::sanitize_persisted_diagnostic(&diagnostic);
+        reason.push_str(&format!(" ({sanitized})"));
+    }
     if let Some((observation, diagnostic)) = observation
         .and_then(|observation| {
             observation

@@ -275,6 +275,11 @@ export function DownloadTaskRow({
     items: TaskSceneItem[];
     hiddenCount: number;
   } | null>(null);
+  const [subsetEnvelopeState, setSubsetEnvelopeState] = useState<{
+    taskId: string;
+    revision: number;
+    envelope: unknown;
+  } | null>(null);
   const latestTaskRef = useRef(task);
   latestTaskRef.current = task;
   const orbitTasks = independentOrbit ? [task] : companions;
@@ -291,6 +296,17 @@ export function DownloadTaskRow({
     scenePage?.taskId === task.task_id &&
     scenePage.revision === task.revision &&
     scenePage.items.length > 0;
+  const hasLoadedSubsetEnvelope =
+    subsetEnvelopeState?.taskId === task.task_id &&
+    subsetEnvelopeState.revision === task.revision;
+  const inlineSubsetEnvelope = (
+    task as { items?: Array<{ metadata?: Record<string, unknown> | null }> | null }
+  ).items?.[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+  const isNisarSubsetTask =
+    (task.task_type || "").trim().toLowerCase() === "nisar_subset" ||
+    (task.dataset || "").trim().toLowerCase().includes("nisar_hdf5_subset");
+  const needSubsetSummaryAutoLoad =
+    isNisarSubsetTask && !inlineSubsetEnvelope && !hasLoadedSubsetEnvelope;
   const [settledSingleSceneTaskKey, setSettledSingleSceneTaskKey] = useState<string | null>(null);
   const singleSceneTaskKey = `${task.task_id}:${task.revision}`;
   const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
@@ -312,7 +328,7 @@ export function DownloadTaskRow({
 
   useEffect(() => {
     if (
-      (!expanded && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad) ||
+      (!expanded && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad && !needSubsetSummaryAutoLoad) ||
       (task.category !== "scene_download" && task.category !== "dem_convert")
     ) {
       return;
@@ -320,6 +336,7 @@ export function DownloadTaskRow({
     let cancelled = false;
     const taskId = task.task_id;
     const revision = task.revision;
+    const fetchFullPage = expanded || needSingleSceneAutoLoad || needDemDeliverablesAutoLoad;
 
     const loadScenePage = async () => {
       try {
@@ -327,7 +344,7 @@ export function DownloadTaskRow({
           task_id: taskId,
           expected_revision: revision,
           page_index: 0,
-          page_size: MAX_UI_TASK_PAGE_SIZE,
+          page_size: fetchFullPage ? MAX_UI_TASK_PAGE_SIZE : 1,
         });
         const current = latestTaskRef.current;
         if (
@@ -337,16 +354,25 @@ export function DownloadTaskRow({
           current.task_id !== taskId ||
           (expanded && (result.page.revision !== revision || current.revision !== revision))
         ) return;
-        const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
-          const rawItemId = result.page.items[index]?.item?.item_id;
-          return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
-        });
-        setScenePage({
+        const firstEnvelope =
+          result.page.items[0]?.item?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+        setSubsetEnvelopeState({
           taskId,
           revision,
-          items: mappedItems,
-          hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+          envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
         });
+        if (fetchFullPage) {
+          const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
+            const rawItemId = result.page.items[index]?.item?.item_id;
+            return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
+          });
+          setScenePage({
+            taskId,
+            revision,
+            items: mappedItems,
+            hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+          });
+        }
       } catch {
         // 展开前的场景清单继续作为静默回退。
       } finally {
@@ -360,7 +386,7 @@ export function DownloadTaskRow({
     return () => {
       cancelled = true;
     };
-  }, [expanded, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
+  }, [expanded, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needSubsetSummaryAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
 
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage
@@ -513,7 +539,11 @@ export function DownloadTaskRow({
   const domainLabel = t(domainEntry.labelKey);
   const isDem = task.category === "dem_convert";
   const badgeMeta = taskProductBadgeMeta(task);
-  const subsetPlanSummary = nisarSubsetPlanSummary(task);
+  const currentSubsetEnvelope =
+    subsetEnvelopeState?.taskId === task.task_id && subsetEnvelopeState.revision === task.revision
+      ? subsetEnvelopeState.envelope
+      : null;
+  const subsetPlanSummary = nisarSubsetPlanSummary(task, currentSubsetEnvelope);
   const dataType =
     badgeMeta.label === "精密轨道 POEORB" && Boolean(task.source_task_id)
       ? t("downloads.row.companionOrbitBadge")
