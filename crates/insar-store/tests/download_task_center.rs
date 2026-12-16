@@ -451,3 +451,52 @@ fn load_task_source_batch_page_accepts_earth_search_sentinel2_band_batch() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].item.item_id, "S2A_ES_SCENE_1");
 }
+
+#[test]
+fn task_pins_auto_clear_on_completion_and_reject_or_filter_terminal_tasks() {
+    let temp = TempDir::new();
+    let mut store = TaskStore::open(&temp.db).unwrap();
+    seed_two_item_task(&mut store, &temp, "task-complete", "2026-01-01T00:00:00Z");
+
+    let pins = store
+        .set_task_pinned("task-complete", true, "2026-01-01T00:01:00Z")
+        .unwrap();
+    assert_eq!(pins, vec!["task-complete"]);
+
+    // Cancelling all items transitions the task to Cancelled (terminal) and clears its pin automatically.
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "task-complete".to_owned(),
+            expected_revision: 0,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::CancelItems,
+                item_ids: vec!["S1-A".to_owned(), "S1-B".to_owned()],
+            },
+            event_id: "cancel-all".to_owned(),
+            occurred_at: "2026-01-01T00:02:00Z".to_owned(),
+        })
+        .unwrap();
+    assert!(
+        store.list_pinned_task_ids().unwrap().is_empty(),
+        "terminal task must auto-clear from task_pins immediately"
+    );
+
+    // Simulate a legacy database that still has a stale pin row for a completed/terminal task.
+    let conn = rusqlite::Connection::open(&temp.db).unwrap();
+    conn.execute(
+        "INSERT INTO task_pins(task_id, pinned_at) VALUES ('task-complete', '2026-01-01T00:03:00Z')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        store.list_pinned_task_ids().unwrap().is_empty(),
+        "list_pinned_task_ids must ignore legacy pin rows on non-queue tasks"
+    );
+    let err = store
+        .set_task_pinned("task-complete", true, "2026-01-01T00:04:00Z")
+        .expect_err("pinning a terminal task must fail closed");
+    assert!(
+        matches!(err, insar_store::StoreError::InvalidSnapshot { ref reason } if reason.contains("queued, running, or paused")),
+        "unexpected error: {err:?}"
+    );
+}

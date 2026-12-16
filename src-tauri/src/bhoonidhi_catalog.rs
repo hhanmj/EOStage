@@ -1091,7 +1091,8 @@ fn map_bhoonidhi_feature_item(
 
     Some(json!({
         "id": id,
-        "title": scene_identifier,
+        "title": id,
+        "scene_identifier": scene_identifier,
         "short_name": col,
         "collection": col,
         "dataset_alias": col,

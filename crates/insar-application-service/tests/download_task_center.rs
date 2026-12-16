@@ -196,6 +196,7 @@ struct SelectiveWorker {
     complete_urls: Mutex<Vec<String>>,
     attempts: Mutex<Vec<SnapshotItem>>,
     block_item: Mutex<Option<String>>,
+    block_task_id: Mutex<Option<String>>,
 }
 
 impl DownloadWorker for SelectiveWorker {
@@ -207,7 +208,9 @@ impl DownloadWorker for SelectiveWorker {
     ) -> DownloadItemResult {
         self.attempts.lock().unwrap().push(work.item.clone());
         let item_id = work.item.item_id.clone();
-        while self.block_item.lock().unwrap().as_deref() == Some(item_id.as_str()) {
+        while self.block_item.lock().unwrap().as_deref() == Some(item_id.as_str())
+            || self.block_task_id.lock().unwrap().as_deref() == Some(work.task.task_id.as_str())
+        {
             if control.is_cancelled() || control.is_paused() {
                 return DownloadItemResult {
                     task_id: work.task.task_id,
@@ -765,12 +768,26 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
             .unwrap();
     }
 
+    // Deterministically gate active-task completion until pin persistence is verified.
+    *worker.block_task_id.lock().unwrap() = Some("active-task".to_owned());
+
     let active_err = service
         .task_delete_history("active-task".to_owned())
         .expect_err("active task cannot be deleted");
     assert_eq!(active_err.code, "TASK_DELETE_HISTORY_ACTIVE");
 
-    // Create a completed task producing a file on disk inside ws.out_dir().
+    // Pin active task before releasing worker completion.
+    let initial_pins = service
+        .set_task_pinned("active-task".to_owned(), true)
+        .unwrap();
+    assert_eq!(initial_pins, vec!["active-task".to_owned()]);
+    assert_eq!(
+        service.list_pinned_tasks().unwrap(),
+        vec!["active-task".to_owned()]
+    );
+
+    // Release active-task and create a completed task producing a file on disk inside ws.out_dir().
+    *worker.block_task_id.lock().unwrap() = None;
     service
         .create_download_task_legacy(&StoreCreateTaskRequest {
             task_id: "done-task".to_owned(),
@@ -788,20 +805,31 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
 
     wait_until(|| {
         let store = TaskStore::open(ws.db_path()).unwrap();
-        store
+        let active_done = store
+            .load_task_record("active-task")
+            .unwrap()
+            .is_some_and(|r| r.runtime.status == TaskLifecycleStatus::Completed);
+        let done_done = store
             .load_task_record("done-task")
             .unwrap()
-            .is_some_and(|r| r.runtime.status == TaskLifecycleStatus::Completed)
+            .is_some_and(|r| r.runtime.status == TaskLifecycleStatus::Completed);
+        active_done && done_done
     });
 
-    // Pin order & unpin persistence.
-    let pins = service
+    // Pinning is strictly queue priority: auto-cleared when active-task completed, and rejected on done-task.
+    assert!(
+        service.list_pinned_tasks().unwrap().is_empty(),
+        "completed task must auto-clear from pinned queue priorities"
+    );
+    let done_err = service
         .set_task_pinned("done-task".to_owned(), true)
-        .unwrap();
-    assert_eq!(pins, vec!["done-task".to_owned()]);
-    assert_eq!(
-        service.list_pinned_tasks().unwrap(),
-        vec!["done-task".to_owned()]
+        .expect_err("completed task cannot be pinned");
+    assert!(
+        done_err.message_zh.contains("queued, running, or paused")
+            || done_err.code.contains("INVALID")
+            || done_err.code.contains("STORE")
+            || done_err.code.contains("PIN"),
+        "unexpected error: {done_err:?}"
     );
 
     // Duplicate detection finds completed Store destination even when target_dir is another folder,

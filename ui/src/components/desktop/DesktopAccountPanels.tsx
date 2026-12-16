@@ -135,6 +135,11 @@ export function CredentialInputField({
           </label>
           {labelAccessory}
         </div>
+        {revealError && (
+          <span role="alert" title={revealError} className="min-w-0 truncate text-right text-xs text-sp-danger-text">
+            {revealError}
+          </span>
+        )}
       </div>
       <div className="relative">
         <input
@@ -174,7 +179,6 @@ export function CredentialInputField({
           </button>
         )}
       </div>
-      {revealError && <p className="mt-1 text-xs text-sp-danger-text">{revealError}</p>}
     </div>
   );
 }
@@ -188,6 +192,10 @@ function PanelActions({
   clearDisabled,
   onVerify,
   onClear,
+  saving = false,
+  saved = false,
+  saveError = null,
+  verification = null,
 }: {
   provider: string;
   verifyLabel: string;
@@ -197,33 +205,42 @@ function PanelActions({
   clearDisabled: boolean;
   onVerify: () => void;
   onClear: () => void;
+  saving?: boolean;
+  saved?: boolean;
+  saveError?: string | null;
+  verification?: Verification;
 }) {
   const { t } = useI18n();
   const showVerifySpinner = useDelayedFlag(verifying);
   const showClearSpinner = useDelayedFlag(clearing);
   return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        onClick={onVerify}
-        aria-busy={verifying}
-        disabled={verifyDisabled}
-        className="cred-action-btn inline-flex h-8 min-w-[84px] items-center justify-center gap-2 px-3 text-[13px]"
-      >
-        {showVerifySpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <LogIn className="h-3.5 w-3.5 shrink-0" />}
-        <span>{verifyLabel}</span>
-      </button>
-      <button
-        type="button"
-        aria-label={t("accounts.fields.clearProvider", { provider })}
-        aria-busy={clearing}
-        onClick={onClear}
-        disabled={clearDisabled}
-        className="inline-flex h-8 min-w-[76px] items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface"
-      >
-        {showClearSpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Trash2 className="h-3.5 w-3.5 shrink-0" />}
-        <span>{t("accounts.clear")}</span>
-      </button>
+    <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          onClick={onVerify}
+          aria-busy={verifying}
+          disabled={verifyDisabled}
+          className="cred-action-btn inline-flex h-8 min-w-[84px] shrink-0 items-center justify-center gap-2 whitespace-nowrap px-3 text-[13px]"
+        >
+          {showVerifySpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <LogIn className="h-3.5 w-3.5 shrink-0" />}
+          <span>{verifyLabel}</span>
+        </button>
+        <button
+          type="button"
+          aria-label={t("accounts.fields.clearProvider", { provider })}
+          aria-busy={clearing}
+          onClick={onClear}
+          disabled={clearDisabled}
+          className="inline-flex h-8 min-w-[76px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface"
+        >
+          {showClearSpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Trash2 className="h-3.5 w-3.5 shrink-0" />}
+          <span>{t("accounts.clear")}</span>
+        </button>
+      </div>
+      <div data-testid="panel-inline-feedback" className="flex min-w-0 flex-1 items-center">
+        <PanelFeedback saving={saving} saved={saved} saveError={saveError} verification={verification} />
+      </div>
     </div>
   );
 }
@@ -240,22 +257,32 @@ function PanelFeedback({
   verification: Verification;
 }) {
   const { t } = useI18n();
-  return (
-    <>
-      {saving && <p role="status" className="text-xs text-sp-text-muted">{t("accounts.saving")}</p>}
-      {saved && !verification && <p role="status" className="text-xs text-sp-text-muted">{t("accounts.saved")}</p>}
-      {saveError && <p role="alert" className="break-words text-xs text-sp-danger-text">{saveError}</p>}
-      {verification && (
-        <p
-          role={verification.ok ? "status" : "alert"}
-          className={`inline-flex items-start gap-1.5 break-words text-xs ${verification.ok ? "text-sp-success-text" : "text-sp-danger-text"}`}
-        >
-          {verification.ok && <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
-          {verification.message}
-        </p>
-      )}
-    </>
-  );
+  if (saveError) {
+    return (
+      <p role="alert" title={saveError} className="min-w-0 truncate text-xs text-sp-danger-text">
+        {saveError}
+      </p>
+    );
+  }
+  if (verification) {
+    return (
+      <p
+        role={verification.ok ? "status" : "alert"}
+        title={verification.message}
+        className={`inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs ${verification.ok ? "text-sp-success-text" : "text-sp-danger-text"}`}
+      >
+        {verification.ok && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+        <span className="min-w-0 truncate">{verification.message}</span>
+      </p>
+    );
+  }
+  if (saving) {
+    return <p role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("accounts.saving")}</p>;
+  }
+  if (saved) {
+    return <p role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("accounts.saved")}</p>;
+  }
+  return null;
 }
 
 export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
@@ -343,8 +370,8 @@ export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
       <CredentialInputField provider="CDSE" label={t("accounts.otp")} value={totp} onChange={(value) => { setTotp(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret autoComplete="one-time-code" />
       <PanelActions provider="CDSE" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
@@ -430,8 +457,8 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
       </div>
       <PanelActions provider="USGS" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
@@ -514,8 +541,8 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
       </div>
       <PanelActions provider="Bhoonidhi" verifyLabel={t("accounts.verify")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
@@ -623,7 +650,10 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
   return (
     <div className="space-y-3" data-provider-session-panel="earthdata">
       {status?.earthdata === "netrc" && (
-        <p className={`text-xs ${netrcValidity === "valid" ? "text-sp-success-text" : netrcValidity === "invalid" ? "text-sp-danger-text" : "text-sp-text-secondary"}`}>
+        <p
+          title={`${t("accounts.earthdata.netrcDetected")}${netrcValidity ? ` · ${t(netrcValidity === "valid" ? "accounts.status.valid" : "accounts.status.invalid")}` : ""}`}
+          className={`truncate text-xs ${netrcValidity === "valid" ? "text-sp-success-text" : netrcValidity === "invalid" ? "text-sp-danger-text" : "text-sp-text-secondary"}`}
+        >
           {t("accounts.earthdata.netrcDetected")}{netrcValidity ? ` · ${t(netrcValidity === "valid" ? "accounts.status.valid" : "accounts.status.invalid")}` : ""}
         </p>
       )}
@@ -651,8 +681,8 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
       )}
       <PanelActions provider="Earthdata" verifyLabel={t("accounts.verify")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
-        clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
+        clearDisabled={locked || autoSave.state.status === "saving" || !configured}
+        saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }

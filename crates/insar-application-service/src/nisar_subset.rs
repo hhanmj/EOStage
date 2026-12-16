@@ -2310,7 +2310,15 @@ impl ApplicationService {
         }
         validate_source_projection_v2(&source_item)?;
         validate_v2_frequency_presence(&source_item, &selected_frequency)?;
+        let requested_frequencies =
+            parse_v2_frequency_set(selected_frequency.clone(), &request.selected_frequencies)?;
         let intent = if source_item.provider_id == BHOONIDHI_PROVIDER_ID {
+            if requested_frequencies
+                .iter()
+                .any(|freq| *freq != NisarSubsetFrequency::A)
+            {
+                return Err(ApplicationServiceError::NisarSubsetV2UnsupportedFrequency);
+            }
             prepare_bhoonidhi_ssar_subset_intent_v2(
                 &source_item,
                 request.subset_draft_geometry.clone(),
@@ -2318,14 +2326,12 @@ impl ApplicationService {
                 request.selected_polarizations.clone(),
             )?
         } else {
-            let selected_frequencies =
-                parse_v2_frequency_set(selected_frequency.clone(), &request.selected_frequencies)?;
             prepare_nisar_subset_intent_v2(
                 &source_item,
                 AsfNisarSubsetPreparedIntentDraftV2 {
                     requested_geometry: request.subset_draft_geometry.clone(),
                     selected_frequency,
-                    selected_frequencies,
+                    selected_frequencies: requested_frequencies,
                     selected_polarizations: request.selected_polarizations.clone(),
                 },
             )

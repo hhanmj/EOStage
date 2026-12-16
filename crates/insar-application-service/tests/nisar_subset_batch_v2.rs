@@ -2446,3 +2446,60 @@ fn startup_recovery_marks_stale_pending_external_rows_failed() {
         }
     }
 }
+
+#[test]
+fn bhoonidhi_sband_batch_accepts_explicit_frequency_a_and_rejects_frequency_b() {
+    let database = TempStore::new("sband-freq-a-only");
+    let item_ids = freeze_sband_source(&database.0);
+    let service = sband_fixture_service(&database.0);
+    let requested_geometry = rectangle(75.0, 5.5, 76.0, 6.5);
+
+    let prepared = service
+        .prepare_nisar_subset_batch_v2(&NisarPrepareSubsetBatchV2Request {
+            source_batch_id: SBAND_BATCH_ID.to_owned(),
+            source_item_ids: vec![item_ids[0].clone()],
+            expected_workbench_revision: 0,
+            subset_draft_geometry: requested_geometry.clone(),
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned()],
+            selected_polarizations: vec!["RH".to_owned()],
+        })
+        .expect("ISRO Bhoonidhi S-band RSLC prepares cleanly when selected_frequencies is [\"A\"]");
+    assert_eq!(prepared.intents.len(), 1);
+    let intent = prepared.intents[0].intent.clone();
+
+    service
+        .confirm_nisar_subset_batch_task_v2(&NisarConfirmSubsetBatchTaskV2Request {
+            source_batch_id: SBAND_BATCH_ID.to_owned(),
+            expected_workbench_revision: prepared.workbench_revision,
+            items: vec![NisarConfirmSubsetBatchItemV2 {
+                source_item_id: item_ids[0].clone(),
+                prepared_intent: intent,
+            }],
+            task_id: "sband-explicit-a-task".to_owned(),
+            output_root: std::env::temp_dir().join("sband-explicit-a-output"),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-09-21T10:00:01Z".to_owned(),
+        })
+        .expect("ISRO Bhoonidhi S-band RSLC confirms after explicit frequencyA prepare");
+
+    let rejected = service
+        .prepare_nisar_subset_batch_v2(&NisarPrepareSubsetBatchV2Request {
+            source_batch_id: SBAND_BATCH_ID.to_owned(),
+            source_item_ids: vec![item_ids[0].clone()],
+            expected_workbench_revision: 0,
+            subset_draft_geometry: requested_geometry,
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned(), "B".to_owned()],
+            selected_polarizations: vec!["RH".to_owned()],
+        })
+        .expect_err("ISRO Bhoonidhi S-band must reject frequencyB in selected_frequencies");
+    assert!(
+        matches!(
+            rejected,
+            insar_application_service::ApplicationServiceError::NisarSubsetV2UnsupportedFrequency
+        ),
+        "expected NisarSubsetV2UnsupportedFrequency, got {rejected:?}"
+    );
+}

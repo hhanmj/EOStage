@@ -319,9 +319,9 @@ export function taskProductBadgeMeta(
   }
   if (taskType === "nisar_complete") {
     return {
-      label: `${baseLabel} · 整档下载`,
+      label: `${baseLabel} · 整景下载`,
       isSubset: false,
-      modeLabel: "整档下载 (Full Archive)",
+      modeLabel: "整景下载 (Full Archive)",
     };
   }
   return {
@@ -535,7 +535,7 @@ export function taskMatchesStatusFilter(
  * Sanitized subset plan summary for auditability in Download Center: reads the
  * Store-frozen prepared-intent envelope (frequencies + polarizations) off one
  * task item and renders a short, secret-free summary line distinguishing
- * 字节区间裁剪 (HTTP Range Subset) tasks from 整档下载 (Full Archive) ones.
+ * 字节区间裁剪 (HTTP Range Subset) tasks from 整景下载 (Full Archive) ones.
  * Returns null for non-subset tasks or when no item metadata is available.
  */
 export function nisarSubsetPlanSummary(

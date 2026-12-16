@@ -6,7 +6,7 @@ import type {
   StoreTaskPageItem,
 } from "../../lib/generated/v3-contracts.ts";
 import type { TaskLifecycleStatus } from "./types.ts";
-import { sceneItemLifecycleStatus, taskPageToSceneItems } from "./sceneProgress.ts";
+import { formatReadableSceneId, sceneItemLifecycleStatus, taskPageToSceneItems } from "./sceneProgress.ts";
 
 function pageItem(
   status: DownloadItemStatus,
@@ -150,4 +150,29 @@ test("orbit recheck stays on its own scene and preserves item identity and failu
   assert.equal(items[1].orbit_recheck, secondRecheck);
   assert.equal(items[1].failure?.reason_zh, "第二次检查失败");
   assert.notEqual(items[0].orbit_recheck, items[1].orbit_recheck);
+});
+
+test("Bhoonidhi S-Band numeric Scene_Identifier falls back to readable NISAR product name", () => {
+  const productId = "NISAR_S1_PR_RSLC_029_077_D_086_2500_CRNA_A_20260830T132132_20260830T132141_P00500_N_P_I_001";
+  const compositeItemId = `PROVIDER::bhoonidhi::COLLECTION::NISAR_SSAR_RSLC::ITEM::${productId}`;
+  assert.equal(
+    formatReadableSceneId("2026345132156_5_74", { provider_product_id: productId }, compositeItemId),
+    productId,
+  );
+  assert.equal(formatReadableSceneId(compositeItemId), productId);
+
+  const items = taskPageToSceneItems({
+    items: [
+      pageItem("queued", {
+        item: {
+          ...pageItem("queued").item,
+          item_id: compositeItemId,
+          provider_id: "bhoonidhi",
+          display_name: "2026345132156_5_74",
+          metadata: { provider_product_id: productId },
+        },
+      }),
+    ],
+  });
+  assert.equal(items[0].scene_id, productId);
 });

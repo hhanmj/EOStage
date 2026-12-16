@@ -902,21 +902,29 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
               <button
                 type="button"
                 aria-busy={otgBusy}
                 onClick={() => void clearOtg()}
                 disabled={otgBusy || otgAutoSave.state.status === "saving" || state === "credentials_missing"}
-                className="inline-flex h-8 min-w-[76px] items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface cursor-pointer"
+                className="inline-flex h-8 min-w-[76px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface cursor-pointer"
               >
                 {showOtgClearSpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Trash2 className="h-3.5 w-3.5 shrink-0" />}
                 {t("settings.accounts.clear")}
               </button>
-              {otgAutoSave.state.status === "saving" && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.savingProgress")}</span>}
-              {otgAutoSave.savedNoticeVisible && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>}
+              <div data-testid="opentopography-inline-feedback" className="flex min-w-0 flex-1 items-center">
+                {(otgError ?? otgAutoSave.state.error) ? (
+                  <p role="alert" title={otgError ?? otgAutoSave.state.error ?? undefined} className="min-w-0 truncate text-xs text-sp-danger-text">
+                    {otgError ?? otgAutoSave.state.error}
+                  </p>
+                ) : otgAutoSave.state.status === "saving" ? (
+                  <span role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("settings.accounts.savingProgress")}</span>
+                ) : otgAutoSave.savedNoticeVisible ? (
+                  <span role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>
+                ) : null}
+              </div>
             </div>
-            {(otgError ?? otgAutoSave.state.error) && <p role="alert" className="break-words text-xs text-sp-danger-text">{otgError ?? otgAutoSave.state.error}</p>}
           </div>
         )}
       </div>
@@ -1038,21 +1046,29 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         className="eo-settings-input w-full font-sans text-[13px] disabled:opacity-50"
                       />
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
                       <button
                         type="button"
                         aria-busy={gacosBusy}
                         onClick={() => void clearGacos()}
                         disabled={gacosBusy || gacosAutoSave.state.status === "saving" || gacosState === "credentials_missing"}
-                        className="inline-flex h-8 min-w-[76px] items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface cursor-pointer"
+                        className="inline-flex h-8 min-w-[76px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface cursor-pointer"
                       >
                         {showGacosClearSpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <Trash2 className="h-3.5 w-3.5 shrink-0" />}
                         {t("settings.accounts.clear")}
                       </button>
-                      {gacosAutoSave.state.status === "saving" && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.savingProgress")}</span>}
-                      {gacosAutoSave.savedNoticeVisible && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>}
+                      <div data-testid="gacos-inline-feedback" className="flex min-w-0 flex-1 items-center">
+                        {(gacosError ?? gacosAutoSave.state.error) ? (
+                          <p role="alert" title={gacosError ?? gacosAutoSave.state.error ?? undefined} className="min-w-0 truncate text-xs text-sp-danger-text">
+                            {gacosError ?? gacosAutoSave.state.error}
+                          </p>
+                        ) : gacosAutoSave.state.status === "saving" ? (
+                          <span role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("settings.accounts.savingProgress")}</span>
+                        ) : gacosAutoSave.savedNoticeVisible ? (
+                          <span role="status" className="min-w-0 truncate text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>
+                        ) : null}
+                      </div>
                     </div>
-                    {(gacosError ?? gacosAutoSave.state.error) && <p role="alert" className="break-words text-xs text-sp-danger-text">{gacosError ?? gacosAutoSave.state.error}</p>}
                   </div>
                 )}
               </div>
@@ -1387,7 +1403,8 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
                       data-testid="gee-account-save-btn"
@@ -1429,7 +1446,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                           setGeeAction(null);
                         }
                       }}
-                      className="cred-action-btn inline-flex h-8 min-w-[96px] items-center justify-center gap-1 px-3 text-[13px] cursor-pointer disabled:opacity-50"
+                      className="cred-action-btn inline-flex h-8 min-w-[96px] shrink-0 items-center justify-center gap-1 whitespace-nowrap px-3 text-[13px] cursor-pointer disabled:opacity-50"
                     >
                       {showGeeSaveSpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : null}
                       <span>{t("accounts.gee.saveCredentialsBtn")}</span>
@@ -1471,7 +1488,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                           setGeeAction(null);
                         }
                       }}
-                      className="eo-settings-btn-secondary inline-flex h-8 min-w-[92px] items-center justify-center gap-1 px-3 text-[13px] cursor-pointer disabled:opacity-50"
+                      className="eo-settings-btn-secondary inline-flex h-8 min-w-[92px] shrink-0 items-center justify-center gap-1 whitespace-nowrap px-3 text-[13px] cursor-pointer disabled:opacity-50"
                     >
                       {showGeeVerifySpinner ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : null}
                       <span>{t("accounts.gee.testConnectionBtn")}</span>
@@ -1503,7 +1520,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                           setGeeAction(null);
                         }
                       }}
-                      className="inline-flex h-8 min-w-[80px] items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface cursor-pointer"
+                      className="inline-flex h-8 min-w-[80px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-[13px] font-normal text-sp-danger-text transition-colors hover:bg-sp-danger-bg disabled:cursor-not-allowed disabled:opacity-40 disabled:text-sp-text-muted disabled:hover:bg-sp-surface cursor-pointer"
                     >
                       {showGeeClearSpinner ? (
                         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
@@ -1512,26 +1529,29 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                       )}
                       <span>{t("settings.accounts.clear")}</span>
                     </button>
-                  </div>
-
-                  {geeFeedback && (
-                    <div
-                      role={geeFeedback.ok ? "status" : "alert"}
-                      data-testid="gee-feedback-msg"
-                      className={`text-xs break-words p-2 rounded-sp-xs flex items-center gap-1 ${
-                        geeFeedback.ok
-                          ? "text-sp-success-text bg-sp-success-bg border border-sp-line"
-                          : "text-sp-danger-text bg-sp-danger-bg border border-sp-line"
-                      }`}
-                    >
-                      {geeFeedback.ok ? (
-                        <CheckCircle2 className="h-4 w-4 shrink-0 text-sp-success-text" />
-                      ) : (
-                        <AlertCircle className="h-4 w-4 shrink-0 text-sp-danger-text" />
-                      )}
-                      <span>{geeFeedback.message}</span>
                     </div>
-                  )}
+                    <div data-testid="gee-inline-feedback" className="flex min-w-0 flex-1 items-center">
+                      {geeFeedback && (
+                        <div
+                          role={geeFeedback.ok ? "status" : "alert"}
+                          data-testid="gee-feedback-msg"
+                          title={geeFeedback.message}
+                          className={`inline-flex min-w-0 max-w-full items-center gap-1 text-xs ${
+                            geeFeedback.ok
+                              ? "text-sp-success-text"
+                              : "text-sp-danger-text"
+                          }`}
+                        >
+                          {geeFeedback.ok ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-sp-success-text" />
+                          ) : (
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-sp-danger-text" />
+                          )}
+                          <span className="min-w-0 truncate">{geeFeedback.message}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -1598,86 +1618,91 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="relative min-w-0 flex-1">
-                      <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted" />
-                      <input
-                        id="network-tianditu-token"
-                        data-testid="network-tianditu-token-input"
-                        type={showTiandituToken ? "text" : "password"}
-                        disabled={savingTiandituToken}
-                        aria-label={t("settings.network.tiandituFieldLabel")}
-                        placeholder={t("settings.network.tiandituPlaceholder")}
-                        value={tiandituTokenDraft}
-                        onChange={(e) => {
-                          tiandituDraftDirtyRef.current = true;
-                          tiandituDraftRevisionRef.current += 1;
-                          setTiandituTokenDraft(e.target.value);
-                          if (tiandituTokenFeedback) setTiandituTokenFeedback(null);
-                        }}
-                        className="eo-settings-input w-full pl-8 pr-16 font-mono text-[13px] placeholder:font-sans"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowTiandituToken((prev) => !prev)}
-                        aria-label={
-                          showTiandituToken
-                            ? t("settings.network.tiandituHideBtn")
-                            : t("settings.network.tiandituShowBtn")
-                        }
-                        className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center gap-1 px-2 py-1 text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
-                      >
-                        {showTiandituToken ? (
-                          <EyeOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Eye className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </div>
-
+                  <div className="relative min-w-0">
+                    <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted" />
+                    <input
+                      id="network-tianditu-token"
+                      data-testid="network-tianditu-token-input"
+                      type={showTiandituToken ? "text" : "password"}
+                      disabled={savingTiandituToken}
+                      aria-label={t("settings.network.tiandituFieldLabel")}
+                      placeholder={t("settings.network.tiandituPlaceholder")}
+                      value={tiandituTokenDraft}
+                      onChange={(e) => {
+                        tiandituDraftDirtyRef.current = true;
+                        tiandituDraftRevisionRef.current += 1;
+                        setTiandituTokenDraft(e.target.value);
+                        if (tiandituTokenFeedback) setTiandituTokenFeedback(null);
+                      }}
+                      className="eo-settings-input w-full pl-8 pr-16 font-mono text-[13px] placeholder:font-sans"
+                    />
                     <button
                       type="button"
-                      data-testid="network-tianditu-save-btn"
-                      disabled={savingTiandituToken}
-                      onClick={() => void persistTiandituToken(tiandituTokenDraft, false)}
-                      className="eo-settings-btn-primary shrink-0 disabled:opacity-50"
+                      onClick={() => setShowTiandituToken((prev) => !prev)}
+                      aria-label={
+                        showTiandituToken
+                          ? t("settings.network.tiandituHideBtn")
+                          : t("settings.network.tiandituShowBtn")
+                      }
+                      className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center gap-1 px-2 py-1 text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
                     >
-                      {showTiandituSaveSpinner && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      <span>{t("settings.network.tiandituSaveBtn")}</span>
+                      {showTiandituToken ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
                     </button>
-
-                    {savedTiandituToken.length > 0 && (
-                      <button
-                        type="button"
-                        data-testid="network-tianditu-clear-btn"
-                        disabled={savingTiandituToken}
-                        onClick={() => void persistTiandituToken("", true)}
-                        className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>{t("settings.network.tiandituClearBtn")}</span>
-                      </button>
-                    )}
                   </div>
 
-                  {tiandituTokenFeedback && (
-                    <span
-                      role={tiandituTokenFeedback.kind === "error" ? "alert" : "status"}
-                      data-testid="network-tianditu-feedback"
-                      className={`flex items-center gap-1 text-xs ${
-                        tiandituTokenFeedback.kind === "error"
-                          ? "text-sp-danger-text"
-                          : "text-sp-success-text"
-                      }`}
-                    >
-                      {tiandituTokenFeedback.kind === "error" ? (
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                      ) : (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <div className="flex min-h-[2rem] min-w-0 items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="network-tianditu-save-btn"
+                        disabled={savingTiandituToken}
+                        onClick={() => void persistTiandituToken(tiandituTokenDraft, false)}
+                        className="eo-settings-btn-primary h-8 shrink-0 whitespace-nowrap disabled:opacity-50"
+                      >
+                        {showTiandituSaveSpinner && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        <span>{t("settings.network.tiandituSaveBtn")}</span>
+                      </button>
+
+                      {savedTiandituToken.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid="network-tianditu-clear-btn"
+                          disabled={savingTiandituToken}
+                          onClick={() => void persistTiandituToken("", true)}
+                          className="eo-settings-btn-secondary h-8 shrink-0 whitespace-nowrap disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{t("settings.network.tiandituClearBtn")}</span>
+                        </button>
                       )}
-                      <span>{tiandituTokenFeedback.message}</span>
-                    </span>
-                  )}
+                    </div>
+
+                    <div data-testid="tianditu-inline-feedback" className="flex min-w-0 flex-1 items-center">
+                      {tiandituTokenFeedback && (
+                        <span
+                          role={tiandituTokenFeedback.kind === "error" ? "alert" : "status"}
+                          data-testid="network-tianditu-feedback"
+                          title={tiandituTokenFeedback.message}
+                          className={`inline-flex min-w-0 max-w-full items-center gap-1 text-xs ${
+                            tiandituTokenFeedback.kind === "error"
+                              ? "text-sp-danger-text"
+                              : "text-sp-success-text"
+                          }`}
+                        >
+                          {tiandituTokenFeedback.kind === "error" ? (
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span className="min-w-0 truncate">{tiandituTokenFeedback.message}</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>

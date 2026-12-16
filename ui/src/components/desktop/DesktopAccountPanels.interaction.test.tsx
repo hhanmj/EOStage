@@ -206,3 +206,114 @@ test("Earthdata unknown/unavailable probes do not block catalog sources while in
   assert.equal(isAccountVerificationFailed("earthdata"), true);
   setAccountVerificationFailed("earthdata", false);
 });
+
+test("CDSE, USGS, Bhoonidhi, and Earthdata panels keep inline feedback on the action row without adding vertical rows", async () => {
+  const scenarios: Array<{
+    name: string;
+    panelTestId: string;
+    renderPanel: () => React.ReactElement;
+    triggerError: (fixture: ReturnType<typeof createAccountSettingsFixture>) => void;
+    verifyButtonName: RegExp;
+    errorText: string;
+  }> = [
+    {
+      name: "Bhoonidhi",
+      panelTestId: "bhoonidhi",
+      renderPanel: () => <DesktopBhoonidhiAccountPanel />,
+      triggerError: (fixture) => {
+        fixture.bridge.credentials!.checkBhoonidhiAuth = async () => ({
+          ok: false,
+          configured: true,
+          status: "invalid",
+          error: "ISRO Bhoonidhi Portal verification failed with a very long diagnostic message",
+        });
+      },
+      verifyButtonName: /验证|Verify/,
+      errorText: "ISRO Bhoonidhi Portal verification failed with a very long diagnostic message",
+    },
+    {
+      name: "CDSE",
+      panelTestId: "cdse",
+      renderPanel: () => <DesktopCdseAccountPanel />,
+      triggerError: (fixture) => {
+        fixture.bridge.credentials!.checkCdseAuth = async () => ({
+          ok: false,
+          configured: true,
+          status: "invalid",
+          error: "CDSE connection timed out while authenticating",
+        });
+      },
+      verifyButtonName: /登录|Login/,
+      errorText: "CDSE connection timed out while authenticating",
+    },
+    {
+      name: "USGS",
+      panelTestId: "usgs",
+      renderPanel: () => <DesktopUsgsAccountPanel />,
+      triggerError: (fixture) => {
+        fixture.bridge.credentials!.checkUsgsAuth = async () => ({
+          ok: false,
+          configured: true,
+          status: "invalid",
+          error: "USGS M2M token rejected",
+        });
+      },
+      verifyButtonName: /登录|Login/,
+      errorText: "USGS M2M token rejected",
+    },
+    {
+      name: "Earthdata",
+      panelTestId: "earthdata",
+      renderPanel: () => <DesktopEarthdataAccountPanel />,
+      triggerError: (fixture) => {
+        fixture.bridge.credentials!.checkEarthdataAuth = async () => ({
+          ok: false,
+          configured: true,
+          status: "invalid",
+          error: "Earthdata token unauthorized",
+        });
+      },
+      verifyButtonName: /验证|Verify/,
+      errorText: "Earthdata token unauthorized",
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const fixture = createAccountSettingsFixture();
+    scenario.triggerError(fixture);
+    registerTestDesktopShellBridge(fixture.bridge);
+
+    const view = render(scenario.renderPanel());
+    const root = view.container.querySelector(`[data-provider-session-panel="${scenario.panelTestId}"]`) as HTMLElement;
+    assert.ok(root !== null, `${scenario.name} panel root must exist`);
+    const initialChildCount = root.children.length;
+    const feedbackSlot = view.getByTestId("panel-inline-feedback");
+    const actionRow = feedbackSlot.parentElement as HTMLElement;
+    assert.ok(actionRow.className.includes("min-h-[2rem]"), `${scenario.name} action row keeps fixed min-h`);
+    assert.equal(feedbackSlot.textContent, "");
+
+    const verifyBtn = await waitFor(() => {
+      const btn = view.getByRole("button", { name: scenario.verifyButtonName }) as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+
+    fireEvent.click(verifyBtn);
+    const feedbackEl = await waitFor(() => {
+      const el = feedbackSlot.querySelector('[role="alert"], [role="status"]') as HTMLElement | null;
+      assert.ok(el !== null && (el.textContent ?? "").length > 0, `${scenario.name} feedback must render inline`);
+      return el!;
+    });
+    const renderedText = feedbackEl.textContent ?? "";
+    assert.equal(feedbackSlot.contains(feedbackEl), true, `${scenario.name} feedback must mount inside inline slot`);
+    assert.equal(root.children.length, initialChildCount, `${scenario.name} must not mount extra vertical rows on feedback`);
+    assert.ok(
+      feedbackEl.className.includes("truncate") || feedbackEl.querySelector(".truncate") !== null,
+      `${scenario.name} feedback must truncate cleanly`,
+    );
+    assert.equal(feedbackEl.getAttribute("title"), renderedText);
+
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
+});
