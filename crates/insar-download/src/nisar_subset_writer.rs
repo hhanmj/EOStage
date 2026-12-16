@@ -10684,12 +10684,32 @@ fn create_v2_candidate_bootstrap(
 fn persist_v2_candidate_bootstrap(
     bootstrap: &mut V2CandidateBootstrap,
 ) -> Result<(), NisarSubsetWriteError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let path = bootstrap
+        .named_path
+        .as_deref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
     let file = bootstrap
         .file
         .take()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
     set_windows_delete_pending(&file, false)?;
+    // Retain a non-deleteable pin (`FILE_SHARE_READ | FILE_SHARE_WRITE`, without
+    // `FILE_SHARE_DELETE`) while `file` is still open so there is no
+    // zero-handle gap where the path could be unlinked, renamed, or swapped
+    // before HDF5 opens and truncates it.
+    let pin = OpenOptions::new()
+        .read(true)
+        .share_mode(0x0000_0001 | 0x0000_0002)
+        .custom_flags(0x0020_0000)
+        .open(path)
+        .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+    if !candidate_file_identity(&pin)?.same_object(&bootstrap.identity) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
     drop(file);
+    bootstrap.file = Some(pin);
     Ok(())
 }
 
@@ -10703,17 +10723,25 @@ fn verify_v2_candidate_bootstrap_before_write(
         .named_path
         .as_deref()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-    let file = OpenOptions::new()
+    let pin = bootstrap
+        .file
+        .as_ref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    if !candidate_file_identity(pin)?.same_object(&bootstrap.identity) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
+    let writable = OpenOptions::new()
         .read(true)
         .write(true)
-        .share_mode(0)
+        .share_mode(0x0000_0001 | 0x0000_0002)
         .custom_flags(0x0020_0000)
         .open(path)
         .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-    if !candidate_file_identity(&file)?.same_object(&bootstrap.identity) {
+    if !candidate_file_identity(&writable)?.same_object(&bootstrap.identity) {
         return Err(NisarSubsetWriteError::RecoveryInvalid);
     }
-    file.set_len(0)
+    writable
+        .set_len(0)
         .map_err(|_| NisarSubsetWriteError::Persistence)
 }
 
@@ -10727,10 +10755,17 @@ fn sync_v2_candidate_bootstrap(
         .named_path
         .as_deref()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let pin = bootstrap
+        .file
+        .as_ref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    if !candidate_file_identity(pin)?.same_object(&bootstrap.identity) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .share_mode(0)
+        .share_mode(0x0000_0001 | 0x0000_0002)
         .custom_flags(0x0020_0000)
         .open(path)
         .map_err(|_| NisarSubsetWriteError::Persistence)?;
@@ -10750,10 +10785,18 @@ fn seal_v2_candidate_bootstrap(
         .named_path
         .take()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let pin = bootstrap
+        .file
+        .take()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    if !candidate_file_identity(&pin)?.same_object(&bootstrap.identity) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
     let sealed = V2CandidateFileGuard::open_named_immutable(&path)?;
     if !sealed.identity.same_object(&bootstrap.identity) {
         return Err(NisarSubsetWriteError::RecoveryInvalid);
     }
+    drop(pin);
     Ok(sealed)
 }
 
@@ -11326,10 +11369,26 @@ fn remove_candidate_if_live_descriptor_matches(
     if !same_live_object {
         return Ok(false);
     }
+    // Re-verify the retained open descriptor immediately prior to unlinking,
+    // then confirm the unlinked descriptor lost its directory link (`st_nlink == 0`).
+    let refreshed_identity = candidate_file_identity(live_file)?;
+    if !refreshed_identity.same_object(&fd_identity) {
+        return Ok(false);
+    }
     // SAFETY: same live directory fd and component; flag 0 unlinks the verified file.
     let removed = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) == 0 };
     if !removed {
         return Err(NisarSubsetWriteError::OutputUnsafe);
+    }
+    let mut after = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `live_file` is an open file descriptor and `after` is writable `stat` storage.
+    if unsafe { libc::fstat(live_file.as_raw_fd(), after.as_mut_ptr()) } != 0 {
+        return Err(NisarSubsetWriteError::OutputUnsafe);
+    }
+    // SAFETY: `fstat` succeeded, so `after` is initialized.
+    let after = unsafe { after.assume_init() };
+    if after.st_nlink != 0 {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
     }
     Ok(true)
 }

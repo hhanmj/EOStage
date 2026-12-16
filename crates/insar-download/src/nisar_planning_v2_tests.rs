@@ -13996,7 +13996,7 @@ fn bhoonidhi_rate_limit_window_with_budget_stops_boundedly_despite_concurrent_re
     });
 
     let started = std::time::Instant::now();
-    let cancelled =
+    let outcome =
         crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window_with_budget(
             &url,
             std::time::Duration::from_millis(60),
@@ -14006,9 +14006,132 @@ fn bhoonidhi_rate_limit_window_with_budget_stops_boundedly_despite_concurrent_re
     stop_renewing.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = renewer.join();
 
-    assert!(!cancelled);
+    assert_eq!(
+        outcome,
+        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::BudgetExhausted
+    );
     assert!(
         elapsed < std::time::Duration::from_millis(500),
         "rate-limit wait exceeded bounded caller budget: {elapsed:?}"
     );
+}
+
+#[test]
+fn planning_retry_budget_exhausted_fails_cleanly_and_bounds_inner_http_wait() {
+    let case = route_fixture("planning-budget-exhausted", NisarSubsetFrequency::A);
+    let url = reqwest::Url::parse(
+        "https://bhoonidhi-api.nrsc.gov.in/download?id=NISAR_TEST&collection=NISAR_SSAR_RSLC",
+    )
+    .unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "5".parse().unwrap());
+    crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(&url, 429, &headers);
+
+    let asset = ResolvedAsset::new(url.as_str(), ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(4096))
+        .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1);
+    let asset_for_inner = ResolvedAsset::new(url.as_str(), ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(4096))
+        .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1);
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let http = Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let workspace = Hdf5RangeWorkspaceV1::new(case._root.0.join("workspace")).unwrap();
+    let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(Arc::clone(&http), asset, workspace)
+        .unwrap()
+        .with_planning_retry_wait_budget_for_test(Duration::from_millis(40));
+
+    // When the remaining shared rate-limit window exceeds the operation wait
+    // budget, `wait_before_planning_retry_with_budget` must return `BudgetExhausted`
+    // immediately instead of treating exhaustion as `Proceed`.
+    let started = std::time::Instant::now();
+    let wait_outcome = bootstrap.wait_before_planning_retry_with_budget(
+        1,
+        Some(429),
+        started + Duration::from_millis(30),
+        &WorkerControl::default(),
+    );
+    assert_eq!(wait_outcome, PlanningRetryWaitOutcome::BudgetExhausted);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "expected fast BudgetExhausted refusal without sleeping full 5s reset window"
+    );
+
+    // Inner HTTP sends sharing the same deadline must return `RetryableExhausted`
+    // boundedly without launching a fresh independent 121s wait or hitting the network.
+    let inner_started = std::time::Instant::now();
+    let inner_outcome = http.send_resolved_exact_range_once_trusted_redirect_with_deadline(
+        &asset_for_inner,
+        0,
+        1,
+        "\"strong-etag\"",
+        &|| false,
+        inner_started + Duration::from_millis(40),
+    );
+    assert!(matches!(
+        inner_outcome,
+        crate::http_transfer::ExactRangeSendOutcome::RetryableExhausted {
+            request_count: 0,
+            ..
+        }
+    ));
+    assert!(
+        inner_started.elapsed() < Duration::from_millis(300),
+        "inner HTTP wait exceeded shared operation deadline: {:?}",
+        inner_started.elapsed()
+    );
+}
+
+#[test]
+fn ssar_metadata_planning_splits_pre_merged_oversized_inputs_to_max_span() {
+    let mib = 1024 * 1024_u64;
+    let base = 200 * mib;
+    // Simulate `canonical_planning_ranges` pre-merging contiguous HDF5 chunks
+    // into a single 20 MiB span followed by an adjacent 3 MiB span.
+    let required = vec![
+        (
+            (base, base + 20 * mib),
+            BootstrapCategory::MetadataDiscovery,
+        ),
+        (
+            (base + 20 * mib, base + 23 * mib),
+            BootstrapCategory::AdditionalGeolocation,
+        ),
+    ];
+
+    let coalesced =
+        coalesce_planning_required_ranges_v2(required, &[], &[], 512 * 1024, 8 * mib, 16 * mib);
+    assert_eq!(
+        coalesced,
+        vec![
+            ((base, base + 8 * mib), BootstrapCategory::MetadataDiscovery),
+            (
+                (base + 8 * mib, base + 16 * mib),
+                BootstrapCategory::MetadataDiscovery,
+            ),
+            (
+                (base + 16 * mib, base + 23 * mib),
+                BootstrapCategory::AdditionalGeolocation,
+            ),
+        ]
+    );
+    for ((start, end), _) in &coalesced {
+        assert!(
+            end - start <= 8 * mib,
+            "emitted span [{start}, {end}) exceeded 8 MiB span cap"
+        );
+    }
+    assert_eq!(coalesced.first().unwrap().0 .0, base);
+    assert_eq!(coalesced.last().unwrap().0 .1, base + 23 * mib);
+    for pair in coalesced.windows(2) {
+        assert_eq!(pair[0].0 .1, pair[1].0 .0, "expected contiguous coverage");
+    }
 }

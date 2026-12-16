@@ -2082,10 +2082,11 @@ impl HttpTransfer {
             true,
             None,
             false,
+            None,
         )
     }
 
-    #[cfg(feature = "nisar-subset-production")]
+    #[cfg(all(test, feature = "nisar-subset-production"))]
     pub(crate) fn send_resolved_exact_range_once_trusted_redirect(
         &self,
         asset: &ResolvedAsset,
@@ -2104,6 +2105,31 @@ impl HttpTransfer {
             true,
             None,
             true,
+            None,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn send_resolved_exact_range_once_trusted_redirect_with_deadline(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        if_range: &str,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        rate_limit_deadline: std::time::Instant,
+    ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_inner(
+            asset,
+            start,
+            end_exclusive,
+            Some(if_range),
+            cancelled,
+            1,
+            true,
+            None,
+            true,
+            Some(rate_limit_deadline),
         )
     }
 
@@ -2128,10 +2154,11 @@ impl HttpTransfer {
             true,
             Some(reserve_request),
             true,
+            None,
         )
     }
 
-    #[cfg(feature = "nisar-subset-production")]
+    #[cfg(all(test, feature = "nisar-subset-production"))]
     pub(crate) fn send_resolved_preflight_range_once_trusted_redirect(
         &self,
         asset: &ResolvedAsset,
@@ -2149,6 +2176,30 @@ impl HttpTransfer {
             true,
             None,
             true,
+            None,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn send_resolved_preflight_range_once_trusted_redirect_with_deadline(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        rate_limit_deadline: std::time::Instant,
+    ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_inner(
+            asset,
+            start,
+            end_exclusive,
+            None,
+            cancelled,
+            1,
+            true,
+            None,
+            true,
+            Some(rate_limit_deadline),
         )
     }
 
@@ -2170,6 +2221,7 @@ impl HttpTransfer {
             true,
             None,
             false,
+            None,
         )
     }
 
@@ -2193,6 +2245,7 @@ impl HttpTransfer {
             true,
             Some(&|| budget.reserve_request().is_ok()),
             false,
+            None,
         )
     }
 
@@ -2215,6 +2268,7 @@ impl HttpTransfer {
             true,
             Some(&|| budget.reserve_request().is_ok()),
             false,
+            None,
         )
     }
 
@@ -2231,6 +2285,7 @@ impl HttpTransfer {
         #[cfg(feature = "nisar-subset-production")] request_budget: Option<&dyn Fn() -> bool>,
         #[cfg(not(feature = "nisar-subset-production"))] _request_budget: Option<()>,
         capture_trusted_redirect_evidence: bool,
+        rate_limit_deadline: Option<std::time::Instant>,
     ) -> ExactRangeSendOutcome {
         if asset.method() != ResolvedMethod::Get
             || start >= end_exclusive
@@ -2252,7 +2307,28 @@ impl HttpTransfer {
                 if cancelled() {
                     return ExactRangeSendOutcome::Cancelled { request_count };
                 }
-                if crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window(
+                if let Some(deadline) = rate_limit_deadline {
+                    let remaining_budget = deadline.saturating_duration_since(Instant::now());
+                    match crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window_with_budget(
+                        &current,
+                        remaining_budget,
+                        cancelled,
+                    ) {
+                        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::Ready => {}
+                        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::Cancelled => {
+                            return ExactRangeSendOutcome::Cancelled { request_count };
+                        }
+                        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::BudgetExhausted => {
+                            return ExactRangeSendOutcome::RetryableExhausted {
+                                request_count,
+                                diagnostic: ExactRangeTransportDiagnostic {
+                                    cause: ExactRangeTransportCause::RequestTimeout,
+                                    http_status: Some(429),
+                                },
+                            };
+                        }
+                    }
+                } else if crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window(
                     &current, cancelled,
                 ) {
                     return ExactRangeSendOutcome::Cancelled { request_count };
