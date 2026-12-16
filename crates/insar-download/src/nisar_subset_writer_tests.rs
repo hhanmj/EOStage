@@ -6615,3 +6615,101 @@ fn v2_candidate_cleanup_surfaces_and_preserves_late_swap_st_nlink_error() {
     drop(bootstrap);
     fs::remove_file(&extra_link).unwrap();
 }
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn v2_candidate_cleanup_surfaces_late_swap_recovery_invalid_over_cancellation() {
+    let dir = TempDirectory::new("nisar-macos-cancel-late-swap");
+    let candidate_path = dir.0.join("candidate.part");
+    let extra_link = dir.0.join("late-swap-hardlink.part");
+
+    // Normal cancellation with clean cleanup keeps `Cancelled`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut clean_cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    clean_cleanup.bind_identity(bootstrap.identity());
+    clean_cleanup.bind_live_file(bootstrap.try_clone_file());
+    let clean_cancel = super::reconcile_v2_candidate_step_and_cleanup(
+        Err(super::NisarSubsetWriteError::Cancelled),
+        clean_cleanup,
+    )
+    .err();
+    assert_eq!(clean_cancel, Some(super::NisarSubsetWriteError::Cancelled));
+    assert!(!candidate_path.exists());
+    drop(bootstrap);
+
+    // Cancellation paired with late-swap detection (`st_nlink != 0` after `unlinkat`)
+    // must surface `RecoveryInvalid` rather than masking it as `Cancelled`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    let masked_check = super::reconcile_v2_candidate_step_and_cleanup(
+        Err(super::NisarSubsetWriteError::Cancelled),
+        cleanup,
+    )
+    .err();
+    assert_eq!(
+        masked_check,
+        Some(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert!(extra_link.exists());
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+}
+
+#[cfg(all(feature = "nisar-subset-production", windows))]
+#[test]
+fn windows_pre_anchor_abrupt_exit_auto_deletes_candidate_and_pin_rejects_swap() {
+    const CHILD_ENV: &str = "EOSTAGE_TEST_WINDOWS_ABRUPT_BOOTSTRAP_PATH";
+    if let Some(child_path) = std::env::var_os(CHILD_ENV) {
+        let bootstrap = super::V2CandidateBootstrap::create(Path::new(&child_path)).unwrap();
+        // Skip Drop to simulate abrupt process termination before anchor persistence.
+        std::mem::forget(bootstrap);
+        std::process::exit(0);
+    }
+
+    let dir = TempDirectory::new("nisar-windows-abrupt-pre-anchor");
+    let candidate_path = dir.0.join("candidate.part");
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("nisar_subset_writer::tests::windows_pre_anchor_abrupt_exit_auto_deletes_candidate_and_pin_rejects_swap")
+        .env(CHILD_ENV, &candidate_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        !candidate_path.exists(),
+        "Windows delete-pending handle must auto-delete unanchored candidate on abrupt exit"
+    );
+
+    // Full bootstrap -> persist -> verify -> seal lifecycle succeeds without sharing violations.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    bootstrap.verify_for_write().unwrap();
+    let sealed = bootstrap.seal().unwrap();
+    drop(sealed);
+    fs::remove_file(&candidate_path).unwrap();
+
+    // Swapping the candidate between clearing delete-pending and acquiring the pin
+    // must fail closed with `RecoveryInvalid` without truncating the swapped file.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    let foreign_bytes = b"foreign-windows-swap-bytes";
+    *super::V2_WINDOWS_AFTER_CLEAR_BEFORE_PIN_HOOK
+        .lock()
+        .unwrap() = Some(Box::new(move |path| {
+        fs::remove_file(path).unwrap();
+        fs::write(path, foreign_bytes).unwrap();
+    }));
+    assert_eq!(
+        bootstrap.persist_for_write(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+}

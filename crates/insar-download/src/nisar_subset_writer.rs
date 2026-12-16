@@ -147,6 +147,11 @@ type LiveUnlinkTestHook = Box<dyn FnOnce(&Path) + Send>;
 #[cfg(all(feature = "nisar-subset-production", target_os = "macos", test))]
 static V2_BEFORE_LIVE_UNLINK_HOOK: std::sync::Mutex<Option<LiveUnlinkTestHook>> =
     std::sync::Mutex::new(None);
+#[cfg(all(feature = "nisar-subset-production", windows, test))]
+type WindowsPinWindowTestHook = Box<dyn FnOnce(&Path) + Send>;
+#[cfg(all(feature = "nisar-subset-production", windows, test))]
+static V2_WINDOWS_AFTER_CLEAR_BEFORE_PIN_HOOK: std::sync::Mutex<Option<WindowsPinWindowTestHook>> =
+    std::sync::Mutex::new(None);
 
 /// Thread-local record of the last metadata-capture stage.
 ///
@@ -922,7 +927,7 @@ struct V2CandidateBootstrap {
     named_path: Option<PathBuf>,
     file: Option<fs::File>,
     identity: CandidateFileIdentity,
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     persisted: bool,
 }
 
@@ -974,15 +979,26 @@ impl V2CandidateBootstrap {
     }
 }
 
-#[cfg(all(feature = "nisar-subset-production", any(windows, target_os = "macos")))]
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
 impl Drop for V2CandidateBootstrap {
     fn drop(&mut self) {
-        if !self.persisted {
-            drop(self.file.take());
+        if !self.persisted && self.file.take().is_some() {
             if let Some(path) = &self.named_path {
                 let _ = remove_candidate_if_identity_matches(path, &self.identity);
             }
         }
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn reconcile_v2_candidate_step_and_cleanup(
+    step_result: Result<NisarSubsetWriteResultV2, NisarSubsetWriteError>,
+    cleanup: V2CandidateCleanup,
+) -> Result<NisarSubsetWriteResultV2, NisarSubsetWriteError> {
+    match (step_result, cleanup.finish()) {
+        (_, Err(cleanup_error @ NisarSubsetWriteError::RecoveryInvalid)) => Err(cleanup_error),
+        (Ok(result), _) => Ok(result),
+        (Err(primary), _) => Err(primary),
     }
 }
 
@@ -5079,21 +5095,7 @@ impl OfflineNisarSubsetWriter {
                 manifest_path: manifest_result_path,
             })
         })();
-        let cleanup_result = candidate_cleanup.finish();
-        match (step_result, cleanup_result) {
-            (Ok(result), Ok(())) => Ok(result),
-            (Ok(_), Err(error @ NisarSubsetWriteError::RecoveryInvalid)) => Err(error),
-            (Ok(result), Err(_)) => Ok(result),
-            (Err(primary), Err(cleanup_error @ NisarSubsetWriteError::RecoveryInvalid))
-                if !matches!(
-                    primary,
-                    NisarSubsetWriteError::Cancelled | NisarSubsetWriteError::RecoveryInvalid
-                ) =>
-            {
-                Err(cleanup_error)
-            }
-            (Err(primary), _) => Err(primary),
-        }
+        reconcile_v2_candidate_step_and_cleanup(step_result, candidate_cleanup)
     }
 
     #[cfg(test)]
@@ -10707,29 +10709,52 @@ fn sha256_reader(
 }
 
 #[cfg(all(feature = "nisar-subset-production", windows))]
+fn set_windows_delete_pending(file: &fs::File, delete: bool) -> Result<(), NisarSubsetWriteError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    let succeeded = unsafe {
+        // SAFETY: the exact retained handle and fixed-size disposition structure
+        // remain live for the complete synchronous request.
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    (succeeded != 0)
+        .then_some(())
+        .ok_or(NisarSubsetWriteError::OutputUnsafe)
+}
+
+#[cfg(all(feature = "nisar-subset-production", windows))]
 fn create_v2_candidate_bootstrap(
     path: &Path,
 ) -> Result<V2CandidateBootstrap, NisarSubsetWriteError> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    // Open with `GENERIC_READ | GENERIC_WRITE` and `FILE_SHARE_READ | FILE_SHARE_WRITE`
-    // (no `DELETE` access and no `FILE_SHARE_DELETE`) so Microsoft `CreateFileW`
-    // compatibility holds across pin downgrading and subsequent HDF5 writes
-    // while preventing external deletion, rename, or swap.
     let file = OpenOptions::new()
         .create_new(true)
         .read(true)
         .write(true)
-        .share_mode(0x0000_0001 | 0x0000_0002)
+        .access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000)
+        .share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004)
         .custom_flags(0x0020_0000)
         .open(path)
         .map_err(|_| NisarSubsetWriteError::OutputUnsafe)?;
     let identity = candidate_file_identity(&file)?;
+    // Keep delete-pending active while creating and persisting the Building
+    // anchor so abrupt process termination (`abort()` / crash) before the
+    // anchor is committed lets Windows kernel auto-delete the candidate.
+    set_windows_delete_pending(&file, true)?;
     Ok(V2CandidateBootstrap {
         named_path: Some(path.to_path_buf()),
         file: Some(file),
         identity,
-        persisted: false,
     })
 }
 
@@ -10739,9 +10764,6 @@ fn persist_v2_candidate_bootstrap(
 ) -> Result<(), NisarSubsetWriteError> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    if bootstrap.persisted {
-        return Err(NisarSubsetWriteError::RecoveryInvalid);
-    }
     let path = bootstrap
         .named_path
         .as_deref()
@@ -10750,12 +10772,20 @@ fn persist_v2_candidate_bootstrap(
         .file
         .take()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-    // Downgrade from the `CREATE_NEW` read/write handle to a read-only pin
-    // (`GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE`, without `FILE_SHARE_DELETE`)
-    // while `file` is still open. Because `file` has no `DELETE` access, `pin`
-    // succeeds without `ERROR_SHARING_VIOLATION`, HDF5 can open the candidate for
-    // read/write, and `seal_v2_candidate_bootstrap` can later open the immutable
-    // `FILE_SHARE_READ` guard before dropping `pin`.
+    // Once the Building anchor is persisted, clear delete-pending and drop the
+    // `DELETE`-access handle before acquiring a non-deleteable pin (`FILE_SHARE_READ
+    // | FILE_SHARE_WRITE`, without `FILE_SHARE_DELETE`), avoiding Windows
+    // `ERROR_SHARING_VIOLATION`.
+    set_windows_delete_pending(&file, false)?;
+    drop(file);
+    #[cfg(test)]
+    if let Some(hook) = V2_WINDOWS_AFTER_CLEAR_BEFORE_PIN_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        hook(path);
+    }
     let pin = OpenOptions::new()
         .read(true)
         .share_mode(0x0000_0001 | 0x0000_0002)
@@ -10765,9 +10795,7 @@ fn persist_v2_candidate_bootstrap(
     if !candidate_file_identity(&pin)?.same_object(&bootstrap.identity) {
         return Err(NisarSubsetWriteError::RecoveryInvalid);
     }
-    drop(file);
     bootstrap.file = Some(pin);
-    bootstrap.persisted = true;
     Ok(())
 }
 
