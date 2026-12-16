@@ -142,11 +142,22 @@ static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
 static V2_REGULAR_BUILDING_RECOVERY_HITS: AtomicUsize = AtomicUsize::new(0);
 
+/// Thread-local record of the last metadata-capture stage.
+///
+/// `object_path` and `detail` are raw, in-process debugging aids for tests
+/// only: they may hold filesystem paths or file-controlled text, and production
+/// code must never read them. Anything that can leave the process goes through
+/// [`last_metadata_capture_safe_summary`], which only exposes the static stage
+/// name and `safe_detail` (built from allowlisted field names and validated
+/// values).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MetadataCaptureDiagnostic {
     pub(crate) stage: &'static str,
+    #[allow(dead_code)]
     pub(crate) object_path: Option<String>,
+    #[allow(dead_code)]
     pub(crate) detail: Option<String>,
+    pub(crate) safe_detail: Option<String>,
 }
 
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
@@ -169,6 +180,7 @@ fn record_metadata_capture_stage(stage: &'static str, object_path: Option<String
             stage,
             object_path,
             detail: None,
+            safe_detail: None,
         };
     });
 }
@@ -179,8 +191,35 @@ fn record_metadata_capture_detail(detail: String) {
     });
 }
 
+fn record_metadata_capture_safe_detail(detail: String) {
+    METADATA_CAPTURE_DIAGNOSTIC.with(|diagnostic| {
+        diagnostic.borrow_mut().safe_detail = Some(detail);
+    });
+}
+
 pub(crate) fn last_metadata_capture_diagnostic() -> MetadataCaptureDiagnostic {
     METADATA_CAPTURE_DIAGNOSTIC.with(|diagnostic| diagnostic.borrow().clone())
+}
+
+/// Persistence-safe summary of the last metadata-capture stage: the static
+/// stage name plus an allowlisted detail. Raw object paths, source paths and
+/// raw error text are never included.
+#[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
+pub(crate) fn last_metadata_capture_safe_summary() -> Option<String> {
+    let diagnostic = last_metadata_capture_diagnostic();
+    if diagnostic.stage.is_empty() && diagnostic.safe_detail.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !diagnostic.stage.is_empty() {
+        parts.push(format!("stage={}", diagnostic.stage));
+    }
+    if let Some(detail) = diagnostic.safe_detail.as_deref() {
+        parts.push(format!("detail={detail}"));
+    }
+    Some(crate::nisar_diagnostic_text::sanitize_persisted_diagnostic(
+        &parts.join(" "),
+    ))
 }
 
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
@@ -195,6 +234,14 @@ macro_rules! metadata_capture_stage {
     ($stage:expr, $path:expr) => {
         record_metadata_capture_stage($stage, Some($path.to_string()));
     };
+}
+
+/// Records a persistence-safe detail. The argument must be built only from
+/// allowlisted field names and validated values (see `nisar_diagnostic_text`).
+macro_rules! metadata_capture_safe_detail {
+    ($detail:expr) => {{
+        record_metadata_capture_safe_detail($detail);
+    }};
 }
 
 macro_rules! metadata_capture_detail {
@@ -1880,6 +1927,7 @@ fn capture_verified_metadata_inventory_v2(
         .collect::<Vec<_>>();
     if selected_science.is_empty() {
         metadata_capture_detail!("no selected science datasets found in HDF5 inventory");
+        metadata_capture_safe_detail!("no selected science datasets found".to_owned());
         return Err(NisarSubsetWriteError::MetadataInvalid);
     }
     let provenance_metadata_paths = datasets
@@ -12103,9 +12151,11 @@ fn read_source_metadata(
         })?;
         let actual = read_fixed_ascii_dataset(&dataset)?;
         if actual != expected {
-            metadata_capture_detail!(format!(
-                "{name} mismatch: expected \"{expected}\", actual \"{actual}\""
-            ));
+            // Raw values may be attacker-controlled (URLs, paths, tokens): the
+            // persisted diagnostic names the field and only validated values.
+            metadata_capture_safe_detail!(
+                crate::nisar_diagnostic_text::identity_mismatch_diagnostic(name, expected, &actual)
+            );
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }
@@ -12202,6 +12252,10 @@ fn read_source_metadata(
             read_f64_dataset(&file, &slant_path, &mut budget, cancelled)?;
         if slant_range_shape.len() != 1 {
             metadata_capture_detail!(format!("unexpected rank for {slant_path}"));
+            metadata_capture_safe_detail!(format!(
+                "unexpected slantRange rank {}",
+                slant_range_shape.len()
+            ));
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
         slant_ranges.insert(frequency.clone(), slant_range);
@@ -12209,6 +12263,10 @@ fn read_source_metadata(
         let (values, shape) = read_u32_dataset(&file, &valid_path, &mut budget, cancelled)?;
         if shape.len() != 2 || shape[1] != 2 || values.len() != shape[0].saturating_mul(2) {
             metadata_capture_detail!(format!("unexpected shape for {valid_path}"));
+            metadata_capture_safe_detail!(format!(
+                "unexpected validSamplesSubSwath rank {}",
+                shape.len()
+            ));
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
         valid_samples.insert(frequency.clone(), values.as_chunks::<2>().0.to_vec());
@@ -12373,6 +12431,7 @@ fn collect_source_inventory(
         if !paths.contains(required.as_str()) {
             metadata_capture_stage!("inventory.required_dataset_missing", &required);
             metadata_capture_detail!(format!("missing required dataset {required}"));
+            metadata_capture_safe_detail!("missing required dataset".to_owned());
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }
@@ -12389,6 +12448,7 @@ fn collect_source_inventory(
                 "missing selected science dataset {}",
                 science.source_path
             ));
+            metadata_capture_safe_detail!("missing selected science dataset".to_owned());
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }
@@ -12404,6 +12464,7 @@ fn collect_source_inventory(
             if !paths.contains(required.as_str()) {
                 metadata_capture_stage!("inventory.required_swath_axis_missing", &required);
                 metadata_capture_detail!(format!("missing required swath dataset {required}"));
+                metadata_capture_safe_detail!("missing required swath dataset".to_owned());
                 return Err(NisarSubsetWriteError::MetadataInvalid);
             }
         }
@@ -12412,6 +12473,7 @@ fn collect_source_inventory(
         if !paths.contains(mask_path.as_str()) {
             metadata_capture_stage!("inventory.required_mask_missing", mask_path);
             metadata_capture_detail!(format!("missing required mask dataset {mask_path}"));
+            metadata_capture_safe_detail!("missing required mask dataset".to_owned());
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }

@@ -51,33 +51,30 @@ fn clear_nisar_v2_planning_diagnostic() {
 
 fn set_nisar_v2_planning_diagnostic(detail: impl Into<String>) {
     let text = detail.into();
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    // Last-resort filter: producers already build allowlisted text, this
+    // guarantees no URL, path or token-like word is ever stored.
+    let sanitized = crate::nisar_diagnostic_text::sanitize_persisted_diagnostic(&text);
+    if sanitized.is_empty() {
         return;
     }
-    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = Some(trimmed.to_owned()));
+    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = Some(sanitized));
 }
 
 pub(crate) fn take_last_nisar_v2_planning_diagnostic() -> Option<String> {
     NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take())
 }
 
+fn diagnostic_frequency_label(frequency: &NisarSubsetFrequency) -> &'static str {
+    match frequency {
+        NisarSubsetFrequency::A => "A",
+        NisarSubsetFrequency::B => "B",
+    }
+}
+
 fn format_metadata_capture_diagnostic() -> Option<String> {
-    let diag = crate::nisar_subset_writer::last_metadata_capture_diagnostic();
-    if diag.stage.is_empty() && diag.object_path.is_none() && diag.detail.is_none() {
-        return None;
-    }
-    let mut parts = Vec::new();
-    if !diag.stage.is_empty() {
-        parts.push(format!("stage={}", diag.stage));
-    }
-    if let Some(path) = diag.object_path.as_deref() {
-        parts.push(format!("path={path}"));
-    }
-    if let Some(detail) = diag.detail.as_deref() {
-        parts.push(format!("detail={detail}"));
-    }
-    Some(parts.join(" "))
+    // Stage name plus allowlisted detail only: no object path, source path or
+    // raw error text.
+    crate::nisar_subset_writer::last_metadata_capture_safe_summary()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -5051,9 +5048,9 @@ fn validate_deferred_fixture_materialization_plan(
     source_size: u64,
     ranges: &[(u64, u64)],
 ) -> Result<Vec<NisarSubsetBootstrapRangeV2>, NisarSubsetPlanningErrorV2> {
-    let mut expected = NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2.to_vec();
-    expected.push((NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2, source_size));
-    if source_size <= NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2 || ranges != expected {
+    let expected = deferred_fixture_expected_ranges_v2(source_size)
+        .ok_or(NisarSubsetPlanningErrorV2::RecoveryInvalid)?;
+    if ranges != expected {
         return Err(NisarSubsetPlanningErrorV2::RecoveryInvalid);
     }
     ranges
@@ -5394,6 +5391,62 @@ const NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2: [(u64, u64); 3] =
 #[cfg(test)]
 const NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2: u64 = 4_291_223;
 
+/// Test-only replacement of the fixed deferred-fixture structural extents for a
+/// fixture whose creation layout differs from the base one. Scoped by a guard
+/// and applied only to a source of the registered size.
+#[cfg(test)]
+type NisarDeferredFixtureStructuralOverrideV2 = Option<(u64, Vec<(u64, u64)>)>;
+
+#[cfg(test)]
+static NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2: std::sync::Mutex<
+    NisarDeferredFixtureStructuralOverrideV2,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct NisarDeferredFixtureStructuralOverrideGuardV2;
+
+#[cfg(test)]
+impl Drop for NisarDeferredFixtureStructuralOverrideGuardV2 {
+    fn drop(&mut self) {
+        *NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+#[cfg(test)]
+fn override_deferred_fixture_structural_ranges_for_test(
+    source_size: u64,
+    ranges: Vec<(u64, u64)>,
+) -> NisarDeferredFixtureStructuralOverrideGuardV2 {
+    *NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((source_size, ranges));
+    NisarDeferredFixtureStructuralOverrideGuardV2
+}
+
+/// The deferred-fixture structural extents for `source_size`: the scoped test
+/// override when one is registered for exactly this size, otherwise the fixed
+/// extents of the base fixture.
+#[cfg(test)]
+fn deferred_fixture_expected_ranges_v2(source_size: u64) -> Option<Vec<(u64, u64)>> {
+    if let Some((size, ranges)) = NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        if size == source_size {
+            return Some(ranges);
+        }
+    }
+    if source_size <= NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2 {
+        return None;
+    }
+    let mut ranges = NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2.to_vec();
+    ranges.push((NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2, source_size));
+    Some(ranges)
+}
+
 fn partition_metadata_prefix_subranges_v2(
     prefix_end_exclusive: u64,
 ) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
@@ -5432,6 +5485,15 @@ fn remote_planning_initial_material_ranges(
         // outside these bounded structural extents. The bytes still travel through
         // the exact production HTTP 206 path; only this deterministic layout is
         // test-specific.
+        if let Some((size, ranges)) = NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            if size == source_size {
+                return Ok(ranges);
+            }
+        }
         if source_size <= NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2 {
             return Err(NisarSubsetPlanningErrorV2::BootstrapFailed);
         }
@@ -7047,7 +7109,16 @@ fn build_physical_execution_plan_v2(
             || !valid_sha256(inventory_dataset.datatype_sha256())
         {
             set_nisar_v2_planning_diagnostic(format!(
-                "dataset shape/datatype mismatch on {dataset_path}"
+                "dataset shape/datatype mismatch (frequency={} part_shape={}x{} inventory_shape={})",
+                diagnostic_frequency_label(&frequency),
+                dataset_shape[0],
+                dataset_shape[1],
+                inventory_dataset
+                    .shape()
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join("x"),
             ));
             return Err(NisarSubsetPlanningErrorV2::InventoryMismatch);
         }
@@ -7077,8 +7148,12 @@ fn build_physical_execution_plan_v2(
                 &frozen_plan.source_product_identity,
             )
             .map_err(|error| {
+                // Only the contract error code: the message and debug context may
+                // echo file-controlled text.
                 set_nisar_v2_planning_diagnostic(format!(
-                    "geolocation mapping failed for {dataset_path} ({error:?})"
+                    "geolocation mapping failed (frequency={} code={})",
+                    diagnostic_frequency_label(&frequency),
+                    error.code
                 ));
                 NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
             })?;
@@ -8203,9 +8278,9 @@ fn selected_science_paths_for_live_part(
     polarizations: &[String],
 ) -> Result<Vec<String>, NisarSubsetPlanningErrorV2> {
     let file = crate::hdf5_file::open(part_path).map_err(|error| {
-        set_nisar_v2_planning_diagnostic(format!(
-            "cannot reopen sparse part HDF5 for range inspection ({error})"
-        ));
+        // The HDF5 error text can embed the local part path: name no detail.
+        let _ = &error;
+        set_nisar_v2_planning_diagnostic("cannot reopen sparse part HDF5 for range inspection");
         NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
     })?;
     let mut paths = Vec::new();

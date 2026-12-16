@@ -41,6 +41,7 @@ mod local_scan;
 // B15: task-scoped, user-confirmed cleanup of renamed-aside conflict files.
 pub mod conflict_cleanup;
 mod long_path;
+mod nisar_diagnostic_text;
 mod nisar_hdf5_dimension_scales;
 mod nisar_hdf5_validation;
 #[cfg(feature = "nisar-subset-live-acceptance")]
