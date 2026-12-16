@@ -570,7 +570,7 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
         short_name: "NISAR_L1_RSLC_V1".to_owned(),
         collection_concept_id: Some("C3622236985-ASF".to_owned()),
         crid: "P05036".to_owned(),
-        product_specification_version: Some("1.0.20".to_owned()),
+        product_specification_version: Some("1.6.0".to_owned()),
         frequency_a_polarization: "HH+HV".to_owned(),
         frequency_b_polarization: frequency_b.map(str::to_owned),
         checksum_algorithm: None,
@@ -620,7 +620,7 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
                 .metadata
                 .get("product_specification_version")
                 .and_then(Value::as_str)
-                == Some("1.0.20")
+                == Some("1.6.0")
             && item.metadata.get("quality_status").and_then(Value::as_str) == Some("Validated")
             && item
                 .asset_access
@@ -671,7 +671,7 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
         assert_eq!(intent.source_product_identity.crid, "P05036");
         assert_eq!(
             intent.source_product_identity.product_specification_version,
-            "1.0.20"
+            "1.6.0"
         );
         assert_eq!(
             intent.source_product_identity.quality_status,

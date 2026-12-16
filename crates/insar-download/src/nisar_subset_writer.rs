@@ -142,66 +142,111 @@ static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
 static V2_REGULAR_BUILDING_RECOVERY_HITS: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
+/// Thread-local record of the last metadata-capture stage.
+///
+/// `object_path` and `detail` are raw, in-process debugging aids for tests
+/// only: they may hold filesystem paths or file-controlled text, and production
+/// code must never read them. Anything that can leave the process goes through
+/// [`last_metadata_capture_safe_summary`], which only exposes the static stage
+/// name and `safe_detail` (built from allowlisted field names and validated
+/// values).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MetadataCaptureDiagnosticForTest {
+pub(crate) struct MetadataCaptureDiagnostic {
     pub(crate) stage: &'static str,
+    #[allow(dead_code)]
     pub(crate) object_path: Option<String>,
+    #[allow(dead_code)]
     pub(crate) detail: Option<String>,
+    pub(crate) safe_detail: Option<String>,
 }
 
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
+pub(crate) type MetadataCaptureDiagnosticForTest = MetadataCaptureDiagnostic;
+
 thread_local! {
-    static METADATA_CAPTURE_DIAGNOSTIC_FOR_TEST: std::cell::RefCell<MetadataCaptureDiagnosticForTest> =
-        std::cell::RefCell::new(MetadataCaptureDiagnosticForTest::default());
+    static METADATA_CAPTURE_DIAGNOSTIC: std::cell::RefCell<MetadataCaptureDiagnostic> =
+        std::cell::RefCell::new(MetadataCaptureDiagnostic::default());
 }
 
-#[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
-fn record_metadata_capture_stage_for_test(stage: &'static str, object_path: Option<String>) {
-    METADATA_CAPTURE_DIAGNOSTIC_FOR_TEST.with(|diagnostic| {
-        *diagnostic.borrow_mut() = MetadataCaptureDiagnosticForTest {
+fn clear_metadata_capture_diagnostic() {
+    METADATA_CAPTURE_DIAGNOSTIC.with(|diagnostic| {
+        *diagnostic.borrow_mut() = MetadataCaptureDiagnostic::default();
+    });
+}
+
+fn record_metadata_capture_stage(stage: &'static str, object_path: Option<String>) {
+    METADATA_CAPTURE_DIAGNOSTIC.with(|diagnostic| {
+        *diagnostic.borrow_mut() = MetadataCaptureDiagnostic {
             stage,
             object_path,
             detail: None,
+            safe_detail: None,
         };
     });
 }
 
-#[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
-fn record_metadata_capture_detail_for_test(detail: String) {
-    METADATA_CAPTURE_DIAGNOSTIC_FOR_TEST.with(|diagnostic| {
+fn record_metadata_capture_detail(detail: String) {
+    METADATA_CAPTURE_DIAGNOSTIC.with(|diagnostic| {
         diagnostic.borrow_mut().detail = Some(detail);
     });
 }
 
+fn record_metadata_capture_safe_detail(detail: String) {
+    METADATA_CAPTURE_DIAGNOSTIC.with(|diagnostic| {
+        diagnostic.borrow_mut().safe_detail = Some(detail);
+    });
+}
+
+pub(crate) fn last_metadata_capture_diagnostic() -> MetadataCaptureDiagnostic {
+    METADATA_CAPTURE_DIAGNOSTIC.with(|diagnostic| diagnostic.borrow().clone())
+}
+
+/// Persistence-safe summary of the last metadata-capture stage: the static
+/// stage name plus an allowlisted detail. Raw object paths, source paths and
+/// raw error text are never included.
+#[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
+pub(crate) fn last_metadata_capture_safe_summary() -> Option<String> {
+    let diagnostic = last_metadata_capture_diagnostic();
+    if diagnostic.stage.is_empty() && diagnostic.safe_detail.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !diagnostic.stage.is_empty() {
+        parts.push(format!("stage={}", diagnostic.stage));
+    }
+    if let Some(detail) = diagnostic.safe_detail.as_deref() {
+        parts.push(format!("detail={detail}"));
+    }
+    Some(crate::nisar_diagnostic_text::sanitize_persisted_diagnostic(
+        &parts.join(" "),
+    ))
+}
+
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
 pub(crate) fn metadata_capture_diagnostic_for_test() -> MetadataCaptureDiagnosticForTest {
-    METADATA_CAPTURE_DIAGNOSTIC_FOR_TEST.with(|diagnostic| diagnostic.borrow().clone())
+    last_metadata_capture_diagnostic()
 }
 
 macro_rules! metadata_capture_stage {
     ($stage:expr) => {
-        #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
-        record_metadata_capture_stage_for_test($stage, None);
+        record_metadata_capture_stage($stage, None);
     };
     ($stage:expr, $path:expr) => {
-        #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
-        record_metadata_capture_stage_for_test($stage, Some($path.to_string()));
+        record_metadata_capture_stage($stage, Some($path.to_string()));
     };
+}
+
+/// Records a persistence-safe detail. The argument must be built only from
+/// allowlisted field names and validated values (see `nisar_diagnostic_text`).
+macro_rules! metadata_capture_safe_detail {
+    ($detail:expr) => {{
+        record_metadata_capture_safe_detail($detail);
+    }};
 }
 
 macro_rules! metadata_capture_detail {
     ($detail:expr) => {{
-        #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
-        {
-            record_metadata_capture_detail_for_test(format!("{:?}", $detail));
-        }
-        #[cfg(not(any(test, feature = "offline-nisar-subset-test-support")))]
-        {
-            let _ = || {
-                let _ = &$detail;
-            };
-        }
+        record_metadata_capture_detail(format!("{:?}", $detail));
     }};
 }
 #[cfg(any(feature = "nisar-subset-production", test))]
@@ -1870,6 +1915,21 @@ fn capture_verified_metadata_inventory_v2(
         })
         .map(|dataset| dataset.path.clone())
         .collect::<Vec<_>>();
+    let present_paths = datasets
+        .iter()
+        .map(|dataset| dataset.path.as_str())
+        .collect::<BTreeSet<_>>();
+    let selected_science = scanner_selection
+        .selected_science
+        .iter()
+        .filter(|science| present_paths.contains(science.source_path.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    if selected_science.is_empty() {
+        metadata_capture_detail!("no selected science datasets found in HDF5 inventory");
+        metadata_capture_safe_detail!("no selected science datasets found".to_owned());
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
     let provenance_metadata_paths = datasets
         .iter()
         .filter(|dataset| {
@@ -1896,7 +1956,7 @@ fn capture_verified_metadata_inventory_v2(
             selection: &selection,
             groups: &groups,
             datasets: &datasets,
-            selected_science: &scanner_selection.selected_science,
+            selected_science: &selected_science,
             validity_mask_paths: &validity_mask_paths,
             valid_samples_paths: &valid_samples_paths,
         })
@@ -1919,7 +1979,7 @@ fn capture_verified_metadata_inventory_v2(
         selection: selection.clone(),
         groups,
         datasets,
-        selected_science: scanner_selection.selected_science,
+        selected_science,
         validity_mask_paths,
         valid_samples_paths,
         identification_metadata_paths,
@@ -3802,6 +3862,7 @@ struct DerivedWindowMaterialV2 {
     component_id: u16,
     component_sha256: String,
     window_sha256: String,
+    frequency_label: String,
     polarization: String,
     source_dataset_path: String,
     root_path: String,
@@ -4960,27 +5021,42 @@ fn build_v2_window_materials(
     let plan = &selection.physical_plan;
     let science_root = selection.science_root()?;
     let derived_root = science_root.derived_root();
-    if plan.dataset_mappings().len() != plan.selected_polarizations().len() {
-        return Err(NisarSubsetWriteError::MultiPolarizationInvalid);
-    }
+    let allowed_frequencies = if selection.frozen_plan.selected_frequencies.is_empty() {
+        vec![frequency_label(plan.selected_frequency())]
+    } else {
+        let mut labels = Vec::new();
+        for frequency in &selection.frozen_plan.selected_frequencies {
+            let label = frequency_label(frequency);
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels
+    };
+    let primary_label = frequency_label(plan.selected_frequency());
+    let mut seen_source_paths = BTreeSet::new();
+    let mut primary_pols = BTreeSet::new();
     let mut line_names = BTreeMap::<(String, u64, u64), String>::new();
     let mut sample_names = BTreeMap::<(String, u64, u64), String>::new();
     let mut mask_names = BTreeMap::<(String, u64, u64, u64, u64), String>::new();
     let mut materials = Vec::new();
     for mapping in plan.dataset_mappings() {
-        if mapping.source_dataset_path()
-            != science_root.selected_science_path(
-                frequency_label(plan.selected_frequency()),
-                mapping.polarization(),
-            )
-        {
+        let Some(freq_label) = allowed_frequencies.iter().copied().find(|label| {
+            mapping.source_dataset_path()
+                == science_root.selected_science_path(label, mapping.polarization())
+        }) else {
             return Err(NisarSubsetWriteError::WriterBinding);
+        };
+        if !seen_source_paths.insert(mapping.source_dataset_path()) {
+            return Err(NisarSubsetWriteError::WriterBinding);
+        }
+        if freq_label == primary_label {
+            primary_pols.insert(mapping.polarization());
         }
         for (ordinal, window) in mapping.windows().iter().enumerate() {
             let root_path = format!(
-                "{derived_root}/component{:03}/window{ordinal:03}/swaths/frequency{}",
+                "{derived_root}/component{:03}/window{ordinal:03}/swaths/frequency{freq_label}",
                 window.component_id(),
-                frequency_label(plan.selected_frequency())
             );
             let line_key = (
                 root_path.clone(),
@@ -5049,6 +5125,7 @@ fn build_v2_window_materials(
                 component_id: window.component_id(),
                 component_sha256: window.component_sha256().to_owned(),
                 window_sha256: window.window_sha256().to_owned(),
+                frequency_label: freq_label.to_owned(),
                 polarization: mapping.polarization().to_owned(),
                 source_dataset_path: mapping.source_dataset_path().to_owned(),
                 science_path: format!("{root_path}/{}", mapping.polarization()),
@@ -5087,7 +5164,7 @@ fn build_v2_window_materials(
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    if materials.is_empty() || actual != expected {
+    if materials.is_empty() || actual != expected || primary_pols != expected {
         return Err(NisarSubsetWriteError::MultiPolarizationInvalid);
     }
     Ok(materials)
@@ -5204,9 +5281,7 @@ fn read_v2_axes(
         return Err(NisarSubsetWriteError::Cancelled);
     }
     let sample_axis = source
-        .dataset(&science_root.slant_range_path(frequency_label(
-            selection.physical_plan.selected_frequency(),
-        )))
+        .dataset(&science_root.slant_range_path(&material.frequency_label))
         .map_err(|_| NisarSubsetWriteError::SelectedScienceMissing)?;
     let sample_window = read_v2_axis_window(
         &sample_axis,
@@ -5242,11 +5317,10 @@ fn open_v2_source_science(
 #[cfg(feature = "nisar-subset-production")]
 fn open_v2_source_mask(
     source: &File,
-    selection: &VerifiedSubsetWriteSelection,
+    science_root: NisarScienceRoot,
+    frequency_label: &str,
 ) -> Result<Dataset, NisarSubsetWriteError> {
-    let path = selection.science_root()?.mask_path(frequency_label(
-        selection.physical_plan.selected_frequency(),
-    ));
+    let path = science_root.mask_path(frequency_label);
     source
         .dataset(&path)
         .map_err(|_| NisarSubsetWriteError::SelectedScienceMissing)
@@ -5338,9 +5412,10 @@ fn capture_v2_window_materials(
     descriptors: Vec<DerivedWindowMaterialV2>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<CapturedDerivedWindowMaterialV2>, NisarSubsetWriteError> {
+    let science_root = selection.science_root()?;
     let source =
         crate::hdf5_file::open(source_path).map_err(|_| NisarSubsetWriteError::WriterBinding)?;
-    let source_mask = open_v2_source_mask(&source, selection)?;
+    let mut source_masks = BTreeMap::<String, Dataset>::new();
     let budget = v2_stream_band_budget();
     let mut captured = Vec::with_capacity(descriptors.len());
     for descriptor in descriptors {
@@ -5352,10 +5427,19 @@ fn capture_v2_window_materials(
             return Err(NisarSubsetWriteError::Cancelled);
         }
         drop(open_v2_source_science(&source, &descriptor)?);
-        if !v2_dataset_covers_window(&source_mask, &descriptor) {
+        if !source_masks.contains_key(&descriptor.frequency_label) {
+            source_masks.insert(
+                descriptor.frequency_label.clone(),
+                open_v2_source_mask(&source, science_root, &descriptor.frequency_label)?,
+            );
+        }
+        let source_mask = source_masks
+            .get(&descriptor.frequency_label)
+            .ok_or(NisarSubsetWriteError::WriterBinding)?;
+        if !v2_dataset_covers_window(source_mask, &descriptor) {
             return Err(NisarSubsetWriteError::SelectedScienceMissing);
         }
-        let mask_chunk_shape = derived_v2_mask_chunk_shape(&source_mask, descriptor.chunk_shape)?;
+        let mask_chunk_shape = derived_v2_mask_chunk_shape(source_mask, descriptor.chunk_shape)?;
         let science_tiles = v2_stream_tiles(
             descriptor.shape,
             descriptor.chunk_shape,
@@ -5379,7 +5463,7 @@ fn capture_v2_window_materials(
             mask_tiles,
         });
     }
-    drop(source_mask);
+    drop(source_masks);
     drop(source);
     Ok(captured)
 }
@@ -5401,7 +5485,7 @@ fn write_v2_candidate(
     }
     let source =
         crate::hdf5_file::open(source_path).map_err(|_| NisarSubsetWriteError::WriterBinding)?;
-    let source_mask = open_v2_source_mask(&source, selection)?;
+    let mut source_masks = BTreeMap::<String, Dataset>::new();
     let native = crate::long_path::native_path(path);
     let file = crate::hdf5_file::builder(&native)
         .with_fcpl(|plist| plist.obj_track_times(false))
@@ -5640,8 +5724,21 @@ fn write_v2_candidate(
                 ))
                 .create(material.mask_name.as_str())
                 .map_err(|_| NisarSubsetWriteError::Persistence)?;
+            if !source_masks.contains_key(&material.descriptor.frequency_label) {
+                source_masks.insert(
+                    material.descriptor.frequency_label.clone(),
+                    open_v2_source_mask(
+                        &source,
+                        science_root,
+                        &material.descriptor.frequency_label,
+                    )?,
+                );
+            }
+            let source_mask = source_masks
+                .get(&material.descriptor.frequency_label)
+                .ok_or(NisarSubsetWriteError::WriterBinding)?;
             v2_stream_copy::<u8>(
-                &source_mask,
+                source_mask,
                 [material.line_start, material.sample_start],
                 &mask,
                 &material.mask_tiles,
@@ -5687,7 +5784,7 @@ fn write_v2_candidate(
     file.flush()
         .map_err(|_| NisarSubsetWriteError::Persistence)?;
     drop(file);
-    drop(source_mask);
+    drop(source_masks);
     drop(source);
     Ok(())
 }
@@ -5735,9 +5832,8 @@ fn validate_v2_candidate(
     // the caller revalidates the source material around this pass.
     let source = crate::hdf5_file::open(source_path)
         .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
-    let source_mask = open_v2_source_mask(&source, selection)
-        .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
     let science_root = selection.science_root()?;
+    let mut source_masks = BTreeMap::<String, Dataset>::new();
     let identification_path = science_root.identification_path();
     let provenance_path = science_root.provenance_path();
     let identification = file
@@ -6002,8 +6098,18 @@ fn validate_v2_candidate(
         {
             return Err(NisarSubsetWriteError::PostWriteScienceValidation);
         }
+        if !source_masks.contains_key(&material.descriptor.frequency_label) {
+            source_masks.insert(
+                material.descriptor.frequency_label.clone(),
+                open_v2_source_mask(&source, science_root, &material.descriptor.frequency_label)
+                    .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?,
+            );
+        }
+        let source_mask = source_masks
+            .get(&material.descriptor.frequency_label)
+            .ok_or(NisarSubsetWriteError::PostWriteScienceValidation)?;
         v2_stream_verify::<u8>(
-            &source_mask,
+            source_mask,
             [material.line_start, material.sample_start],
             &mask_dataset,
             &material.mask_tiles,
@@ -6070,7 +6176,7 @@ fn validate_v2_candidate(
         return Err(NisarSubsetWriteError::PostWriteScienceValidation);
     }
     drop(file);
-    drop(source_mask);
+    drop(source_masks);
     drop(source);
     candidate
         .verify_identity()
@@ -12020,6 +12126,7 @@ fn read_source_metadata(
     ),
     NisarSubsetWriteError,
 > {
+    clear_metadata_capture_diagnostic();
     metadata_capture_stage!("hdf5.open_read_only", source_path.display());
     let file = crate::hdf5_file::open(source_path).map_err(|error| {
         metadata_capture_detail!(error);
@@ -12060,24 +12167,34 @@ fn read_source_metadata(
         validate_metadata_dataset_storage(&file, &dataset)?;
     }
     metadata_capture_stage!("identification.read_scalar_fields", &identification_path);
-    budget.charge(32 + 256 + 4096)?;
+    budget.charge(32 + 256 + 8192)?;
     let mission_id = read_ascii_with_capacity(&identification, "missionId", 32)?;
     let source_granule_id = read_ascii_with_capacity(&identification, "granuleId", 256)?;
-    let bounding_polygon = read_ascii_with_capacity(&identification, "boundingPolygon", 4096)?;
-    let source_zero_doppler_start_time = read_fixed_ascii_dataset(
-        &identification
-            .dataset("zeroDopplerStartTime")
-            .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?,
-    )?;
-    let source_zero_doppler_end_time = read_fixed_ascii_dataset(
-        &identification
-            .dataset("zeroDopplerEndTime")
-            .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?,
-    )?;
+    let bounding_polygon = read_ascii_with_capacity(&identification, "boundingPolygon", 8192)?;
+    let source_zero_doppler_start_time =
+        read_fixed_ascii_dataset(&identification.dataset("zeroDopplerStartTime").map_err(
+            |error| {
+                metadata_capture_detail!(error);
+                NisarSubsetWriteError::MetadataInvalid
+            },
+        )?)?;
+    let source_zero_doppler_end_time =
+        read_fixed_ascii_dataset(&identification.dataset("zeroDopplerEndTime").map_err(
+            |error| {
+                metadata_capture_detail!(error);
+                NisarSubsetWriteError::MetadataInvalid
+            },
+        )?)?;
     let expected_granule_id = selection
         .expected_file_name
         .strip_suffix(".h5")
-        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+        .ok_or_else(|| {
+            metadata_capture_detail!(format!(
+                "expected .h5 suffix on {}",
+                selection.expected_file_name
+            ));
+            NisarSubsetWriteError::MetadataInvalid
+        })?;
     metadata_capture_stage!(
         "identification.validate_identity_fields",
         &identification_path
@@ -12097,12 +12214,17 @@ fn read_source_metadata(
             "identification.validate_identity_field",
             &format!("{identification_path}/{name}")
         );
-        let actual = read_fixed_ascii_dataset(
-            &identification
-                .dataset(name)
-                .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?,
-        )?;
+        let dataset = identification.dataset(name).map_err(|error| {
+            metadata_capture_detail!(error);
+            NisarSubsetWriteError::MetadataInvalid
+        })?;
+        let actual = read_fixed_ascii_dataset(&dataset)?;
         if actual != expected {
+            // Raw values may be attacker-controlled (URLs, paths, tokens): the
+            // persisted diagnostic names the field and only validated values.
+            metadata_capture_safe_detail!(
+                crate::nisar_diagnostic_text::identity_mismatch_diagnostic(name, expected, &actual)
+            );
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }
@@ -12181,22 +12303,39 @@ fn read_source_metadata(
         &mut budget,
         cancelled,
     )?;
+    let primary_freq_label = frequency_label(&selection.primary_frequency);
     let mut slant_ranges = BTreeMap::new();
     let mut valid_samples = BTreeMap::new();
     for frequency in &selection.selected_frequency_labels {
+        let is_primary = frequency == primary_freq_label;
         let slant_path = selection.science_root.slant_range_path(frequency);
-        let (slant_range, slant_range_shape) =
-            read_f64_dataset(&file, &slant_path, &mut budget, cancelled)?;
-        if slant_range_shape.len() != 1 {
-            return Err(NisarSubsetWriteError::MetadataInvalid);
-        }
-        slant_ranges.insert(frequency.clone(), slant_range);
         let valid_path = format!(
             "{}/frequency{frequency}/validSamplesSubSwath1",
             selection.science_root.swaths_path()
         );
+        if !is_primary && (!file.link_exists(&slant_path) || !file.link_exists(&valid_path)) {
+            continue;
+        }
+        metadata_capture_stage!("swaths.read_slant_range", &slant_path);
+        let (slant_range, slant_range_shape) =
+            read_f64_dataset(&file, &slant_path, &mut budget, cancelled)?;
+        if slant_range_shape.len() != 1 {
+            metadata_capture_detail!(format!("unexpected rank for {slant_path}"));
+            metadata_capture_safe_detail!(format!(
+                "unexpected slantRange rank {}",
+                slant_range_shape.len()
+            ));
+            return Err(NisarSubsetWriteError::MetadataInvalid);
+        }
+        slant_ranges.insert(frequency.clone(), slant_range);
+        metadata_capture_stage!("swaths.read_valid_samples", &valid_path);
         let (values, shape) = read_u32_dataset(&file, &valid_path, &mut budget, cancelled)?;
         if shape.len() != 2 || shape[1] != 2 || values.len() != shape[0].saturating_mul(2) {
+            metadata_capture_detail!(format!("unexpected shape for {valid_path}"));
+            metadata_capture_safe_detail!(format!(
+                "unexpected validSamplesSubSwath rank {}",
+                shape.len()
+            ));
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
         valid_samples.insert(frequency.clone(), values.as_chunks::<2>().0.to_vec());
@@ -12359,26 +12498,51 @@ fn collect_source_inventory(
         format!("{swaths_path}/zeroDopplerTime"),
     ] {
         if !paths.contains(required.as_str()) {
+            metadata_capture_stage!("inventory.required_dataset_missing", &required);
+            metadata_capture_detail!(format!("missing required dataset {required}"));
+            metadata_capture_safe_detail!("missing required dataset".to_owned());
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }
+    let mut present_secondary_frequencies = BTreeSet::new();
     for science in &selection.selected_science {
-        if !paths.contains(science.source_path.as_str()) {
+        if paths.contains(science.source_path.as_str()) {
+            if science.frequency != selection.primary_frequency {
+                present_secondary_frequencies
+                    .insert(frequency_label(&science.frequency).to_owned());
+            }
+        } else if science.frequency == selection.primary_frequency {
+            metadata_capture_stage!("inventory.required_science_missing", &science.source_path);
+            metadata_capture_detail!(format!(
+                "missing selected science dataset {}",
+                science.source_path
+            ));
+            metadata_capture_safe_detail!("missing selected science dataset".to_owned());
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }
+    let primary_freq_label = frequency_label(&selection.primary_frequency);
     for frequency in &selection.selected_frequency_labels {
+        if frequency != primary_freq_label && !present_secondary_frequencies.contains(frequency) {
+            continue;
+        }
         for required in [
             format!("{swaths_path}/frequency{frequency}/slantRange"),
             format!("{swaths_path}/frequency{frequency}/validSamplesSubSwath1"),
         ] {
             if !paths.contains(required.as_str()) {
+                metadata_capture_stage!("inventory.required_swath_axis_missing", &required);
+                metadata_capture_detail!(format!("missing required swath dataset {required}"));
+                metadata_capture_safe_detail!("missing required swath dataset".to_owned());
                 return Err(NisarSubsetWriteError::MetadataInvalid);
             }
         }
     }
     for mask_path in &selection.required_mask_paths {
         if !paths.contains(mask_path.as_str()) {
+            metadata_capture_stage!("inventory.required_mask_missing", mask_path);
+            metadata_capture_detail!(format!("missing required mask dataset {mask_path}"));
+            metadata_capture_safe_detail!("missing required mask dataset".to_owned());
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
     }

@@ -40,6 +40,43 @@ use crate::{
     NISAR_SUBSET_V2_DELIVERY_KIND,
 };
 
+thread_local! {
+    static NISAR_V2_PLANNING_DIAGNOSTIC: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clear_nisar_v2_planning_diagnostic() {
+    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn set_nisar_v2_planning_diagnostic(detail: impl Into<String>) {
+    let text = detail.into();
+    // Last-resort filter: producers already build allowlisted text, this
+    // guarantees no URL, path or token-like word is ever stored.
+    let sanitized = crate::nisar_diagnostic_text::sanitize_persisted_diagnostic(&text);
+    if sanitized.is_empty() {
+        return;
+    }
+    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = Some(sanitized));
+}
+
+pub(crate) fn take_last_nisar_v2_planning_diagnostic() -> Option<String> {
+    NISAR_V2_PLANNING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take())
+}
+
+fn diagnostic_frequency_label(frequency: &NisarSubsetFrequency) -> &'static str {
+    match frequency {
+        NisarSubsetFrequency::A => "A",
+        NisarSubsetFrequency::B => "B",
+    }
+}
+
+fn format_metadata_capture_diagnostic() -> Option<String> {
+    // Stage name plus allowlisted detail only: no object path, source path or
+    // raw error text.
+    crate::nisar_subset_writer::last_metadata_capture_safe_summary()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NisarSubsetBootstrapRangeV2 {
     start: u64,
@@ -4046,20 +4083,27 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                 return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
             }
         }
-        let selected_paths = selected_science_paths_from_selection(
+        let selected_paths = selected_science_paths_for_live_part(
+            &self.workspace.part_path(),
             science_root,
+            &prepared_intent.selected_frequency,
             &selected_frequencies(
                 &prepared_intent.selected_frequency,
                 &prepared_intent.selected_frequencies,
             ),
             &prepared_intent.selected_polarizations,
-        );
+        )?;
         let catalog = inspect_nisar_planning_physical_ranges_v2(
             &self.workspace.part_path(),
             &selected_paths,
             science_root,
         )
-        .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
+        .map_err(|error| {
+            set_nisar_v2_planning_diagnostic(format!(
+                "physical range inspection failed on part HDF5 ({error:?})"
+            ));
+            NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
+        })?;
         ledger.bind_selected_science_ranges(catalog.selected_science_ranges.clone())?;
         // HDF5 may place a science chunk inside the mandatory metadata prefix.
         // Those bytes are fetched once as part of the prefix; no logical science
@@ -5004,9 +5048,9 @@ fn validate_deferred_fixture_materialization_plan(
     source_size: u64,
     ranges: &[(u64, u64)],
 ) -> Result<Vec<NisarSubsetBootstrapRangeV2>, NisarSubsetPlanningErrorV2> {
-    let mut expected = NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2.to_vec();
-    expected.push((NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2, source_size));
-    if source_size <= NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2 || ranges != expected {
+    let expected = deferred_fixture_expected_ranges_v2(source_size)
+        .ok_or(NisarSubsetPlanningErrorV2::RecoveryInvalid)?;
+    if ranges != expected {
         return Err(NisarSubsetPlanningErrorV2::RecoveryInvalid);
     }
     ranges
@@ -5347,6 +5391,62 @@ const NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2: [(u64, u64); 3] =
 #[cfg(test)]
 const NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2: u64 = 4_291_223;
 
+/// Test-only replacement of the fixed deferred-fixture structural extents for a
+/// fixture whose creation layout differs from the base one. Scoped by a guard
+/// and applied only to a source of the registered size.
+#[cfg(test)]
+type NisarDeferredFixtureStructuralOverrideV2 = Option<(u64, Vec<(u64, u64)>)>;
+
+#[cfg(test)]
+static NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2: std::sync::Mutex<
+    NisarDeferredFixtureStructuralOverrideV2,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct NisarDeferredFixtureStructuralOverrideGuardV2;
+
+#[cfg(test)]
+impl Drop for NisarDeferredFixtureStructuralOverrideGuardV2 {
+    fn drop(&mut self) {
+        *NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+#[cfg(test)]
+fn override_deferred_fixture_structural_ranges_for_test(
+    source_size: u64,
+    ranges: Vec<(u64, u64)>,
+) -> NisarDeferredFixtureStructuralOverrideGuardV2 {
+    *NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((source_size, ranges));
+    NisarDeferredFixtureStructuralOverrideGuardV2
+}
+
+/// The deferred-fixture structural extents for `source_size`: the scoped test
+/// override when one is registered for exactly this size, otherwise the fixed
+/// extents of the base fixture.
+#[cfg(test)]
+fn deferred_fixture_expected_ranges_v2(source_size: u64) -> Option<Vec<(u64, u64)>> {
+    if let Some((size, ranges)) = NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        if size == source_size {
+            return Some(ranges);
+        }
+    }
+    if source_size <= NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2 {
+        return None;
+    }
+    let mut ranges = NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2.to_vec();
+    ranges.push((NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2, source_size));
+    Some(ranges)
+}
+
 fn partition_metadata_prefix_subranges_v2(
     prefix_end_exclusive: u64,
 ) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
@@ -5385,6 +5485,15 @@ fn remote_planning_initial_material_ranges(
         // outside these bounded structural extents. The bytes still travel through
         // the exact production HTTP 206 path; only this deterministic layout is
         // test-specific.
+        if let Some((size, ranges)) = NISAR_DEFERRED_FIXTURE_STRUCTURAL_OVERRIDE_V2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            if size == source_size {
+                return Ok(ranges);
+            }
+        }
         if source_size <= NISAR_DEFERRED_FIXTURE_SCIENCE_PAYLOAD_END_V2 {
             return Err(NisarSubsetPlanningErrorV2::BootstrapFailed);
         }
@@ -6567,6 +6676,7 @@ fn plan_and_freeze_nisar_subset_v2_with_transfer_progress(
     ) -> Result<NisarSubsetPlanV2, NisarSubsetPlanningErrorV2>,
     transfer_progress: &mut dyn FnMut(u64),
 ) -> Result<NisarSubsetPlanningCompleteV2, NisarSubsetPlanningErrorV2> {
+    clear_nisar_v2_planning_diagnostic();
     let prepared_envelope = read_prepared_intent(work)?;
     let prepared_intent = prepared_envelope
         .intent()
@@ -6974,6 +7084,7 @@ fn build_physical_execution_plan_v2(
         if stop() {
             return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
         }
+        let frequency = selected.frequency().clone();
         let dataset_path = selected.source_path().to_owned();
         let dataset = file
             .dataset(&dataset_path)
@@ -6998,14 +7109,25 @@ fn build_physical_execution_plan_v2(
         if inventory_dataset.shape() != dataset_shape
             || !valid_sha256(inventory_dataset.datatype_sha256())
         {
+            set_nisar_v2_planning_diagnostic(format!(
+                "dataset shape/datatype mismatch (frequency={} part_shape={}x{} inventory_shape={})",
+                diagnostic_frequency_label(&frequency),
+                dataset_shape[0],
+                dataset_shape[1],
+                inventory_dataset
+                    .shape()
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join("x"),
+            ));
             return Err(NisarSubsetPlanningErrorV2::InventoryMismatch);
         }
-        let selected_frequency = selected.frequency().clone();
-        let swath_slant_range = geolocation.swath_slant_range(&selected_frequency)?;
+        let swath_slant_range = geolocation.swath_slant_range(&frequency)?;
         let evidence =
             insar_provider::asf::nisar_subset::build_live_geolocation_evidence_for_source(
                 &frozen_plan.effective_geometry.canonical_geojson,
-                selected_frequency,
+                frequency.clone(),
                 selected.polarization(),
                 science_root.swath(),
                 &geolocation.grid_zero_doppler_time,
@@ -7027,7 +7149,16 @@ fn build_physical_execution_plan_v2(
                 geolocation.maximum_hae_m,
                 &frozen_plan.source_product_identity,
             )
-            .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
+            .map_err(|error| {
+                // Only the contract error code: the message and debug context may
+                // echo file-controlled text.
+                set_nisar_v2_planning_diagnostic(format!(
+                    "geolocation mapping failed (frequency={} code={})",
+                    diagnostic_frequency_label(&frequency),
+                    error.code
+                ));
+                NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
+            })?;
         if evidence.windows.len() != usize::from(frozen_plan.effective_geometry.component_count) {
             return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
         }
@@ -8045,18 +8176,33 @@ fn validate_inventory_against_frozen_plan_v2(
         .all(|polarization| {
             actual.contains(&(frozen_plan.selected_frequency.clone(), polarization.clone()))
         });
-    if !primary_complete
-        || !actual.is_subset(&expected)
-        || inventory.evidence().prepared_intent_sha256() != frozen_plan.prepared_intent_sha256
-        || inventory.evidence().evidence_sha256()
-            != frozen_plan.source_dependency_graph.evidence_sha256
-        || inventory.evidence().source_size()
-            != frozen_plan
-                .source_estimate
-                .as_ref()
-                .map(|estimate| estimate.bytes)
-                .unwrap_or_default()
+    let mut reasons = Vec::new();
+    if !primary_complete {
+        reasons.push("primary frequency polarizations missing".to_owned());
+    }
+    if !actual.is_subset(&expected) {
+        reasons.push("unexpected extra science polarizations or frequencies".to_owned());
+    }
+    if inventory.evidence().prepared_intent_sha256() != frozen_plan.prepared_intent_sha256 {
+        reasons.push("prepared_intent_sha256 mismatch".to_owned());
+    }
+    if inventory.evidence().evidence_sha256() != frozen_plan.source_dependency_graph.evidence_sha256
     {
+        reasons.push("evidence_sha256 mismatch".to_owned());
+    }
+    let expected_size = frozen_plan
+        .source_estimate
+        .as_ref()
+        .map(|estimate| estimate.bytes)
+        .unwrap_or_default();
+    if inventory.evidence().source_size() != expected_size {
+        reasons.push(format!(
+            "source_size expected {expected_size}, actual {}",
+            inventory.evidence().source_size()
+        ));
+    }
+    if !reasons.is_empty() {
+        set_nisar_v2_planning_diagnostic(reasons.join("; "));
         return Err(NisarSubsetPlanningErrorV2::InventoryMismatch);
     }
     Ok(())
@@ -8139,8 +8285,46 @@ fn map_live_inventory_error(
     if error == NisarSubsetWriteError::Cancelled {
         NisarSubsetPlanningErrorV2::ExecutionStopped
     } else {
+        if let Some(detail) = format_metadata_capture_diagnostic() {
+            set_nisar_v2_planning_diagnostic(format!("inventory read error ({error:?}): {detail}"));
+        } else {
+            set_nisar_v2_planning_diagnostic(format!("inventory read error ({error:?})"));
+        }
         fallback
     }
+}
+
+fn selected_science_paths_for_live_part(
+    part_path: &Path,
+    science_root: NisarScienceRoot,
+    primary_frequency: &NisarSubsetFrequency,
+    frequencies: &[NisarSubsetFrequency],
+    polarizations: &[String],
+) -> Result<Vec<String>, NisarSubsetPlanningErrorV2> {
+    let file = crate::hdf5_file::open(part_path).map_err(|error| {
+        // The HDF5 error text can embed the local part path: name no detail.
+        let _ = &error;
+        set_nisar_v2_planning_diagnostic("cannot reopen sparse part HDF5 for range inspection");
+        NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable
+    })?;
+    let mut paths = Vec::new();
+    for frequency in frequencies {
+        let label = match frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        let is_primary = frequency == primary_frequency;
+        for polarization in polarizations {
+            let path = science_root.selected_science_path(label, polarization);
+            if is_primary || file.link_exists(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Err(NisarSubsetPlanningErrorV2::SelectedScienceMissing);
+    }
+    Ok(paths)
 }
 
 fn science_root_for_identity(

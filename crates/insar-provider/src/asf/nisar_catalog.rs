@@ -1281,7 +1281,7 @@ mod tests {
                         "AdditionalAttributes": [
                             {"Name": "PROCESSING_LEVEL", "Values": ["L1"]},
                             {"Name": "PRODUCT_TYPE", "Values": ["RSLC"]},
-                            {"Name": "PRODUCT_SPECIFICATION_VERSION", "Values": ["1.0.20"]}
+                            {"Name": "PRODUCT_SPECIFICATION_VERSION", "Values": ["1.6.0"]}
                         ]
                     }
                 },
@@ -1335,7 +1335,7 @@ mod tests {
         assert_eq!(parsed[0]["tier"], "Validated");
         assert_eq!(parsed[0]["collection_short_name"], "NISAR_L1_RSLC_V1");
         assert_eq!(parsed[0]["crid"], "P05036");
-        assert_eq!(parsed[0]["product_specification_version"], "1.0.20");
+        assert_eq!(parsed[0]["product_specification_version"], "1.6.0");
 
         assert_eq!(parsed[1]["release_tier"], "validated");
         assert_eq!(parsed[1]["tier"], "Validated");

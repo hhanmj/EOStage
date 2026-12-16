@@ -527,7 +527,44 @@ pub(crate) fn validated_ready_case(label: &str) -> ReadyCase {
             )
             .unwrap();
             request.source.crid = "P05036".to_owned();
-            request.source.product_specification_version = "1.0.20".to_owned();
+            request.source.product_specification_version = "1.6.0".to_owned();
+            request.source.file_name = format!("{VALIDATED_GRANULE}.h5");
+        },
+    )
+}
+
+/// `validated_ready_case` over the asymmetric dual-frequency P05036 DHDH layout.
+pub(crate) fn validated_asymmetric_dual_frequency_ready_case(label: &str) -> ReadyCase {
+    const VALIDATED_GRANULE: &str = "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001";
+    ready_case_with_selection_impl_with_builder(
+        label,
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        SCIENCE_PATH,
+        MASK_PATH,
+        true,
+        true,
+        true,
+        create_validated_asymmetric_dual_frequency_source_fixture,
+        |_file| {},
+        |request| {
+            request.source.collection_id = "C3622236985-ASF".to_owned();
+            request.source.collection_profile_id = "asf.nisar.l.rslc.validated.v1".to_owned();
+            request.source.provider_product_id = "G4417671784-ASF".to_owned();
+            request.source.provider_product_key = insar_core::provider_product_key(
+                "asf.nasa.earthdata",
+                "C3622236985-ASF",
+                "G4417671784-ASF",
+            )
+            .unwrap();
+            request.source.stable_asset_key = insar_core::stable_asset_key(
+                &request.source.provider_product_key,
+                "science-rslc-hdf5",
+            )
+            .unwrap();
+            request.source.crid = "P05036".to_owned();
+            request.source.product_specification_version = "1.6.0".to_owned();
             request.source.file_name = format!("{VALIDATED_GRANULE}.h5");
         },
     )
@@ -705,6 +742,7 @@ fn create_source_fixture_with_object_times(
         ssar,
         track_object_times,
         None,
+        false,
     )
 }
 
@@ -721,9 +759,34 @@ pub(crate) fn create_validated_source_fixture_with_science_layout(
         true,
         Some((
             "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001",
-            "1.0.20",
-            "NISAR_RSLC_1.0.20",
+            "1.6.0",
+            "NISAR_RSLC_1.6.0",
         )),
+        false,
+    )
+}
+
+/// The Validated P05036 DHDH identity with an asymmetric dual-frequency layout
+/// (frequencyB is half the frequencyA width with its own slantRange) created
+/// in one pass, so every group keeps its original creation-time layout and the
+/// file can be served through the production Range route.
+pub(crate) fn create_validated_asymmetric_dual_frequency_source_fixture(
+    path: &Path,
+    deferred_science_layout: bool,
+    compact_v2_inventory_ballast: bool,
+) -> super::TestSourcePin {
+    create_source_fixture_with_identity(
+        path,
+        deferred_science_layout,
+        compact_v2_inventory_ballast,
+        false,
+        true,
+        Some((
+            "NISAR_L1_PR_RSLC_036_011_D_077_2005_DHDH_A_20261117T232437_20261117T232445_P05036_N_P_J_001",
+            "1.6.0",
+            "NISAR_RSLC_1.6.0",
+        )),
+        true,
     )
 }
 
@@ -734,6 +797,7 @@ fn create_source_fixture_with_identity(
     ssar: bool,
     track_object_times: bool,
     validated_identity: Option<(&'static str, &'static str, &'static str)>,
+    asymmetric_frequency_b: bool,
 ) -> super::TestSourcePin {
     let science_root = if ssar {
         "/science/SSAR"
@@ -838,15 +902,25 @@ fn create_source_fixture_with_identity(
         &format!("{science_root}/RSLC/swaths/frequencyB"),
     )
     .unwrap();
+    // Asymmetric layout mirrors a real DHDH product (frequencyA is wider than
+    // frequencyB, each with its own slantRange): frequencyB has half the
+    // frequencyA columns.
+    let b_columns = if asymmetric_frequency_b { 2_usize } else { 4 };
+    let science_b = (0..4 * b_columns)
+        .map(|index| CFloat32 {
+            r: index as f32 + 0.25,
+            i: -(index as f32) - 0.5,
+        })
+        .collect::<Vec<_>>();
     for polarization in frequency_b_polarizations {
         let dataset = frequency_b
             .new_dataset::<CFloat32>()
-            .shape((4, 4))
+            .shape((4, b_columns))
             .chunk((2, 2))
             .create(polarization)
             .unwrap();
         if !deferred_science_layout {
-            dataset.write_raw(&science).unwrap();
+            dataset.write_raw(&science_b).unwrap();
         }
     }
     {
@@ -860,21 +934,29 @@ fn create_source_fixture_with_identity(
             dataset.write_raw(&mask).unwrap();
         }
     }
-    super::write_vector(
-        &frequency_b,
-        "slantRange",
-        &[900_000.0_f64, 900_010.0, 900_020.0, 900_030.0],
-    )
-    .unwrap();
+    let (b_slant_range, b_valid_samples, b_slant_spacing) = if asymmetric_frequency_b {
+        (
+            vec![800_000.0_f64, 800_030.0],
+            [0_u32, 1, 0, 1, 0, 1, 0, 1],
+            30.0_f64,
+        )
+    } else {
+        (
+            vec![900_000.0_f64, 900_010.0, 900_020.0, 900_030.0],
+            [0_u32, 3, 0, 3, 0, 3, 0, 3],
+            10.0_f64,
+        )
+    };
+    super::write_vector(&frequency_b, "slantRange", &b_slant_range).unwrap();
     super::write_matrix(
         &frequency_b,
         "validSamplesSubSwath1",
         4,
         2,
-        &[0_u32, 3, 0, 3, 0, 3, 0, 3],
+        &b_valid_samples,
     )
     .unwrap();
-    super::write_scalar(&frequency_b, "slantRangeSpacing", &10.0_f64).unwrap();
+    super::write_scalar(&frequency_b, "slantRangeSpacing", &b_slant_spacing).unwrap();
     let identification = create_fixture_group(
         &file,
         track_object_times,
@@ -909,6 +991,10 @@ fn create_source_fixture_with_identity(
         ("productSpecificationVersion", product_specification_version),
     ] {
         super::write_ascii_scalar::<32>(&identification, name, value).unwrap();
+    }
+    if asymmetric_frequency_b {
+        super::write_ascii_scalar::<32>(&identification, "productVersion", "1.0.20").unwrap();
+        super::write_ascii_scalar::<32>(&identification, "compositeReleaseId", "P05036").unwrap();
     }
     let orbit = create_fixture_group(
         &file,
@@ -1095,7 +1181,11 @@ fn create_source_fixture_with_identity(
                 frequency_b_polarizations[2]
             ),
         ] {
-            file.dataset(&path).unwrap().write_raw(&science).unwrap();
+            if path.contains("/frequencyB/") {
+                file.dataset(&path).unwrap().write_raw(&science_b).unwrap();
+            } else {
+                file.dataset(&path).unwrap().write_raw(&science).unwrap();
+            }
         }
         file.dataset(&format!(
             "{science_root}/RSLC/swaths/frequencyA/inputDataExceptionMask"
