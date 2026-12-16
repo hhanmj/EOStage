@@ -2967,3 +2967,118 @@ fn segmented_download_validates_pinned_remote_validator_and_records_session_vali
         "resumed existing_meta segmented transfer on fresh session must record live RemoteValidator"
     );
 }
+
+#[test]
+fn segmented_worker_transient_drop_retries_in_place_within_first_attempt() {
+    let temp = TempDir::new("seg-worker-retry");
+    let payload = Arc::new(deterministic_payload(128 * 1024));
+    let expected_sha = sha256_hex(&payload);
+    let len = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let req_counter = Arc::new(AtomicUsize::new(0));
+    let drop_hits = Arc::clone(&req_counter);
+    let body = Arc::clone(&payload);
+    let server_handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_http_request(&mut stream);
+                    if req.is_empty() {
+                        continue;
+                    }
+                    let idx = drop_hits.fetch_add(1, Ordering::AcqRel);
+                    // Request 1 drops before HTTP headers (transient connect/TLS drop);
+                    // request 2 sends headers + half the slice and drops mid-stream.
+                    if idx == 1 {
+                        drop(stream);
+                        continue;
+                    }
+                    if let Some((start, end_inc)) = parse_range_header(&req, body.len()) {
+                        let slice = &body[start..=end_inc];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Connection: close\r\n\
+                             Accept-Ranges: bytes\r\n\
+                             ETag: \"etag-seg-retry\"\r\n\
+                             Content-Range: bytes {start}-{end_inc}/{}\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        if idx == 2 && slice.len() > 2048 {
+                            let _ = stream.write_all(&slice[..slice.len() / 2]);
+                            let _ = stream.flush();
+                            drop(stream);
+                            continue;
+                        }
+                        let _ = stream.write_all(slice);
+                        let _ = stream.flush();
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/seg_retry.bin");
+    let dest = temp.0.join("seg_retry.bin");
+    let transfer = HttpTransfer::new_with_proxy_policy(
+        TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(5),
+            chunk_size: 4 * 1024,
+            ..TransferOptions::default()
+        },
+        insar_core::ProxyPolicy::Direct,
+    )
+    .unwrap()
+    .with_per_file_segments(4)
+    .with_segment_threshold_bytes(32 * 1024)
+    .with_ssd_staging(false, false, None);
+
+    let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(len as u64))
+        .with_checksum(Some(
+            ResolvedChecksum::new("sha256", &expected_sha).unwrap(),
+        ));
+    let req = TransferRequest::new(
+        "task-seg-retry",
+        "item-seg-retry",
+        &url,
+        dest.clone(),
+        Some(len as u64),
+    )
+    .unwrap();
+    let mut session = transfer.resolved_session();
+    let outcome = transfer.download_resolved(
+        &req,
+        &asset,
+        AuthRefreshPolicyId::PublicAnonymousHttpsV1,
+        &mut session,
+        &|| false,
+        &|| false,
+        &mut |_| {},
+    );
+    stop.store(true, Ordering::Release);
+    server_handle.join().unwrap();
+
+    let ResolvedTransferResult::Finished(done) = outcome else {
+        panic!("expected Finished result");
+    };
+    assert_eq!(done.outcome, DownloadOutcome::Completed);
+    assert_eq!(done.attempt_count, 1);
+    assert_eq!(sha256_hex(&fs::read(&dest).unwrap()), expected_sha);
+    assert!(req_counter.load(Ordering::Acquire) >= 6);
+}

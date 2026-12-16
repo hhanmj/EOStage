@@ -106,6 +106,7 @@ export const downloads = {
   status: {
     converting: "转换中",
     downloading: "下载中",
+    verifying: "校验中",
     completed: "已完成",
     paused: "已暂停",
     failed: "已失败",

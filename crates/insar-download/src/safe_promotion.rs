@@ -15,19 +15,19 @@ thread_local! {
     };
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PromotionReadAudit {
     pub full_scans: u64,
     pub bytes_read: u64,
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) fn reset_promotion_read_audit_for_test() {
     PROMOTION_READ_AUDIT.with(|audit| audit.set((0, 0)));
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) fn promotion_read_audit_for_test() -> PromotionReadAudit {
     PROMOTION_READ_AUDIT.with(|audit| {
         let (full_scans, bytes_read) = audit.get();
@@ -329,12 +329,12 @@ fn sha256_file(
     file.seek(SeekFrom::Start(0))
         .map_err(|_| PromotionError::SourceUnavailable)?;
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 1024 * 1024];
     #[cfg(test)]
     let mut bytes_read = 0_u64;
     loop {
         if cancelled.is_some_and(|cancelled| cancelled()) {
-            return Err(PromotionError::SourceUnavailable);
+            return Err(PromotionError::Cancelled);
         }
         let count = file
             .read(&mut buffer)
@@ -372,6 +372,7 @@ pub(crate) enum PromotionOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub(crate) enum PromotionError {
+    Cancelled,
     SourceUnavailable,
     ParentMismatch,
     DestinationNotRegular,
@@ -385,6 +386,7 @@ pub(crate) enum PromotionError {
 impl fmt::Display for PromotionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::Cancelled => "safe promotion was cancelled",
             Self::SourceUnavailable => "safe promotion source is unavailable",
             Self::ParentMismatch => "safe promotion requires one destination parent",
             Self::DestinationNotRegular => "safe promotion destination is not a regular file",
@@ -454,6 +456,14 @@ pub(crate) fn promotion_backup_path_for_qualification_test(destination: &Path) -
         .unwrap_or_else(|| PathBuf::from(".insar-promotion-unavailable"))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnixInstallMode {
+    DirectRename,
+    HardlinkExchange,
+    StagedCopy,
+}
+
 fn promote_with_hooks(
     artifact: &VerifiedClosedArtifact,
     destination: &Path,
@@ -506,35 +516,66 @@ fn promote_with_hooks(
         };
     }
 
-    if install_bound_source(
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", target_os = "macos")),
+        allow(clippy::let_unit_value, unused_variables)
+    )]
+    let install_mode = match install_bound_source(
         artifact,
         &source_guard,
         destination,
         &slot.staging,
         backup.as_ref(),
         cancelled,
-    )
-    .is_err()
-    {
-        let recovered =
-            !hooks.fail_restore() && recover_before_install(destination, backup.as_ref(), &slot);
-        let _ = reservation.release();
-        return if backup.is_some() && recovered {
-            Err(PromotionError::ReplacementFailedRecovered)
-        } else if backup.is_none() && recovered {
-            Err(PromotionError::PromotionFailed)
-        } else {
-            Err(PromotionError::RecoveryRequired)
-        };
-    }
+    ) {
+        Ok(mode) => mode,
+        Err(install_error) => {
+            let recovered = !hooks.fail_restore()
+                && recover_before_install(destination, backup.as_ref(), &slot);
+            let _ = reservation.release();
+            // Residue at the staging name means cleanup is unconfirmed.
+            let staging_clear = matches!(entry_kind(&slot.staging), Ok(EntryKind::Missing));
+            return if recovered && !staging_clear {
+                Err(PromotionError::RecoveryRequired)
+            } else if recovered && matches!(install_error, PromotionError::Cancelled) {
+                Err(PromotionError::Cancelled)
+            } else if backup.is_some() && recovered {
+                Err(PromotionError::ReplacementFailedRecovered)
+            } else if backup.is_none() && recovered {
+                Err(PromotionError::PromotionFailed)
+            } else {
+                Err(PromotionError::RecoveryRequired)
+            };
+        }
+    };
 
-    let installed_verified = !hooks.fail_post_install_verification()
-        && verify_installed_artifact(artifact, &source_guard, destination, cancelled).is_ok();
-    if !installed_verified {
+    let verify_result = if hooks.fail_post_install_verification() {
+        Err(PromotionError::RecoveryRequired)
+    } else {
+        verify_installed_artifact(
+            artifact,
+            &source_guard,
+            destination,
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            install_mode,
+            cancelled,
+        )
+    };
+    if let Err(verify_error) = verify_result {
         let recovered = !hooks.fail_restore()
-            && recover_after_install(artifact, &source_guard, destination, backup.as_ref(), &slot);
+            && recover_after_install(
+                artifact,
+                &source_guard,
+                destination,
+                backup.as_ref(),
+                &slot,
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+                install_mode,
+            );
         let _ = reservation.release();
-        return if recovered && backup.is_some() {
+        return if recovered && matches!(verify_error, PromotionError::Cancelled) {
+            Err(PromotionError::Cancelled)
+        } else if recovered && backup.is_some() {
             Err(PromotionError::ReplacementFailedRecovered)
         } else if recovered {
             Err(PromotionError::PromotionFailed)
@@ -543,9 +584,24 @@ fn promote_with_hooks(
         };
     }
 
-    if !finalize_source_after_success(artifact, &source_guard, destination, &slot) {
+    if !finalize_source_after_success(
+        artifact,
+        &source_guard,
+        destination,
+        &slot,
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        install_mode,
+    ) {
         let recovered = !hooks.fail_restore()
-            && recover_after_install(artifact, &source_guard, destination, backup.as_ref(), &slot);
+            && recover_after_install(
+                artifact,
+                &source_guard,
+                destination,
+                backup.as_ref(),
+                &slot,
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+                install_mode,
+            );
         let _ = reservation.release();
         return if recovered && backup.is_some() {
             Err(PromotionError::ReplacementFailedRecovered)
@@ -554,9 +610,24 @@ fn promote_with_hooks(
         };
     }
 
-    if !is_installed_post_state(artifact, &source_guard, destination, &slot) {
+    if !is_installed_post_state(
+        artifact,
+        &source_guard,
+        destination,
+        &slot,
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        install_mode,
+    ) {
         let recovered = !hooks.fail_restore()
-            && recover_after_install(artifact, &source_guard, destination, backup.as_ref(), &slot);
+            && recover_after_install(
+                artifact,
+                &source_guard,
+                destination,
+                backup.as_ref(),
+                &slot,
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+                install_mode,
+            );
         let _ = reservation.release();
         return if recovered && backup.is_some() {
             Err(PromotionError::ReplacementFailedRecovered)
@@ -574,10 +645,14 @@ fn promote_with_hooks(
         None => true,
     };
     let reservation_removed = reservation.release();
-    if backup_removed
-        && reservation_removed
-        && !source_cleanup_residue(artifact, &source_guard, &slot)
-    {
+    let source_residue = source_cleanup_residue(
+        artifact,
+        &source_guard,
+        &slot,
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        install_mode,
+    );
+    if backup_removed && reservation_removed && !source_residue {
         Ok(PromotionOutcome::Installed)
     } else {
         Ok(PromotionOutcome::InstalledWithBackupResidue)
@@ -588,28 +663,59 @@ fn verify_installed_artifact(
     artifact: &VerifiedClosedArtifact,
     source_guard: &File,
     destination: &Path,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    install_mode: UnixInstallMode,
     cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(), PromotionError> {
     let installed = open_installed_artifact(destination)?;
-    if promotion_bound_identity(source_guard)? != artifact.source_identity {
-        return Err(PromotionError::RecoveryRequired);
-    }
     let installed_status = promotion_file_status(&installed)?;
     #[cfg(windows)]
-    if installed_status.identity != artifact.source_identity || installed_status.links != 1 {
-        return Err(PromotionError::RecoveryRequired);
+    {
+        if promotion_bound_identity(source_guard)? != artifact.source_identity {
+            return Err(PromotionError::RecoveryRequired);
+        }
+        if installed_status.identity != artifact.source_identity || installed_status.links != 1 {
+            return Err(PromotionError::RecoveryRequired);
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    if installed_status.identity.size != artifact.source_identity.size
-        || installed_status.links != 1
-    {
-        return Err(PromotionError::RecoveryRequired);
+    match install_mode {
+        UnixInstallMode::DirectRename => {
+            let Some(live_identity) = live_source_identity_matches(source_guard, artifact) else {
+                return Err(PromotionError::RecoveryRequired);
+            };
+            if installed_status.identity != live_identity || installed_status.links != 1 {
+                return Err(PromotionError::RecoveryRequired);
+            }
+        }
+        UnixInstallMode::HardlinkExchange => {
+            if promotion_bound_identity(source_guard)? != artifact.source_identity {
+                return Err(PromotionError::RecoveryRequired);
+            }
+            if installed_status.identity != artifact.source_identity || installed_status.links != 2
+            {
+                return Err(PromotionError::RecoveryRequired);
+            }
+        }
+        UnixInstallMode::StagedCopy => {
+            if promotion_bound_identity(source_guard)? != artifact.source_identity {
+                return Err(PromotionError::RecoveryRequired);
+            }
+            if installed_status.identity.size != artifact.source_identity.size
+                || installed_status.links != 1
+            {
+                return Err(PromotionError::RecoveryRequired);
+            }
+        }
     }
     #[cfg(all(
         not(windows),
         not(any(target_os = "linux", target_os = "android", target_os = "macos"))
     ))]
-    return Err(PromotionError::RecoveryRequired);
+    {
+        let _ = (source_guard, installed_status);
+        return Err(PromotionError::RecoveryRequired);
+    }
     if sha256_file(&installed, cancelled)? != artifact.source_sha256 {
         return Err(PromotionError::RecoveryRequired);
     }
@@ -649,13 +755,34 @@ fn is_installed_post_state(
     source_guard: &File,
     destination: &Path,
     slot: &PromotionSlotPaths,
+    install_mode: UnixInstallMode,
 ) -> bool {
-    let Some(live_identity) = live_source_identity_matches(source_guard, artifact) else {
+    if !matches!(entry_kind(artifact.source()), Ok(EntryKind::Missing)) {
         return false;
-    };
-    matches!(entry_kind(artifact.source()), Ok(EntryKind::Missing))
-        && path_matches_single_link_with_sha(destination, artifact, None)
-        && path_matches_identity(&slot.restore, &live_identity)
+    }
+    match install_mode {
+        UnixInstallMode::DirectRename => {
+            let Some(live_identity) = live_source_identity_matches(source_guard, artifact) else {
+                return false;
+            };
+            path_matches_single_link(destination, &live_identity)
+                && matches!(entry_kind(&slot.restore), Ok(EntryKind::Missing))
+        }
+        UnixInstallMode::HardlinkExchange => {
+            promotion_bound_identity(source_guard).ok().as_ref() == Some(&artifact.source_identity)
+                && path_matches_identity(destination, &artifact.source_identity)
+                && path_matches_identity(&slot.restore, &artifact.source_identity)
+        }
+        UnixInstallMode::StagedCopy => {
+            let Some(live_identity) = live_source_identity_matches(source_guard, artifact) else {
+                return false;
+            };
+            open_installed_artifact(destination)
+                .and_then(|file| promotion_source_identity(&file))
+                .is_ok_and(|identity| identity.size == live_identity.size)
+                && path_matches_identity(&slot.restore, &live_identity)
+        }
+    }
 }
 
 #[cfg(all(
@@ -1247,6 +1374,53 @@ fn install_bound_source(
     rename_windows_handle(source_guard, destination, false)
 }
 
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+std::thread_local! {
+    static FORCE_STAGED_COPY_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+struct ForceStagedCopyGuard(bool);
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+impl ForceStagedCopyGuard {
+    fn enter() -> Self {
+        let previous = FORCE_STAGED_COPY_FOR_TEST.with(|flag| flag.replace(true));
+        Self(previous)
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+impl Drop for ForceStagedCopyGuard {
+    fn drop(&mut self) {
+        FORCE_STAGED_COPY_FOR_TEST.with(|flag| flag.set(self.0));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn force_staged_copy_for_test() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_STAGED_COPY_FOR_TEST.with(|flag| flag.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn install_bound_source(
     artifact: &VerifiedClosedArtifact,
@@ -1255,7 +1429,32 @@ fn install_bound_source(
     staging: &Path,
     backup: Option<&BoundBackup>,
     cancelled: Option<&(dyn Fn() -> bool + Sync)>,
-) -> Result<(), PromotionError> {
+) -> Result<UnixInstallMode, PromotionError> {
+    let use_exchange = match backup {
+        #[cfg(target_os = "macos")]
+        Some(b) if b.moved => None,
+        other => other,
+    };
+    let Some(backup) = use_exchange else {
+        rename_unix_noreplace(artifact.source(), destination)?;
+        return Ok(UnixInstallMode::DirectRename);
+    };
+
+    if !force_staged_copy_for_test() && link_retained_file(source_guard, staging).is_ok() {
+        let status = open_promotion_source(staging)
+            .and_then(|file| promotion_file_status(&file))
+            .map_err(|_| PromotionError::RecoveryRequired)?;
+        if status.identity != artifact.source_identity || status.links != 2 {
+            return Err(PromotionError::RecoveryRequired);
+        }
+        rename_unix_exchange(staging, destination)?;
+        if path_matches_identity(staging, &backup.identity) {
+            return Ok(UnixInstallMode::HardlinkExchange);
+        }
+        let _ = rename_unix_exchange(staging, destination);
+        return Err(PromotionError::RecoveryRequired);
+    }
+
     copy_retained_artifact(artifact, source_guard, staging, cancelled)?;
     let status = open_promotion_source(staging)
         .and_then(|file| promotion_file_status(&file))
@@ -1263,32 +1462,12 @@ fn install_bound_source(
     if status.identity.size != artifact.source_identity.size || status.links != 1 {
         return Err(PromotionError::RecoveryRequired);
     }
-    let use_exchange = match backup {
-        #[cfg(target_os = "macos")]
-        Some(b) if b.moved => None,
-        other => other,
-    };
-    match use_exchange {
-        Some(backup) => {
-            rename_unix_exchange(staging, destination)?;
-            if path_matches_single_link_with_sha(destination, artifact, cancelled)
-                && path_matches_identity(staging, &backup.identity)
-            {
-                Ok(())
-            } else {
-                let _ = rename_unix_exchange(staging, destination);
-                Err(PromotionError::RecoveryRequired)
-            }
-        }
-        None => rename_unix_noreplace(staging, destination).and_then(|()| {
-            if path_matches_single_link_with_sha(destination, artifact, cancelled)
-                && matches!(entry_kind(staging), Ok(EntryKind::Missing))
-            {
-                Ok(())
-            } else {
-                Err(PromotionError::RecoveryRequired)
-            }
-        }),
+    rename_unix_exchange(staging, destination)?;
+    if path_matches_identity(staging, &backup.identity) {
+        Ok(UnixInstallMode::StagedCopy)
+    } else {
+        let _ = rename_unix_exchange(staging, destination);
+        Err(PromotionError::RecoveryRequired)
     }
 }
 
@@ -1395,8 +1574,6 @@ fn copy_retained_artifact(
     staging: &Path,
     cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(), PromotionError> {
-    use std::io::Write;
-
     if entry_kind(staging)? != EntryKind::Missing {
         return Err(PromotionError::RecoveryRequired);
     }
@@ -1406,15 +1583,61 @@ fn copy_retained_artifact(
     source
         .seek(SeekFrom::Start(0))
         .map_err(|_| PromotionError::SourceUnavailable)?;
+    // This handle is the only proof of which file the copy created. It stays
+    // open through the copy, the verification and any cleanup: an open inode
+    // cannot be freed, so a file recreated at the staging name afterwards can
+    // never share its device/inode pair and be mistaken for it.
     let mut destination = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(staging)
         .map_err(|_| PromotionError::PromotionFailed)?;
-    let mut buffer = [0_u8; 1024 * 1024];
+    let outcome =
+        match fill_staged_copy(artifact, &mut source, &mut destination, staging, cancelled) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // A failed or cancelled copy is only a clean failure when the
+                // staging name is confirmed absent afterwards: the file we created
+                // was unlinked, or it is already gone. A different file at the
+                // name (a swap) is never touched and an unlink failure leaves
+                // residue; both need manual recovery.
+                if discard_staged_copy(staging, &destination) {
+                    Err(error)
+                } else {
+                    Err(PromotionError::RecoveryRequired)
+                }
+            }
+        };
+    drop(destination);
+    outcome
+}
+
+/// Removes the staging name only while it still refers to the file behind the
+/// retained `created` handle. Returns whether the name is confirmed absent.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn discard_staged_copy(staging: &Path, created: &File) -> bool {
+    match promotion_bound_identity(created) {
+        Ok(identity) => unlink_verified_residue(staging, &identity),
+        // The created file has no name left (or cannot be inspected), so
+        // nothing at the staging name can be it: only an absent name is clean.
+        Err(_) => matches!(entry_kind(staging), Ok(EntryKind::Missing)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn fill_staged_copy(
+    artifact: &VerifiedClosedArtifact,
+    source: &mut File,
+    destination: &mut File,
+    staging: &Path,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), PromotionError> {
+    use std::io::Write;
+
+    let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         if cancelled.is_some_and(|cancelled| cancelled()) {
-            return Err(PromotionError::PromotionFailed);
+            return Err(PromotionError::Cancelled);
         }
         let count = source
             .read(&mut buffer)
@@ -1429,11 +1652,13 @@ fn copy_retained_artifact(
     destination
         .sync_all()
         .map_err(|_| PromotionError::PromotionFailed)?;
-    drop(destination);
-    if !path_matches_single_link_with_sha(staging, artifact, cancelled) {
+    // The name must still be the file just written before its content counts.
+    let staged_now =
+        open_installed_artifact(staging).and_then(|file| promotion_bound_identity(&file))?;
+    if staged_now != promotion_bound_identity(destination)? {
         return Err(PromotionError::RecoveryRequired);
     }
-    Ok(())
+    verify_single_link_with_sha(staging, artifact, cancelled)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1566,21 +1791,29 @@ fn path_matches_single_link(path: &Path, identity: &PromotionSourceIdentity) -> 
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn verify_single_link_with_sha(
+    path: &Path,
+    artifact: &VerifiedClosedArtifact,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), PromotionError> {
+    let file = open_installed_artifact(path)?;
+    let status = promotion_file_status(&file)?;
+    if status.links != 1 || status.identity.size != artifact.source_identity.size {
+        return Err(PromotionError::RecoveryRequired);
+    }
+    if sha256_file(&file, cancelled)? != artifact.source_sha256 {
+        return Err(PromotionError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn path_matches_single_link_with_sha(
     path: &Path,
     artifact: &VerifiedClosedArtifact,
     cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> bool {
-    open_installed_artifact(path)
-        .and_then(|file| {
-            let status = promotion_file_status(&file)?;
-            if status.links != 1 || status.identity.size != artifact.source_identity.size {
-                return Err(PromotionError::RecoveryRequired);
-            }
-            sha256_file(&file, cancelled)
-        })
-        .map(|sha256| sha256 == artifact.source_sha256)
-        .unwrap_or(false)
+    verify_single_link_with_sha(path, artifact, cancelled).is_ok()
 }
 
 #[cfg(windows)]
@@ -1610,11 +1843,9 @@ fn recover_before_install(
     };
     #[cfg(target_os = "macos")]
     if backup.moved {
-        let staging_clear = match entry_kind(&slot.staging) {
-            Ok(EntryKind::Missing) => true,
-            Ok(EntryKind::Regular) => remove_staged_copy(slot),
-            Ok(EntryKind::Other) | Err(_) => false,
-        };
+        // No staged copy is created for a moved backup, so any file at the
+        // staging name is foreign and is never removed here.
+        let staging_clear = matches!(entry_kind(&slot.staging), Ok(EntryKind::Missing));
         return staging_clear
             && rename_unix_noreplace(&backup.path, destination).is_ok()
             && live_backup_identity_matches(backup)
@@ -1675,24 +1906,31 @@ fn recover_after_install(
     destination: &Path,
     backup: Option<&BoundBackup>,
     slot: &PromotionSlotPaths,
+    install_mode: UnixInstallMode,
 ) -> bool {
-    #[cfg(target_os = "macos")]
-    let moved_mode = backup.is_some_and(|b| b.moved) || !use_hard_link_backup(destination);
-    #[cfg(not(target_os = "macos"))]
-    let moved_mode = false;
-
-    let source_restored = if moved_mode {
-        if matches!(entry_kind(artifact.source()), Ok(EntryKind::Missing)) {
-            rename_unix_noreplace(&slot.restore, artifact.source()).is_ok()
-                && live_source_identity_matches(source_guard, artifact)
-                    .is_some_and(|live| path_matches_identity(artifact.source(), &live))
-                && matches!(entry_kind(&slot.restore), Ok(EntryKind::Missing))
-        } else {
-            live_source_identity_matches(source_guard, artifact)
-                .is_some_and(|live| path_matches_identity(artifact.source(), &live))
-                && matches!(entry_kind(&slot.restore), Ok(EntryKind::Missing))
+    if matches!(install_mode, UnixInstallMode::DirectRename) {
+        let source_restored = matches!(entry_kind(artifact.source()), Ok(EntryKind::Missing))
+            && rename_unix_noreplace(destination, artifact.source()).is_ok()
+            && matches!(entry_kind(destination), Ok(EntryKind::Missing))
+            && live_source_identity_matches(source_guard, artifact)
+                .is_some_and(|live| path_matches_single_link(artifact.source(), &live));
+        if !source_restored {
+            return false;
         }
-    } else {
+        return match backup {
+            #[cfg(target_os = "macos")]
+            Some(backup) if backup.moved => {
+                rename_unix_noreplace(&backup.path, destination).is_ok()
+                    && live_backup_identity_matches(backup)
+                        .is_some_and(|live| path_matches_single_link(destination, &live))
+                    && matches!(entry_kind(&backup.path), Ok(EntryKind::Missing))
+            }
+            Some(_) => false,
+            None => true,
+        };
+    }
+
+    let source_restored = {
         let restored = if matches!(entry_kind(artifact.source()), Ok(EntryKind::Missing)) {
             link_retained_file(source_guard, artifact.source()).is_ok()
                 && path_matches_identity(artifact.source(), &artifact.source_identity)
@@ -1705,18 +1943,24 @@ fn recover_after_install(
     if !source_restored {
         return false;
     }
+
+    if matches!(install_mode, UnixInstallMode::HardlinkExchange) {
+        return match backup {
+            Some(backup) => {
+                rename_unix_exchange(&slot.staging, destination).is_ok()
+                    && path_matches_identity(destination, &backup.identity)
+                    && path_matches_identity(&backup.path, &backup.identity)
+                    && path_matches_identity(&slot.staging, &artifact.source_identity)
+                    && unlink_verified_residue(&slot.staging, &artifact.source_identity)
+                    && unlink_verified_residue(&backup.path, &backup.identity)
+                    && path_matches_single_link(destination, &backup.identity)
+                    && path_matches_single_link(artifact.source(), &artifact.source_identity)
+            }
+            None => false,
+        };
+    }
+
     match backup {
-        #[cfg(target_os = "macos")]
-        Some(backup) if backup.moved => {
-            rename_unix_noreplace(destination, &slot.staging).is_ok()
-                && matches!(entry_kind(destination), Ok(EntryKind::Missing))
-                && path_matches_single_link_with_sha(&slot.staging, artifact, None)
-                && remove_staged_copy(slot)
-                && rename_unix_noreplace(&backup.path, destination).is_ok()
-                && live_backup_identity_matches(backup)
-                    .is_some_and(|live| path_matches_single_link(destination, &live))
-                && matches!(entry_kind(&backup.path), Ok(EntryKind::Missing))
-        }
         Some(backup) => {
             rename_unix_exchange(&slot.staging, destination).is_ok()
                 && path_matches_identity(destination, &backup.identity)
@@ -1792,16 +2036,19 @@ fn finalize_source_after_success(
     source_guard: &File,
     _destination: &Path,
     slot: &PromotionSlotPaths,
+    install_mode: UnixInstallMode,
 ) -> bool {
+    if matches!(install_mode, UnixInstallMode::DirectRename) {
+        return matches!(entry_kind(artifact.source()), Ok(EntryKind::Missing))
+            && matches!(entry_kind(&slot.restore), Ok(EntryKind::Missing));
+    }
     // POSIX has no compare-and-unlink-by-open-handle primitive. Move the
     // source name into the private promotion slot and retain it as cleanup
     // residue instead of performing an identity-check/pathname-unlink pair.
-    // Checking the live `source_guard` handle preserves binding even on
-    // macOS exFAT where `rename()` updates the directory-entry `st_ino`.
     matches!(entry_kind(&slot.restore), Ok(EntryKind::Missing))
         && rename_unix_noreplace(artifact.source(), &slot.restore).is_ok()
-        && live_source_identity_matches(source_guard, artifact)
-            .is_some_and(|live_identity| path_matches_identity(&slot.restore, &live_identity))
+        && promotion_bound_identity(source_guard).ok().as_ref() == Some(&artifact.source_identity)
+        && path_matches_identity(&slot.restore, &artifact.source_identity)
         && matches!(entry_kind(artifact.source()), Ok(EntryKind::Missing))
 }
 
@@ -1881,9 +2128,13 @@ fn source_cleanup_residue(
     artifact: &VerifiedClosedArtifact,
     source_guard: &File,
     slot: &PromotionSlotPaths,
+    install_mode: UnixInstallMode,
 ) -> bool {
-    live_source_identity_matches(source_guard, artifact)
-        .is_none_or(|identity| !unlink_verified_residue(&slot.restore, &identity))
+    if matches!(install_mode, UnixInstallMode::DirectRename) {
+        return false;
+    }
+    promotion_bound_identity(source_guard).ok().as_ref() != Some(&artifact.source_identity)
+        || !unlink_verified_residue(&slot.restore, &artifact.source_identity)
 }
 
 #[cfg(all(
@@ -2157,6 +2408,302 @@ mod macos_noreplace_tests {
         )
         .unwrap_err();
         assert_eq!(retry_err, PromotionError::RecoveryRequired);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moved_backup_uses_direct_rename_without_extra_source_scans() {
+        use sha2::{Digest, Sha256};
+
+        let _guard = ForceMovedBackupGuard::enter();
+        let dir = temp_dir("moved-zero-extra-scan");
+        let dst = dir.join("scene.h5");
+        fs::write(&dst, b"old-scene-payload").unwrap();
+
+        let src = dir.join("scene.h5.part");
+        let payload = b"new-scene-streamed-payload";
+        fs::write(&src, payload).unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(payload));
+
+        reset_promotion_read_audit_for_test();
+        let outcome = promote_verified_closed_artifact(
+            VerifiedClosedArtifact::after_streaming_integrity(
+                src.clone(),
+                payload.len() as u64,
+                sha256.clone(),
+            )
+            .unwrap(),
+            &dst,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::Installed);
+        assert_eq!(
+            promotion_read_audit_for_test(),
+            PromotionReadAudit {
+                full_scans: 2,
+                bytes_read: 2 * payload.len() as u64,
+            }
+        );
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        assert!(!src.exists());
+        assert!(no_residue(&dir));
+
+        let src_retry = dir.join("scene.h5.part2");
+        fs::write(&src_retry, b"replacement-payload").unwrap();
+        reset_promotion_read_audit_for_test();
+        let err = promote_verified_closed_with_failpoint_for_test(
+            VerifiedClosedArtifact::after_streaming_integrity(
+                src_retry.clone(),
+                b"replacement-payload".len() as u64,
+                format!("{:x}", Sha256::digest(b"replacement-payload")),
+            )
+            .unwrap(),
+            &dst,
+            SafePromotionTestFailpoint::FailPostInstallVerification,
+        )
+        .unwrap_err();
+        assert_eq!(err, PromotionError::ReplacementFailedRecovered);
+        assert_eq!(
+            promotion_read_audit_for_test(),
+            PromotionReadAudit {
+                full_scans: 1,
+                bytes_read: b"replacement-payload".len() as u64,
+            }
+        );
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        assert_eq!(fs::read(&src_retry).unwrap(), b"replacement-payload");
+        assert!(no_residue(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+mod unix_staged_copy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "insar-staged-copy-{label}-{}-{nonce}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn no_residue(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| {
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".insar-promotion-")
+            })
+    }
+
+    #[test]
+    fn staged_copy_fallback_validates_content_without_requiring_source_inode() {
+        let _guard = ForceStagedCopyGuard::enter();
+        let dir = temp_dir("replace");
+        let src = dir.join("scene.h5.part");
+        let dst = dir.join("scene.h5");
+        let old_payload = b"prior-installed-scene";
+        let new_payload = b"replacement-scene-verified-payload";
+        fs::write(&dst, old_payload).unwrap();
+        fs::write(&src, new_payload).unwrap();
+
+        let source_identity = promotion_source_identity(&open_promotion_source(&src).unwrap())
+            .expect("source identity");
+        let outcome = promote_verified_closed_artifact(
+            VerifiedClosedArtifact::for_qualification_test(src.clone()),
+            &dst,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, PromotionOutcome::Installed);
+        assert_eq!(fs::read(&dst).unwrap(), new_payload);
+        assert!(!src.exists());
+        assert!(no_residue(&dir));
+        let installed_identity = promotion_source_identity(&open_installed_artifact(&dst).unwrap())
+            .expect("installed identity");
+        assert_ne!(
+            installed_identity.file_id, source_identity.file_id,
+            "StagedCopy must install a fresh copied inode validated by size, link count, and SHA-256"
+        );
+        assert_eq!(installed_identity.size, new_payload.len() as u64);
+
+        // FailPostInstallVerification under StagedCopy recovers prior destination and source.
+        let src_fail = dir.join("scene.h5.part.fail");
+        fs::write(&src_fail, b"aborted-replacement").unwrap();
+        let err = promote_verified_closed_with_failpoint_for_test(
+            VerifiedClosedArtifact::for_qualification_test(src_fail.clone()),
+            &dst,
+            SafePromotionTestFailpoint::FailPostInstallVerification,
+        )
+        .unwrap_err();
+        assert_eq!(err, PromotionError::ReplacementFailedRecovered);
+        assert_eq!(fs::read(&dst).unwrap(), new_payload);
+        assert_eq!(fs::read(&src_fail).unwrap(), b"aborted-replacement");
+        assert!(no_residue(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn staging_path(dir: &Path) -> Option<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().ends_with(".staging"))
+    }
+
+    #[test]
+    fn staged_copy_cancelled_after_partial_write_removes_staging_and_recovers() {
+        let _guard = ForceStagedCopyGuard::enter();
+        let dir = temp_dir("cancel-partial");
+        let src = dir.join("scene.h5.part");
+        let dst = dir.join("scene.h5");
+        let old_payload = b"prior-installed-scene";
+        // Larger than the 1 MiB copy buffer so cancellation lands after a
+        // chunk was already written into the staging file.
+        let new_payload = vec![7_u8; 3 * 1024 * 1024];
+        fs::write(&dst, old_payload).unwrap();
+        fs::write(&src, &new_payload).unwrap();
+
+        let saw_partial_staging = AtomicBool::new(false);
+        let err = promote_verified_closed_artifact(
+            VerifiedClosedArtifact::for_qualification_test(src.clone()),
+            &dst,
+            Some(&|| {
+                // Only true once the staging file exists and holds bytes, so
+                // the cancel can never fire during source verification.
+                let partial = staging_path(&dir)
+                    .and_then(|path| fs::metadata(path).ok())
+                    .is_some_and(|meta| meta.len() > 0);
+                if partial {
+                    saw_partial_staging.store(true, Ordering::Release);
+                }
+                partial
+            }),
+        )
+        .unwrap_err();
+
+        assert!(saw_partial_staging.load(Ordering::Acquire));
+        assert_eq!(err, PromotionError::Cancelled);
+        assert!(staging_path(&dir).is_none(), "staging file must be removed");
+        assert_eq!(fs::read(&dst).unwrap(), old_payload);
+        assert_eq!(fs::read(&src).unwrap(), new_payload);
+        assert!(no_residue(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_copy_cancelled_with_swapped_staging_file_requires_recovery_and_keeps_it() {
+        let _guard = ForceStagedCopyGuard::enter();
+        let dir = temp_dir("cancel-swapped");
+        let src = dir.join("scene.h5.part");
+        let dst = dir.join("scene.h5");
+        let old_payload = b"prior-installed-scene";
+        let new_payload = vec![9_u8; 3 * 1024 * 1024];
+        fs::write(&dst, old_payload).unwrap();
+        fs::write(&src, &new_payload).unwrap();
+
+        let swapped_payload = b"unrelated-file-swapped-into-staging";
+        let swapped = AtomicBool::new(false);
+        let err = promote_verified_closed_artifact(
+            VerifiedClosedArtifact::for_qualification_test(src.clone()),
+            &dst,
+            Some(&|| {
+                let Some(staging) = staging_path(&dir) else {
+                    return false;
+                };
+                if !swapped.swap(true, Ordering::AcqRel) {
+                    // Replace the file the copy created with a different one
+                    // by renaming over it, so the inode cannot be reused.
+                    let other = dir.join("unrelated.tmp");
+                    fs::write(&other, swapped_payload).unwrap();
+                    fs::rename(&other, &staging).unwrap();
+                }
+                true
+            }),
+        )
+        .unwrap_err();
+
+        assert!(swapped.load(Ordering::Acquire));
+        assert_eq!(
+            err,
+            PromotionError::RecoveryRequired,
+            "unconfirmed staging cleanup must not report a recovered cancellation"
+        );
+        let staging = staging_path(&dir).expect("swapped staging file must survive");
+        assert_eq!(
+            fs::read(&staging).unwrap(),
+            swapped_payload,
+            "a file that is not the one the copy created must never be unlinked"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), old_payload);
+        assert_eq!(fs::read(&src).unwrap(), new_payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_copy_cleanup_is_confirmed_by_the_created_file_identity() {
+        let dir = temp_dir("cleanup-identity");
+        let staging = dir.join("slot.staging");
+        let created = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .unwrap();
+
+        // Unlink and recreate the name while the original handle stays open:
+        // the replacement can then never reuse the original device/inode.
+        fs::remove_file(&staging).unwrap();
+        fs::write(&staging, b"someone-elses-file").unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            let original = created.metadata().unwrap();
+            let replacement = fs::metadata(&staging).unwrap();
+            assert!(
+                (original.dev(), original.ino()) != (replacement.dev(), replacement.ino()),
+                "a live handle pins its inode"
+            );
+        }
+
+        // A different file at the name is refused and kept.
+        assert!(!discard_staged_copy(&staging, &created));
+        assert_eq!(fs::read(&staging).unwrap(), b"someone-elses-file");
+
+        // Once the foreign file is gone the unlinked original leaves the name
+        // confirmed absent.
+        fs::remove_file(&staging).unwrap();
+        assert!(discard_staged_copy(&staging, &created));
+
+        // A created file that still owns the name is removed through its handle.
+        let created_again = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .unwrap();
+        assert!(discard_staged_copy(&staging, &created_again));
+        assert!(!staging.exists());
+
+        // A name that is already gone counts as confirmed clean.
+        assert!(discard_staged_copy(&staging, &created_again));
+        drop((created, created_again));
         let _ = fs::remove_dir_all(&dir);
     }
 }

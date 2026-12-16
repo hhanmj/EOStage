@@ -190,12 +190,12 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   return { pages, retry };
 }
 
-function sceneStatusWord(status: TaskLifecycleStatus): MessageKey {
+function sceneStatusWord(status: TaskLifecycleStatus, finalizing = false): MessageKey {
   switch (status) {
     case "completed":
       return "downloads.status.completed";
     case "running":
-      return "downloads.status.downloading";
+      return finalizing ? "downloads.status.verifying" : "downloads.status.downloading";
     case "paused":
       return "downloads.status.paused";
     case "failed":
@@ -549,6 +549,22 @@ export function DownloadTaskRow({
   const percent = hasTotalBytes
     ? Math.min(100, Math.round((task.done_bytes / task.total_bytes!) * 100))
     : null;
+  const runningSceneItems = sceneItems?.filter((item) => item.status === "running") ?? [];
+  const hasActiveSpeed =
+    typeof task.bytes_per_second === "number" && task.bytes_per_second > 0;
+  const allRunningItemsFinalizing =
+    runningSceneItems.length > 0 &&
+    runningSceneItems.every(
+      (item) =>
+        typeof item.total_bytes === "number" &&
+        item.total_bytes > 0 &&
+        item.done_bytes >= item.total_bytes,
+    );
+  const isTaskFinalizing =
+    task.status === "running" &&
+    task.category !== "dem_convert" &&
+    !hasActiveSpeed &&
+    ((hasTotalBytes && task.done_bytes >= task.total_bytes!) || allRunningItemsFinalizing);
 
   const progressFillClass =
     task.status === "completed"
@@ -637,13 +653,13 @@ export function DownloadTaskRow({
         }),
       });
     }
-    if (task.status === "running") {
+    if (task.status === "running" && !isTaskFinalizing) {
       line2Parts.push({
         text: t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }),
         isSpeed: true,
       });
     }
-    if (task.status === "running" && eta.kind !== "hidden") {
+    if (task.status === "running" && !isTaskFinalizing && eta.kind !== "hidden") {
       line2Parts.push({ text: eta.textZh });
     }
   }
@@ -967,7 +983,11 @@ export function DownloadTaskRow({
               {t("shell.titlebar.taskStatus.gacosSubmitted")}
             </span>
           ) : (
-            <StatusBadge status={task.status} category={task.category} />
+            <StatusBadge
+              status={task.status}
+              category={task.category}
+              finalizing={isTaskFinalizing}
+            />
           )}
 
           {!compact && isTaskInQueue(task.status) && !isHistoryRow && onTogglePriority && (
@@ -1127,6 +1147,9 @@ export function DownloadTaskRow({
                     ? 100
                     : 0;
 
+                const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
                 return (
                   <React.Fragment key={`scene:${item.item_id ?? item.scene_id}`}>
                     <div
@@ -1172,7 +1195,7 @@ export function DownloadTaskRow({
                           )}
                         </span>
                         <span className="text-xs text-sp-text-muted shrink-0 w-14 text-right">
-                          {t(sceneStatusWord(item.status))}
+                          {t(sceneStatusWord(item.status, isFinalizingItem))}
                         </span>
                         {!compact &&
                           !isGacosWebform &&
@@ -1239,7 +1262,10 @@ export function DownloadTaskRow({
                         const cleanReason =
                           stripInternalDiagnosticSuffix(item.failure.reason_zh) ||
                           item.failure.reason_zh;
-                        return (
+                        const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
+                return (
                           <div
                             className="pl-4 text-xs text-sp-danger-text truncate"
                             title={cleanReason}
@@ -1251,7 +1277,10 @@ export function DownloadTaskRow({
                       {isDem && (() => {
                         const deliverables = extractDemDeliverables(item);
                         if (deliverables.length === 0) return null;
-                        return (
+                        const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
+                return (
                           <div
                             data-testid="dem-deliverables-list"
                             className="mt-1 pl-4 flex flex-col gap-1"
@@ -1260,7 +1289,10 @@ export function DownloadTaskRow({
                               const roleKey = demDeliverableRoleI18nKey(deliverable.role);
                               const roleLabel = roleKey ? t(roleKey as MessageKey) : deliverable.role;
                               const baseName = extractPathBasename(deliverable.path) ?? deliverable.path;
-                              return (
+                              const isFinalizingItem =
+                  item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
+
+                return (
                                 <div
                                   key={`${deliverable.role}:${deliverable.path}`}
                                   data-testid={`dem-deliverable-row-${deliverable.role}`}

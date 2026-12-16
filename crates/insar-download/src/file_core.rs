@@ -50,6 +50,8 @@ pub enum DownloadFileError {
     RecoveryRequired,
     #[error("无法安全替换下载文件")]
     SafePromotionFailed,
+    #[error("下载操作已取消")]
+    Cancelled,
 }
 
 impl DownloadFileError {
@@ -57,6 +59,7 @@ impl DownloadFileError {
         match self {
             Self::InvalidTarget(error) => &error.code,
             Self::IntegrityMismatch => "DL002",
+            Self::Cancelled => "DL001",
             Self::Filesystem(_)
             | Self::InvalidPreparation
             | Self::RecoveryRequired
@@ -72,6 +75,7 @@ impl DownloadFileError {
             Self::InvalidPreparation => "下载文件状态已变化，请重新检查后重试。",
             Self::RecoveryRequired => "下载文件恢复状态需要人工处理，已保留现有恢复证据。",
             Self::SafePromotionFailed => "无法安全替换下载文件，已保留可恢复文件。",
+            Self::Cancelled => "下载已中断，已保留 .part 文件，可继续断点续传。",
         }
     }
 }
@@ -314,21 +318,30 @@ pub fn finalize_part(
     destination: &Path,
     expected_size: Option<u64>,
 ) -> Result<u64, DownloadFileError> {
+    finalize_part_cancellable(destination, expected_size, None)
+}
+
+pub(crate) fn finalize_part_cancellable(
+    destination: &Path,
+    expected_size: Option<u64>,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<u64, DownloadFileError> {
     finalize_part_with(destination, expected_size, None, |artifact, target| {
-        promote_verified_closed_artifact(artifact, target, None)
+        promote_verified_closed_artifact(artifact, target, cancelled)
     })
 }
 
-pub(crate) fn finalize_part_with_sha256(
+pub(crate) fn finalize_part_with_sha256_cancellable(
     destination: &Path,
     expected_size: Option<u64>,
     source_sha256: &str,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<u64, DownloadFileError> {
     finalize_part_with(
         destination,
         expected_size,
         Some(source_sha256),
-        |artifact, target| promote_verified_closed_artifact(artifact, target, None),
+        |artifact, target| promote_verified_closed_artifact(artifact, target, cancelled),
     )
 }
 
@@ -366,12 +379,17 @@ fn finalize_part_with(
         }
         None => VerifiedClosedArtifact::after_finalization_verification(part, size),
     }
-    .map_err(|_| DownloadFileError::SafePromotionFailed)?;
+    .map_err(|err| match err {
+        PromotionError::Cancelled => DownloadFileError::Cancelled,
+        PromotionError::RecoveryRequired => DownloadFileError::RecoveryRequired,
+        _ => DownloadFileError::SafePromotionFailed,
+    })?;
     match promote(artifact, destination) {
         Ok(PromotionOutcome::Installed | PromotionOutcome::InstalledWithBackupResidue) => {
             PartMetaCheckpoint::clear(destination);
             Ok(size)
         }
+        Err(PromotionError::Cancelled) => Err(DownloadFileError::Cancelled),
         Err(PromotionError::RecoveryRequired) => Err(DownloadFileError::RecoveryRequired),
         Err(_) => Err(DownloadFileError::SafePromotionFailed),
     }
@@ -1131,7 +1149,7 @@ pub fn promote_staged_part_to_destination(
     final_destination: &Path,
     expected_size: Option<u64>,
     source_sha256: Option<&str>,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, DownloadFileError> {
     if let Some(parent) = final_destination.parent() {
         fs::create_dir_all(parent)?;
@@ -1151,10 +1169,7 @@ pub fn promote_staged_part_to_destination(
         if is_cancelled() {
             drop(writer);
             let _ = fs::remove_file(&target_part);
-            return Err(DownloadFileError::Filesystem(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "staged promotion cancelled",
-            )));
+            return Err(DownloadFileError::Cancelled);
         }
         let n = match reader.read(&mut copy_buf) {
             Ok(0) => break,
@@ -1178,8 +1193,13 @@ pub fn promote_staged_part_to_destination(
     drop(reader);
 
     let promoted = match source_sha256 {
-        Some(sha) => finalize_part_with_sha256(final_destination, expected_size, sha)?,
-        None => finalize_part(final_destination, expected_size)?,
+        Some(sha) => finalize_part_with_sha256_cancellable(
+            final_destination,
+            expected_size,
+            sha,
+            Some(is_cancelled),
+        )?,
+        None => finalize_part_cancellable(final_destination, expected_size, Some(is_cancelled))?,
     };
 
     let _ = fs::remove_file(&staged_part);

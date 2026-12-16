@@ -2798,3 +2798,147 @@ fn tier1_runtime_cap_throttles_existing_task_without_breaking_task_reg_003() {
     drop(stats);
     scheduler.shutdown();
 }
+
+#[test]
+fn multi_item_concurrent_completion_and_failure_settles_parent_task_cleanly() {
+    struct OneCompletesOneFailsWorker(Arc<std::sync::Barrier>);
+
+    impl DownloadWorker for OneCompletesOneFailsWorker {
+        fn execute(
+            &self,
+            work: DownloadWork,
+            _control: WorkerControl,
+            _progress: &mut dyn FnMut(DownloadItemProgress),
+        ) -> DownloadItemResult {
+            self.0.wait();
+            if work.item.item_id == "mix-S1" {
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Completed,
+                    destination: work.task.output_root.join("mix-S1.h5"),
+                    bytes_written: 1024,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-15T00:01:02Z".to_string(),
+                }
+            } else {
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Failed,
+                    destination: work.task.output_root.join("mix-S2.h5"),
+                    bytes_written: 512,
+                    attempt_count: 3,
+                    failure: Some(DownloadFailure {
+                        code: "DL403".to_string(),
+                        reason_zh: "远端访问被拒绝 [source=network]".to_string(),
+                        retryable: false,
+                    }),
+                    finished_at: "2026-12-15T00:01:02Z".to_string(),
+                }
+            }
+        }
+    }
+
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(&database.0).unwrap();
+    let item_ids = vec!["mix-S1".to_string(), "mix-S2".to_string()];
+    let candidates = item_ids
+        .iter()
+        .map(|id| SnapshotItem {
+            item_id: id.clone(),
+            provider_id: "asf.sentinel1".to_string(),
+            display_name: id.clone(),
+            acquisition_datetime: Some("2026-12-15T00:00:00Z".to_string()),
+            footprint_geojson: None,
+            metadata: Map::new(),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        })
+        .collect::<Vec<_>>();
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            activate_workbench: false,
+            batch: FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "batch-mix".to_string(),
+                provider_id: "asf.sentinel1".to_string(),
+                created_at: "2026-12-15T00:00:00Z".to_string(),
+                aoi_name: "Mix AOI".to_string(),
+                aoi_geojson: Some(
+                    json!({"type":"Polygon","coordinates":[[[117,31],[118,31],[118,32],[117,32],[117,31]]]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+                query: Map::new(),
+                search_stats: None,
+                candidates,
+            },
+            workbench: SearchWorkbenchState {
+                batch_id: "batch-mix".to_string(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+        })
+        .unwrap();
+    store
+        .create_task(&StoreCreateTaskRequest {
+            task_id: "task-mix".to_string(),
+            batch_id: "batch-mix".to_string(),
+            selected_item_ids: item_ids,
+            checked_item_ids: vec![],
+            page_index: 0,
+            page_size: 24,
+            output_root: database.0.parent().unwrap().join("task-mix"),
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-12-15T00:01:00Z".to_string(),
+        })
+        .unwrap();
+
+    let worker = Arc::new(OneCompletesOneFailsWorker(Arc::new(
+        std::sync::Barrier::new(2),
+    )));
+    let shared_store = Arc::new(Mutex::new(store));
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&shared_store),
+        worker,
+        Duration::from_millis(5),
+    );
+    scheduler.wake();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let settled = loop {
+        let store = shared_store.lock().unwrap();
+        let record = store.load_task_record("task-mix").unwrap().unwrap();
+        if record.runtime.active_item_ids.is_empty()
+            && matches!(
+                record.runtime.status,
+                TaskLifecycleStatus::Failed | TaskLifecycleStatus::Completed
+            )
+        {
+            break record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "task-mix did not settle cleanly: {:?}",
+            record.runtime
+        );
+        drop(store);
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(settled.runtime.status, TaskLifecycleStatus::Failed);
+    assert_eq!(
+        settled.runtime.completed_item_ids,
+        vec!["mix-S1".to_string()]
+    );
+    assert_eq!(settled.runtime.failed_item_ids, vec!["mix-S2".to_string()]);
+    assert!(settled.runtime.active_item_ids.is_empty());
+    scheduler.shutdown();
+}

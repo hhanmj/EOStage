@@ -108,6 +108,7 @@ export const downloads: Messages["downloads"] = {
   status: {
     converting: "変換中",
     downloading: "ダウンロード中",
+    verifying: "検証中",
     completed: "完了",
     paused: "一時停止中",
     failed: "失敗",

@@ -1844,3 +1844,180 @@ fn rapid_cancel_retry_clears_the_stale_entry() {
     scheduler.shutdown();
     server.drop_server();
 }
+
+struct MidStreamTlsWorker {
+    attempts: Mutex<HashMap<String, usize>>,
+    sequence: Mutex<Vec<String>>,
+}
+
+impl MidStreamTlsWorker {
+    fn new() -> Self {
+        Self {
+            attempts: Mutex::new(HashMap::new()),
+            sequence: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn attempts_of(&self, item_id: &str) -> usize {
+        self.attempts
+            .lock()
+            .unwrap()
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn sequence(&self) -> Vec<String> {
+        self.sequence.lock().unwrap().clone()
+    }
+}
+
+impl DownloadWorker for MidStreamTlsWorker {
+    fn execute(
+        &self,
+        work: DownloadWork,
+        _control: WorkerControl,
+        _progress: &mut dyn FnMut(insar_core::DownloadItemProgress),
+    ) -> DownloadItemResult {
+        let attempt = {
+            let mut map = self.attempts.lock().unwrap();
+            let entry = map.entry(work.item.item_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        self.sequence
+            .lock()
+            .unwrap()
+            .push(format!("{}:{attempt}", work.item.item_id));
+        let dest = work.task.output_root.join(&work.item.item_id);
+        if work.item.item_id == "tls-midstream" && attempt == 1 {
+            // Simulate a 10 GB partial checkpoint hitting transient network_cause=tls mid-stream.
+            fs::write(format!("{}.part", dest.display()), b"partial-10gb").unwrap();
+            return DownloadItemResult {
+                task_id: work.task.task_id,
+                item_id: work.item.item_id,
+                outcome: DownloadOutcome::Failed,
+                destination: dest,
+                bytes_written: 10_200_000_000,
+                attempt_count: 3,
+                failure: Some(DownloadFailure {
+                    code: "DL005".to_owned(),
+                    reason_zh: "安全连接（TLS 握手或证书校验）失败，已保留断点，请检查网络环境或代理证书设置。HTTP transport error: error sending request network_cause=tls [source=network]".to_owned(),
+                    retryable: true,
+                }),
+                finished_at: "2026-12-15T08:36:09Z".to_owned(),
+            };
+        }
+        if work.item.item_id == "tls-cert-invalid" {
+            return DownloadItemResult {
+                task_id: work.task.task_id,
+                item_id: work.item.item_id,
+                outcome: DownloadOutcome::Failed,
+                destination: dest,
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(DownloadFailure {
+                    code: "DL005".to_owned(),
+                    reason_zh: "无法验证服务器证书（本机证书库无法读取或网络被拦截），断点已保留。HTTP transport error: invalid peer certificate: UnknownIssuer [transport_cause=tls_certificate source=tls_certificate]".to_owned(),
+                    retryable: true,
+                }),
+                finished_at: "2026-12-15T08:36:09Z".to_owned(),
+            };
+        }
+        if work.item.item_id == "tls-midstream" {
+            // Must resume with the existing .part intact and complete.
+            assert!(
+                fs::read(format!("{}.part", dest.display())).is_ok(),
+                ".part checkpoint must survive into the automatic tail retry"
+            );
+            let _ = fs::remove_file(format!("{}.part", dest.display()));
+        }
+        fs::write(&dest, format!("completed-{}", work.item.item_id)).unwrap();
+        DownloadItemResult {
+            task_id: work.task.task_id,
+            item_id: work.item.item_id,
+            outcome: DownloadOutcome::Completed,
+            destination: dest,
+            bytes_written: 14_000_000_000,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-15T08:57:00Z".to_owned(),
+        }
+    }
+}
+
+#[test]
+fn mid_stream_tls_network_failure_is_retried_at_batch_tail_resuming_from_part() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    seed_task(
+        &mut store.lock().unwrap(),
+        "tls-tail-task",
+        &["tls-midstream", "ok-sibling"],
+        &dir.0.join("out"),
+        2,
+    );
+    drop(store.lock().unwrap());
+    let worker = Arc::new(MidStreamTlsWorker::new());
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    wait_for("mid-stream tls task completion", || {
+        let status = task_status(&store, "tls-tail-task");
+        status == insar_core::TaskLifecycleStatus::Completed
+            || status == insar_core::TaskLifecycleStatus::Failed
+    });
+    assert_eq!(
+        task_status(&store, "tls-tail-task"),
+        insar_core::TaskLifecycleStatus::Completed,
+        "mid-stream network_cause=tls must auto-retry from .part and complete"
+    );
+    assert_eq!(worker.attempts_of("tls-midstream"), 2);
+    assert_eq!(worker.attempts_of("ok-sibling"), 1);
+    let seq = worker.sequence();
+    let retry_idx = seq
+        .iter()
+        .position(|entry| entry == "tls-midstream:2")
+        .expect("tls-midstream tail retry must execute");
+    assert!(
+        seq[..retry_idx].contains(&"ok-sibling:1".to_owned()),
+        "healthy sibling finishes before tail retry: {seq:?}"
+    );
+    scheduler.shutdown();
+}
+
+#[test]
+fn tls_certificate_verification_failure_never_defers_for_tail_retry() {
+    let dir = TempDir::new();
+    let database = dir.0.join("store.sqlite3");
+    let store = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    seed_task(
+        &mut store.lock().unwrap(),
+        "tls-cert-task",
+        &["tls-cert-invalid", "ok-sibling"],
+        &dir.0.join("out"),
+        2,
+    );
+    drop(store.lock().unwrap());
+    let worker = Arc::new(MidStreamTlsWorker::new());
+    let trait_worker: Arc<dyn DownloadWorker> = worker.clone();
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        trait_worker,
+        Duration::from_millis(20),
+    );
+    wait_for("tls cert task failure", || {
+        task_status(&store, "tls-cert-task") == insar_core::TaskLifecycleStatus::Failed
+    });
+    assert_eq!(
+        worker.attempts_of("tls-cert-invalid"),
+        1,
+        "tls_certificate errors must fail without tail retry"
+    );
+    assert_eq!(worker.attempts_of("ok-sibling"), 1);
+    scheduler.shutdown();
+}
