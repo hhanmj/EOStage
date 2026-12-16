@@ -100,12 +100,14 @@ pub(crate) struct V2DerivedWindowExtent {
     pub(crate) line_end_exclusive: u64,
     pub(crate) sample_start: u64,
     pub(crate) sample_end_exclusive: u64,
+    pub(crate) mask_element_bytes: u64,
 }
 
 /// Logical bytes of every derived dataset of one artifact: each science
 /// window (8 bytes per complex sample), each distinct validity mask window
-/// (1 byte per sample) and each distinct zero-Doppler-time and slant-range
-/// scale (8 bytes per value). `None` on an inverted extent or overflow.
+/// (1 byte per `u8` sample, 2 bytes per `u16` or unknown sample) and each
+/// distinct zero-Doppler-time and slant-range scale (8 bytes per value).
+/// `None` on an inverted extent or overflow.
 pub(crate) fn v2_derived_output_logical_bytes_of(
     windows: impl IntoIterator<Item = V2DerivedWindowExtent>,
 ) -> Option<u64> {
@@ -128,7 +130,11 @@ pub(crate) fn v2_derived_output_logical_bytes_of(
             window.sample_start,
             window.sample_end_exclusive,
         )) {
-            total = total.checked_add(cells)?;
+            let mask_bytes = match window.mask_element_bytes {
+                1 => 1_u64,
+                _ => 2_u64,
+            };
+            total = total.checked_add(cells.checked_mul(mask_bytes)?)?;
         }
         if lines.insert((group, window.line_start, window.line_end_exclusive)) {
             total = total.checked_add(rows.checked_mul(8)?)?;
@@ -144,6 +150,14 @@ pub(crate) fn v2_derived_output_logical_bytes_of(
 pub(crate) fn v2_plan_window_extents(
     plan: &NisarSubsetPhysicalExecutionPlanV2,
 ) -> Vec<V2DerivedWindowExtent> {
+    let mask_element_bytes =
+        if plan.source_product_identity().crid == insar_provider::catalog::NISAR_P05023_CRID {
+            1_u64
+        } else {
+            // Bhoonidhi SSAR and post-P05023 NISAR releases may carry uint16 masks;
+            // reserve 2 bytes/sample conservatively until the source mask dtype is inspected.
+            2_u64
+        };
     plan.dataset_mappings()
         .iter()
         .flat_map(|mapping| {
@@ -151,13 +165,14 @@ pub(crate) fn v2_plan_window_extents(
                 .windows()
                 .iter()
                 .enumerate()
-                .map(|(ordinal, window)| V2DerivedWindowExtent {
+                .map(move |(ordinal, window)| V2DerivedWindowExtent {
                     component_id: window.component_id(),
                     ordinal,
                     line_start: window.line_start(),
                     line_end_exclusive: window.line_end_exclusive(),
                     sample_start: window.sample_start(),
                     sample_end_exclusive: window.sample_end_exclusive(),
+                    mask_element_bytes,
                 })
         })
         .collect()

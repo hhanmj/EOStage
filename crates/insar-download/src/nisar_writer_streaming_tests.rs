@@ -684,6 +684,24 @@ fn writer_v2_preserves_uint16_mask_values_above_255_through_full_write_and_valid
         assert_eq!(*actual_mask.last().unwrap(), u16::MAX);
     }
 
+    // An output limit sized only for a 1-byte u8 mask must reject the uint16 mask fixture
+    // once capture_v2_window_materials budgets 2 bytes per uint16 mask sample.
+    let u8_sized_limit =
+        (cells as u64) * 9 + ((EDGE_CHUNK_LAYOUT.rows + EDGE_CHUNK_LAYOUT.cols) as u64) * 8;
+    {
+        let _limit = crate::nisar_subset_stream_v2::V2OutputLimitForTest::set(u8_sized_limit);
+        let limit_output = fixture.case.root.0.join("writer-v2-uint16-mask-limit");
+        let error = write_fixture(
+            &fixture,
+            &anchor,
+            &limit_output,
+            &WorkerControl::default(),
+            WriterFailpointV2::None,
+        )
+        .unwrap_err();
+        assert_eq!(error, Error::LogicalCaptureLimitExceeded);
+    }
+
     let tamper_output = fixture.case.root.0.join("writer-v2-uint16-mask-tamper");
     let error = write_fixture(
         &fixture,

@@ -6152,6 +6152,7 @@ fn v2_writer_output_bound_admits_june29_and_rejects_huge_windows_with_stable_cod
         line_end_exclusive: rows,
         sample_start: 0,
         sample_end_exclusive: cols,
+        mask_element_bytes: 1,
     };
     // The retained June29 window (14848 x 8192, one polarization) needed about
     // 1044 MiB of science and mask and failed the old 384 MiB capture limit.

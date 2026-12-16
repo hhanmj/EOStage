@@ -74,9 +74,10 @@ use crate::nisar_science_transfer_v2::{
 };
 #[cfg(feature = "nisar-subset-production")]
 use crate::nisar_subset_stream_v2::{
-    v2_check_disk_space, v2_check_output_limit, v2_stream_band_budget, v2_stream_copy,
-    v2_stream_tiles, v2_stream_verify, V2OutputAdmissionRefusal, V2StreamElement, V2StreamError,
-    V2StreamTile,
+    v2_check_disk_space, v2_check_output_bytes, v2_check_output_limit,
+    v2_derived_output_logical_bytes_of, v2_plan_window_extents, v2_stream_band_budget,
+    v2_stream_copy, v2_stream_tiles, v2_stream_verify, V2OutputAdmissionRefusal, V2StreamElement,
+    V2StreamError, V2StreamTile,
 };
 #[cfg(feature = "nisar-subset-production")]
 use crate::nisar_writer_admission_v2::{
@@ -4273,15 +4274,35 @@ impl OfflineNisarSubsetWriter {
         // the scheduler clears when the item is resumed at once (review of
         // D1/D2, downloader enhancement D1b).
         let metadata = metadata?;
-        let required_output_bytes = output_bytes
-            .checked_add(v2_metadata_closure_bytes(&metadata)?)
-            .ok_or(NisarSubsetWriteError::LogicalCaptureLimitExceeded)?;
+        let metadata_bytes = v2_metadata_closure_bytes(&metadata)?;
+        let _ = output_bytes;
         first
             .verify_part_identity()
             .map_err(|_| NisarSubsetWriteError::IncompleteScienceAuthority)?;
         timer.enter(NisarWriterStageV2::WindowCapture);
         let materials =
             capture_v2_window_materials(&selection, &pinned_source_path, descriptors, &cancelled)?;
+        let actual_extents = v2_plan_window_extents(&selection.physical_plan)
+            .into_iter()
+            .map(|mut extent| {
+                if let Some(material) = materials.iter().find(|material| {
+                    material.component_id == extent.component_id
+                        && material.line_start == extent.line_start
+                        && material.line_end_exclusive == extent.line_end_exclusive
+                        && material.sample_start == extent.sample_start
+                        && material.sample_end_exclusive == extent.sample_end_exclusive
+                }) {
+                    extent.mask_element_bytes =
+                        u64::try_from(material.mask_datatype.element_size()).unwrap_or(2);
+                }
+                extent
+            });
+        let actual_output_bytes =
+            v2_check_output_bytes(v2_derived_output_logical_bytes_of(actual_extents))
+                .map_err(map_v2_output_refusal)?;
+        let required_output_bytes = actual_output_bytes
+            .checked_add(metadata_bytes)
+            .ok_or(NisarSubsetWriteError::LogicalCaptureLimitExceeded)?;
         first
             .verify_part_identity()
             .map_err(|_| NisarSubsetWriteError::IncompleteScienceAuthority)?;
@@ -7647,8 +7668,10 @@ fn decode_mask_chunk_values(
                     return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
                 }
                 Ok(DecodedMaskValues::U16(
-                    raw.chunks_exact(2)
-                        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                    raw.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| u16::from_le_bytes(*chunk))
                         .collect(),
                 ))
             }
@@ -7682,8 +7705,10 @@ fn decode_mask_chunk_values(
         {
             Ok(DecodedMaskValues::U16(
                 bytes
-                    .chunks_exact(2)
-                    .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| u16::from_le_bytes(*chunk))
                     .collect(),
             ))
         }
