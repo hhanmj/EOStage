@@ -3032,13 +3032,16 @@ fn segmented_worker_transient_drop_retries_in_place_within_first_attempt() {
 
     let url = format!("http://{addr}/seg_retry.bin");
     let dest = temp.0.join("seg_retry.bin");
-    let transfer = HttpTransfer::new(TransferOptions {
-        max_attempts: 2,
-        backoff: Duration::from_millis(10),
-        timeout: Duration::from_secs(5),
-        chunk_size: 4 * 1024,
-        ..TransferOptions::default()
-    })
+    let transfer = HttpTransfer::new_with_proxy_policy(
+        TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(5),
+            chunk_size: 4 * 1024,
+            ..TransferOptions::default()
+        },
+        insar_core::ProxyPolicy::Direct,
+    )
     .unwrap()
     .with_per_file_segments(4)
     .with_segment_threshold_bytes(32 * 1024)
