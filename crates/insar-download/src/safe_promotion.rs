@@ -1583,31 +1583,44 @@ fn copy_retained_artifact(
     source
         .seek(SeekFrom::Start(0))
         .map_err(|_| PromotionError::SourceUnavailable)?;
-    let destination = OpenOptions::new()
+    // This handle is the only proof of which file the copy created. It stays
+    // open through the copy, the verification and any cleanup: an open inode
+    // cannot be freed, so a file recreated at the staging name afterwards can
+    // never share its device/inode pair and be mistaken for it.
+    let mut destination = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(staging)
         .map_err(|_| PromotionError::PromotionFailed)?;
-    // The identity of the exact file created above, read from its handle. Any
-    // cleanup must prove the name still refers to this file before unlinking.
-    let Ok(staged_identity) = promotion_bound_identity(&destination) else {
-        drop(destination);
-        return Err(PromotionError::RecoveryRequired);
-    };
-    match fill_staged_copy(artifact, &mut source, destination, staging, cancelled) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // A failed or cancelled copy is only a clean failure when the
-            // staging name is confirmed absent afterwards: the file we created
-            // was unlinked, or it is already gone. A different file at the
-            // name (a swap) is never touched and an unlink failure leaves
-            // residue; both need manual recovery.
-            if unlink_verified_residue(staging, &staged_identity) {
-                Err(error)
-            } else {
-                Err(PromotionError::RecoveryRequired)
+    let outcome =
+        match fill_staged_copy(artifact, &mut source, &mut destination, staging, cancelled) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // A failed or cancelled copy is only a clean failure when the
+                // staging name is confirmed absent afterwards: the file we created
+                // was unlinked, or it is already gone. A different file at the
+                // name (a swap) is never touched and an unlink failure leaves
+                // residue; both need manual recovery.
+                if discard_staged_copy(staging, &destination) {
+                    Err(error)
+                } else {
+                    Err(PromotionError::RecoveryRequired)
+                }
             }
-        }
+        };
+    drop(destination);
+    outcome
+}
+
+/// Removes the staging name only while it still refers to the file behind the
+/// retained `created` handle. Returns whether the name is confirmed absent.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn discard_staged_copy(staging: &Path, created: &File) -> bool {
+    match promotion_bound_identity(created) {
+        Ok(identity) => unlink_verified_residue(staging, &identity),
+        // The created file has no name left (or cannot be inspected), so
+        // nothing at the staging name can be it: only an absent name is clean.
+        Err(_) => matches!(entry_kind(staging), Ok(EntryKind::Missing)),
     }
 }
 
@@ -1615,7 +1628,7 @@ fn copy_retained_artifact(
 fn fill_staged_copy(
     artifact: &VerifiedClosedArtifact,
     source: &mut File,
-    mut destination: File,
+    destination: &mut File,
     staging: &Path,
     cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(), PromotionError> {
@@ -1639,7 +1652,12 @@ fn fill_staged_copy(
     destination
         .sync_all()
         .map_err(|_| PromotionError::PromotionFailed)?;
-    drop(destination);
+    // The name must still be the file just written before its content counts.
+    let staged_now =
+        open_installed_artifact(staging).and_then(|file| promotion_bound_identity(&file))?;
+    if staged_now != promotion_bound_identity(destination)? {
+        return Err(PromotionError::RecoveryRequired);
+    }
     verify_single_link_with_sha(staging, artifact, cancelled)
 }
 
@@ -2645,18 +2663,47 @@ mod unix_staged_copy_tests {
     fn staged_copy_cleanup_is_confirmed_by_the_created_file_identity() {
         let dir = temp_dir("cleanup-identity");
         let staging = dir.join("slot.staging");
-        fs::write(&staging, b"created-by-copy").unwrap();
-        let created = promotion_bound_identity(&open_installed_artifact(&staging).unwrap())
-            .expect("created identity");
+        let created = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .unwrap();
 
-        // The created file is removed by its own identity.
-        assert!(unlink_verified_residue(&staging, &created));
+        // Unlink and recreate the name while the original handle stays open:
+        // the replacement can then never reuse the original device/inode.
+        fs::remove_file(&staging).unwrap();
+        fs::write(&staging, b"someone-elses-file").unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            let original = created.metadata().unwrap();
+            let replacement = fs::metadata(&staging).unwrap();
+            assert!(
+                (original.dev(), original.ino()) != (replacement.dev(), replacement.ino()),
+                "a live handle pins its inode"
+            );
+        }
+
+        // A different file at the name is refused and kept.
+        assert!(!discard_staged_copy(&staging, &created));
+        assert_eq!(fs::read(&staging).unwrap(), b"someone-elses-file");
+
+        // Once the foreign file is gone the unlinked original leaves the name
+        // confirmed absent.
+        fs::remove_file(&staging).unwrap();
+        assert!(discard_staged_copy(&staging, &created));
+
+        // A created file that still owns the name is removed through its handle.
+        let created_again = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .unwrap();
+        assert!(discard_staged_copy(&staging, &created_again));
         assert!(!staging.exists());
 
-        // A different file at the same name is refused and kept.
-        fs::write(&staging, b"someone-elses-file").unwrap();
-        assert!(!unlink_verified_residue(&staging, &created));
-        assert_eq!(fs::read(&staging).unwrap(), b"someone-elses-file");
+        // A name that is already gone counts as confirmed clean.
+        assert!(discard_staged_copy(&staging, &created_again));
+        drop((created, created_again));
         let _ = fs::remove_dir_all(&dir);
     }
 }
