@@ -5,6 +5,7 @@ import type {
 import type { SarProduct } from "./generated/v3-contracts.ts";
 import type { SceneRow } from "@/shell/api/types";
 import {
+  BHOONIDHI_PROVIDER_ID,
   bhoonidhiSsarSubsetSelection,
   isBhoonidhiSsarCatalogProduct,
 } from "./bhoonidhiSsarCatalog.ts";
@@ -98,24 +99,35 @@ export function availableNisarSubsetSelectionsForScenes(
   );
 }
 
+function stripProviderItemPrefix(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const marker = "::ITEM::";
+  const idx = trimmed.lastIndexOf(marker);
+  return idx >= 0 ? trimmed.slice(idx + marker.length).trim() || null : trimmed;
+}
+
 function selectionsForSceneRow(
   capability: DesktopNisarRemoteSubsetCapability | null,
   scene: SceneRow,
 ): NisarSubsetSelection[] {
   const metadata = (scene.native_metadata ?? {}) as Record<string, unknown>;
-  const providerId = scene.provider ?? metadataText(metadata, "provider_id") ?? "";
-  if (providerId === "bhoonidhi" && capability?.visible) {
-    const productId = scene.product_id
-      ?? metadataText(metadata, "provider_product_id")
-      ?? scene.scene_id;
+  const rawProvider = scene.provider ?? metadataText(metadata, "provider_id") ?? "";
+  if ((rawProvider === BHOONIDHI_PROVIDER_ID || rawProvider === "bhoonidhi") && capability?.visible) {
+    const rawProductId =
+      metadataText(metadata, "provider_product_id")
+      ?? stripProviderItemPrefix(scene.product_id)
+      ?? stripProviderItemPrefix(scene.product_key)
+      ?? stripProviderItemPrefix(scene.scene_id)
+      ?? "";
     const ssar = bhoonidhiSsarSubsetSelection({
-      provider: providerId,
+      provider: BHOONIDHI_PROVIDER_ID,
       dataset: scene.dataset ?? metadataText(metadata, "dataset") ?? "",
       platform: scene.platform || "NISAR",
       instrument: scene.instrument ?? "SSAR",
       processing_level: scene.processing_level ?? scene.product_type ?? "RSLC",
-      provider_product_id: productId,
-      product_id: productId,
+      provider_product_id: rawProductId,
+      product_id: rawProductId,
       native_metadata: metadata,
     } as SarProduct);
     if (ssar) return [ssar];

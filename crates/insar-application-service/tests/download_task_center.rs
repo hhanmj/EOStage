@@ -196,6 +196,7 @@ struct SelectiveWorker {
     complete_urls: Mutex<Vec<String>>,
     attempts: Mutex<Vec<SnapshotItem>>,
     block_item: Mutex<Option<String>>,
+    block_task_id: Mutex<Option<String>>,
 }
 
 impl DownloadWorker for SelectiveWorker {
@@ -207,7 +208,9 @@ impl DownloadWorker for SelectiveWorker {
     ) -> DownloadItemResult {
         self.attempts.lock().unwrap().push(work.item.clone());
         let item_id = work.item.item_id.clone();
-        while self.block_item.lock().unwrap().as_deref() == Some(item_id.as_str()) {
+        while self.block_item.lock().unwrap().as_deref() == Some(item_id.as_str())
+            || self.block_task_id.lock().unwrap().as_deref() == Some(work.task.task_id.as_str())
+        {
             if control.is_cancelled() || control.is_paused() {
                 return DownloadItemResult {
                     task_id: work.task.task_id,
@@ -765,12 +768,15 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
             .unwrap();
     }
 
+    // Deterministically gate active-task completion until pin persistence is verified.
+    *worker.block_task_id.lock().unwrap() = Some("active-task".to_owned());
+
     let active_err = service
         .task_delete_history("active-task".to_owned())
         .expect_err("active task cannot be deleted");
     assert_eq!(active_err.code, "TASK_DELETE_HISTORY_ACTIVE");
 
-    // Pin active task before scheduler runs it to completion.
+    // Pin active task before releasing worker completion.
     let initial_pins = service
         .set_task_pinned("active-task".to_owned(), true)
         .unwrap();
@@ -780,7 +786,8 @@ fn single_history_delete_pins_and_existing_disk_duplicate_detection_work() {
         vec!["active-task".to_owned()]
     );
 
-    // Create a completed task producing a file on disk inside ws.out_dir().
+    // Release active-task and create a completed task producing a file on disk inside ws.out_dir().
+    *worker.block_task_id.lock().unwrap() = None;
     service
         .create_download_task_legacy(&StoreCreateTaskRequest {
             task_id: "done-task".to_owned(),

@@ -51,7 +51,19 @@ export function ProviderCredentialField({
 
   return (
     <div className="min-w-0 space-y-1">
-      <label htmlFor={id} className="block text-xs font-medium text-muted-foreground">{label}</label>
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <label htmlFor={id} className="shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">{label}</label>
+        {saved.error && (
+          <span
+            id={`${id}-error`}
+            role="alert"
+            title={saved.error}
+            className="min-w-0 truncate text-right text-[10px] text-destructive"
+          >
+            {saved.error}
+          </span>
+        )}
+      </div>
       <div className="relative">
         <Input
           id={id}
@@ -94,7 +106,6 @@ export function ProviderCredentialField({
           </button>
         )}
       </div>
-      {saved.error && <p id={`${id}-error`} role="alert" className="text-[10px] text-destructive">{saved.error}</p>}
     </div>
   );
 }
