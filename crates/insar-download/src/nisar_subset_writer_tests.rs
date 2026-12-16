@@ -3552,6 +3552,110 @@ fn every_approved_frequency_and_polarization_writes_end_to_end() {
 }
 
 #[test]
+fn varlen_unicode_selection_lists_write_and_validate_end_to_end() {
+    for (label, frequency, polarization, science_path, mask_path) in [
+        (
+            "a-hh",
+            NisarSubsetFrequency::A,
+            "HH",
+            SCIENCE_PATH,
+            MASK_PATH,
+        ),
+        (
+            "b-vv",
+            NisarSubsetFrequency::B,
+            "VV",
+            B_VV_PATH,
+            B_MASK_PATH,
+        ),
+    ] {
+        let case = ready_case_with_selection_and_source_mutation(
+            &format!("varlen-unicode-selection-{label}"),
+            1,
+            frequency.clone(),
+            polarization,
+            science_path,
+            mask_path,
+            false,
+            |file| {
+                let identification = file.group("/science/LSAR/identification").unwrap();
+                if identification.link_exists("listOfFrequencies") {
+                    identification.unlink("listOfFrequencies").unwrap();
+                }
+                let freq_vals = ["A", "B"]
+                    .iter()
+                    .map(|value| value.parse::<hdf5::types::VarLenUnicode>().unwrap())
+                    .collect::<Vec<_>>();
+                identification
+                    .new_dataset::<hdf5::types::VarLenUnicode>()
+                    .shape([2])
+                    .create("listOfFrequencies")
+                    .unwrap()
+                    .write_raw(&freq_vals)
+                    .unwrap();
+                for freq in ["frequencyA", "frequencyB"] {
+                    let group = file
+                        .group(&format!("/science/LSAR/RSLC/swaths/{freq}"))
+                        .unwrap();
+                    if group.link_exists("listOfPolarizations") {
+                        group.unlink("listOfPolarizations").unwrap();
+                    }
+                    let pol_vals = ["HH", "HV", "VV"]
+                        .iter()
+                        .map(|value| value.parse::<hdf5::types::VarLenUnicode>().unwrap())
+                        .collect::<Vec<_>>();
+                    group
+                        .new_dataset::<hdf5::types::VarLenUnicode>()
+                        .shape([3])
+                        .create("listOfPolarizations")
+                        .unwrap()
+                        .write_raw(&pol_vals)
+                        .unwrap();
+                }
+            },
+        );
+        let output_root = case._root.0.join("output");
+        let result = writer(&output_root)
+            .write_and_validate(
+                &case.request,
+                &case.plan,
+                &case.transfer,
+                &case.workspace,
+                &case.metadata,
+                &|| false,
+            )
+            .unwrap();
+        let output = File::open(result.artifact_path()).unwrap();
+        let frequency_label = match case.request.request.frequency {
+            NisarSubsetFrequency::A => "A",
+            NisarSubsetFrequency::B => "B",
+        };
+        let polarizations = output
+            .dataset(&format!(
+                "/science/LSAR/RSLC/swaths/frequency{frequency_label}/listOfPolarizations"
+            ))
+            .unwrap()
+            .read_raw::<hdf5::types::VarLenUnicode>()
+            .unwrap();
+        assert_eq!(
+            polarizations,
+            vec![polarization.parse::<hdf5::types::VarLenUnicode>().unwrap()]
+        );
+        let frequencies = output
+            .dataset("/science/LSAR/identification/listOfFrequencies")
+            .unwrap()
+            .read_raw::<hdf5::types::VarLenUnicode>()
+            .unwrap();
+        assert_eq!(
+            frequencies,
+            vec![frequency_label
+                .parse::<hdf5::types::VarLenUnicode>()
+                .unwrap()]
+        );
+    }
+}
+
+#[test]
 fn request_identity_never_controls_temporary_output_paths() {
     let case = ready_case("request-path-identity");
     let (_workspace_lock, blocks) = case
