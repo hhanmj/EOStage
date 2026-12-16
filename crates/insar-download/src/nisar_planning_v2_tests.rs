@@ -14399,7 +14399,7 @@ fn ssar_metadata_discovery_tail_miss_expands_to_eof_and_eliminates_subsequent_ti
         &materialized,
         &blocked_science,
         source_size,
-        NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_BYTES_V2,
+        NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
         NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
         NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
     )
@@ -14430,37 +14430,45 @@ fn ssar_metadata_discovery_tail_miss_expands_to_eof_and_eliminates_subsequent_ti
 }
 
 #[test]
-fn ssar_metadata_discovery_readahead_never_overlaps_materialized_science_or_budget() {
+fn ssar_metadata_discovery_readahead_applies_to_eof_tail_only_and_keeps_midfile_exact() {
     let mib = 1024_u64 * 1024;
     let source_size = 500 * mib;
     let materialized = vec![(0, 186 * mib), (210 * mib, 212 * mib)];
-    let blocked_science = vec![(190 * mib, 200 * mib), (220 * mib, 495 * mib)];
+    // Simulate a science chunk sitting immediately after a mid-file B-tree node (only 128B gap)
+    // and another science chunk ending well before the final 2 MiB EOF tail.
+    let mid_btree_end = 188 * mib + 4096;
+    let blocked_science = vec![(mid_btree_end + 128, 200 * mib), (220 * mib, 495 * mib)];
+    let tail_start = 498 * mib + 512 * 1024; // 1.5 MiB before EOF (within 2 MiB EOF window)
     let missing = vec![
-        (188 * mib, 188 * mib + 32), // stops at blocked science 190 MiB (< 4 MiB readahead)
-        (202 * mib, 202 * mib + 64), // expands full 4 MiB readahead within corridor
-        (497 * mib, 497 * mib + 16), // within 8 MiB of EOF -> capped by max_total_bytes or EOF
+        (188 * mib, mid_btree_end), // mid-file: MUST NOT expand (zero spill into adjacent science)
+        (202 * mib, 202 * mib + 64), // mid-file: MUST NOT expand
+        (tail_start, tail_start + 8), // EOF tail: collapses to EOF in one Range request
     ];
 
-    let max_total_bytes = 9 * mib;
+    let max_total_bytes = 3 * mib;
     let expanded = expand_ssar_metadata_discovery_ranges_v2(
         &missing,
         &materialized,
         &blocked_science,
         source_size,
-        4 * mib,
-        8 * mib,
+        NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+        NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
         max_total_bytes,
     )
-    .expect("clamped readahead must respect corridors and budget");
+    .expect("clamped readahead must respect mid-file exactness, EOF tail, and budget");
 
-    assert_eq!(expanded.len(), 3);
-    assert_eq!(expanded[0], (188 * mib, 190 * mib));
-    assert_eq!(expanded[1], (202 * mib, 206 * mib));
-    assert_eq!(expanded[2], (497 * mib, 500 * mib));
+    assert_eq!(
+        expanded,
+        vec![
+            (188 * mib, mid_btree_end),
+            (202 * mib, 202 * mib + 64),
+            (tail_start, source_size),
+        ]
+    );
     let total: u64 = expanded.iter().map(|(s, e)| e - s).sum();
     assert!(total <= max_total_bytes);
     for &(s, e) in &expanded {
-        assert!(e - s <= 8 * mib);
+        assert!(e - s <= NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2);
         assert!(materialized
             .iter()
             .all(|m| !tuple_ranges_overlap((s, e), *m)));
@@ -14468,10 +14476,60 @@ fn ssar_metadata_discovery_readahead_never_overlaps_materialized_science_or_budg
             .iter()
             .all(|b| !tuple_ranges_overlap((s, e), *b)));
     }
-    for &(ms, me) in &missing {
-        assert!(
-            expanded.iter().any(|&(es, ee)| es <= ms && me <= ee),
-            "every raw missing range ({ms}, {me}) must be covered"
-        );
-    }
+}
+
+#[test]
+fn ssar_metadata_discovery_exempts_bounded_eof_tail_overlap_but_rejects_midfile_science_overlap() {
+    let mib = 1024_u64 * 1024;
+    let source_size = 500 * mib;
+    let init_ssar_ledger = |validator: &str| {
+        let mut ledger = BootstrapLedger::new_preflight_with_request_limit(
+            source_size,
+            NISAR_SSAR_METADATA_PLANNING_MAX_REQUESTS_V2,
+        )
+        .unwrap();
+        let preflight = ledger
+            .reserve(BootstrapCategory::Preflight, 0, 1, 1)
+            .unwrap();
+        ledger.bind_source_validator(validator.to_owned()).unwrap();
+        ledger.commit(preflight, 1).unwrap();
+        ledger
+    };
+
+    // 1. Bounded EOF-tail discovery (< 2 MiB from EOF) incidentally overlapping a science edge succeeds.
+    let mut eof_ledger = init_ssar_ledger(&"a".repeat(64));
+    let eof_start = source_size - 1_500_000;
+    let tok = eof_ledger
+        .reserve(
+            BootstrapCategory::MetadataDiscovery,
+            eof_start,
+            source_size,
+            source_size - eof_start,
+        )
+        .unwrap();
+    eof_ledger.commit(tok, source_size - eof_start).unwrap();
+    eof_ledger
+        .bind_selected_science_ranges(vec![(eof_start - 1024, eof_start + 512)])
+        .expect("bounded EOF-tail MetadataDiscovery overlap must be exempted");
+    eof_ledger
+        .statistics()
+        .expect("EOF-tail exemption must hold in statistics()");
+
+    // 2. Mid-file MetadataDiscovery (> 2 MiB from EOF) overlapping a science chunk MUST still fail closed.
+    let mut mid_ledger = init_ssar_ledger(&"b".repeat(64));
+    let mid_start = 200 * mib;
+    let mid_end = mid_start + 4 * mib;
+    let tok = mid_ledger
+        .reserve(
+            BootstrapCategory::MetadataDiscovery,
+            mid_start,
+            mid_end,
+            mid_end - mid_start,
+        )
+        .unwrap();
+    mid_ledger.commit(tok, mid_end - mid_start).unwrap();
+    let err = mid_ledger
+        .bind_selected_science_ranges(vec![(mid_start + 4096, mid_start + 8192)])
+        .unwrap_err();
+    assert_eq!(err, NisarSubsetPlanningErrorV2::ScienceTransferObserved);
 }

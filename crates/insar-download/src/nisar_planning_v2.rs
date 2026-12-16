@@ -135,10 +135,16 @@ impl BootstrapCategory {
     }
 }
 
-fn metadata_prefix_overlap_allowed(
+fn planning_science_overlap_allowed(
     category: BootstrapCategory,
     range: &NisarSubsetBootstrapRangeV2,
+    source_size: u64,
 ) -> bool {
+    if matches!(category, BootstrapCategory::MetadataDiscovery) {
+        return range.end_exclusive <= source_size
+            && source_size.saturating_sub(range.start)
+                <= NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2;
+    }
     if !matches!(category, BootstrapCategory::MetadataPrefix) {
         return false;
     }
@@ -1558,7 +1564,7 @@ impl BootstrapLedger {
             .collect::<Result<Vec<_>, _>>()?;
         if self.events.iter().any(|event| {
             event.category.materializes()
-                && !metadata_prefix_overlap_allowed(event.category, &event.range)
+                && !planning_science_overlap_allowed(event.category, &event.range, self.source_size)
                 && bound
                     .iter()
                     .any(|science| ranges_overlap(&event.range, science))
@@ -1650,7 +1656,7 @@ impl BootstrapLedger {
             return Err(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid);
         }
         if category.materializes()
-            && !metadata_prefix_overlap_allowed(category, &range)
+            && !planning_science_overlap_allowed(category, &range, self.source_size)
             && self
                 .selected_science_ranges
                 .iter()
@@ -1895,7 +1901,7 @@ impl BootstrapLedger {
             });
         let science_events = self.events.iter().filter(|event| {
             event.category.materializes()
-                && !metadata_prefix_overlap_allowed(event.category, &event.range)
+                && !planning_science_overlap_allowed(event.category, &event.range, self.source_size)
                 && self
                     .selected_science_ranges
                     .iter()
@@ -4232,7 +4238,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                     remaining_discovery_budget.min(ledger.remaining_response_body_budget()?);
                 let readahead_window_bytes =
                     if source_validator.content_length >= crate::NISAR_LIVE_METADATA_PREFIX_BYTES {
-                        NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_BYTES_V2
+                        NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2
                     } else {
                         0
                     };
@@ -4362,10 +4368,12 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
             max_extra_gap_bytes,
         );
         for ((start, end), category) in canonical_required {
-            if catalog
-                .all_science_ranges
-                .iter()
-                .any(|science| tuple_ranges_overlap((start, end), *science))
+            let range = NisarSubsetBootstrapRangeV2::new(start, end)?;
+            if !planning_science_overlap_allowed(category, &range, source_validator.content_length)
+                && catalog
+                    .all_science_ranges
+                    .iter()
+                    .any(|science| tuple_ranges_overlap((start, end), *science))
             {
                 return Err(NisarSubsetPlanningErrorV2::ScienceTransferObserved);
             }
@@ -5568,8 +5576,7 @@ fn prefix_file_range_sha256(
 const NISAR_SUBSET_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 16 * 1024 * 1024;
 const NISAR_BHOONIDHI_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 48 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2: u64 = 64 * 1024 * 1024;
-const NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_BYTES_V2: u64 = 4 * 1024 * 1024;
-const NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_THRESHOLD_BYTES_V2: u64 = 2 * 1024 * 1024;
+const NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2: u64 = 2 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_RANGES_V2: usize = 128;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_PASSES_V2: usize = 16;
 const NISAR_SSAR_METADATA_PLANNING_MAX_REQUESTS_V2: u64 = 512;
@@ -6724,9 +6731,9 @@ fn expand_ssar_metadata_discovery_ranges_v2(
             }
             continue;
         }
-        if readahead_window_bytes == 0
-            || raw_len >= NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_THRESHOLD_BYTES_V2
-        {
+        let is_eof_tail = readahead_window_bytes > 0
+            && source_size.saturating_sub(start) <= readahead_window_bytes;
+        if !is_eof_tail {
             expanded.push((start, raw_end));
             continue;
         }
@@ -6747,15 +6754,7 @@ fn expand_ssar_metadata_discovery_ranges_v2(
             }
         }
 
-        let desired_limit =
-            if corridor_end == source_size && source_size.saturating_sub(start) <= max_span_bytes {
-                source_size
-            } else {
-                start
-                    .saturating_add(readahead_window_bytes)
-                    .min(corridor_end)
-                    .min(start.saturating_add(max_span_bytes))
-            };
+        let desired_limit = corridor_end.min(start.saturating_add(max_span_bytes));
         let span_limit = start.saturating_add(max_span_bytes).min(desired_limit);
         let mut cursor = raw_end;
         if cursor < span_limit {
