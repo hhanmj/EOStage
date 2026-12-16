@@ -15,6 +15,7 @@ import {
 } from "@/lib/longWorkRegistry";
 import type { DesktopPendingDownloadPreparation } from "@/components/desktop/DesktopDownloadDrawer";
 import { lookupSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
+import { isNisarSubsetTaskLike } from "@/shell/api/taskCardLogic";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { stripInternalDiagnosticSuffix } from "@/shell/api/resultListLogic";
 
@@ -427,6 +428,7 @@ export function ProgressNotificationHost({
         typeof task.total_bytes === "number" &&
         task.total_bytes > 0 &&
         task.bytes_reported !== false;
+      const isPrePlanNisarSubset = isNisarSubsetTaskLike(task) && !hasBytesTotal;
       const estimatedBytes =
         !hasBytesTotal && task.bytes_reported !== false
           ? lookupSubsetSizeEstimate(task.task_id, task.scene_ids)
@@ -437,9 +439,9 @@ export function ProgressNotificationHost({
 
       const percent = hasBytesTotal
         ? Math.min(100, Math.round((task.done_bytes / task.total_bytes!) * 100))
-        : hasEstimatedBytes
+        : hasEstimatedBytes && !isPrePlanNisarSubset
           ? Math.min(99, Math.round((task.done_bytes / estimatedBytes!) * 100))
-          : hasItemTotal
+          : hasItemTotal && !isPrePlanNisarSubset
             ? Math.min(100, Math.round((itemsDone / task.items_count!) * 100))
             : null;
 
@@ -465,7 +467,7 @@ export function ProgressNotificationHost({
                 ratePerSecond: task.bytes_per_second ?? null,
                 baselineCompleted: baselineDoneBytes,
               })
-            : hasEstimatedBytes
+            : hasEstimatedBytes && !isPrePlanNisarSubset
               ? estimateRemainingEta({
                   startedAtMs: etaStartedAt,
                   nowMs,
@@ -499,7 +501,11 @@ export function ProgressNotificationHost({
                 : "等待队列调度…"
               : percent !== null
                 ? `${percent}%${hasEstimatedBytes && !hasBytesTotal ? ` · 预计 ~${formatBytes(estimatedBytes!)}` : ""}${task.speed_formatted ? ` · ${task.speed_formatted}` : ""}`
-                : "正在准备传输通道…";
+                : isPrePlanNisarSubset
+                  ? hasEstimatedBytes
+                    ? `规划裁剪中（预估产出 ~${formatBytes(estimatedBytes!)}）`
+                    : "规划裁剪中…"
+                  : "正在准备传输通道…";
 
       const reassureLine =
         isRunning && percent === null && nowMs - startedAt >= LONG_WORK_REASSURE_MS

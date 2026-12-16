@@ -8,6 +8,35 @@ import { lookupSubsetSizeEstimate } from "../../lib/subsetSizeEstimateRegistry.t
 import type { ApplicationTask, TaskPauseReason } from "./types.ts";
 import { formatErrorWithCode } from "./errorExplanations.ts";
 
+export const STALE_SPEED_IDLE_MS = 10_000;
+
+export function isNisarSubsetTaskLike(
+  task: { task_type?: string | null; dataset?: string | null },
+): boolean {
+  return (
+    (task.task_type || "").trim().toLowerCase() === "nisar_subset" ||
+    (task.dataset || "").trim().toLowerCase().includes("nisar_hdf5_subset")
+  );
+}
+
+/**
+ * 速度停滞判定：任务处于运行态且带着历史正速率，但字节计数已超过阈值时间（默认 10s）
+ * 未再增长时（例如等待服务端限流窗口或长耗时规划），停止继续展示陈旧的静态瞬时速度。
+ */
+export function isDownloadSpeedStale(input: {
+  isRunning: boolean;
+  hasPositiveSpeed: boolean;
+  lastByteAdvanceAtMs: number;
+  nowMs: number;
+  thresholdMs?: number;
+}): boolean {
+  if (!input.isRunning || !input.hasPositiveSpeed) {
+    return false;
+  }
+  const threshold = input.thresholdMs ?? STALE_SPEED_IDLE_MS;
+  return input.nowMs - input.lastByteAdvanceAtMs >= threshold;
+}
+
 /**
  * 格式化任务暂停原因文本行
  * 后端 format_gb 口径见 crates/insar-core/src/storage_guard.rs:82-100
@@ -52,9 +81,7 @@ export function taskCardSizeLine(
 
   // 终态回退至冻结清单总量 (source_total_bytes)；NISAR 在线裁剪在未进入科学规划前
   // total_bytes 尚未知，不得将整景归档大小回退显示为「冻结总量」
-  const isNisarSubset =
-    (task.task_type || "").trim().toLowerCase() === "nisar_subset" ||
-    (task.dataset || "").trim().toLowerCase().includes("nisar_hdf5_subset");
+  const isNisarSubset = isNisarSubsetTaskLike(task);
   const isTerminal =
     task.status === "cancelled" ||
     task.status === "interrupted" ||
@@ -83,6 +110,11 @@ export function taskCardSizeLine(
         : lookupSubsetSizeEstimate(task.task_id, task.scene_ids);
 
   if (!isTerminal && typeof estimatedBytes === "number" && estimatedBytes > 0) {
+    if (isNisarSubset && task.done_bytes > 0) {
+      return t("shared.taskCard.planningSubsetWithEstimate", {
+        total: formatBytesFn(estimatedBytes),
+      });
+    }
     if (task.done_bytes > 0) {
       return t("shared.taskCard.transferredWithEstimatedTotal", {
         done: formatBytesFn(task.done_bytes),

@@ -230,6 +230,9 @@ export const downloads: Messages["downloads"] = {
     hiddenScenes_other: "残り {amount} シーンは表示されていません",
     sceneSummary: "完了 {completed} · 失敗 {failed} · 合計 {total} シーン",
     emptyScenes: "シーンの明細はありません",
+    planningMetadataBytes: "メタデータ計画 {bytes}",
+    waitingPlanning: "計画待機中",
+    planningStatus: "計画中",
   },
   conflictCleanup: {
     summary: "古い一時ファイル {amount} 件 · {size}",

@@ -228,6 +228,9 @@ export const downloads = {
     hiddenScenes_other: "还有 {amount} 景未显示",
     sceneSummary: "完成 {completed} · 失败 {failed} · 共 {total} 景",
     emptyScenes: "暂无分景明细",
+    planningMetadataBytes: "规划元数据 {bytes}",
+    waitingPlanning: "等待规划",
+    planningStatus: "规划中",
   },
   conflictCleanup: {
     summary: "{amount} 个旧临时文件 · {size}",

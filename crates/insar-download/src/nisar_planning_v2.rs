@@ -4216,16 +4216,36 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
             let mut converged = false;
             for _pass in 0..NISAR_SSAR_METADATA_DISCOVERY_MAX_PASSES_V2 {
                 ensure_active(control)?;
-                let missing = discover_ssar_v1_metadata_ranges_v2(
+                let discovery = discover_ssar_v1_metadata_and_known_chunks_v2(
                     &self.workspace.part_path(),
                     source_validator.content_length,
                     &materialized_ranges,
                 )?;
-                if missing.is_empty() {
+                if discovery.missing.is_empty() {
                     converged = true;
                     break;
                 }
-                let pass_bytes = missing.iter().try_fold(0_u64, |total, (start, end)| {
+                let remaining_discovery_budget =
+                    NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2
+                        .saturating_sub(discovery_response_bytes);
+                let pass_budget =
+                    remaining_discovery_budget.min(ledger.remaining_response_body_budget()?);
+                let readahead_window_bytes =
+                    if source_validator.content_length >= crate::NISAR_LIVE_METADATA_PREFIX_BYTES {
+                        NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_BYTES_V2
+                    } else {
+                        0
+                    };
+                let fetch_ranges = expand_ssar_metadata_discovery_ranges_v2(
+                    &discovery.missing,
+                    &materialized_ranges,
+                    &discovery.known_science_chunk_ranges,
+                    source_validator.content_length,
+                    readahead_window_bytes,
+                    NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+                    pass_budget,
+                )?;
+                let pass_bytes = fetch_ranges.iter().try_fold(0_u64, |total, (start, end)| {
                     total
                         .checked_add(end - start)
                         .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)
@@ -4241,7 +4261,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                     .write(true)
                     .open(self.workspace.part_path())
                     .map_err(|_| NisarSubsetPlanningErrorV2::BootstrapFailed)?;
-                for &(start, end) in &missing {
+                for &(start, end) in &fetch_ranges {
                     self.fetch_reserved_range(
                         &mut ledger,
                         &mut target,
@@ -5547,7 +5567,9 @@ fn prefix_file_range_sha256(
 
 const NISAR_SUBSET_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 16 * 1024 * 1024;
 const NISAR_BHOONIDHI_METADATA_PREFIX_SUBRANGE_BYTES_V2: u64 = 48 * 1024 * 1024;
-const NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2: u64 = 16 * 1024 * 1024;
+const NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2: u64 = 64 * 1024 * 1024;
+const NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_BYTES_V2: u64 = 4 * 1024 * 1024;
+const NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_THRESHOLD_BYTES_V2: u64 = 2 * 1024 * 1024;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_RANGES_V2: usize = 128;
 const NISAR_SSAR_METADATA_DISCOVERY_MAX_PASSES_V2: usize = 16;
 const NISAR_SSAR_METADATA_PLANNING_MAX_REQUESTS_V2: u64 = 512;
@@ -6464,20 +6486,25 @@ fn inspect_ssar_v1_btree_v2(
     Ok(())
 }
 
+struct SsarV1ChunkBtreeStateV2<'a> {
+    missing: &'a mut Vec<(u64, u64)>,
+    visited: BTreeSet<u64>,
+    known_chunk_ranges: Option<&'a mut Vec<(u64, u64)>>,
+}
+
 fn inspect_ssar_v1_chunk_btree_v2(
     sparse_path: &Path,
     chunk_index: SsarV1ChunkIndexV2,
     indexed_storage_k: usize,
     source_size: u64,
     material_ranges: &[(u64, u64)],
-    missing: &mut Vec<(u64, u64)>,
-    visited: &mut BTreeSet<u64>,
+    state: &mut SsarV1ChunkBtreeStateV2<'_>,
 ) -> Result<(), NisarSubsetPlanningErrorV2> {
     let btree_addr = chunk_index.btree_addr;
-    if !visited.insert(btree_addr) {
+    if !state.visited.insert(btree_addr) {
         return Ok(());
     }
-    if visited.len() > 1024 {
+    if state.visited.len() > 1024 {
         return Err(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded);
     }
     let node_bytes =
@@ -6493,7 +6520,7 @@ fn inspect_ssar_v1_chunk_btree_v2(
         (btree_addr, node_end),
         material_ranges,
         source_size,
-        missing,
+        state.missing,
     )? {
         return Ok(());
     }
@@ -6520,6 +6547,7 @@ fn inspect_ssar_v1_chunk_btree_v2(
     let mut position = 24_usize;
     let mut child_addresses = Vec::with_capacity(child_count);
     for _ in 0..child_count {
+        let key_start = position;
         position = position
             .checked_add(key_bytes)
             .ok_or(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
@@ -6530,6 +6558,19 @@ fn inspect_ssar_v1_chunk_btree_v2(
         let child_addr = le_u64_v2(&node[position..address_end])?;
         if child_addr == 0 || child_addr == u64::MAX || child_addr >= source_size {
             return Err(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable);
+        }
+        if level == 0 {
+            if let Some(ranges) = state.known_chunk_ranges.as_deref_mut() {
+                let chunk_bytes = u64::from(le_u32_v2(&node[key_start..key_start + 4])?);
+                if chunk_bytes > 0 {
+                    if let Some(chunk_end) = child_addr
+                        .checked_add(chunk_bytes)
+                        .filter(|end| *end <= source_size)
+                    {
+                        ranges.push((child_addr, chunk_end));
+                    }
+                }
+            }
         }
         child_addresses.push(child_addr);
         position = address_end;
@@ -6549,8 +6590,7 @@ fn inspect_ssar_v1_chunk_btree_v2(
                 indexed_storage_k,
                 source_size,
                 material_ranges,
-                missing,
-                visited,
+                state,
             )?;
         }
     }
@@ -6638,14 +6678,133 @@ fn ssar_hard_link_object_address_v2(
     token.ok_or(NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)
 }
 
-fn discover_ssar_v1_metadata_ranges_v2(
+struct SsarV1DiscoveryResultV2 {
+    missing: Vec<(u64, u64)>,
+    known_science_chunk_ranges: Vec<(u64, u64)>,
+}
+
+fn expand_ssar_metadata_discovery_ranges_v2(
+    missing: &[(u64, u64)],
+    materialized_ranges: &[(u64, u64)],
+    blocked_ranges: &[(u64, u64)],
+    source_size: u64,
+    readahead_window_bytes: u64,
+    max_span_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
+    let missing = canonical_material_ranges_v2(missing.to_vec(), source_size)?;
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw_missing_bytes = missing.iter().try_fold(0_u64, |total, (start, end)| {
+        total
+            .checked_add(end - start)
+            .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)
+    })?;
+    if raw_missing_bytes > max_total_bytes {
+        return Err(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded);
+    }
+    let max_span_bytes = max_span_bytes.max(1);
+    let mut remaining_extra_budget = max_total_bytes.saturating_sub(raw_missing_bytes);
+    let mut expanded = Vec::<(u64, u64)>::new();
+
+    for (index, &(raw_start, raw_end)) in missing.iter().enumerate() {
+        let last_emitted_end = expanded.last().map(|&(_, end)| end).unwrap_or(0);
+        if raw_end <= last_emitted_end {
+            continue;
+        }
+        let start = raw_start.max(last_emitted_end);
+        let raw_len = raw_end.saturating_sub(start);
+        if raw_len > max_span_bytes {
+            let mut piece_start = start;
+            while piece_start < raw_end {
+                let piece_end = piece_start.saturating_add(max_span_bytes).min(raw_end);
+                expanded.push((piece_start, piece_end));
+                piece_start = piece_end;
+            }
+            continue;
+        }
+        if readahead_window_bytes == 0
+            || raw_len >= NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_THRESHOLD_BYTES_V2
+        {
+            expanded.push((start, raw_end));
+            continue;
+        }
+
+        let mut corridor_end = source_size;
+        for &(mat_start, _) in materialized_ranges {
+            if mat_start >= raw_end {
+                corridor_end = corridor_end.min(mat_start);
+            }
+        }
+        for &(blk_start, blk_end) in blocked_ranges {
+            if blk_start < raw_end && blk_end > raw_end {
+                corridor_end = raw_end;
+                break;
+            }
+            if blk_start >= raw_end {
+                corridor_end = corridor_end.min(blk_start);
+            }
+        }
+
+        let desired_limit =
+            if corridor_end == source_size && source_size.saturating_sub(start) <= max_span_bytes {
+                source_size
+            } else {
+                start
+                    .saturating_add(readahead_window_bytes)
+                    .min(corridor_end)
+                    .min(start.saturating_add(max_span_bytes))
+            };
+        let span_limit = start.saturating_add(max_span_bytes).min(desired_limit);
+        let mut cursor = raw_end;
+        if cursor < span_limit {
+            let mut covered_tail = false;
+            for &(next_start, next_end) in &missing[index + 1..] {
+                if next_start > span_limit {
+                    let take = (span_limit - cursor).min(remaining_extra_budget);
+                    cursor = cursor.saturating_add(take);
+                    remaining_extra_budget = remaining_extra_budget.saturating_sub(take);
+                    covered_tail = true;
+                    break;
+                }
+                let gap = next_start.saturating_sub(cursor);
+                if gap <= remaining_extra_budget {
+                    remaining_extra_budget = remaining_extra_budget.saturating_sub(gap);
+                    cursor = next_end.min(span_limit);
+                    if cursor == span_limit {
+                        covered_tail = true;
+                        break;
+                    }
+                } else {
+                    cursor = cursor.saturating_add(remaining_extra_budget);
+                    remaining_extra_budget = 0;
+                    covered_tail = true;
+                    break;
+                }
+            }
+            if !covered_tail && cursor < span_limit {
+                let take = (span_limit - cursor).min(remaining_extra_budget);
+                cursor = cursor.saturating_add(take);
+                remaining_extra_budget = remaining_extra_budget.saturating_sub(take);
+            }
+        }
+        expanded.push((start, cursor));
+    }
+    Ok(expanded)
+}
+
+fn discover_ssar_v1_metadata_and_known_chunks_v2(
     sparse_path: &Path,
     source_size: u64,
     material_ranges: &[(u64, u64)],
-) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
+) -> Result<SsarV1DiscoveryResultV2, NisarSubsetPlanningErrorV2> {
     let material_ranges = canonical_material_ranges_v2(material_ranges.to_vec(), source_size)?;
     let Some(indexed_storage_k) = ssar_v1_indexed_storage_k_v2(sparse_path)? else {
-        return Ok(Vec::new());
+        return Ok(SsarV1DiscoveryResultV2 {
+            missing: Vec::new(),
+            known_science_chunk_ranges: Vec::new(),
+        });
     };
     let file = crate::hdf5_file::open(sparse_path)
         .map_err(|_| NisarSubsetPlanningErrorV2::PhysicalMappingUnavailable)?;
@@ -6656,6 +6815,7 @@ fn discover_ssar_v1_metadata_ranges_v2(
     let mut queue = VecDeque::from([("/science/SSAR".to_owned(), ssar_addr)]);
     let mut visited_groups = BTreeSet::new();
     let mut missing = Vec::new();
+    let mut known_science_chunk_ranges = Vec::new();
 
     while let Some((group_path, object_addr)) = queue.pop_front() {
         if !visited_groups.insert(object_addr) {
@@ -6691,19 +6851,24 @@ fn discover_ssar_v1_metadata_ranges_v2(
             let SsarV1ObjectHeaderProbeV2::Ready(child_metadata) = child_probe else {
                 continue;
             };
+            let child_path = format!("{group_path}/{name}");
             if let Some(chunk_index) = child_metadata.chunk_index {
-                let mut visited = BTreeSet::new();
+                let is_science_dataset = child_path.contains("/swaths/");
+                let mut btree_state = SsarV1ChunkBtreeStateV2 {
+                    missing: &mut missing,
+                    visited: BTreeSet::new(),
+                    known_chunk_ranges: is_science_dataset
+                        .then_some(&mut known_science_chunk_ranges),
+                };
                 inspect_ssar_v1_chunk_btree_v2(
                     sparse_path,
                     chunk_index,
                     indexed_storage_k,
                     source_size,
                     &material_ranges,
-                    &mut missing,
-                    &mut visited,
+                    &mut btree_state,
                 )?;
             }
-            let child_path = format!("{group_path}/{name}");
             if file.group(&child_path).is_ok() {
                 queue.push_back((child_path, child_addr));
             }
@@ -6722,7 +6887,23 @@ fn discover_ssar_v1_metadata_ranges_v2(
     if response_bytes > NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2 {
         return Err(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded);
     }
-    Ok(missing)
+    let known_science_chunk_ranges =
+        canonical_material_ranges_v2(known_science_chunk_ranges, source_size)?;
+    Ok(SsarV1DiscoveryResultV2 {
+        missing,
+        known_science_chunk_ranges,
+    })
+}
+
+fn discover_ssar_v1_metadata_ranges_v2(
+    sparse_path: &Path,
+    source_size: u64,
+    material_ranges: &[(u64, u64)],
+) -> Result<Vec<(u64, u64)>, NisarSubsetPlanningErrorV2> {
+    Ok(
+        discover_ssar_v1_metadata_and_known_chunks_v2(sparse_path, source_size, material_ranges)?
+            .missing,
+    )
 }
 
 fn planning_material_ranges_from_statistics_v2(

@@ -7,6 +7,8 @@ import type {
 } from "../../lib/generated/v3-contracts.ts";
 import type { TaskLifecycleStatus } from "./types.ts";
 import { formatReadableSceneId, sceneItemLifecycleStatus, taskPageToSceneItems } from "./sceneProgress.ts";
+import { formatBytes } from "./rowProjection.ts";
+import { isDownloadSpeedStale, STALE_SPEED_IDLE_MS, taskCardSizeLine } from "./taskCardLogic.ts";
 
 function pageItem(
   status: DownloadItemStatus,
@@ -217,4 +219,59 @@ test("NISAR subset items never fall back to full-scene source_total_bytes while 
     done_bytes: 365_848_166,
     total_bytes: 365_848_166,
   });
+});
+
+test("pre-plan NISAR subset never renders done_bytes / estimatedTotal ratio and detects stale speed after 10s without progress", () => {
+  const line = taskCardSizeLine(
+    {
+      task_id: "nisar-sband-est",
+      task_type: "nisar_subset",
+      dataset: "NISAR_HDF5_SUBSET",
+      status: "running",
+      done_bytes: 189_792_256,
+      total_bytes: null,
+      source_total_bytes: 37_961_198_973,
+    },
+    formatBytes,
+    25_480_396,
+  );
+  assert.match(line, /规划裁剪中（预估产出 ~24\.3 MB）/);
+  assert.equal(line.includes("181.0 MB / 预计"), false);
+
+  assert.equal(
+    isDownloadSpeedStale({
+      isRunning: true,
+      hasPositiveSpeed: true,
+      lastByteAdvanceAtMs: 1_000,
+      nowMs: 1_000 + STALE_SPEED_IDLE_MS - 1,
+    }),
+    false,
+  );
+  assert.equal(
+    isDownloadSpeedStale({
+      isRunning: true,
+      hasPositiveSpeed: true,
+      lastByteAdvanceAtMs: 1_000,
+      nowMs: 1_000 + STALE_SPEED_IDLE_MS,
+    }),
+    true,
+  );
+  assert.equal(
+    isDownloadSpeedStale({
+      isRunning: false,
+      hasPositiveSpeed: true,
+      lastByteAdvanceAtMs: 1_000,
+      nowMs: 100_000,
+    }),
+    false,
+  );
+  assert.equal(
+    isDownloadSpeedStale({
+      isRunning: true,
+      hasPositiveSpeed: false,
+      lastByteAdvanceAtMs: 1_000,
+      nowMs: 100_000,
+    }),
+    false,
+  );
 });

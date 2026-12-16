@@ -8068,7 +8068,11 @@ fn ssar_v1_chunk_btree_leaf_materializes_only_index_node_not_raw_chunk() {
 
     let material_end = btree_addr + u64::try_from(node_bytes).unwrap();
     let mut missing = Vec::new();
-    let mut visited = BTreeSet::new();
+    let mut btree_state = SsarV1ChunkBtreeStateV2 {
+        missing: &mut missing,
+        visited: BTreeSet::new(),
+        known_chunk_ranges: None,
+    };
     inspect_ssar_v1_chunk_btree_v2(
         &path,
         SsarV1ChunkIndexV2 {
@@ -8078,13 +8082,12 @@ fn ssar_v1_chunk_btree_leaf_materializes_only_index_node_not_raw_chunk() {
         NISAR_SSAR_V1_DEFAULT_INDEXED_STORAGE_K_V2,
         source_size,
         &[(btree_addr, material_end)],
-        &mut missing,
-        &mut visited,
+        &mut btree_state,
     )
     .unwrap();
 
+    assert_eq!(btree_state.visited, BTreeSet::from([btree_addr]));
     assert!(missing.is_empty());
-    assert_eq!(visited, BTreeSet::from([btree_addr]));
 }
 
 #[test]
@@ -14380,4 +14383,95 @@ fn planning_wait_budget_separates_active_transfer_from_cumulative_wait_and_bound
     );
     assert!(stats.charged_failure_requests() >= 1);
     assert!(!server.finish().is_empty());
+}
+
+#[test]
+fn ssar_metadata_discovery_tail_miss_expands_to_eof_and_eliminates_subsequent_tiny_misses() {
+    let source_size = 37_961_198_973_u64;
+    let prefix_end = 195_035_136_u64;
+    let materialized = vec![(0, prefix_end)];
+    let blocked_science = vec![(prefix_end + 1_000_000, source_size - 2_000_000)];
+    let tail_miss_start = 37_959_914_877_u64; // ~1.22 MiB before EOF
+    let missing = vec![(tail_miss_start, tail_miss_start + 8)];
+
+    let expanded = expand_ssar_metadata_discovery_ranges_v2(
+        &missing,
+        &materialized,
+        &blocked_science,
+        source_size,
+        NISAR_SSAR_METADATA_DISCOVERY_READAHEAD_BYTES_V2,
+        NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+        NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+    )
+    .expect("tail miss must expand cleanly");
+
+    assert_eq!(expanded, vec![(tail_miss_start, source_size)]);
+    assert!(
+        expanded[0].1 - expanded[0].0 <= NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+        "EOF tail fetch must stay <= 8 MiB span cap"
+    );
+
+    // Subsequent sequential tiny HDF5 metadata pointer reads inside the tail require 0 more fetches.
+    let updated_materialized = vec![(0, prefix_end), expanded[0]];
+    for offset in [
+        tail_miss_start + 16,
+        tail_miss_start + 5_016,
+        tail_miss_start + 256_000,
+        source_size - 128,
+    ] {
+        let follow_up =
+            missing_material_ranges_v2((offset, offset + 128), &updated_materialized, source_size)
+                .unwrap();
+        assert!(
+            follow_up.is_empty(),
+            "expected zero remaining missing ranges at {offset}, got {follow_up:?}"
+        );
+    }
+}
+
+#[test]
+fn ssar_metadata_discovery_readahead_never_overlaps_materialized_science_or_budget() {
+    let mib = 1024_u64 * 1024;
+    let source_size = 500 * mib;
+    let materialized = vec![(0, 186 * mib), (210 * mib, 212 * mib)];
+    let blocked_science = vec![(190 * mib, 200 * mib), (220 * mib, 495 * mib)];
+    let missing = vec![
+        (188 * mib, 188 * mib + 32), // stops at blocked science 190 MiB (< 4 MiB readahead)
+        (202 * mib, 202 * mib + 64), // expands full 4 MiB readahead within corridor
+        (497 * mib, 497 * mib + 16), // within 8 MiB of EOF -> capped by max_total_bytes or EOF
+    ];
+
+    let max_total_bytes = 9 * mib;
+    let expanded = expand_ssar_metadata_discovery_ranges_v2(
+        &missing,
+        &materialized,
+        &blocked_science,
+        source_size,
+        4 * mib,
+        8 * mib,
+        max_total_bytes,
+    )
+    .expect("clamped readahead must respect corridors and budget");
+
+    assert_eq!(expanded.len(), 3);
+    assert_eq!(expanded[0], (188 * mib, 190 * mib));
+    assert_eq!(expanded[1], (202 * mib, 206 * mib));
+    assert_eq!(expanded[2], (497 * mib, 500 * mib));
+    let total: u64 = expanded.iter().map(|(s, e)| e - s).sum();
+    assert!(total <= max_total_bytes);
+    for &(s, e) in &expanded {
+        assert!(e - s <= 8 * mib);
+        assert!(materialized
+            .iter()
+            .all(|m| !tuple_ranges_overlap((s, e), *m)));
+        assert!(blocked_science
+            .iter()
+            .all(|b| !tuple_ranges_overlap((s, e), *b)));
+    }
+    for &(ms, me) in &missing {
+        assert!(
+            expanded.iter().any(|&(es, ee)| es <= ms && me <= ee),
+            "every raw missing range ({ms}, {me}) must be covered"
+        );
+    }
 }

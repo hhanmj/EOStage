@@ -2,11 +2,13 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import { waitFor } from "@testing-library/react";
+import { act, fireEvent, waitFor } from "@testing-library/react";
 import { cleanup, render } from "../../test-utils/render-harness";
 import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
 import type { ApplicationTask } from "../../shell/api/types";
 import { setCurrentLocale } from "../../i18n/index.ts";
+import { recordSubsetSizeEstimate } from "../../lib/subsetSizeEstimateRegistry.ts";
+import { STALE_SPEED_IDLE_MS } from "../../shell/api/taskCardLogic.ts";
 
 test.afterEach(() => {
   cleanup();
@@ -214,12 +216,59 @@ test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic pha
     output_dir: "fixture-output",
   };
   const prePlanView = render(<DesktopDownloadDrawer open variant="page" tasks={[prePlanSubset]} />);
-  assert.ok(prePlanView.getByText(/已传输 182\.0 MB · 总量未知/));
+  assert.ok(prePlanView.getByText(/规划裁剪中/));
   assert.ok(prePlanView.getByText(/网络已接收 182\.0 MB/));
+  assert.equal(prePlanView.queryByText(/已传输 182\.0 MB/), null);
   assert.equal(prePlanView.queryByText(/35\.4 GB/), null);
   assert.equal(prePlanView.queryByText(/剩余/), null);
   assert.equal(prePlanView.queryByText(/正在准备裁剪任务/), null);
   prePlanView.unmount();
+
+  const estimatedTaskId = "nisar-sband-preplan-estimated-ui";
+  recordSubsetSizeEstimate({
+    taskId: estimatedTaskId,
+    totalEstimatedBytes: 25_480_396,
+    sceneEstimates: { NISAR_S1_PR_RSLC_TEST: 25_480_396 },
+  });
+  const prePlanWithEstimate: ApplicationTask = {
+    task_id: estimatedTaskId,
+    revision: 3,
+    category: "scene_download",
+    task_type: "nisar_subset",
+    name: "Bhoonidhi S-Band 裁剪估算",
+    provider: "ISRO Bhoonidhi",
+    dataset: "NISAR_HDF5_SUBSET",
+    status: "running",
+    done_bytes: 189_792_256,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+    network_bytes_received: 195_035_136,
+    bytes_per_second: 0,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+    scene_items: [
+      {
+        scene_id: "NISAR_S1_PR_RSLC_TEST",
+        status: "running",
+        done_bytes: 189_792_256,
+        total_bytes: null,
+      },
+    ],
+  };
+  const estimatedView = render(
+    <DesktopDownloadDrawer open variant="page" tasks={[prePlanWithEstimate]} />,
+  );
+  assert.ok(estimatedView.getByText(/规划裁剪中（预估产出 ~24\.3 MB）/));
+  assert.ok(estimatedView.getByText(/网络已接收 186\.0 MB/));
+  assert.equal(estimatedView.queryByText(/181\.0 MB \/ 预计/), null);
+  fireEvent.click(estimatedView.getByRole("button", { name: /展开分景进度/ }));
+  assert.ok(estimatedView.getByTestId("scene-indeterminate-bar"));
+  assert.ok(estimatedView.getByText(/规划元数据 181\.0 MB/));
+  assert.ok(estimatedView.getByText("规划中"));
+  assert.equal(estimatedView.queryByText(/181\.0 MB \/ 预计/), null);
+  estimatedView.unmount();
 
   const completedSubset: ApplicationTask = {
     task_id: "nisar-lband-done-ui",
@@ -271,4 +320,41 @@ test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic pha
   assert.ok(failedView.getByText(/网络已接收 186\.0 MB/));
   assert.equal(failedView.queryByText(/冻结总量/), null);
   assert.equal(failedView.queryByText(/35\.4 GB/), null);
+  failedView.unmount();
+});
+
+test("running subset clears stale frozen speed to -- after 10s without byte advancement", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    const stalledTask: ApplicationTask = {
+      task_id: "nisar-sband-stalled-speed-ui",
+      revision: 1,
+      category: "scene_download",
+      task_type: "nisar_subset",
+      name: "Bhoonidhi S-Band 速率停滞",
+      provider: "ISRO Bhoonidhi",
+      dataset: "NISAR_HDF5_SUBSET",
+      status: "running",
+      done_bytes: 189_792_256,
+      total_bytes: null,
+      source_total_bytes: 37_961_198_973,
+      network_bytes_received: 195_035_136,
+      bytes_per_second: 2_831_155,
+      speed_formatted: "2.7 MB/s",
+      items_count: 1,
+      completed_items_count: 0,
+      failed_items_count: 0,
+      output_dir: "fixture-output",
+    };
+    const view = render(<DesktopDownloadDrawer open variant="page" tasks={[stalledTask]} />);
+    assert.ok(view.getByText(/速度 2\.7 MB\/s/));
+
+    act(() => {
+      t.mock.timers.tick(STALE_SPEED_IDLE_MS + 100);
+    });
+    assert.ok(view.getByText(/速度 --/));
+    assert.equal(view.queryByText(/2\.7 MB\/s/), null);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
