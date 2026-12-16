@@ -14135,3 +14135,122 @@ fn ssar_metadata_planning_splits_pre_merged_oversized_inputs_to_max_span() {
         assert_eq!(pair[0].0 .1, pair[1].0 .0, "expected contiguous coverage");
     }
 }
+
+#[test]
+fn prefix_retry_wait_exhausted_charges_failed_attempt_once() {
+    use super::{
+        BootstrapCategory, BootstrapLedger, PlanningRetryWaitOutcome, PrefixRetryActionV2,
+    };
+
+    let validator_sha = "a".repeat(64);
+    let mut ledger = BootstrapLedger::new(
+        1_000_000_000,
+        validator_sha,
+        vec![(999_999_999, 1_000_000_000)],
+    )
+    .unwrap();
+    let reservation = ledger
+        .reserve(BootstrapCategory::MetadataPrefix, 0, 1024, 1024)
+        .unwrap();
+    // On BudgetExhausted during prefix retry wait, `resolve_prefix_retry_outcome`
+    // must consume the reservation and charge the failed attempt exactly once
+    // (never double-charging `charged_requests` or `charged_response_body_bytes`).
+    let action = ledger
+        .resolve_prefix_retry_outcome(
+            reservation,
+            2,
+            512,
+            Some(PlanningRetryWaitOutcome::BudgetExhausted),
+        )
+        .unwrap();
+    assert!(matches!(action, PrefixRetryActionV2::FailAttempt));
+    assert_eq!(ledger.charged_failure_requests, 2);
+    assert_eq!(ledger.charged_failure_response_bytes, 512);
+    let statistics = ledger.statistics().unwrap();
+    assert_eq!(statistics.charged_failure_requests(), 2);
+    assert_eq!(statistics.charged_failure_response_bytes(), 512);
+    assert_eq!(statistics.total_planning_request_count(), 0);
+
+    // A retryable attempt that proceeds charges once before retry #2, and if
+    // attempt #2 hits BudgetExhausted, total charges equal attempt #1 + #2 once each.
+    let validator_sha_two = "b".repeat(64);
+    let mut multi_ledger = BootstrapLedger::new(
+        1_000_000_000,
+        validator_sha_two,
+        vec![(999_999_999, 1_000_000_000)],
+    )
+    .unwrap();
+    let token = multi_ledger
+        .reserve(BootstrapCategory::MetadataPrefix, 0, 1024, 1024)
+        .unwrap();
+    let token = match multi_ledger
+        .resolve_prefix_retry_outcome(token, 1, 128, Some(PlanningRetryWaitOutcome::Proceed))
+        .unwrap()
+    {
+        PrefixRetryActionV2::ContinueAttempt(next_token) => next_token,
+        other => panic!("expected ContinueAttempt, got {other:?}"),
+    };
+    assert_eq!(multi_ledger.charged_failure_requests, 1);
+    assert_eq!(multi_ledger.charged_failure_response_bytes, 128);
+    let exhausted = multi_ledger
+        .resolve_prefix_retry_outcome(
+            token,
+            1,
+            256,
+            Some(PlanningRetryWaitOutcome::BudgetExhausted),
+        )
+        .unwrap();
+    assert!(matches!(exhausted, PrefixRetryActionV2::FailAttempt));
+    assert_eq!(multi_ledger.charged_failure_requests, 2);
+    assert_eq!(multi_ledger.charged_failure_response_bytes, 384);
+
+    // End-to-end live prefix bootstrap wait exhaustion via RouteRangeServer must
+    // also return cleanly on the exhausted first retryable attempt without
+    // retrying further or exceeding single-attempt persisted observation recording.
+    let case = route_fixture(
+        "prefix-wait-exhausted-single-charge",
+        NisarSubsetFrequency::A,
+    );
+    let source = fs::read(&case.source_path).unwrap();
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let server = RouteRangeServer::start(
+        source,
+        ROUTE_ETAG,
+        RouteServerMode::PartialOnceOnThirdPrefix,
+    );
+    let workspace_root = case._root.0.join("prefix-wait-exhausted-workspace");
+    let url = format!(
+        "{}{}",
+        server.url.trim_end_matches("source.h5"),
+        case.request.source.file_name
+    );
+    let work = route_ready_work(&case, &intent);
+    let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(case.request.source.expected_size_bytes))
+        .with_suggested_filename(Some(case.request.source.file_name.clone()));
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let http = Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let workspace = Hdf5RangeWorkspaceV1::new(workspace_root).unwrap();
+    let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(http, asset, workspace)
+        .unwrap()
+        .with_planning_retry_backoff_for_test(Arc::new(|_, _| Duration::from_secs(5)))
+        .with_planning_retry_wait_budget_for_test(Duration::from_millis(10));
+    let Err(err) =
+        bootstrap.bootstrap_with_progress(&work, &intent, &WorkerControl::default(), &mut |_| {})
+    else {
+        panic!("expected wait exhaustion failure on partial third prefix");
+    };
+    assert_eq!(err, NisarSubsetPlanningErrorV2::BootstrapPartialResponse);
+    let observations = bootstrap.take_range_failure_observations();
+    assert_eq!(observations.len(), 1);
+    let third = NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2[2];
+    let requests = server.finish();
+    assert_eq!(requests_for_range(&requests, third), 1);
+}

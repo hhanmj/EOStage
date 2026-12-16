@@ -142,6 +142,11 @@ pub(crate) fn nisar_science_root_for_oracle(swath: &str) -> Option<&'static str>
 static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
 static V2_REGULAR_BUILDING_RECOVERY_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos", test))]
+type LiveUnlinkTestHook = Box<dyn FnOnce(&Path) + Send>;
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos", test))]
+static V2_BEFORE_LIVE_UNLINK_HOOK: std::sync::Mutex<Option<LiveUnlinkTestHook>> =
+    std::sync::Mutex::new(None);
 
 /// Thread-local record of the last metadata-capture stage.
 ///
@@ -666,6 +671,7 @@ struct V2CandidateCleanup {
     #[cfg(target_os = "macos")]
     live_file: Option<fs::File>,
     preserve_for_crash: bool,
+    last_error: Option<Arc<std::sync::Mutex<Option<NisarSubsetWriteError>>>>,
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -677,7 +683,16 @@ impl V2CandidateCleanup {
             #[cfg(target_os = "macos")]
             live_file: None,
             preserve_for_crash: false,
+            last_error: None,
         }
+    }
+
+    #[cfg(test)]
+    fn attach_error_observer_for_test(
+        &mut self,
+        slot: Arc<std::sync::Mutex<Option<NisarSubsetWriteError>>>,
+    ) {
+        self.last_error = Some(slot);
     }
 
     fn bind_identity(&mut self, identity: &CandidateFileIdentity) {
@@ -708,23 +723,43 @@ impl V2CandidateCleanup {
     fn discard(&mut self) {
         self.preserve_for_crash = false;
     }
+
+    fn cleanup_inner(&mut self) -> Result<(), NisarSubsetWriteError> {
+        if self.preserve_for_crash {
+            return Ok(());
+        }
+        let Some(expected) = self.expected_identity.take() else {
+            return Ok(());
+        };
+        #[cfg(target_os = "macos")]
+        let result = if let Some(live_file) = self.live_file.take() {
+            remove_candidate_if_live_descriptor_matches(&self.path, &expected, &live_file)
+        } else {
+            remove_candidate_if_identity_matches(&self.path, &expected)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = remove_candidate_if_identity_matches(&self.path, &expected);
+        if let Err(error) = result {
+            metadata_capture_detail!(format!("v2_candidate_cleanup_error: {error:?}"));
+            if let Some(slot) = &self.last_error {
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), NisarSubsetWriteError> {
+        self.cleanup_inner()
+    }
 }
 
 #[cfg(feature = "nisar-subset-production")]
 impl Drop for V2CandidateCleanup {
     fn drop(&mut self) {
-        if !self.preserve_for_crash {
-            if let Some(expected) = &self.expected_identity {
-                #[cfg(target_os = "macos")]
-                if let Some(live_file) = self.live_file.take() {
-                    let _ = remove_candidate_if_live_descriptor_matches(
-                        &self.path, expected, &live_file,
-                    );
-                    return;
-                }
-                let _ = remove_candidate_if_identity_matches(&self.path, expected);
-            }
-        }
+        let _ = self.cleanup_inner();
     }
 }
 
@@ -887,7 +922,7 @@ struct V2CandidateBootstrap {
     named_path: Option<PathBuf>,
     file: Option<fs::File>,
     identity: CandidateFileIdentity,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     persisted: bool,
 }
 
@@ -939,10 +974,11 @@ impl V2CandidateBootstrap {
     }
 }
 
-#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[cfg(all(feature = "nisar-subset-production", any(windows, target_os = "macos")))]
 impl Drop for V2CandidateBootstrap {
     fn drop(&mut self) {
-        if !self.persisted && self.file.take().is_some() {
+        if !self.persisted {
+            drop(self.file.take());
             if let Some(path) = &self.named_path {
                 let _ = remove_candidate_if_identity_matches(path, &self.identity);
             }
@@ -4553,474 +4589,511 @@ impl OfflineNisarSubsetWriter {
             });
         #[cfg(not(any(windows, target_os = "macos")))]
         let candidate_reused = false;
-        let mut _candidate_cleanup = V2CandidateCleanup::new(temp_path.clone());
-        #[cfg(any(windows, target_os = "macos"))]
-        if candidate_entry == OutputEntryKind::Other {
-            return Err(NisarSubsetWriteError::RecoveryInvalid);
-        }
-        #[cfg(any(windows, target_os = "macos"))]
-        if candidate_entry == OutputEntryKind::Regular && !candidate_reused {
-            let anchored = recovery_record
-                .as_ref()
-                .filter(|record| {
-                    record.state() == NisarSubsetWriterRecoveryStateV2::CandidateBuilding
-                })
-                .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-            #[cfg(test)]
-            V2_REGULAR_BUILDING_RECOVERY_HITS.fetch_add(1, Ordering::Relaxed);
-            if !remove_candidate_if_identity_matches(&temp_path, &anchored.candidate_identity)? {
+        let mut candidate_cleanup = V2CandidateCleanup::new(temp_path.clone());
+        let step_result = (|| -> Result<NisarSubsetWriteResultV2, NisarSubsetWriteError> {
+            #[cfg(any(windows, target_os = "macos"))]
+            if candidate_entry == OutputEntryKind::Other {
                 return Err(NisarSubsetWriteError::RecoveryInvalid);
             }
-        }
-        #[cfg(any(windows, target_os = "macos"))]
-        if candidate_entry == OutputEntryKind::Missing
-            && recovery_record.as_ref().is_some_and(|record| {
-                record.state() == NisarSubsetWriterRecoveryStateV2::CandidateValidated
-            })
-        {
-            return Err(NisarSubsetWriteError::RecoveryInvalid);
-        }
-        first
-            .revalidate_authority(
-                work,
-                completed,
-                reported_science,
-                authority,
-                control,
-                WriterMaterialCheckV2::Identity,
-            )
-            .map_err(|error| {
-                v2_science_revalidation_error(
-                    error,
-                    NisarSubsetWriteError::IncompleteScienceAuthority,
-                )
-            })?;
-
-        timer.enter(NisarWriterStageV2::CandidateWrite);
-        let candidate = if candidate_reused {
-            let anchored = recovery_record
-                .as_ref()
-                .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-            _candidate_cleanup.bind_identity(&anchored.candidate_identity);
-            // Kept by default (review of slice 7, P1-2): only proof that this
-            // is not the anchored candidate removes it.
-            _candidate_cleanup.keep();
-            let candidate = match V2CandidateFileGuard::open_named_immutable(&temp_path) {
-                Ok(candidate) => candidate,
-                Err(_) => {
-                    return Err(v2_kept_candidate_unreadable(
-                        &temp_path,
-                        anchored,
-                        recovery_anchor,
-                        &recovery_lineage_key,
-                        &mut _candidate_cleanup,
-                    ))
-                }
-            };
-            // Compare the whole file with the anchored size and SHA-256 before
-            // anything else: a mismatch proves corruption; a read failure is
-            // local and retryable.
-            let sha256 = match candidate.sha256(&cancelled) {
-                Ok(sha256) => sha256,
-                Err(NisarSubsetWriteError::Cancelled) => {
-                    return Err(NisarSubsetWriteError::Cancelled)
-                }
-                Err(NisarSubsetWriteError::Persistence) => {
-                    return Err(v2_kept_candidate_unreadable(
-                        &temp_path,
-                        anchored,
-                        recovery_anchor,
-                        &recovery_lineage_key,
-                        &mut _candidate_cleanup,
-                    ))
-                }
-                Err(_) => return Err(NisarSubsetWriteError::RecoveryInvalid),
-            };
-            if anchored
-                .validate_candidate_material(&candidate.identity, candidate.identity.size, &sha256)
-                .is_err()
-            {
-                _candidate_cleanup.discard();
-                return Err(NisarSubsetWriteError::RecoveryInvalid);
-            }
-            candidate
-        } else {
-            if recovery_record.as_ref().is_some_and(|record| {
-                matches!(
-                    record.state(),
-                    NisarSubsetWriterRecoveryStateV2::ArtifactPromoted
-                        | NisarSubsetWriterRecoveryStateV2::Complete
-                )
-            }) {
-                return Err(NisarSubsetWriteError::RecoveryInvalid);
-            }
-            // Free space is required only before a new candidate is created;
-            // recovering an existing artifact or candidate writes no samples.
-            v2_check_disk_space(self.output_root.path(), required_output_bytes)
-                .map_err(map_v2_output_refusal)?;
-            let mut bootstrap = V2CandidateBootstrap::create(&temp_path)?;
-            #[cfg(test)]
-            if failpoint == WriterFailpointV2::AfterCandidateBootstrapBeforeBuildingAnchor {
-                return Err(NisarSubsetWriteError::InjectedFailure);
-            }
-            let building = match recovery_record.as_ref() {
-                None => NisarSubsetWriterRecoveryAnchorRecordV2::candidate_building(
-                    &selection,
-                    bootstrap.identity().clone(),
-                )?,
-                Some(record)
-                    if record.state() == NisarSubsetWriterRecoveryStateV2::CandidateBuilding =>
+            #[cfg(any(windows, target_os = "macos"))]
+            if candidate_entry == OutputEntryKind::Regular && !candidate_reused {
+                let anchored = recovery_record
+                    .as_ref()
+                    .filter(|record| {
+                        record.state() == NisarSubsetWriterRecoveryStateV2::CandidateBuilding
+                    })
+                    .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+                #[cfg(test)]
+                V2_REGULAR_BUILDING_RECOVERY_HITS.fetch_add(1, Ordering::Relaxed);
+                if !remove_candidate_if_identity_matches(&temp_path, &anchored.candidate_identity)?
                 {
-                    record.rebind_building(bootstrap.identity().clone())?
-                }
-                Some(record)
-                    if record.state() == NisarSubsetWriterRecoveryStateV2::CandidateValidated =>
-                {
-                    record.rebuild_lost_validated(bootstrap.identity().clone())?
-                }
-                Some(_) => return Err(NisarSubsetWriteError::RecoveryInvalid),
-            };
-            if recovery_record.as_ref() != Some(&building) {
-                if !recovery_anchor.compare_and_swap(
-                    &recovery_lineage_key,
-                    recovery_record.as_ref(),
-                    &building,
-                )? {
                     return Err(NisarSubsetWriteError::RecoveryInvalid);
                 }
-                recovery_record = Some(building);
             }
-            bootstrap.persist_for_write()?;
             #[cfg(any(windows, target_os = "macos"))]
-            _candidate_cleanup.bind_identity(bootstrap.identity());
-            #[cfg(target_os = "macos")]
-            _candidate_cleanup.bind_live_file(bootstrap.try_clone_file());
-            #[cfg(test)]
-            if failpoint == WriterFailpointV2::AfterBuildingAnchorBeforeWrite {
-                _candidate_cleanup.preserve_for_crash();
-                return Err(NisarSubsetWriteError::InjectedFailure);
+            if candidate_entry == OutputEntryKind::Missing
+                && recovery_record.as_ref().is_some_and(|record| {
+                    record.state() == NisarSubsetWriterRecoveryStateV2::CandidateValidated
+                })
+            {
+                return Err(NisarSubsetWriteError::RecoveryInvalid);
             }
-            bootstrap.verify_for_write()?;
-            write_v2_candidate(
-                &bootstrap.hdf5_path(),
+            first
+                .revalidate_authority(
+                    work,
+                    completed,
+                    reported_science,
+                    authority,
+                    control,
+                    WriterMaterialCheckV2::Identity,
+                )
+                .map_err(|error| {
+                    v2_science_revalidation_error(
+                        error,
+                        NisarSubsetWriteError::IncompleteScienceAuthority,
+                    )
+                })?;
+
+            timer.enter(NisarWriterStageV2::CandidateWrite);
+            let candidate = if candidate_reused {
+                let anchored = recovery_record
+                    .as_ref()
+                    .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+                candidate_cleanup.bind_identity(&anchored.candidate_identity);
+                // Kept by default (review of slice 7, P1-2): only proof that this
+                // is not the anchored candidate removes it.
+                candidate_cleanup.keep();
+                let candidate = match V2CandidateFileGuard::open_named_immutable(&temp_path) {
+                    Ok(candidate) => candidate,
+                    Err(_) => {
+                        return Err(v2_kept_candidate_unreadable(
+                            &temp_path,
+                            anchored,
+                            recovery_anchor,
+                            &recovery_lineage_key,
+                            &mut candidate_cleanup,
+                        ))
+                    }
+                };
+                // Compare the whole file with the anchored size and SHA-256 before
+                // anything else: a mismatch proves corruption; a read failure is
+                // local and retryable.
+                let sha256 = match candidate.sha256(&cancelled) {
+                    Ok(sha256) => sha256,
+                    Err(NisarSubsetWriteError::Cancelled) => {
+                        return Err(NisarSubsetWriteError::Cancelled)
+                    }
+                    Err(NisarSubsetWriteError::Persistence) => {
+                        return Err(v2_kept_candidate_unreadable(
+                            &temp_path,
+                            anchored,
+                            recovery_anchor,
+                            &recovery_lineage_key,
+                            &mut candidate_cleanup,
+                        ))
+                    }
+                    Err(_) => return Err(NisarSubsetWriteError::RecoveryInvalid),
+                };
+                if anchored
+                    .validate_candidate_material(
+                        &candidate.identity,
+                        candidate.identity.size,
+                        &sha256,
+                    )
+                    .is_err()
+                {
+                    candidate_cleanup.discard();
+                    return Err(NisarSubsetWriteError::RecoveryInvalid);
+                }
+                candidate
+            } else {
+                if recovery_record.as_ref().is_some_and(|record| {
+                    matches!(
+                        record.state(),
+                        NisarSubsetWriterRecoveryStateV2::ArtifactPromoted
+                            | NisarSubsetWriterRecoveryStateV2::Complete
+                    )
+                }) {
+                    return Err(NisarSubsetWriteError::RecoveryInvalid);
+                }
+                // Free space is required only before a new candidate is created;
+                // recovering an existing artifact or candidate writes no samples.
+                v2_check_disk_space(self.output_root.path(), required_output_bytes)
+                    .map_err(map_v2_output_refusal)?;
+                let mut bootstrap = V2CandidateBootstrap::create(&temp_path)?;
+                #[cfg(test)]
+                if failpoint == WriterFailpointV2::AfterCandidateBootstrapBeforeBuildingAnchor {
+                    return Err(NisarSubsetWriteError::InjectedFailure);
+                }
+                let building = match recovery_record.as_ref() {
+                    None => NisarSubsetWriterRecoveryAnchorRecordV2::candidate_building(
+                        &selection,
+                        bootstrap.identity().clone(),
+                    )?,
+                    Some(record)
+                        if record.state()
+                            == NisarSubsetWriterRecoveryStateV2::CandidateBuilding =>
+                    {
+                        record.rebind_building(bootstrap.identity().clone())?
+                    }
+                    Some(record)
+                        if record.state()
+                            == NisarSubsetWriterRecoveryStateV2::CandidateValidated =>
+                    {
+                        record.rebuild_lost_validated(bootstrap.identity().clone())?
+                    }
+                    Some(_) => return Err(NisarSubsetWriteError::RecoveryInvalid),
+                };
+                if recovery_record.as_ref() != Some(&building) {
+                    if !recovery_anchor.compare_and_swap(
+                        &recovery_lineage_key,
+                        recovery_record.as_ref(),
+                        &building,
+                    )? {
+                        return Err(NisarSubsetWriteError::RecoveryInvalid);
+                    }
+                    recovery_record = Some(building);
+                }
+                bootstrap.persist_for_write()?;
+                #[cfg(any(windows, target_os = "macos"))]
+                candidate_cleanup.bind_identity(bootstrap.identity());
+                #[cfg(target_os = "macos")]
+                candidate_cleanup.bind_live_file(bootstrap.try_clone_file());
+                #[cfg(test)]
+                if failpoint == WriterFailpointV2::AfterBuildingAnchorBeforeWrite {
+                    candidate_cleanup.preserve_for_crash();
+                    return Err(NisarSubsetWriteError::InjectedFailure);
+                }
+                bootstrap.verify_for_write()?;
+                write_v2_candidate(
+                    &bootstrap.hdf5_path(),
+                    &selection,
+                    &metadata,
+                    &materials,
+                    &pinned_source_path,
+                    &cancelled,
+                )?;
+                first
+                    .verify_part_identity()
+                    .map_err(|_| NisarSubsetWriteError::IncompleteScienceAuthority)?;
+                #[cfg(test)]
+                if failpoint == WriterFailpointV2::AfterCandidateWriteBeforeSync {
+                    candidate_cleanup.preserve_for_crash();
+                    return Err(NisarSubsetWriteError::InjectedFailure);
+                }
+                #[cfg(test)]
+                mutate_v2_candidate_before_seal_for_test(
+                    &bootstrap.hdf5_path(),
+                    &materials,
+                    failpoint,
+                )?;
+                bootstrap.sync()?;
+                #[cfg(test)]
+                if failpoint == WriterFailpointV2::AfterCandidateSyncBeforeSeal {
+                    candidate_cleanup.preserve_for_crash();
+                    return Err(NisarSubsetWriteError::InjectedFailure);
+                }
+                let candidate = bootstrap.seal()?;
+                #[cfg(any(windows, target_os = "macos"))]
+                candidate_cleanup.bind_identity(&candidate.identity);
+                #[cfg(target_os = "macos")]
+                candidate_cleanup.bind_live_file(None);
+                #[cfg(test)]
+                if failpoint == WriterFailpointV2::AfterCandidateSealBeforeSemantic {
+                    candidate_cleanup.preserve_for_crash();
+                    return Err(NisarSubsetWriteError::InjectedFailure);
+                }
+                candidate
+            };
+            #[cfg(test)]
+            if candidate_reused && is_v2_preseal_mutation_failpoint(failpoint) {
+                return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+            }
+            #[cfg(test)]
+            if matches!(
+                failpoint,
+                WriterFailpointV2::AfterCandidateSemanticBeforeHash
+                    | WriterFailpointV2::AfterCandidateHashBeforeValidatedAnchor
+            ) {
+                candidate_cleanup.preserve_for_crash();
+            }
+            timer.enter(NisarWriterStageV2::CandidateValidation);
+            let validation = match validate_v2_candidate(
+                &candidate,
                 &selection,
                 &metadata,
                 &materials,
                 &pinned_source_path,
                 &cancelled,
-            )?;
+                failpoint,
+            ) {
+                Ok(validation) => validation,
+                // A pause stays a pause; a local read failure stays retryable
+                // (a kept candidate unreadable twice in a row is rebuilt).
+                Err(NisarSubsetWriteError::Persistence) if candidate_reused => {
+                    let anchored = recovery_record
+                        .as_ref()
+                        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+                    return Err(v2_kept_candidate_unreadable(
+                        &temp_path,
+                        anchored,
+                        recovery_anchor,
+                        &recovery_lineage_key,
+                        &mut candidate_cleanup,
+                    ));
+                }
+                Err(
+                    error @ (NisarSubsetWriteError::Cancelled | NisarSubsetWriteError::Persistence),
+                ) => return Err(error),
+                // A reused candidate matched its anchored SHA-256, so any other
+                // failure refuses this recovery but leaves the candidate in place.
+                Err(_) if candidate_reused => return Err(NisarSubsetWriteError::RecoveryInvalid),
+                Err(error) => return Err(error),
+            };
+            if candidate_reused {
+                clear_v2_kept_candidate_read_failures(&temp_path);
+            }
+            #[cfg(test)]
+            if failpoint == WriterFailpointV2::WritePartAfterCandidateValidation {
+                attack_v2_part_for_test(
+                    first.part_path(),
+                    failpoint,
+                    selection
+                        .physical_plan
+                        .science_ranges()
+                        .first()
+                        .map(|range| range.start())
+                        .ok_or(NisarSubsetWriteError::IncompleteScienceAuthority)?,
+                )?;
+            }
             first
                 .verify_part_identity()
                 .map_err(|_| NisarSubsetWriteError::IncompleteScienceAuthority)?;
             #[cfg(test)]
-            if failpoint == WriterFailpointV2::AfterCandidateWriteBeforeSync {
-                _candidate_cleanup.preserve_for_crash();
+            if failpoint == WriterFailpointV2::AfterCandidateHashBeforeValidatedAnchor {
                 return Err(NisarSubsetWriteError::InjectedFailure);
             }
-            #[cfg(test)]
-            mutate_v2_candidate_before_seal_for_test(
-                &bootstrap.hdf5_path(),
-                &materials,
-                failpoint,
-            )?;
-            bootstrap.sync()?;
-            #[cfg(test)]
-            if failpoint == WriterFailpointV2::AfterCandidateSyncBeforeSeal {
-                _candidate_cleanup.preserve_for_crash();
-                return Err(NisarSubsetWriteError::InjectedFailure);
-            }
-            let candidate = bootstrap.seal()?;
-            #[cfg(any(windows, target_os = "macos"))]
-            _candidate_cleanup.bind_identity(&candidate.identity);
-            #[cfg(target_os = "macos")]
-            _candidate_cleanup.bind_live_file(None);
-            #[cfg(test)]
-            if failpoint == WriterFailpointV2::AfterCandidateSealBeforeSemantic {
-                _candidate_cleanup.preserve_for_crash();
-                return Err(NisarSubsetWriteError::InjectedFailure);
-            }
-            candidate
-        };
-        #[cfg(test)]
-        if candidate_reused && is_v2_preseal_mutation_failpoint(failpoint) {
-            return Err(NisarSubsetWriteError::PostWriteScienceValidation);
-        }
-        #[cfg(test)]
-        if matches!(
-            failpoint,
-            WriterFailpointV2::AfterCandidateSemanticBeforeHash
-                | WriterFailpointV2::AfterCandidateHashBeforeValidatedAnchor
-        ) {
-            _candidate_cleanup.preserve_for_crash();
-        }
-        timer.enter(NisarWriterStageV2::CandidateValidation);
-        let validation = match validate_v2_candidate(
-            &candidate,
-            &selection,
-            &metadata,
-            &materials,
-            &pinned_source_path,
-            &cancelled,
-            failpoint,
-        ) {
-            Ok(validation) => validation,
-            // A pause stays a pause; a local read failure stays retryable
-            // (a kept candidate unreadable twice in a row is rebuilt).
-            Err(NisarSubsetWriteError::Persistence) if candidate_reused => {
-                let anchored = recovery_record
-                    .as_ref()
-                    .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-                return Err(v2_kept_candidate_unreadable(
-                    &temp_path,
-                    anchored,
-                    recovery_anchor,
-                    &recovery_lineage_key,
-                    &mut _candidate_cleanup,
-                ));
-            }
-            Err(
-                error @ (NisarSubsetWriteError::Cancelled | NisarSubsetWriteError::Persistence),
-            ) => return Err(error),
-            // A reused candidate matched its anchored SHA-256, so any other
-            // failure refuses this recovery but leaves the candidate in place.
-            Err(_) if candidate_reused => return Err(NisarSubsetWriteError::RecoveryInvalid),
-            Err(error) => return Err(error),
-        };
-        if candidate_reused {
-            clear_v2_kept_candidate_read_failures(&temp_path);
-        }
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::WritePartAfterCandidateValidation {
-            attack_v2_part_for_test(
-                first.part_path(),
-                failpoint,
-                selection
-                    .physical_plan
-                    .science_ranges()
-                    .first()
-                    .map(|range| range.start())
-                    .ok_or(NisarSubsetWriteError::IncompleteScienceAuthority)?,
-            )?;
-        }
-        first
-            .verify_part_identity()
-            .map_err(|_| NisarSubsetWriteError::IncompleteScienceAuthority)?;
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::AfterCandidateHashBeforeValidatedAnchor {
-            return Err(NisarSubsetWriteError::InjectedFailure);
-        }
-        let anchored = recovery_record
-            .clone()
-            .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-        if candidate_reused {
-            if let Err(error) = anchored.validate_candidate_material(
-                &candidate.identity,
-                validation.artifact_size_bytes,
-                &validation.artifact_sha256,
-            ) {
-                _candidate_cleanup.discard();
-                return Err(error);
-            }
-        } else {
-            let validated = anchored.mark_candidate_validated(
-                candidate.identity.clone(),
-                validation.artifact_size_bytes,
-                &validation.artifact_sha256,
-            )?;
-            let validated_cas = || {
-                recovery_anchor.compare_and_swap(&recovery_lineage_key, Some(&anchored), &validated)
-            };
-            #[cfg(test)]
-            let validated_cas = match failpoint {
-                WriterFailpointV2::ValidatedAnchorStoppedAfterCommit => {
-                    validated_cas().and(Err(NisarSubsetWriteError::Cancelled))
-                }
-                WriterFailpointV2::ValidatedAnchorStoppedBeforeCommit => {
-                    Err(NisarSubsetWriteError::Cancelled)
-                }
-                _ => validated_cas(),
-            };
-            #[cfg(not(test))]
-            let validated_cas = validated_cas();
-            // Review of slice 7 (P1-1): the coordinator may commit a CAS
-            // whose reply reports a stop (a pause while awaiting it) or a
-            // local persistence failure. The outcome is unknown, so the
-            // candidate is kept: the next run reuses it under a committed
-            // CandidateValidated anchor, or removes and rewrites it under a
-            // CandidateBuilding anchor.
-            let validated_cas = match validated_cas {
-                Ok(swapped) => swapped,
-                Err(
-                    error @ (NisarSubsetWriteError::Cancelled | NisarSubsetWriteError::Persistence),
-                ) => {
-                    _candidate_cleanup.keep();
+            let anchored = recovery_record
+                .clone()
+                .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+            if candidate_reused {
+                if let Err(error) = anchored.validate_candidate_material(
+                    &candidate.identity,
+                    validation.artifact_size_bytes,
+                    &validation.artifact_sha256,
+                ) {
+                    candidate_cleanup.discard();
                     return Err(error);
                 }
-                Err(error) => return Err(error),
-            };
-            if !validated_cas {
-                return Err(NisarSubsetWriteError::RecoveryInvalid);
+            } else {
+                let validated = anchored.mark_candidate_validated(
+                    candidate.identity.clone(),
+                    validation.artifact_size_bytes,
+                    &validation.artifact_sha256,
+                )?;
+                let validated_cas = || {
+                    recovery_anchor.compare_and_swap(
+                        &recovery_lineage_key,
+                        Some(&anchored),
+                        &validated,
+                    )
+                };
+                #[cfg(test)]
+                let validated_cas = match failpoint {
+                    WriterFailpointV2::ValidatedAnchorStoppedAfterCommit => {
+                        validated_cas().and(Err(NisarSubsetWriteError::Cancelled))
+                    }
+                    WriterFailpointV2::ValidatedAnchorStoppedBeforeCommit => {
+                        Err(NisarSubsetWriteError::Cancelled)
+                    }
+                    _ => validated_cas(),
+                };
+                #[cfg(not(test))]
+                let validated_cas = validated_cas();
+                // Review of slice 7 (P1-1): the coordinator may commit a CAS
+                // whose reply reports a stop (a pause while awaiting it) or a
+                // local persistence failure. The outcome is unknown, so the
+                // candidate is kept: the next run reuses it under a committed
+                // CandidateValidated anchor, or removes and rewrites it under a
+                // CandidateBuilding anchor.
+                let validated_cas = match validated_cas {
+                    Ok(swapped) => swapped,
+                    Err(
+                        error @ (NisarSubsetWriteError::Cancelled
+                        | NisarSubsetWriteError::Persistence),
+                    ) => {
+                        candidate_cleanup.keep();
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if !validated_cas {
+                    return Err(NisarSubsetWriteError::RecoveryInvalid);
+                }
+                recovery_record = Some(validated);
+                // From here on the candidate is the anchored recovery state.
+                candidate_cleanup.keep();
             }
-            recovery_record = Some(validated);
-            // From here on the candidate is the anchored recovery state.
-            _candidate_cleanup.keep();
-        }
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::PauseAfterValidatedAnchor {
-            control.set_paused_for_test(true);
-        }
-        let manifest = build_v2_manifest(&selection, &materials, validation)?;
-        candidate
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::AfterValidationBeforePromotion {
-            _candidate_cleanup.preserve_for_crash();
-            return Err(NisarSubsetWriteError::InjectedFailure);
-        }
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::WritePartImmediatelyBeforePromotion {
-            attack_v2_part_for_test(
-                first.part_path(),
-                failpoint,
-                selection
-                    .physical_plan
-                    .science_ranges()
-                    .first()
-                    .map(|range| range.start())
-                    .ok_or(NisarSubsetWriteError::IncompleteScienceAuthority)?,
-            )?;
-        }
-        // From here on the candidate is anchored as CandidateValidated and
-        // kept on any error. Downloader enhancement D2: the second and last
-        // digest of the completed material, right before promotion.
-        timer.enter(NisarWriterStageV2::FinalRevalidation);
-        first
-            .revalidate_authority(
-                work,
-                completed,
-                reported_science,
-                authority,
-                control,
-                WriterMaterialCheckV2::FinalDigest,
-            )
-            .map_err(|error| {
-                v2_science_revalidation_error(
-                    error,
-                    NisarSubsetWriteError::IncompleteScienceAuthority,
-                )
-            })?;
-        timer.enter(NisarWriterStageV2::Publication);
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::AtomicPromotionFailureBeforeRename {
-            return Err(NisarSubsetWriteError::AtomicPromotion);
-        }
-        #[cfg(test)]
-        let force_copy_promotion = failpoint == WriterFailpointV2::ForceCopyPromotionToNewInode;
-        #[cfg(not(test))]
-        let force_copy_promotion = false;
-        let installed = promote_v2_candidate(
-            candidate,
-            &temp_path,
-            &manifest.artifact_sha256,
-            &artifact_path,
-            &artifact_publication,
-            &cancelled,
-            force_copy_promotion,
-        )?;
-        // The published artifact is the recovery state from here on. A source
-        // candidate left behind by a copy promotion is removed (as before the
-        // keep rules): next to a published artifact it would make the next
-        // run's recovery refuse.
-        _candidate_cleanup.discard();
-        self.output_root
-            .verify()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        sync_parent_directory(&artifact_path)
-            .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
-        let installed_sha256 = installed.sha256(&cancelled)?;
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::ReplacePublishedArtifactBeforeArtifactAnchor {
-            let replaced =
-                replace_published_artifact_after_open_for_test(&artifact_path, &installed)?;
-            let still_bound = installed.verify_identity().is_ok();
-            if replaced == still_bound {
+            #[cfg(test)]
+            if failpoint == WriterFailpointV2::PauseAfterValidatedAnchor {
+                control.set_paused_for_test(true);
+            }
+            let manifest = build_v2_manifest(&selection, &materials, validation)?;
+            candidate
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+            #[cfg(test)]
+            if failpoint == WriterFailpointV2::AfterValidationBeforePromotion {
+                candidate_cleanup.preserve_for_crash();
                 return Err(NisarSubsetWriteError::InjectedFailure);
             }
-            return Err(NisarSubsetWriteError::RecoveryInvalid);
+            #[cfg(test)]
+            if failpoint == WriterFailpointV2::WritePartImmediatelyBeforePromotion {
+                attack_v2_part_for_test(
+                    first.part_path(),
+                    failpoint,
+                    selection
+                        .physical_plan
+                        .science_ranges()
+                        .first()
+                        .map(|range| range.start())
+                        .ok_or(NisarSubsetWriteError::IncompleteScienceAuthority)?,
+                )?;
+            }
+            // From here on the candidate is anchored as CandidateValidated and
+            // kept on any error. Downloader enhancement D2: the second and last
+            // digest of the completed material, right before promotion.
+            timer.enter(NisarWriterStageV2::FinalRevalidation);
+            first
+                .revalidate_authority(
+                    work,
+                    completed,
+                    reported_science,
+                    authority,
+                    control,
+                    WriterMaterialCheckV2::FinalDigest,
+                )
+                .map_err(|error| {
+                    v2_science_revalidation_error(
+                        error,
+                        NisarSubsetWriteError::IncompleteScienceAuthority,
+                    )
+                })?;
+            timer.enter(NisarWriterStageV2::Publication);
+            #[cfg(test)]
+            if failpoint == WriterFailpointV2::AtomicPromotionFailureBeforeRename {
+                return Err(NisarSubsetWriteError::AtomicPromotion);
+            }
+            #[cfg(test)]
+            let force_copy_promotion = failpoint == WriterFailpointV2::ForceCopyPromotionToNewInode;
+            #[cfg(not(test))]
+            let force_copy_promotion = false;
+            let installed = promote_v2_candidate(
+                candidate,
+                &temp_path,
+                &manifest.artifact_sha256,
+                &artifact_path,
+                &artifact_publication,
+                &cancelled,
+                force_copy_promotion,
+            )?;
+            // The published artifact is the recovery state from here on. A source
+            // candidate left behind by a copy promotion is removed (as before the
+            // keep rules): next to a published artifact it would make the next
+            // run's recovery refuse.
+            candidate_cleanup.discard();
+            self.output_root
+                .verify()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            sync_parent_directory(&artifact_path)
+                .map_err(|_| NisarSubsetWriteError::AtomicPromotion)?;
+            let installed_sha256 = installed.sha256(&cancelled)?;
+            #[cfg(test)]
+            if failpoint == WriterFailpointV2::ReplacePublishedArtifactBeforeArtifactAnchor {
+                let replaced =
+                    replace_published_artifact_after_open_for_test(&artifact_path, &installed)?;
+                let still_bound = installed.verify_identity().is_ok();
+                if replaced == still_bound {
+                    return Err(NisarSubsetWriteError::InjectedFailure);
+                }
+                return Err(NisarSubsetWriteError::RecoveryInvalid);
+            }
+            #[cfg(test)]
+            if matches!(
+                failpoint,
+                WriterFailpointV2::AfterArtifactPromotionBeforeAnchor
+                    | WriterFailpointV2::ForceCopyPromotionToNewInode
+            ) {
+                return Err(NisarSubsetWriteError::InjectedFailure);
+            }
+            let anchored = recovery_record
+                .clone()
+                .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            let promoted = anchored.mark_artifact_promoted(
+                installed.identity.clone(),
+                manifest.artifact_size_bytes,
+                &installed_sha256,
+            )?;
+            if !recovery_anchor.compare_and_swap(
+                &recovery_lineage_key,
+                Some(&anchored),
+                &promoted,
+            )? {
+                return Err(NisarSubsetWriteError::RecoveryInvalid);
+            }
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            recovery_record = Some(promoted);
+            #[cfg(test)]
+            if failpoint == WriterFailpointV2::AfterArtifactPromotion {
+                return Err(NisarSubsetWriteError::InjectedFailure);
+            }
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            persist_v2_manifest(&manifest_path, &manifest)?;
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            validate_v2_manifest_sidecar(&manifest_path, &manifest)?;
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            self.output_root
+                .verify()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            if installed.sha256(&cancelled)? != manifest.artifact_sha256 {
+                return Err(NisarSubsetWriteError::RecoveryInvalid);
+            }
+            let anchored = recovery_record
+                .as_ref()
+                .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+            if anchored.state() != NisarSubsetWriterRecoveryStateV2::ArtifactPromoted {
+                return Err(NisarSubsetWriteError::RecoveryInvalid);
+            }
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            let complete = anchored.transition_complete()?;
+            if !recovery_anchor.compare_and_swap(
+                &recovery_lineage_key,
+                Some(anchored),
+                &complete,
+            )? {
+                return Err(NisarSubsetWriteError::RecoveryInvalid);
+            }
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            drop(first);
+            installed
+                .verify_identity()
+                .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+            Ok(NisarSubsetWriteResultV2 {
+                manifest,
+                artifact_path: artifact_result_path,
+                manifest_path: manifest_result_path,
+            })
+        })();
+        let cleanup_result = candidate_cleanup.finish();
+        match (step_result, cleanup_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Ok(_), Err(error @ NisarSubsetWriteError::RecoveryInvalid)) => Err(error),
+            (Ok(result), Err(_)) => Ok(result),
+            (Err(primary), Err(cleanup_error @ NisarSubsetWriteError::RecoveryInvalid))
+                if !matches!(
+                    primary,
+                    NisarSubsetWriteError::Cancelled | NisarSubsetWriteError::RecoveryInvalid
+                ) =>
+            {
+                Err(cleanup_error)
+            }
+            (Err(primary), _) => Err(primary),
         }
-        #[cfg(test)]
-        if matches!(
-            failpoint,
-            WriterFailpointV2::AfterArtifactPromotionBeforeAnchor
-                | WriterFailpointV2::ForceCopyPromotionToNewInode
-        ) {
-            return Err(NisarSubsetWriteError::InjectedFailure);
-        }
-        let anchored = recovery_record
-            .clone()
-            .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        let promoted = anchored.mark_artifact_promoted(
-            installed.identity.clone(),
-            manifest.artifact_size_bytes,
-            &installed_sha256,
-        )?;
-        if !recovery_anchor.compare_and_swap(&recovery_lineage_key, Some(&anchored), &promoted)? {
-            return Err(NisarSubsetWriteError::RecoveryInvalid);
-        }
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        recovery_record = Some(promoted);
-        #[cfg(test)]
-        if failpoint == WriterFailpointV2::AfterArtifactPromotion {
-            return Err(NisarSubsetWriteError::InjectedFailure);
-        }
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        persist_v2_manifest(&manifest_path, &manifest)?;
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        validate_v2_manifest_sidecar(&manifest_path, &manifest)?;
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        self.output_root
-            .verify()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        if installed.sha256(&cancelled)? != manifest.artifact_sha256 {
-            return Err(NisarSubsetWriteError::RecoveryInvalid);
-        }
-        let anchored = recovery_record
-            .as_ref()
-            .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-        if anchored.state() != NisarSubsetWriterRecoveryStateV2::ArtifactPromoted {
-            return Err(NisarSubsetWriteError::RecoveryInvalid);
-        }
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        let complete = anchored.transition_complete()?;
-        if !recovery_anchor.compare_and_swap(&recovery_lineage_key, Some(anchored), &complete)? {
-            return Err(NisarSubsetWriteError::RecoveryInvalid);
-        }
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        drop(first);
-        installed
-            .verify_identity()
-            .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
-        Ok(NisarSubsetWriteResultV2 {
-            manifest,
-            artifact_path: artifact_result_path,
-            manifest_path: manifest_result_path,
-        })
     }
 
     #[cfg(test)]
@@ -10634,49 +10707,29 @@ fn sha256_reader(
 }
 
 #[cfg(all(feature = "nisar-subset-production", windows))]
-fn set_windows_delete_pending(file: &fs::File, delete: bool) -> Result<(), NisarSubsetWriteError> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
-    };
-
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: delete };
-    let succeeded = unsafe {
-        // SAFETY: the exact retained handle and fixed-size disposition structure
-        // remain live for the complete synchronous request.
-        SetFileInformationByHandle(
-            file.as_raw_handle() as _,
-            FileDispositionInfo,
-            (&raw const disposition).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    (succeeded != 0)
-        .then_some(())
-        .ok_or(NisarSubsetWriteError::OutputUnsafe)
-}
-
-#[cfg(all(feature = "nisar-subset-production", windows))]
 fn create_v2_candidate_bootstrap(
     path: &Path,
 ) -> Result<V2CandidateBootstrap, NisarSubsetWriteError> {
     use std::os::windows::fs::OpenOptionsExt;
 
+    // Open with `GENERIC_READ | GENERIC_WRITE` and `FILE_SHARE_READ | FILE_SHARE_WRITE`
+    // (no `DELETE` access and no `FILE_SHARE_DELETE`) so Microsoft `CreateFileW`
+    // compatibility holds across pin downgrading and subsequent HDF5 writes
+    // while preventing external deletion, rename, or swap.
     let file = OpenOptions::new()
         .create_new(true)
         .read(true)
         .write(true)
-        .access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000)
-        .share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004)
+        .share_mode(0x0000_0001 | 0x0000_0002)
         .custom_flags(0x0020_0000)
         .open(path)
         .map_err(|_| NisarSubsetWriteError::OutputUnsafe)?;
     let identity = candidate_file_identity(&file)?;
-    set_windows_delete_pending(&file, true)?;
     Ok(V2CandidateBootstrap {
         named_path: Some(path.to_path_buf()),
         file: Some(file),
         identity,
+        persisted: false,
     })
 }
 
@@ -10686,6 +10739,9 @@ fn persist_v2_candidate_bootstrap(
 ) -> Result<(), NisarSubsetWriteError> {
     use std::os::windows::fs::OpenOptionsExt;
 
+    if bootstrap.persisted {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
     let path = bootstrap
         .named_path
         .as_deref()
@@ -10694,11 +10750,12 @@ fn persist_v2_candidate_bootstrap(
         .file
         .take()
         .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
-    set_windows_delete_pending(&file, false)?;
-    // Retain a non-deleteable pin (`FILE_SHARE_READ | FILE_SHARE_WRITE`, without
-    // `FILE_SHARE_DELETE`) while `file` is still open so there is no
-    // zero-handle gap where the path could be unlinked, renamed, or swapped
-    // before HDF5 opens and truncates it.
+    // Downgrade from the `CREATE_NEW` read/write handle to a read-only pin
+    // (`GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE`, without `FILE_SHARE_DELETE`)
+    // while `file` is still open. Because `file` has no `DELETE` access, `pin`
+    // succeeds without `ERROR_SHARING_VIOLATION`, HDF5 can open the candidate for
+    // read/write, and `seal_v2_candidate_bootstrap` can later open the immutable
+    // `FILE_SHARE_READ` guard before dropping `pin`.
     let pin = OpenOptions::new()
         .read(true)
         .share_mode(0x0000_0001 | 0x0000_0002)
@@ -10710,6 +10767,7 @@ fn persist_v2_candidate_bootstrap(
     }
     drop(file);
     bootstrap.file = Some(pin);
+    bootstrap.persisted = true;
     Ok(())
 }
 
@@ -11374,6 +11432,14 @@ fn remove_candidate_if_live_descriptor_matches(
     let refreshed_identity = candidate_file_identity(live_file)?;
     if !refreshed_identity.same_object(&fd_identity) {
         return Ok(false);
+    }
+    #[cfg(test)]
+    if let Some(hook) = V2_BEFORE_LIVE_UNLINK_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        hook(path);
     }
     // SAFETY: same live directory fd and component; flag 0 unlinks the verified file.
     let removed = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) == 0 };

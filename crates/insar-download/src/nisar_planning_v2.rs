@@ -1424,6 +1424,13 @@ struct BootstrapReservationToken {
     id: u64,
 }
 
+#[derive(Debug)]
+enum PrefixRetryActionV2 {
+    ContinueAttempt(BootstrapReservationToken),
+    StopExecution,
+    FailAttempt,
+}
+
 struct BootstrapLedger {
     source_size: u64,
     source_validator_sha256: Option<String>,
@@ -1838,6 +1845,37 @@ impl BootstrapLedger {
         self.charged_failure_requests = next_requests;
         self.charged_failure_response_bytes = next_response_bytes;
         Ok(())
+    }
+
+    fn resolve_prefix_retry_outcome(
+        &mut self,
+        token: BootstrapReservationToken,
+        charged_requests: u64,
+        charged_response_body_bytes: u64,
+        wait_outcome: Option<PlanningRetryWaitOutcome>,
+    ) -> Result<PrefixRetryActionV2, NisarSubsetPlanningErrorV2> {
+        match wait_outcome {
+            Some(PlanningRetryWaitOutcome::Proceed) => {
+                if charged_requests != 0 {
+                    self.charge_retryable_attempt(
+                        &token,
+                        charged_requests,
+                        charged_response_body_bytes,
+                    )?;
+                } else if charged_response_body_bytes != 0 {
+                    return Err(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid);
+                }
+                Ok(PrefixRetryActionV2::ContinueAttempt(token))
+            }
+            Some(PlanningRetryWaitOutcome::Stopped) => {
+                self.cancel(token)?;
+                Ok(PrefixRetryActionV2::StopExecution)
+            }
+            Some(PlanningRetryWaitOutcome::BudgetExhausted) | None => {
+                self.fail_with_charge(token, charged_requests, charged_response_body_bytes)?;
+                Ok(PrefixRetryActionV2::FailAttempt)
+            }
+        }
     }
 
     fn statistics(self) -> Result<NisarSubsetBootstrapStatisticsV2, NisarSubsetPlanningErrorV2> {
@@ -4032,7 +4070,7 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
             let expected = end_exclusive
                 .checked_sub(start)
                 .ok_or(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid)?;
-            let reservation = ledger.reserve(
+            let mut reservation = ledger.reserve(
                 BootstrapCategory::MetadataPrefix,
                 start,
                 end_exclusive,
@@ -4069,43 +4107,34 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                         let (charged_requests, charged_response_body_bytes) =
                             actual_failure_charge_v2(&failure.observation);
                         prefix_session.record_failed_attempt(&failure.observation, retryable)?;
-                        if retryable && attempt < NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
-                            if charged_requests != 0 {
-                                ledger.charge_retryable_attempt(
-                                    &reservation,
-                                    charged_requests,
-                                    charged_response_body_bytes,
-                                )?;
-                            } else if charged_response_body_bytes != 0 {
-                                return Err(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid);
-                            }
-                            match self.wait_before_planning_retry_with_budget(
-                                u32::from(attempt),
-                                failure.observation.http_status,
-                                operation_wait_deadline,
-                                control,
-                            ) {
-                                PlanningRetryWaitOutcome::Proceed => continue,
-                                PlanningRetryWaitOutcome::Stopped => {
-                                    ledger.cancel(reservation)?;
-                                    return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
-                                }
-                                PlanningRetryWaitOutcome::BudgetExhausted => {
-                                    ledger.fail_with_charge(
-                                        reservation,
-                                        charged_requests,
-                                        charged_response_body_bytes,
-                                    )?;
-                                    return Err(failure.error);
-                                }
-                            }
-                        }
-                        ledger.fail_with_charge(
+                        let wait_outcome =
+                            if retryable && attempt < NISAR_METADATA_PREFIX_MAX_ATTEMPTS_V2 {
+                                Some(self.wait_before_planning_retry_with_budget(
+                                    u32::from(attempt),
+                                    failure.observation.http_status,
+                                    operation_wait_deadline,
+                                    control,
+                                ))
+                            } else {
+                                None
+                            };
+                        match ledger.resolve_prefix_retry_outcome(
                             reservation,
                             charged_requests,
                             charged_response_body_bytes,
-                        )?;
-                        return Err(failure.error);
+                            wait_outcome,
+                        )? {
+                            PrefixRetryActionV2::ContinueAttempt(token) => {
+                                reservation = token;
+                                continue;
+                            }
+                            PrefixRetryActionV2::StopExecution => {
+                                return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
+                            }
+                            PrefixRetryActionV2::FailAttempt => {
+                                return Err(failure.error);
+                            }
+                        }
                     }
                     Err(NisarSubsetRangeFetchFailureV2::Planning(error)) => {
                         ledger.cancel(reservation)?;

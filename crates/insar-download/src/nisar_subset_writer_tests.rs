@@ -6570,3 +6570,48 @@ fn verify_for_write_and_write_v2_candidate_never_truncate_swapped_path() {
     ));
     assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
 }
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn v2_candidate_cleanup_surfaces_and_preserves_late_swap_st_nlink_error() {
+    let dir = TempDirectory::new("nisar-macos-late-swap-cleanup-err");
+    let candidate_path = dir.0.join("candidate.part");
+    let extra_link = dir.0.join("late-swap-hardlink.part");
+
+    // 1) Explicit `finish()` surfaces `RecoveryInvalid` when `unlinkat` detects `st_nlink != 0`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    let finish_err = cleanup.finish().unwrap_err();
+    assert_eq!(finish_err, super::NisarSubsetWriteError::RecoveryInvalid);
+    assert!(!candidate_path.exists());
+    assert!(extra_link.exists());
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+
+    // 2) Implicit `Drop` also preserves the `RecoveryInvalid` error rather than discarding it silently.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let observed_drop_err = Arc::new(std::sync::Mutex::new(None));
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.attach_error_observer_for_test(Arc::clone(&observed_drop_err));
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    drop(cleanup);
+    assert_eq!(
+        *observed_drop_err.lock().unwrap(),
+        Some(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+}
