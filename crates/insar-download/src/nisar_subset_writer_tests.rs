@@ -6415,3 +6415,43 @@ fn uint16_mask_streaming_write_and_validate_preserves_values_and_dtype() {
     super::validate_mask_window_streaming(&out_mask, &material, &blocks, &|| false)
         .expect("validate_mask_window_streaming must verify uint16 mask dataset");
 }
+
+#[test]
+fn ssar_metadata_validation_verifies_ssar_attitude_and_rejects_corruption() {
+    let mut case = ready_case("ssar-attitude-validation");
+    let ssar_path = case._root.0.join("ssar-only.h5");
+    let _ssar_pin = create_ssar_source_fixture_with_science_layout(&ssar_path, false, true);
+    for binding in &mut case.metadata.dataset_bindings {
+        binding.path = binding.path.replacen("/science/LSAR/", "/science/SSAR/", 1);
+    }
+
+    {
+        let ssar_file = File::open(&ssar_path).unwrap();
+        assert!(
+            ssar_file.group("/science/LSAR").is_err(),
+            "SSAR fixture must not contain /science/LSAR"
+        );
+        super::validate_metadata(&ssar_file, &case.metadata).expect(
+            "validate_metadata must validate /science/SSAR/RSLC/metadata/attitude dynamically",
+        );
+    }
+
+    {
+        let rw = File::open_rw(&ssar_path).unwrap();
+        let quat = rw
+            .dataset("/science/SSAR/RSLC/metadata/attitude/quaternions")
+            .unwrap();
+        quat.write_raw(&[0.5_f64, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        rw.flush().unwrap();
+    }
+
+    let ssar_file = File::open(&ssar_path).unwrap();
+    assert!(
+        matches!(
+            super::validate_metadata(&ssar_file, &case.metadata),
+            Err(NisarSubsetWriteError::ValidationFailed)
+        ),
+        "tampering /science/SSAR/RSLC/metadata/attitude/quaternions must fail validate_metadata"
+    );
+}

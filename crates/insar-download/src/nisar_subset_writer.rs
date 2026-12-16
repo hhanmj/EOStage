@@ -128,10 +128,6 @@ static V2_AXIS_MAX_READ_VALUES_OBSERVED: AtomicUsize = AtomicUsize::new(0);
 const DERIVED_ROOT: &str = "/science/LSAR/RSLC/derivedSubsets";
 const IDENTIFICATION_PATH: &str = "/science/LSAR/identification";
 const ORBIT_PATH: &str = "/science/LSAR/RSLC/metadata/orbit";
-const ATTITUDE_PATH: &str = "/science/LSAR/RSLC/metadata/attitude";
-const GEOLOCATION_PATH: &str = "/science/LSAR/RSLC/metadata/geolocationGrid";
-const PROCESSING_PATH: &str = "/science/LSAR/RSLC/metadata/processingInformation";
-const CALIBRATION_PATH: &str = "/science/LSAR/RSLC/metadata/calibrationInformation";
 const PROVENANCE_PATH: &str = "/science/LSAR/RSLC/metadata/remoteSubsetProvenance";
 #[cfg(feature = "nisar-subset-live-acceptance")]
 pub(crate) fn nisar_science_root_for_oracle(swath: &str) -> Option<&'static str> {
@@ -10809,12 +10805,21 @@ fn read_ascii_with_capacity(
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)
 }
 
+fn science_root_from_snapshot(metadata: &NisarSubsetMetadataSnapshotV1) -> NisarScienceRoot {
+    metadata
+        .dataset_bindings
+        .iter()
+        .find_map(|binding| NisarScienceRoot::from_dataset_path(&binding.path))
+        .unwrap_or(NisarScienceRoot::Lsar)
+}
+
 fn validate_metadata(
     file: &File,
     metadata: &NisarSubsetMetadataSnapshotV1,
 ) -> Result<(), NisarSubsetWriteError> {
+    let science_root = science_root_from_snapshot(metadata);
     let orbit = file
-        .group(ORBIT_PATH)
+        .group(&science_root.orbit_path())
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
     if !f64_bitwise_eq(
         &read_exact::<f64>(&orbit, "time", &[metadata.evidence.orbit_time.len()])?,
@@ -10837,7 +10842,7 @@ fn validate_metadata(
         return Err(NisarSubsetWriteError::ValidationFailed);
     }
     let attitude = file
-        .group(ATTITUDE_PATH)
+        .group(&science_root.attitude_path())
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
     if !f64_bitwise_eq(
         &read_exact::<f64>(&attitude, "time", &[metadata.evidence.attitude_time.len()])?,
@@ -10854,7 +10859,8 @@ fn validate_metadata(
     }
     let processing = file
         .group(&format!(
-            "{PROCESSING_PATH}/parameters/frequency{}",
+            "{}/parameters/frequency{}",
+            science_root.processing_path(),
             metadata.evidence.selected_frequency
         ))
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
@@ -10873,7 +10879,7 @@ fn validate_metadata(
         return Err(NisarSubsetWriteError::ValidationFailed);
     }
     let calibration = file
-        .group(&format!("{CALIBRATION_PATH}/geometry"))
+        .group(&format!("{}/geometry", science_root.calibration_path()))
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
     let beta0_dataset = calibration
         .dataset("beta0")
@@ -10887,7 +10893,7 @@ fn validate_metadata(
         return Err(NisarSubsetWriteError::ValidationFailed);
     }
     let geolocation = file
-        .group(GEOLOCATION_PATH)
+        .group(&science_root.geolocation_path())
         .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
     let epsg_dataset = geolocation
         .dataset("epsg")

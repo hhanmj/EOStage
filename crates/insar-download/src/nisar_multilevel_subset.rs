@@ -1552,9 +1552,24 @@ fn capture_object_attributes(
     captured
 }
 
-fn apply_captured_attributes(dst_id: hid_t, attrs: &[CapturedHdf5Attr]) {
+fn check_hdf5_attr_write_status(
+    attr_name: &str,
+    dst_aid: hid_t,
+    write_rc: herr_t,
+) -> Result<(), String> {
+    if dst_aid < 0 {
+        return Err(format!("HDF5_ATTR_CREATE_FAILED ({attr_name})"));
+    }
+    if write_rc < 0 {
+        return Err(format!("HDF5_ATTR_WRITE_FAILED ({attr_name})"));
+    }
+    Ok(())
+}
+
+fn apply_captured_attributes(dst_id: hid_t, attrs: &[CapturedHdf5Attr]) -> Result<(), String> {
     for attr in attrs {
-        hdf5::sync::sync(|| unsafe {
+        let attr_name = attr.name.to_string_lossy().into_owned();
+        let (dst_aid, write_rc) = hdf5::sync::sync(|| unsafe {
             let dst_aid = H5Acreate2(
                 dst_id,
                 attr.name.as_ptr(),
@@ -1563,12 +1578,16 @@ fn apply_captured_attributes(dst_id: hid_t, attrs: &[CapturedHdf5Attr]) {
                 H5P_DEFAULT,
                 H5P_DEFAULT,
             );
-            if dst_aid >= 0 {
-                let _ = H5Awrite(dst_aid, attr._ty_guard.0, attr.data.as_ptr().cast());
-                let _ = H5Aclose(dst_aid);
+            if dst_aid < 0 {
+                return (dst_aid, -1);
             }
+            let write_rc = H5Awrite(dst_aid, attr._ty_guard.0, attr.data.as_ptr().cast());
+            let _ = H5Aclose(dst_aid);
+            (dst_aid, write_rc)
         });
+        check_hdf5_attr_write_status(&attr_name, dst_aid, write_rc)?;
     }
+    Ok(())
 }
 
 fn copy_object_attributes(
@@ -1576,9 +1595,9 @@ fn copy_object_attributes(
     dst_id: hid_t,
     attr_names: &[String],
     skip_scale_markers: bool,
-) {
+) -> Result<(), String> {
     let captured = capture_object_attributes(src_id, attr_names, skip_scale_markers);
-    apply_captured_attributes(dst_id, &captured);
+    apply_captured_attributes(dst_id, &captured)
 }
 
 fn ensure_group_path(root: &H5Group, rel_path: &str) -> Result<H5Group, String> {
@@ -1712,7 +1731,7 @@ fn copy_dataset_hyperslab_with_budget(
                 dst_ds
                     .write_scalar(&val)
                     .map_err(|err| format!("HDF5_VLEN_ASCII_WRITE_FAILED ({name}): {err}"))?;
-                copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale);
+                copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale)?;
             } else {
                 let vals = src_ds
                     .read_raw::<VarLenAscii>()
@@ -1725,7 +1744,7 @@ fn copy_dataset_hyperslab_with_budget(
                 dst_ds
                     .write_raw(&vals)
                     .map_err(|err| format!("HDF5_VLEN_ASCII_WRITE_FAILED ({name}): {err}"))?;
-                copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale);
+                copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale)?;
             }
         } else if shape.is_empty() {
             let val = src_ds
@@ -1738,7 +1757,7 @@ fn copy_dataset_hyperslab_with_budget(
             dst_ds
                 .write_scalar(&val)
                 .map_err(|err| format!("HDF5_VLEN_WRITE_FAILED ({name}): {err}"))?;
-            copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale);
+            copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale)?;
         } else {
             let vals = src_ds
                 .read_raw::<VarLenUnicode>()
@@ -1751,7 +1770,7 @@ fn copy_dataset_hyperslab_with_budget(
             dst_ds
                 .write_raw(&vals)
                 .map_err(|err| format!("HDF5_VLEN_WRITE_FAILED ({name}): {err}"))?;
-            copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale);
+            copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale)?;
         }
         return Ok(());
     }
@@ -1815,7 +1834,7 @@ fn copy_dataset_hyperslab_with_budget(
         if wrc < 0 {
             return Err(format!("HDF5_SCALAR_WRITE_FAILED ({name})"));
         }
-        copy_object_attributes(src_ds.id(), dst_ds_id, &attr_names, is_scale);
+        copy_object_attributes(src_ds.id(), dst_ds_id, &attr_names, is_scale)?;
         return Ok(());
     }
 
@@ -1994,7 +2013,7 @@ fn copy_dataset_hyperslab_with_budget(
         }
     }
 
-    copy_object_attributes(src_ds.id(), dst_ds_id, &attr_names, is_scale);
+    copy_object_attributes(src_ds.id(), dst_ds_id, &attr_names, is_scale)?;
     Ok(())
 }
 
@@ -2347,7 +2366,7 @@ fn copy_metadata_group_recursive(
             destination_group.id(),
             &attributes,
             false,
-        );
+        )?;
     }
     let mut members = source_group
         .member_names()
@@ -2550,7 +2569,7 @@ fn write_scalar_string_preserving_kind(
         }
     };
     if !captured_attrs.is_empty() {
-        apply_captured_attributes(dst_ds.id(), &captured_attrs);
+        apply_captured_attributes(dst_ds.id(), &captured_attrs)?;
     }
     Ok(())
 }
@@ -2787,7 +2806,7 @@ fn write_fixed_ascii_list_with_source(
         }
     };
     if !captured_attrs.is_empty() {
-        apply_captured_attributes(dst_ds.id(), &captured_attrs);
+        apply_captured_attributes(dst_ds.id(), &captured_attrs)?;
     }
     Ok(())
 }
@@ -2903,7 +2922,7 @@ fn copy_valid_samples_subset(
             ds
         }
     };
-    copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale);
+    copy_object_attributes(src_ds.id(), dst_ds.id(), &attr_names, is_scale)?;
     Ok(())
 }
 
@@ -3946,7 +3965,7 @@ fn run_subset_internal(
         let out_file = H5File::create(&part_path)
             .map_err(|err| format!("HDF5_SUBSET_OUTPUT_CREATE_FAILED: {err}"))?;
         if let Ok(root_attrs) = h5f.attr_names() {
-            copy_object_attributes(h5f.id(), out_file.id(), &root_attrs, false);
+            copy_object_attributes(h5f.id(), out_file.id(), &root_attrs, false)?;
         }
 
         let dst_band_grp = out_file
@@ -3989,7 +4008,7 @@ fn run_subset_internal(
                 .map_err(|err| format!("NISAR_SWATHS_OPEN_ERR: {err}"))?;
             let swaths_dst = ensure_group_path(&dst_level_grp, "swaths")?;
             if let Ok(swaths_attrs) = swaths_src.attr_names() {
-                copy_object_attributes(swaths_src.id(), swaths_dst.id(), &swaths_attrs, false);
+                copy_object_attributes(swaths_src.id(), swaths_dst.id(), &swaths_attrs, false)?;
             }
             if let Ok(ds_zdt) = swaths_src.dataset("zeroDopplerTime") {
                 copy_dataset_hyperslab_raw(
@@ -4023,7 +4042,7 @@ fn run_subset_internal(
             let dst_freq_grp =
                 ensure_group_path(&dst_level_grp, &format!("{container_name}/{freq_name}"))?;
             if let Ok(freq_attrs) = freq_grp.attr_names() {
-                copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs, false);
+                copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs, false)?;
             }
 
             if !is_geocoded {
@@ -4055,7 +4074,7 @@ fn run_subset_internal(
                 } else {
                     let g = ensure_group_path(&dst_freq_grp, &c.rel_path)?;
                     if let Ok(attrs) = c.group.attr_names() {
-                        copy_object_attributes(c.group.id(), g.id(), &attrs, false);
+                        copy_object_attributes(c.group.id(), g.id(), &attrs, false)?;
                     }
                     g
                 };
@@ -7831,6 +7850,46 @@ mod tests {
         assert!(res2.output_path.exists());
         assert_ne!(res1.output_path, res2.output_path);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_captured_attributes_propagates_create_and_write_errors() {
+        let write_err = check_hdf5_attr_write_status("units", 1, -1)
+            .expect_err("negative H5Awrite return code must fail instead of being ignored");
+        assert!(write_err.contains("HDF5_ATTR_WRITE_FAILED (units)"));
+
+        let root = std::env::temp_dir().join(format!(
+            "nisar-attr-write-err-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let src_path = root.join("src.h5");
+        let ro_path = root.join("ro.h5");
+        {
+            let f = hdf5::File::create(&src_path).unwrap();
+            let grp = f.create_group("/g").unwrap();
+            let desc = hdf5::types::FixedAscii::<16>::from_ascii("test desc").unwrap();
+            grp.new_attr::<hdf5::types::FixedAscii<16>>()
+                .create("description")
+                .unwrap()
+                .write_scalar(&desc)
+                .unwrap();
+        }
+        {
+            let f = hdf5::File::create(&ro_path).unwrap();
+            f.create_group("/g").unwrap();
+        }
+        let src_f = hdf5::File::open(&src_path).unwrap();
+        let src_g = src_f.group("/g").unwrap();
+        let ro_f = hdf5::File::open(&ro_path).unwrap();
+        let ro_g = ro_f.group("/g").unwrap();
+        let err = copy_object_attributes(src_g.id(), ro_g.id(), &["description".to_owned()], false)
+            .expect_err("copying attributes onto a read-only HDF5 object must return an error");
+        assert!(err.contains("HDF5_ATTR_CREATE_FAILED (description)"));
         let _ = fs::remove_dir_all(&root);
     }
 }

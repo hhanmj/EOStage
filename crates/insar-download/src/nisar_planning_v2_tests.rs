@@ -2719,6 +2719,18 @@ fn writer_v2_single_window_rslc_exposes_isce3_layout_and_canonical_filename_lsar
             "SSAR {ts_name} must not end with 'Z': {val}"
         );
     }
+    let ssar_attitude = sout.group("/science/SSAR/RSLC/metadata/attitude").unwrap();
+    let ssar_att_time: Vec<f64> = ssar_attitude.dataset("time").unwrap().read_raw().unwrap();
+    let ssar_att_quat: Vec<f64> = ssar_attitude
+        .dataset("quaternions")
+        .unwrap()
+        .read_raw()
+        .unwrap();
+    assert_eq!(ssar_att_time, vec![0.0_f64, 1.0]);
+    assert_eq!(
+        ssar_att_quat,
+        vec![1.0_f64, 0.0, 0.0, 0.0, 0.99, 0.01, 0.0, 0.0]
+    );
 }
 
 #[test]
