@@ -1727,6 +1727,7 @@ pub(crate) struct NisarSubsetScienceTransferResultV2 {
     physical_plan_sha256: String,
     completed_ranges: Vec<(u64, u64)>,
     completed_range_request_counts: Vec<u64>,
+    completed_http_spans: Vec<(u64, u64, u64)>,
 }
 
 impl NisarSubsetScienceTransferResultV2 {
@@ -1769,6 +1770,10 @@ impl NisarSubsetScienceTransferResultV2 {
 
     pub(crate) fn completed_range_request_counts(&self) -> &[u64] {
         &self.completed_range_request_counts
+    }
+
+    pub(crate) fn completed_http_spans(&self) -> &[(u64, u64, u64)] {
+        &self.completed_http_spans
     }
 }
 
@@ -2730,41 +2735,6 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     remaining_req_slots,
                     extra_gap_slack,
                 ) {
-                    drop(part);
-                    match authority.revalidate_before_range(work, completed, &plan, control) {
-                        Ok(()) => {}
-                        Err(error)
-                            if error == NisarSubsetPlanningErrorV2::ExecutionStopped
-                                || control.is_cancelled()
-                                || control.is_paused() =>
-                        {
-                            persist_anchored_transition(
-                                anchor,
-                                &lineage_key_sha256,
-                                workspace,
-                                &mut checkpoint,
-                                |checkpoint| {
-                                    checkpoint.state =
-                                        NisarSubsetScienceCheckpointStateV2::Interrupted;
-                                    Ok(())
-                                },
-                            )?;
-                            return Err(if control.is_cancelled() || control.is_paused() {
-                                stop_error(control)
-                            } else {
-                                map_planning_error(error, control)
-                            });
-                        }
-                        Err(error) => return Err(map_planning_error(error, control)),
-                    }
-                    authority.remote_source().validate(work, completed, &plan)?;
-                    validate_asset_binding(&current_asset, &plan, authority.remote_source())?;
-                    let (mut reopened_part, reopened_identity) = workspace
-                        .open_science_part_v2(plan.source_size())
-                        .map_err(map_workspace_error)?;
-                    if reopened_identity != part_identity_sha256 {
-                        return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
-                    }
                     let cluster_start = cluster[0].1.start();
                     let cluster_end = cluster[cluster.len() - 1].1.end_exclusive();
                     let cluster_expected = cluster_end
@@ -2794,7 +2764,8 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     );
                     let mut cluster_attempt = 0_u32;
                     let mut cluster_last_transient: Option<NisarScienceFailureDiagnosticV2> = None;
-                    let cluster_success = loop {
+                    let mut cluster_part = Some(part);
+                    let (cluster_success, reopened_for_write) = loop {
                         cluster_attempt += 1;
                         stop_if_requested(
                             control,
@@ -2802,6 +2773,20 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             &lineage_key_sha256,
                             workspace,
                             &mut checkpoint,
+                        )?;
+                        drop(cluster_part.take());
+                        let verified_part = revalidate_and_reopen_science_part(
+                            work,
+                            completed,
+                            &plan,
+                            authority,
+                            &current_asset,
+                            anchor,
+                            &lineage_key_sha256,
+                            workspace,
+                            &part_identity_sha256,
+                            &mut checkpoint,
+                            control,
                         )?;
                         let reserved_request_count =
                             match reserve_budget(&budget, &checkpoint, cluster_expected) {
@@ -2844,8 +2829,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             transfer_progress,
                             auth_refresh.as_deref_mut(),
                         ) {
-                            Ok(success) => break success,
+                            Ok(success) => break (success, verified_part),
                             Err(failure) => {
+                                drop(verified_part);
                                 let error = failure.error;
                                 persist_anchored_transition(
                                     anchor,
@@ -2895,6 +2881,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             }
                         }
                     };
+                    let mut reopened_part = reopened_for_write;
                     persist_anchored_transition(
                         anchor,
                         &lineage_key_sha256,
@@ -3204,43 +3191,19 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     &mut checkpoint,
                 )?;
                 drop(part);
-                match authority.revalidate_before_range(work, completed, &plan, control) {
-                    Ok(()) => {}
-                    Err(error)
-                        if error == NisarSubsetPlanningErrorV2::ExecutionStopped
-                            || control.is_cancelled()
-                            || control.is_paused() =>
-                    {
-                        // Store can reject execution before the scheduler propagates
-                        // PauseTask to WorkerControl. Persist that authoritative stop
-                        // even while the process-local flag is still false.
-                        persist_anchored_transition(
-                            anchor,
-                            &lineage_key_sha256,
-                            workspace,
-                            &mut checkpoint,
-                            |checkpoint| {
-                                checkpoint.state = NisarSubsetScienceCheckpointStateV2::Interrupted;
-                                Ok(())
-                            },
-                        )?;
-                        return Err(if control.is_cancelled() || control.is_paused() {
-                            stop_error(control)
-                        } else {
-                            map_planning_error(error, control)
-                        });
-                    }
-                    Err(error) => return Err(map_planning_error(error, control)),
-                }
-                authority.remote_source().validate(work, completed, &plan)?;
-                validate_asset_binding(&current_asset, &plan, authority.remote_source())?;
-                let (reopened_part, reopened_identity) = workspace
-                    .open_science_part_v2(plan.source_size())
-                    .map_err(map_workspace_error)?;
-                if reopened_identity != part_identity_sha256 {
-                    return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
-                }
-                part = reopened_part;
+                part = revalidate_and_reopen_science_part(
+                    work,
+                    completed,
+                    &plan,
+                    authority,
+                    &current_asset,
+                    anchor,
+                    &lineage_key_sha256,
+                    workspace,
+                    &part_identity_sha256,
+                    &mut checkpoint,
+                    control,
+                )?;
                 let planned = checkpoint
                     .planned_ranges
                     .get(index)
@@ -4659,10 +4622,73 @@ fn stop_error(control: &WorkerControl) -> NisarSubsetScienceTransferErrorV2 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn revalidate_and_reopen_science_part(
+    work: &DownloadWork,
+    completed: &NisarSubsetPlanningCompleteV2,
+    plan: &NisarSubsetPhysicalExecutionPlanV2,
+    authority: &dyn NisarSubsetScienceAuthorityV2,
+    current_asset: &ResolvedAsset,
+    anchor: &dyn NisarSubsetScienceCheckpointAnchorV2,
+    lineage_key_sha256: &str,
+    workspace: &Hdf5RangeWorkspaceV1,
+    part_identity_sha256: &str,
+    checkpoint: &mut NisarSubsetScienceCheckpointV2,
+    control: &WorkerControl,
+) -> Result<File, NisarSubsetScienceTransferErrorV2> {
+    match authority.revalidate_before_range(work, completed, plan, control) {
+        Ok(()) => {}
+        Err(error)
+            if error == NisarSubsetPlanningErrorV2::ExecutionStopped
+                || control.is_cancelled()
+                || control.is_paused() =>
+        {
+            // Store can reject execution before the scheduler propagates
+            // PauseTask to WorkerControl. Persist that authoritative stop
+            // even while the process-local flag is still false.
+            persist_anchored_transition(
+                anchor,
+                lineage_key_sha256,
+                workspace,
+                checkpoint,
+                |checkpoint| {
+                    checkpoint.state = NisarSubsetScienceCheckpointStateV2::Interrupted;
+                    Ok(())
+                },
+            )?;
+            return Err(if control.is_cancelled() || control.is_paused() {
+                stop_error(control)
+            } else {
+                map_planning_error(error, control)
+            });
+        }
+        Err(error) => return Err(map_planning_error(error, control)),
+    }
+    authority.remote_source().validate(work, completed, plan)?;
+    validate_asset_binding(current_asset, plan, authority.remote_source())?;
+    let (reopened_part, reopened_identity) = workspace
+        .open_science_part_v2(plan.source_size())
+        .map_err(map_workspace_error)?;
+    if reopened_identity != part_identity_sha256 {
+        return Err(NisarSubsetScienceTransferErrorV2::RecoveryInvalid);
+    }
+    Ok(reopened_part)
+}
+
 fn result_from_checkpoint(
     checkpoint: &NisarSubsetScienceCheckpointV2,
     budget: &NisarValidatedScienceBudgetV2,
 ) -> NisarSubsetScienceTransferResultV2 {
+    let mut completed_http_spans: Vec<(u64, u64, u64)> = Vec::new();
+    for range in &checkpoint.completed_ranges {
+        if range.coalesced_with_range_index.is_some() {
+            if let Some(last_span) = completed_http_spans.last_mut() {
+                last_span.1 = last_span.1.max(range.end_exclusive);
+            }
+        } else {
+            completed_http_spans.push((range.start, range.end_exclusive, range.request_count));
+        }
+    }
     NisarSubsetScienceTransferResultV2 {
         complete: checkpoint.state == NisarSubsetScienceCheckpointStateV2::Complete,
         effective_budget: budget.clone(),
@@ -4694,6 +4720,7 @@ fn result_from_checkpoint(
             .iter()
             .map(|range| range.request_count)
             .collect(),
+        completed_http_spans,
     }
 }
 

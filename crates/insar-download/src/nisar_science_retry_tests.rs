@@ -1275,6 +1275,190 @@ fn coalesced_science_cluster_persists_durable_reservation_before_send_and_record
         result.accounting().coalesced_gap_response_body_bytes() >= expected_gap_bytes,
         "bridged gap bytes must be preserved in accounting"
     );
+    assert_eq!(
+        result.completed_http_spans()[0],
+        (expected_cluster_start, expected_cluster_end, 1)
+    );
+    #[cfg(feature = "nisar-subset-live-acceptance")]
+    {
+        let evidence_root = case._case._root.0.join("coalesced-evidence-check");
+        let sink = crate::NisarLiveAcceptanceEvidenceSink::new_for_scene_generic_acceptance(
+            &evidence_root,
+            "test-baseline",
+            "test-harness",
+            "v2",
+            "science",
+        )
+        .unwrap();
+        sink.record_scope(
+            physical
+                .source_product_identity()
+                .provider_product_id
+                .as_str(),
+            physical.source_size(),
+            "none",
+            "",
+            physical.selected_frequency().clone(),
+            "HH",
+        )
+        .unwrap();
+        crate::production_worker::record_nisar_v2_science_evidence_for_test(
+            &sink,
+            &case.completed,
+            &result,
+        )
+        .expect("coalesced science evidence recording must succeed");
+        let ev = sink.snapshot();
+        assert_eq!(ev.range_observations[0].start, expected_cluster_start);
+        assert_eq!(ev.range_observations[0].end_exclusive, expected_cluster_end);
+        assert_eq!(
+            ev.range_observations[0].response_body_bytes,
+            expected_cluster_end - expected_cluster_start
+        );
+        assert_eq!(
+            ev.science_response_bytes,
+            result.accounting().committed_science_response_body_bytes()
+                + result.accounting().coalesced_gap_response_body_bytes()
+        );
+    }
+}
+
+#[test]
+fn coalesced_science_cluster_revalidates_authority_and_part_identity_before_retry() {
+    struct CountingRevalidateAuthority<'a> {
+        inner: StaticScienceAuthorityFixture<'a>,
+        revalidate_calls: Arc<AtomicUsize>,
+        reject_on_second_call: bool,
+    }
+    impl crate::nisar_science_transfer_v2::science_authority_sealed::Sealed
+        for CountingRevalidateAuthority<'_>
+    {
+    }
+    impl crate::nisar_science_transfer_v2::NisarSubsetScienceAuthorityV2
+        for CountingRevalidateAuthority<'_>
+    {
+        fn revalidate(
+            &self,
+            work: &DownloadWork,
+            completed: &NisarSubsetPlanningCompleteV2,
+            control: &WorkerControl,
+        ) -> Result<
+            (
+                NisarSubsetPhysicalExecutionPlanV2,
+                NisarSubsetBootstrapStatisticsV2,
+            ),
+            NisarSubsetPlanningErrorV2,
+        > {
+            self.inner.revalidate(work, completed, control)
+        }
+        fn revalidate_before_range(
+            &self,
+            work: &DownloadWork,
+            completed: &NisarSubsetPlanningCompleteV2,
+            plan: &NisarSubsetPhysicalExecutionPlanV2,
+            control: &WorkerControl,
+        ) -> Result<(), NisarSubsetPlanningErrorV2> {
+            let call = self.revalidate_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.reject_on_second_call && call >= 2 {
+                return Err(NisarSubsetPlanningErrorV2::SourceValidatorChanged);
+            }
+            self.inner
+                .revalidate_before_range(work, completed, plan, control)
+        }
+        fn workspace(&self) -> &Hdf5RangeWorkspaceV1 {
+            self.inner.workspace()
+        }
+        fn remote_source(
+            &self,
+        ) -> &crate::nisar_science_transfer_v2::NisarSubsetScienceRemoteSourceV2 {
+            self.inner.remote_source()
+        }
+        fn checkpoint_anchor(
+            &self,
+        ) -> &dyn crate::nisar_science_transfer_v2::NisarSubsetScienceCheckpointAnchorV2 {
+            self.inner.checkpoint_anchor()
+        }
+    }
+
+    // 1. Authority change on retry aborts cleanly before sending a 2nd HTTP request.
+    let case = retry_case("coalesced-cluster-revalidate-on-retry-auth");
+    let ranges = case.ranges.clone();
+    let server = RetryScienceServer::start(vec![status_only("503 Service Unavailable")]);
+    let server_asset = case.asset(&server);
+    let revalidate_calls = Arc::new(AtomicUsize::new(0));
+    let authority = CountingRevalidateAuthority {
+        inner: case.authority(&server),
+        revalidate_calls: Arc::clone(&revalidate_calls),
+        reject_on_second_call: true,
+    };
+    let two_chunk_span_cap = ranges[1].end_exclusive() - ranges[0].start();
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), server_asset)
+        .unwrap()
+        .with_science_coalesce_max_span_bytes(two_chunk_span_cap)
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let err = executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    assert_eq!(err, Error::StrongValidatorChanged);
+    assert_eq!(revalidate_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        server.finish().len(),
+        1,
+        "authority revalidation on cluster retry must block before 2nd HTTP request"
+    );
+
+    // 2. Replacing the part file during backoff is caught by reopened part identity check before 2nd send.
+    let case2 = retry_case("coalesced-cluster-revalidate-on-retry-part-swap");
+    let physical2 = case2.physical().clone();
+    let ranges2 = case2.ranges.clone();
+    let server2 = RetryScienceServer::start(vec![status_only("503 Service Unavailable")]);
+    let server_asset2 = case2.asset(&server2);
+    let revalidate_calls2 = Arc::new(AtomicUsize::new(0));
+    let authority2 = CountingRevalidateAuthority {
+        inner: case2.authority(&server2),
+        revalidate_calls: Arc::clone(&revalidate_calls2),
+        reject_on_second_call: false,
+    };
+    let part_path = case2
+        .bootstrap
+        .science_workspace_v2()
+        .part_path()
+        .to_path_buf();
+    let replacement_path = case2._case._root.0.join("swapped-part.h5");
+    let source_size = physical2.source_size();
+    let two_chunk_span_cap2 = ranges2[1].end_exclusive() - ranges2[0].start();
+    let executor2 = NisarSubsetScienceRangeExecutorV2::new(science_http(), server_asset2)
+        .unwrap()
+        .with_science_coalesce_max_span_bytes(two_chunk_span_cap2)
+        .with_retry_backoff_for_test(Arc::new(move |attempt, _| {
+            if attempt == 1 {
+                let f = fs::File::create(&replacement_path).unwrap();
+                f.set_len(source_size).unwrap();
+                f.sync_all().unwrap();
+                fs::rename(&replacement_path, &part_path).unwrap();
+            }
+            Duration::ZERO
+        }));
+    let err2 = executor2
+        .execute(
+            &case2.work,
+            &case2.completed,
+            &authority2,
+            &WorkerControl::default(),
+        )
+        .unwrap_err();
+    assert_eq!(err2, Error::RecoveryInvalid);
+    assert_eq!(revalidate_calls2.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        server2.finish().len(),
+        1,
+        "part identity swap before cluster retry must fail before 2nd HTTP send"
+    );
 }
 
 #[test]

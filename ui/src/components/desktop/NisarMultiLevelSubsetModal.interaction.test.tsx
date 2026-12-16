@@ -683,3 +683,100 @@ test("Preflight probe on first scene reconciles multi-scene display and per-scen
     clearTestDesktopShellBridge();
   }
 });
+
+test("Zero-overlap scene keeps 0 estimate on submit and layer changes invalidate stale preflight", async () => {
+  const preflightBytes = 12_000_000;
+  const fullBytes = 2_600_000_000;
+  const scene1 = makeNisarScene(1, {
+    file_size_remote: fullBytes,
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_OVERLAP.h5",
+        file_name: "NISAR_L1_PR_GSLC_OVERLAP.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  // Disjoint footprint outside AOI (82.0..82.25, 32.5..32.7) -> zero-overlap scene
+  const zeroOverlapScene = makeNisarScene(2, {
+    file_size_remote: fullBytes,
+    footprint_bbox: { west: 10.0, south: 10.0, east: 11.0, north: 11.0, crs: "EPSG:4326" },
+    native_metadata: { bbox: [10.0, 10.0, 11.0, 11.0] },
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_DISJOINT.h5",
+        file_name: "NISAR_L1_PR_GSLC_DISJOINT.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async () => ({
+        ok: true,
+        grid_kind: "geocoded_grid",
+        projection_epsg: 32643,
+        source_dims: [10_000, 10_000],
+        subset_dims: [1_000, 1_000],
+        estimated_subset_bytes: preflightBytes,
+        available_datasets: ["HH", "HV"],
+      }),
+    },
+  } as any);
+  try {
+    const submitted: Array<{ sceneId: string; estimatedBytes: number }> = [];
+    let closed = 0;
+    const view = render(
+      <NisarMultiLevelSubsetModal
+        productLevel="GSLC"
+        band="L"
+        scenes={[scene1, zeroOverlapScene]}
+        aoiBbox={{ west: 82.0, south: 32.5, east: 82.25, north: 32.7, crs: "EPSG:4326" }}
+        aoiLabel="ZeroOverlapAndStalePreflight"
+        initialOutputRoot="/data/eostage-test-output"
+        onSubmitBackgroundSubset={async (req) => {
+          submitted.push({ sceneId: req.scene.scene_id, estimatedBytes: req.estimatedSubsetBytes });
+          return { ok: true, queued: true };
+        }}
+        onClose={() => {
+          closed += 1;
+        }}
+        onSubmitted={() => {}}
+      />,
+    );
+
+    const beforePreflightText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    fireEvent.click(view.getByTestId("nisar-multilevel-preflight-btn"));
+    await waitFor(() => assert.ok(view.getByText(/EPSG:32643/)));
+    const withPreflightText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    assert.notEqual(withPreflightText, beforePreflightText);
+
+    // Toggling polarization/layer selection invalidates stale first-scene preflight immediately
+    const hvCheckbox = view
+      .getAllByRole("checkbox")
+      .find((el) => (el.parentElement?.textContent ?? "").includes("HV"))!;
+    fireEvent.click(hvCheckbox);
+    await waitFor(() => {
+      assert.equal(view.queryByText(/EPSG:32643/), null);
+    });
+    const afterChangeText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    assert.notEqual(afterChangeText, withPreflightText);
+
+    fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+    await waitFor(() => assert.equal(closed, 1));
+    assert.equal(submitted.length, 2);
+    assert.ok(submitted[0].estimatedBytes > 0);
+    assert.equal(
+      submitted[1].estimatedBytes,
+      0,
+      "zero-overlap scene must keep 0 estimate instead of inheriting an invented average",
+    );
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

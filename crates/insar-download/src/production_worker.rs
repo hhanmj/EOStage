@@ -2688,8 +2688,183 @@ fn record_nisar_v2_category_ranges(
 }
 
 #[cfg(feature = "nisar-subset-production")]
+trait ScienceEvidenceRecorder {
+    fn record_science_range_span(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        source_size_bytes: u64,
+        request_count: u64,
+        response_body_bytes: u64,
+        validator_sha256: &str,
+    ) -> std::io::Result<()>;
+    fn record_science_failures(&self, requests: u64, response_bytes: u64) -> std::io::Result<()>;
+    fn record_science_totals(&self, requests: u64, response_bytes: u64) -> std::io::Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    fn record_science_budget_limits(
+        &self,
+        max_requests: u64,
+        max_response_bytes: u64,
+        remaining_requests: u64,
+        remaining_response_bytes: u64,
+        planning_requests: u64,
+        planning_response_bytes: u64,
+        reserved_science_requests: u64,
+        reserved_science_response_bytes: u64,
+        committed_science_requests: u64,
+        committed_science_response_bytes: u64,
+    ) -> std::io::Result<()>;
+}
+
+#[cfg(all(
+    feature = "nisar-subset-production",
+    feature = "nisar-subset-live-acceptance"
+))]
+impl ScienceEvidenceRecorder for crate::nisar_live_evidence::NisarLiveAcceptanceEvidenceSink {
+    fn record_science_range_span(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        source_size_bytes: u64,
+        request_count: u64,
+        response_body_bytes: u64,
+        validator_sha256: &str,
+    ) -> std::io::Result<()> {
+        self.record_range_observation(NisarLiveRangeObservationInput {
+            stage: "science",
+            start,
+            end_exclusive,
+            source_size_bytes,
+            request_count,
+            http_status: 206,
+            response_body_bytes,
+            validator_sha256,
+        })
+    }
+
+    fn record_science_failures(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_failures(requests, response_bytes)
+    }
+
+    fn record_science_totals(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_range(requests, response_bytes)
+    }
+
+    fn record_science_budget_limits(
+        &self,
+        max_requests: u64,
+        max_response_bytes: u64,
+        remaining_requests: u64,
+        remaining_response_bytes: u64,
+        planning_requests: u64,
+        planning_response_bytes: u64,
+        reserved_science_requests: u64,
+        reserved_science_response_bytes: u64,
+        committed_science_requests: u64,
+        committed_science_response_bytes: u64,
+    ) -> std::io::Result<()> {
+        self.record_budget_limits(NisarLiveBudgetLimitsInput {
+            max_requests,
+            max_response_bytes,
+            remaining_requests,
+            remaining_response_bytes,
+            planning_requests,
+            planning_response_bytes,
+            reserved_science_requests,
+            reserved_science_response_bytes,
+            committed_science_requests,
+            committed_science_response_bytes,
+        })
+    }
+}
+
+#[cfg(all(
+    feature = "nisar-subset-production",
+    not(feature = "nisar-subset-live-acceptance")
+))]
+impl ScienceEvidenceRecorder for NisarLiveAcceptanceEvidenceSink {
+    fn record_science_range_span(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        source_size_bytes: u64,
+        request_count: u64,
+        response_body_bytes: u64,
+        validator_sha256: &str,
+    ) -> std::io::Result<()> {
+        self.record_range_observation(NisarLiveRangeObservationInput {
+            stage: "science",
+            start,
+            end_exclusive,
+            source_size_bytes,
+            request_count,
+            http_status: 206,
+            response_body_bytes,
+            validator_sha256,
+        })
+    }
+
+    fn record_science_failures(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_failures(requests, response_bytes)
+    }
+
+    fn record_science_totals(&self, requests: u64, response_bytes: u64) -> std::io::Result<()> {
+        self.record_science_range(requests, response_bytes)
+    }
+
+    fn record_science_budget_limits(
+        &self,
+        max_requests: u64,
+        max_response_bytes: u64,
+        remaining_requests: u64,
+        remaining_response_bytes: u64,
+        planning_requests: u64,
+        planning_response_bytes: u64,
+        reserved_science_requests: u64,
+        reserved_science_response_bytes: u64,
+        committed_science_requests: u64,
+        committed_science_response_bytes: u64,
+    ) -> std::io::Result<()> {
+        self.record_budget_limits(NisarLiveBudgetLimitsInput {
+            max_requests,
+            max_response_bytes,
+            remaining_requests,
+            remaining_response_bytes,
+            planning_requests,
+            planning_response_bytes,
+            reserved_science_requests,
+            reserved_science_response_bytes,
+            committed_science_requests,
+            committed_science_response_bytes,
+        })
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
 fn record_nisar_v2_science_evidence(
     evidence: &NisarLiveAcceptanceEvidenceSink,
+    completed: &crate::NisarSubsetPlanningCompleteV2,
+    science: &crate::nisar_science_transfer_v2::NisarSubsetScienceTransferResultV2,
+) -> std::io::Result<()> {
+    record_nisar_v2_science_evidence_with_recorder(evidence, completed, science)
+}
+
+#[cfg(all(
+    test,
+    feature = "nisar-subset-production",
+    feature = "nisar-subset-live-acceptance"
+))]
+pub(crate) fn record_nisar_v2_science_evidence_for_test(
+    evidence: &crate::nisar_live_evidence::NisarLiveAcceptanceEvidenceSink,
+    completed: &crate::NisarSubsetPlanningCompleteV2,
+    science: &crate::nisar_science_transfer_v2::NisarSubsetScienceTransferResultV2,
+) -> std::io::Result<()> {
+    record_nisar_v2_science_evidence_with_recorder(evidence, completed, science)
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn record_nisar_v2_science_evidence_with_recorder(
+    evidence: &impl ScienceEvidenceRecorder,
     completed: &crate::NisarSubsetPlanningCompleteV2,
     science: &crate::nisar_science_transfer_v2::NisarSubsetScienceTransferResultV2,
 ) -> std::io::Result<()> {
@@ -2714,42 +2889,54 @@ fn record_nisar_v2_science_evidence(
         ));
     }
     let mut committed_bytes = 0_u64;
-    for (&(start, end_exclusive), &request_count) in science
-        .completed_ranges()
-        .iter()
-        .zip(science.completed_range_request_counts())
-    {
+    for &(start, end_exclusive) in science.completed_ranges() {
         let response_bytes = end_exclusive
             .checked_sub(start)
             .ok_or_else(|| std::io::Error::other("NISAR V2 invalid science range"))?;
         committed_bytes = committed_bytes
             .checked_add(response_bytes)
             .ok_or_else(|| std::io::Error::other("NISAR V2 science byte counter overflow"))?;
-        if request_count > 0 {
-            evidence.record_range_observation(NisarLiveRangeObservationInput {
-                stage: "science",
-                start,
-                end_exclusive,
-                source_size_bytes: physical.source_size(),
-                request_count,
-                http_status: 206,
-                response_body_bytes: response_bytes,
-                validator_sha256: physical.source_validator_sha256(),
-            })?;
-        }
     }
     if committed_bytes != accounting.committed_science_response_body_bytes() {
         return Err(std::io::Error::other(
             "NISAR V2 science response bytes do not match accounting",
         ));
     }
+    let mut http_span_requests = 0_u64;
+    let mut http_span_bytes = 0_u64;
+    for &(start, end_exclusive, request_count) in science.completed_http_spans() {
+        let response_bytes = end_exclusive
+            .checked_sub(start)
+            .ok_or_else(|| std::io::Error::other("NISAR V2 invalid science HTTP span"))?;
+        http_span_requests = http_span_requests
+            .checked_add(request_count)
+            .ok_or_else(|| std::io::Error::other("NISAR V2 science request counter overflow"))?;
+        http_span_bytes = http_span_bytes
+            .checked_add(response_bytes)
+            .ok_or_else(|| std::io::Error::other("NISAR V2 science span byte overflow"))?;
+        evidence.record_science_range_span(
+            start,
+            end_exclusive,
+            physical.source_size(),
+            request_count,
+            response_bytes,
+            physical.source_validator_sha256(),
+        )?;
+    }
+    let expected_wire_science_bytes = accounting
+        .committed_science_response_body_bytes()
+        .checked_add(accounting.coalesced_gap_response_body_bytes())
+        .ok_or_else(|| std::io::Error::other("NISAR V2 science wire byte overflow"))?;
+    if http_span_requests != accounting.committed_science_request_count()
+        || http_span_bytes != expected_wire_science_bytes
+    {
+        return Err(std::io::Error::other(
+            "NISAR V2 science HTTP span totals do not match accounting",
+        ));
+    }
     let failed_bytes = accounting
         .observed_science_response_body_bytes()
-        .checked_sub(
-            accounting
-                .committed_science_response_body_bytes()
-                .saturating_add(accounting.coalesced_gap_response_body_bytes()),
-        )
+        .checked_sub(expected_wire_science_bytes)
         .ok_or_else(|| {
             std::io::Error::other("science observed byte count below committed bytes")
         })?;
@@ -2766,9 +2953,9 @@ fn record_nisar_v2_science_evidence(
         ));
     }
     evidence.record_science_failures(accounting.failed_science_request_count(), failed_bytes)?;
-    evidence.record_science_range(
+    evidence.record_science_totals(
         accounting.committed_science_request_count(),
-        accounting.committed_science_response_body_bytes(),
+        expected_wire_science_bytes,
     )?;
     let remaining_requests = science
         .max_request_count()
@@ -2785,18 +2972,18 @@ fn record_nisar_v2_science_evidence(
         .checked_sub(accounting.planning_response_body_bytes())
         .and_then(|value| value.checked_sub(accounting.reserved_science_response_body_bytes()))
         .ok_or_else(|| std::io::Error::other("NISAR V2 remaining byte budget underflow"))?;
-    evidence.record_budget_limits(NisarLiveBudgetLimitsInput {
-        max_requests: science.max_request_count(),
-        max_response_bytes: science.max_response_body_bytes(),
+    evidence.record_science_budget_limits(
+        science.max_request_count(),
+        science.max_response_body_bytes(),
         remaining_requests,
         remaining_response_bytes,
-        planning_requests: accounting.planning_request_count(),
-        planning_response_bytes: accounting.planning_response_body_bytes(),
-        reserved_science_requests: accounting.reserved_science_request_count(),
-        reserved_science_response_bytes: accounting.reserved_science_response_body_bytes(),
-        committed_science_requests: accounting.committed_science_request_count(),
-        committed_science_response_bytes: accounting.committed_science_response_body_bytes(),
-    })
+        accounting.planning_request_count(),
+        accounting.planning_response_body_bytes(),
+        accounting.reserved_science_request_count(),
+        accounting.reserved_science_response_body_bytes(),
+        accounting.committed_science_request_count(),
+        accounting.committed_science_response_body_bytes(),
+    )
 }
 
 #[cfg(feature = "nisar-subset-production")]

@@ -414,6 +414,7 @@ export function NisarMultiLevelSubsetModal({
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightInfo, setPreflightInfo] = useState<{
     sceneId: string;
+    requestKey: string;
     gridKind: string;
     epsg: number | null;
     sourceDims: [number, number];
@@ -513,9 +514,8 @@ export function NisarMultiLevelSubsetModal({
       if (sc.scene_id) {
         perSceneRatios[sc.scene_id] = effRatio;
         sceneFullBytesMap[sc.scene_id] = sceneFull;
-        if (effRatio > 0) {
-          perSceneEstimates[sc.scene_id] = sceneUnified.totalTransferBytes;
-        }
+        perSceneEstimates[sc.scene_id] =
+          effRatio > 0 ? sceneUnified.totalTransferBytes : 0;
       }
     }
 
@@ -535,13 +535,40 @@ export function NisarMultiLevelSubsetModal({
     };
   }, [editBbox, layerChoices.length, level, rslcSelections, scenes, selectedFrequencies, selectedLayers.length]);
 
+  const currentPreflightKey = useMemo(
+    () =>
+      JSON.stringify({
+        sceneId: scenes[0]?.scene_id ?? "",
+        level,
+        band,
+        bbox: [editBbox.west, editBbox.south, editBbox.east, editBbox.north],
+        frequencies: selectedFrequencies,
+        layers: selectedLayers,
+      }),
+    [
+      band,
+      editBbox.east,
+      editBbox.north,
+      editBbox.south,
+      editBbox.west,
+      level,
+      scenes,
+      selectedFrequencies,
+      selectedLayers,
+    ],
+  );
+
+  useEffect(() => {
+    setPreflightInfo(null);
+    setRslcPreflightSummary(null);
+  }, [currentPreflightKey]);
+
   const activePreflight = useMemo(() => {
-    const firstId = scenes[0]?.scene_id ?? "";
-    if (!preflightInfo || !firstId || preflightInfo.sceneId !== firstId) {
+    if (!preflightInfo || preflightInfo.requestKey !== currentPreflightKey) {
       return null;
     }
     return preflightInfo;
-  }, [preflightInfo, scenes]);
+  }, [currentPreflightKey, preflightInfo]);
 
   const resolvedEstimate = useMemo(() => {
     const perSceneEstimates: Record<string, number> = { ...instantEstimate.perSceneEstimates };
@@ -613,6 +640,7 @@ export function NisarMultiLevelSubsetModal({
         setErrorMsg("当前所选产品缺少直接 HDF5 下载链接，将按覆盖面积比例估算并在队列执行时自动解析分片。");
         return;
       }
+      const probeKey = currentPreflightKey;
       const res = (await queryOpenGeodata({
         dataset: "nisar_hdf5_subset",
         tool_name: "preflight",
@@ -634,6 +662,7 @@ export function NisarMultiLevelSubsetModal({
       }
       setPreflightInfo({
         sceneId: first.scene_id,
+        requestKey: probeKey,
         gridKind: String(res.grid_kind || "geocoded_grid"),
         epsg: typeof res.projection_epsg === "number" ? res.projection_epsg : null,
         sourceDims: (res.source_dims as [number, number]) || [0, 0],
@@ -725,11 +754,17 @@ export function NisarMultiLevelSubsetModal({
         failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
         continue;
       }
-      const estSceneBytes =
-        resolvedEstimate.perSceneEstimates[sc.scene_id] ??
-        (scenes.length > 0 && resolvedEstimate.totalTransferBytes > 0
+      const hasExplicitSceneEst =
+        Boolean(sc.scene_id) &&
+        Object.prototype.hasOwnProperty.call(
+          resolvedEstimate.perSceneEstimates,
+          sc.scene_id,
+        );
+      const estSceneBytes = hasExplicitSceneEst
+        ? resolvedEstimate.perSceneEstimates[sc.scene_id]
+        : scenes.length > 0 && resolvedEstimate.totalTransferBytes > 0
           ? Math.round(resolvedEstimate.totalTransferBytes / scenes.length)
-          : 0);
+          : 0;
       if (estSceneBytes > 0) {
         recordSubsetSizeEstimate({
           totalEstimatedBytes: estSceneBytes,
@@ -935,15 +970,15 @@ export function NisarMultiLevelSubsetModal({
                   )}
                 </div>
               )}
-              {preflightInfo && (
+              {activePreflight && (
                 <div className="text-xs font-mono text-sp-text-muted bg-sp-surface border border-sp-line rounded-lg px-2.5 py-1.5 space-y-0.5">
                   <div>
-                    网格：{preflightInfo.gridKind}
-                    {preflightInfo.epsg ? ` · EPSG:${preflightInfo.epsg}` : ""}
+                    网格：{activePreflight.gridKind}
+                    {activePreflight.epsg ? ` · EPSG:${activePreflight.epsg}` : ""}
                   </div>
                   <div>
-                    全幅维度：{preflightInfo.sourceDims[0]} × {preflightInfo.sourceDims[1]} → 裁剪维度：
-                    {preflightInfo.subsetDims[0]} × {preflightInfo.subsetDims[1]}
+                    全幅维度：{activePreflight.sourceDims[0]} × {activePreflight.sourceDims[1]} → 裁剪维度：
+                    {activePreflight.subsetDims[0]} × {activePreflight.subsetDims[1]}
                   </div>
                 </div>
               )}
