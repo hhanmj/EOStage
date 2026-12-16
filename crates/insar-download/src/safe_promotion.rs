@@ -533,7 +533,11 @@ fn promote_with_hooks(
             let recovered = !hooks.fail_restore()
                 && recover_before_install(destination, backup.as_ref(), &slot);
             let _ = reservation.release();
-            return if recovered && matches!(install_error, PromotionError::Cancelled) {
+            // Residue at the staging name means cleanup is unconfirmed.
+            let staging_clear = matches!(entry_kind(&slot.staging), Ok(EntryKind::Missing));
+            return if recovered && !staging_clear {
+                Err(PromotionError::RecoveryRequired)
+            } else if recovered && matches!(install_error, PromotionError::Cancelled) {
                 Err(PromotionError::Cancelled)
             } else if backup.is_some() && recovered {
                 Err(PromotionError::ReplacementFailedRecovered)
@@ -1570,8 +1574,6 @@ fn copy_retained_artifact(
     staging: &Path,
     cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(), PromotionError> {
-    use std::io::Write;
-
     if entry_kind(staging)? != EntryKind::Missing {
         return Err(PromotionError::RecoveryRequired);
     }
@@ -1581,18 +1583,47 @@ fn copy_retained_artifact(
     source
         .seek(SeekFrom::Start(0))
         .map_err(|_| PromotionError::SourceUnavailable)?;
-    let mut destination = OpenOptions::new()
+    let destination = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(staging)
         .map_err(|_| PromotionError::PromotionFailed)?;
+    // The identity of the exact file created above, read from its handle. Any
+    // cleanup must prove the name still refers to this file before unlinking.
+    let Ok(staged_identity) = promotion_bound_identity(&destination) else {
+        drop(destination);
+        return Err(PromotionError::RecoveryRequired);
+    };
+    match fill_staged_copy(artifact, &mut source, destination, staging, cancelled) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // A failed or cancelled copy is only a clean failure when the
+            // staging name is confirmed absent afterwards: the file we created
+            // was unlinked, or it is already gone. A different file at the
+            // name (a swap) is never touched and an unlink failure leaves
+            // residue; both need manual recovery.
+            if unlink_verified_residue(staging, &staged_identity) {
+                Err(error)
+            } else {
+                Err(PromotionError::RecoveryRequired)
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn fill_staged_copy(
+    artifact: &VerifiedClosedArtifact,
+    source: &mut File,
+    mut destination: File,
+    staging: &Path,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), PromotionError> {
+    use std::io::Write;
+
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         if cancelled.is_some_and(|cancelled| cancelled()) {
-            drop(destination);
-            if let Some(identity) = current_identity(staging) {
-                let _ = unlink_verified_residue(staging, &identity);
-            }
             return Err(PromotionError::Cancelled);
         }
         let count = source
@@ -1609,13 +1640,7 @@ fn copy_retained_artifact(
         .sync_all()
         .map_err(|_| PromotionError::PromotionFailed)?;
     drop(destination);
-    if let Err(err) = verify_single_link_with_sha(staging, artifact, cancelled) {
-        if let Some(identity) = current_identity(staging) {
-            let _ = unlink_verified_residue(staging, &identity);
-        }
-        return Err(err);
-    }
-    Ok(())
+    verify_single_link_with_sha(staging, artifact, cancelled)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1800,11 +1825,9 @@ fn recover_before_install(
     };
     #[cfg(target_os = "macos")]
     if backup.moved {
-        let staging_clear = match entry_kind(&slot.staging) {
-            Ok(EntryKind::Missing) => true,
-            Ok(EntryKind::Regular) => remove_staged_copy(slot),
-            Ok(EntryKind::Other) | Err(_) => false,
-        };
+        // No staged copy is created for a moved backup, so any file at the
+        // staging name is foreign and is never removed here.
+        let staging_clear = matches!(entry_kind(&slot.staging), Ok(EntryKind::Missing));
         return staging_clear
             && rename_unix_noreplace(&backup.path, destination).is_ok()
             && live_backup_identity_matches(backup)
@@ -2518,32 +2541,122 @@ mod unix_staged_copy_tests {
         assert_eq!(fs::read(&src_fail).unwrap(), b"aborted-replacement");
         assert!(no_residue(&dir));
 
-        // Cancellation during StagedCopy returns Cancelled and restores destination and source cleanly.
-        let cancelled = AtomicBool::new(false);
-        let polls = std::sync::atomic::AtomicUsize::new(0);
-        let src_cancel = dir.join("scene.h5.part.cancel");
-        fs::write(&src_cancel, b"cancelled-during-staged-copy").unwrap();
-        let cancel_err = promote_verified_closed_artifact(
-            VerifiedClosedArtifact::for_qualification_test(src_cancel.clone()),
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn staging_path(dir: &Path) -> Option<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().ends_with(".staging"))
+    }
+
+    #[test]
+    fn staged_copy_cancelled_after_partial_write_removes_staging_and_recovers() {
+        let _guard = ForceStagedCopyGuard::enter();
+        let dir = temp_dir("cancel-partial");
+        let src = dir.join("scene.h5.part");
+        let dst = dir.join("scene.h5");
+        let old_payload = b"prior-installed-scene";
+        // Larger than the 1 MiB copy buffer so cancellation lands after a
+        // chunk was already written into the staging file.
+        let new_payload = vec![7_u8; 3 * 1024 * 1024];
+        fs::write(&dst, old_payload).unwrap();
+        fs::write(&src, &new_payload).unwrap();
+
+        let saw_partial_staging = AtomicBool::new(false);
+        let err = promote_verified_closed_artifact(
+            VerifiedClosedArtifact::for_qualification_test(src.clone()),
             &dst,
             Some(&|| {
-                let n = polls.fetch_add(1, Ordering::AcqRel) + 1;
-                // First poll is verify_promotion_source; cancel inside copy_retained_artifact.
-                if n >= 2 {
-                    cancelled.store(true, Ordering::Release);
+                // Only true once the staging file exists and holds bytes, so
+                // the cancel can never fire during source verification.
+                let partial = staging_path(&dir)
+                    .and_then(|path| fs::metadata(path).ok())
+                    .is_some_and(|meta| meta.len() > 0);
+                if partial {
+                    saw_partial_staging.store(true, Ordering::Release);
                 }
-                cancelled.load(Ordering::Acquire)
+                partial
             }),
         )
         .unwrap_err();
-        assert_eq!(cancel_err, PromotionError::Cancelled);
-        assert_eq!(fs::read(&dst).unwrap(), new_payload);
-        assert_eq!(
-            fs::read(&src_cancel).unwrap(),
-            b"cancelled-during-staged-copy"
-        );
-        assert!(no_residue(&dir));
 
+        assert!(saw_partial_staging.load(Ordering::Acquire));
+        assert_eq!(err, PromotionError::Cancelled);
+        assert!(staging_path(&dir).is_none(), "staging file must be removed");
+        assert_eq!(fs::read(&dst).unwrap(), old_payload);
+        assert_eq!(fs::read(&src).unwrap(), new_payload);
+        assert!(no_residue(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_copy_cancelled_with_swapped_staging_file_requires_recovery_and_keeps_it() {
+        let _guard = ForceStagedCopyGuard::enter();
+        let dir = temp_dir("cancel-swapped");
+        let src = dir.join("scene.h5.part");
+        let dst = dir.join("scene.h5");
+        let old_payload = b"prior-installed-scene";
+        let new_payload = vec![9_u8; 3 * 1024 * 1024];
+        fs::write(&dst, old_payload).unwrap();
+        fs::write(&src, &new_payload).unwrap();
+
+        let swapped_payload = b"unrelated-file-swapped-into-staging";
+        let swapped = AtomicBool::new(false);
+        let err = promote_verified_closed_artifact(
+            VerifiedClosedArtifact::for_qualification_test(src.clone()),
+            &dst,
+            Some(&|| {
+                let Some(staging) = staging_path(&dir) else {
+                    return false;
+                };
+                if !swapped.swap(true, Ordering::AcqRel) {
+                    // Replace the file the copy created with a different one
+                    // by renaming over it, so the inode cannot be reused.
+                    let other = dir.join("unrelated.tmp");
+                    fs::write(&other, swapped_payload).unwrap();
+                    fs::rename(&other, &staging).unwrap();
+                }
+                true
+            }),
+        )
+        .unwrap_err();
+
+        assert!(swapped.load(Ordering::Acquire));
+        assert_eq!(
+            err,
+            PromotionError::RecoveryRequired,
+            "unconfirmed staging cleanup must not report a recovered cancellation"
+        );
+        let staging = staging_path(&dir).expect("swapped staging file must survive");
+        assert_eq!(
+            fs::read(&staging).unwrap(),
+            swapped_payload,
+            "a file that is not the one the copy created must never be unlinked"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), old_payload);
+        assert_eq!(fs::read(&src).unwrap(), new_payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_copy_cleanup_is_confirmed_by_the_created_file_identity() {
+        let dir = temp_dir("cleanup-identity");
+        let staging = dir.join("slot.staging");
+        fs::write(&staging, b"created-by-copy").unwrap();
+        let created = promotion_bound_identity(&open_installed_artifact(&staging).unwrap())
+            .expect("created identity");
+
+        // The created file is removed by its own identity.
+        assert!(unlink_verified_residue(&staging, &created));
+        assert!(!staging.exists());
+
+        // A different file at the same name is refused and kept.
+        fs::write(&staging, b"someone-elses-file").unwrap();
+        assert!(!unlink_verified_residue(&staging, &created));
+        assert_eq!(fs::read(&staging).unwrap(), b"someone-elses-file");
         let _ = fs::remove_dir_all(&dir);
     }
 }
