@@ -2307,14 +2307,418 @@ fn writer_v2_a_hh_hv_promotes_one_hdf5_with_only_selected_polarizations() {
     assert!(artifact.dataset(&format!("{root}/VV")).is_err());
     assert!(artifact
         .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
-        .is_err());
+        .is_ok());
     assert!(artifact
         .dataset("/science/LSAR/RSLC/swaths/frequencyA/HV")
+        .is_ok());
+    assert!(artifact
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/VH")
+        .is_err());
+    assert!(artifact
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/VV")
         .is_err());
     assert!(artifact
         .dataset("/science/LSAR/RSLC/swaths/frequencyA/RV")
         .is_err());
     assert_eq!(result.manifest().selected_polarizations(), ["HH", "HV"]);
+}
+
+#[test]
+fn writer_v2_single_window_rslc_exposes_isce3_layout_and_canonical_filename_lsar_and_ssar() {
+    let source_stem =
+        "NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001";
+    let (mut case, mut intent, _bootstrap, orig_source_path) =
+        concrete_fixture("writer-v2-isce3-lsar", NisarSubsetFrequency::A, &["HH"]);
+    let source_path = case._root.0.join(format!("{source_stem}.h5"));
+    fs::copy(&orig_source_path, &source_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&source_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    {
+        let file = hdf5::File::open_rw(&source_path).unwrap();
+        let id = file.group("/science/LSAR/identification").unwrap();
+        if id.link_exists("granuleId") {
+            id.unlink("granuleId").unwrap();
+        }
+        id.new_dataset::<hdf5::types::FixedAscii<128>>()
+            .shape(())
+            .create("granuleId")
+            .and_then(|ds| {
+                ds.write_scalar(&hdf5::types::FixedAscii::<128>::from_ascii(source_stem).unwrap())
+            })
+            .unwrap();
+        if id.link_exists("isFullFrame") {
+            id.unlink("isFullFrame").unwrap();
+        }
+        let false_true = hdf5::types::FixedAscii::<4>::from_ascii("True").unwrap();
+        let is_full = id
+            .new_dataset::<hdf5::types::FixedAscii<4>>()
+            .shape(())
+            .create("isFullFrame")
+            .unwrap();
+        is_full.write_scalar(&false_true).unwrap();
+        is_full
+            .new_attr::<hdf5::types::FixedAscii<16>>()
+            .shape(())
+            .create("description")
+            .unwrap()
+            .write_scalar(&hdf5::types::FixedAscii::<16>::from_ascii("Full frame flag").unwrap())
+            .unwrap();
+
+        for (name, desc) in [
+            ("zeroDopplerStartTime", "UTC start"),
+            ("zeroDopplerEndTime", "UTC end"),
+        ] {
+            let ds = id.dataset(name).unwrap();
+            ds.new_attr::<hdf5::types::FixedAscii<16>>()
+                .shape(())
+                .create("description")
+                .unwrap()
+                .write_scalar(&hdf5::types::FixedAscii::<16>::from_ascii(desc).unwrap())
+                .unwrap();
+        }
+        let poly = id.dataset("boundingPolygon").unwrap();
+        poly.new_attr::<i64>()
+            .shape(())
+            .create("epsg")
+            .unwrap()
+            .write_scalar(&4326_i64)
+            .unwrap();
+        poly.new_attr::<hdf5::types::FixedAscii<7>>()
+            .shape(())
+            .create("ogr_geometry")
+            .unwrap()
+            .write_scalar(&hdf5::types::FixedAscii::<7>::from_ascii("polygon").unwrap())
+            .unwrap();
+
+        let swaths = file.group("/science/LSAR/RSLC/swaths").unwrap();
+        let zdt = swaths.dataset("zeroDopplerTime").unwrap();
+        zdt.new_attr::<hdf5::types::FixedAscii<64>>()
+            .shape(())
+            .create("units")
+            .unwrap()
+            .write_scalar(
+                &hdf5::types::FixedAscii::<64>::from_ascii("seconds since 2026-07-26T00:00:00")
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let freq_a = file.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+        if !freq_a.link_exists("validSamplesSubSwath2") {
+            freq_a
+                .new_dataset::<u32>()
+                .shape((4, 2))
+                .create("validSamplesSubSwath2")
+                .and_then(|ds| ds.write_raw(&[0_u32, 3, 1, 4, 0, 3, 0, 4]))
+                .unwrap();
+        }
+
+        let rslc = file.group("/science/LSAR/RSLC").unwrap();
+        let attitude = if let Ok(grp) = rslc.group("metadata/attitude") {
+            grp
+        } else {
+            rslc.create_group("metadata/attitude").unwrap()
+        };
+        if !attitude.link_exists("attitudeType") {
+            attitude
+                .new_dataset::<hdf5::types::FixedAscii<8>>()
+                .shape(())
+                .create("attitudeType")
+                .and_then(|ds| {
+                    ds.write_scalar(&hdf5::types::FixedAscii::<8>::from_ascii("Custom").unwrap())
+                })
+                .unwrap();
+        }
+        file.flush().unwrap();
+    }
+    let source_checksum = Some(NisarSubsetChecksumV1 {
+        algorithm: NisarSubsetChecksumAlgorithm::Sha256,
+        value: test_file_sha256(&source_path),
+    });
+    case.request.source.file_name = format!("{source_stem}.h5");
+    let mut source_asset = intent.source_asset_identity.clone();
+    source_asset.file_name = format!("{source_stem}.h5");
+    source_asset.checksum = source_checksum.clone();
+    intent = NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+        source_product_identity: intent.source_product_identity.clone(),
+        source_asset_identity: source_asset.clone(),
+        source_capability: intent.source_capability.clone(),
+        source_footprint: intent.source_footprint_geometry.canonical_geojson.clone(),
+        requested_geometry: intent.requested_geometry.canonical_geojson.clone(),
+        selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: vec![NisarSubsetFrequency::A],
+        selected_polarizations: vec!["HH".to_owned()],
+    })
+    .unwrap();
+    let hdf5_extent = fs::metadata(&source_path).unwrap().len();
+    let workspace = Hdf5RangeWorkspaceV1::new(case._root.0.join("isce3-lsar-bootstrap")).unwrap();
+    let bootstrap = Arc::new(
+        NisarSubsetLocalHdf5MetadataBootstrapV2::new_for_test(
+            source_path.clone(),
+            hdf5_extent,
+            workspace,
+        )
+        .unwrap(),
+    );
+    let result1 = execute_v2_writer_fixture(
+        &case,
+        &intent,
+        &bootstrap,
+        &source_path,
+        "isce3-shared-output",
+    );
+    assert_eq!(
+        result1
+            .artifact_path()
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001_SUBSET.h5")
+    );
+    assert!(result1
+        .manifest_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap()
+        .starts_with("NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001_SUBSET.h5.artifact-manifest-v2.json"));
+
+    let out = hdf5::File::open(result1.artifact_path()).unwrap();
+    // Standard ISCE3 RSLC paths + attributes + NO trailing 'Z'
+    assert!(out
+        .dataset("/science/LSAR/RSLC/swaths/zeroDopplerTime")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/swaths/zeroDopplerTime")
+        .unwrap()
+        .attr("units")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/slantRange")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/validSamplesSubSwath1")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/validSamplesSubSwath2")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/metadata/attitude/attitudeType")
+        .is_ok());
+    assert!(out
+        .dataset("/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/HH")
+        .is_ok());
+
+    let id = out.group("/science/LSAR/identification").unwrap();
+    for ts_name in ["zeroDopplerStartTime", "zeroDopplerEndTime"] {
+        let ds = id.dataset(ts_name).unwrap();
+        let val = ds
+            .read_scalar::<hdf5::types::FixedAscii<64>>()
+            .unwrap()
+            .as_str()
+            .to_owned();
+        assert!(
+            !val.ends_with('Z'),
+            "{ts_name} must not end with 'Z': {val}"
+        );
+        assert!(ds.attr("description").is_ok());
+    }
+    let is_full = id
+        .dataset("isFullFrame")
+        .unwrap()
+        .read_scalar::<hdf5::types::FixedAscii<32>>()
+        .unwrap()
+        .as_str()
+        .to_owned();
+    assert_eq!(is_full, "False");
+    assert!(id
+        .dataset("isFullFrame")
+        .unwrap()
+        .attr("description")
+        .is_ok());
+    assert_eq!(
+        id.dataset("boundingPolygon")
+            .unwrap()
+            .attr("epsg")
+            .unwrap()
+            .read_scalar::<i64>()
+            .unwrap(),
+        4326
+    );
+    assert!(id
+        .dataset("boundingPolygon")
+        .unwrap()
+        .attr("ogr_geometry")
+        .is_ok());
+
+    // Tampering the internal SoftLink target must fail strict V2 security validation.
+    let tampered = case._root.0.join("tampered-softlink.h5");
+    fs::copy(result1.artifact_path(), &tampered).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tampered, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    {
+        let rw = hdf5::File::open_rw(&tampered).unwrap();
+        let win = rw
+            .group("/science/LSAR/RSLC/derivedSubsets/component000/window000")
+            .unwrap();
+        win.unlink("swaths").unwrap();
+        hdf5::sync::sync(|| unsafe {
+            let rc = hdf5_sys::h5l::H5Lcreate_soft(
+                c"/science/LSAR/identification".as_ptr(),
+                win.id(),
+                c"swaths".as_ptr(),
+                hdf5_sys::h5p::H5P_DEFAULT,
+                hdf5_sys::h5p::H5P_DEFAULT,
+            );
+            assert!(rc >= 0);
+        });
+        rw.flush().unwrap();
+    }
+    assert!(
+        crate::nisar_hdf5_validation::validate_v2_derived_hdf5_security(
+            &tampered,
+            &[(
+                "/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths",
+                "/science/LSAR/RSLC/swaths"
+            )],
+        )
+        .is_err()
+    );
+
+    // Writing a second distinct subset of the same granule into the SAME directory
+    // must keep the first file intact and use the deterministic collision suffix.
+    let intent2 = NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+        source_product_identity: intent.source_product_identity.clone(),
+        source_asset_identity: source_asset,
+        source_capability: intent.source_capability.clone(),
+        source_footprint: intent.source_footprint_geometry.canonical_geojson.clone(),
+        requested_geometry: intent.requested_geometry.canonical_geojson.clone(),
+        selected_frequency: NisarSubsetFrequency::A,
+        selected_frequencies: vec![NisarSubsetFrequency::A],
+        selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
+    })
+    .unwrap();
+    let workspace2 =
+        Hdf5RangeWorkspaceV1::new(case._root.0.join("isce3-lsar-bootstrap-2")).unwrap();
+    let bootstrap2 = Arc::new(
+        NisarSubsetLocalHdf5MetadataBootstrapV2::new_for_test(
+            source_path.clone(),
+            hdf5_extent,
+            workspace2,
+        )
+        .unwrap(),
+    );
+    let mut work2 = work(&case, &intent2);
+    let completed2 = plan_and_freeze_nisar_subset_v2_with(
+        &work2,
+        &WorkerControl::default(),
+        bootstrap2.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    embed_nisar_subset_plan_v2_envelope(&mut work2.item.metadata, completed2.frozen_plan())
+        .unwrap();
+    let physical2 = completed2.physical_execution_plan();
+    let server2 = ScienceServer::new(exact_science_responses(&source_path, physical2, 0));
+    let asset2 = science_asset(
+        &server2.url_root,
+        physical2,
+        Some(&physical2.source_validator().value),
+        None,
+        None,
+    );
+    let anchor2 = ScienceCheckpointAnchorFixture::default();
+    let authority2 = science_authority(bootstrap2.as_ref(), &asset2, &work2, &completed2, &anchor2);
+    let science2 = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        asset2,
+    )
+    .unwrap()
+    .execute(&work2, &completed2, &authority2, &WorkerControl::default())
+    .unwrap();
+    let _ = server2.finish();
+    let result2 = crate::nisar_subset_writer::tests::writer_with_anchor(
+        &case._root.0.join("isce3-shared-output"),
+        &case._root.0.join("isce3-anchor-2.json"),
+        crate::DestinationLeaseController::new_for_qualification_test(),
+    )
+    .write_and_validate_v2(
+        &work2,
+        &completed2,
+        &science2,
+        &authority2,
+        &WorkerControl::default(),
+    )
+    .unwrap();
+    let name2 = result2
+        .artifact_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap();
+    assert!(
+        name2.starts_with("NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001_SUBSET-")
+            && name2.ends_with(".h5"),
+        "expected deterministic collision suffix, got {name2}"
+    );
+    assert!(result1.artifact_path().is_file());
+    assert!(result2.artifact_path().is_file());
+
+    // Also verify SSAR single-window RSLC exposes /science/SSAR/RSLC/swaths + identification + canonical filename.
+    let (scase, sintent, sbootstrap, ssource_path, _spin) =
+        concrete_sband_fixture("writer-v2-isce3-ssar");
+    let sresult = execute_v2_writer_fixture(
+        &scase,
+        &sintent,
+        &sbootstrap,
+        &ssource_path,
+        "isce3-ssar-output",
+    );
+    assert_eq!(
+        sresult
+            .artifact_path()
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some(format!("{SBAND_FIXTURE_GRANULE}_SUBSET.h5").as_str())
+    );
+    let sout = hdf5::File::open(sresult.artifact_path()).unwrap();
+    assert!(sout
+        .dataset("/science/SSAR/RSLC/swaths/zeroDopplerTime")
+        .is_ok());
+    assert!(sout
+        .dataset("/science/SSAR/RSLC/swaths/frequencyA/RH")
+        .is_ok());
+    assert!(sout
+        .dataset("/science/SSAR/RSLC/swaths/frequencyA/slantRange")
+        .is_ok());
+    assert!(sout
+        .dataset("/science/SSAR/RSLC/swaths/frequencyA/inputDataExceptionMask")
+        .is_ok());
+    assert!(sout
+        .dataset("/science/SSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/RH")
+        .is_ok());
+    for ts_name in ["zeroDopplerStartTime", "zeroDopplerEndTime"] {
+        let ds = sout
+            .dataset(&format!("/science/SSAR/identification/{ts_name}"))
+            .unwrap();
+        let val = ds
+            .read_scalar::<hdf5::types::FixedAscii<64>>()
+            .unwrap()
+            .as_str()
+            .to_owned();
+        assert!(
+            !val.ends_with('Z'),
+            "SSAR {ts_name} must not end with 'Z': {val}"
+        );
+    }
 }
 
 #[test]

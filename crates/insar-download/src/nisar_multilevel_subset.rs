@@ -52,7 +52,7 @@ use crate::credentials::{resolve_earthdata_credential, EarthdataCredentialSource
 use crate::hdf5_chunk_visit::visit_stored_chunks;
 use crate::http_transfer::TransferAuth;
 use crate::nisar_hdf5_dimension_scales as dimension_scales;
-use crate::nisar_subset_writer::{format_utc_rfc3339_nanos, parse_utc_rfc3339_nanos};
+use crate::nisar_subset_writer::{format_nisar_utc_nanos, parse_utc_rfc3339_nanos};
 use crate::SystemClock;
 
 const VFD_CLASS_VERSION_2: c_uint = 0x01;
@@ -1464,12 +1464,19 @@ impl Drop for HidGuard {
     }
 }
 
-fn copy_object_attributes(
+struct CapturedHdf5Attr {
+    name: CString,
+    _ty_guard: HidGuard,
+    _sp_guard: HidGuard,
+    data: Vec<u8>,
+}
+
+fn capture_object_attributes(
     src_id: hid_t,
-    dst_id: hid_t,
     attr_names: &[String],
     skip_scale_markers: bool,
-) {
+) -> Vec<CapturedHdf5Attr> {
+    let mut captured = Vec::new();
     for name in attr_names {
         if matches!(name.as_str(), "DIMENSION_LIST" | "REFERENCE_LIST")
             || (skip_scale_markers && matches!(name.as_str(), "CLASS" | "NAME"))
@@ -1521,35 +1528,57 @@ fn copy_object_attributes(
             });
 
         let _a_guard = HidGuard(src_aid, H5Aclose);
-        let _t_guard = HidGuard(ty_id, H5Tclose);
-        let _s_guard = HidGuard(sp_id, H5Sclose);
+        let ty_guard = HidGuard(ty_id, H5Tclose);
+        let sp_guard = HidGuard(sp_id, H5Sclose);
 
-        if src_aid < 0 || ty_id < 0 || sp_id < 0 || sp_class == H5S_class_t::H5S_NULL {
+        if src_aid < 0
+            || ty_id < 0
+            || sp_id < 0
+            || sp_class == H5S_class_t::H5S_NULL
+            || is_vlen
+            || elem_size == 0
+            || npoints == 0
+            || data.is_empty()
+        {
             continue;
         }
-        if is_vlen {
-            // Read vlen string via high-level API if needed when container is already available; ignore cleanly on raw C failure.
-            continue;
-        }
-        if elem_size == 0 || npoints == 0 || data.is_empty() {
-            continue;
-        }
+        captured.push(CapturedHdf5Attr {
+            name: c_name,
+            _ty_guard: ty_guard,
+            _sp_guard: sp_guard,
+            data,
+        });
+    }
+    captured
+}
 
+fn apply_captured_attributes(dst_id: hid_t, attrs: &[CapturedHdf5Attr]) {
+    for attr in attrs {
         hdf5::sync::sync(|| unsafe {
             let dst_aid = H5Acreate2(
                 dst_id,
-                c_name.as_ptr(),
-                ty_id,
-                sp_id,
+                attr.name.as_ptr(),
+                attr._ty_guard.0,
+                attr._sp_guard.0,
                 H5P_DEFAULT,
                 H5P_DEFAULT,
             );
             if dst_aid >= 0 {
-                let _ = H5Awrite(dst_aid, ty_id, data.as_ptr().cast());
+                let _ = H5Awrite(dst_aid, attr._ty_guard.0, attr.data.as_ptr().cast());
                 let _ = H5Aclose(dst_aid);
             }
         });
     }
+}
+
+fn copy_object_attributes(
+    src_id: hid_t,
+    dst_id: hid_t,
+    attr_names: &[String],
+    skip_scale_markers: bool,
+) {
+    let captured = capture_object_attributes(src_id, attr_names, skip_scale_markers);
+    apply_captured_attributes(dst_id, &captured);
 }
 
 fn ensure_group_path(root: &H5Group, rel_path: &str) -> Result<H5Group, String> {
@@ -2438,64 +2467,90 @@ fn write_scalar_string_preserving_kind(
     name: &str,
     value: &str,
 ) -> Result<(), String> {
-    let existing_desc = group
-        .dataset(name)
-        .ok()
+    let existing_ds = group.dataset(name).ok();
+    let existing_desc = existing_ds
+        .as_ref()
         .and_then(|ds| ds.dtype().ok())
         .and_then(|dt| dt.to_descriptor().ok());
+    let captured_attrs = existing_ds
+        .as_ref()
+        .map(|ds| {
+            let names = ds.attr_names().unwrap_or_default();
+            capture_object_attributes(ds.id(), &names, true)
+        })
+        .unwrap_or_default();
+    drop(existing_ds);
     if group.link_exists(name) {
         group
             .unlink(name)
             .map_err(|err| format!("HDF5_STR_UNLINK_FAILED ({name}): {err}"))?;
     }
-    match existing_desc {
+    let dst_ds = match existing_desc {
         Some(TypeDescriptor::VarLenUnicode) => {
             let encoded = value
                 .parse::<VarLenUnicode>()
                 .map_err(|err| format!("HDF5_STR_ENCODE_FAILED ({name}): {err}"))?;
-            group
+            let ds = group
                 .new_dataset::<VarLenUnicode>()
                 .create(name)
-                .and_then(|ds| ds.write_scalar(&encoded))
                 .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?;
+            ds.write_scalar(&encoded)
+                .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?;
+            ds
         }
         Some(TypeDescriptor::VarLenAscii) => {
             let encoded = VarLenAscii::from_ascii(value)
                 .map_err(|err| format!("HDF5_STR_ENCODE_FAILED ({name}): {err}"))?;
-            group
+            let ds = group
                 .new_dataset::<VarLenAscii>()
                 .create(name)
-                .and_then(|ds| ds.write_scalar(&encoded))
                 .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?;
+            ds.write_scalar(&encoded)
+                .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?;
+            ds
         }
         Some(TypeDescriptor::FixedUnicode(old_cap)) if !value.is_ascii() => {
             let width = old_cap.max(value.len()).max(1);
             let dt = hdf5::Datatype::from_descriptor(&TypeDescriptor::FixedUnicode(width))
                 .map_err(|err| format!("HDF5_STR_DTYPE_FAILED ({name}): {err}"))?;
             write_raw_scalar_string(group, name, &dt, width, value.as_bytes())?;
+            group
+                .dataset(name)
+                .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?
         }
         Some(TypeDescriptor::FixedAscii(old_cap)) => {
             let width = old_cap.max(value.len()).max(1);
             let dt = hdf5::Datatype::from_descriptor(&TypeDescriptor::FixedAscii(width))
                 .map_err(|err| format!("HDF5_STR_DTYPE_FAILED ({name}): {err}"))?;
             write_raw_scalar_string(group, name, &dt, width, value.as_bytes())?;
+            group
+                .dataset(name)
+                .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?
         }
         _ if value.is_ascii() => {
             let width = value.len().max(1);
             let dt = hdf5::Datatype::from_descriptor(&TypeDescriptor::FixedAscii(width))
                 .map_err(|err| format!("HDF5_STR_DTYPE_FAILED ({name}): {err}"))?;
             write_raw_scalar_string(group, name, &dt, width, value.as_bytes())?;
+            group
+                .dataset(name)
+                .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?
         }
         _ => {
             let encoded = value
                 .parse::<VarLenUnicode>()
                 .map_err(|err| format!("HDF5_STR_ENCODE_FAILED ({name}): {err}"))?;
-            group
+            let ds = group
                 .new_dataset::<VarLenUnicode>()
                 .create(name)
-                .and_then(|ds| ds.write_scalar(&encoded))
                 .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?;
+            ds.write_scalar(&encoded)
+                .map_err(|err| format!("HDF5_STR_WRITE_FAILED ({name}): {err}"))?;
+            ds
         }
+    };
+    if !captured_attrs.is_empty() {
+        apply_captured_attributes(dst_ds.id(), &captured_attrs);
     }
     Ok(())
 }
@@ -2547,7 +2602,79 @@ fn write_raw_scalar_string(
     Ok(())
 }
 
-fn write_fixed_ascii_list(group: &H5Group, name: &str, values: &[String]) -> Result<(), String> {
+fn write_raw_fixed_string_list(
+    group: &H5Group,
+    name: &str,
+    dt: &hdf5::Datatype,
+    width: usize,
+    values: &[String],
+) -> Result<hdf5::Dataset, String> {
+    let c_name = CString::new(name).map_err(|err| format!("HDF5_NAME_CSTRING ({name}): {err}"))?;
+    let dim = [values.len() as hsize_t];
+    let space = hdf5::sync::sync(|| unsafe { H5Screate_simple(1, dim.as_ptr(), ptr::null()) });
+    if space < 0 {
+        return Err(format!("HDF5_LIST_SPACE_FAILED ({name})"));
+    }
+    let _sp_guard = HidGuard(space, H5Sclose);
+    let ds_id = hdf5::sync::sync(|| unsafe {
+        H5Dcreate2(
+            group.id(),
+            c_name.as_ptr(),
+            dt.id(),
+            space,
+            H5P_DEFAULT,
+            H5P_DEFAULT,
+            H5P_DEFAULT,
+        )
+    });
+    if ds_id < 0 {
+        return Err(format!("HDF5_LIST_CREATE_FAILED ({name})"));
+    }
+    let _ds_guard = HidGuard(ds_id, H5Dclose);
+    let mut buf = vec![0u8; values.len().saturating_mul(width)];
+    for (idx, value) in values.iter().enumerate() {
+        let bytes = value.as_bytes();
+        let copy_len = bytes.len().min(width);
+        let offset = idx * width;
+        buf[offset..offset + copy_len].copy_from_slice(&bytes[..copy_len]);
+    }
+    let wrc = hdf5::sync::sync(|| unsafe {
+        H5Dwrite(
+            ds_id,
+            dt.id(),
+            space,
+            space,
+            H5P_DEFAULT,
+            buf.as_ptr().cast(),
+        )
+    });
+    if wrc < 0 {
+        return Err(format!("HDF5_LIST_WRITE_FAILED ({name})"));
+    }
+    drop(_ds_guard);
+    group
+        .dataset(name)
+        .map_err(|err| format!("HDF5_LIST_WRITE_FAILED ({name}): {err}"))
+}
+
+fn write_fixed_ascii_list_with_source(
+    group: &H5Group,
+    name: &str,
+    values: &[String],
+    attr_source: Option<&hdf5::Dataset>,
+) -> Result<(), String> {
+    let existing_ds = group.dataset(name).ok();
+    let ref_ds = attr_source.or(existing_ds.as_ref());
+    let existing_desc = ref_ds
+        .and_then(|ds| ds.dtype().ok())
+        .and_then(|dt| dt.to_descriptor().ok());
+    let captured_attrs = ref_ds
+        .map(|ds| {
+            let names = ds.attr_names().unwrap_or_default();
+            capture_object_attributes(ds.id(), &names, true)
+        })
+        .unwrap_or_default();
+    drop(existing_ds);
     if group.link_exists(name) {
         group
             .unlink(name)
@@ -2555,56 +2682,119 @@ fn write_fixed_ascii_list(group: &H5Group, name: &str, values: &[String]) -> Res
     }
     let max_len = values.iter().map(|v| v.len()).max().unwrap_or(0);
     let all_ascii = values.iter().all(|v| v.is_ascii());
-    if all_ascii && max_len <= 2 {
-        let encoded = values
-            .iter()
-            .map(|value| FixedAscii::<2>::from_ascii(value.as_str()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
-        group
-            .new_dataset::<FixedAscii<2>>()
-            .shape([values.len()])
-            .create(name)
-            .and_then(|dataset| dataset.write_raw(&encoded))
-            .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
-    } else if all_ascii && max_len <= 4 {
-        let encoded = values
-            .iter()
-            .map(|value| FixedAscii::<4>::from_ascii(value.as_str()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
-        group
-            .new_dataset::<FixedAscii<4>>()
-            .shape([values.len()])
-            .create(name)
-            .and_then(|dataset| dataset.write_raw(&encoded))
-            .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
-    } else if all_ascii {
-        let encoded = values
-            .iter()
-            .map(|value| VarLenAscii::from_ascii(value.as_str()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
-        group
-            .new_dataset::<VarLenAscii>()
-            .shape([values.len()])
-            .create(name)
-            .and_then(|dataset| dataset.write_raw(&encoded))
-            .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
-    } else {
-        let encoded = values
-            .iter()
-            .map(|value| value.as_str().parse::<VarLenUnicode>())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
-        group
-            .new_dataset::<VarLenUnicode>()
-            .shape([values.len()])
-            .create(name)
-            .and_then(|dataset| dataset.write_raw(&encoded))
-            .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+    let dst_ds = match existing_desc {
+        Some(TypeDescriptor::FixedAscii(old_cap)) if all_ascii => {
+            let width = old_cap.max(max_len).max(1);
+            let dt = hdf5::Datatype::from_descriptor(&TypeDescriptor::FixedAscii(width))
+                .map_err(|error| format!("HDF5_LIST_DTYPE_FAILED: {error}"))?;
+            write_raw_fixed_string_list(group, name, &dt, width, values)?
+        }
+        Some(TypeDescriptor::FixedUnicode(old_cap)) => {
+            let width = old_cap.max(max_len).max(1);
+            let dt = hdf5::Datatype::from_descriptor(&TypeDescriptor::FixedUnicode(width))
+                .map_err(|error| format!("HDF5_LIST_DTYPE_FAILED: {error}"))?;
+            write_raw_fixed_string_list(group, name, &dt, width, values)?
+        }
+        Some(TypeDescriptor::VarLenAscii) if all_ascii => {
+            let encoded = values
+                .iter()
+                .map(|value| VarLenAscii::from_ascii(value.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
+            let ds = group
+                .new_dataset::<VarLenAscii>()
+                .shape([values.len()])
+                .create(name)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds.write_raw(&encoded)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds
+        }
+        Some(TypeDescriptor::VarLenUnicode) => {
+            let encoded = values
+                .iter()
+                .map(|value| value.as_str().parse::<VarLenUnicode>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
+            let ds = group
+                .new_dataset::<VarLenUnicode>()
+                .shape([values.len()])
+                .create(name)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds.write_raw(&encoded)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds
+        }
+        _ if all_ascii && max_len <= 2 => {
+            let encoded = values
+                .iter()
+                .map(|value| FixedAscii::<2>::from_ascii(value.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
+            let ds = group
+                .new_dataset::<FixedAscii<2>>()
+                .shape([values.len()])
+                .create(name)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds.write_raw(&encoded)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds
+        }
+        _ if all_ascii && max_len <= 4 => {
+            let encoded = values
+                .iter()
+                .map(|value| FixedAscii::<4>::from_ascii(value.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
+            let ds = group
+                .new_dataset::<FixedAscii<4>>()
+                .shape([values.len()])
+                .create(name)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds.write_raw(&encoded)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds
+        }
+        _ if all_ascii => {
+            let encoded = values
+                .iter()
+                .map(|value| VarLenAscii::from_ascii(value.as_str()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
+            let ds = group
+                .new_dataset::<VarLenAscii>()
+                .shape([values.len()])
+                .create(name)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds.write_raw(&encoded)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds
+        }
+        _ => {
+            let encoded = values
+                .iter()
+                .map(|value| value.as_str().parse::<VarLenUnicode>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("HDF5_LIST_VALUE_INVALID: {error}"))?;
+            let ds = group
+                .new_dataset::<VarLenUnicode>()
+                .shape([values.len()])
+                .create(name)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds.write_raw(&encoded)
+                .map_err(|error| format!("HDF5_LIST_WRITE_FAILED: {error}"))?;
+            ds
+        }
+    };
+    if !captured_attrs.is_empty() {
+        apply_captured_attributes(dst_ds.id(), &captured_attrs);
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn write_fixed_ascii_list(group: &H5Group, name: &str, values: &[String]) -> Result<(), String> {
+    write_fixed_ascii_list_with_source(group, name, values, None)
 }
 
 fn copy_valid_samples_subset(
@@ -3030,8 +3220,8 @@ fn update_derived_identification_metadata(
                                             (s_ns.checked_add(d0), s_ns.checked_add(d1))
                                         {
                                             if let (Ok(out_s), Ok(out_e)) = (
-                                                format_utc_rfc3339_nanos(ns0),
-                                                format_utc_rfc3339_nanos(ns1),
+                                                format_nisar_utc_nanos(ns0),
+                                                format_nisar_utc_nanos(ns1),
                                             ) {
                                                 write_scalar_string_preserving_kind(
                                                     identification,
@@ -3053,8 +3243,8 @@ fn update_derived_identification_metadata(
                                             let new_s = s_ns + (span * frac_start).round() as i128;
                                             let new_e = s_ns + (span * frac_end).round() as i128;
                                             if let (Ok(out_s), Ok(out_e)) = (
-                                                format_utc_rfc3339_nanos(new_s),
-                                                format_utc_rfc3339_nanos(new_e),
+                                                format_nisar_utc_nanos(new_s),
+                                                format_nisar_utc_nanos(new_e),
                                             ) {
                                                 write_scalar_string_preserving_kind(
                                                     identification,
@@ -3080,7 +3270,7 @@ fn update_derived_identification_metadata(
                                         .round()
                                         as i128;
                                     if let Some(ns0) = s_ns.checked_add(d0) {
-                                        if let Ok(out_s) = format_utc_rfc3339_nanos(ns0) {
+                                        if let Ok(out_s) = format_nisar_utc_nanos(ns0) {
                                             write_scalar_string_preserving_kind(
                                                 identification,
                                                 start_key,
@@ -3700,19 +3890,52 @@ fn run_subset_internal(
 
     fs::create_dir_all(&req.output_dir)
         .map_err(|err| format!("NISAR_OUTPUT_DIR_CREATE_FAILED: {err}"))?;
-    let clean_id: String = req
-        .granule_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
+    let base_name = insar_core::derive_canonical_nisar_subset_file_name(&req.granule_id);
+    let final_name = if req.output_dir.join(&base_name).exists() {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(req.granule_id.as_bytes());
+        for coord in req.bbox_wgs84 {
+            hasher.update(coord.to_bits().to_le_bytes());
+        }
+        hasher.update(req.band.as_bytes());
+        if let Some(freq) = &req.frequency {
+            hasher.update(b"|");
+            hasher.update(freq.as_bytes());
+        }
+        if let Some(freqs) = &req.frequencies {
+            for freq in freqs {
+                hasher.update(b"|");
+                hasher.update(freq.as_bytes());
             }
-        })
-        .collect();
-    let final_path = req.output_dir.join(format!("{clean_id}_SUBSET.h5"));
-    let part_path = req.output_dir.join(format!("{clean_id}_SUBSET.h5.part"));
+        }
+        if let Some(datasets) = &req.datasets {
+            for ds in datasets {
+                hasher.update(b"|");
+                hasher.update(ds.as_bytes());
+            }
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        let candidate =
+            insar_core::derive_canonical_nisar_subset_collision_file_name(&req.granule_id, &digest);
+        if !req.output_dir.join(&candidate).exists() {
+            candidate
+        } else {
+            let mut attempt = 2_usize;
+            loop {
+                let stem = insar_core::sanitize_nisar_subset_source_stem(&req.granule_id);
+                let alt = format!("{stem}_SUBSET-{}-{attempt}.h5", &digest[..8]);
+                if !req.output_dir.join(&alt).exists() {
+                    break alt;
+                }
+                attempt += 1;
+            }
+        }
+    } else {
+        base_name
+    };
+    let final_path = req.output_dir.join(&final_name);
+    let part_path = req.output_dir.join(format!("{final_name}.part"));
     if part_path.exists() {
         let _ = fs::remove_file(&part_path);
     }
@@ -3744,6 +3967,7 @@ fn run_subset_internal(
         let level_abs = format!("/science/{band_name}/{level}");
         for metadata_group in [
             "metadata/orbit",
+            "metadata/attitude",
             "metadata/processingInformation",
             "metadata/calibrationInformation",
             "metadata/geolocation",
@@ -4005,38 +4229,55 @@ fn run_subset_internal(
                 }
             }
             if !written_polarizations.is_empty() {
+                let src_pols_ds = freq_grp.dataset("listOfPolarizations").ok();
                 let pols = order_strings_by_source(
                     freq_grp.dataset("listOfPolarizations").ok(),
                     written_polarizations,
                     &["HH", "HV", "VH", "VV", "RH", "RV", "LH", "LV"],
                 );
                 if !pols.is_empty() {
-                    write_fixed_ascii_list(&dst_freq_grp, "listOfPolarizations", &pols)?;
+                    write_fixed_ascii_list_with_source(
+                        &dst_freq_grp,
+                        "listOfPolarizations",
+                        &pols,
+                        src_pols_ds.as_ref(),
+                    )?;
                 }
             }
             if !written_cov_terms.is_empty()
                 && (level == "GCOV" || freq_grp.dataset("listOfCovarianceTerms").is_ok())
             {
+                let src_cov_ds = freq_grp.dataset("listOfCovarianceTerms").ok();
                 let terms = order_strings_by_source(
                     freq_grp.dataset("listOfCovarianceTerms").ok(),
                     written_cov_terms,
                     &[],
                 );
                 if !terms.is_empty() {
-                    write_fixed_ascii_list(&dst_freq_grp, "listOfCovarianceTerms", &terms)?;
+                    write_fixed_ascii_list_with_source(
+                        &dst_freq_grp,
+                        "listOfCovarianceTerms",
+                        &terms,
+                        src_cov_ds.as_ref(),
+                    )?;
                 }
             }
         }
 
         let identification = ensure_group_path(&dst_band_grp, "identification")
             .map_err(|error| format!("HDF5_IDENTIFICATION_CREATE_FAILED: {error}"))?;
-        write_fixed_ascii_list(
+        let src_ident_freqs_ds = sci_band_grp
+            .group("identification")
+            .ok()
+            .and_then(|g| g.dataset("listOfFrequencies").ok());
+        write_fixed_ascii_list_with_source(
             &identification,
             "listOfFrequencies",
             &freq_plans
                 .iter()
                 .map(|p| p.freq_name.trim_start_matches("frequency").to_owned())
                 .collect::<Vec<_>>(),
+            src_ident_freqs_ds.as_ref(),
         )?;
         update_derived_identification_metadata(
             &identification,
@@ -7059,6 +7300,537 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pols, vec!["HH".to_owned(), "HV".to_owned()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rslc_subset_strips_z_preserves_attitude_and_identification_dtypes_and_attrs() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().unwrap();
+        let root = test_temp_root("rslc_isce3_compat_attrs");
+        let source = root.join("source.h5");
+        let ny = 32usize;
+        let nx = 24usize;
+        let g_ny = 8usize;
+        let g_nx = 6usize;
+        {
+            let file = H5File::create(&source).unwrap();
+            let lsar = file.create_group("science/LSAR").unwrap();
+            let identification = lsar.create_group("identification").unwrap();
+
+            let freqs = [
+                FixedAscii::<1>::from_ascii("A").unwrap(),
+                FixedAscii::<1>::from_ascii("B").unwrap(),
+            ];
+            let ds_freqs = identification
+                .new_dataset::<FixedAscii<1>>()
+                .shape([2])
+                .create("listOfFrequencies")
+                .unwrap();
+            ds_freqs.write_raw(&freqs).unwrap();
+            ds_freqs
+                .new_attr::<FixedAscii<16>>()
+                .create("description")
+                .unwrap()
+                .write_scalar(&FixedAscii::<16>::from_ascii("Freq list").unwrap())
+                .unwrap();
+
+            let ds_poly = identification
+                .new_dataset::<FixedAscii<128>>()
+                .create("boundingPolygon")
+                .unwrap();
+            ds_poly
+                .write_scalar(
+                    &FixedAscii::<128>::from_ascii(
+                        "POLYGON ((100.0 30.0, 100.2 30.0, 100.2 30.28, 100.0 30.28, 100.0 30.0))",
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            ds_poly
+                .new_attr::<FixedAscii<16>>()
+                .create("description")
+                .unwrap()
+                .write_scalar(&FixedAscii::<16>::from_ascii("WKT polygon").unwrap())
+                .unwrap();
+            ds_poly
+                .new_attr::<i64>()
+                .create("epsg")
+                .unwrap()
+                .write_scalar(&4326_i64)
+                .unwrap();
+            ds_poly
+                .new_attr::<FixedAscii<7>>()
+                .create("ogr_geometry")
+                .unwrap()
+                .write_scalar(&FixedAscii::<7>::from_ascii("polygon").unwrap())
+                .unwrap();
+
+            for (key, val, desc) in [
+                (
+                    "zeroDopplerStartTime",
+                    "2026-11-09T13:57:36.000000000",
+                    "Start time UTC",
+                ),
+                (
+                    "zeroDopplerEndTime",
+                    "2026-11-09T13:57:36.031000000",
+                    "End time UTC",
+                ),
+            ] {
+                let ds = identification
+                    .new_dataset::<FixedAscii<29>>()
+                    .create(key)
+                    .unwrap();
+                ds.write_scalar(&FixedAscii::<29>::from_ascii(val).unwrap())
+                    .unwrap();
+                ds.new_attr::<FixedAscii<16>>()
+                    .create("description")
+                    .unwrap()
+                    .write_scalar(&FixedAscii::<16>::from_ascii(desc).unwrap())
+                    .unwrap();
+            }
+
+            let rslc = lsar.create_group("RSLC").unwrap();
+            let swaths = rslc.create_group("swaths").unwrap();
+            let ds_zdt = swaths
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("zeroDopplerTime")
+                .unwrap();
+            ds_zdt
+                .write(
+                    &(0..ny)
+                        .map(|index| 50_256.0 + index as f64 * 0.001)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            ds_zdt
+                .new_attr::<FixedAscii<40>>()
+                .create("units")
+                .unwrap()
+                .write_scalar(
+                    &FixedAscii::<40>::from_ascii("seconds since 2026-11-09T00:00:00").unwrap(),
+                )
+                .unwrap();
+            dimension_scales::set_scale(&ds_zdt, "zeroDopplerTime").unwrap();
+
+            let freq_a = swaths.create_group("frequencyA").unwrap();
+            let pols = [
+                FixedAscii::<2>::from_ascii("HH").unwrap(),
+                FixedAscii::<2>::from_ascii("HV").unwrap(),
+            ];
+            let ds_pols = freq_a
+                .new_dataset::<FixedAscii<2>>()
+                .shape([2])
+                .create("listOfPolarizations")
+                .unwrap();
+            ds_pols.write_raw(&pols).unwrap();
+            ds_pols
+                .new_attr::<FixedAscii<16>>()
+                .create("description")
+                .unwrap()
+                .write_scalar(&FixedAscii::<16>::from_ascii("Pol list").unwrap())
+                .unwrap();
+            let ds_sr = freq_a
+                .new_dataset::<f64>()
+                .shape([nx])
+                .create("slantRange")
+                .unwrap();
+            ds_sr
+                .write(
+                    &(0..nx)
+                        .map(|index| 950_000.0 + index as f64 * 10.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            dimension_scales::set_scale(&ds_sr, "slantRange").unwrap();
+            let ds_hh = freq_a
+                .new_dataset::<TestCplx32>()
+                .chunk((8, 8))
+                .shape((ny, nx))
+                .create("HH")
+                .unwrap();
+            ds_hh
+                .write(&ndarray::Array2::from_elem(
+                    (ny, nx),
+                    TestCplx32 { r: 1.0, i: -0.5 },
+                ))
+                .unwrap();
+
+            let attitude = rslc.create_group("metadata/attitude").unwrap();
+            attitude
+                .new_dataset::<FixedAscii<10>>()
+                .create("attitudeType")
+                .unwrap()
+                .write_scalar(&FixedAscii::<10>::from_ascii("Custom").unwrap())
+                .unwrap();
+            let att_time = attitude
+                .new_dataset::<f64>()
+                .shape([2])
+                .create("time")
+                .unwrap();
+            att_time.write(&[50_256.0_f64, 50_257.0]).unwrap();
+            att_time
+                .new_attr::<FixedAscii<40>>()
+                .create("units")
+                .unwrap()
+                .write_scalar(
+                    &FixedAscii::<40>::from_ascii("seconds since 2026-11-09T00:00:00").unwrap(),
+                )
+                .unwrap();
+            attitude
+                .new_dataset::<f64>()
+                .shape([2, 3])
+                .create("eulerAngles")
+                .unwrap()
+                .write(&ndarray::Array2::from_elem((2, 3), 0.01_f64))
+                .unwrap();
+            attitude
+                .new_dataset::<f64>()
+                .shape([2, 4])
+                .create("quaternions")
+                .unwrap()
+                .write(&ndarray::Array2::from_elem((2, 4), 0.5_f64))
+                .unwrap();
+
+            let geo_grid = rslc.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([g_ny])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(
+                    &(0..g_ny)
+                        .map(|index| 50_256.0 + index as f64 * 0.004)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([g_nx])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..g_nx)
+                        .map(|index| 950_000.0 + index as f64 * 40.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let lon =
+                ndarray::Array2::from_shape_fn((g_ny, g_nx), |(_, gx)| 100.0 + gx as f64 * 0.04);
+            let lat =
+                ndarray::Array2::from_shape_fn((g_ny, g_nx), |(gy, _)| 30.0 + gy as f64 * 0.04);
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, g_ny, g_nx])
+                .create("coordinateX")
+                .unwrap()
+                .write(&lon.insert_axis(ndarray::Axis(0)))
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, g_ny, g_nx])
+                .create("coordinateY")
+                .unwrap()
+                .write(&lat.insert_axis(ndarray::Axis(0)))
+                .unwrap();
+        }
+        let bytes = Arc::new(fs::read(&source).unwrap());
+        let (url, _, server) = spawn_range_http_server(bytes);
+        let request = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_RSLC_ISCE3_COMPAT".to_owned(),
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [100.08, 30.08, 100.16, 30.16],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let result = execute_remote_nisar_subset(&request).unwrap();
+        let _ = server.join();
+        let output = H5File::open(&result.output_path).unwrap();
+
+        // 1. No trailing 'Z' on zeroDopplerStartTime / zeroDopplerEndTime, 9 fractional digits.
+        for (key, expected_desc) in [
+            ("zeroDopplerStartTime", "Start time UTC"),
+            ("zeroDopplerEndTime", "End time UTC"),
+        ] {
+            let ds = output
+                .dataset(&format!("/science/LSAR/identification/{key}"))
+                .unwrap();
+            let ts = read_scalar_string(&ds).unwrap();
+            assert!(
+                !ts.ends_with('Z'),
+                "{key} must not end with 'Z' for isce3::core::DateTime compatibility: {ts}"
+            );
+            assert_eq!(
+                ts.len(),
+                29,
+                "{key} must use YYYY-MM-DDTHH:MM:SS.fffffffff: {ts}"
+            );
+            assert!(ts.starts_with("2026-11-09T13:57:36."), "{ts}");
+            let desc = ds
+                .attr("description")
+                .unwrap()
+                .read_scalar::<FixedAscii<16>>()
+                .unwrap();
+            assert_eq!(desc.as_str(), expected_desc);
+        }
+
+        // 2. metadata/attitude group preserved completely.
+        let att = output
+            .group("/science/LSAR/RSLC/metadata/attitude")
+            .unwrap();
+        assert_eq!(
+            att.dataset("attitudeType")
+                .unwrap()
+                .read_scalar::<FixedAscii<10>>()
+                .unwrap()
+                .as_str(),
+            "Custom"
+        );
+        assert_eq!(att.dataset("eulerAngles").unwrap().shape(), vec![2, 3]);
+        assert_eq!(att.dataset("quaternions").unwrap().shape(), vec![2, 4]);
+        let att_t = att.dataset("time").unwrap();
+        assert_eq!(
+            att_t.read_1d::<f64>().unwrap().to_vec(),
+            vec![50_256.0, 50_257.0]
+        );
+        assert_eq!(
+            att_t
+                .attr("units")
+                .unwrap()
+                .read_scalar::<FixedAscii<40>>()
+                .unwrap()
+                .as_str(),
+            "seconds since 2026-11-09T00:00:00"
+        );
+
+        // 3. identification/listOfFrequencies preserved as FixedAscii<1> (|S1) + attributes.
+        let freq_ds = output
+            .dataset("/science/LSAR/identification/listOfFrequencies")
+            .unwrap();
+        assert_eq!(
+            freq_ds.dtype().unwrap().to_descriptor().unwrap(),
+            TypeDescriptor::FixedAscii(1)
+        );
+        assert_eq!(
+            freq_ds.read_raw::<FixedAscii<1>>().unwrap(),
+            vec![FixedAscii::<1>::from_ascii("A").unwrap()]
+        );
+        assert_eq!(
+            freq_ds
+                .attr("description")
+                .unwrap()
+                .read_scalar::<FixedAscii<16>>()
+                .unwrap()
+                .as_str(),
+            "Freq list"
+        );
+
+        // 4. boundingPolygon and listOfPolarizations preserve source attributes.
+        let poly_ds = output
+            .dataset("/science/LSAR/identification/boundingPolygon")
+            .unwrap();
+        assert_eq!(
+            poly_ds.attr("epsg").unwrap().read_scalar::<i64>().unwrap(),
+            4326
+        );
+        assert_eq!(
+            poly_ds
+                .attr("ogr_geometry")
+                .unwrap()
+                .read_scalar::<FixedAscii<7>>()
+                .unwrap()
+                .as_str(),
+            "polygon"
+        );
+        assert_eq!(
+            poly_ds
+                .attr("description")
+                .unwrap()
+                .read_scalar::<FixedAscii<16>>()
+                .unwrap()
+                .as_str(),
+            "WKT polygon"
+        );
+
+        let pols_ds = output
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/listOfPolarizations")
+            .unwrap();
+        assert_eq!(
+            pols_ds.dtype().unwrap().to_descriptor().unwrap(),
+            TypeDescriptor::FixedAscii(2)
+        );
+        assert_eq!(
+            pols_ds
+                .attr("description")
+                .unwrap()
+                .read_scalar::<FixedAscii<16>>()
+                .unwrap()
+                .as_str(),
+            "Pol list"
+        );
+        assert_eq!(
+            result.output_path.file_name().and_then(|n| n.to_str()),
+            Some("NISAR_RSLC_ISCE3_COMPAT_SUBSET.h5")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rslc_subset_preserves_canonical_filename_and_avoids_overwrite_collision() {
+        let root =
+            std::env::temp_dir().join(format!("nisar_rslc_canonical_name_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("src.h5");
+        {
+            let h5 = H5File::create(&source).unwrap();
+            let sci = h5.create_group("science/LSAR").unwrap();
+            let id = sci.create_group("identification").unwrap();
+            for (k, v) in [
+                ("productType", "RSLC"),
+                ("zeroDopplerStartTime", "2026-11-09T13:57:36.000000000"),
+                ("zeroDopplerEndTime", "2026-11-09T13:58:10.000000000"),
+                (
+                    "boundingPolygon",
+                    "POLYGON ((100 30, 101 30, 101 31, 100 31, 100 30))",
+                ),
+            ] {
+                id.new_dataset::<FixedAscii<128>>()
+                    .create(k)
+                    .unwrap()
+                    .write_scalar(&FixedAscii::<128>::from_ascii(v).unwrap())
+                    .unwrap();
+            }
+            let rslc = sci.create_group("RSLC").unwrap();
+            let sw = rslc.create_group("swaths").unwrap();
+            let (ny, nx, g_ny, g_nx) = (16_usize, 16_usize, 8_usize, 8_usize);
+            sw.new_dataset::<f64>()
+                .shape([ny])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(
+                    &(0..ny)
+                        .map(|i| 50_256.0 + i as f64 * 0.002)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let fa = sw.create_group("frequencyA").unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..nx)
+                        .map(|i| 950_000.0 + i as f64 * 10.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let data = ndarray::Array2::from_shape_fn((ny, nx), |(y, x)| [y as f32, x as f32]);
+            fa.new_dataset::<[f32; 2]>()
+                .shape([ny, nx])
+                .chunk([8, 8])
+                .create("HH")
+                .unwrap()
+                .write(&data)
+                .unwrap();
+            let geo_grid = rslc.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([g_ny])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(
+                    &(0..g_ny)
+                        .map(|i| 50_256.0 + i as f64 * 0.004)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([g_nx])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..g_nx)
+                        .map(|i| 950_000.0 + i as f64 * 40.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let lon =
+                ndarray::Array2::from_shape_fn((g_ny, g_nx), |(_, gx)| 100.0 + gx as f64 * 0.04);
+            let lat =
+                ndarray::Array2::from_shape_fn((g_ny, g_nx), |(gy, _)| 30.0 + gy as f64 * 0.04);
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, g_ny, g_nx])
+                .create("coordinateX")
+                .unwrap()
+                .write(&lon.insert_axis(ndarray::Axis(0)))
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, g_ny, g_nx])
+                .create("coordinateY")
+                .unwrap()
+                .write(&lat.insert_axis(ndarray::Axis(0)))
+                .unwrap();
+        }
+        let bytes = Arc::new(fs::read(&source).unwrap());
+        let out_dir = root.join("out");
+        let granule_id = "NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001.h5";
+
+        let (url1, _, server1) = spawn_range_http_server(Arc::clone(&bytes));
+        let res1 = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url1,
+            granule_id: granule_id.to_owned(),
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [100.08, 30.08, 100.16, 30.16],
+            output_dir: out_dir.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .unwrap();
+        let _ = server1.join();
+        assert_eq!(
+            res1.output_path.file_name().and_then(|n| n.to_str()),
+            Some("NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001_SUBSET.h5")
+        );
+
+        let (url2, _, server2) = spawn_range_http_server(bytes);
+        let res2 = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url2,
+            granule_id: granule_id.to_owned(),
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [100.04, 30.04, 100.12, 30.12],
+            output_dir: out_dir.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .unwrap();
+        let _ = server2.join();
+        let name2 = res2.output_path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name2.starts_with("NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001_SUBSET-")
+                && name2.ends_with(".h5"),
+            "second colliding subset must keep stem and add collision suffix: {name2}"
+        );
+        assert!(res1.output_path.exists());
+        assert!(res2.output_path.exists());
+        assert_ne!(res1.output_path, res2.output_path);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

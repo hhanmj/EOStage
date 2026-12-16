@@ -2329,3 +2329,117 @@ fn geometry_error(
 ) -> NisarSubsetPlanV2Error {
     NisarSubsetPlanV2Error::GeometryInvalid { geometry, reason }
 }
+
+/// Maximum length kept for the sanitized source stem so `<stem>_SUBSET-<8hex>.h5.artifact-manifest-v2.json`
+/// stays comfortably within the 255-byte component limit.
+const MAX_SUBSET_SOURCE_STEM_LEN: usize = 192;
+
+/// Extracts and sanitizes a safe source stem from a NISAR product/asset filename or granule ID.
+pub fn sanitize_nisar_subset_source_stem(source_name_or_id: &str) -> String {
+    let base = source_name_or_id
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let lower = base.to_ascii_lowercase();
+    let without_ext = if lower.ends_with(".hdf5") {
+        &base[..base.len() - 5]
+    } else if lower.ends_with(".h5") {
+        &base[..base.len() - 3]
+    } else {
+        base
+    };
+    let mut sanitized: String = without_ext
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while sanitized.contains("..") {
+        sanitized = sanitized.replace("..", "__");
+    }
+    sanitized = sanitized.trim_matches(['.', '_', '-']).to_owned();
+    if sanitized.len() > MAX_SUBSET_SOURCE_STEM_LEN {
+        sanitized.truncate(MAX_SUBSET_SOURCE_STEM_LEN);
+        sanitized = sanitized.trim_end_matches(['.', '_', '-']).to_owned();
+    }
+    if sanitized.is_empty() {
+        "NISAR_RSLC".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+/// Derives the canonical `<source_stem>_SUBSET.h5` filename so downstream tools
+/// such as GAMMA (`par_NISAR_RSLC`) and SARscape parse NISAR metadata from the filename.
+pub fn derive_canonical_nisar_subset_file_name(source_file_name: &str) -> String {
+    let stem = sanitize_nisar_subset_source_stem(source_file_name);
+    format!("{stem}_SUBSET.h5")
+}
+
+/// Derives the deterministic collision filename `<source_stem>_SUBSET-<8hex>.h5`
+/// used only when `<source_stem>_SUBSET.h5` is already occupied by a different artifact.
+pub fn derive_canonical_nisar_subset_collision_file_name(
+    source_file_name: &str,
+    derived_artifact_id: &str,
+) -> String {
+    let stem = sanitize_nisar_subset_source_stem(source_file_name);
+    let suffix_source = derived_artifact_id
+        .strip_prefix("nisar-rslc-subset-")
+        .unwrap_or(derived_artifact_id);
+    let mut suffix: String = suffix_source
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if suffix.is_empty() {
+        suffix = "subset".to_owned();
+    }
+    format!("{stem}_SUBSET-{suffix}.h5")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_subset_filename_preserves_lband_and_sband_granule_stems() {
+        let lband = "NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001.h5";
+        assert_eq!(
+            derive_canonical_nisar_subset_file_name(lband),
+            "NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001_SUBSET.h5"
+        );
+        let sband = "NISAR_S1_PR_RSLC_001_001_D_001_2005_DHDH_A_20260726T155803_20260726T155837_P00500_M_F_I_001.H5";
+        assert_eq!(
+            derive_canonical_nisar_subset_file_name(sband),
+            "NISAR_S1_PR_RSLC_001_001_D_001_2005_DHDH_A_20260726T155803_20260726T155837_P00500_M_F_I_001_SUBSET.h5"
+        );
+        assert_eq!(
+            derive_canonical_nisar_subset_collision_file_name(
+                lband,
+                "nisar-rslc-subset-abcdef0123456789abcdef01"
+            ),
+            "NISAR_L1_PR_RSLC_035_063_D_076_2005_DHDH_M_20261109T135736_20261109T135810_P05036_N_F_J_001_SUBSET-abcdef01.h5"
+        );
+    }
+
+    #[test]
+    fn canonical_subset_filename_sanitizes_traversal_and_hazards() {
+        assert_eq!(
+            derive_canonical_nisar_subset_file_name("../../evil/..hidden..scene.h5"),
+            "hidden__scene_SUBSET.h5"
+        );
+        assert_eq!(
+            derive_canonical_nisar_subset_file_name("C:\\dir\\CON:bad*?.h5"),
+            "CON_bad_SUBSET.h5"
+        );
+        assert_eq!(
+            derive_canonical_nisar_subset_file_name(".."),
+            "NISAR_RSLC_SUBSET.h5"
+        );
+    }
+}

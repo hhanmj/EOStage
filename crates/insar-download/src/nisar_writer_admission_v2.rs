@@ -421,11 +421,50 @@ impl Drop for NisarWriterOutputSlotGuardV2 {
 /// Everything one admitted writer holds until it returns. Fields drop in
 /// declaration order, the reverse of the acquisition order.
 pub(crate) struct NisarWriterAdmissionV2 {
+    _output_claim_lock: Option<Hdf5WorkspaceLockV1>,
+    _output_claim_lease: Option<DestinationLeaseGuard>,
     _slot: NisarWriterOutputSlotGuardV2,
     _earlier_build_lock: Hdf5WorkspaceLockV1,
     _artifact_lock: Hdf5WorkspaceLockV1,
     _lock_directory: PinnedDirectory,
     _lease: DestinationLeaseGuard,
+}
+
+impl NisarWriterAdmissionV2 {
+    /// Non-blocking exclusive claim on an output filename (`<stem>_SUBSET.h5` or
+    /// its deterministic collision variant) across both threads and processes.
+    pub(crate) fn try_claim_output_file_name(
+        &mut self,
+        output_root: &PinnedDirectory,
+        destination_lease: &Arc<DestinationLeaseController>,
+        file_name: &str,
+    ) -> Result<bool, NisarSubsetWriteError> {
+        use sha2::Digest;
+
+        let canonical_target = output_root
+            .canonical_component(file_name)
+            .map_err(|_| NisarSubsetWriteError::OutputUnsafe)?;
+        let Some(claim_lease) = destination_lease
+            .try_acquire_for_scan(&canonical_target)
+            .map_err(|_| NisarSubsetWriteError::OutputUnsafe)?
+        else {
+            return Ok(false);
+        };
+        let digest = format!("{:x}", sha2::Sha256::digest(file_name.as_bytes()));
+        let claim_lock_path = self
+            ._lock_directory
+            .join_component(&format!("nisar-subset-output-claim-{}.lock", &digest[..24]))
+            .map_err(|_| NisarSubsetWriteError::OutputUnsafe)?;
+        match acquire_hdf5_workspace_lock(&claim_lock_path) {
+            Ok(claim_lock) => {
+                self._output_claim_lease = Some(claim_lease);
+                self._output_claim_lock = Some(claim_lock);
+                Ok(true)
+            }
+            Err(Hdf5RangeTransferError::WorkspaceBusy) => Ok(false),
+            Err(_) => Err(NisarSubsetWriteError::OutputUnsafe),
+        }
+    }
 }
 
 /// Admits one writer of `derived_artifact_id` into `output_root` (see the
@@ -505,6 +544,8 @@ pub(crate) fn admit_nisar_writer_v2(
     })?;
     tracker.admitted();
     Ok(NisarWriterAdmissionV2 {
+        _output_claim_lock: None,
+        _output_claim_lease: None,
         _slot: slot,
         _earlier_build_lock: earlier_build_lock,
         _artifact_lock: artifact_lock,
