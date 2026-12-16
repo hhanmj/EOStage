@@ -454,6 +454,12 @@ impl V2StreamElement for u8 {
     }
 }
 
+impl V2StreamElement for u16 {
+    fn same_bits(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum V2StreamError {
     Cancelled,
