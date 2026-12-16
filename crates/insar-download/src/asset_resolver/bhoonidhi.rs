@@ -339,6 +339,9 @@ fn rate_limit_deadline() -> &'static Mutex<Option<Instant>> {
     BHOONIDHI_RATE_LIMIT_UNTIL.get_or_init(|| Mutex::new(None))
 }
 
+const BHOONIDHI_MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(121);
+
+#[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
 pub(crate) fn bhoonidhi_rate_limit_remaining(url: &Url) -> Option<Duration> {
     if !is_bhoonidhi_download_host(url) {
         return None;
@@ -360,28 +363,41 @@ pub(crate) fn bhoonidhi_rate_limit_remaining(url: &Url) -> Option<Duration> {
     }
 }
 
-/// Waits outside any download slot or mutex if a prior Bhoonidhi response
-/// reported an exhausted rate-limit window. Returns `true` when cancelled.
-pub(crate) fn wait_for_bhoonidhi_rate_limit_window(
+/// Waits up to `max_wait` outside any download slot or mutex if a prior
+/// Bhoonidhi response reported an exhausted rate-limit window.
+/// Returns `true` when cancelled, or `false` once the window clears or the
+/// caller-local `max_wait` budget is exhausted.
+#[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
+pub(crate) fn wait_for_bhoonidhi_rate_limit_window_with_budget(
     url: &Url,
+    max_wait: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> bool {
     if !is_bhoonidhi_download_host(url) {
         return false;
     }
+    let wait_deadline = Instant::now() + max_wait;
     loop {
         if cancelled() {
             return true;
         }
+        let now = Instant::now();
+        if now >= wait_deadline {
+            return false;
+        }
+        let budget_remaining = wait_deadline.saturating_duration_since(now);
         let remaining = {
             let mut guard = rate_limit_deadline()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match *guard {
                 Some(deadline) => {
-                    let now = Instant::now();
                     if deadline > now {
-                        Some(deadline.saturating_duration_since(now))
+                        Some(
+                            deadline
+                                .saturating_duration_since(now)
+                                .min(budget_remaining),
+                        )
                     } else {
                         *guard = None;
                         None
@@ -399,6 +415,15 @@ pub(crate) fn wait_for_bhoonidhi_rate_limit_window(
             None => return false,
         }
     }
+}
+
+/// Waits outside any download slot or mutex if a prior Bhoonidhi response
+/// reported an exhausted rate-limit window. Returns `true` when cancelled.
+pub(crate) fn wait_for_bhoonidhi_rate_limit_window(
+    url: &Url,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    wait_for_bhoonidhi_rate_limit_window_with_budget(url, BHOONIDHI_MAX_RATE_LIMIT_WAIT, cancelled)
 }
 
 /// Records an exhausted or 429 rate-limit window from a Bhoonidhi response so

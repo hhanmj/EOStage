@@ -50,7 +50,6 @@ import { explainErrorCode } from "../../shell/api/errorExplanations.ts";
 import { resolveAccountActionFromError } from "../../shell/api/opticalCreateError.ts";
 import { openTaskOutputErrorText, resolveTaskActionErrorText } from "../../shell/api/taskActionFlow.ts";
 import { formatReadableSceneId, taskPageToSceneItems } from "../../shell/api/sceneProgress.ts";
-import { nisarSubsetRunningPhaseLabel } from "../../lib/nisarSubsetTaskPhase.ts";
 import {
   demDeliverableRoleI18nKey,
   extractDemDeliverables,
@@ -686,11 +685,6 @@ export function DownloadTaskRow({
         text: t("downloads.row.networkReceived", {
           bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
         }),
-      });
-    }
-    if (isNisarSubsetTask && task.status === "running" && !hasTotalBytes) {
-      line2Parts.push({
-        text: nisarSubsetRunningPhaseLabel({ active_downloads: [{ bytes: 0 }] }),
       });
     }
     if (task.status === "running" && !isTaskFinalizing) {

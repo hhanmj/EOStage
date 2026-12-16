@@ -193,7 +193,7 @@ test("100%-transferred running item and task show verifying state instead of stu
   assert.equal(view.queryByText("估算中…"), null);
 });
 
-test("pre-plan NISAR subset shows planning phase without full-scene denominator or ETA, and completed subset reconciles to output bytes", () => {
+test("pre-plan NISAR subset omits full-scene denominator, ETA, and synthetic phase, while completed subset reconciles to output bytes", () => {
   const prePlanSubset: ApplicationTask = {
     task_id: "nisar-sband-preplan-ui",
     revision: 2,
@@ -214,10 +214,11 @@ test("pre-plan NISAR subset shows planning phase without full-scene denominator 
     output_dir: "fixture-output",
   };
   const prePlanView = render(<DesktopDownloadDrawer open variant="page" tasks={[prePlanSubset]} />);
-  assert.ok(prePlanView.getByText(/正在准备裁剪任务/));
+  assert.ok(prePlanView.getByText(/已传输 182\.0 MB · 总量未知/));
   assert.ok(prePlanView.getByText(/网络已接收 182\.0 MB/));
   assert.equal(prePlanView.queryByText(/35\.4 GB/), null);
   assert.equal(prePlanView.queryByText(/剩余/), null);
+  assert.equal(prePlanView.queryByText(/正在准备裁剪任务/), null);
   prePlanView.unmount();
 
   const completedSubset: ApplicationTask = {

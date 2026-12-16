@@ -13914,3 +13914,101 @@ fn bhoonidhi_rate_limit_remaining_tracks_active_window_and_clears_when_expired()
     assert!(crate::asset_resolver::bhoonidhi::bhoonidhi_rate_limit_remaining(&url).is_some());
     assert!(crate::asset_resolver::bhoonidhi::bhoonidhi_rate_limit_remaining(&other).is_none());
 }
+
+#[test]
+fn ssar_metadata_planning_enforces_span_cap_on_adjacent_and_overlapping_ranges() {
+    let mib = 1024 * 1024_u64;
+    let base = 200 * mib;
+    // Three adjacent 3 MiB spans: first two merge to 6 MiB <= 8 MiB, third would
+    // reach 9 MiB so it MUST stay a separate span instead of bypassing max_span.
+    // Followed by an overlapping [base + 7 MiB, base + 12 MiB) chunk relative to
+    // the second span [base + 6 MiB, base + 9 MiB): total would be 6 MiB so it
+    // merges cleanly, then another adjacent 4 MiB hits > 8 MiB and splits.
+    let required = vec![
+        ((base, base + 3 * mib), BootstrapCategory::MetadataDiscovery),
+        (
+            (base + 3 * mib, base + 6 * mib),
+            BootstrapCategory::MetadataDiscovery,
+        ),
+        (
+            (base + 6 * mib, base + 9 * mib),
+            BootstrapCategory::AdditionalGeolocation,
+        ),
+        (
+            (base + 8 * mib, base + 15 * mib),
+            BootstrapCategory::MetadataDiscovery,
+        ),
+    ];
+
+    let coalesced =
+        coalesce_planning_required_ranges_v2(required, &[], &[], 512 * 1024, 8 * mib, 16 * mib);
+    assert_eq!(
+        coalesced,
+        vec![
+            ((base, base + 6 * mib), BootstrapCategory::MetadataDiscovery),
+            (
+                (base + 6 * mib, base + 9 * mib),
+                BootstrapCategory::AdditionalGeolocation,
+            ),
+            (
+                (base + 9 * mib, base + 15 * mib),
+                BootstrapCategory::MetadataDiscovery,
+            ),
+        ]
+    );
+    for ((start, end), _) in &coalesced {
+        assert!(
+            end - start <= 8 * mib,
+            "merged span [{start}, {end}) exceeded 8 MiB span cap"
+        );
+    }
+    for pair in coalesced.windows(2) {
+        assert!(
+            pair[0].0 .1 <= pair[1].0 .0,
+            "spans must remain non-overlapping"
+        );
+    }
+}
+
+#[test]
+fn bhoonidhi_rate_limit_window_with_budget_stops_boundedly_despite_concurrent_renewals() {
+    let url = reqwest::Url::parse("https://bhoonidhi-api.nrsc.gov.in/data/bounded.h5").unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "2".parse().unwrap());
+    crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(&url, 429, &headers);
+
+    let stop_renewing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop_renewing);
+    let url_clone = url.clone();
+    let renewer = std::thread::spawn(move || {
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut renew_headers = reqwest::header::HeaderMap::new();
+            renew_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+            renew_headers.insert("x-ratelimit-reset", "2".parse().unwrap());
+            crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
+                &url_clone,
+                429,
+                &renew_headers,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let cancelled =
+        crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window_with_budget(
+            &url,
+            std::time::Duration::from_millis(60),
+            &|| false,
+        );
+    let elapsed = started.elapsed();
+    stop_renewing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = renewer.join();
+
+    assert!(!cancelled);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "rate-limit wait exceeded bounded caller budget: {elapsed:?}"
+    );
+}

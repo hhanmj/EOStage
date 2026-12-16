@@ -6490,3 +6490,83 @@ fn macos_exfat_ephemeral_inode_rule_is_gated_to_exfat_and_signed_negative_inodes
         "ephemeral-to-committed inode transition must be rejected on non-exfat mounts"
     );
 }
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_ephemeral_exfat_recovery_never_deletes_unrelated_positive_inode_replacement() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = TempDirectory::new("nisar-macos-foreign-delete");
+    let target_path = dir.0.join("candidate.part");
+    let foreign_bytes = b"foreign-positive-inode-user-data";
+    fs::write(&target_path, foreign_bytes).unwrap();
+    let dev = fs::metadata(&target_path).unwrap().dev();
+
+    let ephemeral_recorded = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: dev,
+        file_id: 18_446_744_073_707_711_155_u64,
+        size: 0,
+    };
+
+    // Crash recovery without a live descriptor must refuse to unlink any
+    // positive-inode file on the same device when only an ephemeral inode was
+    // anchored, leaving the foreign file intact.
+    assert_eq!(
+        super::remove_candidate_if_identity_matches(&target_path, &ephemeral_recorded),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&target_path).unwrap(), foreign_bytes);
+
+    // Live cleanup with an open descriptor must likewise keep the swapped
+    // foreign file intact when the open fd no longer matches `target_path`.
+    let displaced_path = dir.0.join("original.part");
+    let live_file = fs::File::create(&displaced_path).unwrap();
+    assert_eq!(
+        super::remove_candidate_if_live_descriptor_matches(
+            &target_path,
+            &ephemeral_recorded,
+            &live_file,
+        ),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&target_path).unwrap(), foreign_bytes);
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn verify_for_write_and_write_v2_candidate_never_truncate_swapped_path() {
+    let dir = TempDirectory::new("nisar-macos-no-trunc-swap");
+    let candidate_path = dir.0.join("candidate.part");
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+
+    // Bootstrap HDF5 path must resolve to our descriptor (`/dev/fd/<n>`), never
+    // to the directory pathname that could be swapped concurrently.
+    let hdf5_target = bootstrap.hdf5_path();
+    assert_ne!(hdf5_target, candidate_path);
+    assert!(
+        hdf5_target
+            .to_str()
+            .is_some_and(|s| s.starts_with("/dev/fd/")),
+        "expected /dev/fd descriptor path, got {hdf5_target:?}"
+    );
+
+    let foreign_bytes = b"important-swapped-target-content";
+    fs::remove_file(&candidate_path).unwrap();
+    fs::write(&candidate_path, foreign_bytes).unwrap();
+
+    assert_eq!(
+        bootstrap.verify_for_write(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+
+    // Calling `create_v2_candidate_hdf5_file` directly with a raw named path instead
+    // of `/dev/fd/<n>` must also fail closed without truncating `candidate_path`.
+    assert!(matches!(
+        super::create_v2_candidate_hdf5_file(&candidate_path),
+        Err(super::NisarSubsetWriteError::OutputUnsafe)
+    ));
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+}

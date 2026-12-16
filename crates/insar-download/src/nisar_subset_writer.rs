@@ -663,6 +663,8 @@ fn v2_kept_candidate_unreadable(
 struct V2CandidateCleanup {
     path: PathBuf,
     expected_identity: Option<CandidateFileIdentity>,
+    #[cfg(target_os = "macos")]
+    live_file: Option<fs::File>,
     preserve_for_crash: bool,
 }
 
@@ -672,12 +674,19 @@ impl V2CandidateCleanup {
         Self {
             path,
             expected_identity: None,
+            #[cfg(target_os = "macos")]
+            live_file: None,
             preserve_for_crash: false,
         }
     }
 
     fn bind_identity(&mut self, identity: &CandidateFileIdentity) {
         self.expected_identity = Some(identity.clone());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bind_live_file(&mut self, file: Option<fs::File>) {
+        self.live_file = file;
     }
 
     fn preserve_for_crash(&mut self) {
@@ -706,6 +715,13 @@ impl Drop for V2CandidateCleanup {
     fn drop(&mut self) {
         if !self.preserve_for_crash {
             if let Some(expected) = &self.expected_identity {
+                #[cfg(target_os = "macos")]
+                if let Some(live_file) = self.live_file.take() {
+                    let _ = remove_candidate_if_live_descriptor_matches(
+                        &self.path, expected, &live_file,
+                    );
+                    return;
+                }
                 let _ = remove_candidate_if_identity_matches(&self.path, expected);
             }
         }
@@ -886,19 +902,28 @@ impl V2CandidateBootstrap {
     }
 
     fn hdf5_path(&self) -> PathBuf {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
         {
             self.named_path
                 .clone()
                 .expect("named bootstrap retains its stable path")
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(windows))]
         {
             candidate_hdf5_path(
                 self.named_path.as_deref().unwrap_or_else(|| Path::new("")),
                 self.file.as_ref().expect("bootstrap descriptor retained"),
             )
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_clone_file(&self) -> Option<fs::File> {
+        self.file.as_ref().and_then(|file| file.try_clone().ok())
+    }
+
+    fn verify_for_write(&self) -> Result<(), NisarSubsetWriteError> {
+        verify_v2_candidate_bootstrap_before_write(self)
     }
 
     fn persist_for_write(&mut self) -> Result<(), NisarSubsetWriteError> {
@@ -4668,11 +4693,14 @@ impl OfflineNisarSubsetWriter {
             bootstrap.persist_for_write()?;
             #[cfg(any(windows, target_os = "macos"))]
             _candidate_cleanup.bind_identity(bootstrap.identity());
+            #[cfg(target_os = "macos")]
+            _candidate_cleanup.bind_live_file(bootstrap.try_clone_file());
             #[cfg(test)]
             if failpoint == WriterFailpointV2::AfterBuildingAnchorBeforeWrite {
                 _candidate_cleanup.preserve_for_crash();
                 return Err(NisarSubsetWriteError::InjectedFailure);
             }
+            bootstrap.verify_for_write()?;
             write_v2_candidate(
                 &bootstrap.hdf5_path(),
                 &selection,
@@ -4704,6 +4732,8 @@ impl OfflineNisarSubsetWriter {
             let candidate = bootstrap.seal()?;
             #[cfg(any(windows, target_os = "macos"))]
             _candidate_cleanup.bind_identity(&candidate.identity);
+            #[cfg(target_os = "macos")]
+            _candidate_cleanup.bind_live_file(None);
             #[cfg(test)]
             if failpoint == WriterFailpointV2::AfterCandidateSealBeforeSemantic {
                 _candidate_cleanup.preserve_for_crash();
@@ -5508,6 +5538,19 @@ fn capture_v2_window_materials(
     Ok(captured)
 }
 
+#[cfg(feature = "nisar-subset-production")]
+fn create_v2_candidate_hdf5_file(path: &Path) -> Result<hdf5::File, NisarSubsetWriteError> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    if !crate::hdf5_file::is_descriptor_path(path) {
+        return Err(NisarSubsetWriteError::OutputUnsafe);
+    }
+    let native = crate::long_path::native_path(path);
+    crate::hdf5_file::builder(&native)
+        .with_fcpl(|plist| plist.obj_track_times(false))
+        .create(&native)
+        .map_err(|_| NisarSubsetWriteError::Persistence)
+}
+
 /// Writes the candidate. Each science and mask window is streamed tile by
 /// tile from the pinned source (`source_path`); objects are created in the
 /// same order as before, so the bytes do not depend on the tile budget.
@@ -5523,14 +5566,14 @@ fn write_v2_candidate(
     if cancelled() {
         return Err(NisarSubsetWriteError::Cancelled);
     }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    if !crate::hdf5_file::is_descriptor_path(path) {
+        return Err(NisarSubsetWriteError::OutputUnsafe);
+    }
     let source =
         crate::hdf5_file::open(source_path).map_err(|_| NisarSubsetWriteError::WriterBinding)?;
     let mut source_masks = BTreeMap::<String, Dataset>::new();
-    let native = crate::long_path::native_path(path);
-    let file = crate::hdf5_file::builder(&native)
-        .with_fcpl(|plist| plist.obj_track_times(false))
-        .create(&native)
-        .map_err(|_| NisarSubsetWriteError::Persistence)?;
+    let file = create_v2_candidate_hdf5_file(path)?;
     create_source_groups(&file, &metadata.group_bindings, cancelled)?;
     for binding in &metadata.dataset_bindings {
         if cancelled() {
@@ -10651,6 +10694,30 @@ fn persist_v2_candidate_bootstrap(
 }
 
 #[cfg(all(feature = "nisar-subset-production", windows))]
+fn verify_v2_candidate_bootstrap_before_write(
+    bootstrap: &V2CandidateBootstrap,
+) -> Result<(), NisarSubsetWriteError> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let path = bootstrap
+        .named_path
+        .as_deref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(0x0020_0000)
+        .open(path)
+        .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+    if !candidate_file_identity(&file)?.same_object(&bootstrap.identity) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
+    file.set_len(0)
+        .map_err(|_| NisarSubsetWriteError::Persistence)
+}
+
+#[cfg(all(feature = "nisar-subset-production", windows))]
 fn sync_v2_candidate_bootstrap(
     bootstrap: &V2CandidateBootstrap,
 ) -> Result<(), NisarSubsetWriteError> {
@@ -10764,6 +10831,24 @@ fn persist_v2_candidate_bootstrap(
     _bootstrap: &mut V2CandidateBootstrap,
 ) -> Result<(), NisarSubsetWriteError> {
     Ok(())
+}
+
+#[cfg(all(
+    feature = "nisar-subset-production",
+    any(target_os = "linux", target_os = "android")
+))]
+fn verify_v2_candidate_bootstrap_before_write(
+    bootstrap: &V2CandidateBootstrap,
+) -> Result<(), NisarSubsetWriteError> {
+    let file = bootstrap
+        .file
+        .as_ref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    if !unnamed_candidate_file_identity(file)?.same_object(&bootstrap.identity) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
+    file.set_len(0)
+        .map_err(|_| NisarSubsetWriteError::Persistence)
 }
 
 #[cfg(all(
@@ -10887,6 +10972,46 @@ fn persist_v2_candidate_bootstrap(
 }
 
 #[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+fn verify_v2_candidate_bootstrap_before_write(
+    bootstrap: &V2CandidateBootstrap,
+) -> Result<(), NisarSubsetWriteError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = bootstrap
+        .named_path
+        .as_deref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let retained = bootstrap
+        .file
+        .as_ref()
+        .ok_or(NisarSubsetWriteError::RecoveryInvalid)?;
+    let retained_identity =
+        candidate_file_identity(retained).map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+    if !macos_candidate_identity_compatible(
+        &bootstrap.identity,
+        &retained_identity,
+        retained.as_raw_fd(),
+    ) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
+    let reopened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(CANDIDATE_O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+    let reopened_identity =
+        candidate_file_identity(&reopened).map_err(|_| NisarSubsetWriteError::RecoveryInvalid)?;
+    if !reopened_identity.same_object(&retained_identity) {
+        return Err(NisarSubsetWriteError::RecoveryInvalid);
+    }
+    retained
+        .set_len(0)
+        .map_err(|_| NisarSubsetWriteError::Persistence)
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
 fn sync_v2_candidate_bootstrap(
     bootstrap: &V2CandidateBootstrap,
 ) -> Result<(), NisarSubsetWriteError> {
@@ -10951,6 +11076,21 @@ fn seal_v2_candidate_bootstrap(
     }
     drop(retained);
     Ok(sealed)
+}
+
+#[cfg(all(
+    feature = "nisar-subset-production",
+    not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    ))
+))]
+fn verify_v2_candidate_bootstrap_before_write(
+    _bootstrap: &V2CandidateBootstrap,
+) -> Result<(), NisarSubsetWriteError> {
+    Err(NisarSubsetWriteError::OutputUnsafe)
 }
 
 #[cfg(all(
@@ -11117,22 +11257,76 @@ fn remove_candidate_if_identity_matches(
     // SAFETY: `fstatat` returned 0, so `status` is initialized.
     let status = unsafe { status.assume_init() };
     #[allow(clippy::unnecessary_cast)]
-    let inode = status.st_ino as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let inode_matches = inode == expected.file_id
-        || (is_ephemeral_fskit_exfat_inode(expected.file_id)
-            && !is_ephemeral_fskit_exfat_inode(inode)
-            && macos_fd_is_exfat(directory.as_raw_fd()));
-    #[allow(clippy::unnecessary_cast)]
     let same_single_link = status.st_mode & libc::S_IFMT == libc::S_IFREG
         && status.st_nlink == 1
         && expected.platform == "unix"
         && status.st_dev as u64 == expected.device_id
-        && inode_matches;
+        && status.st_ino as u64 == expected.file_id;
     if !same_single_link {
         return Ok(false);
     }
     // SAFETY: same live directory fd and component; flag 0 unlinks a regular file.
+    let removed = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) == 0 };
+    if !removed {
+        return Err(NisarSubsetWriteError::OutputUnsafe);
+    }
+    Ok(true)
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+fn remove_candidate_if_live_descriptor_matches(
+    path: &Path,
+    expected: &CandidateFileIdentity,
+    live_file: &fs::File,
+) -> Result<bool, NisarSubsetWriteError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let fd_identity = candidate_file_identity(live_file)?;
+    if !macos_candidate_identity_compatible(expected, &fd_identity, live_file.as_raw_fd()) {
+        return Ok(false);
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(NisarSubsetWriteError::OutputUnsafe);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let name = CString::new(name.as_bytes()).map_err(|_| NisarSubsetWriteError::OutputUnsafe)?;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|_| NisarSubsetWriteError::OutputUnsafe)?;
+    let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `directory` is an open directory fd, `name` is a NUL-terminated
+    // component, and `status` is writable storage for `fstatat`.
+    let found = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            status.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if found != 0 {
+        return Err(NisarSubsetWriteError::OutputUnsafe);
+    }
+    // SAFETY: `fstatat` returned 0, so `status` is initialized.
+    let status = unsafe { status.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let same_live_object = status.st_mode & libc::S_IFMT == libc::S_IFREG
+        && status.st_nlink == 1
+        && fd_identity.platform == "unix"
+        && status.st_dev as u64 == fd_identity.device_id
+        && status.st_ino as u64 == fd_identity.file_id;
+    if !same_live_object {
+        return Ok(false);
+    }
+    // SAFETY: same live directory fd and component; flag 0 unlinks the verified file.
     let removed = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) == 0 };
     if !removed {
         return Err(NisarSubsetWriteError::OutputUnsafe);
