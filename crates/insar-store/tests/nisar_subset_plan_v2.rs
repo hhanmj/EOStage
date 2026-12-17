@@ -1353,10 +1353,7 @@ fn resolver_source_size_freeze_is_exact_once_conflict_safe_and_reopen_durable() 
     );
     assert_eq!(
         projected_task_totals(&store, task_id),
-        (
-            Some(request.expected_size_bytes),
-            Some(request.expected_size_bytes)
-        )
+        (Some(request.expected_size_bytes), None)
     );
     let event_count = store.list_task_events(task_id).unwrap().len();
 
@@ -1399,10 +1396,7 @@ fn resolver_source_size_freeze_is_exact_once_conflict_safe_and_reopen_durable() 
     );
     assert_eq!(
         projected_task_totals(&reopened, task_id),
-        (
-            Some(request.expected_size_bytes),
-            Some(request.expected_size_bytes)
-        )
+        (Some(request.expected_size_bytes), None)
     );
 }
 
@@ -2400,10 +2394,7 @@ fn appended_nisar_items_keep_complete_frozen_source_total_across_lifecycle_and_r
             &[task_item_for(&intent_one, source_one)],
         )
         .unwrap();
-    assert_eq!(
-        projected_task_totals(&store, task_id),
-        (Some(1_000), Some(1_000))
-    );
+    assert_eq!(projected_task_totals(&store, task_id), (Some(1_000), None));
 
     store
         .append_explicit_task_items(&StoreAppendExplicitTaskItemsRequest {

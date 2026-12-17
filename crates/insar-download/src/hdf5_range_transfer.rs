@@ -2574,8 +2574,13 @@ pub(crate) fn discover_live_nisar_metadata_chunks_with_budget(
     let mut ranges = {
         let file = crate::hdf5_file::open(workspace.part_path())
             .map_err(|_| Hdf5RangeTransferError::ResponseInvalid)?;
+        let science_root = if file.group("/science/SSAR").is_ok() {
+            NisarScienceRoot::Ssar
+        } else {
+            NisarScienceRoot::Lsar
+        };
         let mut ranges = Vec::<(u64, u64)>::new();
-        collect_metadata_ranges(&file, "/", &mut ranges)?;
+        collect_metadata_ranges_for_science_root(&file, "/", &mut ranges, science_root)?;
         ranges
     };
     let (mut part, _identity) = open_part(&workspace.part_path(), full_product_bytes)?;
@@ -2720,15 +2725,6 @@ pub(crate) fn discover_live_nisar_metadata_chunks_with_budget(
 fn is_metadata_payload_path(path: &str, science_root: NisarScienceRoot) -> bool {
     path.starts_with(&format!("{}/", science_root.metadata_path()))
         || path.starts_with(&format!("{}/", science_root.identification_path()))
-}
-
-#[cfg(feature = "nisar-subset-production")]
-fn collect_metadata_ranges(
-    file: &hdf5::File,
-    prefix: &str,
-    ranges: &mut Vec<(u64, u64)>,
-) -> Result<(), Hdf5RangeTransferError> {
-    collect_metadata_ranges_for_science_root(file, prefix, ranges, NisarScienceRoot::Lsar)
 }
 
 #[cfg(feature = "nisar-subset-production")]

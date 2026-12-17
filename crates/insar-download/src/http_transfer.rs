@@ -1134,6 +1134,14 @@ pub(crate) fn error_chain_names_tls_certificate(chain: &[String]) -> bool {
         .any(|cause| cause.starts_with(TLS_CERTIFICATE_ERROR_PREFIX))
 }
 
+#[cfg(any(test, feature = "nisar-subset-production"))]
+#[derive(Clone, Copy)]
+enum ExactRangeRateLimitWait {
+    #[cfg(all(test, feature = "nisar-subset-production"))]
+    Deadline(std::time::Instant),
+    Budget(std::time::Duration),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExactRangeTransportDiagnostic {
     pub(crate) cause: ExactRangeTransportCause,
@@ -2082,10 +2090,12 @@ impl HttpTransfer {
             true,
             None,
             false,
+            None,
+            None,
         )
     }
 
-    #[cfg(feature = "nisar-subset-production")]
+    #[cfg(all(test, feature = "nisar-subset-production"))]
     pub(crate) fn send_resolved_exact_range_once_trusted_redirect(
         &self,
         asset: &ResolvedAsset,
@@ -2104,6 +2114,60 @@ impl HttpTransfer {
             true,
             None,
             true,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(all(test, feature = "nisar-subset-production"))]
+    pub(crate) fn send_resolved_exact_range_once_trusted_redirect_with_deadline(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        if_range: &str,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        rate_limit_deadline: std::time::Instant,
+    ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_inner(
+            asset,
+            start,
+            end_exclusive,
+            Some(if_range),
+            cancelled,
+            1,
+            true,
+            None,
+            true,
+            Some(ExactRangeRateLimitWait::Deadline(rate_limit_deadline)),
+            None,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_resolved_exact_range_once_trusted_redirect_with_wait_budget_tracked(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        if_range: &str,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        rate_limit_wait_budget: std::time::Duration,
+        rate_limit_waited: &mut std::time::Duration,
+    ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_inner(
+            asset,
+            start,
+            end_exclusive,
+            Some(if_range),
+            cancelled,
+            1,
+            true,
+            None,
+            true,
+            Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
+            Some(rate_limit_waited),
         )
     }
 
@@ -2128,10 +2192,12 @@ impl HttpTransfer {
             true,
             Some(reserve_request),
             true,
+            None,
+            None,
         )
     }
 
-    #[cfg(feature = "nisar-subset-production")]
+    #[cfg(all(test, feature = "nisar-subset-production"))]
     pub(crate) fn send_resolved_preflight_range_once_trusted_redirect(
         &self,
         asset: &ResolvedAsset,
@@ -2149,6 +2215,33 @@ impl HttpTransfer {
             true,
             None,
             true,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn send_resolved_preflight_range_once_trusted_redirect_with_wait_budget_tracked(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        rate_limit_wait_budget: std::time::Duration,
+        rate_limit_waited: &mut std::time::Duration,
+    ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_inner(
+            asset,
+            start,
+            end_exclusive,
+            None,
+            cancelled,
+            1,
+            true,
+            None,
+            true,
+            Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
+            Some(rate_limit_waited),
         )
     }
 
@@ -2170,6 +2263,8 @@ impl HttpTransfer {
             true,
             None,
             false,
+            None,
+            None,
         )
     }
 
@@ -2193,6 +2288,8 @@ impl HttpTransfer {
             true,
             Some(&|| budget.reserve_request().is_ok()),
             false,
+            None,
+            None,
         )
     }
 
@@ -2215,6 +2312,8 @@ impl HttpTransfer {
             true,
             Some(&|| budget.reserve_request().is_ok()),
             false,
+            None,
+            None,
         )
     }
 
@@ -2231,6 +2330,8 @@ impl HttpTransfer {
         #[cfg(feature = "nisar-subset-production")] request_budget: Option<&dyn Fn() -> bool>,
         #[cfg(not(feature = "nisar-subset-production"))] _request_budget: Option<()>,
         capture_trusted_redirect_evidence: bool,
+        rate_limit_wait: Option<ExactRangeRateLimitWait>,
+        mut rate_limit_waited: Option<&mut std::time::Duration>,
     ) -> ExactRangeSendOutcome {
         if asset.method() != ResolvedMethod::Get
             || start >= end_exclusive
@@ -2241,6 +2342,7 @@ impl HttpTransfer {
         }
         let initial = asset.effective_url().clone();
         let mut request_count = 0_u64;
+        let mut waited_within_wait_budget = std::time::Duration::ZERO;
         for attempt in 1..=maximum_attempts {
             if cancelled() {
                 return ExactRangeSendOutcome::Cancelled { request_count };
@@ -2252,7 +2354,43 @@ impl HttpTransfer {
                 if cancelled() {
                     return ExactRangeSendOutcome::Cancelled { request_count };
                 }
-                if crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window(
+                if let Some(wait_constraint) = rate_limit_wait {
+                    let remaining_budget = match wait_constraint {
+                        #[cfg(all(test, feature = "nisar-subset-production"))]
+                        ExactRangeRateLimitWait::Deadline(deadline) => {
+                            deadline.saturating_duration_since(Instant::now())
+                        }
+                        ExactRangeRateLimitWait::Budget(total_budget) => {
+                            total_budget.saturating_sub(waited_within_wait_budget)
+                        }
+                    };
+                    let wait_started = Instant::now();
+                    let wait_outcome = crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window_with_budget(
+                        &current,
+                        remaining_budget,
+                        cancelled,
+                    );
+                    let slept = wait_started.elapsed();
+                    waited_within_wait_budget = waited_within_wait_budget.saturating_add(slept);
+                    if let Some(tracked) = rate_limit_waited.as_deref_mut() {
+                        *tracked = tracked.saturating_add(slept);
+                    }
+                    match wait_outcome {
+                        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::Ready => {}
+                        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::Cancelled => {
+                            return ExactRangeSendOutcome::Cancelled { request_count };
+                        }
+                        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::BudgetExhausted => {
+                            return ExactRangeSendOutcome::RetryableExhausted {
+                                request_count,
+                                diagnostic: ExactRangeTransportDiagnostic {
+                                    cause: ExactRangeTransportCause::RequestTimeout,
+                                    http_status: Some(429),
+                                },
+                            };
+                        }
+                    }
+                } else if crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window(
                     &current, cancelled,
                 ) {
                     return ExactRangeSendOutcome::Cancelled { request_count };

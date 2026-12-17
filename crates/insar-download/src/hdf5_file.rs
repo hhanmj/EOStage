@@ -15,7 +15,7 @@ use hdf5::plist::file_access::FileAccessBuilder;
 use hdf5::{File, FileBuilder};
 
 /// Whether `path` names an open file of this process (`/proc/self/fd/<n>` or `/dev/fd/<n>`).
-fn is_descriptor_path(path: &Path) -> bool {
+pub(crate) fn is_descriptor_path(path: &Path) -> bool {
     (cfg!(any(target_os = "linux", target_os = "android"))
         && path
             .to_str()

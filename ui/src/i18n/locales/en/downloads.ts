@@ -234,6 +234,9 @@ export const downloads: Messages["downloads"] = {
     hiddenScenes_other: "{amount} more scenes not shown",
     sceneSummary: "Completed {completed} · Failed {failed} · {total} scenes total",
     emptyScenes: "No scene details",
+    planningMetadataBytes: "Planning metadata {bytes}",
+    waitingPlanning: "Waiting to plan",
+    planningStatus: "Planning",
   },
   conflictCleanup: {
     summary: "{amount} old temporary files · {size}",

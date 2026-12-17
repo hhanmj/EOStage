@@ -10,6 +10,17 @@ import {
   extractNisarSubsetDownloadUrl,
   NisarMultiLevelSubsetModal,
 } from "./NisarMultiLevelSubsetModal";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "../../lib/desktopShellBridge";
+import {
+  computeUnifiedNisarSceneTransferEstimate,
+  lookupSubsetSizeEstimate,
+  NISAR_SUBSET_METADATA_OVERHEAD_BYTES,
+} from "../../lib/subsetSizeEstimateRegistry.ts";
+import { taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
+import { formatBytes } from "../../shell/api/rowProjection.ts";
 
 test.afterEach(() => cleanup());
 
@@ -481,4 +492,428 @@ test("NISAR S-Band (ISRO Bhoonidhi) RSLC defaults only to frequencyA and omits f
   fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
   await waitFor(() => assert.equal(closed, 1));
   assert.deepEqual(submitted, [{ frequencies: ["A"], polarizations: ["RH"] }]);
+});
+
+test("Plan B: NisarMultiLevelSubsetModal and Download Center share unified total transfer estimate including metadata overhead", async () => {
+  const submittedBytes: number[] = [];
+  let closed = 0;
+  const sceneId = "NISAR_S1_PR_RSLC_PLAN_B_TEST";
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[
+        makeNisarScene(1, {
+          scene_id: sceneId,
+          file_size_remote: 37_961_198_973,
+        }),
+      ]}
+      aoiBbox={{ west: 82.0, south: 32.5, east: 82.25, north: 32.7, crs: "EPSG:4326" }}
+      aoiLabel="Ahmedabad"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH"] }]}
+      onSubmitRslcBatch={async (request) => {
+        submittedBytes.push(request.estimatedSubsetBytes);
+        return { ok: true };
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  assert.ok(view.getByText(/预计总传输量（含元数据）/));
+  const totalEl = view.getByTestId("nisar-multilevel-unified-estimate");
+  assert.equal(view.queryByTestId("nisar-multilevel-estimate-breakdown"), null);
+  const modalTotalText = (totalEl.textContent ?? "").trim();
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(submittedBytes.length, 1);
+  assert.ok(
+    submittedBytes[0] > NISAR_SUBSET_METADATA_OVERHEAD_BYTES,
+    `Unified Plan B estimate must include 186 MiB metadata overhead, got ${submittedBytes[0]}`,
+  );
+  assert.equal(lookupSubsetSizeEstimate(undefined, [sceneId]), submittedBytes[0]);
+
+  const cardLine = taskCardSizeLine(
+    {
+      task_id: "plan-b-task-1",
+      task_type: "nisar_subset",
+      dataset: "NISAR_HDF5_SUBSET",
+      scene_ids: [sceneId],
+      status: "running",
+      done_bytes: 150_994_944,
+      total_bytes: null,
+      source_total_bytes: 37_961_198_973,
+    },
+    formatBytes,
+  );
+  assert.equal(cardLine, `规划裁剪中 · 预计总传输 ${modalTotalText}`);
+});
+
+test("Bhoonidhi S-Band RSLC without remote size uses ~35GB S-SAR full default and planar footprint area without breakdown line", async () => {
+  const submittedBytes: number[] = [];
+  let closed = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[
+        makeNisarScene(1, {
+          scene_id: "PROVIDER::isro.nrsc.bhoonidhi::COLLECTION::NISAR_SSAR_RSLC::ITEM::NISAR_S1_PR_RSLC_TEST",
+          dataset: "sar.nisar.s.ssar.rslc.v1",
+          file_size_remote: null,
+          footprint_geojson: {
+            type: "Polygon",
+            coordinates: [[[73.658, 21.965], [71.304, 21.387], [70.667, 23.551], [73.053, 24.141], [73.658, 21.965]]],
+          },
+          native_metadata: {},
+        }),
+      ]}
+      aoiBbox={{ west: 72.047, south: 22.753, east: 72.399, north: 23.076, crs: "EPSG:4326" }}
+      aoiLabel="Ahmedabad"
+      initialOutputRoot="/data/eostage-test-output"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH", "HV"] }]}
+      onSubmitRslcBatch={async (request) => {
+        submittedBytes.push(request.estimatedSubsetBytes);
+        return { ok: true };
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  assert.equal(view.queryByTestId("nisar-multilevel-estimate-breakdown"), null);
+  assert.ok(!view.getByTestId("nisar-multilevel-subset-modal").textContent?.includes("2.6 GB"));
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.equal(closed, 1));
+  assert.equal(submittedBytes.length, 1);
+  // 37.5 GB * ~1.9% tilted-swath overlap * 0.5 pol * 1.1 + 195 MB metadata > 450 MB
+  assert.ok(
+    submittedBytes[0] > 450 * 1024 * 1024,
+    `Expected realistic S-Band estimate (>450 MiB), got ${submittedBytes[0]}`,
+  );
+});
+
+test("Preflight probe on first scene reconciles multi-scene display and per-scene submission identically", async () => {
+  const preflightBytes = 12_000_000;
+  const fullBytes = 2_600_000_000;
+  const scene1 = makeNisarScene(1, {
+    file_size_remote: fullBytes,
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_01.h5",
+        file_name: "NISAR_L1_PR_GSLC_01.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  const scene2 = makeNisarScene(2, {
+    file_size_remote: fullBytes,
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_02.h5",
+        file_name: "NISAR_L1_PR_GSLC_02.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async () => ({
+        ok: true,
+        grid_kind: "geocoded_grid",
+        projection_epsg: 32643,
+        source_dims: [10_000, 10_000],
+        subset_dims: [1_000, 1_000],
+        estimated_subset_bytes: preflightBytes,
+        available_datasets: ["HH"],
+      }),
+    },
+  } as any);
+  try {
+    const submitted: Array<{ sceneId: string; estimatedBytes: number }> = [];
+    let closed = 0;
+    const view = render(
+      <NisarMultiLevelSubsetModal
+        productLevel="GSLC"
+        band="L"
+        scenes={[scene1, scene2]}
+        aoiBbox={{ west: 82.0, south: 32.5, east: 82.25, north: 32.7, crs: "EPSG:4326" }}
+        aoiLabel="PreflightReconcile"
+        initialOutputRoot="/data/eostage-test-output"
+        onSubmitBackgroundSubset={async (req) => {
+          submitted.push({ sceneId: req.scene.scene_id, estimatedBytes: req.estimatedSubsetBytes });
+          return { ok: true, queued: true };
+        }}
+        onClose={() => {
+          closed += 1;
+        }}
+        onSubmitted={() => {}}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("nisar-multilevel-preflight-btn"));
+    await waitFor(() => assert.ok(view.getByText(/EPSG:32643/)));
+
+    const totalText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+    await waitFor(() => assert.equal(closed, 1));
+
+    assert.equal(submitted.length, 2);
+    const expectedFirst = computeUnifiedNisarSceneTransferEstimate({
+      scienceBytes: preflightBytes,
+      sceneFullBytes: fullBytes,
+    }).totalTransferBytes;
+    assert.equal(submitted[0].estimatedBytes, expectedFirst);
+    const sumSubmitted = submitted[0].estimatedBytes + submitted[1].estimatedBytes;
+    assert.equal(totalText, `~${formatBytes(sumSubmitted)}`);
+    assert.equal(lookupSubsetSizeEstimate(undefined, [scene1.scene_id]), expectedFirst);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Zero-overlap scene keeps 0 estimate on submit and layer changes invalidate stale preflight", async () => {
+  const preflightBytes = 12_000_000;
+  const fullBytes = 2_600_000_000;
+  const scene1 = makeNisarScene(1, {
+    file_size_remote: fullBytes,
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_OVERLAP.h5",
+        file_name: "NISAR_L1_PR_GSLC_OVERLAP.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  // Disjoint footprint outside AOI (82.0..82.25, 32.5..32.7) -> zero-overlap scene
+  const zeroOverlapScene = makeNisarScene(2, {
+    file_size_remote: fullBytes,
+    footprint_bbox: { west: 10.0, south: 10.0, east: 11.0, north: 11.0, crs: "EPSG:4326" },
+    native_metadata: { bbox: [10.0, 10.0, 11.0, 11.0] },
+    assets: [
+      {
+        role: "data",
+        url: "https://datapool.asf.alaska.edu/NISAR/NISAR_L1_PR_GSLC_DISJOINT.h5",
+        file_name: "NISAR_L1_PR_GSLC_DISJOINT.h5",
+        media_type: "application/x-hdf5",
+        size_bytes: fullBytes,
+      },
+    ],
+  });
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async () => ({
+        ok: true,
+        grid_kind: "geocoded_grid",
+        projection_epsg: 32643,
+        source_dims: [10_000, 10_000],
+        subset_dims: [1_000, 1_000],
+        estimated_subset_bytes: preflightBytes,
+        available_datasets: ["HH", "HV"],
+      }),
+    },
+  } as any);
+  try {
+    const submitted: Array<{ sceneId: string; estimatedBytes: number }> = [];
+    let closed = 0;
+    const view = render(
+      <NisarMultiLevelSubsetModal
+        productLevel="GSLC"
+        band="L"
+        scenes={[scene1, zeroOverlapScene]}
+        aoiBbox={{ west: 82.0, south: 32.5, east: 82.25, north: 32.7, crs: "EPSG:4326" }}
+        aoiLabel="ZeroOverlapAndStalePreflight"
+        initialOutputRoot="/data/eostage-test-output"
+        onSubmitBackgroundSubset={async (req) => {
+          submitted.push({ sceneId: req.scene.scene_id, estimatedBytes: req.estimatedSubsetBytes });
+          return { ok: true, queued: true };
+        }}
+        onClose={() => {
+          closed += 1;
+        }}
+        onSubmitted={() => {}}
+      />,
+    );
+
+    const beforePreflightText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    fireEvent.click(view.getByTestId("nisar-multilevel-preflight-btn"));
+    await waitFor(() => assert.ok(view.getByText(/EPSG:32643/)));
+    const withPreflightText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    assert.notEqual(withPreflightText, beforePreflightText);
+
+    // Toggling polarization/layer selection invalidates stale first-scene preflight immediately
+    const hvCheckbox = view
+      .getAllByRole("checkbox")
+      .find((el) => (el.parentElement?.textContent ?? "").includes("HV"))!;
+    fireEvent.click(hvCheckbox);
+    await waitFor(() => {
+      assert.equal(view.queryByText(/EPSG:32643/), null);
+    });
+    const afterChangeText = (view.getByTestId("nisar-multilevel-unified-estimate").textContent ?? "").trim();
+    assert.notEqual(afterChangeText, withPreflightText);
+
+    fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+    await waitFor(() => assert.equal(closed, 1));
+    assert.equal(submitted.length, 2);
+    assert.ok(submitted[0].estimatedBytes > 0);
+    assert.equal(
+      submitted[1].estimatedBytes,
+      0,
+      "zero-overlap scene must keep 0 estimate instead of inheriting an invented average",
+    );
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Pending RSLC preflight discards late summary when AOI changes mid-flight", async () => {
+  const previousFileReader = Object.getOwnPropertyDescriptor(globalThis, "FileReader");
+  const win = window as unknown as Record<string, unknown>;
+  const previousDesktopCompat = win.__insarDesktopCompatibility;
+  class TestFileReader {
+    result: string | ArrayBuffer | null = null;
+    error: DOMException | null = null;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    readAsDataURL(file: File) {
+      void file.text().then((text) => {
+        this.result = `data:application/octet-stream;base64,${Buffer.from(text).toString("base64")}`;
+        this.onload?.();
+      });
+    }
+  }
+  const shiftedGeometry = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [82.0, 32.6],
+        [82.4, 32.6],
+        [82.4, 32.9],
+        [82.0, 32.9],
+        [82.0, 32.6],
+      ],
+    ],
+  };
+  const shiftedBbox = { west: 82.0, south: 32.6, east: 82.4, north: 32.9, crs: "EPSG:4326" };
+  Object.defineProperty(globalThis, "FileReader", { configurable: true, value: TestFileReader });
+  win.__insarDesktopCompatibility = {
+    api: {
+      preview_aoi_file_bytes: async () => ({
+        ok: true,
+        path: "shifted-aoi.geojson",
+        file_name: "shifted-aoi.geojson",
+        source_kind: "content",
+        geojson: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              id: "f0",
+              properties: { name: "Shifted AOI" },
+              geometry: shiftedGeometry,
+            },
+          ],
+        },
+        total_features: 1,
+        fields: ["name"],
+        display_field: "name",
+        features: [
+          {
+            id: "f0",
+            index: 1,
+            name: "Shifted AOI",
+            properties: { name: "Shifted AOI" },
+            bbox: shiftedBbox,
+          },
+        ],
+      }),
+    },
+  };
+
+  try {
+    let resolvePreflight!: (summary: {
+      eligibleCount: number;
+      excludedCount: number;
+      commonFrequencies: string[];
+      commonPolarizations: string[];
+    }) => void;
+    const view = render(
+      <NisarMultiLevelSubsetModal
+        productLevel="RSLC"
+        band="S"
+        scenes={[makeNisarScene(1), makeNisarScene(2)]}
+        aoiBbox={{ west: 81.73, south: 32.53, east: 83.46, north: 33.02, crs: "EPSG:4326" }}
+        aoiLabel="PendingAoiChange"
+        initialOutputRoot="/data/eostage-test-output"
+        rslcSelections={[{ frequency: "A", polarizations: ["RH", "RV"] }]}
+        onPreflightRslcBatch={
+          () =>
+            new Promise((resolve) => {
+              resolvePreflight = resolve;
+            })
+        }
+        onSubmitRslcBatch={async () => {}}
+        onClose={() => {}}
+        onSubmitted={() => {}}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("nisar-multilevel-preflight-btn"));
+    await waitFor(() => {
+      assert.equal(typeof resolvePreflight, "function");
+    });
+
+    // Change the AOI via GeoJSON drop while the RSLC preflight request is still pending.
+    const mapDropTarget = view.getByTestId("aoi-draw-map-legend").parentElement!;
+    const shiftedGeoJson = new File(
+      [JSON.stringify(shiftedGeometry)],
+      "shifted-aoi.geojson",
+      { type: "application/geo+json" },
+    );
+    fireEvent.drop(mapDropTarget, {
+      dataTransfer: {
+        files: [shiftedGeoJson],
+        types: ["Files"],
+      },
+    });
+    await waitFor(() => {
+      assert.ok(view.getAllByText(/82\.0000°E/).length > 0);
+    });
+
+    // Resolve the superseded preflight request and verify stale eligibility/bands stay hidden.
+    resolvePreflight({
+      eligibleCount: 2,
+      excludedCount: 0,
+      commonFrequencies: ["Frequency A"],
+      commonPolarizations: ["RH", "RV"],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(view.queryByTestId("nisar-multilevel-rslc-preflight-info"), null);
+  } finally {
+    if (previousFileReader) {
+      Object.defineProperty(globalThis, "FileReader", previousFileReader);
+    } else {
+      Reflect.deleteProperty(globalThis, "FileReader");
+    }
+    if (previousDesktopCompat !== undefined) {
+      win.__insarDesktopCompatibility = previousDesktopCompat;
+    } else {
+      Reflect.deleteProperty(win, "__insarDesktopCompatibility");
+    }
+  }
 });

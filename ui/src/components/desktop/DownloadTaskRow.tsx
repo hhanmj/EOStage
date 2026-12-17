@@ -41,7 +41,13 @@ import {
   type OrbitRowAction,
 } from "../../shell/api/orbitChildRows.ts";
 import { orbitItemAction } from "../../shell/api/orbitItemAction.ts";
-import { pauseReasonLine, taskCardSizeLine } from "../../shell/api/taskCardLogic.ts";
+import {
+  isDownloadSpeedStale,
+  isNisarSubsetTaskLike,
+  pauseReasonLine,
+  STALE_SPEED_IDLE_MS,
+  taskCardSizeLine,
+} from "../../shell/api/taskCardLogic.ts";
 import {
   lookupSceneItemSubsetEstimate,
   lookupSubsetSizeEstimate,
@@ -302,9 +308,7 @@ export function DownloadTaskRow({
   const inlineSubsetEnvelope = (
     task as { items?: Array<{ metadata?: Record<string, unknown> | null }> | null }
   ).items?.[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-  const isNisarSubsetTask =
-    (task.task_type || "").trim().toLowerCase() === "nisar_subset" ||
-    (task.dataset || "").trim().toLowerCase().includes("nisar_hdf5_subset");
+  const isNisarSubsetTask = isNisarSubsetTaskLike(task);
   const needSubsetSummaryAutoLoad =
     isNisarSubsetTask && !inlineSubsetEnvelope && !hasLoadedSubsetEnvelope;
   const [settledSingleSceneTaskKey, setSettledSingleSceneTaskKey] = useState<string | null>(null);
@@ -582,6 +586,72 @@ export function DownloadTaskRow({
   const runningSceneItems = sceneItems?.filter((item) => item.status === "running") ?? [];
   const hasActiveSpeed =
     typeof task.bytes_per_second === "number" && task.bytes_per_second > 0;
+  const currentNetworkBytes =
+    typeof task.network_bytes_received === "number" &&
+    Number.isFinite(task.network_bytes_received)
+      ? Math.max(0, task.network_bytes_received)
+      : null;
+  const byteProgressRef = useRef<{
+    taskId: string;
+    doneBytes: number;
+    networkBytes: number | null;
+    lastAdvanceAtMs: number;
+  }>({
+    taskId: task.task_id,
+    doneBytes: task.done_bytes,
+    networkBytes: currentNetworkBytes,
+    lastAdvanceAtMs: Date.now(),
+  });
+  if (byteProgressRef.current.taskId !== task.task_id) {
+    byteProgressRef.current = {
+      taskId: task.task_id,
+      doneBytes: task.done_bytes,
+      networkBytes: currentNetworkBytes,
+      lastAdvanceAtMs: Date.now(),
+    };
+  } else if (
+    task.done_bytes > byteProgressRef.current.doneBytes ||
+    (currentNetworkBytes !== null &&
+      (byteProgressRef.current.networkBytes === null ||
+        currentNetworkBytes > byteProgressRef.current.networkBytes))
+  ) {
+    byteProgressRef.current = {
+      taskId: task.task_id,
+      doneBytes: task.done_bytes,
+      networkBytes: currentNetworkBytes,
+      lastAdvanceAtMs: Date.now(),
+    };
+  }
+  const [speedCheckNowMs, setSpeedCheckNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const nowMs = Date.now();
+    setSpeedCheckNowMs(nowMs);
+    if (task.status !== "running" || !hasActiveSpeed) {
+      return;
+    }
+    const elapsed = nowMs - byteProgressRef.current.lastAdvanceAtMs;
+    const delay = Math.max(50, STALE_SPEED_IDLE_MS - elapsed);
+    const timer = window.setTimeout(() => {
+      setSpeedCheckNowMs(Date.now());
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [task.task_id, task.status, hasActiveSpeed, task.done_bytes, currentNetworkBytes]);
+
+  const speedIsStale = isDownloadSpeedStale({
+    isRunning: task.status === "running",
+    hasPositiveSpeed: hasActiveSpeed,
+    lastByteAdvanceAtMs: byteProgressRef.current.lastAdvanceAtMs,
+    nowMs: speedCheckNowMs,
+  });
+  const effectiveSpeedFormatted = speedIsStale ? undefined : task.speed_formatted;
+  const isTerminalTask =
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "cancelled" ||
+    task.status === "interrupted";
+  const isPrePlanSubset = isNisarSubsetTask && !hasTotalBytes && !isTerminalTask;
   const allRunningItemsFinalizing =
     runningSceneItems.length > 0 &&
     runningSceneItems.every(
@@ -673,10 +743,28 @@ export function DownloadTaskRow({
             : t("downloads.row.sceneCount", { done, total: task.items_count }),
       });
     }
-    const sizeText = taskCardSizeLine(task, formatBytes);
+    const hasNetworkBytes =
+      typeof task.network_bytes_received === "number" || isDem;
+    const effectiveSizeTask =
+      isNisarSubsetTask && task.status === "completed" && task.done_bytes > 0
+        ? { ...task, total_bytes: task.done_bytes }
+        : isNisarSubsetTask && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
+          ? { ...task, source_total_bytes: null }
+          : task;
+    const sizeText = isPrePlanSubset
+      ? taskEstimatedBytes && taskEstimatedBytes > 0
+        ? t("shared.taskCard.planningSubsetWithEstimate", {
+            total: formatBytes(taskEstimatedBytes),
+          })
+        : hasNetworkBytes || task.done_bytes === 0
+          ? t("shared.taskCard.planningSubset")
+          : t("shared.taskCard.planningSubsetBytes", {
+              done: formatBytes(task.done_bytes),
+            })
+      : taskCardSizeLine(effectiveSizeTask, formatBytes);
     const showFinalSize = (!isDem || task.status === "completed") && (!isOrbitTask || hasTotalBytes);
     if (showFinalSize && sizeText) line2Parts.push({ text: sizeText });
-    if (typeof task.network_bytes_received === "number" || isDem) {
+    if (hasNetworkBytes) {
       line2Parts.push({
         text: t("downloads.row.networkReceived", {
           bytes: typeof task.network_bytes_received === "number" ? formatBytes(task.network_bytes_received) : "--",
@@ -685,11 +773,11 @@ export function DownloadTaskRow({
     }
     if (task.status === "running" && !isTaskFinalizing) {
       line2Parts.push({
-        text: t("downloads.row.speed", { speed: task.speed_formatted ?? "--" }),
+        text: t("downloads.row.speed", { speed: effectiveSpeedFormatted ?? "--" }),
         isSpeed: true,
       });
     }
-    if (task.status === "running" && !isTaskFinalizing && eta.kind !== "hidden") {
+    if (task.status === "running" && !isTaskFinalizing && !isPrePlanSubset && eta.kind !== "hidden") {
       line2Parts.push({ text: eta.textZh });
     }
   }
@@ -1159,12 +1247,18 @@ export function DownloadTaskRow({
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
               {sceneItems.map((item) => {
-                const itemTotal =
+                const rawItemTotal =
                   typeof item.total_bytes === "number" && item.total_bytes > 0
                     ? item.total_bytes
                     : null;
+                const itemTotal =
+                  isNisarSubsetTask && item.status === "completed" && item.done_bytes > 0
+                    ? item.done_bytes
+                    : rawItemTotal;
+                const isPrePlanSubsetItem =
+                  isNisarSubsetTask && itemTotal === null && item.status !== "completed";
                 const fallbackItemEst =
-                  itemTotal === null && item.status !== "completed"
+                  !isPrePlanSubsetItem && itemTotal === null && item.status !== "completed"
                     ? (lookupSceneItemSubsetEstimate(task.task_id, item.scene_id) ??
                       (taskEstimatedBytes && sceneItems.length > 0
                         ? Math.round(taskEstimatedBytes / sceneItems.length)
@@ -1198,13 +1292,20 @@ export function DownloadTaskRow({
                           className="font-mono text-xs flex-1 text-sp-text"
                         />
                         <div className="w-24 h-1 rounded-full bg-sp-line overflow-hidden shrink-0">
-                          <div
-                            className={cn(
-                              "h-full rounded-full transition-[width] duration-base",
-                              sceneProgressBarFill(item.status)
-                            )}
-                            style={{ width: `${itemPercent}%` }}
-                          />
+                          {item.status === "running" && !itemDenominator ? (
+                            <div
+                              data-testid="scene-indeterminate-bar"
+                              className="h-full w-1/3 bg-sp-accent rounded-full progress-indeterminate-bar"
+                            />
+                          ) : (
+                            <div
+                              className={cn(
+                                "h-full rounded-full transition-[width] duration-base",
+                                sceneProgressBarFill(item.status)
+                              )}
+                              style={{ width: `${itemPercent}%` }}
+                            />
+                          )}
                         </div>
                         <span className="font-mono tabular-nums text-xs text-sp-text-muted shrink-0 text-right min-w-[7.75rem] whitespace-nowrap">
                           {itemTotal ? (
@@ -1213,6 +1314,12 @@ export function DownloadTaskRow({
                             </>
                           ) : item.status === "completed" ? (
                             formatBytes(item.done_bytes)
+                          ) : isPrePlanSubsetItem ? (
+                            item.done_bytes > 0
+                              ? t("downloads.row.planningMetadataBytes", {
+                                  bytes: formatBytes(item.done_bytes),
+                                })
+                              : t("downloads.row.waitingPlanning")
                           ) : fallbackItemEst ? (
                             <>
                               {item.done_bytes > 0 ? `${formatBytes(item.done_bytes)} / ` : ""}
@@ -1225,7 +1332,9 @@ export function DownloadTaskRow({
                           )}
                         </span>
                         <span className="text-xs text-sp-text-muted shrink-0 w-14 text-right">
-                          {t(sceneStatusWord(item.status, isFinalizingItem))}
+                          {isPrePlanSubsetItem && item.status === "running"
+                            ? t("downloads.row.planningStatus")
+                            : t(sceneStatusWord(item.status, isFinalizingItem))}
                         </span>
                         {!compact &&
                           !isGacosWebform &&

@@ -12,6 +12,7 @@ import {
 } from "../../hooks/useLoadingPrimitives";
 import { TopCenterToastHost, clearAllTopToastsForTest, emitTopToast } from "../ui/TopCenterToast";
 import { ProgressNotificationHost } from "../ui/ProgressNotification";
+import { STALE_SPEED_IDLE_MS } from "../../shell/api/taskCardLogic.ts";
 import { clearAllLongWorkForTest, completeLongWork, startLongWork } from "../../lib/longWorkRegistry";
 import { AgentToolGroupCard } from "./AgentToolGroupCard";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
@@ -551,4 +552,59 @@ test("ProgressNotificationHost transitions to '估算中…' on stall after +100
     assert.ok(text.includes("估算中…"));
     assert.equal(text.includes("剩余"), false);
   });
+});
+
+test("ProgressNotificationHost suppresses pre-plan NISAR subset item ETA and clears stale speed when stalled", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  try {
+    const prePlanTask: ApplicationTask = {
+      task_id: "nisar-toast-preplan-eta",
+      revision: 1,
+      category: "scene_download",
+      task_type: "nisar_subset",
+      name: "NISAR S1 RSLC 裁剪",
+      provider: "ISRO Bhoonidhi",
+      dataset: "NISAR_HDF5_SUBSET",
+      status: "running",
+      done_bytes: 0,
+      total_bytes: null,
+      items_count: 2,
+      completed_items_count: 1,
+      failed_items_count: 0,
+      bytes_per_second: 0,
+      output_dir: "fixture-output",
+      created_at: new Date(Date.now() - 5_000).toISOString(),
+    };
+    const view = render(<ProgressNotificationHost tasks={[prePlanTask]} pendingPreparations={[]} />);
+    const cardText = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.ok(cardText.includes("规划裁剪中"));
+    assert.equal(cardText.includes("剩余"), false, `Pre-plan subset must not show item ETA: ${cardText}`);
+
+    view.rerender(
+      <ProgressNotificationHost
+        tasks={[
+          {
+            ...prePlanTask,
+            done_bytes: 200_000_000,
+            total_bytes: 1_000_000_000,
+            network_bytes_received: 200_000_000,
+            bytes_per_second: 2_831_155,
+            speed_formatted: "2.7 MB/s",
+          },
+        ]}
+        pendingPreparations={[]}
+      />,
+    );
+    assert.ok(
+      (view.getByTestId("progress-notification-card").textContent ?? "").includes("2.7 MB/s"),
+    );
+
+    act(() => {
+      t.mock.timers.tick(STALE_SPEED_IDLE_MS + 600);
+    });
+    const staleText = view.getByTestId("progress-notification-card").textContent ?? "";
+    assert.equal(staleText.includes("2.7 MB/s"), false, `Stale rate must clear after stall: ${staleText}`);
+  } finally {
+    t.mock.timers.reset();
+  }
 });

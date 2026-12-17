@@ -219,6 +219,7 @@ impl OrbitRecheckGate {
 struct ProgressForwardingGate {
     last_sent_at: Option<Instant>,
     last_status: Option<insar_core::DownloadItemStatus>,
+    last_total_bytes: Option<u64>,
     last_rate_positive: bool,
 }
 
@@ -226,6 +227,8 @@ impl ProgressForwardingGate {
     fn should_forward(&mut self, progress: &DownloadItemProgress, now: Instant) -> bool {
         let first = self.last_sent_at.is_none();
         let status_changed = self.last_status.as_ref() != Some(&progress.status);
+        let total_appeared_or_changed =
+            progress.total_bytes.is_some() && self.last_total_bytes != progress.total_bytes;
         let terminal_bytes = progress
             .total_bytes
             .is_some_and(|total| progress.bytes_completed >= total);
@@ -236,11 +239,16 @@ impl ProgressForwardingGate {
         let interval_elapsed = self
             .last_sent_at
             .is_some_and(|last| now.saturating_duration_since(last) >= PROGRESS_PERSIST_INTERVAL);
-        let forward =
-            first || status_changed || terminal_bytes || transfer_stopped || interval_elapsed;
+        let forward = first
+            || status_changed
+            || total_appeared_or_changed
+            || terminal_bytes
+            || transfer_stopped
+            || interval_elapsed;
         if forward {
             self.last_sent_at = Some(now);
             self.last_status = Some(progress.status.clone());
+            self.last_total_bytes = progress.total_bytes;
             self.last_rate_positive = progress.bytes_per_second > 0.0;
         }
         forward
@@ -5210,5 +5218,39 @@ mod tests {
         assert_eq!(updated.status, TaskLifecycleStatus::Failed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_gate_forwards_immediately_when_planned_total_bytes_appears() {
+        let mut gate = ProgressForwardingGate::default();
+        let t0 = Instant::now();
+        let pre_plan = DownloadItemProgress {
+            task_id: "t-plan".to_owned(),
+            item_id: "i-plan".to_owned(),
+            status: DownloadItemStatus::Active,
+            bytes_completed: 195_035_136,
+            total_bytes: None,
+            bytes_per_second: 1_500_000.0,
+            attempt: 1,
+            updated_at: "2026-12-16T00:00:00Z".to_owned(),
+        };
+        assert!(gate.should_forward(&pre_plan, t0));
+
+        // Same millisecond: without total_bytes, throttled.
+        let pre_plan_second = DownloadItemProgress {
+            bytes_completed: 197_856_346,
+            ..pre_plan.clone()
+        };
+        assert!(!gate.should_forward(&pre_plan_second, t0));
+
+        // Same millisecond: execution plan attaches total_bytes -> must forward immediately.
+        let post_plan = DownloadItemProgress {
+            bytes_completed: 197_856_346,
+            total_bytes: Some(1_591_956_265),
+            ..pre_plan
+        };
+        assert!(gate.should_forward(&post_plan, t0));
+        // Duplicate unchanged total_bytes inside interval stays throttled cleanly.
+        assert!(!gate.should_forward(&post_plan, t0));
     }
 }

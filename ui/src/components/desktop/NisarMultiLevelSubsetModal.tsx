@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,8 +18,11 @@ import {
 import { AoiDrawMap } from "@/components/AoiDrawMap";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
-import { recordSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
-import { formatBytes } from "@/shell/api/agentStreamLogic";
+import {
+  computeUnifiedNisarSceneTransferEstimate,
+  recordSubsetSizeEstimate,
+} from "@/lib/subsetSizeEstimateRegistry";
+import { formatBytes } from "@/shell/api/rowProjection";
 import { SubsetScissorsIcon } from "./SubsetScissorsIcon";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
@@ -201,14 +204,54 @@ function bboxFromGeometryOrMeta(scene: SceneRow): Bbox | null {
   return null;
 }
 
-function intersectionAreaRatio(aoi: Bbox, footprint: Bbox | null): number {
+const DEFAULT_SSAR_RSLC_FULL_BYTES = 37_500_000_000;
+
+function footprintPolygonAreaDeg2(scene: SceneRow): number | null {
+  const geom = scene.footprint_geojson as { type?: string; coordinates?: unknown } | null;
+  const ringArea = (ring: unknown): number => {
+    if (!Array.isArray(ring) || ring.length < 3) return 0;
+    let sum = 0;
+    for (let i = 0; i < ring.length; i += 1) {
+      const a = ring[i];
+      const b = ring[(i + 1) % ring.length];
+      if (Array.isArray(a) && Array.isArray(b) && a.length >= 2 && b.length >= 2) {
+        sum += Number(a[0]) * Number(b[1]) - Number(b[0]) * Number(a[1]);
+      }
+    }
+    return Math.abs(sum) / 2;
+  };
+  if (geom?.type === "Polygon" && Array.isArray(geom.coordinates) && geom.coordinates.length > 0) {
+    const outer = ringArea(geom.coordinates[0]);
+    return Number.isFinite(outer) && outer > 1e-9 ? outer : null;
+  }
+  if (geom?.type === "MultiPolygon" && Array.isArray(geom.coordinates)) {
+    let total = 0;
+    for (const poly of geom.coordinates) {
+      if (Array.isArray(poly) && poly.length > 0) total += ringArea(poly[0]);
+    }
+    return Number.isFinite(total) && total > 1e-9 ? total : null;
+  }
+  return null;
+}
+
+function intersectionAreaRatio(
+  aoi: Bbox,
+  footprint: Bbox | null,
+  polygonAreaDeg2: number | null = null,
+): number {
   if (!footprint) {
     return 0.25;
   }
-  const fpArea = Math.max(
+  const bboxArea = Math.max(
     1e-9,
     (footprint.east - footprint.west) * (footprint.north - footprint.south),
   );
+  // Tilted SAR swaths cover less area than their axis-aligned bbox; use actual
+  // footprint polygon area when available so corner whitespace does not dilute the ratio.
+  const fpArea =
+    polygonAreaDeg2 !== null && polygonAreaDeg2 > 0
+      ? Math.min(bboxArea, polygonAreaDeg2)
+      : bboxArea;
   const iw = Math.max(0, Math.min(aoi.east, footprint.east) - Math.max(aoi.west, footprint.west));
   const ih = Math.max(0, Math.min(aoi.north, footprint.north) - Math.max(aoi.south, footprint.south));
   const inter = iw * ih;
@@ -370,6 +413,8 @@ export function NisarMultiLevelSubsetModal({
   const [outputDir, setOutputDir] = useState<string>(initialOutputRoot);
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightInfo, setPreflightInfo] = useState<{
+    sceneId: string;
+    requestKey: string;
     gridKind: string;
     epsg: number | null;
     sourceDims: [number, number];
@@ -378,6 +423,7 @@ export function NisarMultiLevelSubsetModal({
     availableDatasets: string[];
   } | null>(null);
   const [rslcPreflightSummary, setRslcPreflightSummary] = useState<{
+    requestKey: string;
     eligibleCount: number;
     excludedCount: number;
     commonFrequencies: string[];
@@ -408,18 +454,28 @@ export function NisarMultiLevelSubsetModal({
   const instantEstimate = useMemo(() => {
     const defaultFull = DEFAULT_LEVEL_FULL_BYTES[level] || 2_000_000_000;
     let fullBytesSum = 0;
+    let estScienceSum = 0;
+    let estMetadataOverheadSum = 0;
     let estSubsetSum = 0;
     let overlappingCount = 0;
     const ratios: number[] = [];
     const perSceneEstimates: Record<string, number> = {};
     const perSceneRatios: Record<string, number> = {};
+    const sceneFullBytesMap: Record<string, number> = {};
 
     for (const sc of scenes) {
       const meta = (sc.native_metadata || {}) as Record<string, unknown>;
       const rawSize = Number(meta.size_bytes ?? meta.file_size ?? sc.file_size_remote ?? 0);
-      const sceneFull = Number.isFinite(rawSize) && rawSize > 1_000_000 ? rawSize : defaultFull;
+      const isSsarScene =
+        band === "S" ||
+        String(meta.product_family ?? "").toUpperCase().includes("SSAR") ||
+        String(sc.dataset ?? "").toLowerCase().includes("ssar") ||
+        String(sc.scene_id ?? "").toUpperCase().includes("NISAR_S");
+      const sceneDefaultFull =
+        level === "RSLC" && isSsarScene ? DEFAULT_SSAR_RSLC_FULL_BYTES : defaultFull;
+      const sceneFull = Number.isFinite(rawSize) && rawSize > 1_000_000 ? rawSize : sceneDefaultFull;
       const fp = bboxFromGeometryOrMeta(sc);
-      const ratio = intersectionAreaRatio(editBbox, fp);
+      const ratio = intersectionAreaRatio(editBbox, fp, footprintPolygonAreaDeg2(sc));
       if (ratio > 0) overlappingCount += 1;
       // Frequency-aware layer factor: polarizations under frequencyA weigh 1,
       // those under frequencyB weigh ~1/8 (5 MHz vs 20/40 MHz). HH-only = 1 pol
@@ -445,13 +501,22 @@ export function NisarMultiLevelSubsetModal({
       const effRatio = ratio > 0 ? ratio : 0;
       ratios.push(effRatio);
       fullBytesSum += sceneFull;
-      const sceneEst = Math.max(64 * 1024, Math.round(sceneFull * effRatio * layerFactor * 1.1));
-      estSubsetSum += effRatio > 0 ? sceneEst : 0;
+      const sceneScienceEst = Math.max(64 * 1024, Math.round(sceneFull * effRatio * layerFactor * 1.1));
+      const sceneUnified =
+        effRatio > 0
+          ? computeUnifiedNisarSceneTransferEstimate({
+              scienceBytes: sceneScienceEst,
+              sceneFullBytes: sceneFull,
+            })
+          : { scienceBytes: 0, metadataOverheadBytes: 0, totalTransferBytes: 0 };
+      estScienceSum += sceneUnified.scienceBytes;
+      estMetadataOverheadSum += sceneUnified.metadataOverheadBytes;
+      estSubsetSum += sceneUnified.totalTransferBytes;
       if (sc.scene_id) {
         perSceneRatios[sc.scene_id] = effRatio;
-        if (effRatio > 0) {
-          perSceneEstimates[sc.scene_id] = sceneEst;
-        }
+        sceneFullBytesMap[sc.scene_id] = sceneFull;
+        perSceneEstimates[sc.scene_id] =
+          effRatio > 0 ? sceneUnified.totalTransferBytes : 0;
       }
     }
 
@@ -459,14 +524,90 @@ export function NisarMultiLevelSubsetModal({
       ratios.length > 0 ? ratios.reduce((a, b) => a + b, 0) / ratios.length : 0;
     return {
       fullBytesSum,
+      estScienceSum,
+      estMetadataOverheadSum,
       estSubsetSum,
       overlappingCount,
       avgRatioPct: Math.round(avgRatio * 1000) / 10,
       hasNoOverlap: overlappingCount === 0 && scenes.length > 0,
       perSceneEstimates,
       perSceneRatios,
+      sceneFullBytesMap,
     };
   }, [editBbox, layerChoices.length, level, rslcSelections, scenes, selectedFrequencies, selectedLayers.length]);
+
+  const currentPreflightKey = useMemo(
+    () =>
+      JSON.stringify({
+        sceneIds: scenes.map((sc) => sc.scene_id),
+        level,
+        band,
+        bbox: [editBbox.west, editBbox.south, editBbox.east, editBbox.north],
+        frequencies: selectedFrequencies,
+        layers: selectedLayers,
+      }),
+    [
+      band,
+      editBbox.east,
+      editBbox.north,
+      editBbox.south,
+      editBbox.west,
+      level,
+      scenes,
+      selectedFrequencies,
+      selectedLayers,
+    ],
+  );
+  const latestPreflightKeyRef = useRef(currentPreflightKey);
+  latestPreflightKeyRef.current = currentPreflightKey;
+
+  useEffect(() => {
+    setPreflightInfo(null);
+    setRslcPreflightSummary(null);
+  }, [currentPreflightKey]);
+
+  const activePreflight = useMemo(() => {
+    if (!preflightInfo || preflightInfo.requestKey !== currentPreflightKey) {
+      return null;
+    }
+    return preflightInfo;
+  }, [currentPreflightKey, preflightInfo]);
+
+  const activeRslcPreflightSummary = useMemo(() => {
+    if (!rslcPreflightSummary || rslcPreflightSummary.requestKey !== currentPreflightKey) {
+      return null;
+    }
+    return rslcPreflightSummary;
+  }, [currentPreflightKey, rslcPreflightSummary]);
+
+  const resolvedEstimate = useMemo(() => {
+    const perSceneEstimates: Record<string, number> = { ...instantEstimate.perSceneEstimates };
+    const firstSceneId = scenes[0]?.scene_id ?? "";
+    if (activePreflight && activePreflight.estimatedBytes > 0 && firstSceneId) {
+      const firstSceneFull =
+        instantEstimate.sceneFullBytesMap[firstSceneId] ?? instantEstimate.fullBytesSum;
+      const firstUnified = computeUnifiedNisarSceneTransferEstimate({
+        scienceBytes: activePreflight.estimatedBytes,
+        sceneFullBytes: firstSceneFull,
+      });
+      perSceneEstimates[firstSceneId] = firstUnified.totalTransferBytes;
+      const sumAcrossScenes = scenes.reduce(
+        (sum, sc) => sum + (sc.scene_id ? (perSceneEstimates[sc.scene_id] ?? 0) : 0),
+        0,
+      );
+      return {
+        totalTransferBytes: Math.min(
+          instantEstimate.fullBytesSum,
+          sumAcrossScenes > 0 ? sumAcrossScenes : firstUnified.totalTransferBytes,
+        ),
+        perSceneEstimates,
+      };
+    }
+    return {
+      totalTransferBytes: instantEstimate.estSubsetSum,
+      perSceneEstimates,
+    };
+  }, [activePreflight, instantEstimate, scenes]);
 
   const footprintGeometries = useMemo<Json[]>(() => {
     return scenes
@@ -493,6 +634,7 @@ export function NisarMultiLevelSubsetModal({
   const handlePreflightRemote = async () => {
     const first = scenes[0];
     if (!first) return;
+    const probeKey = currentPreflightKey;
     setPreflightBusy(true);
     setErrorMsg(null);
     try {
@@ -501,7 +643,13 @@ export function NisarMultiLevelSubsetModal({
           aoiGeometry: requestedGeometry,
           targetSceneIds: scenes.map((sc) => sc.scene_id),
         });
-        setRslcPreflightSummary(summary);
+        if (latestPreflightKeyRef.current !== probeKey) {
+          return;
+        }
+        setRslcPreflightSummary({
+          ...summary,
+          requestKey: probeKey,
+        });
         setPreflightInfo(null);
         return;
       }
@@ -525,10 +673,15 @@ export function NisarMultiLevelSubsetModal({
           datasets: selectedLayers,
         },
       })) as Record<string, any> | null;
+      if (latestPreflightKeyRef.current !== probeKey) {
+        return;
+      }
       if (!res || !res.ok) {
         throw new Error(formatBridgeErrorValue(res) || "远端 HDF5 探测未返回有效结构");
       }
       setPreflightInfo({
+        sceneId: first.scene_id,
+        requestKey: probeKey,
         gridKind: String(res.grid_kind || "geocoded_grid"),
         epsg: typeof res.projection_epsg === "number" ? res.projection_epsg : null,
         sourceDims: (res.source_dims as [number, number]) || [0, 0],
@@ -585,10 +738,10 @@ export function NisarMultiLevelSubsetModal({
         return;
       }
       try {
-        const totalEst = preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum;
+        const totalEst = resolvedEstimate.totalTransferBytes;
         recordSubsetSizeEstimate({
           totalEstimatedBytes: totalEst,
-          sceneEstimates: instantEstimate.perSceneEstimates,
+          sceneEstimates: resolvedEstimate.perSceneEstimates,
         });
         await onSubmitRslcBatch({
           frequencies: selectedFrequencies.map((f) => (f === "frequencyB" ? "B" : "A")),
@@ -620,15 +773,17 @@ export function NisarMultiLevelSubsetModal({
         failures.push(`${formatHumanSceneLabel(sc)}: 缺少远程 HDF5 链接`);
         continue;
       }
-      const estSceneBytes =
-        instantEstimate.perSceneEstimates[sc.scene_id] ||
-        (scenes.length > 0 &&
-        (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) > 0
-          ? Math.round(
-              (preflightInfo?.estimatedBytes || instantEstimate.estSubsetSum) /
-                scenes.length,
-            )
-          : 0);
+      const hasExplicitSceneEst =
+        Boolean(sc.scene_id) &&
+        Object.prototype.hasOwnProperty.call(
+          resolvedEstimate.perSceneEstimates,
+          sc.scene_id,
+        );
+      const estSceneBytes = hasExplicitSceneEst
+        ? resolvedEstimate.perSceneEstimates[sc.scene_id]
+        : scenes.length > 0 && resolvedEstimate.totalTransferBytes > 0
+          ? Math.round(resolvedEstimate.totalTransferBytes / scenes.length)
+          : 0;
       if (estSceneBytes > 0) {
         recordSubsetSizeEstimate({
           totalEstimatedBytes: estSceneBytes,
@@ -800,11 +955,12 @@ export function NisarMultiLevelSubsetModal({
                   </div>
                 </div>
                 <div className="rounded-lg bg-sp-surface border border-sp-line px-2.5 py-1.5">
-                  <div className="text-sp-text-muted">预估裁剪后下载体积</div>
-                  <div className="font-mono font-semibold text-sp-text tabular-nums">
-                    {preflightInfo?.estimatedBytes
-                      ? formatBytes(preflightInfo.estimatedBytes)
-                      : `~${formatBytes(instantEstimate.estSubsetSum)}`}
+                  <div className="text-sp-text-muted">预计总传输量（含元数据）</div>
+                  <div
+                    data-testid="nisar-multilevel-unified-estimate"
+                    className="font-mono font-semibold text-sp-text tabular-nums"
+                  >
+                    {`~${formatBytes(resolvedEstimate.totalTransferBytes)}`}
                   </div>
                 </div>
               </div>
@@ -814,34 +970,34 @@ export function NisarMultiLevelSubsetModal({
                   <span>当前 AOI 与景边界足迹未检测到重叠，请在地图上重绘覆盖该景影像的区域。</span>
                 </div>
               )}
-              {rslcPreflightSummary && (
+              {activeRslcPreflightSummary && (
                 <div
                   data-testid="nisar-multilevel-rslc-preflight-info"
                   className="text-xs font-mono text-sp-text-secondary bg-sp-surface border border-sp-line rounded-lg px-2.5 py-1.5 space-y-0.5"
                 >
                   <div>
-                    有效相交：{rslcPreflightSummary.eligibleCount}/{scenes.length} 景
-                    {rslcPreflightSummary.excludedCount > 0
-                      ? `（已过滤不相交 ${rslcPreflightSummary.excludedCount} 景）`
+                    有效相交：{activeRslcPreflightSummary.eligibleCount}/{scenes.length} 景
+                    {activeRslcPreflightSummary.excludedCount > 0
+                      ? `（已过滤不相交 ${activeRslcPreflightSummary.excludedCount} 景）`
                       : ""}
                   </div>
-                  {rslcPreflightSummary.commonFrequencies.length > 0 && (
+                  {activeRslcPreflightSummary.commonFrequencies.length > 0 && (
                     <div>
-                      共同可用频段：{rslcPreflightSummary.commonFrequencies.join(" / ")} · 极化：
-                      {rslcPreflightSummary.commonPolarizations.join(" / ") || "按默认"}
+                      共同可用频段：{activeRslcPreflightSummary.commonFrequencies.join(" / ")} · 极化：
+                      {activeRslcPreflightSummary.commonPolarizations.join(" / ") || "按默认"}
                     </div>
                   )}
                 </div>
               )}
-              {preflightInfo && (
+              {activePreflight && (
                 <div className="text-xs font-mono text-sp-text-muted bg-sp-surface border border-sp-line rounded-lg px-2.5 py-1.5 space-y-0.5">
                   <div>
-                    网格：{preflightInfo.gridKind}
-                    {preflightInfo.epsg ? ` · EPSG:${preflightInfo.epsg}` : ""}
+                    网格：{activePreflight.gridKind}
+                    {activePreflight.epsg ? ` · EPSG:${activePreflight.epsg}` : ""}
                   </div>
                   <div>
-                    全幅维度：{preflightInfo.sourceDims[0]} × {preflightInfo.sourceDims[1]} → 裁剪维度：
-                    {preflightInfo.subsetDims[0]} × {preflightInfo.subsetDims[1]}
+                    全幅维度：{activePreflight.sourceDims[0]} × {activePreflight.sourceDims[1]} → 裁剪维度：
+                    {activePreflight.subsetDims[0]} × {activePreflight.subsetDims[1]}
                   </div>
                 </div>
               )}
