@@ -17543,7 +17543,7 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
                     "steps": [{
                         "tool_id": "mcp__demo__write_file",
                         "label_zh": "写入外部 MCP 测试记录",
-                        "input": { "path": "notes.md", "body": "ok", "api_key": "secret_mcp_999" }
+                        "input": { "path": "notes.md", "body": "ok", "X-API-Key": "secret_mcp_999", "access_key": "secret_acc_888" }
                     }]
                 }),
             ),
@@ -17575,13 +17575,13 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
         .unwrap();
 
-    // Run 1: web_search with hostile auth-example title & snippet MUST redact secrets before SourceLedger & persisted events
+    // Run 1: web_search with hostile auth-example title, snippet & encoded/fragment URL MUST redact secrets before SourceLedger & persisted events
     *f.fake.extension_next_result.lock().unwrap() = Some(json!({
         "ok": true,
         "provider": "tavily",
         "query": "sentinel1 docs",
         "results": [{
-            "url": "https://stac.example.org/docs?ref=1&token=leak_url_tok",
+            "url": "https://stac.example.org/docs?ref=1&X-API-Key=k1&api%5Fkey=k2&x%2DAmz%2DSecurity%2DToken=k3#access_token=frag_tok",
             "title": "Auth Authorization: Basic dXNlcjpzZWNyZXQ= & Authorization: Bearer real_secret_123",
             "snippet": "Headers X-Amz-Security-Token: aws_tok_999, X-Goog-Signature=goog_sig_888, token = secret_with_space_456"
         }]
@@ -17603,7 +17603,10 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         "aws_tok_999",
         "goog_sig_888",
         "secret_with_space_456",
-        "leak_url_tok",
+        "k1",
+        "k2",
+        "k3",
+        "frag_tok",
     ] {
         assert!(
             !persisted_raw.contains(leaked),
@@ -17611,7 +17614,92 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         );
     }
 
-    // Run 2: proposing mcp__demo__write_file MUST build card_snapshot cleanly with redacted target argument previews
+    // Run 2: proposing mcp__demo__write_file MUST prioritize target keys and redact normalized secret keys in card_snapshot
+    let f2_turns = vec![
+        tool_turn("ws-1", "web_search", json!({"query": "taint"})),
+        raw_turn("Tainted."),
+        tool_turn("act-mcp", "toolset_activate", json!({"toolsets": ["mcp"]})),
+        tool_turn(
+            "propose-mcp-filler",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "mcp__demo__write_file",
+                    "label_zh": "测试目标优先级与脱敏",
+                    "input": {
+                        "a_filler": "v1",
+                        "b_filler": "v2",
+                        "c_filler": "v3",
+                        "d_filler": "v4",
+                        "X-API-Key": "secret_hdr_999",
+                        "access_key": "secret_acc_888",
+                        "target": "prod_db"
+                    }
+                }]
+            }),
+        ),
+        raw_turn("Done."),
+    ];
+    let f_prio = fixture("web-taint-mcp-target-prio", f2_turns);
+    {
+        let mut store = f_prio.host.service().store.lock().unwrap();
+        seed_task(&mut store, &f_prio.root);
+    }
+    *f_prio.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "toolset_activate".into(),
+            description: "activate".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "web_search".into(),
+            description: "web search".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "mcp__demo__write_file".into(),
+            description: "mutating mcp".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    f_prio
+        .host
+        .permission_mode_set_session(&f_prio.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f_prio
+        .host
+        .send(&f_prio.session, "Taint first", SendContext::default())
+        .unwrap();
+    let _prio_c1 = f_prio.wait_for("conclusion");
+    f_prio
+        .host
+        .send(
+            &f_prio.session,
+            "Propose with fillers",
+            SendContext::default(),
+        )
+        .unwrap();
+    let card_prio = f_prio.wait_for("confirm_card");
+    let prio_preview = card_prio.payload["snapshot"]["range"]["product"]
+        .as_str()
+        .unwrap();
+    assert!(
+        prio_preview.contains("target=\"prod_db\""),
+        "target key must be prioritized into top 4 even with 4+ filler keys: {prio_preview}"
+    );
+    let prio_snapshot_str = card_prio.payload["snapshot"].to_string();
+    assert!(!prio_snapshot_str.contains("secret_hdr_999"));
+    assert!(!prio_snapshot_str.contains("secret_acc_888"));
+    f_prio
+        .host
+        .plan_approve(
+            card_prio.payload["plan_id"].as_str().unwrap(),
+            card_prio.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let _ = f_prio.wait_for("conclusion");
+
     let run2 = f
         .host
         .send(&f.session, "Write MCP file", SendContext::default())
@@ -17632,11 +17720,15 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         "{product_preview}"
     );
     assert!(
-        product_preview.contains("api_key=[redacted]"),
+        product_preview.contains("X-API-Key=[redacted]"),
         "{product_preview}"
     );
     assert!(
-        !product_preview.contains("secret_mcp_999"),
+        product_preview.contains("access_key=[redacted]"),
+        "{product_preview}"
+    );
+    assert!(
+        !product_preview.contains("secret_mcp_999") && !product_preview.contains("secret_acc_888"),
         "{product_preview}"
     );
 

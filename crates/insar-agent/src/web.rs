@@ -884,22 +884,35 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
         if matches!(bytes[pos], b'"' | b'\'' | b'`') {
             let quote = bytes[pos];
             let mut j = pos + 1;
-            while j < bytes.len() && bytes[j] != quote && !matches!(bytes[j], b'\r' | b'\n') {
+            while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == quote {
+                    return j + 1;
+                }
                 j += 1;
-            }
-            if j < bytes.len() && bytes[j] == quote {
-                return j + 1;
             }
             return j;
         }
         if allow_line_header {
             let mut j = pos;
-            while j < bytes.len()
-                && !matches!(
-                    bytes[j],
-                    b'\r' | b'\n' | b'\'' | b'`' | b'"' | b'}' | b']' | b'>' | b')'
-                )
-            {
+            let mut in_dq = false;
+            while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
+                let b = bytes[j];
+                if b == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_dq = !in_dq;
+                    j += 1;
+                    continue;
+                }
+                if !in_dq && matches!(b, b'\'' | b'`' | b'}' | b']' | b'>') {
+                    break;
+                }
                 j += 1;
             }
             return j;
@@ -914,6 +927,10 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
             let b = bytes[j];
             if matches!(b, b'\r' | b'\n') {
                 break;
+            }
+            if b == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
             }
             if b == b'"' {
                 in_dq = !in_dq;
@@ -1004,7 +1021,8 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
             }
         }
 
-        // 3. x-amz-* and x-goog-* headers/params (always neutralize trigger prefix AND consume value if `:` or `=`)
+        // 3. x-amz-* and x-goog-* headers/params (always neutralize trigger prefix AND consume value if `:` or `=`,
+        //    including JSON-quoted header keys like `"X-Amz-Security-Token": "secret"`).
         if rest.starts_with("x-amz-") || rest.starts_with("x-goog-") {
             let is_amz = rest.starts_with("x-amz-");
             let prefix_len = if is_amz {
@@ -1020,22 +1038,44 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
                 ident_end += 1;
             }
             let suffix = &input[i + prefix_len..ident_end];
+            let quoted_key = ident_end < bytes.len()
+                && matches!(bytes[ident_end], b'"' | b'\'')
+                && i > 0
+                && bytes[i - 1] == bytes[ident_end];
+            let key_end = if quoted_key { ident_end + 1 } else { ident_end };
             if is_amz {
                 out.push_str("x-amz [redacted]-");
             } else {
                 out.push_str("x-goog [redacted]-");
             }
             out.push_str(suffix);
-            let after_ws = skip_hws(ident_end);
+            if quoted_key {
+                out.push(bytes[ident_end] as char);
+            }
+            let after_ws = skip_hws(key_end);
             if after_ws < bytes.len() && matches!(bytes[after_ws], b'=' | b':') {
                 let sep = bytes[after_ws];
-                let end = consume_value(after_ws + 1, sep == b':');
+                let val_pos = skip_hws(after_ws + 1);
+                let quote_wrapped = quoted_key
+                    && val_pos < bytes.len()
+                    && matches!(bytes[val_pos], b'"' | b'\'' | b'`');
                 if sep == b'=' && !suffix.to_ascii_lowercase().contains("signature") {
-                    out.push_str("=[redacted]");
+                    out.push('=');
                 } else {
-                    out.push_str(": [redacted]");
+                    out.push_str(": ");
                 }
-                i = end;
+                if quote_wrapped {
+                    let quote = bytes[val_pos] as char;
+                    let end = consume_value(val_pos, false);
+                    out.push(quote);
+                    out.push_str("[redacted]");
+                    out.push(quote);
+                    i = end;
+                } else {
+                    let end = consume_value(after_ws + 1, sep == b':');
+                    out.push_str("[redacted]");
+                    i = end;
+                }
             } else {
                 i = ident_end;
             }
@@ -1050,6 +1090,8 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
             ("refresh_token", "refresh_token", true),
             ("id_token", "id_token", true),
             ("client_secret", "client_secret", true),
+            ("access_key", "access_key", true),
+            ("private_key", "private_key", true),
             ("api_key", "api_key", true),
             ("apikey", "apikey", true),
             ("password", "password", false),
@@ -1058,6 +1100,7 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
             ("cookie", "cookie", false),
             ("signature", "signature", false),
             ("token", "token", false),
+            ("credential", "credential", true),
             ("sig", "sig", true),
         ]
         .iter()
@@ -1078,20 +1121,34 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
             let after_ws = skip_hws(key_end);
             if after_ws < bytes.len() && matches!(bytes[after_ws], b'=' | b':') {
                 let sep = bytes[after_ws];
+                let val_pos = skip_hws(after_ws + 1);
+                let quote_wrapped = quoted_key
+                    && val_pos < bytes.len()
+                    && matches!(bytes[val_pos], b'"' | b'\'' | b'`');
                 let line_hdr = sep == b':' && matches!(canon_key, "cookie" | "set-cookie");
-                let end = consume_value(after_ws + 1, line_hdr);
                 out.push_str(canon_key);
                 if quoted_key {
-                    out.push('"');
+                    out.push(bytes[i + raw_key.len()] as char);
                 }
                 if canon_key == "signature" {
-                    out.push_str(": [redacted]");
+                    out.push_str(": ");
                 } else if sep == b'=' {
-                    out.push_str("=[redacted]");
+                    out.push('=');
                 } else {
-                    out.push_str(": [redacted]");
+                    out.push_str(": ");
                 }
-                i = end;
+                if quote_wrapped {
+                    let quote = bytes[val_pos] as char;
+                    let end = consume_value(val_pos, false);
+                    out.push(quote);
+                    out.push_str("[redacted]");
+                    out.push(quote);
+                    i = end;
+                } else {
+                    let end = consume_value(after_ws + 1, line_hdr);
+                    out.push_str("[redacted]");
+                    i = end;
+                }
                 continue;
             }
         }
@@ -1360,49 +1417,121 @@ fn url_dedup_key(raw: &str) -> String {
     }
 }
 
-fn redact_url_sensitive_query(url: &str) -> String {
-    let Some((base, rest)) = url.split_once('?') else {
-        return url.to_owned();
-    };
-    let (query, frag) = match rest.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (rest, None),
-    };
-    let mut kept = Vec::new();
-    for pair in query.split('&') {
-        if let Some((k, _v)) = pair.split_once('=') {
-            let kl = k.trim().to_ascii_lowercase();
-            let is_sensitive = matches!(
-                kl.as_str(),
-                "token"
-                    | "access_token"
-                    | "id_token"
-                    | "refresh_token"
-                    | "api_key"
-                    | "apikey"
-                    | "client_secret"
-                    | "password"
-                    | "passwd"
-                    | "secret"
-                    | "sig"
-                    | "signature"
-                    | "cookie"
-                    | "authorization"
-            ) || kl.starts_with("x-amz-")
-                || kl.starts_with("x-goog-");
-            if is_sensitive {
-                kept.push(format!("{k}=[redacted]"));
-            } else {
-                kept.push(pair.to_owned());
+fn percent_decode_bytes(input: &str) -> String {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
             }
-        } else {
-            kept.push(pair.to_owned());
         }
+        out.push(raw[i]);
+        i += 1;
     }
-    let mut out = format!("{base}?{}", kept.join("&"));
-    if let Some(f) = frag {
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_sensitive_url_param_name(raw_key: &str) -> bool {
+    let decoded = percent_decode_bytes(raw_key);
+    let norm: String = decoded
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_') && !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        norm.as_str(),
+        "token"
+            | "accesstoken"
+            | "idtoken"
+            | "refreshtoken"
+            | "apikey"
+            | "xapikey"
+            | "accesskey"
+            | "privatekey"
+            | "clientsecret"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "auth"
+            | "authorization"
+            | "cookie"
+            | "setcookie"
+            | "sig"
+            | "signature"
+    ) || norm.starts_with("xamz")
+        || norm.starts_with("xgoog")
+}
+
+fn redact_url_param_list(list: &str) -> String {
+    list.split('&')
+        .map(|pair| {
+            if let Some((k, _v)) = pair.split_once('=') {
+                if is_sensitive_url_param_name(k) {
+                    format!("{k}=[redacted]")
+                } else {
+                    pair.to_owned()
+                }
+            } else {
+                pair.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn looks_like_opaque_fragment_token(frag: &str) -> bool {
+    let trimmed = frag.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 3
+        && parts.iter().all(|p| {
+            p.len() >= 8
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    {
+        return true;
+    }
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+    trimmed.len() >= 24
+        && has_digit
+        && (has_upper || has_lower)
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'%')
+        })
+}
+
+fn redact_url_sensitive_query(url: &str) -> String {
+    let (before_frag, frag_opt) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let mut out = if let Some((base, query)) = before_frag.split_once('?') {
+        format!("{base}?{}", redact_url_param_list(query))
+    } else {
+        before_frag.to_owned()
+    };
+    if let Some(frag) = frag_opt {
         out.push('#');
-        out.push_str(f);
+        if frag.contains('=') {
+            out.push_str(&redact_url_param_list(frag));
+        } else if looks_like_opaque_fragment_token(frag) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(frag);
+        }
     }
     out
 }
@@ -1732,5 +1861,72 @@ mod tests {
         assert_eq!(projected.len(), 2);
         assert!(projected[0].cited);
         assert!(!projected[1].cited);
+    }
+
+    #[test]
+    fn quoted_headers_quoted_cookies_and_percent_encoded_url_fragments_redact_completely() {
+        let nonce = generate_web_nonce();
+        let cookie_line = "Cookie: sid=\"secret_cookie_val\"; other=\"v2\"";
+        let aws4_line =
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7DEMO/20260101, SignedHeaders=host, Signature=abcd1234";
+        let payload = format!(
+            "{{\n\
+               \"Authorization\": \"Digest username=\\\"u\\\", response=\\\"deadbeef\\\"\",\n\
+               \"X-Amz-Security-Token\": \"aws_secret_xyz\",\n\
+               \"X-Goog-Signature\": \"goog_sig_q\",\n\
+               \"X-API-Key\": \"json_key_q\"\n\
+             }}\n\
+             {aws4_line}\n\
+             {cookie_line}\n"
+        );
+        let wrapped = wrap_untrusted_web_content(
+            &nonce,
+            Some("S1"),
+            "https://docs.example.org/auth",
+            Some("Auth JSON Examples"),
+            &payload,
+        );
+        for leaked in [
+            "deadbeef",
+            "aws_secret_xyz",
+            "goog_sig_q",
+            "json_key_q",
+            "AKIAIOSFODNN7DEMO",
+            "abcd1234",
+            "secret_cookie_val",
+            "v2",
+        ] {
+            assert!(!wrapped.contains(leaked), "leaked `{leaked}` in {wrapped}");
+        }
+        assert!(
+            run::safe_value(&json!({"ok": true, "content": wrapped})).is_ok(),
+            "quoted JSON/Digest/AWS4/Cookie examples must pass safe_value"
+        );
+
+        let mut ledger = SourceLedger::new();
+        let url = "https://api.example.org/search?X-API-Key=k1&api%5Fkey=k2&x%2DAmz%2DSecurity%2DToken=k3&ok=1#access_token=frag_tok&token_type=bearer";
+        let sid = ledger
+            .record_source(url, "Docs", "Body", "tavily", false)
+            .unwrap();
+        let stored = ledger.get_by_id(&sid).unwrap();
+        for leaked in ["k1", "k2", "k3", "frag_tok"] {
+            assert!(
+                !stored.url.contains(leaked),
+                "leaked `{leaked}` in {}",
+                stored.url
+            );
+        }
+        assert!(stored.url.contains("ok=1"), "{}", stored.url);
+
+        let jwt_frag_url = "https://oauth.example.org/cb#eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6y";
+        let sid2 = ledger
+            .record_source(jwt_frag_url, "OAuth", "CB", "tavily", false)
+            .unwrap();
+        let stored2 = ledger.get_by_id(&sid2).unwrap();
+        assert!(
+            !stored2.url.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "{}",
+            stored2.url
+        );
     }
 }

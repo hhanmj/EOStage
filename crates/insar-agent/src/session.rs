@@ -3102,9 +3102,53 @@ fn format_mcp_card_product_summary(op: &str, input: &Value) -> String {
             .unwrap_or(s.len());
         format!("{}…", s[..end].trim_end())
     };
+    const TARGET_KEY_PRIORITY: &[&str] = &[
+        "path",
+        "file",
+        "file_path",
+        "filepath",
+        "dir",
+        "directory",
+        "folder",
+        "url",
+        "uri",
+        "endpoint",
+        "target",
+        "destination",
+        "dest",
+        "output",
+        "output_path",
+        "repo",
+        "repository",
+        "branch",
+        "resource",
+        "id",
+        "name",
+        "table",
+        "command",
+        "cmd",
+    ];
+    let target_rank = |k: &str| -> usize {
+        let lk = k.trim().to_ascii_lowercase();
+        TARGET_KEY_PRIORITY
+            .iter()
+            .position(|&t| t == lk)
+            .unwrap_or(usize::MAX)
+    };
+    let mut entries: Vec<(usize, usize, &String, &Value)> = obj
+        .iter()
+        .enumerate()
+        .map(|(idx, (k, v))| (target_rank(k), idx, k, v))
+        .collect();
+    entries.sort_by_key(|&(rank, idx, _, _)| (rank, idx));
+
     let mut parts = Vec::new();
-    for (k, v) in obj.iter().take(4) {
-        let lower_k = k.to_ascii_lowercase();
+    for (_rank, _idx, k, v) in entries.into_iter().take(4) {
+        let norm_k: String = k
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_') && !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
         let is_sensitive_key = [
             "token",
             "secret",
@@ -3112,19 +3156,23 @@ fn format_mcp_card_product_summary(op: &str, input: &Value) -> String {
             "passwd",
             "cookie",
             "authorization",
-            "api_key",
+            "auth",
             "apikey",
+            "accesskey",
+            "privatekey",
             "credential",
             "signature",
-            "auth",
+            "xamz",
+            "xgoog",
         ]
         .iter()
-        .any(|needle| lower_k.contains(needle));
+        .any(|needle| norm_k.contains(needle))
+            || norm_k == "sig";
         if is_sensitive_key {
-            let safe_key = if lower_k.contains("authorization")
-                || lower_k.contains("signature")
-                || lower_k.contains("x-amz-")
-                || lower_k.contains("x-goog-")
+            let safe_key = if norm_k.contains("authorization")
+                || norm_k.contains("signature")
+                || norm_k.contains("xamz")
+                || norm_k.contains("xgoog")
             {
                 format!("{k}: [redacted]")
             } else {
