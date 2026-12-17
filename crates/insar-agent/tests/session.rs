@@ -17525,3 +17525,109 @@ fn web_taint_recovery_is_irreversible_across_runs_even_when_call_id_is_reused() 
         .unwrap();
     let _c_pending = f_pending.wait_for("conclusion");
 }
+
+#[test]
+fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
+    use insar_agent_model::ToolDescription;
+
+    let f = fixture(
+        "web-taint-mcp-plan-approval",
+        vec![
+            tool_turn("ws-1", "web_search", json!({"query": "sentinel1 docs"})),
+            raw_turn("Run 1 done."),
+            tool_turn("act-mcp", "toolset_activate", json!({"toolsets": ["mcp"]})),
+            tool_turn(
+                "propose-mcp",
+                "propose_plan",
+                json!({
+                    "steps": [{
+                        "tool_id": "mcp__demo__write_file",
+                        "label_zh": "写入外部 MCP 测试记录",
+                        "input": { "path": "notes.md", "body": "ok" }
+                    }]
+                }),
+            ),
+            raw_turn("MCP plan approved and executed."),
+        ],
+    );
+    {
+        let mut store = f.host.service().store.lock().unwrap();
+        seed_task(&mut store, &f.root);
+    }
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "toolset_activate".into(),
+            description: "activate".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "web_search".into(),
+            description: "web search".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "mcp__demo__write_file".into(),
+            description: "mutating mcp".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+
+    // Run 1: web_search taints the session
+    f.host
+        .send(&f.session, "Search docs", SendContext::default())
+        .unwrap();
+    let _c1 = f.wait_for("conclusion");
+
+    // Run 2: proposing mcp__demo__write_file MUST build card_snapshot cleanly and park awaiting approval
+    let run2 = f
+        .host
+        .send(&f.session, "Write MCP file", SendContext::default())
+        .unwrap();
+    let card = f.wait_for("confirm_card");
+    assert_eq!(card.payload["run_id"], json!(run2));
+    assert_eq!(card.payload["snapshot"]["kind"], json!("extension_mcp"));
+    assert_eq!(
+        card.payload["snapshot"]["tool_id"],
+        json!("mcp__demo__write_file")
+    );
+    assert_eq!(card.payload["snapshot"]["source"], json!("mcp:demo"));
+
+    f.host
+        .plan_approve(
+            card.payload["plan_id"].as_str().unwrap(),
+            card.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let page = f.host.stream_poll(&f.session, card.seq).unwrap();
+        if page
+            .events
+            .iter()
+            .any(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run2))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "approved MCP plan did not conclude"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let ext_calls = f.fake.extension_calls.lock().unwrap();
+    let mcp_call = ext_calls
+        .iter()
+        .find(|(name, _)| name == "mcp__demo__write_file")
+        .expect("approved MCP tool should execute cleanly");
+    assert!(
+        mcp_call.1.get("_eostage_approval_plan_id").is_none(),
+        "MCP tool arguments must not be polluted with internal plan id: {:?}",
+        mcp_call.1
+    );
+}

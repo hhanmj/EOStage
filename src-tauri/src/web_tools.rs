@@ -1171,6 +1171,14 @@ fn strip_tags_text(fragment: &str) -> String {
         .join(" ")
 }
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 pub(crate) fn parse_duckduckgo_html(
     html: &str,
     max_results: usize,
@@ -1179,25 +1187,33 @@ pub(crate) fn parse_duckduckgo_html(
     let mut out = Vec::new();
     let lower = html.to_ascii_lowercase();
     let mut cursor = 0usize;
-    while out.len() < max_results {
-        let Some(rel) = lower[cursor..].find("result__a") else {
+    while out.len() < max_results && cursor < html.len() {
+        let Some(lower_tail) = lower.get(cursor..) else {
+            break;
+        };
+        let Some(rel) = lower_tail.find("result__a") else {
             break;
         };
         let marker = cursor + rel;
-        let Some(tag_start) = html[..marker].rfind('<') else {
-            cursor = marker + 9;
+        let Some(tag_start) = html.get(..marker).and_then(|s| s.rfind('<')) else {
+            cursor = floor_char_boundary(html, marker + 9);
             continue;
         };
-        let Some(tag_end_rel) = html[tag_start..].find('>') else {
+        let Some(tag_end_rel) = html.get(tag_start..).and_then(|s| s.find('>')) else {
             break;
         };
-        let open_tag = &html[tag_start..tag_start + tag_end_rel];
+        let Some(open_tag) = html.get(tag_start..tag_start + tag_end_rel) else {
+            break;
+        };
         let after_open = tag_start + tag_end_rel + 1;
-        let Some(close_rel) = lower[after_open..].find("</a>") else {
+        let Some(close_rel) = lower.get(after_open..).and_then(|s| s.find("</a>")) else {
             cursor = after_open;
             continue;
         };
-        let raw_title = strip_tags_text(&html[after_open..after_open + close_rel]);
+        let raw_title = html
+            .get(after_open..after_open + close_rel)
+            .map(strip_tags_text)
+            .unwrap_or_default();
         cursor = after_open + close_rel + 4;
 
         let Some(href) = extract_tag_attr(open_tag, "href") else {
@@ -1205,18 +1221,23 @@ pub(crate) fn parse_duckduckgo_html(
         };
         let target_url = decode_ddg_redirect_href(&href);
 
-        let window_end = (cursor + 1200).min(html.len());
-        let tail = &html[cursor..window_end];
+        let window_end = floor_char_boundary(html, cursor.saturating_add(1200));
+        let tail = html.get(cursor..window_end).unwrap_or("");
         let tail_lower = tail.to_ascii_lowercase();
         let snippet = if let Some(s_idx) = tail_lower.find("result__snippet") {
-            if let Some(gt_rel) = tail[s_idx..].find('>') {
+            if let Some(gt_rel) = tail.get(s_idx..).and_then(|s| s.find('>')) {
                 let s_body_start = s_idx + gt_rel + 1;
-                let s_end_rel = tail_lower[s_body_start..]
+                let s_body = tail.get(s_body_start..).unwrap_or("");
+                let s_body_lower = tail_lower.get(s_body_start..).unwrap_or("");
+                let s_end_rel = s_body_lower
                     .find("</a>")
-                    .or_else(|| tail_lower[s_body_start..].find("</div"))
-                    .or_else(|| tail_lower[s_body_start..].find("</span"))
-                    .unwrap_or_else(|| tail[s_body_start..].len().min(400));
-                strip_tags_text(&tail[s_body_start..s_body_start + s_end_rel])
+                    .or_else(|| s_body_lower.find("</div"))
+                    .or_else(|| s_body_lower.find("</span"))
+                    .unwrap_or_else(|| floor_char_boundary(s_body, 400));
+                s_body
+                    .get(..s_end_rel)
+                    .map(strip_tags_text)
+                    .unwrap_or_default()
             } else {
                 String::new()
             }
@@ -1528,22 +1549,22 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = lower.find(&open)? + open.len();
-    let end = start + lower[start..].find(&close)?;
-    Some(xml[start..end].trim().to_owned())
+    let end = start + lower.get(start..)?.find(&close)?;
+    xml.get(start..end).map(|s| s.trim().to_owned())
 }
 
 fn extract_tag_attr(tag: &str, attr: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     let needle = format!("{attr}=");
     let pos = lower.find(&needle)?;
-    let rest = tag[pos + needle.len()..].trim_start();
+    let rest = tag.get(pos + needle.len()..)?.trim_start();
     if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
-        let inner = &rest[1..];
+        let inner = rest.get(1..)?;
         let end = inner.find(q)?;
-        Some(inner[..end].to_owned())
+        inner.get(..end).map(str::to_owned)
     } else {
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        Some(rest[..end].to_owned())
+        rest.get(..end).map(str::to_owned)
     }
 }
 
@@ -2724,9 +2745,15 @@ mod tests {
         let manual_proxy =
             ProxyPolicy::Manual(insar_core::ManualProxy::new("127.0.0.1", proxy_port).unwrap());
 
+        let no_system_proxy =
+            |_: &str, _: &str, _: u16| -> Result<Option<String>, String> { Ok(None) };
+        let public_dns = |p: &ParsedHttpUrl, _: SsrfPolicy| -> Result<SocketAddr, WebPolicyError> {
+            Ok(SocketAddr::from(([13, 107, 21, 200], p.port)))
+        };
+
         // 2. Fixed public search APIs/engines (Tavily, DuckDuckGo, Bing) route through Manual/System proxy
         let mut tavily_contacted = false;
-        let _ = search_tavily(
+        let _ = search_tavily_with_resolvers(
             &AuthenticatedSearchParams {
                 query: "insar",
                 max_results: 3,
@@ -2736,6 +2763,8 @@ mod tests {
                 proxy_policy: manual_proxy,
                 allow_private_test: false,
             },
+            &no_system_proxy,
+            &public_dns,
             &mut tavily_contacted,
         )
         .unwrap_err();
@@ -2744,12 +2773,14 @@ mod tests {
         assert!(after_tavily >= 1, "Tavily must route via manual proxy");
 
         let mut ddg_contacted = false;
-        let _ = search_duckduckgo(
+        let _ = search_duckduckgo_with_resolvers(
             "insar",
             3,
             "https://html.duckduckgo.com/html/",
             manual_proxy,
             false,
+            &no_system_proxy,
+            &public_dns,
             &mut ddg_contacted,
         )
         .unwrap_err();
@@ -2761,12 +2792,16 @@ mod tests {
         );
 
         let mut bing_contacted = false;
-        let _ = search_bing_rss(
+        let _ = search_bing_rss_with_resolvers(
             "insar",
             3,
             "https://www.bing.com/search",
             manual_proxy,
             false,
+            &[],
+            true,
+            &no_system_proxy,
+            &public_dns,
             &mut bing_contacted,
         )
         .unwrap_err();
@@ -2990,5 +3025,31 @@ mod tests {
         assert_eq!(dns_pin_calls.load(Ordering::Relaxed), 1);
         assert_eq!(entries[0].domain, "nisar.jpl.nasa.gov");
         assert_eq!(ddg_rx.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duckduckgo_and_bing_parsers_handle_multibyte_utf8_across_window_boundaries() {
+        // 500+ 3-byte Chinese characters crossing both the 400-byte fallback snippet slice
+        // and the 1200-byte tail window right after a DuckDuckGo result anchor.
+        let cjk_500 = "遥".repeat(500);
+        let cjk_60 = "感".repeat(60);
+        let ddg_html = format!(
+            r#"<div class="result"><a class="result__a" href="https://nisar.jpl.nasa.gov/docs">NISAR 中文文档</a>{cjk_500}</div>
+               <div class="result"><a class="result__a" href="https://asf.alaska.edu/sar">ASF 检索</a><div class="result__snippet">{cjk_500}<span>ok</span></div></div>
+               <div class="result"><a class="result__a" href="https://stacindex.org/">STAC {cjk_60}</a><div class="result__snippet">{cjk_500}"#
+        );
+        let ddg_entries = parse_duckduckgo_html(&ddg_html, 8, false);
+        assert_eq!(ddg_entries.len(), 3);
+        assert_eq!(ddg_entries[0].domain, "nisar.jpl.nasa.gov");
+        assert_eq!(ddg_entries[1].domain, "asf.alaska.edu");
+        assert_eq!(ddg_entries[2].domain, "stacindex.org");
+        assert!(!ddg_entries[2].snippet.is_empty());
+
+        let bing_xml = format!(
+            "<rss><channel><item><title>中文标题 {cjk_60}</title><link>https://mintpy.readthedocs.io/</link><description>{cjk_500}</description></item></channel></rss>"
+        );
+        let bing_entries = parse_bing_rss(&bing_xml, 8, false);
+        assert_eq!(bing_entries.len(), 1);
+        assert_eq!(bing_entries[0].domain, "mintpy.readthedocs.io");
     }
 }

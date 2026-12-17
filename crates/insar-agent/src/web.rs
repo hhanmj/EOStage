@@ -297,10 +297,7 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(embedded);
     }
     // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
-    if segs[0] == 0x0064 && segs[1] == 0xff9b {
-        return true;
-    }
-    false
+    segs[0] == 0x0064 && segs[1] == 0xff9b
 }
 
 /// Resolves `parsed` via OS DNS before connecting and validates EVERY returned address.
@@ -837,7 +834,94 @@ pub fn sanitize_web_prose_for_trace(text: &str) -> String {
         .replace("/Users/", "/~Users/")
         .replace("/var/", "/~var/")
         .replace(":\\", ": / ");
-    neutralize_leading_unix_paths(&sanitized)
+    let auth_scrubbed = redact_auth_examples_for_trace(&sanitized);
+    neutralize_leading_unix_paths(&auth_scrubbed)
+}
+
+/// Redacts auth headers and token/secret query-style examples in public web docs so
+/// retrieved technical documentation never trips `run::safe_value()` persistence checks
+/// and gets discarded into `{"ok": true, "note": "result_redacted"}`.
+fn redact_auth_examples_for_trace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+
+    let consume_token_end = |start: usize| -> usize {
+        let mut j = start;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'&' | b';' | b',' | b'"' | b'\'' | b'`' | b')' | b']' | b'>' | b'}' | b'\\'
+                )
+            {
+                break;
+            }
+            j += 1;
+        }
+        j
+    };
+
+    while i < bytes.len() {
+        let rest = &lower[i..];
+        if rest.starts_with("authorization:") {
+            out.push_str("auth-header:");
+            i += "authorization:".len();
+            continue;
+        }
+        if rest.starts_with("bearer ") || rest.starts_with("bearer\t") {
+            out.push_str("bearer [redacted]");
+            i += "bearer".len();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b'`') {
+                i += 1;
+            }
+            i = consume_token_end(i);
+            continue;
+        }
+        let mut matched_kv = false;
+        for (needle, replacement) in [
+            ("password=", "password=[redacted]"),
+            ("token=", "token=[redacted]"),
+            ("cookie=", "cookie=[redacted]"),
+            ("signature=", "signature [redacted]"),
+        ] {
+            if rest.starts_with(needle) {
+                out.push_str(replacement);
+                i += needle.len();
+                if i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b'`') {
+                    i += 1;
+                }
+                i = consume_token_end(i);
+                matched_kv = true;
+                break;
+            }
+        }
+        if matched_kv {
+            continue;
+        }
+        if rest.starts_with("x-amz-") {
+            out.push_str("x-amz [redacted] ");
+            i += "x-amz-".len();
+            continue;
+        }
+        if rest.starts_with("x-goog-") {
+            out.push_str("x-goog [redacted] ");
+            i += "x-goog-".len();
+            continue;
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn neutralize_leading_unix_paths(input: &str) -> String {
@@ -1251,6 +1335,51 @@ mod tests {
         assert!(
             run::safe_value(&trace_val).is_ok(),
             "wrapped web content must remain safe_value compatible: {trace_val}"
+        );
+    }
+
+    #[test]
+    fn untrusted_envelope_redacts_auth_examples_and_passes_run_safe_value() {
+        let nonce = generate_web_nonce();
+        let docs = concat!(
+            "# STAC API Authentication Docs\n",
+            "Use curl -H 'Authorization: Bearer EXAMPLE' https://stac.example.org/search ",
+            "or pass ?token=example, cookie=session_demo, password=demo_pw, ",
+            "signature=sig123, X-Amz-Date: 20260101, X-Goog-Algorithm: GOOG4.\n",
+            "日本語と中文のテキストも保持されます。\n",
+        );
+        let wrapped = wrap_untrusted_web_content(
+            &nonce,
+            Some("S1"),
+            "https://stac.example.org/docs",
+            Some("Auth Example Header: Bearer EXAMPLE"),
+            docs,
+        );
+        assert!(
+            wrapped.contains("# STAC API Authentication Docs"),
+            "{wrapped}"
+        );
+        assert!(
+            wrapped.contains("日本語と中文のテキストも保持されます。"),
+            "{wrapped}"
+        );
+        assert!(!wrapped.contains("EXAMPLE"), "{wrapped}");
+        assert!(!wrapped.to_ascii_lowercase().contains("authorization:"));
+
+        let trace_val = json!({
+            "ok": true,
+            "tool_id": "web_fetch",
+            "content": wrapped,
+        });
+        let safe = run::safe_value(&trace_val).expect(
+            "public docs with auth examples MUST pass run::safe_value without full redaction",
+        );
+        assert!(
+            safe["content"]
+                .as_str()
+                .unwrap()
+                .contains("STAC API Authentication Docs"),
+            "{safe}"
         );
     }
 

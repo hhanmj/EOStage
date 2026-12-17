@@ -3056,6 +3056,36 @@ fn card_snapshot(
             });
             Ok((snapshot, source, serde_json::Map::new()))
         }
+        Some(tool) if tool.starts_with("mcp__") => {
+            let rest = tool.strip_prefix("mcp__").unwrap_or(tool);
+            let (connector, op) = rest.split_once("__").unwrap_or(("mcp", rest));
+            let source = format!("mcp:{connector}");
+            let summary = input
+                .as_object()
+                .and_then(|obj| {
+                    let keys: Vec<&str> = obj.keys().take(4).map(String::as_str).collect();
+                    (!keys.is_empty()).then(|| format!("{op} ({})", keys.join(", ")))
+                })
+                .unwrap_or_else(|| op.to_owned());
+            let snapshot = json!({
+                "kind": "extension_mcp",
+                "tool_id": tool,
+                "source": source,
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": summary,
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": Value::Null,
+                "result_count": Value::Null,
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, source, serde_json::Map::new()))
+        }
         _ => Err(HostError::Invalid),
     }
 }
@@ -12920,10 +12950,20 @@ where
             let refuse = |reason| PlanRefusal::new(HostError::Invalid, reason).at(index, tool_id);
             let is_ext_gis = permission::is_plannable_extension_side_effect_tool(tool_id);
             let (tool_confirmation, tool_description) = if is_ext_gis {
+                if tool_id.starts_with("mcp__")
+                    && !self
+                        .service
+                        .application_extension_tools()
+                        .iter()
+                        .any(|t| t.name == tool_id)
+                {
+                    return Err(refuse("tool_forbidden"));
+                }
                 let desc = match tool_id {
                     "gis_external_execute" => "受控外部 GIS 工具链执行",
                     "geo_vector_prepare" => "影像语义矢量准备与切片预览",
                     "geo_vector_vectorize" => "影像标注矢量化与成图导出",
+                    _ if tool_id.starts_with("mcp__") => "外部 MCP 工具执行",
                     _ => "本地 GIS 栅格/矢量处理",
                 };
                 ("plan_confirm".to_owned(), desc.to_owned())
@@ -13115,8 +13155,9 @@ where
             let mut step_input_sha256: Option<String> = None;
             let mut step_host_annotations: Option<serde_json::Map<String, Value>> = None;
             if is_ext_gis {
-                if local_execution_has_unverified_output_override(&input)
-                    || geo_vector_has_unverified_dir_override(tool_id, &input)
+                if !tool_id.starts_with("mcp__")
+                    && (local_execution_has_unverified_output_override(&input)
+                        || geo_vector_has_unverified_dir_override(tool_id, &input))
                 {
                     return Err(refuse("input_invalid")
                         .detail("unverified local output override keys are forbidden"));
@@ -14472,6 +14513,11 @@ where
                                 "_eostage_approval_plan_id".to_owned(),
                                 Value::String(plan_id.clone()),
                             );
+                        }
+                        if tool_id.starts_with("mcp__") {
+                            if let Some(obj) = exec_input.as_object_mut() {
+                                obj.remove("_eostage_approval_plan_id");
+                            }
                         }
                         match self
                             .service
