@@ -2790,6 +2790,121 @@ fn writer_v2_frequency_b_hv_preserves_frequency_and_dependency_metadata() {
 }
 
 #[test]
+fn writer_v2_bounding_polygon_uses_actual_geolocation_axes_when_lut_extends_beyond_swath() {
+    let (case, intent, bootstrap, source_path) = concrete_fixture_with_source_mutation(
+        "writer-v2-extended-geo-lut",
+        NisarSubsetFrequency::A,
+        &["HH"],
+        |file| {
+            let geo_path = "/science/LSAR/RSLC/metadata/geolocationGrid";
+            let geo = file.group(geo_path).unwrap();
+            for name in [
+                "coordinateX",
+                "coordinateY",
+                "zeroDopplerTime",
+                "slantRange",
+            ] {
+                if geo.link_exists(name) {
+                    geo.unlink(name).unwrap();
+                }
+            }
+            let geo_time = [990.0_f64, 1000.0, 1001.5, 1011.5];
+            let geo_range = [799_970.0_f64, 800_000.0, 800_030.0, 800_060.0];
+            let mut x_vals = Vec::with_capacity(3 * 4 * 4);
+            let mut y_vals = Vec::with_capacity(3 * 4 * 4);
+            for height in 0..3 {
+                let offset = height as f64 * 0.01;
+                for row in 0..4 {
+                    for col in 0..4 {
+                        x_vals.push(35.0 + col as f64 + offset);
+                        y_vals.push(8.0 + row as f64 + offset);
+                    }
+                }
+            }
+            let coord_x = geo
+                .new_dataset::<f64>()
+                .shape((3, 4, 4))
+                .chunk((1, 4, 4))
+                .create("coordinateX")
+                .unwrap();
+            coord_x.write_raw(&x_vals).unwrap();
+            let coord_y = geo
+                .new_dataset::<f64>()
+                .shape((3, 4, 4))
+                .chunk((1, 4, 4))
+                .create("coordinateY")
+                .unwrap();
+            coord_y.write_raw(&y_vals).unwrap();
+            geo.new_dataset::<f64>()
+                .shape((geo_time.len(),))
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write_raw(&geo_time)
+                .unwrap();
+            geo.new_dataset::<f64>()
+                .shape((geo_range.len(),))
+                .create("slantRange")
+                .unwrap()
+                .write_raw(&geo_range)
+                .unwrap();
+            let height = geo.dataset("heightAboveEllipsoid").unwrap();
+            let gt = geo.dataset("zeroDopplerTime").unwrap();
+            let gr = geo.dataset("slantRange").unwrap();
+            crate::nisar_hdf5_dimension_scales::set_scale(&gt, "zeroDopplerTime").unwrap();
+            crate::nisar_hdf5_dimension_scales::set_scale(&gr, "slantRange").unwrap();
+            for coord in [&coord_x, &coord_y] {
+                for (dim, scale) in [(0_usize, &height), (1, &gt), (2, &gr)] {
+                    crate::nisar_hdf5_dimension_scales::attach_scale(
+                        file,
+                        coord,
+                        &scale.name(),
+                        dim,
+                    )
+                    .unwrap();
+                }
+            }
+        },
+    );
+    let result = execute_v2_writer_fixture(
+        &case,
+        &intent,
+        &bootstrap,
+        &source_path,
+        "writer-v2-extended-geo-lut-output",
+    );
+    let artifact = hdf5::File::open(result.artifact_path()).unwrap();
+    let poly_ds = artifact
+        .dataset("/science/LSAR/identification/boundingPolygon")
+        .unwrap();
+    let wkt = poly_ds
+        .read_scalar::<hdf5::types::FixedAscii<1024>>()
+        .unwrap()
+        .as_str()
+        .to_owned();
+    let inner = wkt
+        .strip_prefix("POLYGON ((")
+        .and_then(|s| s.strip_suffix("))"))
+        .expect("WKT POLYGON");
+    let coords = inner
+        .split(',')
+        .map(|pair| {
+            let mut parts = pair.split_whitespace();
+            let x: f64 = parts.next().unwrap().parse().unwrap();
+            let y: f64 = parts.next().unwrap().parse().unwrap();
+            (x, y)
+        })
+        .collect::<Vec<_>>();
+    let min_x = coords.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let max_x = coords.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = coords.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let max_y = coords.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        min_x >= 36.0 && max_x <= 37.05 && min_y >= 9.0 && max_y <= 10.05,
+        "boundingPolygon must bracket cropped radar window within science LUT bounds, not extended LUT endpoints [35..38]x[8..11]: {wkt}"
+    );
+}
+
+#[test]
 fn writer_v2_hh_hv_distinct_shapes_and_chunks_write_independently() {
     const HV: &str = "/science/LSAR/RSLC/swaths/frequencyA/HV";
     let (case, intent, bootstrap, source_path) = concrete_fixture_with_source_mutation(

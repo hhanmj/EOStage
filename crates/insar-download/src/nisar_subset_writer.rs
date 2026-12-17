@@ -1819,29 +1819,7 @@ impl NisarSubsetMetadataSnapshotV1 {
         } else {
             format!("{geolocation_path}/slantRange")
         };
-        let binding = self
-            .dataset_bindings
-            .iter()
-            .find(|binding| binding.path == path)
-            .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-        if binding.shape != [expected as u64]
-            || binding.datatype != TypeDescriptor::Float(hdf5::types::FloatSize::U8)
-        {
-            return Err(NisarSubsetWriteError::MetadataInvalid);
-        }
-        let bytes = binding
-            .value
-            .as_deref()
-            .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-        if bytes.len() != expected.saturating_mul(std::mem::size_of::<f64>()) {
-            return Err(NisarSubsetWriteError::MetadataInvalid);
-        }
-        Ok(bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|chunk| f64::from_ne_bytes(*chunk))
-            .collect())
+        read_f64_vector_binding(&self.dataset_bindings, &path, expected)
     }
 }
 
@@ -5895,6 +5873,33 @@ fn single_window_rslc_soft_link_paths(
     ))
 }
 
+fn write_fixed_ascii_scalar_like(
+    group: &Group,
+    name: &str,
+    binding: &SourceMetadataDatasetBindingV1,
+    value: &str,
+) -> Result<Dataset, NisarSubsetWriteError> {
+    let TypeDescriptor::FixedAscii(capacity) = &binding.datatype else {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    };
+    if !value.is_ascii() || !binding.shape.is_empty() {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    let width = (*capacity).max(value.len()).max(1);
+    let mut derived = binding.clone();
+    if width != *capacity {
+        let datatype = hdf5::Datatype::from_descriptor(&TypeDescriptor::FixedAscii(width))
+            .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
+        derived.datatype = TypeDescriptor::FixedAscii(width);
+        derived.datatype_encoded = encode_datatype(&datatype)?;
+        derived.datatype_sha256 =
+            hdf5_datatype_sha256(&datatype).map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
+    }
+    let mut bytes = vec![0_u8; width];
+    bytes[..value.len()].copy_from_slice(value.as_bytes());
+    create_raw_dataset_like(group, name, &derived, &bytes)
+}
+
 #[cfg(feature = "nisar-subset-production")]
 fn write_v2_identification_ascii(
     group: &Group,
@@ -5902,23 +5907,11 @@ fn write_v2_identification_ascii(
     binding: &SourceMetadataDatasetBindingV1,
     value: &str,
 ) -> Result<Dataset, NisarSubsetWriteError> {
-    if !value.is_ascii() || binding.shape != Vec::<u64>::new() {
+    if !value.is_ascii() || !binding.shape.is_empty() {
         return Err(NisarSubsetWriteError::MetadataInvalid);
     }
     match &binding.datatype {
-        TypeDescriptor::FixedAscii(capacity) => {
-            let width = (*capacity).max(value.len()).max(1);
-            let datatype = hdf5::Datatype::from_descriptor(&TypeDescriptor::FixedAscii(width))
-                .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
-            let mut derived = binding.clone();
-            derived.datatype = TypeDescriptor::FixedAscii(width);
-            derived.datatype_encoded = encode_datatype(&datatype)?;
-            derived.datatype_sha256 = hdf5_datatype_sha256(&datatype)
-                .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
-            let mut bytes = vec![0_u8; width];
-            bytes[..value.len()].copy_from_slice(value.as_bytes());
-            create_raw_dataset_like(group, name, &derived, &bytes)
-        }
+        TypeDescriptor::FixedAscii(_) => write_fixed_ascii_scalar_like(group, name, binding, value),
         TypeDescriptor::VarLenAscii => {
             let encoded = VarLenAscii::from_ascii(value)
                 .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
@@ -5949,84 +5942,35 @@ fn write_v2_identification_ascii(
 #[cfg(feature = "nisar-subset-production")]
 fn derive_v2_bounding_polygon(
     evidence: &NisarSubsetMetadataEvidenceV1,
+    dataset_bindings: &[SourceMetadataDatasetBindingV1],
     materials: &[CapturedDerivedWindowMaterialV2],
 ) -> Result<String, NisarSubsetWriteError> {
-    if materials.is_empty() {
-        return Err(NisarSubsetWriteError::MetadataInvalid);
-    }
-    let [height_count, grid_lines, grid_samples] = evidence.geolocation_shape;
-    if height_count == 0 || grid_lines == 0 || grid_samples == 0 {
-        return Err(NisarSubsetWriteError::MetadataInvalid);
-    }
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    let mut spans = Vec::with_capacity(materials.len());
     for material in materials {
-        let source_lines = usize::try_from(material.source_shape[0])
-            .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
-        let source_samples = usize::try_from(material.source_shape[1])
-            .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
-        let mut l0 = scale_index(material.line_start, source_lines, grid_lines);
-        let mut l1 = scale_index(
-            material.line_end_exclusive.saturating_sub(1),
-            source_lines,
-            grid_lines,
-        );
-        if l0 == l1 && grid_lines >= 2 {
-            if l1 + 1 < grid_lines {
-                l1 += 1;
-            } else {
-                l0 = l0.saturating_sub(1);
-            }
-        }
-        let mut c0 = scale_index(material.sample_start, source_samples, grid_samples);
-        let mut c1 = scale_index(
-            material.sample_end_exclusive.saturating_sub(1),
-            source_samples,
-            grid_samples,
-        );
-        if c0 == c1 && grid_samples >= 2 {
-            if c1 + 1 < grid_samples {
-                c1 += 1;
-            } else {
-                c0 = c0.saturating_sub(1);
-            }
-        }
-        for height in 0..height_count {
-            for line in [l0, l1] {
-                for sample in [c0, c1] {
-                    let index = height
-                        .checked_mul(grid_lines)
-                        .and_then(|value| value.checked_add(line))
-                        .and_then(|value| value.checked_mul(grid_samples))
-                        .and_then(|value| value.checked_add(sample))
-                        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-                    let x = *evidence
-                        .geolocation_x
-                        .get(index)
-                        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-                    let y = *evidence
-                        .geolocation_y
-                        .get(index)
-                        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-                    if !x.is_finite() || !y.is_finite() {
-                        return Err(NisarSubsetWriteError::MetadataInvalid);
-                    }
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
+        let line_first = *material
+            .line_axis
+            .first()
+            .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+        let line_last = *material
+            .line_axis
+            .last()
+            .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+        let sample_first = *material
+            .sample_axis
+            .first()
+            .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+        let sample_last = *material
+            .sample_axis
+            .last()
+            .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+        spans.push(GeoWindowAxesSpan {
+            line_first,
+            line_last,
+            sample_first,
+            sample_last,
+        });
     }
-    if min_x >= max_x || min_y >= max_y {
-        return Err(NisarSubsetWriteError::MetadataInvalid);
-    }
-    Ok(format!(
-        "POLYGON (({min_x:.12} {min_y:.12}, {max_x:.12} {min_y:.12}, {max_x:.12} {max_y:.12}, {min_x:.12} {max_y:.12}, {min_x:.12} {min_y:.12}))"
-    ))
+    derive_bounding_polygon_from_axes(evidence, dataset_bindings, &spans)
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -6085,7 +6029,8 @@ fn write_v2_derived_identification_fields(
         .derived_bindings
         .get(&format!("{identification_path}/boundingPolygon"))
     {
-        let wkt = derive_v2_bounding_polygon(&metadata.evidence, materials)?;
+        let wkt =
+            derive_v2_bounding_polygon(&metadata.evidence, &metadata.dataset_bindings, materials)?;
         let dataset =
             write_v2_identification_ascii(identification, "boundingPolygon", binding, &wkt)?;
         copy_attributes(&dataset, &binding.attributes)?;
@@ -6686,8 +6631,9 @@ fn validate_v2_candidate(
         .derived_bindings
         .get(&format!("{identification_path}/boundingPolygon"))
     {
-        let expected_poly = derive_v2_bounding_polygon(&metadata.evidence, materials)
-            .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+        let expected_poly =
+            derive_v2_bounding_polygon(&metadata.evidence, &metadata.dataset_bindings, materials)
+                .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
         let ds = identification
             .dataset("boundingPolygon")
             .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
@@ -9814,70 +9760,300 @@ fn write_derived_identification(
         }
         _ => return Err(NisarSubsetWriteError::MetadataInvalid),
     };
-    let TypeDescriptor::FixedAscii(capacity) = &binding.datatype else {
-        return Err(NisarSubsetWriteError::MetadataInvalid);
-    };
-    if value.len() > *capacity || !value.is_ascii() || binding.shape != Vec::<u64>::new() {
-        return Err(NisarSubsetWriteError::MetadataInvalid);
-    }
-    let mut bytes = vec![0_u8; *capacity];
-    bytes[..value.len()].copy_from_slice(value.as_bytes());
-    create_raw_dataset_like(parent, name, binding, &bytes)
+    write_fixed_ascii_scalar_like(parent, name, binding, &value)
 }
 
-fn derive_bounding_polygon(
-    metadata: &NisarSubsetMetadataSnapshotV1,
-    materials: &[DerivedWindowMaterial],
+#[derive(Clone, Copy)]
+struct GeoWindowAxesSpan {
+    line_first: f64,
+    line_last: f64,
+    sample_first: f64,
+    sample_last: f64,
+}
+
+fn read_f64_vector_binding(
+    dataset_bindings: &[SourceMetadataDatasetBindingV1],
+    path: &str,
+    expected_len: usize,
+) -> Result<Vec<f64>, NisarSubsetWriteError> {
+    let binding = dataset_bindings
+        .iter()
+        .find(|binding| binding.path == path)
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    if binding.shape != [expected_len as u64]
+        || binding.datatype != TypeDescriptor::Float(hdf5::types::FloatSize::U8)
+    {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    let bytes = binding
+        .value
+        .as_deref()
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    if bytes.len() != expected_len.saturating_mul(std::mem::size_of::<f64>()) {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| f64::from_ne_bytes(*chunk))
+        .collect())
+}
+
+fn validate_monotonic_axis(axis: &[f64]) -> Result<bool, NisarSubsetWriteError> {
+    if axis.is_empty() || axis.iter().any(|value| !value.is_finite()) {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    if axis.len() == 1 {
+        return Ok(true);
+    }
+    let ascending = axis[1] > axis[0];
+    let monotonic = if ascending {
+        axis.windows(2).all(|pair| pair[0] < pair[1])
+    } else {
+        axis.windows(2).all(|pair| pair[0] > pair[1])
+    };
+    if !monotonic {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    Ok(ascending)
+}
+
+fn locate_axis_interpolation(axis: &[f64], ascending: bool, coord: f64) -> (usize, usize, f64) {
+    let last = axis.len() - 1;
+    if last == 0 {
+        return (0, 0, 0.0);
+    }
+    if ascending {
+        if coord <= axis[0] {
+            return (0, 0, 0.0);
+        }
+        if coord >= axis[last] {
+            return (last, last, 0.0);
+        }
+        let upper = axis.partition_point(|value| *value <= coord).clamp(1, last);
+        let lower = upper - 1;
+        let denom = axis[upper] - axis[lower];
+        let frac = if denom > 0.0 {
+            ((coord - axis[lower]) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (lower, upper, frac)
+    } else {
+        if coord >= axis[0] {
+            return (0, 0, 0.0);
+        }
+        if coord <= axis[last] {
+            return (last, last, 0.0);
+        }
+        let upper = axis.partition_point(|value| *value >= coord).clamp(1, last);
+        let lower = upper - 1;
+        let denom = axis[lower] - axis[upper];
+        let frac = if denom > 0.0 {
+            ((axis[lower] - coord) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (lower, upper, frac)
+    }
+}
+
+fn axis_bracket_indices(axis: &[f64], ascending: bool, min_c: f64, max_c: f64) -> (usize, usize) {
+    let last = axis.len() - 1;
+    if last == 0 {
+        return (0, 0);
+    }
+    let (mut lo, mut hi) = if ascending {
+        let i0 = axis
+            .partition_point(|value| *value <= min_c)
+            .saturating_sub(1);
+        let i1 = axis.partition_point(|value| *value < max_c).min(last);
+        (i0.min(i1), i0.max(i1))
+    } else {
+        let i0 = axis
+            .partition_point(|value| *value >= max_c)
+            .saturating_sub(1);
+        let i1 = axis.partition_point(|value| *value > min_c).min(last);
+        (i0.min(i1), i0.max(i1))
+    };
+    if lo == hi {
+        if hi < last {
+            hi += 1;
+        } else {
+            lo = lo.saturating_sub(1);
+        }
+    }
+    (lo, hi)
+}
+
+fn science_root_from_bindings(bindings: &[SourceMetadataDatasetBindingV1]) -> NisarScienceRoot {
+    bindings
+        .iter()
+        .find_map(|binding| NisarScienceRoot::from_dataset_path(&binding.path))
+        .unwrap_or(NisarScienceRoot::Lsar)
+}
+
+fn derive_bounding_polygon_from_axes(
+    evidence: &NisarSubsetMetadataEvidenceV1,
+    dataset_bindings: &[SourceMetadataDatasetBindingV1],
+    spans: &[GeoWindowAxesSpan],
 ) -> Result<String, NisarSubsetWriteError> {
-    let material = unique_standard_window(materials)?;
-    let [height_count, grid_lines, grid_samples] = metadata.evidence.geolocation_shape;
-    let source_lines = usize::try_from(material.window.source_shape[0])
-        .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
-    let source_samples = usize::try_from(material.window.source_shape[1])
-        .map_err(|_| NisarSubsetWriteError::MetadataInvalid)?;
-    let line_indices = [
-        material.window.line_start,
-        material.window.line_end_exclusive - 1,
-    ]
-    .map(|value| scale_index(value, source_lines, grid_lines));
-    let sample_indices = [
-        material.window.sample_start,
-        material.window.sample_end_exclusive - 1,
-    ]
-    .map(|value| scale_index(value, source_samples, grid_samples));
+    if spans.is_empty() {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    let [height_count, grid_lines, grid_samples] = evidence.geolocation_shape;
+    if height_count == 0 || grid_lines == 0 || grid_samples == 0 {
+        return Err(NisarSubsetWriteError::MetadataInvalid);
+    }
+    let geo_path = science_root_from_bindings(dataset_bindings).geolocation_path();
+    let geo_time = read_f64_vector_binding(
+        dataset_bindings,
+        &format!("{geo_path}/zeroDopplerTime"),
+        grid_lines,
+    )?;
+    let geo_range = read_f64_vector_binding(
+        dataset_bindings,
+        &format!("{geo_path}/slantRange"),
+        grid_samples,
+    )?;
+    let time_asc = validate_monotonic_axis(&geo_time)?;
+    let range_asc = validate_monotonic_axis(&geo_range)?;
+
+    let xy_at =
+        |height: usize, line: usize, sample: usize| -> Result<(f64, f64), NisarSubsetWriteError> {
+            let index = height
+                .checked_mul(grid_lines)
+                .and_then(|value| value.checked_add(line))
+                .and_then(|value| value.checked_mul(grid_samples))
+                .and_then(|value| value.checked_add(sample))
+                .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+            let x = *evidence
+                .geolocation_x
+                .get(index)
+                .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+            let y = *evidence
+                .geolocation_y
+                .get(index)
+                .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(NisarSubsetWriteError::MetadataInvalid);
+            }
+            Ok((x, y))
+        };
+
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for height in 0..height_count {
-        for line in line_indices {
-            for sample in sample_indices {
-                let index = height
-                    .checked_mul(grid_lines)
-                    .and_then(|value| value.checked_add(line))
-                    .and_then(|value| value.checked_mul(grid_samples))
-                    .and_then(|value| value.checked_add(sample))
-                    .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-                let x = *metadata
-                    .evidence
-                    .geolocation_x
-                    .get(index)
-                    .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-                let y = *metadata
-                    .evidence
-                    .geolocation_y
-                    .get(index)
-                    .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
-                if !x.is_finite() || !y.is_finite() {
-                    return Err(NisarSubsetWriteError::MetadataInvalid);
+
+    let mut update_bounds = |x: f64, y: f64| {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    };
+
+    for span in spans {
+        if !span.line_first.is_finite()
+            || !span.line_last.is_finite()
+            || !span.sample_first.is_finite()
+            || !span.sample_last.is_finite()
+        {
+            return Err(NisarSubsetWriteError::MetadataInvalid);
+        }
+        let t_min = span.line_first.min(span.line_last);
+        let t_max = span.line_first.max(span.line_last);
+        let r_min = span.sample_first.min(span.sample_last);
+        let r_max = span.sample_first.max(span.sample_last);
+
+        let t_locs = [
+            locate_axis_interpolation(&geo_time, time_asc, t_min),
+            locate_axis_interpolation(&geo_time, time_asc, t_max),
+        ];
+        let r_locs = [
+            locate_axis_interpolation(&geo_range, range_asc, r_min),
+            locate_axis_interpolation(&geo_range, range_asc, r_max),
+        ];
+        let interior_lines = (0..grid_lines)
+            .filter(|&i| geo_time[i] > t_min && geo_time[i] < t_max)
+            .collect::<Vec<_>>();
+        let interior_samples = (0..grid_samples)
+            .filter(|&j| geo_range[j] > r_min && geo_range[j] < r_max)
+            .collect::<Vec<_>>();
+
+        for height in 0..height_count {
+            let interp_xy = |(l0, l1, ft): (usize, usize, f64),
+                             (c0, c1, fr): (usize, usize, f64)|
+             -> Result<(f64, f64), NisarSubsetWriteError> {
+                let (x00, y00) = xy_at(height, l0, c0)?;
+                let (x01, y01) = xy_at(height, l0, c1)?;
+                let (x10, y10) = xy_at(height, l1, c0)?;
+                let (x11, y11) = xy_at(height, l1, c1)?;
+                let w00 = (1.0 - ft) * (1.0 - fr);
+                let w01 = (1.0 - ft) * fr;
+                let w10 = ft * (1.0 - fr);
+                let w11 = ft * fr;
+                Ok((
+                    w00 * x00 + w01 * x01 + w10 * x10 + w11 * x11,
+                    w00 * y00 + w01 * y01 + w10 * y10 + w11 * y11,
+                ))
+            };
+            for &t_loc in &t_locs {
+                for &r_loc in &r_locs {
+                    let (x, y) = interp_xy(t_loc, r_loc)?;
+                    update_bounds(x, y);
                 }
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
+                for &sample in &interior_samples {
+                    let (x, y) = interp_xy(t_loc, (sample, sample, 0.0))?;
+                    update_bounds(x, y);
+                }
+            }
+            for &line in &interior_lines {
+                for &r_loc in &r_locs {
+                    let (x, y) = interp_xy((line, line, 0.0), r_loc)?;
+                    update_bounds(x, y);
+                }
+                for &sample in &interior_samples {
+                    let (x, y) = xy_at(height, line, sample)?;
+                    update_bounds(x, y);
+                }
             }
         }
     }
+
+    if (min_x >= max_x || min_y >= max_y) && grid_lines >= 2 && grid_samples >= 2 {
+        min_x = f64::INFINITY;
+        max_x = f64::NEG_INFINITY;
+        min_y = f64::INFINITY;
+        max_y = f64::NEG_INFINITY;
+        for span in spans {
+            let (l0, l1) = axis_bracket_indices(
+                &geo_time,
+                time_asc,
+                span.line_first.min(span.line_last),
+                span.line_first.max(span.line_last),
+            );
+            let (c0, c1) = axis_bracket_indices(
+                &geo_range,
+                range_asc,
+                span.sample_first.min(span.sample_last),
+                span.sample_first.max(span.sample_last),
+            );
+            for height in 0..height_count {
+                for line in l0..=l1 {
+                    for sample in c0..=c1 {
+                        let (x, y) = xy_at(height, line, sample)?;
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+        }
+    }
+
     if min_x >= max_x || min_y >= max_y {
         return Err(NisarSubsetWriteError::MetadataInvalid);
     }
@@ -9886,14 +10062,37 @@ fn derive_bounding_polygon(
     ))
 }
 
-fn scale_index(value: u64, source_length: usize, grid_length: usize) -> usize {
-    if source_length <= 1 || grid_length <= 1 {
-        return 0;
-    }
-    let value = usize::try_from(value)
-        .unwrap_or(source_length - 1)
-        .min(source_length - 1);
-    value.saturating_mul(grid_length - 1) / (source_length - 1)
+fn derive_bounding_polygon(
+    metadata: &NisarSubsetMetadataSnapshotV1,
+    materials: &[DerivedWindowMaterial],
+) -> Result<String, NisarSubsetWriteError> {
+    let material = unique_standard_window(materials)?;
+    let line_first = *material
+        .line_coordinates
+        .first()
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    let line_last = *material
+        .line_coordinates
+        .last()
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    let sample_first = *material
+        .sample_coordinates
+        .first()
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    let sample_last = *material
+        .sample_coordinates
+        .last()
+        .ok_or(NisarSubsetWriteError::MetadataInvalid)?;
+    derive_bounding_polygon_from_axes(
+        &metadata.evidence,
+        &metadata.dataset_bindings,
+        &[GeoWindowAxesSpan {
+            line_first,
+            line_last,
+            sample_first,
+            sample_last,
+        }],
+    )
 }
 
 fn derive_zero_doppler_time(
@@ -10590,12 +10789,25 @@ fn validate_source_inventory(
         let datatype = dataset
             .dtype()
             .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
-        let decoded_id = decode_datatype_hid(&binding.datatype_encoded)
-            .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
-        let equal =
-            hdf5::sync::sync(|| unsafe { hdf5_sys::h5t::H5Tequal(decoded_id, datatype.id()) });
-        hdf5::sync::sync(|| unsafe { H5Tclose(decoded_id) });
-        if equal != 1
+        let datatype_ok = if binding.action == SourceDatasetActionV1::DerivedIdentification
+            && !binding.path.ends_with("/isFullFrame")
+        {
+            match (&binding.datatype, datatype.to_descriptor().ok()) {
+                (
+                    TypeDescriptor::FixedAscii(source_capacity),
+                    Some(TypeDescriptor::FixedAscii(actual_capacity)),
+                ) => actual_capacity >= *source_capacity,
+                _ => false,
+            }
+        } else {
+            let decoded_id = decode_datatype_hid(&binding.datatype_encoded)
+                .map_err(|_| NisarSubsetWriteError::ValidationFailed)?;
+            let equal =
+                hdf5::sync::sync(|| unsafe { hdf5_sys::h5t::H5Tequal(decoded_id, datatype.id()) });
+            hdf5::sync::sync(|| unsafe { H5Tclose(decoded_id) });
+            equal == 1
+        };
+        if !datatype_ok
             || source_filter_bindings(&dataset)
                 .map_err(|_| NisarSubsetWriteError::ValidationFailed)?
                 != binding.filters
@@ -10956,11 +11168,7 @@ fn read_ascii_with_capacity(
 }
 
 fn science_root_from_snapshot(metadata: &NisarSubsetMetadataSnapshotV1) -> NisarScienceRoot {
-    metadata
-        .dataset_bindings
-        .iter()
-        .find_map(|binding| NisarScienceRoot::from_dataset_path(&binding.path))
-        .unwrap_or(NisarScienceRoot::Lsar)
+    science_root_from_bindings(&metadata.dataset_bindings)
 }
 
 fn validate_metadata(
