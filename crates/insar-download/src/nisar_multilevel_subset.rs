@@ -2307,6 +2307,25 @@ fn collect_ancestor_dir_prefixes(rel_path: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+fn nearest_discovered_container<'a>(
+    full_group_rel: &str,
+    all_container_paths: &'a HashSet<String>,
+) -> Option<&'a str> {
+    let mut cur = full_group_rel;
+    loop {
+        if let Some(found) = all_container_paths.get(cur) {
+            return Some(found.as_str());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+}
+
 fn retain_science_containers_and_ancestors(containers: &mut Vec<GridContainerWindow>) {
     let all_container_paths: HashSet<String> =
         containers.iter().map(|c| c.rel_path.clone()).collect();
@@ -2351,7 +2370,9 @@ fn retain_science_containers_and_ancestors(containers: &mut Vec<GridContainerWin
             } else {
                 format!("{}/{}", c.rel_path, anc_dir)
             };
-            if !anc_dir.is_empty() && all_container_paths.contains(&full_anc_rel) {
+            if nearest_discovered_container(&full_anc_rel, &all_container_paths)
+                != Some(c.rel_path.as_str())
+            {
                 continue;
             }
             for mask_name in ["mask", "validDataMask"] {
@@ -10978,6 +10999,213 @@ mod tests {
             )
             .unwrap(),
             vec!["HH".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nearest_discovered_container_owns_recovered_subgroup_mask_in_three_grid_goff() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("three_grid_nearest_mask");
+        let src_path = root.join("src_three_grid_goff.h5");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let ny_l1 = 64usize;
+        let nx_l1 = 64usize;
+
+        let xc_root: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc_root: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        // Shifted pixelOffsets grid (same 32x32 shape as frequencyA, different column/row origin)
+        let xc_po: Vec<f64> = (0..nx).map(|i| base_e + 240.0 + i as f64 * 80.0).collect();
+        let yc_po: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_400.0 - j as f64 * 80.0)
+            .collect();
+        let xc_l1: Vec<f64> = (0..nx_l1)
+            .map(|i| base_e + 240.0 + i as f64 * 40.0)
+            .collect();
+        let yc_l1: Vec<f64> = (0..ny_l1)
+            .map(|j| base_n + 2_400.0 - j as f64 * 40.0)
+            .collect();
+
+        let po_hh_mask =
+            ndarray::Array2::<u32>::from_shape_fn((ny, nx), |(r, c)| (r as u32) * 1000 + c as u32);
+        let l1_mask = ndarray::Array2::<u32>::from_shape_fn((ny_l1, nx_l1), |(r, c)| {
+            90_000 + (r as u32) * 100 + c as u32
+        });
+
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+
+            // Grid 1: root frequencyA container
+            let fa = lsar.create_group("GOFF/grids/frequencyA").unwrap();
+            fa.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_root)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_root)
+                .unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            write_fixed_ascii_list(&fa, "listOfLayers", &["layer1".to_owned()]).unwrap();
+
+            // Grid 2: shifted pixelOffsets container owning pixelOffsets/HH/mask (HH itself has no axes)
+            let po = fa.create_group("pixelOffsets").unwrap();
+            po.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            po.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_po)
+                .unwrap();
+            po.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_po)
+                .unwrap();
+            let hh = po.create_group("HH").unwrap();
+            hh.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap()
+                .write(&po_hh_mask)
+                .unwrap();
+
+            // Grid 3: finer layer1 grid inside pixelOffsets/HH/layer1
+            let l1 = hh.create_group("layer1").unwrap();
+            l1.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            l1.new_dataset::<f64>()
+                .shape([nx_l1])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_l1)
+                .unwrap();
+            l1.new_dataset::<f64>()
+                .shape([ny_l1])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_l1)
+                .unwrap();
+            l1.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny_l1, nx_l1))
+                .create("mask")
+                .unwrap()
+                .write(&l1_mask)
+                .unwrap();
+            l1.new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny_l1, nx_l1))
+                .create("alongTrackOffset")
+                .unwrap()
+                .write(&ndarray::Array2::<f32>::from_elem((ny_l1, nx_l1), 3.0))
+                .unwrap();
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_3GRID_NEAREST_MASK".to_owned(),
+            product_level: "GOFF".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: Some(vec!["alongTrackOffset".to_owned()]),
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("three-grid goff subset must succeed");
+        let _ = srv.join();
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let out_root_xc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/xCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_po_xc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/xCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_po_yc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/yCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_hh_mask = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/mask")
+            .unwrap()
+            .read_2d::<u32>()
+            .unwrap();
+
+        let root_c0 = xc_root.iter().position(|&v| v == out_root_xc[0]).unwrap();
+        let po_c0 = xc_po.iter().position(|&v| v == out_po_xc[0]).unwrap();
+        let po_r0 = yc_po.iter().position(|&v| v == out_po_yc[0]).unwrap();
+        assert_ne!(
+            root_c0, po_c0,
+            "shifted pixelOffsets must slice at different column index than frequencyA"
+        );
+        assert_eq!(
+            out_hh_mask,
+            po_hh_mask.slice(ndarray::s![
+                po_r0..po_r0 + out_po_yc.len(),
+                po_c0..po_c0 + out_po_xc.len()
+            ])
+        );
+
+        let out_l1_xc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer1/xCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_l1_yc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer1/yCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_l1_mask = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer1/mask")
+            .unwrap()
+            .read_2d::<u32>()
+            .unwrap();
+        let l1_c0 = xc_l1.iter().position(|&v| v == out_l1_xc[0]).unwrap();
+        let l1_r0 = yc_l1.iter().position(|&v| v == out_l1_yc[0]).unwrap();
+        assert_eq!(
+            out_l1_mask,
+            l1_mask.slice(ndarray::s![
+                l1_r0..l1_r0 + out_l1_yc.len(),
+                l1_c0..l1_c0 + out_l1_xc.len()
+            ])
         );
 
         let _ = fs::remove_dir_all(&root);
