@@ -25,6 +25,7 @@ import L from "leaflet";
 import { WorkbenchMap, resolveEffectiveFocusRequest, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
 import type { GlobeRuntime } from "./WorkbenchGlobeMap";
 import { GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
+import { GLOBE_MAP_BEARING_SNAP_DEG, GLOBE_ZOOM_CONFIG } from "../lib/spatial/globeCamera";
 import { MAP_RESIZE_SETTLE_EVENT } from "../lib/deferredMapResize";
 import type { SceneRow } from "../lib/bridge";
 import { sceneProductKey } from "../lib/sarProduct";
@@ -68,7 +69,7 @@ function fakeRuntime(styleLoaded = true) {
       return true;
     },
   };
-  const state = { removed: 0, resizes: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, paints: new Map<string, any>(), layerOrder: [] as string[], moves: [] as any[], terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any, container: null as HTMLElement | null, unprojectOverride: null as ((point: [number, number]) => { lng: number; lat: number } | null) | null };
+  const state = { removed: 0, resizes: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, wheelZoomRates: [] as number[], trackpadZoomRates: [] as number[], touchZoomRates: [] as Array<number | undefined>, paints: new Map<string, any>(), layerOrder: [] as string[], moves: [] as any[], terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any, container: null as HTMLElement | null, unprojectOverride: null as ((point: [number, number]) => { lng: number; lat: number } | null) | null };
   class FakeMap {
     _camera: any = null;
     constructor(options: any) {
@@ -127,13 +128,22 @@ function fakeRuntime(styleLoaded = true) {
       sources.delete(id);
     }
     isStyleLoaded() { return styleLoaded; }
-    fitBounds(bounds: unknown, options: unknown) {
+    fitBounds(bounds: unknown, options: any) {
       state.fits.push({ bounds, options });
-      const [[south, west], [north, east]] = bounds as [[number, number], [number, number]];
+      const [[west, south], [east, north]] = bounds as [[number, number], [number, number]];
       state.center = { lng: (west + east) / 2, lat: (south + north) / 2 };
       state.zoom = 5;
+      // Match real MapLibre Camera.cameraForBounds: bearing defaults to 0 when omitted.
+      state.bearing = options?.bearing ?? 0;
       handlers.get("move")?.();
     }
+    scrollZoom = {
+      setWheelZoomRate: (rate: number) => { state.wheelZoomRates.push(rate); },
+      setZoomRate: (rate: number) => { state.trackpadZoomRates.push(rate); },
+    };
+    touchZoomRotate = {
+      setZoomRate: (rate?: number) => { state.touchZoomRates.push(rate); },
+    };
     dragPan = {
       isEnabled: () => state.dragPan,
       enable: (options?: unknown) => { state.dragPan = true; state.dragPanEnableOptions.push(options); },
@@ -151,8 +161,10 @@ function fakeRuntime(styleLoaded = true) {
     getBearing() { return state.bearing; }
     easeTo(options: any) {
       state.eases.push(options);
+      state.zoom = options.zoom ?? state.zoom;
       state.pitch = options.pitch ?? state.pitch;
       state.bearing = options.bearing ?? state.bearing;
+      if (options.zoom !== undefined) handlers.get("zoom")?.();
       handlers.get("move")?.();
       handlers.get("rotate")?.();
       handlers.get("pitch")?.();
@@ -414,7 +426,8 @@ test("3D keeps toolbar zoom working and unified bottom-right attribution without
   assert.equal(zoomOut.disabled, false);
   const initialZoom = globe.state.zoom;
   fireEvent.click(zoomIn);
-  assert.equal(globe.state.zoom, initialZoom + 1);
+  assert.equal(globe.state.zoom, initialZoom + GLOBE_ZOOM_CONFIG.buttonStep);
+  assert.equal(globe.state.eases.at(-1)?.duration, GLOBE_ZOOM_CONFIG.buttonDurationMs);
   fireEvent.click(zoomOut);
   assert.equal(globe.state.zoom, initialZoom);
   assert.equal(globe.state.options[0].attributionControl, false);
@@ -1293,4 +1306,194 @@ test("3D footprint opacity slider restores and hides fill, outline and halos at 
   await walk(0.2);
   await walk(1);
   await walk(0);
+});
+
+test("3D globe disables bearingSnap north-reset and applies independent slower zoom config", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} chrome="panel" declutter />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+
+  assert.equal(globe.state.options[0].bearingSnap, GLOBE_MAP_BEARING_SNAP_DEG);
+  assert.equal(globe.state.options[0].bearingSnap, 0);
+  assert.deepEqual(globe.state.wheelZoomRates, [GLOBE_ZOOM_CONFIG.wheelZoomRate]);
+  assert.deepEqual(globe.state.trackpadZoomRates, [GLOBE_ZOOM_CONFIG.trackpadZoomRate]);
+  assert.deepEqual(globe.state.touchZoomRates, [GLOBE_ZOOM_CONFIG.touchZoomRate]);
+  assert.ok(GLOBE_ZOOM_CONFIG.wheelZoomRate < 1 / 450, "3D wheel zoom rate must be slower than MapLibre default");
+  assert.ok(GLOBE_ZOOM_CONFIG.trackpadZoomRate < 1 / 100, "3D trackpad zoom rate must be slower than MapLibre default");
+
+  const zoomIn = view.getByTestId("map-tool-btn-zoom-in");
+  const zoomOut = view.getByTestId("map-tool-btn-zoom-out");
+
+  // Small bearing (< 7deg old MapLibre snap zone) and large bearing must BOTH remain untouched across zoom clicks
+  for (const heading of [5, -6.5, 42]) {
+    act(() => {
+      globe.state.map.jumpTo({ bearing: heading, pitch: 50 });
+    });
+    const zoomBefore = globe.state.zoom;
+    fireEvent.click(zoomIn);
+    assert.equal(globe.state.zoom, zoomBefore + GLOBE_ZOOM_CONFIG.buttonStep);
+    assert.equal(globe.state.bearing, heading, `3D zoom-in must preserve bearing=${heading}°`);
+    assert.equal(globe.state.eases.at(-1)?.bearing, undefined, "3D zoom-in easeTo must not override bearing");
+    fireEvent.click(zoomOut);
+    assert.equal(globe.state.zoom, zoomBefore);
+    assert.equal(globe.state.bearing, heading, `3D zoom-out must preserve bearing=${heading}°`);
+  }
+
+  // Rapid repeated clicks accumulate cleanly instead of truncating in-flight steps
+  const rapidStart = globe.state.zoom;
+  fireEvent.click(zoomIn);
+  act(() => {
+    // Simulate animation partway through before second click
+    globe.state.zoom = rapidStart + 0.15;
+  });
+  fireEvent.click(zoomIn);
+  assert.equal(globe.state.zoom, rapidStart + GLOBE_ZOOM_CONFIG.buttonStep * 2);
+
+  // Canvas wheel resets pending rapid-click target so subsequent click reads live zoom
+  act(() => {
+    globe.state.canvas.dispatchEvent(new window.Event("wheel"));
+    globe.state.zoom = 7;
+  });
+  fireEvent.click(zoomIn);
+  assert.equal(globe.state.zoom, 7 + GLOBE_ZOOM_CONFIG.buttonStep);
+});
+
+test("3D fitBounds preserves user bearing on AOI refit and Zoom-to-Layer", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+
+  act(() => {
+    globe.state.map.jumpTo({ bearing: 33, pitch: 45 });
+  });
+  view.rerender(<Harness globe={globe} currentBbox={{ west: 112, south: 31, east: 114, north: 33 }} />);
+  await waitFor(() => assert.deepEqual(globe.state.fits.at(-1).bounds, [[112, 31], [114, 33]]));
+  assert.equal(globe.state.fits.at(-1).options.bearing, 33);
+  assert.equal(globe.state.bearing, 33, "3D fitBounds must not reset bearing back to North");
+
+  requestZoomToLayer("manual", "workbench:aoi");
+  await waitFor(() => assert.equal(globe.state.fits.at(-1)?.options?.bearing, 33));
+  assert.equal(globe.state.bearing, 33, "3D Zoom-to-Layer must preserve bearing");
+});
+
+test("2D/3D toggle keeps 2D zoom behavior unchanged while syncing 3D zoom across Map Workbench and Agent Map", async () => {
+  const globeMain = fakeRuntime();
+  const viewMain = render(<Harness globe={globeMain} chrome="panel" declutter />);
+
+  // 2D mode: verify Leaflet zoom controls keep standard 2D zoomDelta=1 behavior
+  assert.ok(viewMain.container.querySelector(".leaflet-container"));
+  const parse2dZoom = () => {
+    const text = viewMain.getByTestId("map-coordinate-overlay").textContent ?? "";
+    const match = text.match(/Z(\d+(?:\.\d+)?)/);
+    return match ? Number(match[1]) : Number.NaN;
+  };
+  const zoomIn2d = viewMain.getByTestId("map-tool-btn-zoom-in") as HTMLButtonElement;
+  const zoomOut2d = viewMain.getByTestId("map-tool-btn-zoom-out") as HTMLButtonElement;
+  assert.equal(zoomIn2d.disabled, false);
+  const initial2dZoom = parse2dZoom();
+  assert.ok(Number.isFinite(initial2dZoom), "2D coordinate HUD must display numeric zoom");
+  fireEvent.click(zoomIn2d);
+  await waitFor(() => assert.equal(parse2dZoom(), initial2dZoom + 1));
+  fireEvent.click(zoomOut2d);
+  await waitFor(() => assert.equal(parse2dZoom(), initial2dZoom));
+
+  // Switch to 3D mode on Map Workbench
+  fireEvent.click(viewMain.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globeMain.state.map, "Map Workbench 3D globe must mount"));
+  assert.equal(globeMain.state.options[0].bearingSnap, 0);
+  assert.deepEqual(globeMain.state.wheelZoomRates, [GLOBE_ZOOM_CONFIG.wheelZoomRate]);
+  const initial3dZoom = globeMain.state.zoom;
+  fireEvent.click(viewMain.getByTestId("map-tool-btn-zoom-in"));
+  assert.equal(globeMain.state.zoom, initial3dZoom + GLOBE_ZOOM_CONFIG.buttonStep);
+
+  // Switch back to 2D mode: Leaflet container restores cleanly with unchanged 2D step
+  fireEvent.click(viewMain.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(viewMain.container.querySelector(".leaflet-container")));
+  assert.equal(viewMain.queryByTestId("workbench-globe-map"), null);
+  const restored2dZoom = parse2dZoom();
+  fireEvent.click(viewMain.getByTestId("map-tool-btn-zoom-in"));
+  await waitFor(() => assert.equal(parse2dZoom(), restored2dZoom + 1));
+  viewMain.unmount();
+
+  // Agent Map configuration (verticalTopRightControls, fitScope="aoi-and-results", isolated workspace)
+  const globeAgent = fakeRuntime();
+  const agentScenes: SceneRow[] = [{
+    ...scenes[0]!,
+    scene_id: "agent-scene-only",
+  }];
+  const viewAgent = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        declutter
+        chrome="panel"
+        verticalTopRightControls
+        fitScope="aoi-and-results"
+        mapWorkspaceId="agent"
+        bbox={{ west: 120, south: 24, east: 121, north: 25 }}
+        aoiBbox={{ west: 120, south: 24, east: 121, north: 25 }}
+        aoiName="Agent AOI"
+        scenes={agentScenes}
+        layerKey="osm"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globeAgent.runtime}
+        globeImageLoader={fakeImageLoader}
+        globeToggleEnabled
+      />
+    </div>,
+  );
+  const agentScope = within(viewAgent.container);
+  fireEvent.click(agentScope.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globeAgent.state.map, "Agent Map 3D globe must mount"));
+  assert.equal(globeAgent.state.options[0].bearingSnap, 0);
+  assert.deepEqual(globeAgent.state.wheelZoomRates, [GLOBE_ZOOM_CONFIG.wheelZoomRate]);
+  assert.deepEqual(globeAgent.state.trackpadZoomRates, [GLOBE_ZOOM_CONFIG.trackpadZoomRate]);
+  act(() => {
+    globeAgent.state.map.jumpTo({ bearing: 5.5, pitch: 40 });
+  });
+  const agentZoomBefore = globeAgent.state.zoom;
+  fireEvent.click(agentScope.getByTestId("map-tool-btn-zoom-in"));
+  assert.equal(globeAgent.state.zoom, agentZoomBefore + GLOBE_ZOOM_CONFIG.buttonStep);
+  assert.equal(globeAgent.state.bearing, 5.5, "Agent Map 3D zoom must preserve small non-zero bearing");
+  assert.equal(
+    (globeAgent.sources.get("globe-scenes") as any)?.data?.features?.[0]?.properties?.sceneId,
+    sceneProductKey(agentScenes[0]!),
+    "Agent Map keeps its own isolated scene collection",
+  );
+});
+
+test("3D zoom buttons respect prefers-reduced-motion by setting duration to 0", async () => {
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = ((query: string) => ({
+    matches: query === "(prefers-reduced-motion: reduce)",
+    media: query,
+    onchange: null,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia;
+  try {
+    const globe = fakeRuntime();
+    const view = render(<Harness globe={globe} chrome="panel" declutter />);
+    fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+    const startZoom = globe.state.zoom;
+    fireEvent.click(view.getByTestId("map-tool-btn-zoom-in"));
+    assert.equal(globe.state.zoom, startZoom + GLOBE_ZOOM_CONFIG.buttonStep);
+    assert.equal(globe.state.eases.at(-1)?.duration, 0);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
 });

@@ -9,6 +9,14 @@ import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
 import { sampleMapLibreMetersPerPixel } from "@/lib/mapScale";
+import {
+  computeGlobeButtonTargetZoom,
+  configureGlobeZoomHandlers,
+  easeOutCubic,
+  GLOBE_MAP_BEARING_SNAP_DEG,
+  GLOBE_ZOOM_CONFIG,
+  type PendingButtonZoom,
+} from "@/lib/spatial/globeCamera";
 
 export const GLOBE_DRAG_PAN_OPTIONS = { linearity: 0.35, maxSpeed: 900, deceleration: 3600 };
 
@@ -201,6 +209,7 @@ export function WorkbenchGlobeMap({
   const drawConfigRef = useRef({ drawMode, drawActive, onRectDraw, onPolygonDraw, onDrawActiveChange });
   const drawStateRef = useRef<GlobeDrawState>(emptyDrawState());
   const resetDrawRef = useRef<() => void>(() => {});
+  const pendingButtonZoomRef = useRef<PendingButtonZoom | null>(null);
   layersRef.current = layers;
   selectRef.current = onSceneSelect;
   zoomControlsCallbackRef.current = onZoomControlsChange;
@@ -222,9 +231,10 @@ export function WorkbenchGlobeMap({
           style: buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelMode: resolvedPlaceLabelModeRef.current }),
           center: [(fitBbox.west + fitBbox.east) / 2, (fitBbox.south + fitBbox.north) / 2],
           zoom: zoomForBbox(fitBbox, containerRef.current.clientWidth),
-          minZoom: 0,
-          maxZoom: 18,
+          minZoom: GLOBE_ZOOM_CONFIG.minZoom,
+          maxZoom: GLOBE_ZOOM_CONFIG.maxZoom,
           maxPitch: 75,
+          bearingSnap: GLOBE_MAP_BEARING_SNAP_DEG,
           dragRotate: false,
           pitchWithRotate: true,
           touchPitch: true,
@@ -234,6 +244,7 @@ export function WorkbenchGlobeMap({
           trackResize: false,
           canvasContextAttributes: { antialias: true },
         });
+        configureGlobeZoomHandlers(map);
         mapRef.current = map;
         appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}`;
         setMapApi(map);
@@ -274,12 +285,41 @@ export function WorkbenchGlobeMap({
             pointer,
           });
         };
+        const clearPendingButtonZoom = () => {
+          pendingButtonZoomRef.current = null;
+        };
+        const stepGlobeZoom = (direction: 1 | -1) => {
+          const targetZoom = computeGlobeButtonTargetZoom({
+            currentZoom: map.getZoom(),
+            direction,
+            pendingTarget: pendingButtonZoomRef.current,
+          });
+          const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+          const duration = reducedMotion ? 0 : GLOBE_ZOOM_CONFIG.buttonDurationMs;
+          pendingButtonZoomRef.current = duration > 0
+            ? { zoom: targetZoom, expiresAt: Date.now() + duration + 80 }
+            : null;
+          map.easeTo({
+            zoom: targetZoom,
+            duration,
+            easing: easeOutCubic,
+          });
+        };
         zoomControlsCallbackRef.current?.({
-          zoomIn: () => map.zoomIn(),
-          zoomOut: () => map.zoomOut(),
-          togglePitch: () => map.easeTo({ pitch: map.getPitch() > 5 ? 0 : 55, duration: 380 }),
-          resetNorth: () => map.easeTo({ bearing: 0, pitch: 0, duration: 380 }),
-          centerAt: (lng, lat) => map.easeTo({ center: [lng, lat], duration: 380 }),
+          zoomIn: () => stepGlobeZoom(1),
+          zoomOut: () => stepGlobeZoom(-1),
+          togglePitch: () => {
+            clearPendingButtonZoom();
+            map.easeTo({ pitch: map.getPitch() > 5 ? 0 : 55, duration: 380 });
+          },
+          resetNorth: () => {
+            clearPendingButtonZoom();
+            map.easeTo({ bearing: 0, pitch: 0, duration: 380 });
+          },
+          centerAt: (lng, lat) => {
+            clearPendingButtonZoom();
+            map.easeTo({ center: [lng, lat], duration: 380 });
+          },
         });
         reportStatus();
         map.on("move", () => {
@@ -355,6 +395,7 @@ export function WorkbenchGlobeMap({
           map.jumpTo({ bearing, pitch });
         };
         const onCanvasMouseDown = (event: MouseEvent) => {
+          clearPendingButtonZoom();
           if (drawConfigRef.current.drawActive) return;
           const middle = event.button === 1;
           const modifiedLeft = event.button === 0 && (event.shiftKey || event.altKey);
@@ -378,6 +419,8 @@ export function WorkbenchGlobeMap({
         const canvas = map.getCanvas();
         canvas.addEventListener("mousedown", onCanvasMouseDown, true);
         canvas.addEventListener("auxclick", onAuxClick, true);
+        canvas.addEventListener("wheel", clearPendingButtonZoom, { capture: true, passive: true });
+        canvas.addEventListener("touchstart", clearPendingButtonZoom, { capture: true, passive: true });
         window.addEventListener("mousemove", updateOrbit);
         window.addEventListener("pointermove", updateOrbit);
         window.addEventListener("mouseup", endOrbit);
@@ -386,6 +429,8 @@ export function WorkbenchGlobeMap({
         removeOrbitListeners = () => {
           canvas.removeEventListener("mousedown", onCanvasMouseDown, true);
           canvas.removeEventListener("auxclick", onAuxClick, true);
+          canvas.removeEventListener("wheel", clearPendingButtonZoom, true);
+          canvas.removeEventListener("touchstart", clearPendingButtonZoom, true);
           window.removeEventListener("mousemove", updateOrbit);
           window.removeEventListener("pointermove", updateOrbit);
           window.removeEventListener("mouseup", endOrbit);
@@ -537,19 +582,21 @@ export function WorkbenchGlobeMap({
     if (appliedFocusRequestRef.current === focusBoundsRequest) return;
     appliedFocusRequestRef.current = focusBoundsRequest;
     if (!validBbox(focusBoundsRequest.bbox)) return;
+    pendingButtonZoomRef.current = null;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     mapApi.fitBounds(
       [[focusBoundsRequest.bbox.west, focusBoundsRequest.bbox.south], [focusBoundsRequest.bbox.east, focusBoundsRequest.bbox.north]],
-      { padding: 40, duration: reducedMotion ? 0 : 300 },
+      { padding: 40, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
     );
   }, [mapApi, focusBoundsRequest]);
 
   useEffect(() => {
     if (!mapApi || !validBbox(fitBbox)) return;
+    pendingButtonZoomRef.current = null;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     mapApi.fitBounds(
       [[fitBbox.west, fitBbox.south], [fitBbox.east, fitBbox.north]],
-      { padding: 40, duration: reducedMotion ? 0 : 300 },
+      { padding: 40, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
     );
   }, [mapApi, fitBbox.west, fitBbox.south, fitBbox.east, fitBbox.north]);
 
