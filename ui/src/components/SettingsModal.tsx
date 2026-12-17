@@ -21,6 +21,7 @@ import { NetworkProxySettingsTab } from "@/shell/components/settings/NetworkProx
 import { ModelChannelsSettingsTab } from "@/shell/components/settings/ModelChannelsSettingsTab";
 import { PerformanceUsageSettingsTab } from "@/shell/components/settings/PerformanceUsageSettingsTab";
 import { WorkStepsSettingsTab } from "@/shell/components/settings/WorkStepsSettingsTab";
+import { AgentWebSearchSettingsTab } from "@/shell/components/settings/AgentWebSearchSettingsTab";
 import { UpdateSettingsSection } from "@/shell/components/settings/UpdateSettingsSection";
 import { DiagnosticsSettingsSection } from "@/shell/components/settings/DiagnosticsSettingsSection";
 import {
@@ -127,6 +128,7 @@ export type SettingsCategory =
   | "network"
   | "plugins_skills"
   | "runtime_tools"
+  | "web_search"
   | "usage_stats";
 
 export interface SettingsModalProps {
@@ -303,6 +305,7 @@ export function SettingsModal({
   const isWideCategory =
     activeCategory === "models" ||
     activeCategory === "runtime_tools" ||
+    activeCategory === "web_search" ||
     activeCategory === "usage_stats";
 
   return (
@@ -602,6 +605,8 @@ export function SettingsModal({
               </div>
             </div>
           )}
+
+          {activeCategory === "web_search" && <AgentWebSearchSettingsTab />}
 
           {activeCategory === "usage_stats" && (
             <div className="eo-settings-layout" data-testid="usage-stats-settings-tab">

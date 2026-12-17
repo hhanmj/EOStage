@@ -305,6 +305,10 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.nisarSubsetPreflight");
     case "nisar_create_subset_task":
       return t("agent.tools.nisarCreateSubsetTask");
+    case "web_search":
+      return t("agent.tools.webSearch");
+    case "web_fetch":
+      return t("agent.tools.webFetch");
     case "propose_plan":
       return t("agent.tools.proposePlan");
     case "resolve_aoi":

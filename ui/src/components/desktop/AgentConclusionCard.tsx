@@ -7,9 +7,10 @@
  */
 
 import React, { useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, ExternalLink, ShieldCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { openExternalUrl } from "@/lib/bridge";
 import type { StreamConclusionItem } from "@/shell/api/agentStreamLogic";
 import type { ApplicationTask } from "@/shell/api/types";
 import type { AgentExportCard } from "@/lib/generated/v3-contracts";
@@ -185,6 +186,59 @@ export function AgentConclusionCard({
 
       {/* 结论 Markdown 正文 */}
       <AgentMarkdownRenderer content={conclusionBody} />
+
+      {/* 宿主机 SourceLedger 核验的外部检索来源胶囊（防模型臆造 URL） */}
+      {item.web_sources && item.web_sources.length > 0 && (
+        <div
+          data-testid="agent-verified-web-sources"
+          className="flex flex-col gap-1.5 pt-1"
+        >
+          <div className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" aria-hidden="true" />
+            <span>{t("agent.conclusion.verifiedSources")}</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {[...item.web_sources]
+              .sort((a, b) => Number(Boolean(b.cited)) - Number(Boolean(a.cited)))
+              .map((src) => (
+                <button
+                  key={src.source_id}
+                  type="button"
+                  data-testid={`verified-web-source-${src.source_id}`}
+                  data-cited={src.cited ? "true" : "false"}
+                  title={`${src.title} — ${src.url}`}
+                  onClick={() => {
+                    if (/^https?:\/\//i.test(src.url)) {
+                      void openExternalUrl(src.url);
+                    }
+                  }}
+                  className={cn(
+                    "inline-flex max-w-full items-center gap-1.5 rounded-sp-sm border px-2 py-1 text-xs transition-colors cursor-pointer",
+                    src.cited
+                      ? "border-sp-accent/60 bg-sp-surface text-sp-text hover:border-sp-accent"
+                      : "border-sp-line bg-sp-canvas text-sp-text-secondary hover:text-sp-text hover:border-sp-accent/50"
+                  )}
+                >
+                  <code className="font-mono text-xs font-semibold text-sp-text">
+                    [{src.source_id}]
+                  </code>
+                  <span className="max-w-44 truncate">{src.domain}</span>
+                  {src.title && src.title !== src.domain && (
+                    <span className="max-w-52 truncate text-sp-text-muted">
+                      · {src.title}
+                    </span>
+                  )}
+                  {src.fetched && (
+                    <span className="rounded-sp-sm border border-sp-line px-1 text-xs text-sp-text-muted">
+                      {t("agent.conclusion.fetchedBadge")}
+                    </span>
+                  )}
+                  <ExternalLink className="h-3 w-3 shrink-0 text-sp-text-muted" aria-hidden="true" />
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
 
       {/* 最终回复拥有紧凑文件链接与预览入口；工作步骤只记录文件活动 */}
       <AgentExportedFileResults files={exportedFiles} />

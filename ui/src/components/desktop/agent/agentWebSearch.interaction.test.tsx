@@ -1,0 +1,259 @@
+import "../../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React, { act } from "react";
+import { waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
+import { I18nProvider } from "../../../i18n";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "@/lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
+import {
+  classifyStreamEvents,
+  type StreamConclusionItem,
+  type StreamToolGroupItem,
+} from "@/shell/api/agentStreamLogic";
+import type {
+  AgentWebSearchSettingsSave,
+  AgentWebSearchSettingsView,
+} from "@/shell/api/agentBridgeTypes";
+import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
+import { AgentWebSearchSettingsTab } from "@/shell/components/settings/AgentWebSearchSettingsTab";
+import { AgentConclusionCard } from "../AgentConclusionCard";
+import { AgentToolGroupCard } from "../AgentToolGroupCard";
+
+if (typeof window !== "undefined") {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+}
+
+test.afterEach(() => {
+  cleanup();
+  clearTestDesktopShellBridge();
+});
+
+test("AgentWebSearchSettingsTab manages provider, masked key, searxng, toggle, and connection test", async () => {
+  let state: AgentWebSearchSettingsView = {
+    enabled: true,
+    provider: "auto",
+    searxng_url: "",
+    allow_local_searxng: false,
+    api_keys_ready: {
+      tavily: false,
+      exa: false,
+      serper: false,
+      brave: false,
+    },
+  };
+  const savedPayloads: AgentWebSearchSettingsSave[] = [];
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      webSearchSettingsGet: async () => ({
+        ...state,
+        api_keys_ready: { ...state.api_keys_ready },
+      }),
+      webSearchSettingsSave: async (payload) => {
+        savedPayloads.push(payload);
+        const nextReady = { ...state.api_keys_ready };
+        for (const [k, v] of Object.entries(payload.api_keys ?? {})) {
+          if (k === "tavily" || k === "exa" || k === "serper" || k === "brave") {
+            nextReady[k] = Boolean(v && v.trim().length > 0);
+          }
+        }
+        state = {
+          enabled: payload.enabled,
+          provider: payload.provider,
+          searxng_url: payload.searxng_url,
+          allow_local_searxng: payload.allow_local_searxng,
+          api_keys_ready: nextReady,
+        };
+        return { ...state, api_keys_ready: { ...state.api_keys_ready } };
+      },
+      webSearchTest: async () => ({
+        ok: true,
+        provider: state.provider === "auto" ? "tavily" : state.provider,
+        result_count: 4,
+        latency_ms: 145,
+        message: "Connected",
+      }),
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <AgentWebSearchSettingsTab />
+    </I18nProvider>
+  );
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("web-search-enabled-badge").textContent?.includes("已启用"), true);
+  });
+
+  // Switch to Tavily and store a BYOK key
+  fireEvent.click(view.getByTestId("web-search-provider-tavily"));
+  const keyInput = view.getByTestId("web-search-api-key-input") as HTMLInputElement;
+  fireEvent.change(keyInput, { target: { value: "tvly-fixture-token" } });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("web-search-key-status").textContent?.includes("已安全保存"),
+      true
+    );
+  });
+  assert.equal(savedPayloads.at(-1)?.provider, "tavily");
+  assert.equal(savedPayloads.at(-1)?.api_keys?.tavily, "tvly-fixture-token");
+
+  // Run connectivity test and verify inline feedback
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-test-btn"));
+  });
+  await waitFor(() => {
+    const statusText = view.getByTestId("web-search-status-banner").textContent ?? "";
+    assert.ok(statusText.includes("tavily") && statusText.includes("145"), statusText);
+  });
+
+  // Switch to SearXNG and enable local opt-in, then disable web search toggle
+  fireEvent.click(view.getByTestId("web-search-provider-searxng"));
+  fireEvent.change(view.getByTestId("web-search-searxng-url-input"), {
+    target: { value: "http://127.0.0.1:8080" },
+  });
+  fireEvent.click(view.getByTestId("web-search-allow-local-searxng"));
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-enable-toggle"));
+  });
+
+  await waitFor(() => {
+    assert.equal(
+      view.getByTestId("web-search-enabled-badge").textContent?.includes("已停用"),
+      true
+    );
+  });
+  assert.equal(savedPayloads.at(-1)?.provider, "searxng");
+  assert.equal(savedPayloads.at(-1)?.allow_local_searxng, true);
+  assert.equal(savedPayloads.at(-1)?.enabled, false);
+});
+
+test("Agent conclusion and tool group render verified SourceLedger citations and open via external browser", async () => {
+  const openedUrls: string[] = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      openExternalUrl: async (url: string) => {
+        openedUrls.push(url);
+        return { ok: true, url };
+      },
+    },
+  });
+
+  const classified = classifyStreamEvents([
+    {
+      sequence: 1,
+      previous_sha256: "0",
+      sha256: "1",
+      kind: "tool_round",
+      payload: {
+        run_id: "run-web-1",
+        call_id: "call-ws",
+        tool_id: "web_search",
+        status: "done",
+        target_label: "NISAR mission",
+        output_summary: "Found 2 sources",
+        web_sources: [
+          {
+            source_id: "S1",
+            url: "https://nisar.jpl.nasa.gov/mission/",
+            domain: "nisar.jpl.nasa.gov",
+            title: "NISAR Official Mission",
+            provider: "tavily",
+            fetched: true,
+            cited: false,
+          },
+          {
+            source_id: "BAD",
+            url: "javascript:alert(1)",
+            domain: "evil",
+            title: "Blocked scheme",
+            provider: "tavily",
+          },
+        ],
+      },
+    },
+    {
+      sequence: 2,
+      previous_sha256: "1",
+      sha256: "2",
+      kind: "conclusion",
+      payload: {
+        run_id: "run-web-1",
+        text: "NISAR uses a 12-day repeat cycle [S1]. See [Mission Page](https://science.nasa.gov/mission/nisar/).",
+        claims: [],
+        reasoning_off_refused: false,
+        web_sources: [
+          {
+            source_id: "S1",
+            url: "https://nisar.jpl.nasa.gov/mission/",
+            domain: "nisar.jpl.nasa.gov",
+            title: "NISAR Official Mission",
+            provider: "tavily",
+            fetched: true,
+            cited: true,
+          },
+          {
+            source_id: "S2",
+            url: "https://asf.alaska.edu/datasets/sar/",
+            domain: "asf.alaska.edu",
+            title: "ASF Datasets",
+            provider: "duckduckgo",
+            fetched: false,
+            cited: false,
+          },
+        ],
+      },
+    },
+  ]);
+
+  const toolGroup = classified.find((i): i is StreamToolGroupItem => i.kind === "tool_group")!;
+  const conclusion = classified.find((i): i is StreamConclusionItem => i.kind === "conclusion")!;
+  assert.equal(toolGroup.rounds[0].web_sources?.length, 1); // javascript: URL filtered out
+  assert.equal(conclusion.web_sources?.length, 2);
+
+  assert.equal(resolveAgentToolDisplayName("web_search"), "受控联网检索");
+  assert.equal(resolveAgentToolDisplayName("web_fetch"), "安全读取公开网页");
+
+  const view = render(
+    <I18nProvider>
+      <div>
+        <AgentToolGroupCard item={toolGroup} />
+        <AgentConclusionCard item={conclusion} showActionBar={false} />
+      </div>
+    </I18nProvider>
+  );
+
+  // Verified source pill S1 is marked cited & fetched, S2 is uncited
+  const s1Btn = view.getByTestId("verified-web-source-S1");
+  const s2Btn = view.getByTestId("verified-web-source-S2");
+  assert.equal(s1Btn.getAttribute("data-cited"), "true");
+  assert.equal(s2Btn.getAttribute("data-cited"), "false");
+  assert.ok(s1Btn.textContent?.includes("已读全文"));
+
+  fireEvent.click(s1Btn);
+  assert.deepEqual(openedUrls, ["https://nisar.jpl.nasa.gov/mission/"]);
+
+  // Markdown external link in conclusion also routes through openExternalUrl
+  const mdLink = view.getByText("Mission Page");
+  fireEvent.click(mdLink);
+  assert.deepEqual(openedUrls, [
+    "https://nisar.jpl.nasa.gov/mission/",
+    "https://science.nasa.gov/mission/nisar/",
+  ]);
+});

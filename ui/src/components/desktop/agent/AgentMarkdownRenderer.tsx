@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { StableButtonLabel } from "@/components/ui/button";
+import { openExternalUrl } from "@/lib/bridge";
 import {
   cleanCopyableMarkdown,
   splitInlineThink,
@@ -1420,6 +1421,12 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string): React.ReactN
             href={node.href}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => {
+              if (/^https?:\/\//i.test(node.href)) {
+                e.preventDefault();
+                void openExternalUrl(node.href);
+              }
+            }}
             className="text-sp-accent underline underline-offset-2 hover:text-sp-accent-strong"
           >
             {renderInlineNodes(node.label, key)}

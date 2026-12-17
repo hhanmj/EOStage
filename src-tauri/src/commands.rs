@@ -4553,6 +4553,52 @@ pub async fn agent_disabled_items_set(
 }
 
 #[tauri::command]
+pub async fn agent_web_search_settings_get(
+    window: tauri::WebviewWindow,
+) -> Result<crate::web_tools::WebSearchSettingsView, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .web_search_settings_get()
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn agent_web_search_settings_save(
+    window: tauri::WebviewWindow,
+    settings: crate::web_tools::WebSearchSettingsSave,
+) -> Result<crate::web_tools::WebSearchSettingsView, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .web_search_settings_save(settings)
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn agent_web_search_test(
+    window: tauri::WebviewWindow,
+) -> Result<crate::web_tools::WebSearchTestResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .web_search_test()
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn agent_channels_save(
     window: tauri::WebviewWindow,
     channel: crate::agent::AgentChannelSave,
@@ -9386,6 +9432,41 @@ pub fn dispatch_macos_cdp_command(
                 window.clone(),
                 arg_items,
             )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_web_search_settings_get" => {
+            match tauri::async_runtime::block_on(agent_web_search_settings_get(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_web_search_settings_save" => {
+            let arg_settings: crate::web_tools::WebSearchSettingsSave =
+                extract_cdp_arg(args, "settings", "settings")?;
+            match tauri::async_runtime::block_on(agent_web_search_settings_save(
+                window.clone(),
+                arg_settings,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_web_search_test" => {
+            match tauri::async_runtime::block_on(agent_web_search_test(window.clone())) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

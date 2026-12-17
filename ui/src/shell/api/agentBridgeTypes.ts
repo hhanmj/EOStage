@@ -77,6 +77,45 @@ export interface AgentDisabledItems {
   disabled_skills: string[];
 }
 
+export type AgentWebSearchProvider =
+  | "auto"
+  | "tavily"
+  | "exa"
+  | "serper"
+  | "brave"
+  | "searxng";
+
+export interface AgentWebSearchApiKeysReady {
+  tavily: boolean;
+  exa: boolean;
+  serper: boolean;
+  brave: boolean;
+}
+
+export interface AgentWebSearchSettingsView {
+  enabled: boolean;
+  provider: AgentWebSearchProvider;
+  searxng_url: string;
+  allow_local_searxng: boolean;
+  api_keys_ready: AgentWebSearchApiKeysReady;
+}
+
+export interface AgentWebSearchSettingsSave {
+  enabled: boolean;
+  provider: AgentWebSearchProvider;
+  searxng_url: string;
+  allow_local_searxng: boolean;
+  api_keys?: Record<string, string | null>;
+}
+
+export interface AgentWebSearchTestResult {
+  ok: boolean;
+  provider: string;
+  result_count: number;
+  latency_ms: number;
+  message: string;
+}
+
 export interface AgentLiveDeltaPayload {
   session_id: string;
   run_id: string;
@@ -140,6 +179,9 @@ export type DesktopAgentBridge = {
   channelsRename?(oldId: string, newId: string, apiKey?: string | null): Promise<AgentChannelView[]>;
   disabledItemsGet?(): Promise<AgentDisabledItems>;
   disabledItemsSet?(items: AgentDisabledItems): Promise<AgentDisabledItems>;
+  webSearchSettingsGet?(): Promise<AgentWebSearchSettingsView>;
+  webSearchSettingsSave?(settings: AgentWebSearchSettingsSave): Promise<AgentWebSearchSettingsView>;
+  webSearchTest?(): Promise<AgentWebSearchTestResult>;
   permissionModeGet(sessionId: string | null): Promise<AgentPermissionModeView>;
   permissionModeSetGlobal(mode: AgentPermissionMode): Promise<AgentPermissionModeView>;
   permissionModeSetSession(sessionId: string, mode: AgentPermissionMode | null): Promise<AgentPermissionModeView>;

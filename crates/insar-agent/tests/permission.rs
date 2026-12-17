@@ -2,8 +2,8 @@
 //! decision: the three modes against the coordinator's matrix of tier 1/2
 //! steps, and how stored W3e modes are read.
 use insar_agent::permission::{
-    decide, valid_output_dir, CardReason, OutputDir, PermissionMode, Step, Tier, Verdict,
-    CONFIRMED_TOOLS, DISCLOSED_TOOLS, STEERING_COMMANDS,
+    decide, decide_with_cap_and_taint, valid_output_dir, CardReason, OutputDir, PermissionMode,
+    Step, Tier, Verdict, CONFIRMED_TOOLS, DISCLOSED_TOOLS, STEERING_COMMANDS,
 };
 use serde_json::json;
 
@@ -481,4 +481,68 @@ fn an_output_directory_is_an_absolute_unix_path_without_dot_segments() {
     ] {
         assert!(!valid_output_dir(bad), "{bad:?}");
     }
+}
+
+#[test]
+fn web_taint_forces_confirmation_card_even_under_auto_approve_and_full_access() {
+    let steps = vec![complete()];
+    // Without web taint, AutoApprove (small bytes) and FullAccess both auto-run.
+    assert_eq!(
+        decide_with_cap_and_taint(
+            PermissionMode::AutoApprove,
+            Tier::Confirm,
+            &steps,
+            Some(1_000_000),
+            false
+        ),
+        Verdict::Auto
+    );
+    assert_eq!(
+        decide_with_cap_and_taint(
+            PermissionMode::FullAccess,
+            Tier::Confirm,
+            &steps,
+            Some(1_000_000),
+            false
+        ),
+        Verdict::Auto
+    );
+
+    // With web taint enabled in the turn, BOTH AutoApprove and FullAccess MUST require card confirmation.
+    let expected = Verdict::Card {
+        reasons: vec![CardReason::ToolRequiresConfirm],
+    };
+    assert_eq!(
+        decide_with_cap_and_taint(
+            PermissionMode::AutoApprove,
+            Tier::Confirm,
+            &steps,
+            Some(1_000_000),
+            true
+        ),
+        expected
+    );
+    assert_eq!(
+        decide_with_cap_and_taint(
+            PermissionMode::FullAccess,
+            Tier::Confirm,
+            &steps,
+            Some(1_000_000),
+            true
+        ),
+        expected
+    );
+
+    // Even an Unmapped write/export step is gated when web-tainted.
+    let unmapped = vec![Step::Unmapped];
+    assert_eq!(
+        decide_with_cap_and_taint(
+            PermissionMode::FullAccess,
+            Tier::Confirm,
+            &unmapped,
+            None,
+            true
+        ),
+        expected
+    );
 }

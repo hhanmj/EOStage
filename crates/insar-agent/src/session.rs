@@ -643,6 +643,8 @@ struct RunState<S> {
     pending_admin_candidates: std::collections::HashMap<String, String>,
     pending_admin_overflow: bool,
     goal_manifest: Option<goal_manifest::GoalManifest>,
+    web_tainted: bool,
+    source_ledger: crate::web::SourceLedger,
     casual_fast_path: bool,
     session_epoch: u64,
     workspace_generation: u64,
@@ -3164,6 +3166,10 @@ fn result_count(tool_id: &str, summary: &Value) -> Option<u64> {
         "search_progress" if summary.get("stage").and_then(Value::as_str) == Some("done") => {
             summary.get("items_kept").and_then(Value::as_u64)
         }
+        "web_search" => summary
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|items| items.len() as u64),
         _ => None,
     }
 }
@@ -3194,6 +3200,8 @@ fn is_cacheable_read_tool(tool_id: &str) -> bool {
             | "gis_raster_inspect"
             | "global_disaster_search"
             | "aoi_validate_boundary"
+            | "web_search"
+            | "web_fetch"
     )
 }
 
@@ -3336,6 +3344,14 @@ fn tool_target_label(tool_id: &str, args: &Value, summary: Option<&Value>) -> Op
             (None, None) => None,
         },
         "geo_vector_vectorize" => pick_str("job_id").or_else(|| pick_str("target_type")),
+        "web_search" => pick_str("query"),
+        "web_fetch" => pick_str("url")
+            .or_else(|| pick_str("source_id"))
+            .or_else(|| {
+                summary
+                    .and_then(|s| s.get("url").and_then(Value::as_str))
+                    .map(str::to_owned)
+            }),
         _ => pick_str("target")
             .or_else(|| pick_str("dataset_id"))
             .or_else(|| pick_str("resource_id"))
@@ -3827,6 +3843,37 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
                 "已更新激活工具包".to_owned()
             } else {
                 format!("已解锁工具包：{activated}")
+            }
+        }
+        "web_search" => {
+            let provider = safe
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let count = safe
+                .get("results")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("联网检索 {count} 条结果（{provider}）")
+        }
+        "web_fetch" => {
+            let sid = safe
+                .get("source_id")
+                .and_then(Value::as_str)
+                .map(|s| format!("[{s}] "))
+                .unwrap_or_default();
+            let title = safe
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| safe.get("url").and_then(Value::as_str))
+                .unwrap_or("网页正文");
+            let bytes = safe.get("bytes_read").and_then(Value::as_u64);
+            match bytes {
+                Some(b) => format!("{sid}已读取 {title} ({})", format_bytes_short(b)),
+                None => format!("{sid}已读取 {title}"),
             }
         }
         "nisar_subset_preflight" => {
@@ -6195,6 +6242,164 @@ fn merge_step_vision_messages(mut pending: Vec<Message>) -> Vec<Message> {
     }]
 }
 
+fn resolve_web_fetch_source_target(ledger: &crate::web::SourceLedger, args: &mut Value) {
+    let source_id = args.get("source_id").and_then(Value::as_str);
+    let raw_url = args.get("url").and_then(Value::as_str);
+    if let Some(resolved) = ledger.resolve_target(source_id, raw_url) {
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("url".to_owned(), Value::String(resolved));
+        }
+    }
+}
+
+fn process_web_tool_output(
+    tool_id: &str,
+    summary: &mut Value,
+    ledger: &mut crate::web::SourceLedger,
+    web_tainted: &AtomicBool,
+) {
+    if summary.get("ok") == Some(&Value::Bool(false)) {
+        return;
+    }
+    match tool_id {
+        "web_search" => {
+            web_tainted.store(true, Ordering::Release);
+            let provider = summary
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_owned();
+            let mut ledger_lines = Vec::new();
+            if let Some(results) = summary.get_mut("results").and_then(Value::as_array_mut) {
+                for item in results.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let raw_url = obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let raw_title = obj
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let raw_snippet = obj
+                        .get("snippet")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let item_provider = obj
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&provider)
+                        .to_owned();
+                    let sid = ledger.record_source(
+                        &raw_url,
+                        &raw_title,
+                        &raw_snippet,
+                        &item_provider,
+                        false,
+                    );
+                    let safe_url = crate::web::safe_url_for_trace(&raw_url);
+                    let safe_title = crate::web::sanitize_web_prose_for_trace(&raw_title);
+                    let safe_snippet = crate::web::sanitize_web_prose_for_trace(&raw_snippet);
+                    if let Some(ref sid_val) = sid {
+                        obj.insert("source_id".to_owned(), Value::String(sid_val.clone()));
+                        ledger_lines.push(format!(
+                            "[{}] {} | {} - {}",
+                            sid_val, safe_title, safe_url, safe_snippet
+                        ));
+                    }
+                    obj.insert("url".to_owned(), Value::String(safe_url));
+                    obj.insert("title".to_owned(), Value::String(safe_title));
+                    obj.insert("snippet".to_owned(), Value::String(safe_snippet));
+                }
+            }
+            if !ledger_lines.is_empty() {
+                let nonce = crate::web::generate_web_nonce();
+                let query = summary
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let wrapped = crate::web::wrap_untrusted_web_content(
+                    &nonce,
+                    None,
+                    "https://search.eostage.org/query",
+                    Some(query),
+                    &ledger_lines.join("\n"),
+                );
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert("untrusted_content".to_owned(), Value::String(wrapped));
+                    obj.insert(
+                        "citation_instruction".to_owned(),
+                        Value::String(
+                            "Cite retrieved sources inline using exact bracket IDs such as [S1], [S2]. Never fabricate or alter URLs."
+                                .to_owned(),
+                        ),
+                    );
+                }
+            }
+        }
+        "web_fetch" => {
+            web_tainted.store(true, Ordering::Release);
+            let raw_url = summary
+                .get("final_url")
+                .or_else(|| summary.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let raw_title = summary
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let raw_snippet = summary
+                .get("snippet")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let sid = ledger.record_source(&raw_url, &raw_title, &raw_snippet, "web_fetch", true);
+            let safe_url = crate::web::safe_url_for_trace(&raw_url);
+            let safe_title = crate::web::sanitize_web_prose_for_trace(&raw_title);
+            let safe_snippet = crate::web::sanitize_web_prose_for_trace(&raw_snippet);
+            let raw_markdown = summary
+                .as_object_mut()
+                .and_then(|obj| obj.remove("markdown"))
+                .and_then(|v| v.as_str().map(str::to_owned));
+            if let Some(obj) = summary.as_object_mut() {
+                if let Some(ref sid_val) = sid {
+                    obj.insert("source_id".to_owned(), Value::String(sid_val.clone()));
+                }
+                obj.insert("url".to_owned(), Value::String(safe_url.clone()));
+                obj.insert("final_url".to_owned(), Value::String(safe_url));
+                obj.insert("title".to_owned(), Value::String(safe_title.clone()));
+                obj.insert("snippet".to_owned(), Value::String(safe_snippet));
+                if let Some(md) = raw_markdown {
+                    let nonce = crate::web::generate_web_nonce();
+                    let wrapped = crate::web::wrap_untrusted_web_content(
+                        &nonce,
+                        sid.as_deref(),
+                        &raw_url,
+                        Some(&safe_title),
+                        &md,
+                    );
+                    obj.insert("content".to_owned(), Value::String(wrapped));
+                }
+                obj.insert(
+                    "citation_instruction".to_owned(),
+                    Value::String(
+                        "Cite this fetched page using its [S#] source_id if referenced in your final answer."
+                            .to_owned(),
+                    ),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Build the host-side argument object passed to `application_call_extension_tool`.
 /// Security invariant: unconditionally strips any model-supplied internal
 /// `_resolved_host_input_path` key so ONLY host-side extraction from the
@@ -6267,6 +6472,8 @@ struct TurnDispatcher<'h, S, M> {
     read_call_cache: Mutex<HashMap<(String, String), Value>>,
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
     pending_vision_messages: Mutex<Vec<Message>>,
+    web_tainted: std::sync::atomic::AtomicBool,
+    source_ledger: Mutex<crate::web::SourceLedger>,
     casual_fast_path: bool,
 }
 
@@ -6826,6 +7033,14 @@ where
                         }
                     }
                 }
+                if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                    let sources = lock(&self.source_ledger).all_sources();
+                    if !sources.is_empty() {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("web_sources".into(), json!(sources));
+                        }
+                    }
+                }
             }
             let _ = self.host.append_event_for_run(
                 &self.session_id,
@@ -6843,7 +7058,9 @@ where
             self.local.message_dir.as_deref(),
         );
         let mut ext_args = call.arguments.clone();
-        if ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null) {
+        if !matches!(call.name.as_str(), "web_search" | "web_fetch")
+            && (ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null))
+        {
             let session_aoi = self
                 .host
                 .session_working_aoi_if_initialized(&self.session_id)
@@ -6875,6 +7092,11 @@ where
             .then(|| (call.name.clone(), canonical_json_for_cache(&ext_args)));
         if let Some(ref key) = read_cache_key {
             if let Some(mut cached) = lock(&self.read_call_cache).get(key).cloned() {
+                if matches!(call.name.as_str(), "web_search" | "web_fetch")
+                    && cached.get("ok") != Some(&Value::Bool(false))
+                {
+                    self.web_tainted.store(true, Ordering::Release);
+                }
                 if let Some(obj) = cached.as_object_mut() {
                     obj.insert("cached_same_run".into(), Value::Bool(true));
                 }
@@ -7377,6 +7599,7 @@ where
             || is_side_effect_geo_vector_tool(&call.name)
         {
             let mode = self.host.effective_mode(&self.session_id);
+            let web_tainted = self.web_tainted.load(Ordering::Acquire);
             let is_geo_vector_write = is_side_effect_geo_vector_tool(&call.name);
             let custom_dir_requested = ["output_root", "output_dir"].iter().any(|k| {
                 call.arguments
@@ -7408,7 +7631,13 @@ where
                             !s.is_empty()
                                 && (s.contains('/') || s.contains('\\') || s.contains(':'))
                         }));
-            let block_reason = if mode == PermissionMode::ConfirmChanges {
+            let block_reason = if web_tainted {
+                Some((
+                    "web_taint_confirmation_required",
+                    "当前回合已检索或读取外部网页内容，为防范提示注入风险，后续本地写入、导出或任务创建操作必须由用户明确确认（不能静默自动放行）。",
+                    "请通过 propose_plan 提交包含该操作步骤的执行计划，等待用户在桌面确认卡上明确点击批准后再执行。",
+                ))
+            } else if mode == PermissionMode::ConfirmChanges {
                 if is_geo_vector_write {
                     Some((
                         "requires_user_confirmation",
@@ -7480,6 +7709,10 @@ where
                 );
             }
         }
+        if call.name == "web_fetch" {
+            let ledger = lock(&self.source_ledger);
+            resolve_web_fetch_source_target(&ledger, &mut host_ext_args);
+        }
         if let Some(ext_outcome) = self
             .host
             .service
@@ -7491,6 +7724,15 @@ where
                     // sanitization and SHA-256 hashing so raw base64 never
                     // lands in trace.jsonl, role:"tool", or gee_artifact events.
                     let vision_msg = take_validated_tool_vision_message(&mut summary, &call.name);
+                    if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                        let mut ledger = lock(&self.source_ledger);
+                        process_web_tool_output(
+                            &call.name,
+                            &mut summary,
+                            &mut ledger,
+                            &self.web_tainted,
+                        );
+                    }
                     let safe_in = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
                     let safe_out = run::safe_value(&summary)
                         .unwrap_or_else(|_| json!({"ok": true, "note": "result_redacted"}));
@@ -11669,6 +11911,8 @@ where
             pending_admin_candidates: admin_verification.pending,
             pending_admin_overflow: admin_verification.pending_overflow,
             goal_manifest: None,
+            web_tainted: false,
+            source_ledger: crate::web::SourceLedger::new(),
             casual_fast_path,
             session_epoch: run_epoch,
             workspace_generation,
@@ -11711,6 +11955,8 @@ where
             pending_admin_candidates,
             pending_admin_overflow,
             goal_manifest,
+            web_tainted,
+            source_ledger,
             casual_fast_path,
             session_epoch,
             workspace_generation,
@@ -11757,6 +12003,8 @@ where
             read_call_cache: Mutex::new(HashMap::new()),
             active_toolsets: Arc::clone(&active_toolsets),
             pending_vision_messages: Mutex::new(Vec::new()),
+            web_tainted: std::sync::atomic::AtomicBool::new(web_tainted),
+            source_ledger: Mutex::new(source_ledger),
             casual_fast_path,
         };
         let buffer = Mutex::new(StepStreamBuf::default());
@@ -12008,6 +12256,8 @@ where
             pending_admin_candidates,
             pending_admin_overflow,
             goal_manifest,
+            web_tainted,
+            source_ledger,
             ..
         } = dispatcher;
         let executor = executor.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -12032,6 +12282,10 @@ where
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         let goal_manifest = goal_manifest
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let web_tainted = web_tainted.load(Ordering::Acquire);
+        let source_ledger = source_ledger
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         let consecutive_failures =
@@ -12059,6 +12313,8 @@ where
             pending_admin_candidates,
             pending_admin_overflow,
             goal_manifest,
+            web_tainted,
+            source_ledger,
             casual_fast_path,
             session_epoch,
             workspace_generation,
@@ -13249,11 +13505,12 @@ where
             return;
         }
         let mode = self.effective_mode(&session_id);
-        let verdict = permission::decide_with_cap(
+        let verdict = permission::decide_with_cap_and_taint(
             mode,
             proposal.tier,
             &proposal.steps,
             proposal.estimated_bytes,
+            state.web_tainted,
         );
         let reasons = match &verdict {
             Verdict::Card { reasons } => reasons.clone(),
@@ -14930,6 +15187,7 @@ where
         if self.is_run_stale(&state.session_id, session_epoch, &truncated) {
             return Ok(());
         }
+        let source_ledger = std::mem::take(&mut state.source_ledger);
         state.writer.append("answer", &answer_trace)?;
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
@@ -14965,6 +15223,10 @@ where
             "claims": claims,
             "reasoning_off_refused": reasoning_off_refused,
         });
+        if !source_ledger.is_empty() {
+            conclusion_payload["web_sources"] =
+                json!(source_ledger.project_for_answer(&answer.text));
+        }
         if !clean_thinking.is_empty() {
             conclusion_payload["thinking_text"] = json!(clean_thinking);
             conclusion_payload["thinking_ms"] = json!(thinking_ms);
