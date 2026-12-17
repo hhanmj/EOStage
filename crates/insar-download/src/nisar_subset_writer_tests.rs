@@ -6483,6 +6483,46 @@ fn uint16_mask_streaming_write_and_validate_preserves_values_and_dtype() {
         .expect("validate_mask_window_streaming must verify uint16 mask dataset");
 }
 
+#[test]
+fn ssar_metadata_validation_verifies_ssar_attitude_and_rejects_corruption() {
+    let mut case = ready_case("ssar-attitude-validation");
+    let ssar_path = case._root.0.join("ssar-only.h5");
+    let _ssar_pin = create_ssar_source_fixture_with_science_layout(&ssar_path, false, true);
+    for binding in &mut case.metadata.dataset_bindings {
+        binding.path = binding.path.replacen("/science/LSAR/", "/science/SSAR/", 1);
+    }
+
+    {
+        let ssar_file = File::open(&ssar_path).unwrap();
+        assert!(
+            ssar_file.group("/science/LSAR").is_err(),
+            "SSAR fixture must not contain /science/LSAR"
+        );
+        super::validate_metadata(&ssar_file, &case.metadata).expect(
+            "validate_metadata must validate /science/SSAR/RSLC/metadata/attitude dynamically",
+        );
+    }
+
+    {
+        let rw = File::open_rw(&ssar_path).unwrap();
+        let quat = rw
+            .dataset("/science/SSAR/RSLC/metadata/attitude/quaternions")
+            .unwrap();
+        quat.write_raw(&[0.5_f64, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        rw.flush().unwrap();
+    }
+
+    let ssar_file = File::open(&ssar_path).unwrap();
+    assert!(
+        matches!(
+            super::validate_metadata(&ssar_file, &case.metadata),
+            Err(NisarSubsetWriteError::ValidationFailed)
+        ),
+        "tampering /science/SSAR/RSLC/metadata/attitude/quaternions must fail validate_metadata"
+    );
+}
+
 #[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
 #[test]
 fn macos_candidate_bootstrap_retains_open_fd_across_persist_and_rejects_swapped_path() {
@@ -6779,4 +6819,136 @@ fn windows_pre_anchor_abrupt_exit_auto_deletes_candidate_and_pin_rejects_swap() 
         Err(super::NisarSubsetWriteError::RecoveryInvalid)
     );
     assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+}
+
+#[test]
+fn derive_bounding_polygon_uses_actual_geolocation_axes_for_extended_lut() {
+    let mut case = ready_case("extended-geo-lut");
+    let geo_path = "/science/LSAR/RSLC/metadata/geolocationGrid";
+    let geo_time = [990.0_f64, 1000.0, 1001.5, 1011.5];
+    let geo_range = [799_970.0_f64, 800_000.0, 800_030.0, 800_060.0];
+    let mut geo_x = Vec::with_capacity(16);
+    let mut geo_y = Vec::with_capacity(16);
+    for row in 0..4 {
+        for col in 0..4 {
+            geo_x.push(35.0 + col as f64);
+            geo_y.push(8.0 + row as f64);
+        }
+    }
+    case.metadata.evidence.geolocation_shape = [1, 4, 4];
+    case.metadata.evidence.geolocation_x = geo_x;
+    case.metadata.evidence.geolocation_y = geo_y;
+    for (suffix, axis) in [("zeroDopplerTime", &geo_time), ("slantRange", &geo_range)] {
+        let target_path = format!("{geo_path}/{suffix}");
+        let binding = case
+            .metadata
+            .dataset_bindings
+            .iter_mut()
+            .find(|binding| binding.path == target_path)
+            .expect("geolocation axis binding");
+        binding.shape = vec![axis.len() as u64];
+        binding.chunk_shape = None;
+        let bytes = axis
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect::<Vec<u8>>();
+        binding.value = Some(std::sync::Arc::from(bytes));
+    }
+
+    let mut material = super::DerivedWindowMaterial {
+        window: case.request.mapping.windows[0].clone(),
+        root_path: "/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA"
+            .to_owned(),
+        science_path:
+            "/science/LSAR/RSLC/derivedSubsets/component000/window000/swaths/frequencyA/HH"
+                .to_owned(),
+        line_coordinates: vec![1000.0, 1000.5, 1001.0],
+        sample_coordinates: vec![800_010.0, 800_020.0, 800_030.0],
+        mask_path: None,
+        mask_chunk_shape: None,
+    };
+    material.window.source_shape = [4, 4];
+    material.window.line_start = 0;
+    material.window.line_end_exclusive = 3;
+    material.window.sample_start = 1;
+    material.window.sample_end_exclusive = 4;
+
+    let v1_poly = super::derive_bounding_polygon(&case.metadata, &[material]).unwrap();
+    let min_x = 36.0 + 1.0 / 3.0;
+    let max_x = 37.0_f64;
+    let min_y = 9.0_f64;
+    let max_y = 9.0 + 2.0 / 3.0;
+    let expected = format!(
+        "POLYGON (({min_x:.12} {min_y:.12}, {max_x:.12} {min_y:.12}, {max_x:.12} {max_y:.12}, {min_x:.12} {max_y:.12}, {min_x:.12} {min_y:.12}))"
+    );
+    assert_eq!(v1_poly, expected);
+
+    let shared_poly = super::derive_bounding_polygon_from_axes(
+        &case.metadata.evidence,
+        &case.metadata.dataset_bindings,
+        &[super::GeoWindowAxesSpan {
+            line_first: 1000.0,
+            line_last: 1001.0,
+            sample_first: 800_010.0,
+            sample_last: 800_030.0,
+        }],
+    )
+    .unwrap();
+    assert_eq!(shared_poly, expected);
+}
+
+#[test]
+fn v1_writer_widens_fixed_ascii27_identification_timestamps_to_29_without_z() {
+    let case = ready_case_with_selection_and_source_mutation(
+        "v1-fixed-ascii27-ts",
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        SCIENCE_PATH,
+        MASK_PATH,
+        false,
+        |file| {
+            let id = file.group("/science/LSAR/identification").unwrap();
+            for (name, val) in [
+                ("zeroDopplerStartTime", "2026-07-26T15:58:03.000000Z"),
+                ("zeroDopplerEndTime", "2026-07-26T15:58:37.000000Z"),
+            ] {
+                if id.link_exists(name) {
+                    id.unlink(name).unwrap();
+                }
+                super::write_ascii_scalar::<27>(&id, name, val).unwrap();
+                let ds = id.dataset(name).unwrap();
+                let desc = hdf5::types::FixedAscii::<32>::from_ascii("UTC time").unwrap();
+                ds.new_attr::<hdf5::types::FixedAscii<32>>()
+                    .create("description")
+                    .unwrap()
+                    .write_scalar(&desc)
+                    .unwrap();
+            }
+        },
+    );
+    let output_root = case._root.0.join("output");
+    let result = writer(&output_root)
+        .write_and_validate(
+            &case.request,
+            &case.plan,
+            &case.transfer,
+            &case.workspace,
+            &case.metadata,
+            &|| false,
+        )
+        .expect("V1 writer must widen FixedAscii<27> timestamps cleanly to 29 chars without 'Z'");
+    let output = File::open(result.artifact_path()).unwrap();
+    let id = output.group("/science/LSAR/identification").unwrap();
+    for name in ["zeroDopplerStartTime", "zeroDopplerEndTime"] {
+        let ds = id.dataset(name).unwrap();
+        assert_eq!(
+            ds.dtype().unwrap().to_descriptor().unwrap(),
+            hdf5::types::TypeDescriptor::FixedAscii(29)
+        );
+        let value = super::read_fixed_ascii_dataset(&ds).unwrap();
+        assert_eq!(value.len(), 29);
+        assert!(!value.ends_with('Z'), "{name} must not end with Z: {value}");
+        assert!(ds.attr("description").is_ok());
+    }
 }
