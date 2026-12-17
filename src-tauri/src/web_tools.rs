@@ -369,7 +369,7 @@ fn build_pinned_fetch_client(
 fn build_search_client(
     proxy_policy: ProxyPolicy,
     pinned: Option<(&str, SocketAddr)>,
-    allow_private_targets: bool,
+    force_no_proxy: bool,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(WEB_HTTP_TIMEOUT_SECS))
@@ -378,7 +378,7 @@ fn build_search_client(
         .user_agent(USER_AGENT);
     if let Some((host, addr)) = pinned {
         builder = builder.resolve(host, addr);
-        if !allow_private_targets {
+        if force_no_proxy {
             builder = builder.no_proxy();
         } else {
             builder = apply_proxy_policy(builder, proxy_policy)?;
@@ -475,10 +475,21 @@ fn is_supported_text_content_type(content_type: &str) -> bool {
 /// - Manual redirect following (<= 5 hops), re-validating every redirect Location
 /// - Streaming `2 MiB` byte limit (aborts immediately if exceeded)
 /// - Pure-Rust HTML extraction + random-nonce untrusted envelope wrapping
+#[cfg(test)]
 pub(crate) fn fetch_web_page_with_policy(
     raw_url: &str,
     proxy_policy: ProxyPolicy,
     ssrf_policy: SsrfPolicy,
+) -> Result<WebFetchOutcome, String> {
+    let mut remote_contacted = false;
+    fetch_web_page_tracked(raw_url, proxy_policy, ssrf_policy, &mut remote_contacted)
+}
+
+pub(crate) fn fetch_web_page_tracked(
+    raw_url: &str,
+    proxy_policy: ProxyPolicy,
+    ssrf_policy: SsrfPolicy,
+    remote_contacted: &mut bool,
 ) -> Result<WebFetchOutcome, String> {
     let mut current_url = raw_url.trim().to_owned();
     let mut redirects = 0usize;
@@ -496,6 +507,7 @@ pub(crate) fn fetch_web_page_with_policy(
             ssrf_policy.allow_private_targets,
         )?;
 
+        *remote_contacted = true;
         let mut response = client
             .get(&parsed.normalized)
             .header(
@@ -583,23 +595,25 @@ pub(crate) fn fetch_web_page_with_policy(
     }
 }
 
-fn is_local_preflight_web_error(err: &str) -> bool {
-    err.starts_with("WEB_SEARCH_DISABLED")
-        || err.starts_with("INVALID_URL")
-        || err.starts_with("INVALID_QUERY")
-        || err.starts_with("SSRF_BLOCKED")
-}
-
 pub fn execute_web_fetch(root: &Path, input: &Value, proxy_policy: ProxyPolicy) -> Value {
     let settings = load_web_search_settings_at(root);
     if !settings.enabled {
         return json!({
             "ok": false,
             "tool_id": "web_fetch",
+            "remote_contacted": false,
             "remote_touched": false,
             "error": "WEB_SEARCH_DISABLED: Agent web search is disabled in Settings.",
         });
     }
+    execute_web_fetch_with_policy(input, proxy_policy, SsrfPolicy::default())
+}
+
+pub(crate) fn execute_web_fetch_with_policy(
+    input: &Value,
+    proxy_policy: ProxyPolicy,
+    ssrf_policy: SsrfPolicy,
+) -> Value {
     let raw_url = input
         .get("url")
         .and_then(Value::as_str)
@@ -609,14 +623,17 @@ pub fn execute_web_fetch(root: &Path, input: &Value, proxy_policy: ProxyPolicy) 
         return json!({
             "ok": false,
             "tool_id": "web_fetch",
+            "remote_contacted": false,
             "remote_touched": false,
             "error": "INVALID_URL: missing url or valid source_id",
         });
     }
-    match fetch_web_page_with_policy(raw_url, proxy_policy, SsrfPolicy::default()) {
+    let mut remote_contacted = false;
+    match fetch_web_page_tracked(raw_url, proxy_policy, ssrf_policy, &mut remote_contacted) {
         Ok(page) => json!({
             "ok": true,
-            "remote_touched": true,
+            "remote_contacted": remote_contacted,
+            "remote_touched": remote_contacted,
             "url": page.url,
             "final_url": page.final_url,
             "title": page.title,
@@ -630,7 +647,8 @@ pub fn execute_web_fetch(root: &Path, input: &Value, proxy_policy: ProxyPolicy) 
         Err(err) => json!({
             "ok": false,
             "tool_id": "web_fetch",
-            "remote_touched": !is_local_preflight_web_error(&err),
+            "remote_contacted": remote_contacted,
+            "remote_touched": remote_contacted,
             "url": insar_agent::web::safe_url_for_trace(raw_url),
             "error": err,
         }),
@@ -666,21 +684,36 @@ fn clean_result_entry(
     })
 }
 
-fn search_tavily(
-    query: &str,
+struct AuthenticatedSearchParams<'a> {
+    query: &'a str,
     max_results: usize,
-    focus: &str,
-    api_key: &str,
-    endpoint: &str,
+    focus: &'a str,
+    api_key: &'a str,
+    endpoint: &'a str,
     proxy_policy: ProxyPolicy,
     allow_private_test: bool,
+}
+
+fn search_tavily(
+    params: &AuthenticatedSearchParams<'_>,
+    remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
+    let &AuthenticatedSearchParams {
+        query,
+        max_results,
+        focus,
+        api_key,
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+    } = params;
     let client = build_search_client(proxy_policy, None, allow_private_test)?;
     let depth = if matches!(focus, "docs" | "papers") {
         "advanced"
     } else {
         "basic"
     };
+    *remote_contacted = true;
     let mut resp = client
         .post(endpoint)
         .json(&json!({
@@ -727,14 +760,18 @@ fn search_tavily(
 }
 
 fn search_exa(
-    query: &str,
-    max_results: usize,
-    focus: &str,
-    api_key: &str,
-    endpoint: &str,
-    proxy_policy: ProxyPolicy,
-    allow_private_test: bool,
+    params: &AuthenticatedSearchParams<'_>,
+    remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
+    let &AuthenticatedSearchParams {
+        query,
+        max_results,
+        focus,
+        api_key,
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+    } = params;
     let client = build_search_client(proxy_policy, None, allow_private_test)?;
     let mut payload = json!({
         "query": query,
@@ -744,6 +781,7 @@ fn search_exa(
     if focus == "papers" {
         payload["category"] = json!("research paper");
     }
+    *remote_contacted = true;
     let mut resp = client
         .post(endpoint)
         .header("x-api-key", api_key)
@@ -797,8 +835,10 @@ fn search_serper(
     endpoint: &str,
     proxy_policy: ProxyPolicy,
     allow_private_test: bool,
+    remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
     let client = build_search_client(proxy_policy, None, allow_private_test)?;
+    *remote_contacted = true;
     let mut resp = client
         .post(endpoint)
         .header("X-API-KEY", api_key)
@@ -846,8 +886,10 @@ fn search_brave(
     endpoint: &str,
     proxy_policy: ProxyPolicy,
     allow_private_test: bool,
+    remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
     let client = build_search_client(proxy_policy, None, allow_private_test)?;
+    *remote_contacted = true;
     let mut resp = client
         .get(endpoint)
         .header("X-Subscription-Token", api_key)
@@ -900,6 +942,7 @@ fn search_searxng(
     allow_local: bool,
     proxy_policy: ProxyPolicy,
     allow_private_test: bool,
+    remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
     let initial_policy = SsrfPolicy {
         allow_private_targets: allow_local,
@@ -911,22 +954,14 @@ fn search_searxng(
     let mut redirects = 0usize;
 
     let bytes = loop {
-        let hop_policy = if redirects == 0 {
-            initial_policy
-        } else {
-            SsrfPolicy {
-                allow_private_targets: false,
-            }
-        };
-        let parsed = parse_and_validate_http_url(&current_url, hop_policy)
+        let parsed = parse_and_validate_http_url(&current_url, initial_policy)
             .map_err(|e| format!("SSRF_BLOCKED: SearXNG hop blocked: {e}"))?;
-        let addr = resolve_and_validate_socket_addr(&parsed, hop_policy)
+        let addr = resolve_and_validate_socket_addr(&parsed, initial_policy)
             .map_err(|e| format!("SSRF_BLOCKED: SearXNG DNS blocked: {e}"))?;
-        let client = build_search_client(
-            proxy_policy,
-            Some((parsed.host_for_lookup(), addr)),
-            hop_policy.allow_private_targets,
-        )?;
+        // Use pinned direct IP resolution with no proxy fallback consistently on the first
+        // local hop and every validated same-origin redirect hop.
+        let client =
+            build_search_client(proxy_policy, Some((parsed.host_for_lookup(), addr)), true)?;
         let req = if redirects == 0 {
             client
                 .get(&parsed.normalized)
@@ -934,6 +969,7 @@ fn search_searxng(
         } else {
             client.get(&parsed.normalized)
         };
+        *remote_contacted = true;
         let mut resp = req
             .send()
             .map_err(|e| format!("SearXNG request failed: {e}"))?;
@@ -949,8 +985,8 @@ fn search_searxng(
             else {
                 return Err("REDIRECT_INVALID: SearXNG redirect missing Location".to_owned());
             };
-            // On redirect from a local SearXNG, permit only strict same-origin relative/self redirects;
-            // any cross-origin or localhost/private jump is rejected by SsrfPolicy::default().
+            // Strictly reject ALL cross-origin redirects (both public and private), while
+            // consistently permitting opted-in same-origin self-redirects on local instances.
             let base = reqwest::Url::parse(&parsed.normalized)
                 .map_err(|e| format!("URL_PARSE_FAILED: {e}"))?;
             let joined = base
@@ -964,10 +1000,10 @@ fn search_searxng(
                 },
             )
             .map_err(|e| format!("SSRF_BLOCKED: {e}"))?;
-            let redirect_policy = SsrfPolicy {
-                allow_private_targets: allow_local && same_origin(&initial_parsed, &candidate),
-            };
-            current_url = validate_redirect_target(&parsed.normalized, loc, redirect_policy)?;
+            if !same_origin(&initial_parsed, &candidate) {
+                return Err("SSRF_BLOCKED: SearXNG cross-origin redirects are forbidden".to_owned());
+            }
+            current_url = validate_redirect_target(&parsed.normalized, loc, initial_policy)?;
             continue;
         }
         if !resp.status().is_success() {
@@ -1116,6 +1152,7 @@ fn search_duckduckgo(
     endpoint: &str,
     proxy_policy: ProxyPolicy,
     allow_private_test: bool,
+    remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
     let policy = SsrfPolicy {
         allow_private_targets: allow_private_test,
@@ -1127,8 +1164,9 @@ fn search_duckduckgo(
     let client = build_search_client(
         proxy_policy,
         Some((parsed.host_for_lookup(), addr)),
-        allow_private_test,
+        !allow_private_test,
     )?;
+    *remote_contacted = true;
     let mut resp = client
         .post(&parsed.normalized)
         .form(&[("q", query), ("kl", "")])
@@ -1197,6 +1235,7 @@ fn search_bing_rss(
     endpoint: &str,
     proxy_policy: ProxyPolicy,
     allow_private_test: bool,
+    remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
     let policy = SsrfPolicy {
         allow_private_targets: allow_private_test,
@@ -1208,8 +1247,9 @@ fn search_bing_rss(
     let client = build_search_client(
         proxy_policy,
         Some((parsed.host_for_lookup(), addr)),
-        allow_private_test,
+        !allow_private_test,
     )?;
+    *remote_contacted = true;
     let mut resp = client
         .get(&parsed.normalized)
         .query(&[
@@ -1286,6 +1326,15 @@ pub(crate) fn run_search_with_endpoints(
     req: &SearchRequest<'_>,
     key_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<SearchExecutionOutcome, String> {
+    let mut remote_contacted = false;
+    run_search_with_endpoints_tracked(req, key_lookup, &mut remote_contacted)
+}
+
+pub(crate) fn run_search_with_endpoints_tracked(
+    req: &SearchRequest<'_>,
+    key_lookup: impl Fn(&str) -> Option<String>,
+    remote_contacted: &mut bool,
+) -> Result<SearchExecutionOutcome, String> {
     let &SearchRequest {
         settings,
         query,
@@ -1332,13 +1381,16 @@ pub(crate) fn run_search_with_endpoints(
                     return None;
                 };
                 search_tavily(
-                    &effective_query,
-                    effective_max,
-                    &effective_focus,
-                    &key,
-                    &endpoints.tavily_url,
-                    proxy_policy,
-                    allow_private_test,
+                    &AuthenticatedSearchParams {
+                        query: &effective_query,
+                        max_results: effective_max,
+                        focus: &effective_focus,
+                        api_key: &key,
+                        endpoint: &endpoints.tavily_url,
+                        proxy_policy,
+                        allow_private_test,
+                    },
+                    remote_contacted,
                 )
             }
             "exa" => {
@@ -1347,13 +1399,16 @@ pub(crate) fn run_search_with_endpoints(
                     return None;
                 };
                 search_exa(
-                    &effective_query,
-                    effective_max,
-                    &effective_focus,
-                    &key,
-                    &endpoints.exa_url,
-                    proxy_policy,
-                    allow_private_test,
+                    &AuthenticatedSearchParams {
+                        query: &effective_query,
+                        max_results: effective_max,
+                        focus: &effective_focus,
+                        api_key: &key,
+                        endpoint: &endpoints.exa_url,
+                        proxy_policy,
+                        allow_private_test,
+                    },
+                    remote_contacted,
                 )
             }
             "serper" => {
@@ -1368,6 +1423,7 @@ pub(crate) fn run_search_with_endpoints(
                     &endpoints.serper_url,
                     proxy_policy,
                     allow_private_test,
+                    remote_contacted,
                 )
             }
             "brave" => {
@@ -1382,6 +1438,7 @@ pub(crate) fn run_search_with_endpoints(
                     &endpoints.brave_url,
                     proxy_policy,
                     allow_private_test,
+                    remote_contacted,
                 )
             }
             "searxng" => {
@@ -1396,6 +1453,7 @@ pub(crate) fn run_search_with_endpoints(
                     settings.allow_local_searxng,
                     proxy_policy,
                     allow_private_test,
+                    remote_contacted,
                 )
             }
             "duckduckgo" => search_duckduckgo(
@@ -1404,6 +1462,7 @@ pub(crate) fn run_search_with_endpoints(
                 &endpoints.duckduckgo_url,
                 proxy_policy,
                 allow_private_test,
+                remote_contacted,
             ),
             "bing" => search_bing_rss(
                 &effective_query,
@@ -1411,6 +1470,7 @@ pub(crate) fn run_search_with_endpoints(
                 &endpoints.bing_rss_url,
                 proxy_policy,
                 allow_private_test,
+                remote_contacted,
             ),
             other => {
                 attempt_errors.push(format!("unknown provider {other}"));
@@ -1484,6 +1544,7 @@ pub fn execute_web_search(root: &Path, input: &Value, proxy_policy: ProxyPolicy)
         return json!({
             "ok": false,
             "tool_id": "web_search",
+            "remote_contacted": false,
             "remote_touched": false,
             "error": "WEB_SEARCH_DISABLED: Agent web search is disabled in Settings.",
         });
@@ -1503,7 +1564,8 @@ pub fn execute_web_search(root: &Path, input: &Value, proxy_policy: ProxyPolicy)
         .map(|n| usize::try_from(n).unwrap_or(WEB_SEARCH_MAX_RESULTS))
         .unwrap_or(WEB_SEARCH_MAX_RESULTS);
 
-    match run_search_with_endpoints(
+    let mut remote_contacted = false;
+    match run_search_with_endpoints_tracked(
         &SearchRequest {
             settings: &settings,
             query,
@@ -1519,10 +1581,12 @@ pub fn execute_web_search(root: &Path, input: &Value, proxy_policy: ProxyPolicy)
                 .ok()
                 .flatten()
         },
+        &mut remote_contacted,
     ) {
         Ok(outcome) => json!({
             "ok": true,
-            "remote_touched": !outcome.cached,
+            "remote_contacted": remote_contacted,
+            "remote_touched": remote_contacted,
             "provider": outcome.provider,
             "query": outcome.query,
             "focus": outcome.focus,
@@ -1532,7 +1596,8 @@ pub fn execute_web_search(root: &Path, input: &Value, proxy_policy: ProxyPolicy)
         Err(err) => json!({
             "ok": false,
             "tool_id": "web_search",
-            "remote_touched": !is_local_preflight_web_error(&err),
+            "remote_contacted": remote_contacted,
+            "remote_touched": remote_contacted,
             "query": query,
             "error": err,
         }),
@@ -2117,5 +2182,138 @@ mod tests {
             execute_web_search(&dir, &json!({ "query": "NISAR" }), ProxyPolicy::Direct);
         assert_eq!(search_disabled["ok"], json!(false));
         assert_eq!(search_disabled["remote_touched"], json!(false));
+    }
+
+    #[test]
+    fn redirect_blocked_after_network_io_still_marks_remote_contacted() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-web-tools-contacted-{}-{}",
+            std::process::id(),
+            insar_agent::web::generate_web_nonce()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = CleanDir(dir.clone());
+
+        // 1. Local preflight SSRF rejection before ANY network I/O -> remote_contacted=false
+        let preflight = execute_web_fetch(
+            &dir,
+            &json!({ "url": "http://127.0.0.1:8080/admin" }),
+            ProxyPolicy::Direct,
+        );
+        assert_eq!(preflight["ok"], json!(false));
+        assert_eq!(preflight["remote_contacted"], json!(false));
+        assert!(preflight["error"]
+            .as_str()
+            .unwrap()
+            .contains("SSRF_BLOCKED"));
+
+        // 2. Network I/O dispatched first, redirect later blocked as SSRF_BLOCKED -> remote_contacted=true
+        let (redir_url, _rx) = spawn_test_server(vec![(
+            "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/".to_owned(),
+            String::new(),
+        )]);
+        save_web_search_settings_at(
+            &dir,
+            &WebSearchSettings {
+                enabled: true,
+                provider: WebSearchProvider::Searxng,
+                searxng_url: redir_url,
+                allow_local_searxng: true,
+            },
+        )
+        .unwrap();
+        let post_io_ssrf =
+            execute_web_search(&dir, &json!({ "query": "metadata" }), ProxyPolicy::Direct);
+        assert_eq!(post_io_ssrf["ok"], json!(false));
+        assert!(post_io_ssrf["error"]
+            .as_str()
+            .unwrap()
+            .contains("SSRF_BLOCKED"));
+        assert_eq!(post_io_ssrf["remote_contacted"], json!(true));
+        assert_eq!(post_io_ssrf["remote_touched"], json!(true));
+    }
+
+    #[test]
+    fn searxng_blocks_public_cross_origin_redirects_and_uses_pinned_direct_for_local_same_origin() {
+        // 1. Cross-origin redirect to a PUBLIC host MUST be forbidden on SearXNG
+        let (cross_url, _rx) = spawn_test_server(vec![(
+            "HTTP/1.1 302 Found\r\nLocation: https://other-public.example.org/search?q=1"
+                .to_owned(),
+            String::new(),
+        )]);
+        let mut contacted = false;
+        let cross_err = run_search_with_endpoints_tracked(
+            &SearchRequest {
+                settings: &WebSearchSettings {
+                    enabled: true,
+                    provider: WebSearchProvider::Searxng,
+                    searxng_url: cross_url,
+                    allow_local_searxng: true,
+                },
+                query: "nisar",
+                focus: "general",
+                max_results: 3,
+                proxy_policy: ProxyPolicy::Direct,
+                endpoints: &SearchEndpoints::default(),
+                use_cache: false,
+                allow_private_test: true,
+            },
+            |_| None,
+            &mut contacted,
+        )
+        .unwrap_err();
+        assert!(cross_err.contains("SSRF_BLOCKED"), "{cross_err}");
+        assert!(cross_err.contains("cross-origin"), "{cross_err}");
+        assert!(contacted);
+
+        // 2. Opted-in local SearXNG same-origin self-redirect succeeds on hop 0 + hop 1
+        // AND bypasses configured manual proxy (pinned direct IP on all hops!)
+        let dead_proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_proxy_port = dead_proxy_listener.local_addr().unwrap().port();
+        drop(dead_proxy_listener);
+        let dead_manual_proxy = ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", dead_proxy_port).unwrap(),
+        );
+
+        let (local_url, rx) = spawn_test_server(vec![
+            (
+                "HTTP/1.1 302 Found\r\nLocation: /search?q=nisar&page=2".to_owned(),
+                String::new(),
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_owned(),
+                json!({"results":[{"url":"https://sougis.com/","title":"SouGIS","content":"Open dir"}]}).to_string(),
+            ),
+        ]);
+        let res = run_search_with_endpoints(
+            &SearchRequest {
+                settings: &WebSearchSettings {
+                    enabled: true,
+                    provider: WebSearchProvider::Searxng,
+                    searxng_url: local_url,
+                    allow_local_searxng: true,
+                },
+                query: "nisar",
+                focus: "data",
+                max_results: 3,
+                proxy_policy: dead_manual_proxy,
+                endpoints: &SearchEndpoints::default(),
+                use_cache: false,
+                allow_private_test: true,
+            },
+            |_| None,
+        )
+        .expect(
+            "opted-in same-origin local SearXNG redirect should succeed bypassing manual proxy",
+        );
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].domain, "sougis.com");
+        assert_eq!(rx.join().unwrap().len(), 2);
     }
 }

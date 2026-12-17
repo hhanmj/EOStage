@@ -6272,14 +6272,14 @@ fn process_web_tool_output(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let preflight_only = raw_err.starts_with("WEB_SEARCH_DISABLED")
+        let explicit_contact = summary
+            .get("remote_contacted")
+            .or_else(|| summary.get("remote_touched"))
+            .and_then(Value::as_bool);
+        let preflight_only_fallback = raw_err.starts_with("WEB_SEARCH_DISABLED")
             || raw_err.starts_with("INVALID_URL")
-            || raw_err.starts_with("INVALID_QUERY")
-            || raw_err.starts_with("SSRF_BLOCKED");
-        let touched_remote = match summary.get("remote_touched").and_then(Value::as_bool) {
-            Some(flag) => flag,
-            None => !preflight_only,
-        };
+            || raw_err.starts_with("INVALID_QUERY");
+        let contacted_remote = explicit_contact.unwrap_or(!preflight_only_fallback);
         if let Some(obj) = summary.as_object_mut() {
             if !raw_err.is_empty() {
                 let safe_err = crate::web::sanitize_web_prose_for_trace(&raw_err);
@@ -6292,8 +6292,9 @@ fn process_web_tool_output(
             {
                 obj.insert("message".to_owned(), Value::String(msg));
             }
+            obj.insert("remote_contacted".to_owned(), Value::Bool(contacted_remote));
         }
-        if touched_remote {
+        if contacted_remote {
             web_tainted.store(true, Ordering::Release);
             return true;
         }
@@ -7094,10 +7095,15 @@ where
                     }
                 }
                 if matches!(call.name.as_str(), "web_search" | "web_fetch") {
-                    let sources = lock(&self.source_ledger).all_sources();
-                    if !sources.is_empty() {
-                        if let Some(obj) = payload.as_object_mut() {
+                    if let Some(obj) = payload.as_object_mut() {
+                        let sources = lock(&self.source_ledger).all_sources();
+                        if !sources.is_empty() {
                             obj.insert("web_sources".into(), json!(sources));
+                        }
+                        if let Some(rc) =
+                            summary.and_then(|s| s.get("remote_contacted").and_then(Value::as_bool))
+                        {
+                            obj.insert("remote_contacted".into(), Value::Bool(rc));
                         }
                     }
                 }
@@ -7801,12 +7807,35 @@ where
                             )
                         };
                         if became_tainted {
-                            self.host.save_session_web_taint_for_run(
+                            if let Err(persist_err) = self.host.save_session_web_taint_for_run(
                                 &self.session_id,
                                 self.run_epoch,
                                 &self.truncated,
                                 true,
-                            );
+                            ) {
+                                let fail_summary = json!({
+                                    "ok": false,
+                                    "tool_id": call.name,
+                                    "code": "WEB_TAINT_PERSIST_FAILED",
+                                    "remote_contacted": true,
+                                    "error": crate::web::sanitize_web_prose_for_trace(&persist_err),
+                                    "message_zh": "会话网页污染状态持久化失败，已按安全策略中止本次网页结果返回并锁定当前会话副作用。",
+                                });
+                                self.note_failure();
+                                {
+                                    let mut writer = lock(&self.writer);
+                                    self.host.record_denial(
+                                        &mut writer,
+                                        &json!({
+                                            "tool_id": call.name,
+                                            "code": "WEB_TAINT_PERSIST_FAILED",
+                                        }),
+                                    );
+                                }
+                                round("failed", true, Some(&fail_summary));
+                                *lock(&self.failure) = Some("web_taint_persist_failed");
+                                return Err(ModelError::new(ErrorKind::Capability, None));
+                            }
                         }
                     }
                     let safe_in = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
@@ -11093,17 +11122,79 @@ where
         }
     }
 
+    fn session_dir_has_web_activity_fail_closed(dir: &Path) -> bool {
+        use std::io::BufRead;
+        let path = dir.join("events.jsonl");
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true, // fail closed if retained stream cannot be read
+        };
+        let mut active_web_calls = std::collections::HashSet::<String>::new();
+        for line in std::io::BufReader::new(file).lines() {
+            let Ok(line) = line else {
+                return true;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<StreamEvent>(trimmed) else {
+                return true; // fail closed on unreadable/corrupted event record
+            };
+            if event.kind != "tool_round" {
+                continue;
+            }
+            let tool_id = event
+                .payload
+                .get("tool_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !matches!(tool_id, "web_search" | "web_fetch") {
+                continue;
+            }
+            let call_id = event
+                .payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let status = event
+                .payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let explicit_no_contact = event
+                .payload
+                .get("remote_contacted")
+                .and_then(Value::as_bool)
+                == Some(false);
+            if status == "failed" && explicit_no_contact {
+                active_web_calls.remove(&call_id);
+            } else {
+                active_web_calls.insert(call_id);
+            }
+        }
+        !active_web_calls.is_empty()
+    }
+
     fn load_session_web_taint(&self, session_id: &str) -> bool {
         let Ok(dir) = self.session_dir(session_id) else {
-            return false;
+            return true;
         };
         let _files = lock(&self.files);
-        let Ok(bytes) = fs::read(dir.join(WEB_TAINT_STATE_FILE)) else {
-            return false;
-        };
-        serde_json::from_slice::<SessionWebTaintState>(&bytes)
-            .map(|s| s.web_tainted)
-            .unwrap_or(false)
+        let path = dir.join(WEB_TAINT_STATE_FILE);
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<SessionWebTaintState>(&bytes) {
+                Ok(state) if state.web_tainted => true,
+                Ok(_) => Self::session_dir_has_web_activity_fail_closed(&dir),
+                Err(_) => true, // corrupted taint file -> fail closed
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Self::session_dir_has_web_activity_fail_closed(&dir)
+            }
+            Err(_) => true, // unreadable taint file -> fail closed
+        }
     }
 
     fn save_session_web_taint_for_run(
@@ -11112,29 +11203,30 @@ where
         run_epoch: u64,
         truncated: &AtomicBool,
         tainted: bool,
-    ) {
+    ) -> Result<(), String> {
         if truncated.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
-        let Ok(dir) = self.session_dir(session_id) else {
-            return;
-        };
+        let dir = self
+            .session_dir(session_id)
+            .map_err(|_| "WEB_TAINT_PERSIST_FAILED: session directory unavailable".to_owned())?;
         let state = SessionWebTaintState {
             web_tainted: tainted,
         };
-        let Ok(bytes) = serde_json::to_vec(&state) else {
-            return;
-        };
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|e| format!("WEB_TAINT_PERSIST_FAILED: serialize error: {e}"))?;
         let files = lock(&self.files);
         if truncated.load(Ordering::Acquire)
             || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
         {
-            return;
+            return Ok(());
         }
         let tmp = dir.join(WEB_TAINT_STATE_TMP_FILE);
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(tmp, dir.join(WEB_TAINT_STATE_FILE));
-        }
+        fs::write(&tmp, bytes)
+            .map_err(|e| format!("WEB_TAINT_PERSIST_FAILED: write failed: {e}"))?;
+        fs::rename(&tmp, dir.join(WEB_TAINT_STATE_FILE))
+            .map_err(|e| format!("WEB_TAINT_PERSIST_FAILED: rename failed: {e}"))?;
+        Ok(())
     }
 
     fn load_session_verified_admin_codes(&self, session_id: &str) -> LoadedAdminVerification {

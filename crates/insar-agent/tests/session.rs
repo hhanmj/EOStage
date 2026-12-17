@@ -17094,3 +17094,208 @@ fn web_taint_persists_across_turns_and_gates_mutating_mcp_tools() {
     let session_dir = f.root.join("agent").join("sessions").join(&f.session);
     assert!(!session_dir.join("web_taint.json").exists());
 }
+
+#[test]
+fn ssrf_redirect_blocked_after_remote_contact_and_taint_storage_errors_fail_closed() {
+    use insar_agent_model::ToolDescription;
+
+    // 1. remote_contacted=true with SSRF_BLOCKED error MUST still taint the session
+    let f1 = fixture(
+        "web-post-io-ssrf-taint",
+        vec![
+            tool_turn(
+                "wf-redir-ssrf",
+                "web_fetch",
+                json!({"url": "https://public.example.org/redirect"}),
+            ),
+            tool_turn(
+                "dl-after-ssrf",
+                "open_geodata_query",
+                json!({"dataset": "aws_sentinel1_grd", "tool_name": "download", "output_path": "z.zip"}),
+            ),
+            raw_turn("Refused after remote SSRF redirect."),
+        ],
+    );
+    *f1.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "web_fetch".into(),
+            description: "web fetch".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "open_geodata_query".into(),
+            description: "open geodata".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    *f1.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": false,
+        "tool_id": "web_fetch",
+        "remote_contacted": true,
+        "error": "SSRF_BLOCKED: SearXNG cross-origin redirects are forbidden"
+    }));
+    f1.host
+        .permission_mode_set_session(&f1.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f1.host
+        .send(
+            &f1.session,
+            "Fetch redirect then download",
+            SendContext::default(),
+        )
+        .unwrap();
+    let _c1 = f1.wait_for("conclusion");
+    let page1 = f1.host.stream_poll(&f1.session, 0).unwrap();
+    let dl_failed = page1
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "tool_round"
+                && e.payload["call_id"] == "dl-after-ssrf"
+                && e.payload["status"] == "failed"
+        })
+        .expect("download after post-network SSRF redirect block must still be tainted & denied");
+    assert_eq!(dl_failed.payload["tool_id"], json!("open_geodata_query"));
+
+    // 2. Corrupt or missing web_taint.json + event recovery fail closed across turns
+    let f2 = fixture(
+        "web-taint-storage-errors",
+        vec![
+            tool_turn("ws-1", "web_search", json!({"query": "NISAR"})),
+            raw_turn("Turn 1 complete."),
+            tool_turn("plan-corrupt", "propose_plan", pause_plan(1)),
+            raw_turn("Turn 2 approved after corrupt taint recovery."),
+            tool_turn("plan-missing", "propose_plan", pause_plan(1)),
+            raw_turn("Turn 3 approved after missing file recovery."),
+        ],
+    );
+    {
+        let mut store = f2.host.service().store.lock().unwrap();
+        seed_task(&mut store, &f2.root);
+    }
+    *f2.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "web_search".into(),
+        description: "web search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    f2.host
+        .permission_mode_set_session(&f2.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+
+    // Turn 1 writes valid web_taint.json
+    f2.host
+        .send(&f2.session, "Search NISAR", SendContext::default())
+        .unwrap();
+    let c_t1 = f2.wait_for("conclusion");
+    let session_dir = f2.root.join("agent").join("sessions").join(&f2.session);
+
+    // Corrupt web_taint.json -> Turn 2 MUST fail closed and still require confirm_card
+    std::fs::write(session_dir.join("web_taint.json"), b"{corrupt-json").unwrap();
+    let run2 = f2
+        .host
+        .send(
+            &f2.session,
+            "Pause with corrupt taint",
+            SendContext::default(),
+        )
+        .unwrap();
+    let card2 = f2.wait_for("confirm_card");
+    assert_eq!(card2.payload["run_id"], json!(run2));
+    f2.host
+        .plan_approve(
+            card2.payload["plan_id"].as_str().unwrap(),
+            card2.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let c_t2 = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let page = f2.host.stream_poll(&f2.session, c_t1.seq).unwrap();
+            if let Some(ev) = page
+                .events
+                .into_iter()
+                .find(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run2))
+            {
+                break ev;
+            }
+            assert!(std::time::Instant::now() < deadline, "no turn 2 conclusion");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // Delete web_taint.json completely -> Turn 3 MUST recover taint from events.jsonl
+    let _ = std::fs::remove_file(session_dir.join("web_taint.json"));
+    let run3 = f2
+        .host
+        .send(
+            &f2.session,
+            "Pause with deleted taint file",
+            SendContext::default(),
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let card3 = loop {
+        let page = f2.host.stream_poll(&f2.session, c_t2.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "confirm_card" && e.payload["run_id"] == json!(run3))
+        {
+            break ev;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no turn 3 confirm_card"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    f2.host
+        .plan_approve(
+            card3.payload["plan_id"].as_str().unwrap(),
+            card3.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let _c_t3 = loop {
+        let page = f2.host.stream_poll(&f2.session, card3.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run3))
+        {
+            break ev;
+        }
+        assert!(std::time::Instant::now() < deadline, "no turn 3 conclusion");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    // 3. Persistence write failure on web_taint.json.tmp MUST fail closed (abort run, not silently ignore)
+    let f3 = fixture(
+        "web-taint-write-fail",
+        vec![
+            tool_turn("ws-write-fail", "web_search", json!({"query": "NISAR"})),
+            raw_turn("Should never be reached after taint persist failure"),
+        ],
+    );
+    *f3.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "web_search".into(),
+        description: "web search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    f3.host
+        .permission_mode_set_session(&f3.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    let sdir3 = f3.root.join("agent").join("sessions").join(&f3.session);
+    // Block fs::write to web_taint.json.tmp by creating a directory at that exact path
+    std::fs::create_dir_all(sdir3.join("web_taint.json.tmp")).unwrap();
+    f3.host
+        .send(
+            &f3.session,
+            "Trigger taint write error",
+            SendContext::default(),
+        )
+        .unwrap();
+    let err_ev = f3.wait_for("error");
+    assert_eq!(err_ev.payload["code"], json!("web_taint_persist_failed"));
+}
