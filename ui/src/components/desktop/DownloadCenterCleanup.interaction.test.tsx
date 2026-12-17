@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
-import { waitFor } from "@testing-library/react";
+import { waitFor, within } from "@testing-library/react";
 import { I18nProvider, setCurrentLocale } from "../../i18n/index.ts";
 import type { ApplicationTask } from "../../shell/api/types";
 import { DesktopTitlebar } from "./DesktopTitlebar";
@@ -1353,6 +1353,156 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
     assert.equal(fullTitleEl?.textContent, "NISAR");
     assert.equal(fullRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · RSLC");
     assert.equal(fullRow.querySelector('[data-testid="subset-scissors-badge"]'), null);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Mixed-level NISAR tasks show combined levels across row and detail view, legacy nisar_sband + title-only subset preserves scissor badge, and S1A stays Sentinel-1", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: {
+          task_id: request.task_id,
+          revision: 1,
+          page_index: 0,
+          page_size: request.page_size,
+          total_count: 2,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed",
+              bytes_completed: 1_000_000,
+              total_bytes: 1_000_000,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "mixed-item-1",
+                provider_id: "asf.nasa.earthdata",
+                display_name: "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139.h5",
+                acquisition_datetime: "2026-12-13T21:11:39Z",
+                footprint_geojson: null,
+                metadata: { band: "L", processing_level: "RSLC" },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+            {
+              ordinal: 1,
+              checked: true,
+              status: "completed",
+              bytes_completed: 1_200_000,
+              total_bytes: 1_200_000,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "mixed-item-2",
+                provider_id: "asf.nasa.earthdata",
+                display_name: "NISAR_L2_PR_GSLC_038_038_A_166_2005_DHDH_A_20261213T211139.h5",
+                acquisition_datetime: "2026-12-13T21:11:39Z",
+                footprint_geojson: null,
+                metadata: { band: "L", processing_level: "GSLC" },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    },
+  });
+
+  try {
+    const mixedNisar = makeParentSarTask({
+      task_id: "nisar-mixed-levels",
+      name: "NISAR",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+    });
+    const legacyTitleOnlySBand = makeParentSarTask({
+      task_id: "nisar-sband-title-only-legacy",
+      name: "NISAR S-Band RSLC · 字节区间裁剪",
+      provider: "nisar_sband",
+      source_provider_id: "nisar_sband",
+      dataset: "nisar_sband",
+      task_type: null,
+      status: "completed",
+      items_count: 1,
+      completed_items_count: 1,
+    });
+    const s1Control = makeParentSarTask({
+      task_id: "s1a-control",
+      name: "S1A_IW_SLC__1SDV_20260101T000000",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "completed",
+      items_count: 1,
+      completed_items_count: 1,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer open variant="page" tasks={[mixedNisar, legacyTitleOnlySBand, s1Control]} />
+      </I18nProvider>,
+    );
+
+    const filterButtons = Array.from(view.container.querySelectorAll("button")).map((btn) =>
+      (btn.textContent || "").replace(/\s+/g, " ").trim(),
+    );
+    assert.ok(filterButtons.some((txt) => txt === "NISAR2" || txt === "NISAR 2"), `Expected NISAR2 pill in ${JSON.stringify(filterButtons)}`);
+    assert.ok(filterButtons.some((txt) => txt.includes("Sentinel-1 SLC")), `Expected Sentinel-1 SLC pill in ${JSON.stringify(filterButtons)}`);
+
+    await waitFor(() => {
+      const mixedRow = view.container.querySelector('[data-task-id="nisar-mixed-levels"]');
+      assert.equal(mixedRow?.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · RSLC / GSLC");
+    });
+
+    const legacyRow = view.container.querySelector('[data-task-id="nisar-sband-title-only-legacy"]') as HTMLElement;
+    assert.equal(legacyRow.querySelector("span.text-sm.font-semibold")?.textContent, "NISAR");
+    assert.equal(legacyRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
+    assert.equal(legacyRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+
+    const s1Row = view.container.querySelector('[data-task-id="s1a-control"]') as HTMLElement;
+    assert.equal(s1Row.querySelector('[data-testid="nisar-attribute-badge"]'), null);
+
+    // Inspect TaskDetailView for mixedNisar: must also show "L-Band · RSLC / GSLC"
+    const detailBtn = within(
+      view.container.querySelector('[data-task-id="nisar-mixed-levels"]') as HTMLElement,
+    ).getByRole("button", { name: /详情|Details/i });
+    fireEvent.click(detailBtn);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("detail-nisar-attribute-badge").textContent, "L-Band · RSLC / GSLC");
+    });
   } finally {
     clearTestDesktopShellBridge();
   }

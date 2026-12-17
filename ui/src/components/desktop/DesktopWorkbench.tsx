@@ -1698,6 +1698,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const loadMoreInFlightRef = useRef(false);
   const sourceSwitchGenerationRef = useRef(0);
   const modeSwitchGenerationRef = useRef(0);
+  const opticalDraftRequestSeqRef = useRef(0);
   const scientificModeRef = useRef(scientificMode);
   scientificModeRef.current = scientificMode;
   const activeSearchOwnerRef = useRef(0);
@@ -7637,7 +7638,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           count: prepCount,
           outputRoot,
           status: "preparing",
-          onRetry: () => executeDownloadTask(retryRequest),
+          onRetry: async () => {
+            await executeDownloadTask(retryRequest);
+          },
         };
         return preparationId
           ? prev.map((item) => item.id === prepId ? preparation : item)
@@ -7843,19 +7846,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
       }
       if (!hasTaskReceipt(taskRef)) {
+        const msg = translate("mapWorkbench.results.taskReceiptUnknown");
         if (prepId) {
           setPendingDownloadPreparations((prev) =>
             prev.map((item) =>
               item.id === prepId
-                ? { ...item, status: "failed", error: translate("mapWorkbench.results.taskReceiptUnknown") }
+                ? { ...item, status: "failed", error: msg }
                 : item,
             ),
           );
         }
         if (isCurrentRequest()) {
-          setTaskOutcomeNotice({ tone: "danger", text: translate("mapWorkbench.results.taskReceiptUnknown") });
+          setTaskOutcomeNotice({ tone: "danger", text: msg });
         }
-        return;
+        return { ok: false as const, errorMessage: msg };
       }
       await taskOverviewSource.refreshNow().catch((refreshErr) => {
         console.warn("Refresh task overview before clearing preparation error:", refreshErr);
@@ -7941,7 +7945,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             () => {
               setTaskOutcomeNotice({
                 tone: "neutral",
-                text: "已同步创建 30m 参考 DEM 下载任务",
+                text: translate("mapWorkbench.desktop.companionDemCreated"),
               });
             },
             {
@@ -7958,7 +7962,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           if (demRes.ok && notice) {
             notice = {
               ...notice,
-              text: `${notice.text} · 已同步创建 30m 参考 DEM 下载任务`,
+              text: translate("mapWorkbench.desktop.withCompanionDemSuffix", { base: notice.text }),
             };
           }
         }
@@ -8010,9 +8014,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return next;
         });
       }
+      return { ok: true as const };
     } catch (err) {
       const typedErr = err as TypedError;
       if (typedErr?.needs_account) {
+        const accountMsg =
+          (typeof typedErr.message_zh === "string" && typedErr.message_zh.trim()) ||
+          formatBridgeErrorValue(err) ||
+          translate("mapWorkbench.desktop.actionFailed");
         if (prepId) {
           setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
         }
@@ -8035,6 +8044,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : typedErr
           );
         }
+        return { ok: false as const, needsAccount: true as const, errorMessage: accountMsg };
       } else {
         const resolvedObj =
           err && typeof err === "object" ? (err as Record<string, unknown>) : null;
@@ -8055,6 +8065,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const outcome = resolvedMsg
           ? { tone: "danger" as const, text: resolvedMsg }
           : createTaskOutcomeNotice(err);
+        const errorText =
+          outcome?.text ||
+          (err instanceof Error && err.message.trim() ? err.message.trim() : null) ||
+          formatBridgeErrorValue(err) ||
+          translate("mapWorkbench.desktop.actionFailed");
         const fallbackAccountAction = explicitAccountId
           ? { actionAccountId: explicitAccountId, actionLabel: explicitActionLabel }
           : resolveAccountActionFromError(
@@ -8073,7 +8088,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 ? {
                     ...item,
                     status: "failed",
-                    error: outcome?.text || translate("mapWorkbench.desktop.actionFailed"),
+                    error: errorText,
                     ...(actionAccountId ? { actionAccountId } : {}),
                     ...(actionLabel ? { actionLabel } : {}),
                   }
@@ -8082,7 +8097,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           );
         }
         if (isCurrentRequest()) {
-          setTaskOutcomeNotice(outcome);
+          setTaskOutcomeNotice(outcome ?? { tone: "danger", text: errorText });
           const missingInErr = detectMissingComponentsFromError(err, { sourceDatumOrDataset: currentResourceId });
           if (missingInErr.length > 0) {
             setRuntimeComponentPrompt({
@@ -8092,6 +8107,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             });
           }
         }
+        return { ok: false as const, errorMessage: errorText };
       }
     } finally {
       if (stopOpticalObserver) {
@@ -9335,6 +9351,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
         const reqAgentSessionId = activeAgentSessionIdRef.current;
+        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
@@ -9362,7 +9379,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           isAgentIsolatedCall &&
           (effectivePageRouteRef.current !== "agent" ||
             activeAgentSessionIdRef.current !== reqAgentSessionId);
-        if (staleNonAgent || staleAgent) {
+        if (
+          !isMountedRef.current ||
+          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+          staleNonAgent ||
+          staleAgent
+        ) {
           return;
         }
         setDownloadConfirmationDraft(opticalDraft);
@@ -9544,6 +9566,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return;
         }
         if (isBandSelectableOpticalResource(grp.resourceId)) {
+          const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
           const opticalDraft = await buildOpticalDownloadDraft({
             resourceId: grp.resourceId,
             batchId: grp.batchId,
@@ -9559,6 +9582,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             aoiGeometryOverride: agentWs?.workingGeometry ?? null,
           });
           if (
+            !isMountedRef.current ||
+            opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
             effectivePageRouteRef.current !== "agent" ||
             activeAgentSessionIdRef.current !== agentSid
           ) {
@@ -9995,6 +10020,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const targetResourceId = activeResourceId;
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
+        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
@@ -10008,6 +10034,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           prefillOpticalDelivery: batchSettings?.opticalDelivery,
         });
         if (
+          !isMountedRef.current ||
+          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
           sourceSwitchGenerationRef.current !== reqSourceGen ||
           modeSwitchGenerationRef.current !== reqModeGen ||
           activeResourceIdRef.current !== targetResourceId
@@ -10198,6 +10226,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const targetResourceId = activeResourceId;
       const reqSourceGen = sourceSwitchGenerationRef.current;
       const reqModeGen = modeSwitchGenerationRef.current;
+      const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
       const opticalDraft = await buildOpticalDownloadDraft({
         resourceId: targetResourceId,
         batchId: currentView.batch_id,
@@ -10211,6 +10240,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         prefillOpticalDelivery: batchSettings?.opticalDelivery,
       });
       if (
+        !isMountedRef.current ||
+        opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
         sourceSwitchGenerationRef.current !== reqSourceGen ||
         modeSwitchGenerationRef.current !== reqModeGen ||
         activeResourceIdRef.current !== targetResourceId
@@ -13624,7 +13655,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           duplicatePolicy={downloadDuplicatePolicy}
           onDuplicatePolicyChange={setDownloadDuplicatePolicy}
           onOutputRootChange={setDownloadTargetOutputDir}
-          onCancel={() => setDownloadConfirmationDraft(null)}
+          onCancel={() => {
+            opticalDraftRequestSeqRef.current += 1;
+            setDownloadConfirmationDraft(null);
+          }}
           onOpenAccountSettings={(accountId) => {
             if (
               downloadConfirmationDraft?.acquisition.frozenParameters?.download_orbit === true ||
@@ -13697,7 +13731,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 () => {
                   setTaskOutcomeNotice({
                     tone: "neutral",
-                    text: "已同步创建 30m 参考 DEM 下载任务",
+                    text: translate("mapWorkbench.desktop.companionDemCreated"),
                   });
                 },
                 {
@@ -14047,7 +14081,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setDownloadConfirmationDraft(null);
               setTaskOutcomeNotice({
                 tone: "neutral",
-                text: "所选影像已全部存在于目标目录，已按「跳过已有文件」策略略过。",
+                text: translate("mapWorkbench.desktop.allSkippedExisting"),
               });
               return;
             }
@@ -14152,7 +14186,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               confirmedCompanions?.demExportSarscape ??
               companionStateRef.current.demExportSarscape ??
               true;
-            setConfirmedDownloadSettings({
+            const nextConfirmedSettings = {
               batchId: confirmed.sourceBatchId,
               outputRoot: confirmed.outputRoot,
               concurrency: confirmed.concurrency,
@@ -14167,10 +14201,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   }
                 : {}),
               ...(opticalDelivery ? { opticalDelivery } : {}),
-            });
-            setDownloadConfirmationDraft(null);
-            setDownloadDrawerOpen(true);
-            await executeDownloadTask({
+            };
+            const execResult = await executeDownloadTask({
               batchId: confirmed.sourceBatchId,
               revision: confirmed.sourceBatchRevision,
               itemIds,
@@ -14191,6 +14223,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               opticalDelivery,
               reacquireRequested: downloadDuplicatePolicy === "overwrite",
             });
+            if (!execResult.ok) {
+              throw new Error(execResult.errorMessage);
+            }
+            opticalDraftRequestSeqRef.current += 1;
+            setConfirmedDownloadSettings(nextConfirmedSettings);
+            setDownloadConfirmationDraft(null);
+            setDownloadDrawerOpen(true);
           }}
         />
       )}

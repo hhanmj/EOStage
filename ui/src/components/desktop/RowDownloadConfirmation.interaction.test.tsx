@@ -611,3 +611,118 @@ test("SAR companion toggles (GACOS, DEM, WGS84 ellipsoid, SARscape) prefill the 
   fireEvent.click(within(thirdDialog).getByRole("button", { name: "取消", exact: true }));
   await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
 });
+
+test("primary task creation failure keeps confirmation dialog open with Retry, never starts companion DEM, and Retry succeeds", async () => {
+  const { taskCalls, demCalls } = installBridge(SAR_RESOURCE_ID, "sar", { withDemCore: true });
+  const prevBase = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+  let failOnce = true;
+  registerTestDesktopShellBridge({
+    ...prevBase,
+    application: {
+      ...prevBase.application,
+      unified: {
+        ...prevBase.application.unified,
+        createTask: async (batchId, revision, itemIds, options) => {
+          taskCalls.push({ batchId, revision, itemIds, options });
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("主下载队列创建被拒绝");
+          }
+          return { task_id: `task-${taskCalls.length}`, revision: 1, status: "queued", created: true };
+        },
+      },
+    },
+  });
+
+  const rendered = await renderWorkbench();
+  fireEvent.click(rowDownload(rendered, 1));
+  const dialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(dialog).getByTestId("confirm-checkbox-dem"));
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+  await waitFor(() => assert.equal(taskCalls.length, 1));
+  const retryBtn = await within(dialog).findByTestId("confirm-retry-btn");
+  assert.ok(within(dialog).getByRole("alert").textContent?.includes("主下载队列创建被拒绝"));
+  assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) !== null);
+  assert.equal(demCalls.length, 0, "companion DEM MUST NOT be started when primary download creation fails");
+
+  fireEvent.click(retryBtn);
+  await waitFor(() => assert.equal(taskCalls.length, 2));
+  await waitFor(() => assert.equal(demCalls.length, 1));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+});
+
+test("same-source optical async draft race ignores stale earlier response and never re-opens dismissed dialog", async () => {
+  installBridge(OPTICAL_RESOURCE_ID, "optical");
+  const prevBase = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+  let statusCallCount = 0;
+  let releaseFirstStatus: (() => void) | null = null;
+
+  registerTestDesktopShellBridge({
+    ...prevBase,
+    application: {
+      ...prevBase.application,
+      cdseSessionStatus: () => {
+        statusCallCount += 1;
+        if (statusCallCount === 1) {
+          return new Promise((resolve) => {
+            releaseFirstStatus = () =>
+              resolve({
+                ok: true as const,
+                status: {
+                  network_mode: "direct" as const,
+                  authenticated: true,
+                  refresh_available: true,
+                  expires_in_seconds: 600,
+                },
+              });
+          });
+        }
+        return Promise.resolve({
+          ok: true as const,
+          status: {
+            network_mode: "direct" as const,
+            authenticated: true,
+            refresh_available: true,
+            expires_in_seconds: 600,
+          },
+        });
+      },
+    },
+  });
+
+  const rendered = await renderWorkbench(OPTICAL_RESOURCE_ID);
+  // Start slow draft #1 (row 1), then fast draft #2 (row 2) on the exact same optical source
+  fireEvent.click(rowDownload(rendered, 1, "optical"));
+  await waitFor(() => assert.equal(statusCallCount, 1));
+  fireEvent.click(rowDownload(rendered, 2, "optical"));
+
+  const dialogForRow2 = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(dialogForRow2).getByTestId("toggle-scene-manifest"));
+  assert.ok(dialogForRow2.textContent?.includes("s2-item-2"));
+
+  // Resolve delayed draft #1 -> must be ignored and must not overwrite row 2's confirmation
+  releaseFirstStatus?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const currentDialog = rendered.getByRole("dialog", { name: "确认下载任务" });
+  assert.ok(currentDialog.textContent?.includes("s2-item-2"));
+  assert.equal(currentDialog.textContent?.includes("s2-item-1"), false);
+
+  // Also test cancelling a slow request before it resolves never re-opens dismissed dialog
+  statusCallCount = 0;
+  releaseFirstStatus = null;
+  fireEvent.click(within(currentDialog).getByRole("button", { name: "取消", exact: true }));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+
+  fireEvent.click(rowDownload(rendered, 1, "optical"));
+  await waitFor(() => assert.equal(statusCallCount, 1));
+  // Open fast draft #2 and cancel it, then resolve slow #1 -> dialog stays closed
+  fireEvent.click(rowDownload(rendered, 2, "optical"));
+  const fastDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(fastDialog).getByRole("button", { name: "取消", exact: true }));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+
+  releaseFirstStatus?.();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null);
+});

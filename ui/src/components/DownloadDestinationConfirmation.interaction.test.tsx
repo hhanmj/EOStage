@@ -927,3 +927,42 @@ test("companion checkboxes (Orbit/GACOS/DEM) share unified rounded-square shape 
     assert.match(radio.className, /rounded-full/);
   }
 });
+
+test("keyboard Escape cancels when idle, stays disabled while submitting, and Enter submits confirmation", async () => {
+  let cancelCount = 0;
+  let releaseSubmit: (() => void) | null = null;
+  let confirmCount = 0;
+
+  render(
+    <DownloadDestinationConfirmation
+      draft={draft()}
+      chooseDirectory={async () => null}
+      onCancel={() => {
+        cancelCount += 1;
+      }}
+      onConfirm={() => {
+        confirmCount += 1;
+        return new Promise<void>((resolve) => {
+          releaseSubmit = resolve;
+        });
+      }}
+    />,
+  );
+
+  const dialog = screen.getByRole("dialog", { name: "确认下载任务" });
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  assert.equal(cancelCount, 1);
+
+  const outputInput = screen.getByLabelText("目的目录");
+  fireEvent.keyDown(outputInput, { key: "Enter" });
+  await waitFor(() => assert.equal(confirmCount, 1));
+
+  // Escape while busy/submitting must NOT dismiss confirmation
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  assert.equal(cancelCount, 1);
+
+  await act(async () => {
+    releaseSubmit?.();
+  });
+  await waitFor(() => assert.equal(screen.queryByRole("dialog", { name: "确认下载任务" }), null));
+});

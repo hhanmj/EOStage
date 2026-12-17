@@ -2251,15 +2251,13 @@ export function TaskDetailView({
   const bboxLabel = formatTaskBbox(effectiveBbox);
 
   const domainLabel = t(classifyTaskDomain(task).labelKey);
-  const firstPageHierarchyItem = pageItems[0]
-    ? {
-        item_id: pageItems[0].item.item_id,
-        display_name: pageItems[0].item.display_name,
-        destination: pageItems[0].destination,
-        metadata: pageItems[0].item.metadata,
-      }
-    : null;
-  const detailNisarMeta = nisarTaskHierarchyMeta(task, firstPageHierarchyItem);
+  const allPageHierarchyItems = pageItems.map((entry) => ({
+    item_id: entry.item.item_id,
+    display_name: entry.item.display_name,
+    destination: entry.destination,
+    metadata: entry.item.metadata,
+  }));
+  const detailNisarMeta = nisarTaskHierarchyMeta(task, allPageHierarchyItems);
   const resolvedProviderLabel = resolveTaskDetailProviderLabel(
     task,
     detailKind,

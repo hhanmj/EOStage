@@ -14,7 +14,9 @@ export type NisarProductLevel =
 
 export interface NisarTaskHierarchyMeta {
   band: NisarRadarBand | null;
+  bands: readonly NisarRadarBand[];
   productType: NisarProductLevel | null;
+  productTypes: readonly NisarProductLevel[];
   attributeLabel: string | null;
   isSubset: boolean;
 }
@@ -77,8 +79,69 @@ function isDemOrNonRadarNisarExclusion(
   );
 }
 
+const NISAR_BAND_ORDER: readonly NisarRadarBand[] = ["L-Band", "S-Band"];
+const NISAR_PRODUCT_LEVEL_ORDER: readonly NisarProductLevel[] = [
+  "RSLC",
+  "GSLC",
+  "GCOV",
+  "GUNW",
+  "GOFF",
+  "RIFG",
+  "RUNW",
+  "ROFF",
+  "SME2",
+];
+
+function hasExplicitNisarToken(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return false;
+  return (
+    /(?:^|[^a-z0-9])nisar(?:[^a-z0-9]|$)/i.test(value) ||
+    /nisar(?:[._-]?(?:s|l)(?:band)?|_hdf5_subset|_products|_asf_cmr|_subset|_complete|_dem)/i.test(
+      value,
+    )
+  );
+}
+
+function isNisarSubsetTaskIndicators(
+  task: Pick<
+    NisarTaskClassificationInput,
+    "task_type" | "dataset" | "provider" | "source_provider_id" | "name"
+  >,
+  items: readonly NisarHierarchyItemInput[],
+): boolean {
+  const taskType = (task.task_type || "").trim().toLowerCase();
+  const dsLower = (task.dataset || "").trim().toLowerCase();
+  const spLower = (task.source_provider_id || "").trim().toLowerCase();
+  const provLower = (task.provider || "").trim().toLowerCase();
+  const nameRaw = (task.name || "").trim();
+  if (
+    taskType === "nisar_subset" ||
+    taskType === "remote_derived_subset_v2" ||
+    dsLower.includes("nisar_hdf5_subset") ||
+    spLower.includes("nisar_hdf5_subset") ||
+    provLower.includes("nisar_subset")
+  ) {
+    return true;
+  }
+  if (/字节区间裁剪|range\s*subset|http\s*range|バイト範囲切り出し|aoi\s*子集/i.test(nameRaw)) {
+    return true;
+  }
+  return items.some((item) => {
+    const meta = item.metadata;
+    if (!meta || typeof meta !== "object") return false;
+    return (
+      meta.subset_execution_mode === "http_range" ||
+      meta.nisar_subset_transfer_mode === "remote_range" ||
+      Boolean(meta.nisar_subset_prepared_intent_v2_envelope) ||
+      Array.isArray(meta.subset_frequencies) ||
+      Array.isArray(meta.subset_datasets)
+    );
+  });
+}
+
 /**
- * 判断任务是否属于 NISAR 雷达影像任务（排除 NISAR_DEM 高程任务与非 NISAR 的 Bhoonidhi 光学/EOS-04 任务）。
+ * 判断任务是否属于 NISAR 雷达影像任务（排除 NISAR_DEM 高程任务与非 NISAR 的 Sentinel-1 / Bhoonidhi 光学 / EOS-04 任务）。
  */
 export function isNisarRadarTask(
   task: NisarTaskClassificationInput | null | undefined,
@@ -91,14 +154,30 @@ export function isNisarRadarTask(
   const taskType = (task.task_type || "").trim().toLowerCase();
   const name = (task.name || "").trim().toLowerCase();
 
-  return (
+  const hasAuthoritativeNisarSource =
     taskType.startsWith("nisar") ||
     dataset === "bhoonidhi_sband_products" ||
     sourceProvider === "open_geodata.bhoonidhi_sband_products" ||
-    dataset.includes("nisar") ||
-    sourceProvider.includes("nisar") ||
-    provider.includes("nisar") ||
-    name.includes("nisar")
+    hasExplicitNisarToken(dataset) ||
+    hasExplicitNisarToken(sourceProvider);
+
+  const isExplicitSentinel1 =
+    taskType.startsWith("sentinel1") ||
+    dataset === "sentinel-1" ||
+    dataset === "sentinel1" ||
+    /^s1[abc]_/i.test(dataset) ||
+    /^s1[abc]_/i.test(name) ||
+    sourceProvider.includes("sentinel-1") ||
+    sourceProvider.includes("sentinel1");
+
+  if (isExplicitSentinel1 && !hasAuthoritativeNisarSource) {
+    return false;
+  }
+
+  return (
+    hasAuthoritativeNisarSource ||
+    hasExplicitNisarToken(provider) ||
+    hasExplicitNisarToken(name)
   );
 }
 
@@ -108,7 +187,7 @@ function detectNisarBandInText(
 ): NisarRadarBand | null {
   const value = (raw || "").trim();
   if (!value) return null;
-  const granuleMatch = /NISAR_([LS])[0-9]_[A-Z0-9]{2}_/i.exec(value);
+  const granuleMatch = /^NISAR_([LS])[0-9]_[A-Z0-9]{2}_/i.exec(value) ?? /(?:^|[^A-Z0-9])NISAR_([LS])[0-9]_[A-Z0-9]{2}_/i.exec(value);
   if (granuleMatch) {
     return granuleMatch[1]!.toUpperCase() === "S" ? "S-Band" : "L-Band";
   }
@@ -116,8 +195,8 @@ function detectNisarBandInText(
   if (sciencePathMatch) {
     return sciencePathMatch[1]!.toUpperCase() === "SSAR" ? "S-Band" : "L-Band";
   }
-  const explicitS = /nisar\.s\.|\bssar\b|\bs-?band\b|\bnisar\s+s\b|s波段|bhoonidhi_sband/i.test(value);
-  const explicitL = /nisar\.l\.|\blsar\b|\bl-?band\b|\bnisar\s+l\b|l波段/i.test(value);
+  const explicitS = /nisar\.s\.|\bssar\b|\bs-?band\b|nisar[._-]?sband|\bnisar[._\s]+s\b|s波段|bhoonidhi_sband/i.test(value);
+  const explicitL = /nisar\.l\.|\blsar\b|\bl-?band\b|nisar[._-]?lband|\bnisar[._\s]+l\b|l波段/i.test(value);
   if (explicitS && !explicitL) return "S-Band";
   if (explicitL && !explicitS) return "L-Band";
   if (allowProviderHint) {
@@ -136,7 +215,7 @@ function detectNisarProductTypeInText(
   const value = (raw || "").trim();
   if (!value) return null;
   const granuleMatch =
-    /NISAR_[LS][0-9]_[A-Z0-9]{2}_(RSLC|GSLC|GCOV|GUNW|GOFF|RIFG|RUNW|ROFF|SME2)(?:_|$)/i.exec(
+    /(?:^|[^A-Z0-9])NISAR_[LS][0-9]_[A-Z0-9]{2}_(RSLC|GSLC|GCOV|GUNW|GOFF|RIFG|RUNW|ROFF|SME2)(?:_|$)/i.exec(
       value,
     );
   if (granuleMatch) {
@@ -172,31 +251,28 @@ function collectSingleUnique<T>(values: Iterable<T | null | undefined>): T | nul
 
 /**
  * 解析 NISAR 任务的对称子属性层级（波段 L-Band/S-Band、产品级别 RSLC..ROFF 与裁剪标识）。
- * 同时支持显式元数据、规范化景名（NISAR_L1_PR_RSLC_... / NISAR_S2_PR_GUNW_...）与历史任务回退。
+ * 聚合任务下全部已知条目/景 ID（避免仅取首项造成混合级别误标），并兼容显式元数据与遗留持久化标题。
  */
 export function nisarTaskHierarchyMeta(
   task: NisarTaskClassificationInput | null | undefined,
-  extraItem?: NisarHierarchyItemInput | null,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): NisarTaskHierarchyMeta | null {
   if (!isNisarRadarTask(task)) return null;
   const safeTask = task!;
 
-  const taskType = (safeTask.task_type || "").trim().toLowerCase();
-  const dsLower = (safeTask.dataset || "").trim().toLowerCase();
-  const spLower = (safeTask.source_provider_id || "").trim().toLowerCase();
-  const provLower = (safeTask.provider || "").trim().toLowerCase();
-  const isSubset =
-    taskType === "nisar_subset" ||
-    taskType === "remote_derived_subset_v2" ||
-    dsLower.includes("nisar_hdf5_subset") ||
-    spLower.includes("nisar_hdf5_subset") ||
-    provLower.includes("nisar_subset");
+  const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
+    ? []
+    : Array.isArray(extraItems)
+      ? extraItems
+      : [extraItems as NisarHierarchyItemInput];
 
   const itemSources: NisarHierarchyItemInput[] = [
-    ...(extraItem ? [extraItem] : []),
+    ...normalizedExtra,
     ...(safeTask.items ?? []),
     ...(safeTask.scene_items ?? []),
   ];
+
+  const isSubset = isNisarSubsetTaskIndicators(safeTask, itemSources);
 
   const itemBands = new Set<NisarRadarBand>();
   const itemLevels = new Set<NisarProductLevel>();
@@ -249,39 +325,47 @@ export function nisarTaskHierarchyMeta(
     if (l) sceneIdLevels.add(l);
   }
 
-  let band: NisarRadarBand | null = null;
-  if (itemBands.size === 1) {
-    band = [...itemBands][0]!;
-  } else if (itemBands.size === 0 && sceneIdBands.size === 1) {
-    band = [...sceneIdBands][0]!;
-  } else if (itemBands.size === 0 && sceneIdBands.size === 0) {
-    band =
+  const mergedBands = new Set<NisarRadarBand>([...itemBands, ...sceneIdBands]);
+  let resolvedBands = NISAR_BAND_ORDER.filter((candidate) => mergedBands.has(candidate));
+  if (resolvedBands.length === 0) {
+    const fallbackBand =
       detectNisarBandInText(safeTask.dataset, false) ??
       detectNisarBandInText(safeTask.source_provider_id, false) ??
       detectNisarBandInText(safeTask.name, false) ??
       detectNisarBandInText(safeTask.data_channel, true) ??
       detectNisarBandInText(safeTask.provider, true) ??
       detectNisarBandInText(safeTask.source_provider_id, true);
+    if (fallbackBand) {
+      resolvedBands = [fallbackBand];
+    }
   }
+  const band: NisarRadarBand | null = resolvedBands.length === 1 ? resolvedBands[0]! : null;
 
-  let productType: NisarProductLevel | null = null;
-  if (itemLevels.size === 1) {
-    productType = [...itemLevels][0]!;
-  } else if (itemLevels.size === 0 && sceneIdLevels.size === 1) {
-    productType = [...sceneIdLevels][0]!;
-  } else if (itemLevels.size === 0 && sceneIdLevels.size === 0) {
-    productType =
+  const mergedLevels = new Set<NisarProductLevel>([...itemLevels, ...sceneIdLevels]);
+  let resolvedLevels = NISAR_PRODUCT_LEVEL_ORDER.filter((candidate) =>
+    mergedLevels.has(candidate),
+  );
+  if (resolvedLevels.length === 0) {
+    const fallbackLevel =
       detectNisarProductTypeInText(safeTask.dataset) ??
       detectNisarProductTypeInText(safeTask.source_provider_id) ??
       detectNisarProductTypeInText(safeTask.name);
+    if (fallbackLevel) {
+      resolvedLevels = [fallbackLevel];
+    }
   }
+  const productType: NisarProductLevel | null =
+    resolvedLevels.length === 1 ? resolvedLevels[0]! : null;
 
-  const attributeLabel =
-    [band, productType].filter(Boolean).join(" · ") || null;
+  const bandSegment = resolvedBands.join(" / ");
+  const levelSegment = resolvedLevels.join(" / ");
+  const attributeLabel = [bandSegment, levelSegment].filter(Boolean).join(" · ") || null;
 
   return {
     band,
+    bands: resolvedBands,
     productType,
+    productTypes: resolvedLevels,
     attributeLabel,
     isSubset,
   };
@@ -548,9 +632,9 @@ export function taskDataTypeLabel(typeKey: string): string {
 
 export function taskProductBadgeMeta(
   task: NisarTaskClassificationInput | null | undefined,
-  extraItem?: NisarHierarchyItemInput | null,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): { label: string; isSubset: boolean; modeLabel: string | null } {
-  const nisarMeta = nisarTaskHierarchyMeta(task, extraItem);
+  const nisarMeta = nisarTaskHierarchyMeta(task, extraItems);
   if (nisarMeta) {
     return {
       label: nisarMeta.attributeLabel ?? "",
@@ -808,26 +892,14 @@ function uniqueStrings(values: Array<string | null | undefined>): string[] {
  * Returns null when the task is not a NISAR subset or has no extra parameters.
  */
 export function nisarSubsetPlanSummary(
-  task: {
-    task_type?: string | null;
-    dataset?: string | null;
-    provider?: string | null;
-    source_provider_id?: string | null;
-    items?: readonly NisarHierarchyItemInput[] | null;
-    scene_items?: readonly NisarHierarchyItemInput[] | null;
-  } | null | undefined,
+  task: NisarTaskClassificationInput | null | undefined,
   loadedEnvelopeOrMeta?: unknown,
 ): string | null {
-  const taskType = String(task?.task_type || "").trim().toLowerCase();
-  const dsLower = String(task?.dataset || "").trim().toLowerCase();
-  const spLower = String(task?.source_provider_id || "").trim().toLowerCase();
-  const provLower = String(task?.provider || "").trim().toLowerCase();
-  const isSubset =
-    taskType === "nisar_subset" ||
-    taskType === "remote_derived_subset_v2" ||
-    dsLower.includes("nisar_hdf5_subset") ||
-    spLower.includes("nisar_hdf5_subset") ||
-    provLower.includes("nisar_subset");
+  const itemSources: NisarHierarchyItemInput[] = [
+    ...(task?.items ?? []),
+    ...(task?.scene_items ?? []),
+  ];
+  const isSubset = task ? isNisarSubsetTaskIndicators(task, itemSources) : false;
   if (!isSubset) return null;
 
   const firstItemMeta =

@@ -2937,6 +2937,7 @@ impl NisarPrefixDurableFailureObservationV2 {
 struct NisarSubsetRangeParseFailureV2 {
     error: NisarSubsetPlanningErrorV2,
     observation: NisarSubsetRangeFailureObservationV2,
+    retry_after: Option<std::time::Duration>,
 }
 
 #[derive(Debug)]
@@ -3164,6 +3165,7 @@ fn range_parse_failure(
             redirect_policy_result: None,
             redirect_rejection_reason: None,
         },
+        retry_after: None,
     })
 }
 
@@ -3257,6 +3259,7 @@ fn parse_exact_range_response(
             failure.observation.transport_diagnostic = Some(
                 NisarSubsetTransportDiagnosticV2::ExactRangeSend(diagnostic.cause),
             );
+            failure.retry_after = diagnostic.retry_after;
             return Err(failure);
         }
         crate::http_transfer::ExactRangeSendOutcome::ProtocolRejected { request_count } => {
@@ -3661,6 +3664,23 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         remaining_wait_budget: std::time::Duration,
         control: &WorkerControl,
     ) -> PlanningRetryWaitOutcome {
+        self.wait_before_planning_retry_with_budget_and_hint(
+            retry,
+            http_status,
+            None,
+            remaining_wait_budget,
+            control,
+        )
+    }
+
+    fn wait_before_planning_retry_with_budget_and_hint(
+        &self,
+        retry: u32,
+        http_status: Option<u16>,
+        retry_after_hint: Option<std::time::Duration>,
+        remaining_wait_budget: std::time::Duration,
+        control: &WorkerControl,
+    ) -> PlanningRetryWaitOutcome {
         if control.is_cancelled() || control.is_paused() {
             return PlanningRetryWaitOutcome::Stopped;
         }
@@ -3692,7 +3712,8 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 }
             }
         }
-        let backoff = (self.planning_retry_backoff)(retry, http_status);
+        let backoff = (self.planning_retry_backoff)(retry, http_status)
+            .max(retry_after_hint.unwrap_or(std::time::Duration::ZERO));
         if backoff > remaining_wait_budget {
             return PlanningRetryWaitOutcome::BudgetExhausted;
         }
@@ -3861,9 +3882,10 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                         let retry_wait_budget =
                             wait_budget.remaining_for_range(range_wait_remaining);
                         let wait_started = std::time::Instant::now();
-                        let wait_outcome = self.wait_before_planning_retry_with_budget(
+                        let wait_outcome = self.wait_before_planning_retry_with_budget_and_hint(
                             attempt,
                             failure.observation.http_status,
+                            failure.retry_after,
                             retry_wait_budget,
                             control,
                         );
@@ -3987,9 +4009,10 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                         let retry_wait_budget =
                             wait_budget.remaining_for_range(range_wait_remaining);
                         let wait_started = std::time::Instant::now();
-                        let wait_outcome = self.wait_before_planning_retry_with_budget(
+                        let wait_outcome = self.wait_before_planning_retry_with_budget_and_hint(
                             attempt,
                             failure.observation.http_status,
+                            failure.retry_after,
                             retry_wait_budget,
                             control,
                         );
@@ -4240,9 +4263,10 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                                 let retry_wait_budget =
                                     wait_budget.remaining_for_range(range_wait_remaining);
                                 let wait_started = std::time::Instant::now();
-                                let outcome = self.wait_before_planning_retry_with_budget(
+                                let outcome = self.wait_before_planning_retry_with_budget_and_hint(
                                     u32::from(attempt),
                                     failure.observation.http_status,
+                                    failure.retry_after,
                                     retry_wait_budget,
                                     control,
                                 );
@@ -4533,9 +4557,10 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                         let retry_wait_budget =
                             wait_budget.remaining_for_range(range_wait_remaining);
                         let wait_started = std::time::Instant::now();
-                        let wait_outcome = self.wait_before_planning_retry_with_budget(
+                        let wait_outcome = self.wait_before_planning_retry_with_budget_and_hint(
                             attempt,
                             failure.observation.http_status,
+                            failure.retry_after,
                             retry_wait_budget,
                             control,
                         );

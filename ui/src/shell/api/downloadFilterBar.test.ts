@@ -150,7 +150,9 @@ test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、
     );
     assert.deepEqual(lMeta, {
       band: "L-Band",
+      bands: ["L-Band"],
       productType: level,
+      productTypes: [level],
       attributeLabel: `L-Band · ${level}`,
       isSubset: true,
     });
@@ -170,7 +172,9 @@ test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、
     );
     assert.deepEqual(sMeta, {
       band: "S-Band",
+      bands: ["S-Band"],
       productType: level,
+      productTypes: [level],
       attributeLabel: `S-Band · ${level}`,
       isSubset: true,
     });
@@ -185,7 +189,9 @@ test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、
     }),
     {
       band: "L-Band",
+      bands: ["L-Band"],
       productType: null,
+      productTypes: [],
       attributeLabel: "L-Band",
       isSubset: false,
     },
@@ -386,4 +392,77 @@ test("normalizeTaskDisplayName normalizes legacy and current NISAR titles strict
     }),
     { label: "S-Band · RSLC", isSubset: false, modeLabel: null },
   );
+});
+
+test("Mixed-level NISAR task reports combined levels instead of only item 0, and Sentinel-1 S1A/S1B never misclassify as NISAR", () => {
+  const mixedMeta = nisarTaskHierarchyMeta(
+    {
+      category: "scene_download",
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+    },
+    [
+      { display_name: "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139.h5" },
+      { display_name: "NISAR_L2_PR_GSLC_038_038_A_166_2005_DHDH_A_20261213T211139.h5" },
+    ],
+  );
+  assert.deepEqual(mixedMeta, {
+    band: "L-Band",
+    bands: ["L-Band"],
+    productType: null,
+    productTypes: ["RSLC", "GSLC"],
+    attributeLabel: "L-Band · RSLC / GSLC",
+    isSubset: true,
+  });
+
+  // Sentinel-1 S1A_/S1B_/Sentinel-1 inputs must NEVER be misclassified as NISAR
+  const sentinel1Cases = [
+    { category: "scene_download", dataset: "S1A_IW_SLC__1SDV_20260101T000000", name: "S1A_IW_SLC__1SDV_20260101T000000" },
+    { category: "scene_download", dataset: "S1B_IW_GRDH_1SDV_20260101T000000", name: "Sentinel-1 GRD" },
+    { category: "scene_download", dataset: "SENTINEL-1", provider: "ASF", task_type: "sentinel1_slc", name: "S1A_IW_SLC_20260101" },
+  ];
+  for (const s1 of sentinel1Cases) {
+    assert.equal(isNisarRadarTask(s1), false);
+    assert.notEqual(taskDataTypeKey(s1), "NISAR");
+    assert.equal(nisarTaskHierarchyMeta(s1), null);
+  }
+});
+
+test("Legacy nisar_sband / nisar_lband and title-only subset rows normalize to NISAR pill, title, band/level, and scissor subset badge", () => {
+  const legacySBandTitleOnlySubset = {
+    category: "scene_download",
+    dataset: "nisar_sband",
+    provider: "nisar_sband",
+    task_type: null,
+    name: "NISAR S-Band RSLC · 字节区间裁剪",
+  };
+  assert.equal(isNisarRadarTask(legacySBandTitleOnlySubset), true);
+  assert.equal(taskDataTypeKey(legacySBandTitleOnlySubset), "NISAR");
+  assert.equal(normalizeTaskDisplayName(legacySBandTitleOnlySubset), "NISAR");
+  assert.deepEqual(nisarTaskHierarchyMeta(legacySBandTitleOnlySubset), {
+    band: "S-Band",
+    bands: ["S-Band"],
+    productType: "RSLC",
+    productTypes: ["RSLC"],
+    attributeLabel: "S-Band · RSLC",
+    isSubset: true,
+  });
+
+  const legacyLBandFull = {
+    category: "scene_download",
+    dataset: "nisar_lband",
+    provider: "ASF",
+    task_type: null,
+    name: "NISAR L-Band GSLC",
+  };
+  assert.equal(taskDataTypeKey(legacyLBandFull), "NISAR");
+  assert.equal(normalizeTaskDisplayName(legacyLBandFull), "NISAR");
+  assert.deepEqual(nisarTaskHierarchyMeta(legacyLBandFull), {
+    band: "L-Band",
+    bands: ["L-Band"],
+    productType: "GSLC",
+    productTypes: ["GSLC"],
+    attributeLabel: "L-Band · GSLC",
+    isSubset: false,
+  });
 });
