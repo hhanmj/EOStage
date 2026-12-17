@@ -2153,6 +2153,42 @@ fn read_projection_epsg(group: &H5Group) -> Result<i64, String> {
     read_scalar_epsg_from_dataset(&ds).ok_or_else(|| "NISAR_PROJECTION_EPSG_UNREADABLE".to_owned())
 }
 
+fn resolve_ancestor_projection_epsg(
+    freq_grp: &H5Group,
+    rel_path: &str,
+) -> Result<(i64, String), String> {
+    let mut cur = rel_path;
+    loop {
+        let candidate_grp = if cur.is_empty() {
+            Ok(freq_grp.clone())
+        } else {
+            freq_grp.group(cur)
+        };
+        if let Ok(grp) = candidate_grp {
+            if grp.link_exists("projection") {
+                let epsg = read_projection_epsg(&grp)?;
+                let proj_rel = if cur.is_empty() {
+                    "projection".to_owned()
+                } else {
+                    format!("{cur}/projection")
+                };
+                return Ok((epsg, proj_rel));
+            }
+        }
+        if cur.is_empty() {
+            break;
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+    Err(
+        "NISAR_PROJECTION_DATASET_MISSING: projection dataset not found in container or ancestors"
+            .to_owned(),
+    )
+}
+
 fn read_geolocation_grid_epsg(
     geo: &H5Group,
     glon: &ndarray::Array2<f64>,
@@ -3417,6 +3453,7 @@ struct GridContainerWindow {
     sr_coords: Option<Vec<f64>>,
     zdt_src_rel: Option<String>,
     sr_src_rel: Option<String>,
+    proj_src_rel: Option<String>,
     sliced_2d: Vec<String>,
     small_meta: Vec<String>,
     valid_samples_datasets: Vec<String>,
@@ -3852,8 +3889,7 @@ fn run_subset_internal(
                 if !rel_path.is_empty() {
                     has_nested_containers = true;
                 }
-                let epsg = read_projection_epsg(&container_grp)
-                    .or_else(|_| read_projection_epsg(freq_grp))?;
+                let (epsg, proj_rel) = resolve_ancestor_projection_epsg(freq_grp, &rel_path)?;
                 let xc = container_grp
                     .dataset("xCoordinates")
                     .map_err(|err| {
@@ -3919,6 +3955,7 @@ fn run_subset_internal(
                     sr_coords: None,
                     zdt_src_rel: None,
                     sr_src_rel: None,
+                    proj_src_rel: Some(proj_rel),
                     sliced_2d,
                     small_meta,
                     valid_samples_datasets,
@@ -4165,6 +4202,7 @@ fn run_subset_internal(
                     sr_coords: Some(sr),
                     zdt_src_rel: Some(cand.zdt_src_rel),
                     sr_src_rel: Some(cand.sr_src_rel),
+                    proj_src_rel: None,
                     sliced_2d,
                     small_meta,
                     valid_samples_datasets,
@@ -4569,6 +4607,35 @@ fn run_subset_internal(
                 };
 
                 if is_geocoded {
+                    if let Some(proj_rel) = &c.proj_src_rel {
+                        let abs_proj = format!("{freq_abs}/{proj_rel}");
+                        if written_paths.insert(abs_proj.clone()) {
+                            let (parent_rel, ds_name) = match proj_rel.rsplit_once('/') {
+                                Some((p, n)) => (p, n),
+                                None => ("", proj_rel.as_str()),
+                            };
+                            if let Ok(src_ds) = freq_grp.dataset(proj_rel) {
+                                let dst_parent = if parent_rel.is_empty() {
+                                    ensure_group_path(&dst_freq_grp, ".")?
+                                } else {
+                                    let pg = ensure_group_path(&dst_freq_grp, parent_rel)?;
+                                    if let Ok(src_pg) = freq_grp.group(parent_rel) {
+                                        if let Ok(attrs) = src_pg.attr_names() {
+                                            copy_object_attributes(
+                                                src_pg.id(),
+                                                pg.id(),
+                                                &attrs,
+                                                false,
+                                            )?;
+                                        }
+                                    }
+                                    pg
+                                };
+                                copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None)?;
+                                copied_scale_paths.push(abs_proj);
+                            }
+                        }
+                    }
                     if let Ok(ds_x) = c.group.dataset("xCoordinates") {
                         let abs_path = format!("{container_abs}/xCoordinates");
                         if written_paths.insert(abs_path.clone()) {
@@ -9795,6 +9862,7 @@ mod tests {
                     sr_coords: None,
                     zdt_src_rel: Some("zeroDopplerTime".to_owned()),
                     sr_src_rel: Some("frequencyA/interferogram/slantRange".to_owned()),
+                    proj_src_rel: None,
                     sliced_2d: vec!["HH/unwrappedPhase".to_owned()],
                     small_meta: Vec::new(),
                     valid_samples_datasets: Vec::new(),
@@ -9816,6 +9884,7 @@ mod tests {
                     sr_coords: None,
                     zdt_src_rel: Some("zeroDopplerTime".to_owned()),
                     sr_src_rel: Some("frequencyA/pixelOffsets/slantRange".to_owned()),
+                    proj_src_rel: None,
                     sliced_2d: vec!["HH/alongTrackOffset".to_owned()],
                     small_meta: Vec::new(),
                     valid_samples_datasets: Vec::new(),
@@ -11207,6 +11276,218 @@ mod tests {
                 l1_c0..l1_c0 + out_l1_xc.len()
             ])
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gunw_child_grid_inherits_intervening_ancestor_projection() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("gunw_ancestor_proj");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        let uph_arr =
+            ndarray::Array2::<f32>::from_shape_fn((ny, nx), |(r, c)| (r as f32) * 10.0 + c as f32);
+
+        // Case 1: frequencyA has NO projection; intervening unwrappedInterferogram owns projection
+        // (and NO xCoordinates/yCoordinates); child HH owns xCoordinates/yCoordinates without projection.
+        let src_intervening = root.join("src_intervening_proj.h5");
+        {
+            let f = H5File::create(&src_intervening).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GUNW/grids/frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+
+            let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+
+            let hh = unwr.create_group("HH").unwrap();
+            let xds = hh
+                .new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap();
+            xds.write(&xc).unwrap();
+            dimension_scales::set_scale_unnamed(&xds).unwrap();
+            let yds = hh
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap();
+            yds.write(&yc).unwrap();
+            dimension_scales::set_scale_unnamed(&yds).unwrap();
+            let ds = hh
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("unwrappedPhase")
+                .unwrap();
+            ds.write(&uph_arr).unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &ds,
+                "/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/yCoordinates",
+                0,
+            )
+            .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &ds,
+                "/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/xCoordinates",
+                1,
+            )
+            .unwrap();
+        }
+
+        let bytes_1 = Arc::new(fs::read(&src_intervening).unwrap());
+        let (url_p1, _, srv_p1) = spawn_range_http_server(bytes_1.clone());
+        let req_p1 = NisarMultilevelSubsetRequest {
+            url: url_p1,
+            granule_id: "NISAR_GUNW_ANCESTOR_PROJ".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out_1"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let pre = preflight_remote_nisar_subset(&req_p1)
+            .expect("preflight must resolve intervening ancestor projection");
+        let _ = srv_p1.join();
+        assert!(pre.ok);
+        assert_eq!(pre.projection_epsg, Some(32650));
+
+        let (url_e1, _, srv_e1) = spawn_range_http_server(bytes_1);
+        let req_e1 = NisarMultilevelSubsetRequest {
+            url: url_e1,
+            ..req_p1
+        };
+        let res = execute_remote_nisar_subset(&req_e1)
+            .expect("subset must resolve and preserve intervening ancestor projection");
+        let _ = srv_e1.join();
+        assert_eq!(res.projection_epsg, Some(32650));
+
+        let out_1 = H5File::open(&res.output_path).unwrap();
+        assert_eq!(
+            out_1
+                .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/projection")
+                .expect("ancestor projection dataset must be preserved")
+                .read_scalar::<u32>()
+                .unwrap(),
+            32650
+        );
+        let out_uph = out_1
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .unwrap();
+        assert_eq!(
+            out_uph.read_2d::<f32>().unwrap(),
+            uph_arr.slice(ndarray::s![
+                res.row_range[0]..res.row_range[1],
+                res.col_range[0]..res.col_range[1]
+            ])
+        );
+
+        // Case 2: Both unwrappedInterferogram (owning projection + mask + coords) and HH (coords only)
+        // exist under frequencyA without frequencyA projection; deduplication must prevent duplicate writes.
+        let src_both = root.join("src_both_proj.h5");
+        {
+            let f = H5File::create(&src_both).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GUNW/grids/frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+
+            let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            unwr.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            unwr.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            unwr.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap()
+                .write(&ndarray::Array2::<u32>::from_elem((ny, nx), 11))
+                .unwrap();
+
+            let hh = unwr.create_group("HH").unwrap();
+            hh.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            hh.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            hh.new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("unwrappedPhase")
+                .unwrap()
+                .write(&uph_arr)
+                .unwrap();
+        }
+        let bytes_2 = Arc::new(fs::read(&src_both).unwrap());
+        let (url_2, _, srv_2) = spawn_range_http_server(bytes_2);
+        let req_2 = NisarMultilevelSubsetRequest {
+            url: url_2,
+            granule_id: "NISAR_GUNW_ANCESTOR_DEDUP".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out_2"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res_2 = execute_remote_nisar_subset(&req_2)
+            .expect("nested HH reusing parent projection must not fail with duplicate creation");
+        let _ = srv_2.join();
+        let out_2 = H5File::open(&res_2.output_path).unwrap();
+        assert_eq!(
+            out_2
+                .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/projection")
+                .unwrap()
+                .read_scalar::<u32>()
+                .unwrap(),
+            32650
+        );
+        assert!(out_2
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/mask")
+            .is_ok());
 
         let _ = fs::remove_dir_all(&root);
     }
