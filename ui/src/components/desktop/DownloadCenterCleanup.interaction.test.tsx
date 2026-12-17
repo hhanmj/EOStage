@@ -1447,6 +1447,7 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
       status: "completed",
       items_count: 2,
       completed_items_count: 2,
+      scene_ids: undefined,
     });
     const legacyTitleOnlySBand = makeParentSarTask({
       task_id: "nisar-sband-title-only-legacy",
@@ -1456,8 +1457,9 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
       dataset: "nisar_sband",
       task_type: null,
       status: "completed",
-      items_count: 1,
-      completed_items_count: 1,
+      items_count: 0,
+      completed_items_count: 0,
+      scene_ids: undefined,
     });
     const s1Control = makeParentSarTask({
       task_id: "s1a-control",

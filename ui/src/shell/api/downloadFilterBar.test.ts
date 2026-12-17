@@ -525,3 +525,131 @@ test("Partial-page (>100 items) NISAR task without authoritative task-level prod
     isSubset: true,
   });
 });
+
+test("101-item NISAR task with 100 decodable S-Band RSLC items and 1 opaque item or scene ID never claims single S-Band · RSLC", () => {
+  const opaqueFinalItems = [
+    ...Array.from({ length: 100 }, (_, i) => ({
+      display_name: `NISAR_S1_PR_RSLC_038_038_A_${String(i).padStart(3, "0")}.h5`,
+    })),
+    { display_name: "opaque-granule-101" },
+  ];
+  const base101Task = {
+    category: "scene_download",
+    dataset: "NISAR",
+    task_type: "nisar_subset",
+    items_count: 101,
+    name: "NISAR",
+  };
+  assert.deepEqual(
+    nisarTaskHierarchyMeta(base101Task, opaqueFinalItems, {
+      loadedCount: 101,
+      totalCount: 101,
+    }),
+    {
+      band: null,
+      bands: [],
+      productType: null,
+      productTypes: [],
+      attributeLabel: null,
+      isSubset: true,
+    },
+  );
+
+  // Even when provider identifies Bhoonidhi (S-Band catalog), 100/101 decodable product levels must NOT emit RSLC
+  assert.deepEqual(
+    nisarTaskHierarchyMeta(
+      { ...base101Task, provider: "ISRO Bhoonidhi" },
+      opaqueFinalItems,
+      { loadedCount: 101, totalCount: 101 },
+    ),
+    {
+      band: "S-Band",
+      bands: ["S-Band"],
+      productType: null,
+      productTypes: [],
+      attributeLabel: "S-Band",
+      isSubset: true,
+    },
+  );
+
+  // Opaque entry inside task.scene_ids also blocks single S-Band / RSLC inference
+  assert.deepEqual(
+    nisarTaskHierarchyMeta({
+      ...base101Task,
+      scene_ids: [
+        ...Array.from({ length: 100 }, (_, i) => `NISAR_S1_PR_RSLC_038_038_A_${String(i).padStart(3, "0")}.h5`),
+        "opaque-scene-101",
+      ],
+    }),
+    {
+      band: null,
+      bands: [],
+      productType: null,
+      productTypes: [],
+      attributeLabel: null,
+      isSubset: true,
+    },
+  );
+
+  // Only when all 101/101 items decode cleanly does item aggregation emit S-Band · RSLC
+  assert.deepEqual(
+    nisarTaskHierarchyMeta(base101Task, [
+      ...opaqueFinalItems.slice(0, 100),
+      { display_name: "NISAR_S1_PR_RSLC_038_038_A_100.h5" },
+    ]),
+    {
+      band: "S-Band",
+      bands: ["S-Band"],
+      productType: "RSLC",
+      productTypes: ["RSLC"],
+      attributeLabel: "S-Band · RSLC",
+      isSubset: true,
+    },
+  );
+});
+
+test("Explicit non-NISAR mission tokens in provider or task_type override free-form 'NISAR comparison' name", () => {
+  const nonNisarCases = [
+    {
+      category: "scene_download",
+      provider: "Sentinel-1",
+      dataset: "SLC",
+      name: "NISAR comparison",
+    },
+    {
+      category: "scene_download",
+      provider: "S1C",
+      dataset: "SLC",
+      name: "NISAR comparison",
+    },
+    {
+      category: "scene_download",
+      provider: "Landsat",
+      dataset: "SLC",
+      name: "NISAR comparison",
+    },
+    {
+      category: "scene_download",
+      task_type: "alos2_palsar",
+      dataset: "SLC",
+      name: "NISAR comparison",
+    },
+    {
+      category: "scene_download",
+      provider: "Copernicus DEM",
+      dataset: "DEM_30M",
+      name: "NISAR comparison",
+    },
+    {
+      category: "scene_download",
+      task_type: "viirs_vnp46",
+      dataset: "VNP46A1",
+      name: "NISAR comparison",
+    },
+  ];
+  for (const task of nonNisarCases) {
+    assert.equal(isNisarRadarTask(task), false, `Expected non-NISAR for ${JSON.stringify(task)}`);
+    assert.notEqual(taskDataTypeKey(task), "NISAR", `Expected non-NISAR pill for ${JSON.stringify(task)}`);
+    assert.equal(nisarTaskHierarchyMeta(task), null);
+  }
+});

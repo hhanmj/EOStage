@@ -142,7 +142,7 @@ function isNisarSubsetTaskIndicators(
 }
 
 const NON_NISAR_PLATFORM_TOKEN_RE =
-  /(?:^|[^a-z0-9])(sentinel[-_\s]?[1235]p?|s1[abc]|alos[-_\s]?[12]?|palsar|landsat|hls|modis|ecostress|emit|enmap|opera|eos[-_\s]?04|resourcesat|irs[-_\s]?1a|black[-_\s]?marble|worldcover|jrc[-_\s]?gsw|whu[-_\s]?clcd|tum[-_\s]?eot20|era5|noaa)(?:[^a-z0-9]|$)/i;
+  /(?:^|[^a-z0-9])(sentinel[-_\s]?[1235]p?|s1[abc]|alos[-_\s]?[12]?|palsar|landsat|hls|modis|viirs|copernicus[-_\s]?dem|cop[-_\s]?dem|cop30|srtm|nasadem|ecostress|emit|enmap|opera|eos[-_\s]?04|resourcesat|irs[-_\s]?1a|black[-_\s]?marble|worldcover|jrc[-_\s]?gsw|whu[-_\s]?clcd|tum[-_\s]?eot20|era5|gacos|noaa)(?:[^a-z0-9]|$)/i;
 
 /**
  * 判断任务是否属于 NISAR 雷达影像任务（排除 NISAR_DEM 高程任务与明确的非 NISAR 卫星平台如 S1A/S1B/Sentinel-1）。
@@ -171,16 +171,26 @@ export function isNisarRadarTask(
   }
 
   const hasExplicitNonNisarSourceOrPlatform =
-    taskType.startsWith("sentinel1") ||
-    taskType.startsWith("sentinel2") ||
+    taskType.startsWith("sentinel") ||
     taskType.startsWith("landsat") ||
+    taskType.startsWith("alos") ||
+    taskType.startsWith("gacos") ||
     NON_NISAR_PLATFORM_TOKEN_RE.test(dataset) ||
     NON_NISAR_PLATFORM_TOKEN_RE.test(sourceProvider) ||
-    /^s1[abc]_/i.test(dataset) ||
+    NON_NISAR_PLATFORM_TOKEN_RE.test(provider) ||
+    NON_NISAR_PLATFORM_TOKEN_RE.test(taskType) ||
+    /^s1[abc](?:_|$)/i.test(dataset) ||
+    /^s1[abc](?:_|$)/i.test(provider) ||
+    /^s1[abc](?:_|$)/i.test(taskType) ||
     /^s1[abc]_/i.test(name) ||
-    (task.scene_ids ?? []).some(
-      (id) => /^s1[abc]_/i.test((id || "").trim()) && !/^nisar_/i.test((id || "").trim()),
-    );
+    (task.scene_ids ?? []).some((id) => {
+      const trimmed = (id || "").trim();
+      return (
+        !/^nisar_/i.test(trimmed) &&
+        (/^s1[abc]_/i.test(trimmed) ||
+          (!hasExplicitNisarToken(trimmed) && NON_NISAR_PLATFORM_TOKEN_RE.test(trimmed)))
+      );
+    });
 
   if (hasExplicitNonNisarSourceOrPlatform) {
     return false;
@@ -285,6 +295,8 @@ export function nisarTaskHierarchyMeta(
 
   const itemBands = new Set<NisarRadarBand>();
   const itemLevels = new Set<NisarProductLevel>();
+  let itemBandDecodedCount = 0;
+  let itemLevelDecodedCount = 0;
 
   for (const item of itemSources) {
     const meta = (item.metadata ?? null) as Record<string, unknown> | null;
@@ -312,7 +324,10 @@ export function nisarTaskHierarchyMeta(
     if (!itemBand) {
       itemBand = collectSingleUnique(textBandCandidates.map((c) => detectNisarBandInText(c, false)));
     }
-    if (itemBand) itemBands.add(itemBand);
+    if (itemBand) {
+      itemBands.add(itemBand);
+      itemBandDecodedCount += 1;
+    }
 
     const explicitLevel = [meta?.processing_level, meta?.product_level, meta?.product_type]
       .filter((v): v is string => typeof v === "string")
@@ -322,16 +337,30 @@ export function nisarTaskHierarchyMeta(
     const itemLevel =
       explicitLevel ??
       collectSingleUnique(textBandCandidates.map((c) => detectNisarProductTypeInText(c)));
-    if (itemLevel) itemLevels.add(itemLevel);
+    if (itemLevel) {
+      itemLevels.add(itemLevel);
+      itemLevelDecodedCount += 1;
+    }
   }
 
+  const sceneIds = (safeTask.scene_ids ?? [])
+    .map((id) => (id || "").trim())
+    .filter(Boolean);
   const sceneIdBands = new Set<NisarRadarBand>();
   const sceneIdLevels = new Set<NisarProductLevel>();
-  for (const sceneId of safeTask.scene_ids ?? []) {
+  let sceneIdBandDecodedCount = 0;
+  let sceneIdLevelDecodedCount = 0;
+  for (const sceneId of sceneIds) {
     const b = detectNisarBandInText(sceneId, false);
-    if (b) sceneIdBands.add(b);
+    if (b) {
+      sceneIdBands.add(b);
+      sceneIdBandDecodedCount += 1;
+    }
     const l = detectNisarProductTypeInText(sceneId);
-    if (l) sceneIdLevels.add(l);
+    if (l) {
+      sceneIdLevels.add(l);
+      sceneIdLevelDecodedCount += 1;
+    }
   }
 
   const authoritativeBand =
@@ -349,22 +378,30 @@ export function nisarTaskHierarchyMeta(
   const rawTotalCount = options?.totalCount ?? safeTask.items_count ?? null;
   const totalCount =
     typeof rawTotalCount === "number" && rawTotalCount > 0 ? rawTotalCount : null;
-  const fallbackObservedCount = Math.max(
-    normalizedExtra.length,
-    safeTask.items?.length ?? 0,
-    safeTask.scene_items?.length ?? 0,
-    safeTask.scene_ids?.length ?? 0,
+  const observedItemCount = Math.max(
+    itemSources.length,
+    sceneIds.length,
   );
+  const totalItems = totalCount ?? (observedItemCount > 0 ? observedItemCount : null);
   const loadedCount =
-    options?.loadedCount != null ? options.loadedCount : fallbackObservedCount;
+    options?.loadedCount != null ? options.loadedCount : observedItemCount;
   const allItemsAccountedFor =
-    totalCount === null ||
-    loadedCount >= totalCount ||
-    (safeTask.scene_ids?.length ?? 0) >= totalCount;
+    totalItems === null ||
+    loadedCount >= totalItems ||
+    sceneIds.length >= totalItems;
+
+  const decodedBandCount = Math.max(itemBandDecodedCount, sceneIdBandDecodedCount);
+  const decodedProductCount = Math.max(itemLevelDecodedCount, sceneIdLevelDecodedCount);
+  const completeBandCoverage =
+    totalItems === null ||
+    (allItemsAccountedFor && decodedBandCount >= totalItems);
+  const completeProductCoverage =
+    totalItems === null ||
+    (allItemsAccountedFor && decodedProductCount >= totalItems);
 
   const mergedBands = new Set<NisarRadarBand>([...itemBands, ...sceneIdBands]);
   let resolvedBands = NISAR_BAND_ORDER.filter((candidate) => mergedBands.has(candidate));
-  if (!allItemsAccountedFor) {
+  if (!completeBandCoverage) {
     resolvedBands = authoritativeBand
       ? [authoritativeBand]
       : resolvedBands.length > 1
@@ -379,7 +416,7 @@ export function nisarTaskHierarchyMeta(
   let resolvedLevels = NISAR_PRODUCT_LEVEL_ORDER.filter((candidate) =>
     mergedLevels.has(candidate),
   );
-  if (!allItemsAccountedFor) {
+  if (!completeProductCoverage) {
     resolvedLevels = authoritativeLevel ? [authoritativeLevel] : [];
   } else if (resolvedLevels.length === 0) {
     const fallbackLevel =
