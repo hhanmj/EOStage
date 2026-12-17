@@ -17580,11 +17580,23 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         "ok": true,
         "provider": "tavily",
         "query": "sentinel1 docs",
-        "results": [{
-            "url": "https://stac.example.org/docs?ref=1&X-API-Key=k1&api%5Fkey=k2&x%2DAmz%2DSecurity%2DToken=k3#access_token=frag_tok",
-            "title": "Auth Authorization: Basic dXNlcjpzZWNyZXQ= & Authorization: Bearer real_secret_123",
-            "snippet": "Headers X-Amz-Security-Token: aws_tok_999, X-Goog-Signature=goog_sig_888, token = secret_with_space_456"
-        }]
+        "results": [
+            {
+                "url": "https://stac.example.org/docs?ref=1&X-API-Key=k1&api%5Fkey=k2&x%2DAmz%2DSecurity%2DToken=k3#access_token=frag_tok",
+                "title": "Auth Authorization: Basic dXNlcjpzZWNyZXQ= & Authorization: Bearer real_secret_123",
+                "snippet": "Headers X-Amz-Security-Token: aws_tok_999, X-Goog-Signature=goog_sig_888, token = secret_with_space_456"
+            },
+            {
+                "url": "https://example.com/docs?X-API-Key=k1#/callback?access_token=frag_secret",
+                "title": "Hash route callback docs",
+                "snippet": "Callback route fragment must be stripped completely"
+            },
+            {
+                "url": "https://example.com/docs#opaque_padded_secret_token",
+                "title": "Opaque fragment docs",
+                "snippet": "Opaque fragment must be stripped completely"
+            }
+        ]
     }));
     f.host
         .send(&f.session, "Search docs", SendContext::default())
@@ -17607,6 +17619,9 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         "k2",
         "k3",
         "frag_tok",
+        "frag_secret",
+        "#/callback",
+        "opaque_padded_secret_token",
     ] {
         assert!(
             !persisted_raw.contains(leaked),

@@ -881,6 +881,13 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
         if pos >= bytes.len() {
             return pos;
         }
+        if allow_line_header {
+            let mut j = pos;
+            while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
+                j += 1;
+            }
+            return j;
+        }
         if matches!(bytes[pos], b'"' | b'\'' | b'`') {
             let quote = bytes[pos];
             let mut j = pos + 1;
@@ -891,27 +898,6 @@ pub fn redact_sensitive_web_text(input: &str) -> String {
                 }
                 if bytes[j] == quote {
                     return j + 1;
-                }
-                j += 1;
-            }
-            return j;
-        }
-        if allow_line_header {
-            let mut j = pos;
-            let mut in_dq = false;
-            while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n') {
-                let b = bytes[j];
-                if b == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
-                }
-                if b == b'"' {
-                    in_dq = !in_dq;
-                    j += 1;
-                    continue;
-                }
-                if !in_dq && matches!(b, b'\'' | b'`' | b'}' | b']' | b'>') {
-                    break;
                 }
                 j += 1;
             }
@@ -1487,53 +1473,15 @@ fn redact_url_param_list(list: &str) -> String {
         .join("&")
 }
 
-fn looks_like_opaque_fragment_token(frag: &str) -> bool {
-    let trimmed = frag.trim();
-    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
-        return false;
-    }
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.len() == 3
-        && parts.iter().all(|p| {
-            p.len() >= 8
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        })
-    {
-        return true;
-    }
-    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
-    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
-    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
-    trimmed.len() >= 24
-        && has_digit
-        && (has_upper || has_lower)
-        && trimmed.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'%')
-        })
-}
-
 fn redact_url_sensitive_query(url: &str) -> String {
-    let (before_frag, frag_opt) = match url.split_once('#') {
-        Some((b, f)) => (b, Some(f)),
-        None => (url, None),
-    };
-    let mut out = if let Some((base, query)) = before_frag.split_once('?') {
+    // Fragments are never sent over HTTP and frequently carry hash-route tokens
+    // or opaque OAuth fragments; strip `#...` unconditionally before storing.
+    let before_frag = url.split('#').next().unwrap_or(url);
+    if let Some((base, query)) = before_frag.split_once('?') {
         format!("{base}?{}", redact_url_param_list(query))
     } else {
         before_frag.to_owned()
-    };
-    if let Some(frag) = frag_opt {
-        out.push('#');
-        if frag.contains('=') {
-            out.push_str(&redact_url_param_list(frag));
-        } else if looks_like_opaque_fragment_token(frag) {
-            out.push_str("[redacted]");
-        } else {
-            out.push_str(frag);
-        }
     }
-    out
 }
 
 fn clip_chars(s: &str, max_chars: usize) -> String {
@@ -1904,12 +1852,18 @@ mod tests {
         );
 
         let mut ledger = SourceLedger::new();
-        let url = "https://api.example.org/search?X-API-Key=k1&api%5Fkey=k2&x%2DAmz%2DSecurity%2DToken=k3&ok=1#access_token=frag_tok&token_type=bearer";
+        let k1 = "k1";
+        let k2 = "k2";
+        let k3 = "k3";
+        let frag_tok = "frag_tok";
+        let url = format!(
+            "https://api.example.org/search?X-API-Key={k1}&api%5Fkey={k2}&x%2DAmz%2DSecurity%2DToken={k3}&ok=1#access_token={frag_tok}&token_type=bearer"
+        );
         let sid = ledger
-            .record_source(url, "Docs", "Body", "tavily", false)
+            .record_source(&url, "Docs", "Body", "tavily", false)
             .unwrap();
         let stored = ledger.get_by_id(&sid).unwrap();
-        for leaked in ["k1", "k2", "k3", "frag_tok"] {
+        for leaked in [k1, k2, k3, frag_tok, "#"] {
             assert!(
                 !stored.url.contains(leaked),
                 "leaked `{leaked}` in {}",
@@ -1923,10 +1877,57 @@ mod tests {
             .record_source(jwt_frag_url, "OAuth", "CB", "tavily", false)
             .unwrap();
         let stored2 = ledger.get_by_id(&sid2).unwrap();
+        assert_eq!(stored2.url, "https://oauth.example.org/cb");
+
+        let hash_route_secret = "frag_secret";
+        let hash_route_url = format!(
+            "https://example.com/docs?X-API-Key={k1}#/callback?access_token={hash_route_secret}"
+        );
+        let sid3 = ledger
+            .record_source(&hash_route_url, "Docs", "CB", "tavily", false)
+            .unwrap();
+        assert_eq!(
+            ledger.get_by_id(&sid3).unwrap().url,
+            "https://example.com/docs?X-API-Key=[redacted]"
+        );
+
+        let sid4 = ledger
+            .record_source(
+                "https://example.com/docs#opaque_padded_secret_token",
+                "Docs",
+                "Opaque",
+                "tavily",
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            ledger.get_by_id(&sid4).unwrap().url,
+            "https://example.com/docs"
+        );
+
+        let cookie_secret = "real_cookie_secret_999";
+        let set_cookie_secret = "real_set_cookie_888";
+        let cookie_lines = format!(
+            "Cookie: pref=o'clock; sid={cookie_secret}\nSet-Cookie: note=user's; auth={set_cookie_secret}\n"
+        );
+        let wrapped_cookies = wrap_untrusted_web_content(
+            &nonce,
+            Some("S5"),
+            "https://example.org/headers",
+            Some("Cookie Headers"),
+            &cookie_lines,
+        );
         assert!(
-            !stored2.url.contains("eyJhbGciOiJIUzI1NiJ9"),
-            "{}",
-            stored2.url
+            !wrapped_cookies.contains(cookie_secret),
+            "cookie secret leaked: {wrapped_cookies}"
+        );
+        assert!(
+            !wrapped_cookies.contains(set_cookie_secret),
+            "set-cookie secret leaked: {wrapped_cookies}"
+        );
+        assert!(
+            run::safe_value(&json!({"ok": true, "content": wrapped_cookies})).is_ok(),
+            "apostrophe cookie examples must pass safe_value: {wrapped_cookies}"
         );
     }
 }
