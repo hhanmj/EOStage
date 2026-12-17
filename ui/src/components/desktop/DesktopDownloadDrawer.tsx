@@ -2257,7 +2257,10 @@ export function TaskDetailView({
     destination: entry.destination,
     metadata: entry.item.metadata,
   }));
-  const detailNisarMeta = nisarTaskHierarchyMeta(task, allPageHierarchyItems);
+  const detailNisarMeta = nisarTaskHierarchyMeta(task, allPageHierarchyItems, {
+    loadedCount: allPageHierarchyItems.length,
+    totalCount: taskPage?.total_count ?? task.items_count ?? null,
+  });
   const resolvedProviderLabel = resolveTaskDetailProviderLabel(
     task,
     detailKind,

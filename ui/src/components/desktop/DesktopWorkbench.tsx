@@ -7515,6 +7515,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery,
     reacquireRequested,
     preparationId,
+    managedByConfirmation,
   }: {
     batchId: string;
     revision: number;
@@ -7535,6 +7536,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery?: OpticalConfirmationDelivery;
     reacquireRequested?: boolean;
     preparationId?: string;
+    managedByConfirmation?: boolean;
   }) => {
     const generation = sourceSwitchGenerationRef.current;
     const originAgentSessionId =
@@ -7599,10 +7601,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       && isMpcSentinel2Resource
       && !hasExplicitEarthSearchProvider;
     const prepId =
-      preparationId ?? (itemId && !useOpticalBandDelivery && !useMpcSafeArchive
+      managedByConfirmation
         ? null
-        : `prep-batch-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+        : (preparationId ?? (itemId && !useOpticalBandDelivery && !useMpcSafeArchive
+            ? null
+            : `prep-batch-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`));
     const prepCount = scope === "all_matching" ? (admissibleCount ?? 1) : (itemIds.length || 1);
+    if (isCurrentRequest()) {
+      setTaskOutcomeNotice(null);
+    }
     if (itemId) {
       setCreatingItemIds((prev) => withCreatePending(prev, itemId));
     } else {
@@ -7856,7 +7863,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ),
           );
         }
-        if (isCurrentRequest()) {
+        if (isCurrentRequest() && !managedByConfirmation) {
           setTaskOutcomeNotice({ tone: "danger", text: msg });
         }
         return { ok: false as const, errorMessage: msg };
@@ -8097,7 +8104,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           );
         }
         if (isCurrentRequest()) {
-          setTaskOutcomeNotice(outcome ?? { tone: "danger", text: errorText });
+          if (!managedByConfirmation) {
+            setTaskOutcomeNotice(outcome ?? { tone: "danger", text: errorText });
+          }
           const missingInErr = detectMissingComponentsFromError(err, { sourceDatumOrDataset: currentResourceId });
           if (missingInErr.length > 0) {
             setRuntimeComponentPrompt({
@@ -14222,6 +14231,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               overrideResourceId: agentConfirmBatchMatch?.resourceId,
               opticalDelivery,
               reacquireRequested: downloadDuplicatePolicy === "overwrite",
+              managedByConfirmation: true,
             });
             if (!execResult.ok) {
               throw new Error(execResult.errorMessage);

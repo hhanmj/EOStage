@@ -966,3 +966,26 @@ test("keyboard Escape cancels when idle, stays disabled while submitting, and En
   });
   await waitFor(() => assert.equal(screen.queryByRole("dialog", { name: "确认下载任务" }), null));
 });
+
+test("Enter key during IME composition (isComposing or keyCode 229) never submits confirmation dialog", async () => {
+  let confirmCount = 0;
+  render(
+    <DownloadDestinationConfirmation
+      draft={draft()}
+      chooseDirectory={async () => null}
+      onCancel={() => undefined}
+      onConfirm={async () => {
+        confirmCount += 1;
+      }}
+    />,
+  );
+
+  const outputInput = screen.getByLabelText("目的目录");
+  fireEvent.keyDown(outputInput, { key: "Enter", isComposing: true });
+  fireEvent.keyDown(outputInput, { key: "Enter", keyCode: 229 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(confirmCount, 0, "IME composition Enter must never submit confirmation");
+
+  fireEvent.keyDown(outputInput, { key: "Enter" });
+  await waitFor(() => assert.equal(confirmCount, 1));
+});

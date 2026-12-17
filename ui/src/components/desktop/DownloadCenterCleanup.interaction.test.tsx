@@ -1285,6 +1285,7 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
         completed_items_count: 2,
         scene_ids: [
           "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001.h5",
+          "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001.h5",
         ],
       }),
       makeParentSarTask({
@@ -1502,6 +1503,91 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
     fireEvent.click(detailBtn);
     await waitFor(() => {
       assert.equal(view.getByTestId("detail-nisar-attribute-badge").textContent, "L-Band · RSLC / GSLC");
+    });
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Partial-page (>100 scenes) NISAR task never guesses single product level from page 0 across row and detail view", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const page0Items = Array.from({ length: 100 }, (_, i) => ({
+    ordinal: i,
+    checked: true,
+    status: "completed",
+    bytes_completed: 1_000_000,
+    total_bytes: 1_000_000,
+    source_total_bytes: null,
+    bytes_per_second: 0,
+    attempt: 1,
+    destination: null,
+    failure: null,
+    finished_at: null,
+    retryable: false,
+    local_reuse: null,
+    orbit_recheck: null,
+    item: {
+      item_id: `large-item-${i}`,
+      provider_id: "asf.nasa.earthdata",
+      display_name: `NISAR_L1_PR_RSLC_038_038_A_${String(i).padStart(3, "0")}_2005_DHDH_A_20261213T211139.h5`,
+      acquisition_datetime: "2026-12-13T21:11:39Z",
+      footprint_geojson: null,
+      metadata: { band: "L", processing_level: "RSLC" },
+      payload: {},
+      asset_access: null,
+      execution_policy: null,
+    },
+  }));
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: {
+          task_id: request.task_id,
+          revision: 1,
+          page_index: 0,
+          page_size: request.page_size,
+          total_count: 120,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: page0Items,
+        },
+      }),
+    },
+  });
+
+  try {
+    const largeTask = makeParentSarTask({
+      task_id: "nisar-large-120",
+      name: "NISAR",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      status: "completed",
+      items_count: 120,
+      completed_items_count: 120,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer open variant="page" tasks={[largeTask]} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      const row = view.container.querySelector('[data-task-id="nisar-large-120"]') as HTMLElement;
+      assert.equal(row.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band");
+    });
+    const row = view.container.querySelector('[data-task-id="nisar-large-120"]') as HTMLElement;
+    assert.equal(row.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+
+    const detailBtn = within(row).getByRole("button", { name: /详情|Details/i });
+    fireEvent.click(detailBtn);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("detail-nisar-attribute-badge").textContent, "L-Band");
     });
   } finally {
     clearTestDesktopShellBridge();

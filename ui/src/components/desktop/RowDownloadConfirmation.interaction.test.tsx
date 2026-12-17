@@ -726,3 +726,46 @@ test("same-source optical async draft race ignores stale earlier response and ne
   await new Promise((r) => setTimeout(r, 30));
   assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null);
 });
+
+test("failed optical confirmation followed by successful modal Retry leaves zero lingering failed preparation banners", async () => {
+  const { bandTaskCalls } = installBridge(OPTICAL_RESOURCE_ID, "optical");
+  const prevBase = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
+  let failOnce = true;
+
+  registerTestDesktopShellBridge({
+    ...prevBase,
+    application: {
+      ...prevBase.application,
+      createSentinel2BandTask: async (request) => {
+        bandTaskCalls.push(request);
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("光学签名准备工作台拒绝");
+        }
+        return opticalTaskReceiptFixture(request, "sentinel2-bands-");
+      },
+    },
+  });
+
+  const rendered = await renderWorkbench(OPTICAL_RESOURCE_ID);
+  fireEvent.click(rowDownload(rendered, 1, "optical"));
+  const dialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(dialog).getByRole("radio", { name: /分析波段/ }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+
+  await waitFor(() => assert.equal(bandTaskCalls.length, 1));
+  const retryBtn = await within(dialog).findByTestId("confirm-retry-btn");
+  assert.ok(within(dialog).getByRole("alert").textContent?.includes("光学签名准备工作台拒绝"));
+
+  // Retry cleanly inside modal -> succeeds, closes modal, opens drawer with zero stale failed prep card
+  fireEvent.click(retryBtn);
+  await waitFor(() => assert.equal(bandTaskCalls.length, 2));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+  await waitFor(() => assert.ok(rendered.queryByText(/下载队列/) !== null || rendered.queryByTestId("download-drawer") !== null));
+  assert.equal(
+    rendered.container.textContent?.includes("光学签名准备工作台拒绝"),
+    false,
+    "resolved modal Retry must leave zero lingering failed preparation banners",
+  );
+  assert.equal(rendered.queryByTestId("pending-preparation-retry"), null);
+});

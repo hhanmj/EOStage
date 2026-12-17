@@ -466,3 +466,62 @@ test("Legacy nisar_sband / nisar_lband and title-only subset rows normalize to N
     isSubset: false,
   });
 });
+
+test("Explicit Sentinel-1 S1A/S1B/S1C datasets named 'NISAR comparison' classify as Sentinel-1, not NISAR", () => {
+  const s1aNamedNisar = {
+    category: "scene_download",
+    dataset: "S1A_IW_SLC__1SDV_20260101T000000",
+    provider: "ASF",
+    source_provider_id: "asf.sentinel1",
+    name: "NISAR comparison",
+  };
+  assert.equal(isNisarRadarTask(s1aNamedNisar), false);
+  assert.equal(taskDataTypeKey(s1aNamedNisar), "Sentinel-1 SLC");
+  assert.equal(nisarTaskHierarchyMeta(s1aNamedNisar), null);
+
+  const s1bNamedNisar = {
+    category: "scene_download",
+    dataset: "S1B_IW_GRDH_1SDV_20260101T000000",
+    provider: "ASF",
+    name: "NISAR comparison",
+  };
+  assert.equal(isNisarRadarTask(s1bNamedNisar), false);
+  assert.equal(taskDataTypeKey(s1bNamedNisar), "Sentinel-1 GRD");
+
+  const s1cNamedNisar = {
+    category: "scene_download",
+    dataset: "Sentinel-1",
+    source_provider_id: "asf.catalog",
+    task_type: "sentinel1_slc",
+    name: "NISAR comparison",
+  };
+  assert.equal(isNisarRadarTask(s1cNamedNisar), false);
+  assert.equal(taskDataTypeKey(s1cNamedNisar), "Sentinel-1 SLC");
+});
+
+test("Partial-page (>100 items) NISAR task without authoritative task-level product type does not mislabel from page 0", () => {
+  const partial120Task = {
+    category: "scene_download",
+    dataset: "NISAR",
+    provider: "ASF",
+    source_provider_id: "asf.nasa.earthdata",
+    task_type: "nisar_subset",
+    items_count: 120,
+    name: "NISAR",
+  };
+  const page0Items = Array.from({ length: 100 }, (_, i) => ({
+    display_name: `NISAR_L1_PR_RSLC_038_038_A_${String(i).padStart(3, "0")}.h5`,
+  }));
+  const partialMeta = nisarTaskHierarchyMeta(partial120Task, page0Items, {
+    loadedCount: 100,
+    totalCount: 120,
+  });
+  assert.deepEqual(partialMeta, {
+    band: "L-Band",
+    bands: ["L-Band"],
+    productType: null,
+    productTypes: [],
+    attributeLabel: "L-Band",
+    isSubset: true,
+  });
+});

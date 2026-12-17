@@ -38,6 +38,7 @@ export interface NisarTaskClassificationInput {
   name?: string | null;
   task_type?: string | null;
   auxiliary_kind?: string | null;
+  items_count?: number | null;
   scene_ids?: readonly string[] | null;
   scene_items?: readonly NisarHierarchyItemInput[] | null;
   items?: readonly NisarHierarchyItemInput[] | null;
@@ -140,8 +141,12 @@ function isNisarSubsetTaskIndicators(
   });
 }
 
+const NON_NISAR_PLATFORM_TOKEN_RE =
+  /(?:^|[^a-z0-9])(sentinel[-_\s]?[1235]p?|s1[abc]|alos[-_\s]?[12]?|palsar|landsat|hls|modis|ecostress|emit|enmap|opera|eos[-_\s]?04|resourcesat|irs[-_\s]?1a|black[-_\s]?marble|worldcover|jrc[-_\s]?gsw|whu[-_\s]?clcd|tum[-_\s]?eot20|era5|noaa)(?:[^a-z0-9]|$)/i;
+
 /**
- * 判断任务是否属于 NISAR 雷达影像任务（排除 NISAR_DEM 高程任务与非 NISAR 的 Sentinel-1 / Bhoonidhi 光学 / EOS-04 任务）。
+ * 判断任务是否属于 NISAR 雷达影像任务（排除 NISAR_DEM 高程任务与明确的非 NISAR 卫星平台如 S1A/S1B/Sentinel-1）。
+ * 优先检查结构化平台/数据集/景名，避免自由填写的任务名称（如 `"NISAR comparison"`）掩盖真实的 Sentinel-1 来源。
  */
 export function isNisarRadarTask(
   task: NisarTaskClassificationInput | null | undefined,
@@ -161,24 +166,27 @@ export function isNisarRadarTask(
     hasExplicitNisarToken(dataset) ||
     hasExplicitNisarToken(sourceProvider);
 
-  const isExplicitSentinel1 =
+  if (hasAuthoritativeNisarSource) {
+    return true;
+  }
+
+  const hasExplicitNonNisarSourceOrPlatform =
     taskType.startsWith("sentinel1") ||
-    dataset === "sentinel-1" ||
-    dataset === "sentinel1" ||
+    taskType.startsWith("sentinel2") ||
+    taskType.startsWith("landsat") ||
+    NON_NISAR_PLATFORM_TOKEN_RE.test(dataset) ||
+    NON_NISAR_PLATFORM_TOKEN_RE.test(sourceProvider) ||
     /^s1[abc]_/i.test(dataset) ||
     /^s1[abc]_/i.test(name) ||
-    sourceProvider.includes("sentinel-1") ||
-    sourceProvider.includes("sentinel1");
+    (task.scene_ids ?? []).some(
+      (id) => /^s1[abc]_/i.test((id || "").trim()) && !/^nisar_/i.test((id || "").trim()),
+    );
 
-  if (isExplicitSentinel1 && !hasAuthoritativeNisarSource) {
+  if (hasExplicitNonNisarSourceOrPlatform) {
     return false;
   }
 
-  return (
-    hasAuthoritativeNisarSource ||
-    hasExplicitNisarToken(provider) ||
-    hasExplicitNisarToken(name)
-  );
+  return hasExplicitNisarToken(provider) || hasExplicitNisarToken(name);
 }
 
 function detectNisarBandInText(
@@ -251,11 +259,12 @@ function collectSingleUnique<T>(values: Iterable<T | null | undefined>): T | nul
 
 /**
  * 解析 NISAR 任务的对称子属性层级（波段 L-Band/S-Band、产品级别 RSLC..ROFF 与裁剪标识）。
- * 聚合任务下全部已知条目/景 ID（避免仅取首项造成混合级别误标），并兼容显式元数据与遗留持久化标题。
+ * 聚合任务下全部已知条目/景 ID（避免仅取首项或未分页完整时按前 100 条误标），并兼容显式元数据与遗留持久化标题。
  */
 export function nisarTaskHierarchyMeta(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+  options?: { loadedCount?: number | null; totalCount?: number | null },
 ): NisarTaskHierarchyMeta | null {
   if (!isNisarRadarTask(task)) return null;
   const safeTask = task!;
@@ -325,19 +334,44 @@ export function nisarTaskHierarchyMeta(
     if (l) sceneIdLevels.add(l);
   }
 
+  const authoritativeBand =
+    detectNisarBandInText(safeTask.dataset, false) ??
+    detectNisarBandInText(safeTask.source_provider_id, false) ??
+    detectNisarBandInText(safeTask.name, false) ??
+    detectNisarBandInText(safeTask.data_channel, true) ??
+    detectNisarBandInText(safeTask.provider, true) ??
+    detectNisarBandInText(safeTask.source_provider_id, true);
+
+  const authoritativeLevel =
+    detectNisarProductTypeInText(safeTask.dataset) ??
+    detectNisarProductTypeInText(safeTask.source_provider_id);
+
+  const rawTotalCount = options?.totalCount ?? safeTask.items_count ?? null;
+  const totalCount =
+    typeof rawTotalCount === "number" && rawTotalCount > 0 ? rawTotalCount : null;
+  const fallbackObservedCount = Math.max(
+    normalizedExtra.length,
+    safeTask.items?.length ?? 0,
+    safeTask.scene_items?.length ?? 0,
+    safeTask.scene_ids?.length ?? 0,
+  );
+  const loadedCount =
+    options?.loadedCount != null ? options.loadedCount : fallbackObservedCount;
+  const allItemsAccountedFor =
+    totalCount === null ||
+    loadedCount >= totalCount ||
+    (safeTask.scene_ids?.length ?? 0) >= totalCount;
+
   const mergedBands = new Set<NisarRadarBand>([...itemBands, ...sceneIdBands]);
   let resolvedBands = NISAR_BAND_ORDER.filter((candidate) => mergedBands.has(candidate));
-  if (resolvedBands.length === 0) {
-    const fallbackBand =
-      detectNisarBandInText(safeTask.dataset, false) ??
-      detectNisarBandInText(safeTask.source_provider_id, false) ??
-      detectNisarBandInText(safeTask.name, false) ??
-      detectNisarBandInText(safeTask.data_channel, true) ??
-      detectNisarBandInText(safeTask.provider, true) ??
-      detectNisarBandInText(safeTask.source_provider_id, true);
-    if (fallbackBand) {
-      resolvedBands = [fallbackBand];
-    }
+  if (!allItemsAccountedFor) {
+    resolvedBands = authoritativeBand
+      ? [authoritativeBand]
+      : resolvedBands.length > 1
+        ? resolvedBands
+        : [];
+  } else if (resolvedBands.length === 0 && authoritativeBand) {
+    resolvedBands = [authoritativeBand];
   }
   const band: NisarRadarBand | null = resolvedBands.length === 1 ? resolvedBands[0]! : null;
 
@@ -345,11 +379,11 @@ export function nisarTaskHierarchyMeta(
   let resolvedLevels = NISAR_PRODUCT_LEVEL_ORDER.filter((candidate) =>
     mergedLevels.has(candidate),
   );
-  if (resolvedLevels.length === 0) {
+  if (!allItemsAccountedFor) {
+    resolvedLevels = authoritativeLevel ? [authoritativeLevel] : [];
+  } else if (resolvedLevels.length === 0) {
     const fallbackLevel =
-      detectNisarProductTypeInText(safeTask.dataset) ??
-      detectNisarProductTypeInText(safeTask.source_provider_id) ??
-      detectNisarProductTypeInText(safeTask.name);
+      authoritativeLevel ?? detectNisarProductTypeInText(safeTask.name);
     if (fallbackLevel) {
       resolvedLevels = [fallbackLevel];
     }

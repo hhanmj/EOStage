@@ -628,6 +628,9 @@ export function DownloadDestinationConfirmation({
       return;
     }
     if (event.key === "Enter") {
+      if (event.nativeEvent?.isComposing || event.keyCode === 229) {
+        return;
+      }
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       const interactiveControl =

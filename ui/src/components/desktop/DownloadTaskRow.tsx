@@ -288,6 +288,7 @@ export function DownloadTaskRow({
     taskId: string;
     revision: number;
     items: NisarHierarchyItemInput[];
+    totalCount: number | null;
     envelope: unknown;
   } | null>(null);
   const latestTaskRef = useRef(task);
@@ -398,6 +399,7 @@ export function DownloadTaskRow({
           taskId,
           revision,
           items: loadedHierarchyItems,
+          totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
         });
         if (fetchFullPage) {
@@ -587,8 +589,16 @@ export function DownloadTaskRow({
       : currentNisarState && currentNisarState.items.length > 0
         ? currentNisarState.items
         : inlineItems;
+  const currentNisarTotalCount =
+    currentNisarState?.totalCount ??
+    (currentScenePage ? currentScenePage.items.length + currentScenePage.hiddenCount : null) ??
+    task.items_count ??
+    null;
   const currentNisarFirstItem = currentNisarItems[0] ?? null;
-  const nisarMeta = nisarTaskHierarchyMeta(task, currentNisarItems);
+  const nisarMeta = nisarTaskHierarchyMeta(task, currentNisarItems, {
+    loadedCount: currentNisarItems.length,
+    totalCount: currentNisarTotalCount,
+  });
   const badgeMeta = taskProductBadgeMeta(task, currentNisarItems);
   const subsetPlanSummary = nisarSubsetPlanSummary(task, {
     envelope: currentNisarState?.envelope ?? inlineSubsetEnvelope ?? null,

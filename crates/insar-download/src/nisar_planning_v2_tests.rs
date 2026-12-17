@@ -10276,6 +10276,7 @@ struct RouteRangeServer {
     /// Set by a test once planning finished, so science modes spare planning.
     science_phase: Arc<AtomicBool>,
     requests: Arc<Mutex<Vec<String>>>,
+    request_timestamps: Arc<Mutex<Vec<Instant>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -10322,6 +10323,8 @@ impl RouteRangeServer {
         let mut revalidation_429_sent = false;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&requests);
+        let request_timestamps = Arc::new(Mutex::new(Vec::new()));
+        let captured_timestamps = Arc::clone(&request_timestamps);
         let metadata_prefix_ranges =
             remote_planning_initial_material_ranges(source.len() as u64).unwrap();
         let worker = thread::spawn(move || {
@@ -10350,6 +10353,7 @@ impl RouteRangeServer {
                     .set_write_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let request = read_science_request(&mut stream);
+                captured_timestamps.lock().unwrap().push(Instant::now());
                 captured.lock().unwrap().push(request.clone());
                 request_index += 1;
                 let request_path = request
@@ -10586,6 +10590,7 @@ impl RouteRangeServer {
             delayed_body,
             science_phase,
             requests,
+            request_timestamps,
             worker: Some(worker),
         }
     }
@@ -10594,13 +10599,23 @@ impl RouteRangeServer {
         self.validator_drift_enabled.store(true, Ordering::SeqCst);
     }
 
-    fn finish(mut self) -> Vec<String> {
+    fn finish_with_timestamps(mut self) -> (Vec<String>, Vec<Instant>) {
         self.done.store(true, Ordering::SeqCst);
         self.worker.take().unwrap().join().unwrap();
-        Arc::try_unwrap(self.requests)
-            .unwrap()
-            .into_inner()
-            .unwrap()
+        (
+            Arc::try_unwrap(self.requests)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            Arc::try_unwrap(self.request_timestamps)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+        )
+    }
+
+    fn finish(self) -> Vec<String> {
+        self.finish_with_timestamps().0
     }
 }
 
@@ -12614,21 +12629,29 @@ fn production_route_v2_honors_nonzero_retry_after_and_accounts_requests_during_p
     wait_for_route_completed(&store, &work.task.task_id);
     let elapsed = started.elapsed();
     scheduler.shutdown();
-    let requests = server.finish();
+    let (requests, timestamps) = server.finish_with_timestamps();
     assert!(
         elapsed >= Duration::from_millis(900),
         "non-zero Retry-After=1s must be honored even when base retry backoff is Duration::ZERO (elapsed={elapsed:?})"
     );
-    let revalidation_requests = requests
+    let revalidation_indices: Vec<usize> = requests
         .iter()
-        .filter(|request| {
+        .enumerate()
+        .filter_map(|(idx, request)| {
             let lower = request.to_ascii_lowercase();
-            lower.contains("range: bytes=0-0") && lower.contains("if-range:")
+            (lower.contains("range: bytes=0-0") && lower.contains("if-range:")).then_some(idx)
         })
-        .count();
+        .collect();
     assert_eq!(
-        revalidation_requests, 2,
+        revalidation_indices.len(),
+        2,
         "expected exactly 2 planning_revalidation HTTP requests (429 + retry success): {requests:?}"
+    );
+    let retry_gap =
+        timestamps[revalidation_indices[1]].duration_since(timestamps[revalidation_indices[0]]);
+    assert!(
+        retry_gap >= Duration::from_millis(900),
+        "actual interval between revalidation attempt 1 and attempt 2 must honor Retry-After=1s (retry_gap={retry_gap:?})"
     );
     let recovery_workspace = Hdf5RangeWorkspaceV1::new(
         crate::production_worker::nisar_subset_v2_recovery_workspace_root(&work),
