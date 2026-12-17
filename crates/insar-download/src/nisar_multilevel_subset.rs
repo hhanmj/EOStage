@@ -6,7 +6,7 @@
 //! using a read-only HDF5 Virtual File Driver (`H5FD_class_t`) backed by coalesced HTTP `Range`
 //! requests and a sparse local temporary cache file.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1190,8 +1190,8 @@ fn project_lonlat_to_utm(lon_deg: f64, lat_deg: f64, zone: i64, south: bool) -> 
     let e2 = F * (2.0 - F);
     let ep2 = e2 / (1.0 - e2);
     let lat = lat_deg.to_radians();
-    let lon = lon_deg.to_radians();
-    let lon0 = ((zone - 1) as f64 * 6.0 - 180.0 + 3.0).to_radians();
+    let lon0_deg = (zone - 1) as f64 * 6.0 - 180.0 + 3.0;
+    let lon0 = lon0_deg.to_radians();
 
     let sin_lat = lat.sin();
     let cos_lat = lat.cos();
@@ -1200,7 +1200,9 @@ fn project_lonlat_to_utm(lon_deg: f64, lat_deg: f64, zone: i64, south: bool) -> 
     let n = A / (1.0 - e2 * sin_lat * sin_lat).sqrt();
     let t = tan_lat * tan_lat;
     let c = ep2 * cos_lat * cos_lat;
-    let a_term = cos_lat * (lon - lon0);
+    let dlon_deg = (lon_deg - lon0_deg + 180.0).rem_euclid(360.0) - 180.0;
+    let a_term = cos_lat * dlon_deg.to_radians();
+    let _ = lon0;
 
     let m = A
         * ((1.0 - e2 / 4.0 - 3.0 * e2 * e2 / 64.0 - 5.0 * e2 * e2 * e2 / 256.0) * lat
@@ -1357,7 +1359,8 @@ fn utm_to_lonlat(easting: f64, northing: f64, zone: i64, south: bool) -> (f64, f
                 * d.powi(5)
                 / 120.0)
             / cos1;
-    (lon.to_degrees(), lat.to_degrees())
+    let wrapped_lon = (lon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
+    (wrapped_lon, lat.to_degrees())
 }
 
 fn polar_stereo_to_lonlat(x: f64, y: f64, north: bool) -> (f64, f64) {
@@ -2108,42 +2111,113 @@ fn detect_science_band(file: &H5File, hint: &str) -> Result<String, String> {
     Err("NISAR_SCIENCE_ROOT_NOT_FOUND: 文件缺少 /science/LSAR 或 /science/SSAR 根节点".to_owned())
 }
 
-fn read_projection_epsg(group: &H5Group) -> Result<i64, String> {
-    let ds = group
-        .dataset("projection")
-        .map_err(|err| format!("NISAR_PROJECTION_DATASET_MISSING: {err}"))?;
+fn read_scalar_epsg_from_dataset(ds: &hdf5::Dataset) -> Option<i64> {
     if let Ok(val) = ds.read_scalar::<i64>() {
         if val > 0 {
-            return Ok(val);
+            return Some(val);
         }
     }
     if let Ok(val) = ds.read_scalar::<u32>() {
         if val > 0 {
-            return Ok(val as i64);
+            return Some(val as i64);
         }
     }
     if let Ok(val) = ds.read_scalar::<i32>() {
         if val > 0 {
-            return Ok(val as i64);
+            return Some(val as i64);
         }
     }
     for attr_name in ["epsg_code", "epsg"] {
         if let Ok(attr) = ds.attr(attr_name) {
             if let Ok(val) = attr.read_scalar::<i64>() {
                 if val > 0 {
-                    return Ok(val);
+                    return Some(val);
                 }
             }
             if let Ok(s) = attr.read_scalar::<VarLenUnicode>() {
                 if let Ok(v) = s.as_str().trim().parse::<i64>() {
                     if v > 0 {
-                        return Ok(v);
+                        return Some(v);
                     }
                 }
             }
         }
     }
-    Err("NISAR_PROJECTION_EPSG_UNREADABLE".to_owned())
+    None
+}
+
+fn read_projection_epsg(group: &H5Group) -> Result<i64, String> {
+    let ds = group
+        .dataset("projection")
+        .map_err(|err| format!("NISAR_PROJECTION_DATASET_MISSING: {err}"))?;
+    read_scalar_epsg_from_dataset(&ds).ok_or_else(|| "NISAR_PROJECTION_EPSG_UNREADABLE".to_owned())
+}
+
+fn resolve_ancestor_projection_epsg(
+    freq_grp: &H5Group,
+    rel_path: &str,
+) -> Result<(i64, String), String> {
+    let mut cur = rel_path;
+    loop {
+        let candidate_grp = if cur.is_empty() {
+            Ok(freq_grp.clone())
+        } else {
+            freq_grp.group(cur)
+        };
+        if let Ok(grp) = candidate_grp {
+            if grp.link_exists("projection") {
+                let epsg = read_projection_epsg(&grp)?;
+                let proj_rel = if cur.is_empty() {
+                    "projection".to_owned()
+                } else {
+                    format!("{cur}/projection")
+                };
+                return Ok((epsg, proj_rel));
+            }
+        }
+        if cur.is_empty() {
+            break;
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+    Err(
+        "NISAR_PROJECTION_DATASET_MISSING: projection dataset not found in container or ancestors"
+            .to_owned(),
+    )
+}
+
+fn read_geolocation_grid_epsg(
+    geo: &H5Group,
+    glon: &ndarray::Array2<f64>,
+    glat: &ndarray::Array2<f64>,
+) -> Result<i64, String> {
+    if geo.link_exists("epsg") {
+        let ds = geo
+            .dataset("epsg")
+            .map_err(|err| format!("NISAR_GEOGRID_EPSG_OPEN: {err}"))?;
+        return read_scalar_epsg_from_dataset(&ds).ok_or_else(|| {
+            "NISAR_GEOGRID_EPSG_UNREADABLE: geolocationGrid/epsg 无法解析为有效 EPSG 编码"
+                .to_owned()
+        });
+    }
+    let mut saw_finite = false;
+    for (&x, &y) in glon.iter().zip(glat.iter()) {
+        if x.is_finite() && y.is_finite() {
+            saw_finite = true;
+            if !(-360.0..=360.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
+                return Err(format!(
+                    "NISAR_GEOGRID_EPSG_MISSING_NON_GEOGRAPHIC: 缺少 geolocationGrid/epsg 且坐标 ({x}, {y}) 超出 WGS84 经纬度范围"
+                ));
+            }
+        }
+    }
+    if !saw_finite {
+        return Err("NISAR_GEOGRID_NO_FINITE_COORDS: geolocationGrid 缺少有效有限坐标".to_owned());
+    }
+    Ok(4326)
 }
 
 fn is_geocoded_grid_level(level: &str) -> bool {
@@ -2221,6 +2295,194 @@ fn order_strings_by_source(
     ordered
 }
 
+fn is_layer_group_name(name: &str) -> bool {
+    name.strip_prefix("layer")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_reserved_axis_or_list_dataset(name: &str) -> bool {
+    matches!(
+        name,
+        "xCoordinates"
+            | "yCoordinates"
+            | "zeroDopplerTime"
+            | "slantRange"
+            | "listOfPolarizations"
+            | "listOfCovarianceTerms"
+            | "listOfLayers"
+            | "inputDataExceptionMask"
+    )
+}
+
+fn has_container_axes(group: &H5Group, is_geocoded: bool) -> bool {
+    if is_geocoded {
+        group.dataset("xCoordinates").is_ok() && group.dataset("yCoordinates").is_ok()
+    } else {
+        group.dataset("zeroDopplerTime").is_ok() || group.dataset("slantRange").is_ok()
+    }
+}
+
+fn is_ancestor_rel_path(ancestor: &str, descendant: &str) -> bool {
+    if ancestor == descendant {
+        return false;
+    }
+    if ancestor.is_empty() {
+        return !descendant.is_empty();
+    }
+    descendant
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn collect_ancestor_dir_prefixes(rel_path: &str, out: &mut BTreeSet<String>) {
+    out.insert(String::new());
+    let mut cur = rel_path;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        out.insert(parent.to_owned());
+        cur = parent;
+    }
+}
+
+fn nearest_discovered_container<'a>(
+    full_group_rel: &str,
+    all_container_paths: &'a HashSet<String>,
+) -> Option<&'a str> {
+    let mut cur = full_group_rel;
+    loop {
+        if let Some(found) = all_container_paths.get(cur) {
+            return Some(found.as_str());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = match cur.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        };
+    }
+}
+
+fn retain_science_containers_and_ancestors(containers: &mut Vec<GridContainerWindow>) {
+    let all_container_paths: HashSet<String> =
+        containers.iter().map(|c| c.rel_path.clone()).collect();
+    let science_paths: Vec<String> = containers
+        .iter()
+        .filter(|c| container_has_science_datasets(c))
+        .map(|c| c.rel_path.clone())
+        .collect();
+    containers.retain(|c| {
+        container_has_science_datasets(c)
+            || science_paths
+                .iter()
+                .any(|sci| is_ancestor_rel_path(&c.rel_path, sci))
+    });
+    for c in containers.iter_mut() {
+        let mut ancestor_dirs = BTreeSet::new();
+        for sci_ds in &c.sliced_2d {
+            if !is_ancillary_mask_dataset(sci_ds) {
+                collect_ancestor_dir_prefixes(sci_ds, &mut ancestor_dirs);
+            }
+        }
+        for sci in &science_paths {
+            if is_ancestor_rel_path(&c.rel_path, sci) {
+                let tail = if c.rel_path.is_empty() {
+                    sci.as_str()
+                } else {
+                    sci.strip_prefix(&c.rel_path)
+                        .unwrap_or("")
+                        .trim_start_matches('/')
+                };
+                collect_ancestor_dir_prefixes(tail, &mut ancestor_dirs);
+                if !tail.is_empty() {
+                    ancestor_dirs.remove(tail);
+                }
+            }
+        }
+        for anc_dir in ancestor_dirs {
+            let full_anc_rel = if c.rel_path.is_empty() {
+                anc_dir.clone()
+            } else if anc_dir.is_empty() {
+                c.rel_path.clone()
+            } else {
+                format!("{}/{}", c.rel_path, anc_dir)
+            };
+            if nearest_discovered_container(&full_anc_rel, &all_container_paths)
+                != Some(c.rel_path.as_str())
+            {
+                continue;
+            }
+            for mask_name in ["mask", "validDataMask"] {
+                let rel_mask = if anc_dir.is_empty() {
+                    mask_name.to_owned()
+                } else {
+                    format!("{anc_dir}/{mask_name}")
+                };
+                if !c.sliced_2d.iter().any(|p| p == &rel_mask) {
+                    if let Ok(ds) = c.group.dataset(&rel_mask) {
+                        if ds.shape() == [c.ny, c.nx] {
+                            c.sliced_2d.push(rel_mask);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_swath_axis_slices(
+    freq_plans: &[FrequencySubsetPlan],
+    band_name: &str,
+    level: &str,
+) -> Result<BTreeMap<String, (usize, usize)>, String> {
+    let mut swath_axis_slices: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for plan in freq_plans {
+        for c in &plan.containers {
+            if let Some(zdt_rel) = &c.zdt_src_rel {
+                let bounds = (c.row_start, c.row_end);
+                if let Some(&prev) = swath_axis_slices.get(zdt_rel) {
+                    if prev != bounds {
+                        return Err(format!(
+                            "NISAR_SHARED_AXIS_SLICE_CONFLICT (/science/{band_name}/{level}/swaths/{zdt_rel}): {prev:?} vs {bounds:?}"
+                        ));
+                    }
+                } else {
+                    swath_axis_slices.insert(zdt_rel.clone(), bounds);
+                }
+            }
+            if let Some(sr_rel) = &c.sr_src_rel {
+                let bounds = (c.col_start, c.col_end);
+                if let Some(&prev) = swath_axis_slices.get(sr_rel) {
+                    if prev != bounds {
+                        return Err(format!(
+                            "NISAR_SHARED_AXIS_SLICE_CONFLICT (/science/{band_name}/{level}/swaths/{sr_rel}): {prev:?} vs {bounds:?}"
+                        ));
+                    }
+                } else {
+                    swath_axis_slices.insert(sr_rel.clone(), bounds);
+                }
+            }
+        }
+    }
+    Ok(swath_axis_slices)
+}
+
+fn collect_freq_small_meta(freq_grp: &H5Group) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(mut members) = freq_grp.member_names() {
+        members.sort();
+        for name in members {
+            if let Ok(ds) = freq_grp.dataset(&name) {
+                if !is_reserved_axis_or_list_dataset(&name)
+                    && ds.shape().iter().product::<usize>() <= 16_384
+                {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn discover_geocoded_containers(
     group: &H5Group,
     prefix: &str,
@@ -2232,7 +2494,6 @@ fn discover_geocoded_containers(
     }
     if group.dataset("xCoordinates").is_ok() && group.dataset("yCoordinates").is_ok() {
         out.push((prefix.to_owned(), group.clone()));
-        return;
     }
     let Ok(mut names) = group.member_names() else {
         return;
@@ -2250,6 +2511,101 @@ fn discover_geocoded_containers(
     }
 }
 
+struct SwathContainerCandidate {
+    rel_path: String,
+    group: H5Group,
+    zdt_src_rel: String,
+    sr_src_rel: String,
+    zdt_source_group: H5Group,
+    sr_source_group: H5Group,
+}
+
+fn discover_swath_containers(
+    group: &H5Group,
+    swaths_prefix: &str,
+    rel_from_freq: &str,
+    depth: u8,
+    inherited_zdt: Option<(&str, &H5Group)>,
+    inherited_sr: Option<(&str, &H5Group)>,
+    out: &mut Vec<SwathContainerCandidate>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let own_zdt_rel = if group.dataset("zeroDopplerTime").is_ok() {
+        Some(if swaths_prefix.is_empty() {
+            "zeroDopplerTime".to_owned()
+        } else {
+            format!("{swaths_prefix}/zeroDopplerTime")
+        })
+    } else {
+        None
+    };
+    let own_sr_rel = if group.dataset("slantRange").is_ok() {
+        Some(if swaths_prefix.is_empty() {
+            "slantRange".to_owned()
+        } else {
+            format!("{swaths_prefix}/slantRange")
+        })
+    } else {
+        None
+    };
+    let effective_zdt: Option<(&str, &H5Group)> = match own_zdt_rel.as_deref() {
+        Some(rel) => Some((rel, group)),
+        None => inherited_zdt,
+    };
+    let effective_sr: Option<(&str, &H5Group)> = match own_sr_rel.as_deref() {
+        Some(rel) => Some((rel, group)),
+        None => inherited_sr,
+    };
+    let should_emit = if depth == 0 {
+        effective_zdt.is_some() && effective_sr.is_some()
+    } else {
+        (own_zdt_rel.is_some() || own_sr_rel.is_some())
+            && effective_zdt.is_some()
+            && effective_sr.is_some()
+    };
+    if should_emit {
+        if let (Some((zdt_rel, zdt_grp)), Some((sr_rel, sr_grp))) = (effective_zdt, effective_sr) {
+            out.push(SwathContainerCandidate {
+                rel_path: rel_from_freq.to_owned(),
+                group: group.clone(),
+                zdt_src_rel: zdt_rel.to_owned(),
+                sr_src_rel: sr_rel.to_owned(),
+                zdt_source_group: zdt_grp.clone(),
+                sr_source_group: sr_grp.clone(),
+            });
+        }
+    }
+    let Ok(mut names) = group.member_names() else {
+        return;
+    };
+    names.sort();
+    for name in names {
+        if let Ok(sub) = group.group(&name) {
+            let next_swaths = if swaths_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{swaths_prefix}/{name}")
+            };
+            let next_rel = if rel_from_freq.is_empty() {
+                name
+            } else {
+                format!("{rel_from_freq}/{name}")
+            };
+            discover_swath_containers(
+                &sub,
+                &next_swaths,
+                &next_rel,
+                depth + 1,
+                effective_zdt,
+                effective_sr,
+                out,
+            );
+        }
+    }
+}
+
 /// Collect relative paths to all 2D science grids matching `[expected_rows, expected_cols]`
 /// under `container_grp`, plus `validSamplesSubSwath*` and small metadata datasets.
 #[allow(clippy::too_many_arguments)]
@@ -2259,13 +2615,15 @@ fn collect_targeted_datasets(
     container_prefix: &str,
     expected_dims: (usize, usize),
     filter_names: Option<&HashSet<String>>,
+    is_geocoded: bool,
+    discovered_containers: &HashSet<String>,
     depth: u8,
     sliced_2d: &mut Vec<String>,
     scalars_or_small: &mut Vec<String>,
     valid_samples_datasets: &mut Vec<String>,
 ) {
     let (expected_rows, expected_cols) = expected_dims;
-    if depth > 2 {
+    if depth > 4 {
         return;
     }
     let Ok(mut names) = container_grp.member_names() else {
@@ -2303,35 +2661,27 @@ fn collect_targeted_datasets(
                     }
                 }
                 sliced_2d.push(rel);
-            } else if !matches!(
-                name.as_str(),
-                "xCoordinates"
-                    | "yCoordinates"
-                    | "zeroDopplerTime"
-                    | "slantRange"
-                    | "listOfPolarizations"
-                    | "listOfCovarianceTerms"
-                    | "inputDataExceptionMask"
-            ) && shape.iter().product::<usize>() <= 16_384
+            } else if !is_reserved_axis_or_list_dataset(&name)
+                && shape.iter().product::<usize>() <= 16_384
             {
                 scalars_or_small.push(rel);
             }
         } else if let Ok(sub) = container_grp.group(&name) {
+            // Child groups that are independently discovered containers (owning
+            // both axes or owning one local axis while inheriting the other) are
+            // collected and sliced strictly under their own container, never by an
+            // ancestor.
+            if discovered_containers.contains(&full_rel) || has_container_axes(&sub, is_geocoded) {
+                continue;
+            }
             if matches!(
                 name.as_str(),
                 "unwrappedInterferogram"
                     | "wrappedInterferogram"
                     | "interferogram"
                     | "pixelOffsets"
-                    | "HH"
-                    | "HV"
-                    | "VH"
-                    | "VV"
-                    | "RH"
-                    | "RV"
-                    | "LH"
-                    | "LV"
-            ) || (depth == 1 && is_polarization_code(&name))
+            ) || is_polarization_code(&name)
+                || is_layer_group_name(&name)
             {
                 collect_targeted_datasets(
                     &sub,
@@ -2339,6 +2689,8 @@ fn collect_targeted_datasets(
                     container_prefix,
                     (expected_rows, expected_cols),
                     filter_names,
+                    is_geocoded,
+                    discovered_containers,
                     depth + 1,
                     sliced_2d,
                     scalars_or_small,
@@ -2355,6 +2707,7 @@ fn copy_metadata_group_recursive(
     relative_path: &str,
     abs_prefix: &str,
     copied_paths: &mut Vec<String>,
+    written_paths: &mut HashSet<String>,
 ) -> Result<(), String> {
     let Ok(source_group) = source.group(relative_path) else {
         return Ok(());
@@ -2381,10 +2734,14 @@ fn copy_metadata_group_recursive(
                 &child_path,
                 abs_prefix,
                 copied_paths,
+                written_paths,
             )?;
         } else if let Ok(dataset) = source_group.dataset(&member) {
-            copy_dataset_hyperslab_raw(&dataset, &destination_group, &member, None)?;
-            copied_paths.push(format!("{abs_prefix}/{child_path}"));
+            let abs_path = format!("{abs_prefix}/{child_path}");
+            if written_paths.insert(abs_path.clone()) {
+                copy_dataset_hyperslab_raw(&dataset, &destination_group, &member, None)?;
+                copied_paths.push(abs_path);
+            }
         }
     }
     Ok(())
@@ -2407,11 +2764,27 @@ fn read_string_list(dataset: &hdf5::Dataset) -> Result<Vec<String>, String> {
             .map(|vals| vals.into_iter().map(|v| v.as_str().to_owned()).collect())
             .map_err(|err| format!("HDF5_LIST_READ_FAILED: {err}")),
         TypeDescriptor::FixedAscii(width) | TypeDescriptor::FixedUnicode(width) => {
-            let n = dataset.shape().iter().product::<usize>();
+            let space_id = hdf5::sync::sync(|| unsafe { H5Dget_space(dataset.id()) });
+            if space_id < 0 {
+                return Err("HDF5_LIST_GET_SPACE_FAILED".to_owned());
+            }
+            let _sp_guard = HidGuard(space_id, H5Sclose);
+            let space_class = hdf5::sync::sync(|| unsafe { H5Sget_simple_extent_type(space_id) });
+            if space_class == H5S_class_t::H5S_NULL {
+                return Ok(Vec::new());
+            }
+            let npoints = hdf5::sync::sync(|| unsafe { H5Sget_simple_extent_npoints(space_id) });
+            if npoints < 0 {
+                return Err("HDF5_LIST_NPOINTS_FAILED".to_owned());
+            }
+            let n = npoints as usize;
             if width == 0 || n == 0 {
                 return Ok(Vec::new());
             }
-            let mut buf = vec![0u8; n.saturating_mul(width)];
+            let total_bytes = n
+                .checked_mul(width)
+                .ok_or_else(|| "HDF5_FIXED_LIST_SIZE_OVERFLOW".to_owned())?;
+            let mut buf = vec![0u8; total_bytes];
             let status = hdf5::sync::sync(|| unsafe {
                 H5Dread(
                     dataset.id(),
@@ -2455,6 +2828,27 @@ fn read_scalar_string(dataset: &hdf5::Dataset) -> Result<String, String> {
             .map(|v| v.as_str().to_owned())
             .map_err(|err| format!("HDF5_STR_READ_FAILED: {err}")),
         TypeDescriptor::FixedAscii(width) | TypeDescriptor::FixedUnicode(width) => {
+            let space_id = hdf5::sync::sync(|| unsafe { H5Dget_space(dataset.id()) });
+            if space_id < 0 {
+                return Err("HDF5_FIXED_STR_GET_SPACE_FAILED".to_owned());
+            }
+            let _sp_guard = HidGuard(space_id, H5Sclose);
+            let space_class = hdf5::sync::sync(|| unsafe { H5Sget_simple_extent_type(space_id) });
+            match space_class {
+                H5S_class_t::H5S_SCALAR => {}
+                H5S_class_t::H5S_SIMPLE => {
+                    let npoints =
+                        hdf5::sync::sync(|| unsafe { H5Sget_simple_extent_npoints(space_id) });
+                    if npoints != 1 {
+                        return Err(format!(
+                            "HDF5_FIXED_STR_CARDINALITY: expected 1 scalar/single element, got {npoints}"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err("HDF5_FIXED_STR_INVALID_SPACE".to_owned());
+                }
+            }
             if width == 0 {
                 return Ok(String::new());
             }
@@ -3055,6 +3449,11 @@ struct GridContainerWindow {
     col_end: usize,
     x_coords: Option<Vec<f64>>,
     y_coords: Option<Vec<f64>>,
+    zdt_coords: Option<Vec<f64>>,
+    sr_coords: Option<Vec<f64>>,
+    zdt_src_rel: Option<String>,
+    sr_src_rel: Option<String>,
+    proj_src_rel: Option<String>,
     sliced_2d: Vec<String>,
     small_meta: Vec<String>,
     valid_samples_datasets: Vec<String>,
@@ -3066,17 +3465,17 @@ struct FrequencySubsetPlan {
     freq_grp: H5Group,
     containers: Vec<GridContainerWindow>,
     freq_small_meta: Vec<String>,
-    swath_sr: Option<Vec<f64>>,
 }
 
 struct GeolocationRadarGrid {
+    geo_epsg: i64,
     geo_zdt: Vec<f64>,
     geo_sr: Vec<f64>,
     glon: ndarray::Array2<f64>,
     glat: ndarray::Array2<f64>,
     g_ny: usize,
     g_nx: usize,
-    swath_zdt: Vec<f64>,
+    swath_zdt: Option<Vec<f64>>,
 }
 
 fn nearest_axis_index(axis: &[f64], value: f64) -> Option<usize> {
@@ -3100,7 +3499,6 @@ fn update_derived_identification_metadata(
     is_geocoded: bool,
     freq_plans: &[FrequencySubsetPlan],
     radar_grid: Option<&GeolocationRadarGrid>,
-    primary_sr: Option<&[f64]>,
 ) -> Result<(), String> {
     let primary_container = &freq_plans[0].containers[0];
 
@@ -3140,32 +3538,42 @@ fn update_derived_identification_metadata(
                     }
                 }
             }
-        } else if let (Some(grid), Some(sr)) = (radar_grid, primary_sr) {
+        } else if let (Some(grid), Some(zdt), Some(sr)) = (
+            radar_grid,
+            primary_container.zdt_coords.as_deref(),
+            primary_container.sr_coords.as_deref(),
+        ) {
             let r0 = primary_container.row_start;
             let r1 = primary_container.row_end.saturating_sub(1);
             let c0 = primary_container.col_start;
             let c1 = primary_container.col_end.saturating_sub(1);
             if r0 <= r1
-                && r1 < grid.swath_zdt.len()
+                && r1 < zdt.len()
                 && c0 <= c1
                 && c1 < sr.len()
                 && grid.g_ny > 0
                 && grid.g_nx > 0
             {
-                let gy0 = nearest_axis_index(&grid.geo_zdt, grid.swath_zdt[r0]).unwrap_or(0);
-                let gy1 =
-                    nearest_axis_index(&grid.geo_zdt, grid.swath_zdt[r1]).unwrap_or(grid.g_ny - 1);
+                let gy0 = nearest_axis_index(&grid.geo_zdt, zdt[r0]).unwrap_or(0);
+                let gy1 = nearest_axis_index(&grid.geo_zdt, zdt[r1]).unwrap_or(grid.g_ny - 1);
                 let gx0 = nearest_axis_index(&grid.geo_sr, sr[c0]).unwrap_or(0);
                 let gx1 = nearest_axis_index(&grid.geo_sr, sr[c1]).unwrap_or(grid.g_nx - 1);
                 for gy in gy0.min(gy1)..=gy0.max(gy1).min(grid.g_ny - 1) {
                     for gx in gx0.min(gx1)..=gx0.max(gx1).min(grid.g_nx - 1) {
-                        let lon = grid.glon[[gy, gx]];
-                        let lat = grid.glat[[gy, gx]];
-                        if lon.is_finite() && lat.is_finite() {
-                            min_lon = min_lon.min(lon);
-                            max_lon = max_lon.max(lon);
-                            min_lat = min_lat.min(lat);
-                            max_lat = max_lat.max(lat);
+                        let raw_x = grid.glon[[gy, gx]];
+                        let raw_y = grid.glat[[gy, gx]];
+                        let coords = if grid.geo_epsg == 4326 {
+                            Some((raw_x, raw_y))
+                        } else {
+                            unproject_xy_to_lonlat(raw_x, raw_y, grid.geo_epsg)
+                        };
+                        if let Some((lon, lat)) = coords {
+                            if lon.is_finite() && lat.is_finite() {
+                                min_lon = min_lon.min(lon);
+                                max_lon = max_lon.max(lon);
+                                min_lat = min_lat.min(lat);
+                                max_lat = max_lat.max(lat);
+                            }
                         }
                     }
                 }
@@ -3190,8 +3598,7 @@ fn update_derived_identification_metadata(
     // available; for geocoded products without radar-time mapping, preserve source timestamps intact
     // rather than interpolating with projected Y-row fractions.
     if !is_geocoded {
-        if let Some(grid) = radar_grid {
-            let zdt = &grid.swath_zdt;
+        if let Some(zdt) = primary_container.zdt_coords.as_deref() {
             if primary_container.row_start < primary_container.row_end
                 && primary_container.row_end <= zdt.len()
             {
@@ -3474,14 +3881,15 @@ fn run_subset_internal(
             if raw_containers.is_empty() {
                 return Err(format!("NISAR_XCOORDS_MISSING ({freq_name})"));
             }
+            let discovered_containers: HashSet<String> =
+                raw_containers.iter().map(|(rel, _)| rel.clone()).collect();
             let mut containers = Vec::with_capacity(raw_containers.len());
             let mut has_nested_containers = false;
             for (rel_path, container_grp) in raw_containers {
                 if !rel_path.is_empty() {
                     has_nested_containers = true;
                 }
-                let epsg = read_projection_epsg(&container_grp)
-                    .or_else(|_| read_projection_epsg(freq_grp))?;
+                let (epsg, proj_rel) = resolve_ancestor_projection_epsg(freq_grp, &rel_path)?;
                 let xc = container_grp
                     .dataset("xCoordinates")
                     .map_err(|err| {
@@ -3524,6 +3932,8 @@ fn run_subset_internal(
                     &rel_path,
                     (ny, nx),
                     filter_set.as_ref(),
+                    true,
+                    &discovered_containers,
                     0,
                     &mut sliced_2d,
                     &mut small_meta,
@@ -3541,56 +3951,59 @@ fn run_subset_internal(
                     col_end: c1,
                     x_coords: Some(xc),
                     y_coords: Some(yc),
+                    zdt_coords: None,
+                    sr_coords: None,
+                    zdt_src_rel: None,
+                    sr_src_rel: None,
+                    proj_src_rel: Some(proj_rel),
                     sliced_2d,
                     small_meta,
                     valid_samples_datasets,
                     anomalous_mask_datasets: Vec::new(),
                 });
             }
-            let mut freq_small_meta = Vec::new();
-            if has_nested_containers {
-                if let Ok(mut members) = freq_grp.member_names() {
-                    members.sort();
-                    for name in members {
-                        if let Ok(ds) = freq_grp.dataset(&name) {
-                            if !matches!(
-                                name.as_str(),
-                                "xCoordinates"
-                                    | "yCoordinates"
-                                    | "zeroDopplerTime"
-                                    | "slantRange"
-                                    | "listOfPolarizations"
-                                    | "listOfCovarianceTerms"
-                                    | "inputDataExceptionMask"
-                            ) && ds.shape().iter().product::<usize>() <= 16_384
-                            {
-                                freq_small_meta.push(name);
-                            }
-                        }
-                    }
-                }
-            }
+            let freq_small_meta = if has_nested_containers {
+                collect_freq_small_meta(freq_grp)
+            } else {
+                Vec::new()
+            };
             freq_plans.push(FrequencySubsetPlan {
                 freq_name: freq_name.clone(),
                 freq_grp: freq_grp.clone(),
                 containers,
                 freq_small_meta,
-                swath_sr: None,
             });
         }
     } else {
         let swaths_grp = level_grp
             .group("swaths")
             .map_err(|err| format!("NISAR_SWATHS_MISSING: {err}"))?;
-        let zdt = swaths_grp
-            .dataset("zeroDopplerTime")
-            .map_err(|err| format!("NISAR_SWATH_ZDT_MISSING: {err}"))?
-            .read_1d::<f64>()
-            .map_err(|err| format!("NISAR_SWATH_ZDT_READ: {err}"))?
-            .to_vec();
-        if zdt.is_empty() {
-            return Err("NISAR_SWATH_ZDT_EMPTY".to_owned());
-        }
+        let swaths_zdt: Option<Vec<f64>> = match swaths_grp.dataset("zeroDopplerTime") {
+            Ok(ds) => {
+                let v = ds
+                    .read_1d::<f64>()
+                    .map_err(|err| format!("NISAR_SWATH_ZDT_READ: {err}"))?
+                    .to_vec();
+                if v.is_empty() {
+                    return Err("NISAR_SWATH_ZDT_EMPTY".to_owned());
+                }
+                Some(v)
+            }
+            Err(_) => None,
+        };
+        let swaths_sr: Option<Vec<f64>> = match swaths_grp.dataset("slantRange") {
+            Ok(ds) => {
+                let v = ds
+                    .read_1d::<f64>()
+                    .map_err(|err| format!("NISAR_SWATH_SR_READ: {err}"))?
+                    .to_vec();
+                if v.is_empty() {
+                    return Err("NISAR_SWATH_SR_EMPTY".to_owned());
+                }
+                Some(v)
+            }
+            Err(_) => None,
+        };
 
         let geo = level_grp
             .group("metadata/geolocationGrid")
@@ -3654,48 +4067,128 @@ fn run_subset_internal(
             ));
         }
 
-        let min_lon = req.bbox_wgs84[0].min(req.bbox_wgs84[2]);
-        let min_lat = req.bbox_wgs84[1].min(req.bbox_wgs84[3]);
-        let max_lon = req.bbox_wgs84[0].max(req.bbox_wgs84[2]);
-        let max_lat = req.bbox_wgs84[1].max(req.bbox_wgs84[3]);
+        let geo_epsg = read_geolocation_grid_epsg(&geo, &glon, &glat)?;
+        let [min_x, min_y, max_x, max_y] = project_wgs84_bbox_to_epsg(req.bbox_wgs84, geo_epsg)?;
 
+        let shared_zdt: Option<(&str, &H5Group)> = swaths_zdt
+            .as_ref()
+            .map(|_| ("zeroDopplerTime", &swaths_grp));
+        let shared_sr: Option<(&str, &H5Group)> =
+            swaths_sr.as_ref().map(|_| ("slantRange", &swaths_grp));
         for (freq_name, freq_grp) in &resolved_frequencies {
-            let sr = freq_grp
-                .dataset("slantRange")
-                .map_err(|err| format!("NISAR_SWATH_SR_MISSING ({freq_name}): {err}"))?
-                .read_1d::<f64>()
-                .map_err(|err| format!("NISAR_SWATH_SR_READ ({freq_name}): {err}"))?
-                .to_vec();
-            if sr.is_empty() {
-                return Err(format!("NISAR_SWATH_SR_EMPTY ({freq_name})"));
-            }
-            let (r0, r1, c0, c1) = radar_grid_window_for_bbox(
-                &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, &zdt, &sr, min_lon, min_lat, max_lon,
-                max_lat,
-            )
-            .map_err(|code| code.to_owned())?;
-            let ny = zdt.len();
-            let nx = sr.len();
-            let mut sliced_2d = Vec::new();
-            let mut small_meta = Vec::new();
-            let mut valid_samples_datasets = Vec::new();
-            collect_targeted_datasets(
+            let mut raw_containers = Vec::new();
+            discover_swath_containers(
                 freq_grp,
+                freq_name,
                 "",
-                "",
-                (ny, nx),
-                filter_set.as_ref(),
                 0,
-                &mut sliced_2d,
-                &mut small_meta,
-                &mut valid_samples_datasets,
+                shared_zdt,
+                shared_sr,
+                &mut raw_containers,
             );
-            freq_plans.push(FrequencySubsetPlan {
-                freq_name: freq_name.clone(),
-                freq_grp: freq_grp.clone(),
-                containers: vec![GridContainerWindow {
-                    rel_path: String::new(),
-                    group: freq_grp.clone(),
+            if raw_containers.is_empty() {
+                if swaths_zdt.is_none() {
+                    return Err(format!(
+                        "NISAR_SWATH_ZDT_MISSING ({freq_name}): 未找到 zeroDopplerTime 轴"
+                    ));
+                }
+                return Err(format!(
+                    "NISAR_SWATH_SR_MISSING ({freq_name}): 未找到 slantRange 轴"
+                ));
+            }
+            let discovered_containers: HashSet<String> =
+                raw_containers.iter().map(|c| c.rel_path.clone()).collect();
+            let mut containers = Vec::with_capacity(raw_containers.len());
+            let mut has_nested_containers = false;
+            for cand in raw_containers {
+                if !cand.rel_path.is_empty() {
+                    has_nested_containers = true;
+                }
+                let zdt = if let Some(shared) = swaths_zdt
+                    .as_ref()
+                    .filter(|_| cand.zdt_src_rel == "zeroDopplerTime")
+                {
+                    shared.clone()
+                } else {
+                    let v = cand
+                        .zdt_source_group
+                        .dataset("zeroDopplerTime")
+                        .map_err(|err| {
+                            format!(
+                                "NISAR_SWATH_ZDT_MISSING ({freq_name}/{}): {err}",
+                                cand.rel_path
+                            )
+                        })?
+                        .read_1d::<f64>()
+                        .map_err(|err| {
+                            format!(
+                                "NISAR_SWATH_ZDT_READ ({freq_name}/{}): {err}",
+                                cand.rel_path
+                            )
+                        })?
+                        .to_vec();
+                    if v.is_empty() {
+                        return Err(format!(
+                            "NISAR_SWATH_ZDT_EMPTY ({freq_name}/{})",
+                            cand.rel_path
+                        ));
+                    }
+                    v
+                };
+                let sr = if let Some(shared) = swaths_sr
+                    .as_ref()
+                    .filter(|_| cand.sr_src_rel == "slantRange")
+                {
+                    shared.clone()
+                } else {
+                    let v = cand
+                        .sr_source_group
+                        .dataset("slantRange")
+                        .map_err(|err| {
+                            format!(
+                                "NISAR_SWATH_SR_MISSING ({freq_name}/{}): {err}",
+                                cand.rel_path
+                            )
+                        })?
+                        .read_1d::<f64>()
+                        .map_err(|err| {
+                            format!("NISAR_SWATH_SR_READ ({freq_name}/{}): {err}", cand.rel_path)
+                        })?
+                        .to_vec();
+                    if v.is_empty() {
+                        return Err(format!(
+                            "NISAR_SWATH_SR_EMPTY ({freq_name}/{})",
+                            cand.rel_path
+                        ));
+                    }
+                    v
+                };
+                let (r0, r1, c0, c1) = radar_grid_window_for_bbox(
+                    &glon, &glat, g_ny, g_nx, &geo_zdt, &geo_sr, &zdt, &sr, min_x, min_y, max_x,
+                    max_y,
+                )
+                .map_err(|code| code.to_owned())?;
+                let ny = zdt.len();
+                let nx = sr.len();
+                let mut sliced_2d = Vec::new();
+                let mut small_meta = Vec::new();
+                let mut valid_samples_datasets = Vec::new();
+                collect_targeted_datasets(
+                    &cand.group,
+                    "",
+                    &cand.rel_path,
+                    (ny, nx),
+                    filter_set.as_ref(),
+                    false,
+                    &discovered_containers,
+                    0,
+                    &mut sliced_2d,
+                    &mut small_meta,
+                    &mut valid_samples_datasets,
+                );
+                containers.push(GridContainerWindow {
+                    rel_path: cand.rel_path,
+                    group: cand.group,
                     epsg: Some(4326),
                     ny,
                     nx,
@@ -3705,23 +4198,38 @@ fn run_subset_internal(
                     col_end: c1,
                     x_coords: None,
                     y_coords: None,
+                    zdt_coords: Some(zdt),
+                    sr_coords: Some(sr),
+                    zdt_src_rel: Some(cand.zdt_src_rel),
+                    sr_src_rel: Some(cand.sr_src_rel),
+                    proj_src_rel: None,
                     sliced_2d,
                     small_meta,
                     valid_samples_datasets,
                     anomalous_mask_datasets: Vec::new(),
-                }],
-                freq_small_meta: Vec::new(),
-                swath_sr: Some(sr),
+                });
+            }
+            let freq_small_meta = if has_nested_containers {
+                collect_freq_small_meta(freq_grp)
+            } else {
+                Vec::new()
+            };
+            freq_plans.push(FrequencySubsetPlan {
+                freq_name: freq_name.clone(),
+                freq_grp: freq_grp.clone(),
+                containers,
+                freq_small_meta,
             });
         }
         radar_grid_opt = Some(GeolocationRadarGrid {
+            geo_epsg,
             geo_zdt,
             geo_sr,
             glon,
             glat,
             g_ny,
             g_nx,
-            swath_zdt: zdt,
+            swath_zdt: swaths_zdt,
         });
     }
 
@@ -3738,16 +4246,15 @@ fn run_subset_internal(
                 root_container_grp.group("frequencyA"),
                 radar_grid_opt.as_ref(),
             ) {
+                let zdt_a = grid.swath_zdt.as_deref()?;
                 let sr_a = fa_grp
                     .dataset("slantRange")
                     .ok()?
                     .read_1d::<f64>()
                     .ok()?
                     .to_vec();
-                let min_lon = req.bbox_wgs84[0].min(req.bbox_wgs84[2]);
-                let min_lat = req.bbox_wgs84[1].min(req.bbox_wgs84[3]);
-                let max_lon = req.bbox_wgs84[0].max(req.bbox_wgs84[2]);
-                let max_lat = req.bbox_wgs84[1].max(req.bbox_wgs84[3]);
+                let [min_x, min_y, max_x, max_y] =
+                    project_wgs84_bbox_to_epsg(req.bbox_wgs84, grid.geo_epsg).ok()?;
                 let (_, _, c0, c1) = radar_grid_window_for_bbox(
                     &grid.glon,
                     &grid.glat,
@@ -3755,12 +4262,12 @@ fn run_subset_internal(
                     grid.g_nx,
                     &grid.geo_zdt,
                     &grid.geo_sr,
-                    &grid.swath_zdt,
+                    zdt_a,
                     &sr_a,
-                    min_lon,
-                    min_lat,
-                    max_lon,
-                    max_lat,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
                 )
                 .ok()?;
                 Some((sr_a.len(), c0, c1))
@@ -3824,7 +4331,7 @@ fn run_subset_internal(
         .map(|c| (c.ny, c.nx))
         .unwrap_or((0, 0));
     for plan in &mut freq_plans {
-        plan.containers.retain(container_has_science_datasets);
+        retain_science_containers_and_ancestors(&mut plan.containers);
     }
     freq_plans.retain(|p| !p.containers.is_empty());
     if freq_plans.is_empty() {
@@ -3833,7 +4340,12 @@ fn run_subset_internal(
             first_dims.0, first_dims.1
         ));
     }
-    let primary_sr_opt = freq_plans[0].swath_sr.clone();
+
+    let swath_axis_slices = if !is_geocoded {
+        collect_swath_axis_slices(&freq_plans, &band_name, &level)?
+    } else {
+        BTreeMap::new()
+    };
     let primary_container = &freq_plans[0].containers[0];
     let ny = primary_container.ny;
     let nx = primary_container.nx;
@@ -3961,6 +4473,8 @@ fn run_subset_internal(
 
     let mut copied_datasets = Vec::new();
     let mut copied_scale_paths = Vec::new();
+    let mut written_paths: HashSet<String> = HashSet::new();
+    let mut copied_group_attr_paths: HashSet<String> = HashSet::new();
     {
         let out_file = H5File::create(&part_path)
             .map_err(|err| format!("HDF5_SUBSET_OUTPUT_CREATE_FAILED: {err}"))?;
@@ -3978,6 +4492,7 @@ fn run_subset_internal(
             "identification",
             &format!("/science/{band_name}"),
             &mut copied_scale_paths,
+            &mut written_paths,
         )?;
 
         let dst_level_grp = dst_band_grp
@@ -3999,6 +4514,7 @@ fn run_subset_internal(
                 metadata_group,
                 &level_abs,
                 &mut copied_scale_paths,
+                &mut written_paths,
             )?;
         }
 
@@ -4010,27 +4526,40 @@ fn run_subset_internal(
             if let Ok(swaths_attrs) = swaths_src.attr_names() {
                 copy_object_attributes(swaths_src.id(), swaths_dst.id(), &swaths_attrs, false)?;
             }
-            if let Ok(ds_zdt) = swaths_src.dataset("zeroDopplerTime") {
-                copy_dataset_hyperslab_raw(
-                    &ds_zdt,
-                    &swaths_dst,
-                    "zeroDopplerTime",
-                    Some(&[(row_start, row_end)]),
-                )?;
-                copied_scale_paths.push(format!("{level_abs}/swaths/zeroDopplerTime"));
-            }
             if let Ok(mut swaths_members) = swaths_src.member_names() {
                 swaths_members.sort();
                 for member in swaths_members {
-                    if member == "zeroDopplerTime" {
+                    if is_reserved_axis_or_list_dataset(&member) {
                         continue;
                     }
                     if let Ok(ds) = swaths_src.dataset(&member) {
                         if ds.shape().iter().product::<usize>() <= 16_384 {
-                            copy_dataset_hyperslab_raw(&ds, &swaths_dst, &member, None)?;
-                            copied_scale_paths.push(format!("{level_abs}/swaths/{member}"));
+                            let abs_path = format!("{level_abs}/swaths/{member}");
+                            if written_paths.insert(abs_path.clone()) {
+                                copy_dataset_hyperslab_raw(&ds, &swaths_dst, &member, None)?;
+                                copied_scale_paths.push(abs_path);
+                            }
                         }
                     }
+                }
+            }
+            for (axis_rel, &(s0, s1)) in &swath_axis_slices {
+                let (parent_rel, ds_name) = match axis_rel.rsplit_once('/') {
+                    Some((p, n)) => (p, n),
+                    None => ("", axis_rel.as_str()),
+                };
+                let src_ds = swaths_src
+                    .dataset(axis_rel)
+                    .map_err(|err| format!("NISAR_SWATH_AXIS_OPEN ({axis_rel}): {err}"))?;
+                let dst_parent = if parent_rel.is_empty() {
+                    ensure_group_path(&swaths_dst, ".")?
+                } else {
+                    ensure_group_path(&swaths_dst, parent_rel)?
+                };
+                let abs_path = format!("{level_abs}/swaths/{axis_rel}");
+                if written_paths.insert(abs_path.clone()) {
+                    copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, Some(&[(s0, s1)]))?;
+                    copied_scale_paths.push(abs_path);
                 }
             }
         }
@@ -4041,76 +4570,106 @@ fn run_subset_internal(
             let freq_abs = format!("{level_abs}/{container_name}/{freq_name}");
             let dst_freq_grp =
                 ensure_group_path(&dst_level_grp, &format!("{container_name}/{freq_name}"))?;
-            if let Ok(freq_attrs) = freq_grp.attr_names() {
-                copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs, false)?;
-            }
-
-            if !is_geocoded {
-                if let Ok(dataset) = freq_grp.dataset("zeroDopplerTime") {
-                    let c0 = &plan.containers[0];
-                    copy_dataset_hyperslab_raw(
-                        &dataset,
-                        &dst_freq_grp,
-                        "zeroDopplerTime",
-                        Some(&[(c0.row_start, c0.row_end)]),
-                    )?;
-                    copied_scale_paths.push(format!("{freq_abs}/zeroDopplerTime"));
+            if copied_group_attr_paths.insert(freq_abs.clone()) {
+                if let Ok(freq_attrs) = freq_grp.attr_names() {
+                    copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs, false)?;
                 }
             }
 
-            for rel in &plan.freq_small_meta {
-                if let Ok(src_ds) = freq_grp.dataset(rel) {
-                    copy_dataset_hyperslab_raw(&src_ds, &dst_freq_grp, rel, None)?;
-                    copied_scale_paths.push(format!("{freq_abs}/{rel}"));
+            let has_root_container = plan.containers.iter().any(|c| c.rel_path.is_empty());
+            if !has_root_container {
+                for rel in &plan.freq_small_meta {
+                    if let Ok(src_ds) = freq_grp.dataset(rel) {
+                        let abs_path = format!("{freq_abs}/{rel}");
+                        if written_paths.insert(abs_path.clone()) {
+                            copy_dataset_hyperslab_raw(&src_ds, &dst_freq_grp, rel, None)?;
+                            copied_scale_paths.push(abs_path);
+                        }
+                    }
                 }
             }
 
             let mut written_polarizations = BTreeSet::new();
             let mut written_cov_terms = BTreeSet::new();
+            let mut written_layers = BTreeSet::new();
 
             for c in &plan.containers {
-                let dst_container_grp = if c.rel_path.is_empty() {
-                    ensure_group_path(&dst_freq_grp, ".")?
-                } else {
-                    let g = ensure_group_path(&dst_freq_grp, &c.rel_path)?;
-                    if let Ok(attrs) = c.group.attr_names() {
-                        copy_object_attributes(c.group.id(), g.id(), &attrs, false)?;
-                    }
-                    g
-                };
                 let container_abs = if c.rel_path.is_empty() {
                     freq_abs.clone()
                 } else {
                     format!("{freq_abs}/{}", c.rel_path)
                 };
+                let dst_container_grp = if c.rel_path.is_empty() {
+                    ensure_group_path(&dst_freq_grp, ".")?
+                } else {
+                    let g = ensure_group_path(&dst_freq_grp, &c.rel_path)?;
+                    if copied_group_attr_paths.insert(container_abs.clone()) {
+                        if let Ok(attrs) = c.group.attr_names() {
+                            copy_object_attributes(c.group.id(), g.id(), &attrs, false)?;
+                        }
+                    }
+                    g
+                };
 
                 if is_geocoded {
+                    if let Some(proj_rel) = &c.proj_src_rel {
+                        let abs_proj = format!("{freq_abs}/{proj_rel}");
+                        if written_paths.insert(abs_proj.clone()) {
+                            let (parent_rel, ds_name) = match proj_rel.rsplit_once('/') {
+                                Some((p, n)) => (p, n),
+                                None => ("", proj_rel.as_str()),
+                            };
+                            let src_ds = freq_grp.dataset(proj_rel).map_err(|err| {
+                                format!("NISAR_PROJECTION_DATASET_REOPEN ({freq_name}/{proj_rel}): {err}")
+                            })?;
+                            let dst_parent = if parent_rel.is_empty() {
+                                ensure_group_path(&dst_freq_grp, ".")?
+                            } else {
+                                let pg = ensure_group_path(&dst_freq_grp, parent_rel)?;
+                                let parent_abs = format!("{freq_abs}/{parent_rel}");
+                                if copied_group_attr_paths.insert(parent_abs) {
+                                    let src_pg = freq_grp.group(parent_rel).map_err(|err| {
+                                        format!("NISAR_PROJECTION_GROUP_REOPEN ({freq_name}/{parent_rel}): {err}")
+                                    })?;
+                                    if let Ok(attrs) = src_pg.attr_names() {
+                                        copy_object_attributes(
+                                            src_pg.id(),
+                                            pg.id(),
+                                            &attrs,
+                                            false,
+                                        )?;
+                                    }
+                                }
+                                pg
+                            };
+                            copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None)?;
+                            copied_scale_paths.push(abs_proj);
+                        }
+                    }
                     if let Ok(ds_x) = c.group.dataset("xCoordinates") {
-                        copy_dataset_hyperslab_raw(
-                            &ds_x,
-                            &dst_container_grp,
-                            "xCoordinates",
-                            Some(&[(c.col_start, c.col_end)]),
-                        )?;
-                        copied_scale_paths.push(format!("{container_abs}/xCoordinates"));
+                        let abs_path = format!("{container_abs}/xCoordinates");
+                        if written_paths.insert(abs_path.clone()) {
+                            copy_dataset_hyperslab_raw(
+                                &ds_x,
+                                &dst_container_grp,
+                                "xCoordinates",
+                                Some(&[(c.col_start, c.col_end)]),
+                            )?;
+                            copied_scale_paths.push(abs_path);
+                        }
                     }
                     if let Ok(ds_y) = c.group.dataset("yCoordinates") {
-                        copy_dataset_hyperslab_raw(
-                            &ds_y,
-                            &dst_container_grp,
-                            "yCoordinates",
-                            Some(&[(c.row_start, c.row_end)]),
-                        )?;
-                        copied_scale_paths.push(format!("{container_abs}/yCoordinates"));
+                        let abs_path = format!("{container_abs}/yCoordinates");
+                        if written_paths.insert(abs_path.clone()) {
+                            copy_dataset_hyperslab_raw(
+                                &ds_y,
+                                &dst_container_grp,
+                                "yCoordinates",
+                                Some(&[(c.row_start, c.row_end)]),
+                            )?;
+                            copied_scale_paths.push(abs_path);
+                        }
                     }
-                } else if let Ok(ds_sr) = c.group.dataset("slantRange") {
-                    copy_dataset_hyperslab_raw(
-                        &ds_sr,
-                        &dst_container_grp,
-                        "slantRange",
-                        Some(&[(c.col_start, c.col_end)]),
-                    )?;
-                    copied_scale_paths.push(format!("{container_abs}/slantRange"));
                 }
 
                 for rel in &c.small_meta {
@@ -4119,13 +4678,16 @@ fn run_subset_internal(
                         None => ("", rel.as_str()),
                     };
                     if let Ok(src_ds) = c.group.dataset(rel) {
-                        let dst_parent = if parent_rel.is_empty() {
-                            ensure_group_path(&dst_container_grp, ".")?
-                        } else {
-                            ensure_group_path(&dst_container_grp, parent_rel)?
-                        };
-                        copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None)?;
-                        copied_scale_paths.push(format!("{container_abs}/{rel}"));
+                        let abs_path = format!("{container_abs}/{rel}");
+                        if written_paths.insert(abs_path.clone()) {
+                            let dst_parent = if parent_rel.is_empty() {
+                                ensure_group_path(&dst_container_grp, ".")?
+                            } else {
+                                ensure_group_path(&dst_container_grp, parent_rel)?
+                            };
+                            copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None)?;
+                            copied_scale_paths.push(abs_path);
+                        }
                     }
                 }
 
@@ -4135,27 +4697,34 @@ fn run_subset_internal(
                         None => ("", rel.as_str()),
                     };
                     if let Ok(src_ds) = c.group.dataset(rel) {
-                        let dst_parent = if parent_rel.is_empty() {
-                            ensure_group_path(&dst_container_grp, ".")?
-                        } else {
-                            ensure_group_path(&dst_container_grp, parent_rel)?
-                        };
-                        copy_valid_samples_subset(
-                            &src_ds,
-                            &dst_parent,
-                            ds_name,
-                            c.row_start,
-                            c.row_end,
-                            c.col_start,
-                            c.col_end,
-                        )?;
-                        copied_scale_paths.push(format!("{container_abs}/{rel}"));
+                        let abs_path = format!("{container_abs}/{rel}");
+                        if written_paths.insert(abs_path.clone()) {
+                            let dst_parent = if parent_rel.is_empty() {
+                                ensure_group_path(&dst_container_grp, ".")?
+                            } else {
+                                ensure_group_path(&dst_container_grp, parent_rel)?
+                            };
+                            copy_valid_samples_subset(
+                                &src_ds,
+                                &dst_parent,
+                                ds_name,
+                                c.row_start,
+                                c.row_end,
+                                c.col_start,
+                                c.col_end,
+                            )?;
+                            copied_scale_paths.push(abs_path);
+                        }
                     }
                 }
 
                 for rel in &c.sliced_2d {
                     if cancel.as_ref().is_some_and(|check| check()) {
                         return Err("NISAR_SUBSET_CANCELLED".to_owned());
+                    }
+                    let abs_ds_path = format!("{container_abs}/{rel}");
+                    if !written_paths.insert(abs_ds_path.clone()) {
+                        continue;
                     }
                     let (parent_rel, ds_name) = match rel.rsplit_once('/') {
                         Some((p, n)) => (p, n),
@@ -4184,13 +4753,20 @@ fn run_subset_internal(
                         ds_name,
                         Some(&[(c.row_start, c.row_end), (c.col_start, c.col_end)]),
                     )?;
-                    let abs_ds_path = format!("{container_abs}/{rel}");
                     copied_datasets.push(abs_ds_path.clone());
                     copied_scale_paths.push(abs_ds_path);
 
-                    for seg in rel.split('/') {
+                    for seg in c
+                        .rel_path
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .chain(rel.split('/'))
+                    {
                         if is_polarization_code(seg) {
                             written_polarizations.insert(seg.to_owned());
+                        }
+                        if is_layer_group_name(seg) {
+                            written_layers.insert(seg.to_owned());
                         }
                     }
                     if is_covariance_term_name(ds_name) {
@@ -4201,6 +4777,10 @@ fn run_subset_internal(
                 for (rel, mask_c0, mask_c1) in &c.anomalous_mask_datasets {
                     if cancel.as_ref().is_some_and(|check| check()) {
                         return Err("NISAR_SUBSET_CANCELLED".to_owned());
+                    }
+                    let abs_ds_path = format!("{container_abs}/{rel}");
+                    if !written_paths.insert(abs_ds_path.clone()) {
+                        continue;
                     }
                     let (parent_rel, ds_name) = match rel.rsplit_once('/') {
                         Some((p, n)) => (p, n),
@@ -4229,7 +4809,6 @@ fn run_subset_internal(
                         ds_name,
                         Some(&[(c.row_start, c.row_end), (*mask_c0, *mask_c1)]),
                     )?;
-                    let abs_ds_path = format!("{container_abs}/{rel}");
                     copied_datasets.push(abs_ds_path.clone());
                     copied_scale_paths.push(abs_ds_path);
                 }
@@ -4281,6 +4860,22 @@ fn run_subset_internal(
                     )?;
                 }
             }
+            if !written_layers.is_empty() && freq_grp.dataset("listOfLayers").is_ok() {
+                let src_layers_ds = freq_grp.dataset("listOfLayers").ok();
+                let layers = order_strings_by_source(
+                    freq_grp.dataset("listOfLayers").ok(),
+                    written_layers,
+                    &[],
+                );
+                if !layers.is_empty() {
+                    write_fixed_ascii_list_with_source(
+                        &dst_freq_grp,
+                        "listOfLayers",
+                        &layers,
+                        src_layers_ds.as_ref(),
+                    )?;
+                }
+            }
         }
 
         let identification = ensure_group_path(&dst_band_grp, "identification")
@@ -4303,7 +4898,6 @@ fn run_subset_internal(
             is_geocoded,
             &freq_plans,
             radar_grid_opt.as_ref(),
-            primary_sr_opt.as_deref(),
         )?;
 
         rebuild_dimension_scales(h5f, &out_file, &copied_scale_paths);
@@ -7890,6 +8484,3051 @@ mod tests {
         let err = copy_object_attributes(src_g.id(), ro_g.id(), &["description".to_owned()], false)
             .expect_err("copying attributes onto a read-only HDF5 object must return an error");
         assert!(err.contains("HDF5_ATTR_CREATE_FAILED (description)"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gunw_per_pol_coordinates_and_dimension_scales_preserved() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("gunw_per_pol_coords");
+        let src_path = root.join("src_gunw.h5");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny_80 = 32usize;
+        let nx_80 = 32usize;
+        let xc_80: Vec<f64> = (0..nx_80).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc_80: Vec<f64> = (0..ny_80)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        let ny_20 = 128usize;
+        let nx_20 = 128usize;
+        let xc_20: Vec<f64> = (0..nx_20).map(|i| base_e + i as f64 * 20.0).collect();
+        let yc_20: Vec<f64> = (0..ny_20)
+            .map(|j| base_n + 2_560.0 - j as f64 * 20.0)
+            .collect();
+
+        let unwrapped = ndarray::Array2::<f32>::from_shape_fn((ny_80, nx_80), |(r, c)| {
+            (r as f32) * 10.0 + c as f32
+        });
+        let coh_80 = ndarray::Array2::<f32>::from_elem((ny_80, nx_80), 0.75);
+        let mask_80 = ndarray::Array2::<u32>::from_elem((ny_80, nx_80), 11);
+        let offsets = ndarray::Array2::<f32>::from_shape_fn((ny_80, nx_80), |(r, c)| {
+            -(r as f32) * 0.5 + c as f32 * 0.25
+        });
+        let wrapped =
+            ndarray::Array2::<TestCplx32>::from_shape_fn((ny_20, nx_20), |(r, c)| TestCplx32 {
+                r: r as f32,
+                i: c as f32,
+            });
+        let mask_20 = ndarray::Array2::<u32>::from_elem((ny_20, nx_20), 11);
+
+        let write_geo_axes = |f: &H5File, grp: &H5Group, xc: &[f64], yc: &[f64], spacing: f64| {
+            grp.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            let xds = grp
+                .new_dataset::<f64>()
+                .shape([xc.len()])
+                .create("xCoordinates")
+                .unwrap();
+            xds.write(xc).unwrap();
+            dimension_scales::set_scale_unnamed(&xds).unwrap();
+            let yds = grp
+                .new_dataset::<f64>()
+                .shape([yc.len()])
+                .create("yCoordinates")
+                .unwrap();
+            yds.write(yc).unwrap();
+            dimension_scales::set_scale_unnamed(&yds).unwrap();
+            grp.new_dataset::<f64>()
+                .create("xCoordinateSpacing")
+                .unwrap()
+                .write_scalar(&spacing)
+                .unwrap();
+            grp.new_dataset::<f64>()
+                .create("yCoordinateSpacing")
+                .unwrap()
+                .write_scalar(&(-spacing))
+                .unwrap();
+            let _ = f;
+            (yds, xds)
+        };
+
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GUNW/grids/frequencyA").unwrap();
+            fa.new_dataset::<f64>()
+                .create("centerFrequency")
+                .unwrap()
+                .write_scalar(&1.257_e9_f64)
+                .unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+
+            for (sub_name, xc, yc, spacing, mask_arr) in [
+                ("unwrappedInterferogram", &xc_80, &yc_80, 80.0, &mask_80),
+                ("pixelOffsets", &xc_80, &yc_80, 80.0, &mask_80),
+                ("wrappedInterferogram", &xc_20, &yc_20, 20.0, &mask_20),
+            ] {
+                let sub_grp = fa.create_group(sub_name).unwrap();
+                let (p_yds, p_xds) = write_geo_axes(&f, &sub_grp, xc, yc, spacing);
+                let p_mask = sub_grp
+                    .new_dataset::<u32>()
+                    .chunk((16, 16))
+                    .shape((yc.len(), xc.len()))
+                    .create("mask")
+                    .unwrap();
+                p_mask.write(mask_arr).unwrap();
+                let sub_abs = format!("/science/LSAR/GUNW/grids/frequencyA/{sub_name}");
+                dimension_scales::attach_scale(&f, &p_mask, &format!("{sub_abs}/yCoordinates"), 0)
+                    .unwrap();
+                dimension_scales::attach_scale(&f, &p_mask, &format!("{sub_abs}/xCoordinates"), 1)
+                    .unwrap();
+                drop((p_yds, p_xds));
+
+                let hh = sub_grp.create_group("HH").unwrap();
+                let (hh_yds, hh_xds) = write_geo_axes(&f, &hh, xc, yc, spacing);
+                let hh_abs = format!("{sub_abs}/HH");
+                match sub_name {
+                    "unwrappedInterferogram" => {
+                        for (ds_name, arr) in [
+                            ("unwrappedPhase", &unwrapped),
+                            ("coherenceMagnitude", &coh_80),
+                        ] {
+                            let ds = hh
+                                .new_dataset::<f32>()
+                                .chunk((16, 16))
+                                .shape((yc.len(), xc.len()))
+                                .create(ds_name)
+                                .unwrap();
+                            ds.write(arr).unwrap();
+                            dimension_scales::attach_scale(
+                                &f,
+                                &ds,
+                                &format!("{hh_abs}/yCoordinates"),
+                                0,
+                            )
+                            .unwrap();
+                            dimension_scales::attach_scale(
+                                &f,
+                                &ds,
+                                &format!("{hh_abs}/xCoordinates"),
+                                1,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    "pixelOffsets" => {
+                        let ds = hh
+                            .new_dataset::<f32>()
+                            .chunk((16, 16))
+                            .shape((yc.len(), xc.len()))
+                            .create("alongTrackOffset")
+                            .unwrap();
+                        ds.write(&offsets).unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &ds,
+                            &format!("{hh_abs}/yCoordinates"),
+                            0,
+                        )
+                        .unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &ds,
+                            &format!("{hh_abs}/xCoordinates"),
+                            1,
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        let ds = hh
+                            .new_dataset::<TestCplx32>()
+                            .chunk((32, 32))
+                            .shape((yc.len(), xc.len()))
+                            .create("wrappedInterferogram")
+                            .unwrap();
+                        ds.write(&wrapped).unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &ds,
+                            &format!("{hh_abs}/yCoordinates"),
+                            0,
+                        )
+                        .unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &ds,
+                            &format!("{hh_abs}/xCoordinates"),
+                            1,
+                        )
+                        .unwrap();
+                    }
+                }
+                drop((hh_yds, hh_xds));
+            }
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes.clone());
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_GUNW_PER_POL".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("gunw subset must succeed");
+        let _ = srv.join();
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        for (sub_name, ds_name) in [
+            ("unwrappedInterferogram", "unwrappedPhase"),
+            ("pixelOffsets", "alongTrackOffset"),
+            ("wrappedInterferogram", "wrappedInterferogram"),
+        ] {
+            let sub_abs = format!("/science/LSAR/GUNW/grids/frequencyA/{sub_name}");
+            let hh_abs = format!("{sub_abs}/HH");
+            let p_mask = out_h5.dataset(&format!("{sub_abs}/mask")).unwrap();
+            let hh_ds = out_h5.dataset(&format!("{hh_abs}/{ds_name}")).unwrap();
+            assert_eq!(p_mask.shape(), hh_ds.shape());
+
+            let p_xc = out_h5
+                .dataset(&format!("{sub_abs}/xCoordinates"))
+                .unwrap()
+                .read_1d::<f64>()
+                .unwrap();
+            let p_yc = out_h5
+                .dataset(&format!("{sub_abs}/yCoordinates"))
+                .unwrap()
+                .read_1d::<f64>()
+                .unwrap();
+            let hh_xc = out_h5
+                .dataset(&format!("{hh_abs}/xCoordinates"))
+                .unwrap()
+                .read_1d::<f64>()
+                .unwrap();
+            let hh_yc = out_h5
+                .dataset(&format!("{hh_abs}/yCoordinates"))
+                .unwrap()
+                .read_1d::<f64>()
+                .unwrap();
+            assert_eq!(hh_xc, p_xc);
+            assert_eq!(hh_yc, p_yc);
+            assert_eq!(hh_yc.len(), hh_ds.shape()[0]);
+            assert_eq!(hh_xc.len(), hh_ds.shape()[1]);
+
+            let hh_graph = dimension_scales::read_graph(&hh_ds).unwrap();
+            assert_eq!(
+                hh_graph.scales,
+                vec![
+                    vec![format!("{hh_abs}/yCoordinates")],
+                    vec![format!("{hh_abs}/xCoordinates")],
+                ]
+            );
+            let mask_graph = dimension_scales::read_graph(&p_mask).unwrap();
+            assert_eq!(
+                mask_graph.scales,
+                vec![
+                    vec![format!("{sub_abs}/yCoordinates")],
+                    vec![format!("{sub_abs}/xCoordinates")],
+                ]
+            );
+        }
+
+        assert_eq!(
+            read_string_list(
+                &out_h5
+                    .dataset("/science/LSAR/GUNW/grids/frequencyA/listOfPolarizations")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["HH".to_owned()]
+        );
+
+        // Filtered subset selecting only unwrappedPhase keeps unwrappedInterferogram coords.
+        let (url_f, _, srv_f) = spawn_range_http_server(raw_bytes);
+        let req_f = NisarMultilevelSubsetRequest {
+            url: url_f,
+            datasets: Some(vec!["unwrappedPhase".to_owned()]),
+            output_dir: root.join("out_filtered"),
+            ..req
+        };
+        let res_f = execute_remote_nisar_subset(&req_f).expect("filtered gunw subset must succeed");
+        let _ = srv_f.join();
+        let out_f = H5File::open(&res_f.output_path).unwrap();
+        assert!(out_f
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .is_ok());
+        assert!(out_f
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/xCoordinates")
+            .is_ok());
+        assert!(out_f
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/xCoordinates")
+            .is_ok());
+        let mask_f = out_f
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/mask")
+            .expect("filtered gunw subset must retain ancestor mask");
+        let hh_f = out_f
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .unwrap();
+        assert_eq!(mask_f.shape(), hh_f.shape());
+        assert_eq!(
+            mask_f.read_2d::<u32>().unwrap(),
+            mask_80
+                .slice(ndarray::s![
+                    res_f.row_range[0]..res_f.row_range[1],
+                    res_f.col_range[0]..res_f.col_range[1]
+                ])
+                .to_owned()
+        );
+        assert!(out_f
+            .group("/science/LSAR/GUNW/grids/frequencyA/wrappedInterferogram")
+            .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn goff_three_level_pixel_offsets_layers_subset_and_reconstructs_lists() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("goff_3level");
+        let src_path = root.join("src_goff.h5");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+
+        let attach_axes = |f: &H5File, grp: &H5Group, abs_grp: &str| {
+            grp.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            let xds = grp
+                .new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap();
+            xds.write(&xc).unwrap();
+            dimension_scales::set_scale_unnamed(&xds).unwrap();
+            let yds = grp
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap();
+            yds.write(&yc).unwrap();
+            dimension_scales::set_scale_unnamed(&yds).unwrap();
+            grp.new_dataset::<f64>()
+                .create("xCoordinateSpacing")
+                .unwrap()
+                .write_scalar(&80.0_f64)
+                .unwrap();
+            grp.new_dataset::<f64>()
+                .create("yCoordinateSpacing")
+                .unwrap()
+                .write_scalar(&(-80.0_f64))
+                .unwrap();
+            let _ = (f, abs_grp);
+        };
+
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+
+            let fa = lsar.create_group("GOFF/grids/frequencyA").unwrap();
+            fa.new_dataset::<f64>()
+                .create("centerFrequency")
+                .unwrap()
+                .write_scalar(&1.257_e9_f64)
+                .unwrap();
+            write_fixed_ascii_list(
+                &fa,
+                "listOfPolarizations",
+                &["HH".to_owned(), "HV".to_owned()],
+            )
+            .unwrap();
+            write_fixed_ascii_list(
+                &fa,
+                "listOfLayers",
+                &[
+                    "layer1".to_owned(),
+                    "layer2".to_owned(),
+                    "layer3".to_owned(),
+                ],
+            )
+            .unwrap();
+
+            let po = fa.create_group("pixelOffsets").unwrap();
+            let po_abs = "/science/LSAR/GOFF/grids/frequencyA/pixelOffsets";
+            attach_axes(&f, &po, po_abs);
+            let mask = po
+                .new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap();
+            mask.write(&ndarray::Array2::<u32>::from_elem((ny, nx), 11))
+                .unwrap();
+            dimension_scales::attach_scale(&f, &mask, &format!("{po_abs}/yCoordinates"), 0)
+                .unwrap();
+            dimension_scales::attach_scale(&f, &mask, &format!("{po_abs}/xCoordinates"), 1)
+                .unwrap();
+
+            for (pol, layers) in [
+                ("HH", vec!["layer1", "layer2", "layer3"]),
+                ("HV", vec!["layer1"]),
+            ] {
+                let pol_grp = po.create_group(pol).unwrap();
+                let pol_abs = format!("{po_abs}/{pol}");
+                attach_axes(&f, &pol_grp, &pol_abs);
+                let vmask = pol_grp
+                    .new_dataset::<u8>()
+                    .chunk((16, 16))
+                    .shape((ny, nx))
+                    .create("validDataMask")
+                    .unwrap();
+                vmask
+                    .write(&ndarray::Array2::<u8>::from_elem((ny, nx), 3))
+                    .unwrap();
+                dimension_scales::attach_scale(&f, &vmask, &format!("{pol_abs}/yCoordinates"), 0)
+                    .unwrap();
+                dimension_scales::attach_scale(&f, &vmask, &format!("{pol_abs}/xCoordinates"), 1)
+                    .unwrap();
+
+                for (layer_idx, layer_name) in layers.into_iter().enumerate() {
+                    let layer_grp = pol_grp.create_group(layer_name).unwrap();
+                    let layer_abs = format!("{pol_abs}/{layer_name}");
+                    attach_axes(&f, &layer_grp, &layer_abs);
+                    for (ds_idx, ds_name) in [
+                        "alongTrackOffset",
+                        "slantRangeOffset",
+                        "alongTrackOffsetVariance",
+                        "slantRangeOffsetVariance",
+                        "crossOffsetVariance",
+                        "correlationSurfacePeak",
+                        "snr",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let arr = ndarray::Array2::<f32>::from_shape_fn((ny, nx), |(r, c)| {
+                            (layer_idx as f32 + 1.0) * 100.0
+                                + (ds_idx as f32) * 10.0
+                                + (r as f32) * 0.1
+                                + (c as f32) * 0.01
+                        });
+                        let ds = layer_grp
+                            .new_dataset::<f32>()
+                            .chunk((16, 16))
+                            .shape((ny, nx))
+                            .create(ds_name)
+                            .unwrap();
+                        ds.write(&arr).unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &ds,
+                            &format!("{layer_abs}/yCoordinates"),
+                            0,
+                        )
+                        .unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &ds,
+                            &format!("{layer_abs}/xCoordinates"),
+                            1,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes.clone());
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_GOFF_3LEVEL".to_owned(),
+            product_level: "GOFF".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("goff 3-level subset must succeed");
+        let _ = srv.join();
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let r0 = res.row_range[0];
+        let c0 = res.col_range[0];
+        for layer_idx in 0..3 {
+            let layer_name = format!("layer{}", layer_idx + 1);
+            let layer_abs =
+                format!("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/{layer_name}");
+            let ds = out_h5
+                .dataset(&format!("{layer_abs}/alongTrackOffset"))
+                .unwrap();
+            let arr = ds.read_2d::<f32>().unwrap();
+            let expected =
+                (layer_idx as f32 + 1.0) * 100.0 + (r0 as f32) * 0.1 + (c0 as f32) * 0.01;
+            assert!((arr[[0, 0]] - expected).abs() < 1e-5);
+            let graph = dimension_scales::read_graph(&ds).unwrap();
+            assert_eq!(
+                graph.scales,
+                vec![
+                    vec![format!("{layer_abs}/yCoordinates")],
+                    vec![format!("{layer_abs}/xCoordinates")],
+                ]
+            );
+        }
+        assert!(out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/mask")
+            .is_ok());
+        assert!(out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/validDataMask")
+            .is_ok());
+        assert_eq!(
+            read_string_list(
+                &out_h5
+                    .dataset("/science/LSAR/GOFF/grids/frequencyA/listOfPolarizations")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["HH".to_owned(), "HV".to_owned()]
+        );
+        assert_eq!(
+            read_string_list(
+                &out_h5
+                    .dataset("/science/LSAR/GOFF/grids/frequencyA/listOfLayers")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec![
+                "layer1".to_owned(),
+                "layer2".to_owned(),
+                "layer3".to_owned()
+            ]
+        );
+
+        // Filtered subset selecting only HH/layer2 updates listOfPolarizations & listOfLayers.
+        let (url_f, _, srv_f) = spawn_range_http_server(raw_bytes);
+        let req_f = NisarMultilevelSubsetRequest {
+            url: url_f,
+            datasets: Some(vec!["pixelOffsets/HH/layer2".to_owned()]),
+            output_dir: root.join("out_layer2"),
+            ..req
+        };
+        let res_f = execute_remote_nisar_subset(&req_f).expect("filtered goff subset must succeed");
+        let _ = srv_f.join();
+        let out_f = H5File::open(&res_f.output_path).unwrap();
+        assert!(out_f
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer2/alongTrackOffset")
+            .is_ok());
+        assert!(out_f
+            .group("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer1")
+            .is_err());
+        assert!(out_f
+            .group("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HV")
+            .is_err());
+        assert_eq!(
+            read_string_list(
+                &out_f
+                    .dataset("/science/LSAR/GOFF/grids/frequencyA/listOfPolarizations")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["HH".to_owned()]
+        );
+        assert_eq!(
+            read_string_list(
+                &out_f
+                    .dataset("/science/LSAR/GOFF/grids/frequencyA/listOfLayers")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["layer2".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rifg_runw_roff_nested_radar_axes_subset() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("radar_insar_products");
+
+        for level in ["RIFG", "RUNW", "ROFF"] {
+            let src_path = root.join(format!("src_{level}.h5"));
+            let ny_ig = 32usize;
+            let nx_ig = 32usize;
+            let ny_off = 16usize;
+            let nx_off = 16usize;
+            let g_ny = 8usize;
+            let g_nx = 8usize;
+
+            let zdt_ig: Vec<f64> = (0..ny_ig).map(|i| i as f64 * 0.001).collect();
+            let sr_ig: Vec<f64> = (0..nx_ig).map(|i| 1_000.0 + i as f64 * 10.0).collect();
+            let zdt_off: Vec<f64> = (0..ny_off).map(|i| i as f64 * 0.002).collect();
+            let sr_off: Vec<f64> = (0..nx_off).map(|i| 1_000.0 + i as f64 * 20.0).collect();
+
+            {
+                let f = H5File::create(&src_path).unwrap();
+                let lsar = f.create_group("science/LSAR").unwrap();
+                let ident = lsar.create_group("identification").unwrap();
+                write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+                write_scalar_string_preserving_kind(
+                    &ident,
+                    "boundingPolygon",
+                    "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
+                )
+                .unwrap();
+                write_scalar_string_preserving_kind(
+                    &ident,
+                    "referenceZeroDopplerStartTime",
+                    "2026-05-01T00:00:00.000000Z",
+                )
+                .unwrap();
+                write_scalar_string_preserving_kind(
+                    &ident,
+                    "referenceZeroDopplerEndTime",
+                    "2026-05-01T00:00:10.000000Z",
+                )
+                .unwrap();
+
+                let prod = lsar.create_group(level).unwrap();
+                let geo_grid = prod.create_group("metadata/geolocationGrid").unwrap();
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([g_ny])
+                    .create("zeroDopplerTime")
+                    .unwrap()
+                    .write(&(0..g_ny).map(|i| i as f64 * 0.004).collect::<Vec<_>>())
+                    .unwrap();
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([g_nx])
+                    .create("slantRange")
+                    .unwrap()
+                    .write(
+                        &(0..g_nx)
+                            .map(|i| 1_000.0 + i as f64 * 40.0)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+
+                // Exercise both EPSG:4326 (RIFG/RUNW) and projected EPSG:3413 (ROFF) geolocationGrid.
+                let use_polar_3413 = level == "ROFF";
+                if use_polar_3413 {
+                    geo_grid
+                        .new_dataset::<u32>()
+                        .create("epsg")
+                        .unwrap()
+                        .write_scalar(&3413_u32)
+                        .unwrap();
+                }
+                let (cx, cy) = if use_polar_3413 {
+                    let cx = ndarray::Array2::from_shape_fn((g_ny, g_nx), |(gy, gx)| {
+                        let lon = -145.10 + gx as f64 * 0.03;
+                        let lat = 63.50 + gy as f64 * 0.03;
+                        project_lonlat_to_polar_stereo(lon, lat, true).0
+                    });
+                    let cy = ndarray::Array2::from_shape_fn((g_ny, g_nx), |(gy, gx)| {
+                        let lon = -145.10 + gx as f64 * 0.03;
+                        let lat = 63.50 + gy as f64 * 0.03;
+                        project_lonlat_to_polar_stereo(lon, lat, true).1
+                    });
+                    (cx, cy)
+                } else {
+                    (
+                        ndarray::Array2::from_shape_fn((g_ny, g_nx), |(_, gx)| {
+                            100.0 + gx as f64 * 0.04
+                        }),
+                        ndarray::Array2::from_shape_fn((g_ny, g_nx), |(gy, _)| {
+                            30.0 + gy as f64 * 0.04
+                        }),
+                    )
+                };
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([1, g_ny, g_nx])
+                    .create("coordinateX")
+                    .unwrap()
+                    .write(&cx.insert_axis(ndarray::Axis(0)))
+                    .unwrap();
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([1, g_ny, g_nx])
+                    .create("coordinateY")
+                    .unwrap()
+                    .write(&cy.insert_axis(ndarray::Axis(0)))
+                    .unwrap();
+
+                // Deliberately omit /swaths/zeroDopplerTime and /swaths/frequencyA/slantRange.
+                let fa = prod.create_group("swaths/frequencyA").unwrap();
+                fa.new_dataset::<f64>()
+                    .create("centerFrequency")
+                    .unwrap()
+                    .write_scalar(&1.229_e9_f64)
+                    .unwrap();
+                write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+                if level == "ROFF" {
+                    write_fixed_ascii_list(
+                        &fa,
+                        "listOfLayers",
+                        &[
+                            "layer1".to_owned(),
+                            "layer2".to_owned(),
+                            "layer3".to_owned(),
+                        ],
+                    )
+                    .unwrap();
+                }
+
+                if level == "RIFG" || level == "RUNW" {
+                    let ig = fa.create_group("interferogram").unwrap();
+                    let zds = ig
+                        .new_dataset::<f64>()
+                        .shape([ny_ig])
+                        .create("zeroDopplerTime")
+                        .unwrap();
+                    zds.write(&zdt_ig).unwrap();
+                    dimension_scales::set_scale_unnamed(&zds).unwrap();
+                    let sds = ig
+                        .new_dataset::<f64>()
+                        .shape([nx_ig])
+                        .create("slantRange")
+                        .unwrap();
+                    sds.write(&sr_ig).unwrap();
+                    dimension_scales::set_scale_unnamed(&sds).unwrap();
+                    ig.new_dataset::<u32>()
+                        .chunk((16, 16))
+                        .shape((ny_ig, nx_ig))
+                        .create("mask")
+                        .unwrap()
+                        .write(&ndarray::Array2::<u32>::from_elem((ny_ig, nx_ig), 11))
+                        .unwrap();
+                    ig.new_dataset::<f32>()
+                        .chunk((16, 16))
+                        .shape((ny_ig, nx_ig))
+                        .create("digitalElevationModel")
+                        .unwrap()
+                        .write(&ndarray::Array2::<f32>::from_elem((ny_ig, nx_ig), 250.0))
+                        .unwrap();
+
+                    let hh = ig.create_group("HH").unwrap();
+                    let ig_abs = format!("/science/LSAR/{level}/swaths/frequencyA/interferogram");
+                    if level == "RIFG" {
+                        let wds = hh
+                            .new_dataset::<TestCplx32>()
+                            .chunk((16, 16))
+                            .shape((ny_ig, nx_ig))
+                            .create("wrappedInterferogram")
+                            .unwrap();
+                        wds.write(&ndarray::Array2::from_shape_fn((ny_ig, nx_ig), |(r, c)| {
+                            TestCplx32 {
+                                r: r as f32,
+                                i: c as f32,
+                            }
+                        }))
+                        .unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &wds,
+                            &format!("{ig_abs}/zeroDopplerTime"),
+                            0,
+                        )
+                        .unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &wds,
+                            &format!("{ig_abs}/slantRange"),
+                            1,
+                        )
+                        .unwrap();
+                    } else {
+                        let uds = hh
+                            .new_dataset::<f32>()
+                            .chunk((16, 16))
+                            .shape((ny_ig, nx_ig))
+                            .create("unwrappedPhase")
+                            .unwrap();
+                        uds.write(&ndarray::Array2::from_shape_fn((ny_ig, nx_ig), |(r, c)| {
+                            r as f32 * 0.5 + c as f32 * 0.1
+                        }))
+                        .unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &uds,
+                            &format!("{ig_abs}/zeroDopplerTime"),
+                            0,
+                        )
+                        .unwrap();
+                        dimension_scales::attach_scale(
+                            &f,
+                            &uds,
+                            &format!("{ig_abs}/slantRange"),
+                            1,
+                        )
+                        .unwrap();
+                    }
+                    hh.new_dataset::<f32>()
+                        .chunk((16, 16))
+                        .shape((ny_ig, nx_ig))
+                        .create("coherenceMagnitude")
+                        .unwrap()
+                        .write(&ndarray::Array2::<f32>::from_elem((ny_ig, nx_ig), 0.9))
+                        .unwrap();
+                }
+
+                let po = fa.create_group("pixelOffsets").unwrap();
+                po.new_dataset::<f64>()
+                    .shape([ny_off])
+                    .create("zeroDopplerTime")
+                    .unwrap()
+                    .write(&zdt_off)
+                    .unwrap();
+                po.new_dataset::<f64>()
+                    .shape([nx_off])
+                    .create("slantRange")
+                    .unwrap()
+                    .write(&sr_off)
+                    .unwrap();
+                po.new_dataset::<u32>()
+                    .chunk((8, 8))
+                    .shape((ny_off, nx_off))
+                    .create("mask")
+                    .unwrap()
+                    .write(&ndarray::Array2::<u32>::from_elem((ny_off, nx_off), 11))
+                    .unwrap();
+                let hh_po = po.create_group("HH").unwrap();
+                hh_po
+                    .new_dataset::<u8>()
+                    .chunk((8, 8))
+                    .shape((ny_off, nx_off))
+                    .create("validDataMask")
+                    .unwrap()
+                    .write(&ndarray::Array2::<u8>::from_elem((ny_off, nx_off), 3))
+                    .unwrap();
+
+                if level == "ROFF" {
+                    for (layer_idx, layer_name) in
+                        ["layer1", "layer2", "layer3"].into_iter().enumerate()
+                    {
+                        let lg = hh_po.create_group(layer_name).unwrap();
+                        for ds_name in ["alongTrackOffset", "slantRangeOffset", "snr"] {
+                            lg.new_dataset::<f32>()
+                                .chunk((8, 8))
+                                .shape((ny_off, nx_off))
+                                .create(ds_name)
+                                .unwrap()
+                                .write(&ndarray::Array2::from_shape_fn(
+                                    (ny_off, nx_off),
+                                    |(r, c)| {
+                                        (layer_idx as f32 + 1.0) * 10.0 + r as f32 + c as f32 * 0.1
+                                    },
+                                ))
+                                .unwrap();
+                        }
+                    }
+                } else {
+                    hh_po
+                        .new_dataset::<f32>()
+                        .chunk((8, 8))
+                        .shape((ny_off, nx_off))
+                        .create("alongTrackOffset")
+                        .unwrap()
+                        .write(&ndarray::Array2::from_shape_fn(
+                            (ny_off, nx_off),
+                            |(r, c)| r as f32 * 0.25 + c as f32 * 0.05,
+                        ))
+                        .unwrap();
+                }
+            }
+
+            let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+            let (url, _, srv) = spawn_range_http_server(raw_bytes);
+            let bbox = if level == "ROFF" {
+                [-145.02, 63.56, -144.98, 63.60]
+            } else {
+                [100.09, 30.09, 100.15, 30.15]
+            };
+            let req = NisarMultilevelSubsetRequest {
+                url,
+                granule_id: format!("NISAR_{level}_NESTED_AXES"),
+                product_level: level.to_owned(),
+                band: "L".to_owned(),
+                bbox_wgs84: bbox,
+                output_dir: root.join(format!("out_{level}")),
+                frequency: Some("frequencyA".to_owned()),
+                datasets: None,
+                estimated_subset_bytes: None,
+                frequencies: None,
+            };
+            let res = execute_remote_nisar_subset(&req)
+                .unwrap_or_else(|e| panic!("{level} subset must succeed, got: {e}"));
+            let _ = srv.join();
+
+            let out_h5 = H5File::open(&res.output_path).unwrap();
+            let sw_fa = format!("/science/LSAR/{level}/swaths/frequencyA");
+            assert!(out_h5.dataset(&format!("{sw_fa}/centerFrequency")).is_ok());
+            assert_eq!(
+                read_string_list(
+                    &out_h5
+                        .dataset(&format!("{sw_fa}/listOfPolarizations"))
+                        .unwrap()
+                )
+                .unwrap(),
+                vec!["HH".to_owned()]
+            );
+
+            let ref_t0 = read_scalar_string(
+                &out_h5
+                    .dataset("/science/LSAR/identification/referenceZeroDopplerStartTime")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_ne!(ref_t0, "2026-05-01T00:00:00.000000Z");
+
+            if level == "ROFF" {
+                assert_eq!(
+                    read_string_list(&out_h5.dataset(&format!("{sw_fa}/listOfLayers")).unwrap())
+                        .unwrap(),
+                    vec![
+                        "layer1".to_owned(),
+                        "layer2".to_owned(),
+                        "layer3".to_owned()
+                    ]
+                );
+                let l2 = out_h5
+                    .dataset(&format!("{sw_fa}/pixelOffsets/HH/layer2/alongTrackOffset"))
+                    .unwrap()
+                    .read_2d::<f32>()
+                    .unwrap();
+                let exp = 20.0 + res.row_range[0] as f32 + res.col_range[0] as f32 * 0.1;
+                assert!((l2[[0, 0]] - exp).abs() < 1e-5);
+                let poly = read_scalar_string(
+                    &out_h5
+                        .dataset("/science/LSAR/identification/boundingPolygon")
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(poly.contains("-145."), "unexpected polygon {poly}");
+            } else {
+                let ig_ds_name = if level == "RIFG" {
+                    "wrappedInterferogram"
+                } else {
+                    "unwrappedPhase"
+                };
+                let ig_abs = format!("{sw_fa}/interferogram");
+                let ig_ds = out_h5
+                    .dataset(&format!("{ig_abs}/HH/{ig_ds_name}"))
+                    .unwrap();
+                let ig_zdt = out_h5
+                    .dataset(&format!("{ig_abs}/zeroDopplerTime"))
+                    .unwrap();
+                let ig_sr = out_h5.dataset(&format!("{ig_abs}/slantRange")).unwrap();
+                assert_eq!(ig_ds.shape(), vec![ig_zdt.shape()[0], ig_sr.shape()[0]]);
+                let ig_graph = dimension_scales::read_graph(&ig_ds).unwrap();
+                assert_eq!(
+                    ig_graph.scales,
+                    vec![
+                        vec![format!("{ig_abs}/zeroDopplerTime")],
+                        vec![format!("{ig_abs}/slantRange")],
+                    ]
+                );
+                let po_ds = out_h5
+                    .dataset(&format!("{sw_fa}/pixelOffsets/HH/alongTrackOffset"))
+                    .unwrap();
+                let po_zdt = out_h5
+                    .dataset(&format!("{sw_fa}/pixelOffsets/zeroDopplerTime"))
+                    .unwrap();
+                let po_sr = out_h5
+                    .dataset(&format!("{sw_fa}/pixelOffsets/slantRange"))
+                    .unwrap();
+                assert_eq!(po_ds.shape(), vec![po_zdt.shape()[0], po_sr.shape()[0]]);
+                assert!(po_ds.shape()[0] < ig_ds.shape()[0]);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_scalar_string_rejects_multi_element_and_empty_fixed_string_datasets() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("scalar_str_cardinality");
+        let path = root.join("strings.h5");
+        {
+            let f = H5File::create(&path).unwrap();
+            let grp = f.group("/").unwrap();
+            grp.new_dataset::<FixedAscii<8>>()
+                .create("scalar_ascii")
+                .unwrap()
+                .write_scalar(&FixedAscii::<8>::from_ascii("LSAR").unwrap())
+                .unwrap();
+            grp.new_dataset::<FixedAscii<8>>()
+                .shape([1])
+                .create("single_1d_ascii")
+                .unwrap()
+                .write(&[FixedAscii::<8>::from_ascii("GUNW").unwrap()])
+                .unwrap();
+            grp.new_dataset::<FixedAscii<8>>()
+                .shape([3])
+                .create("multi_ascii")
+                .unwrap()
+                .write(&[
+                    FixedAscii::<8>::from_ascii("one").unwrap(),
+                    FixedAscii::<8>::from_ascii("two").unwrap(),
+                    FixedAscii::<8>::from_ascii("three").unwrap(),
+                ])
+                .unwrap();
+            grp.new_dataset::<FixedAscii<8>>()
+                .shape([0])
+                .create("empty_ascii")
+                .unwrap();
+        }
+        let f = H5File::open(&path).unwrap();
+        assert_eq!(
+            read_scalar_string(&f.dataset("scalar_ascii").unwrap()).unwrap(),
+            "LSAR"
+        );
+        assert_eq!(
+            read_scalar_string(&f.dataset("single_1d_ascii").unwrap()).unwrap(),
+            "GUNW"
+        );
+        let multi_err = read_scalar_string(&f.dataset("multi_ascii").unwrap())
+            .expect_err("multi-element fixed string must be rejected before H5Dread");
+        assert!(
+            multi_err.contains("HDF5_FIXED_STR_CARDINALITY"),
+            "unexpected multi error: {multi_err}"
+        );
+        let empty_err = read_scalar_string(&f.dataset("empty_ascii").unwrap())
+            .expect_err("empty fixed string must be rejected");
+        assert!(
+            empty_err.contains("HDF5_FIXED_STR_CARDINALITY"),
+            "unexpected empty error: {empty_err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_grid_and_swath_inherited_axes_deduplicate_and_slice_with_own_bounds() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("mixed_grid_swath_axes");
+
+        // 1) Mixed geocoded product: root frequencyA has own grid + centerFrequency + projection,
+        // while child pixelOffsets/HH has a distinct finer grid + shared projection metadata.
+        let geo_src = root.join("mixed_gslc.h5");
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let xc_coarse: Vec<f64> = (0..32).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc_coarse: Vec<f64> = (0..32)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        let xc_fine: Vec<f64> = (0..64).map(|i| base_e + i as f64 * 40.0).collect();
+        let yc_fine: Vec<f64> = (0..64)
+            .map(|j| base_n + 2_560.0 - j as f64 * 40.0)
+            .collect();
+        {
+            let f = H5File::create(&geo_src).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GSLC/grids/frequencyA").unwrap();
+            fa.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .create("centerFrequency")
+                .unwrap()
+                .write_scalar(&1.257_e9_f64)
+                .unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            fa.new_dataset::<f64>()
+                .shape([32])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_coarse)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([32])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_coarse)
+                .unwrap();
+            fa.new_dataset::<TestCplx32>()
+                .chunk((16, 16))
+                .shape((32, 32))
+                .create("HH")
+                .unwrap()
+                .write(&ndarray::Array2::from_elem(
+                    (32, 32),
+                    TestCplx32 { r: 1.0, i: -1.0 },
+                ))
+                .unwrap();
+
+            let sub = fa.create_group("pixelOffsets").unwrap();
+            sub.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            sub.new_dataset::<f64>()
+                .shape([64])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_fine)
+                .unwrap();
+            sub.new_dataset::<f64>()
+                .shape([64])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_fine)
+                .unwrap();
+            sub.new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((64, 64))
+                .create("alongTrackOffset")
+                .unwrap()
+                .write(&ndarray::Array2::<f32>::from_shape_fn(
+                    (64, 64),
+                    |(r, c)| r as f32 + c as f32 * 0.01,
+                ))
+                .unwrap();
+        }
+        let geo_bytes = Arc::new(fs::read(&geo_src).unwrap());
+        let (geo_url, _, geo_srv) = spawn_range_http_server(geo_bytes);
+        let geo_req = NisarMultilevelSubsetRequest {
+            url: geo_url,
+            granule_id: "NISAR_MIXED_GSLC".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out_mixed_geo"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let geo_res = execute_remote_nisar_subset(&geo_req)
+            .expect("mixed root+nested geocoded product must not fail with duplicate creation");
+        let _ = geo_srv.join();
+        let out_geo = H5File::open(&geo_res.output_path).unwrap();
+        assert_eq!(
+            out_geo
+                .dataset("/science/LSAR/GSLC/grids/frequencyA/HH")
+                .unwrap()
+                .shape()[0],
+            out_geo
+                .dataset("/science/LSAR/GSLC/grids/frequencyA/yCoordinates")
+                .unwrap()
+                .shape()[0]
+        );
+        assert!(
+            out_geo
+                .dataset("/science/LSAR/GSLC/grids/frequencyA/pixelOffsets/alongTrackOffset")
+                .unwrap()
+                .shape()[0]
+                > out_geo
+                    .dataset("/science/LSAR/GSLC/grids/frequencyA/HH")
+                    .unwrap()
+                    .shape()[0]
+        );
+
+        // 2) Swath product with inherited /swaths/zeroDopplerTime + distinct per-container axes:
+        //    - swaths/frequencyA/interferogram has its own slantRange and INHERITS /swaths/zeroDopplerTime
+        //    - swaths/frequencyA/pixelOffsets has its own coarser zeroDopplerTime + slantRange
+        let swath_src = root.join("mixed_runw.h5");
+        let ny_ig = 80usize;
+        let nx_ig = 80usize;
+        let ny_po = 40usize;
+        let nx_po = 40usize;
+        let zdt_shared: Vec<f64> = (0..ny_ig).map(|i| i as f64 * 0.004).collect();
+        let sr_ig: Vec<f64> = (0..nx_ig).map(|i| 1_000.0 + i as f64 * 10.0).collect();
+        let zdt_po: Vec<f64> = (0..ny_po).map(|i| i as f64 * 0.008).collect();
+        let sr_po: Vec<f64> = (0..nx_po).map(|i| 1_000.0 + i as f64 * 20.0).collect();
+        {
+            let f = H5File::create(&swath_src).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let runw = lsar.create_group("RUNW").unwrap();
+            let geo_grid = runw.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([16])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&(0..16).map(|i| i as f64 * 0.021).collect::<Vec<_>>())
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([16])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..16)
+                        .map(|i| 1_000.0 + i as f64 * 53.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<u32>()
+                .create("epsg")
+                .unwrap()
+                .write_scalar(&4326_u32)
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 16, 16])
+                .create("coordinateX")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((16, 16), |(_, gx)| 100.0 + gx as f64 * 0.04)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 16, 16])
+                .create("coordinateY")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((16, 16), |(gy, _)| 30.0 + gy as f64 * 0.04)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+
+            let swaths = runw.create_group("swaths").unwrap();
+            let zdt_ds = swaths
+                .new_dataset::<f64>()
+                .shape([ny_ig])
+                .create("zeroDopplerTime")
+                .unwrap();
+            zdt_ds.write(&zdt_shared).unwrap();
+            dimension_scales::set_scale_unnamed(&zdt_ds).unwrap();
+
+            let fa = swaths.create_group("frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            let ig = fa.create_group("interferogram").unwrap();
+            let sr_ds = ig
+                .new_dataset::<f64>()
+                .shape([nx_ig])
+                .create("slantRange")
+                .unwrap();
+            sr_ds.write(&sr_ig).unwrap();
+            dimension_scales::set_scale_unnamed(&sr_ds).unwrap();
+            let hh = ig.create_group("HH").unwrap();
+            let uph = hh
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny_ig, nx_ig))
+                .create("unwrappedPhase")
+                .unwrap();
+            uph.write(&ndarray::Array2::<f32>::from_elem((ny_ig, nx_ig), 2.5))
+                .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &uph,
+                "/science/LSAR/RUNW/swaths/zeroDopplerTime",
+                0,
+            )
+            .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &uph,
+                "/science/LSAR/RUNW/swaths/frequencyA/interferogram/slantRange",
+                1,
+            )
+            .unwrap();
+
+            let po = fa.create_group("pixelOffsets").unwrap();
+            let pz = po
+                .new_dataset::<f64>()
+                .shape([ny_po])
+                .create("zeroDopplerTime")
+                .unwrap();
+            pz.write(&zdt_po).unwrap();
+            dimension_scales::set_scale_unnamed(&pz).unwrap();
+            let ps = po
+                .new_dataset::<f64>()
+                .shape([nx_po])
+                .create("slantRange")
+                .unwrap();
+            ps.write(&sr_po).unwrap();
+            dimension_scales::set_scale_unnamed(&ps).unwrap();
+            let po_hh = po.create_group("HH").unwrap();
+            let ato = po_hh
+                .new_dataset::<f32>()
+                .chunk((8, 8))
+                .shape((ny_po, nx_po))
+                .create("alongTrackOffset")
+                .unwrap();
+            ato.write(&ndarray::Array2::<f32>::from_elem((ny_po, nx_po), 1.5))
+                .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &ato,
+                "/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/zeroDopplerTime",
+                0,
+            )
+            .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &ato,
+                "/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/slantRange",
+                1,
+            )
+            .unwrap();
+        }
+        let swath_bytes = Arc::new(fs::read(&swath_src).unwrap());
+        let (sw_url, _, sw_srv) = spawn_range_http_server(swath_bytes);
+        let sw_req = NisarMultilevelSubsetRequest {
+            url: sw_url,
+            granule_id: "NISAR_MIXED_SWATH_RUNW".to_owned(),
+            product_level: "RUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [100.16, 30.16, 100.36, 30.36],
+            output_dir: root.join("out_mixed_swath"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let sw_res = execute_remote_nisar_subset(&sw_req)
+            .expect("swath with inherited+own axes must succeed");
+        let _ = sw_srv.join();
+        let out_sw = H5File::open(&sw_res.output_path).unwrap();
+        let out_zdt_shared = out_sw
+            .dataset("/science/LSAR/RUNW/swaths/zeroDopplerTime")
+            .expect("inherited /swaths/zeroDopplerTime must be written and sliced");
+        let out_ig_ds = out_sw
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/interferogram/HH/unwrappedPhase")
+            .unwrap();
+        let out_po_zdt = out_sw
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/zeroDopplerTime")
+            .unwrap();
+        let out_po_ds = out_sw
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/HH/alongTrackOffset")
+            .unwrap();
+        assert_eq!(out_zdt_shared.shape()[0], out_ig_ds.shape()[0]);
+        assert_eq!(out_po_zdt.shape()[0], out_po_ds.shape()[0]);
+        assert!(
+            out_po_zdt.shape()[0] < out_zdt_shared.shape()[0],
+            "each swath axis must be sliced with its own bounds ({} vs {})",
+            out_po_zdt.shape()[0],
+            out_zdt_shared.shape()[0]
+        );
+        let uph_graph = dimension_scales::read_graph(&out_ig_ds).unwrap();
+        assert_eq!(
+            uph_graph.scales,
+            vec![
+                vec!["/science/LSAR/RUNW/swaths/zeroDopplerTime".to_owned()],
+                vec!["/science/LSAR/RUNW/swaths/frequencyA/interferogram/slantRange".to_owned()],
+            ]
+        );
+
+        // 3) Conflicting slice bounds on a single shared swath axis must error via production collect_swath_axis_slices.
+        let conflict_h5 = H5File::open(&swath_src).unwrap();
+        let conflict_fa = conflict_h5
+            .group("/science/LSAR/RUNW/swaths/frequencyA")
+            .unwrap();
+        let conflict_plan = FrequencySubsetPlan {
+            freq_name: "frequencyA".to_owned(),
+            freq_grp: conflict_fa.clone(),
+            containers: vec![
+                GridContainerWindow {
+                    rel_path: "interferogram".to_owned(),
+                    group: conflict_fa.group("interferogram").unwrap(),
+                    epsg: Some(4326),
+                    ny: ny_ig,
+                    nx: nx_ig,
+                    row_start: 10,
+                    row_end: 40,
+                    col_start: 5,
+                    col_end: 25,
+                    x_coords: None,
+                    y_coords: None,
+                    zdt_coords: None,
+                    sr_coords: None,
+                    zdt_src_rel: Some("zeroDopplerTime".to_owned()),
+                    sr_src_rel: Some("frequencyA/interferogram/slantRange".to_owned()),
+                    proj_src_rel: None,
+                    sliced_2d: vec!["HH/unwrappedPhase".to_owned()],
+                    small_meta: Vec::new(),
+                    valid_samples_datasets: Vec::new(),
+                    anomalous_mask_datasets: Vec::new(),
+                },
+                GridContainerWindow {
+                    rel_path: "pixelOffsets".to_owned(),
+                    group: conflict_fa.group("pixelOffsets").unwrap(),
+                    epsg: Some(4326),
+                    ny: ny_ig,
+                    nx: nx_po,
+                    row_start: 12,
+                    row_end: 40,
+                    col_start: 5,
+                    col_end: 15,
+                    x_coords: None,
+                    y_coords: None,
+                    zdt_coords: None,
+                    sr_coords: None,
+                    zdt_src_rel: Some("zeroDopplerTime".to_owned()),
+                    sr_src_rel: Some("frequencyA/pixelOffsets/slantRange".to_owned()),
+                    proj_src_rel: None,
+                    sliced_2d: vec!["HH/alongTrackOffset".to_owned()],
+                    small_meta: Vec::new(),
+                    valid_samples_datasets: Vec::new(),
+                    anomalous_mask_datasets: Vec::new(),
+                },
+            ],
+            freq_small_meta: Vec::new(),
+        };
+        let conflict_err = collect_swath_axis_slices(&[conflict_plan], "LSAR", "RUNW")
+            .expect_err("shared axis with conflicting slice bounds must return error");
+        assert!(
+            conflict_err.contains("NISAR_SHARED_AXIS_SLICE_CONFLICT"),
+            "unexpected error: {conflict_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn polarization_filtered_gunw_retains_ancestor_mask_for_selected_polarization() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("gunw_pol_filter_mask");
+        let src_path = root.join("src_gunw_pol.h5");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        let expected_mask =
+            ndarray::Array2::<u32>::from_shape_fn((ny, nx), |(r, c)| (r as u32) * 100 + c as u32);
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GUNW/grids/frequencyA").unwrap();
+            write_fixed_ascii_list(
+                &fa,
+                "listOfPolarizations",
+                &["HH".to_owned(), "VV".to_owned()],
+            )
+            .unwrap();
+
+            let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
+            unwr.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            unwr.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            unwr.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            unwr.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap()
+                .write(&expected_mask)
+                .unwrap();
+
+            for (pol, val) in [("HH", 3.25_f32), ("VV", 9.75_f32)] {
+                let pol_grp = unwr.create_group(pol).unwrap();
+                pol_grp
+                    .new_dataset::<u32>()
+                    .create("projection")
+                    .unwrap()
+                    .write_scalar(&32650_u32)
+                    .unwrap();
+                pol_grp
+                    .new_dataset::<f64>()
+                    .shape([nx])
+                    .create("xCoordinates")
+                    .unwrap()
+                    .write(&xc)
+                    .unwrap();
+                pol_grp
+                    .new_dataset::<f64>()
+                    .shape([ny])
+                    .create("yCoordinates")
+                    .unwrap()
+                    .write(&yc)
+                    .unwrap();
+                pol_grp
+                    .new_dataset::<f32>()
+                    .chunk((16, 16))
+                    .shape((ny, nx))
+                    .create("unwrappedPhase")
+                    .unwrap()
+                    .write(&ndarray::Array2::<f32>::from_elem((ny, nx), val))
+                    .unwrap();
+            }
+        }
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_GUNW_POL_MASK".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: Some(vec!["HH/unwrappedPhase".to_owned()]),
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("pol-filtered gunw must succeed");
+        let _ = srv.join();
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let out_mask = out_h5
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/mask")
+            .expect("ancestor mask must be preserved under polarization filter");
+        assert_eq!(
+            out_mask.read_2d::<u32>().unwrap(),
+            expected_mask
+                .slice(ndarray::s![
+                    res.row_range[0]..res.row_range[1],
+                    res.col_range[0]..res.col_range[1]
+                ])
+                .to_owned()
+        );
+        assert!(out_h5
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .is_ok());
+        assert!(out_h5
+            .group("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/VV")
+            .is_err());
+        assert_eq!(
+            read_string_list(
+                &out_h5
+                    .dataset("/science/LSAR/GUNW/grids/frequencyA/listOfPolarizations")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["HH".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn geolocation_grid_rejects_invalid_or_unreadable_epsg_and_non_geographic_missing_epsg() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("geogrid_epsg_strict");
+
+        enum EpsgCase {
+            Zero,
+            BadString,
+            Unsupported(u32),
+            MissingWithMeters,
+        }
+        for (idx, case) in [
+            EpsgCase::Zero,
+            EpsgCase::BadString,
+            EpsgCase::Unsupported(999_999),
+            EpsgCase::MissingWithMeters,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let src_path = root.join(format!("src_{idx}.h5"));
+            {
+                let f = H5File::create(&src_path).unwrap();
+                let lsar = f.create_group("science/LSAR").unwrap();
+                let ident = lsar.create_group("identification").unwrap();
+                write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+                let runw = lsar.create_group("RUNW").unwrap();
+                let geo_grid = runw.create_group("metadata/geolocationGrid").unwrap();
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([8])
+                    .create("zeroDopplerTime")
+                    .unwrap()
+                    .write(&(0..8).map(|i| i as f64).collect::<Vec<_>>())
+                    .unwrap();
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([8])
+                    .create("slantRange")
+                    .unwrap()
+                    .write(
+                        &(0..8)
+                            .map(|i| 1_000.0 + i as f64 * 10.0)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                match &case {
+                    EpsgCase::Zero => {
+                        geo_grid
+                            .new_dataset::<i32>()
+                            .create("epsg")
+                            .unwrap()
+                            .write_scalar(&0_i32)
+                            .unwrap();
+                    }
+                    EpsgCase::BadString => {
+                        write_scalar_string_preserving_kind(&geo_grid, "epsg", "INVALID_CRS")
+                            .unwrap();
+                    }
+                    EpsgCase::Unsupported(code) => {
+                        geo_grid
+                            .new_dataset::<u32>()
+                            .create("epsg")
+                            .unwrap()
+                            .write_scalar(code)
+                            .unwrap();
+                    }
+                    EpsgCase::MissingWithMeters => {}
+                }
+                let (cx, cy) = match case {
+                    EpsgCase::MissingWithMeters => (
+                        ndarray::Array2::from_shape_fn((8, 8), |(_, gx)| {
+                            500_000.0 + gx as f64 * 500.0
+                        }),
+                        ndarray::Array2::from_shape_fn((8, 8), |(gy, _)| {
+                            3_500_000.0 + gy as f64 * 500.0
+                        }),
+                    ),
+                    _ => (
+                        ndarray::Array2::from_shape_fn((8, 8), |(_, gx)| 100.0 + gx as f64 * 0.1),
+                        ndarray::Array2::from_shape_fn((8, 8), |(gy, _)| 30.0 + gy as f64 * 0.1),
+                    ),
+                };
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([1, 8, 8])
+                    .create("coordinateX")
+                    .unwrap()
+                    .write(&cx.insert_axis(ndarray::Axis(0)))
+                    .unwrap();
+                geo_grid
+                    .new_dataset::<f64>()
+                    .shape([1, 8, 8])
+                    .create("coordinateY")
+                    .unwrap()
+                    .write(&cy.insert_axis(ndarray::Axis(0)))
+                    .unwrap();
+
+                let swaths = runw.create_group("swaths").unwrap();
+                swaths
+                    .new_dataset::<f64>()
+                    .shape([8])
+                    .create("zeroDopplerTime")
+                    .unwrap()
+                    .write(&(0..8).map(|i| i as f64).collect::<Vec<_>>())
+                    .unwrap();
+                let fa = swaths.create_group("frequencyA").unwrap();
+                fa.new_dataset::<f64>()
+                    .shape([8])
+                    .create("slantRange")
+                    .unwrap()
+                    .write(
+                        &(0..8)
+                            .map(|i| 1_000.0 + i as f64 * 10.0)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                fa.create_group("HH")
+                    .unwrap()
+                    .new_dataset::<f32>()
+                    .chunk((4, 4))
+                    .shape((8, 8))
+                    .create("unwrappedPhase")
+                    .unwrap()
+                    .write(&ndarray::Array2::<f32>::zeros((8, 8)))
+                    .unwrap();
+            }
+            let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+            let (url, _, srv) = spawn_range_http_server(raw_bytes);
+            let req = NisarMultilevelSubsetRequest {
+                url,
+                granule_id: format!("NISAR_BAD_EPSG_{idx}"),
+                product_level: "RUNW".to_owned(),
+                band: "L".to_owned(),
+                bbox_wgs84: [100.1, 30.1, 100.5, 30.5],
+                output_dir: root.join(format!("out_{idx}")),
+                frequency: Some("frequencyA".to_owned()),
+                datasets: None,
+                estimated_subset_bytes: None,
+                frequencies: None,
+            };
+            let err = execute_remote_nisar_subset(&req)
+                .expect_err("invalid/unreadable or non-geographic missing epsg must error");
+            let _ = srv.join();
+            match case {
+                EpsgCase::Zero | EpsgCase::BadString => {
+                    assert!(err.contains("NISAR_GEOGRID_EPSG_UNREADABLE"), "got {err}");
+                }
+                EpsgCase::Unsupported(_) => {
+                    assert!(
+                        err.contains("NISAR_UNSUPPORTED_PROJECTION_EPSG"),
+                        "got {err}"
+                    );
+                }
+                EpsgCase::MissingWithMeters => {
+                    assert!(
+                        err.contains("NISAR_GEOGRID_EPSG_MISSING_NON_GEOGRAPHIC"),
+                        "got {err}"
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antimeridian_utm_projection_normalizes_longitude_delta() {
+        // Zone 1 central meridian is -177 deg: +179.9 deg is -3.1 deg west of -177, same as -180.1 deg.
+        let (e_pos, n_pos) = project_lonlat_to_utm(179.9, 60.0, 1, false);
+        let (e_neg, n_neg) = project_lonlat_to_utm(-180.1, 60.0, 1, false);
+        assert!((e_pos - e_neg).abs() < 1e-6);
+        assert!((n_pos - n_neg).abs() < 1e-6);
+        assert!(
+            (e_pos - 327_000.0).abs() < 10_000.0,
+            "unexpected easting across antimeridian: {e_pos}"
+        );
+        let (lon_rt, lat_rt) = utm_to_lonlat(e_pos, n_pos, 1, false);
+        assert!((lon_rt - 179.9).abs() < 1e-5, "lon_rt={lon_rt}");
+        assert!((lat_rt - 60.0).abs() < 1e-5, "lat_rt={lat_rt}");
+
+        // Zone 60 central meridian is +177 deg: -179.9 deg is +3.1 deg east of +177.
+        let (e60, n60) = project_lonlat_to_utm(-179.9, 60.0, 60, false);
+        assert!(
+            (e60 - 673_000.0).abs() < 10_000.0,
+            "unexpected zone-60 easting across antimeridian: {e60}"
+        );
+        let (lon60_rt, lat60_rt) = utm_to_lonlat(e60, n60, 60, false);
+        assert!((lon60_rt - (-179.9)).abs() < 1e-5, "lon60_rt={lon60_rt}");
+        assert!((lat60_rt - 60.0).abs() < 1e-5, "lat60_rt={lat60_rt}");
+
+        // BBox near +179.9 in EPSG:32601 must produce compact eastings (width < 40 km, not half the globe).
+        let proj = project_wgs84_bbox_to_epsg([179.75, 59.9, 179.95, 60.1], 32601).unwrap();
+        assert!(proj[2] - proj[0] < 40_000.0, "wide bbox {:?}", proj);
+    }
+
+    #[test]
+    fn ssar_s_band_gunw_goff_runw_subset_regressions() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("ssar_gunw_goff_runw");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+
+        // 1) SSAR GUNW
+        let gunw_src = root.join("ssar_gunw.h5");
+        {
+            let f = H5File::create(&gunw_src).unwrap();
+            let ssar = f.create_group("science/SSAR").unwrap();
+            let ident = ssar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = ssar.create_group("GUNW/grids/frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            let sub = fa.create_group("unwrappedInterferogram").unwrap();
+            sub.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            sub.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            sub.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            let hh = sub.create_group("HH").unwrap();
+            hh.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            let xds = hh
+                .new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap();
+            xds.write(&xc).unwrap();
+            dimension_scales::set_scale_unnamed(&xds).unwrap();
+            let yds = hh
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap();
+            yds.write(&yc).unwrap();
+            dimension_scales::set_scale_unnamed(&yds).unwrap();
+            let uph = hh
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("unwrappedPhase")
+                .unwrap();
+            uph.write(&ndarray::Array2::<f32>::from_elem((ny, nx), 4.0))
+                .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &uph,
+                "/science/SSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/yCoordinates",
+                0,
+            )
+            .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &uph,
+                "/science/SSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/xCoordinates",
+                1,
+            )
+            .unwrap();
+        }
+        let gunw_bytes = Arc::new(fs::read(&gunw_src).unwrap());
+        let (g_url, _, g_srv) = spawn_range_http_server(gunw_bytes);
+        let g_res = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: g_url,
+            granule_id: "NISAR_SSAR_GUNW".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out_ssar_gunw"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .expect("SSAR GUNW subset must succeed");
+        let _ = g_srv.join();
+        let g_out = H5File::open(&g_res.output_path).unwrap();
+        assert_eq!(g_res.band, "SSAR");
+        assert!(g_out
+            .dataset("/science/SSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .is_ok());
+
+        // 2) SSAR GOFF (3-level pixelOffsets/HH/layer1..layer2)
+        let goff_src = root.join("ssar_goff.h5");
+        {
+            let f = H5File::create(&goff_src).unwrap();
+            let ssar = f.create_group("science/SSAR").unwrap();
+            let ident = ssar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = ssar.create_group("GOFF/grids/frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            write_fixed_ascii_list(
+                &fa,
+                "listOfLayers",
+                &["layer1".to_owned(), "layer2".to_owned()],
+            )
+            .unwrap();
+            let hh = fa.create_group("pixelOffsets/HH").unwrap();
+            for layer in ["layer1", "layer2"] {
+                let lg = hh.create_group(layer).unwrap();
+                lg.new_dataset::<u32>()
+                    .create("projection")
+                    .unwrap()
+                    .write_scalar(&32650_u32)
+                    .unwrap();
+                lg.new_dataset::<f64>()
+                    .shape([nx])
+                    .create("xCoordinates")
+                    .unwrap()
+                    .write(&xc)
+                    .unwrap();
+                lg.new_dataset::<f64>()
+                    .shape([ny])
+                    .create("yCoordinates")
+                    .unwrap()
+                    .write(&yc)
+                    .unwrap();
+                lg.new_dataset::<f32>()
+                    .chunk((16, 16))
+                    .shape((ny, nx))
+                    .create("alongTrackOffset")
+                    .unwrap()
+                    .write(&ndarray::Array2::<f32>::from_elem((ny, nx), 2.0))
+                    .unwrap();
+            }
+        }
+        let goff_bytes = Arc::new(fs::read(&goff_src).unwrap());
+        let (o_url, _, o_srv) = spawn_range_http_server(goff_bytes);
+        let o_res = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: o_url,
+            granule_id: "NISAR_SSAR_GOFF".to_owned(),
+            product_level: "GOFF".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out_ssar_goff"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .expect("SSAR GOFF subset must succeed");
+        let _ = o_srv.join();
+        let o_out = H5File::open(&o_res.output_path).unwrap();
+        assert_eq!(
+            read_string_list(
+                &o_out
+                    .dataset("/science/SSAR/GOFF/grids/frequencyA/listOfLayers")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["layer1".to_owned(), "layer2".to_owned()]
+        );
+        assert!(o_out
+            .dataset("/science/SSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer2/alongTrackOffset")
+            .is_ok());
+
+        // 3) SSAR RUNW (nested radar axes)
+        let runw_src = root.join("ssar_runw.h5");
+        {
+            let f = H5File::create(&runw_src).unwrap();
+            let ssar = f.create_group("science/SSAR").unwrap();
+            let ident = ssar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let runw = ssar.create_group("RUNW").unwrap();
+            let geo_grid = runw.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([12])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&(0..12).map(|i| i as f64 * 0.01).collect::<Vec<_>>())
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([12])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..12)
+                        .map(|i| 1_000.0 + i as f64 * 50.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<u32>()
+                .create("epsg")
+                .unwrap()
+                .write_scalar(&4326_u32)
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 12, 12])
+                .create("coordinateX")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((12, 12), |(_, gx)| 100.0 + gx as f64 * 0.05)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 12, 12])
+                .create("coordinateY")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((12, 12), |(gy, _)| 30.0 + gy as f64 * 0.05)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+
+            let ig = runw
+                .create_group("swaths/frequencyA/interferogram")
+                .unwrap();
+            ig.new_dataset::<f64>()
+                .shape([48])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&(0..48).map(|i| i as f64 * 0.0023).collect::<Vec<_>>())
+                .unwrap();
+            ig.new_dataset::<f64>()
+                .shape([48])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..48)
+                        .map(|i| 1_000.0 + i as f64 * 11.5)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            ig.create_group("HH")
+                .unwrap()
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((48, 48))
+                .create("unwrappedPhase")
+                .unwrap()
+                .write(&ndarray::Array2::<f32>::from_elem((48, 48), 5.0))
+                .unwrap();
+            write_fixed_ascii_list(
+                &runw.group("swaths/frequencyA").unwrap(),
+                "listOfPolarizations",
+                &["HH".to_owned()],
+            )
+            .unwrap();
+        }
+        let runw_bytes = Arc::new(fs::read(&runw_src).unwrap());
+        let (r_url, _, r_srv) = spawn_range_http_server(runw_bytes);
+        let r_res = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: r_url,
+            granule_id: "NISAR_SSAR_RUNW".to_owned(),
+            product_level: "RUNW".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [100.15, 30.15, 100.35, 30.35],
+            output_dir: root.join("out_ssar_runw"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .expect("SSAR RUNW subset must succeed");
+        let _ = r_srv.join();
+        let r_out = H5File::open(&r_res.output_path).unwrap();
+        assert_eq!(r_res.band, "SSAR");
+        assert_eq!(
+            r_out
+                .dataset("/science/SSAR/RUNW/swaths/frequencyA/interferogram/HH/unwrappedPhase")
+                .unwrap()
+                .shape()[0],
+            r_out
+                .dataset("/science/SSAR/RUNW/swaths/frequencyA/interferogram/zeroDopplerTime")
+                .unwrap()
+                .shape()[0]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parent_and_inherited_zdt_local_sr_child_containers_slice_with_child_bounds() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("parent_child_inh_zdt");
+        let src_path = root.join("src_parent_child.h5");
+
+        let ny = 60usize;
+        let nx_parent = 80usize;
+        let nx_diff = 40usize;
+        let zdt: Vec<f64> = (0..ny).map(|i| i as f64 * 0.004).collect();
+        let sr_parent: Vec<f64> = (0..nx_parent).map(|i| 1_000.0 + i as f64 * 10.0).collect();
+        // Equal-width child has same shape [ny, 80] but spans a shifted slantRange window
+        // so its column indices [c0_eq, c1_eq) differ from parent's [c0_parent, c1_parent).
+        let sr_equal_shifted: Vec<f64> =
+            (0..nx_parent).map(|i| 1_160.0 + i as f64 * 10.0).collect();
+        // Different-width child has shape [ny, 40] (2400 elems <= 16_384).
+        let sr_coarser: Vec<f64> = (0..nx_diff).map(|i| 1_000.0 + i as f64 * 20.0).collect();
+
+        let eq_raster = ndarray::Array2::<f32>::from_shape_fn((ny, nx_parent), |(r, c)| {
+            (r as f32) * 100.0 + c as f32
+        });
+        let diff_raster = ndarray::Array2::<f32>::from_shape_fn((ny, nx_diff), |(r, c)| {
+            (r as f32) * 200.0 + c as f32
+        });
+
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let runw = lsar.create_group("RUNW").unwrap();
+            let geo_grid = runw.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([12])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&(0..12).map(|i| i as f64 * 0.022).collect::<Vec<_>>())
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([12])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..12)
+                        .map(|i| 1_000.0 + i as f64 * 72.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<u32>()
+                .create("epsg")
+                .unwrap()
+                .write_scalar(&4326_u32)
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 12, 12])
+                .create("coordinateX")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((12, 12), |(_, gx)| 100.0 + gx as f64 * 0.05)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 12, 12])
+                .create("coordinateY")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((12, 12), |(gy, _)| 30.0 + gy as f64 * 0.05)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+
+            let swaths = runw.create_group("swaths").unwrap();
+            swaths
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&zdt)
+                .unwrap();
+            let fa = swaths.create_group("frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx_parent])
+                .create("slantRange")
+                .unwrap()
+                .write(&sr_parent)
+                .unwrap();
+            fa.create_group("HH")
+                .unwrap()
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx_parent))
+                .create("unwrappedPhase")
+                .unwrap()
+                .write(&ndarray::Array2::<f32>::from_elem((ny, nx_parent), 1.0))
+                .unwrap();
+
+            // Child 1: interferogram inherits /swaths/zeroDopplerTime + defines local equal-width slantRange
+            let eq_child = fa.create_group("interferogram").unwrap();
+            eq_child
+                .new_dataset::<f64>()
+                .shape([nx_parent])
+                .create("slantRange")
+                .unwrap()
+                .write(&sr_equal_shifted)
+                .unwrap();
+            eq_child
+                .create_group("HH")
+                .unwrap()
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx_parent))
+                .create("coherenceMagnitude")
+                .unwrap()
+                .write(&eq_raster)
+                .unwrap();
+
+            // Child 2: pixelOffsets inherits /swaths/zeroDopplerTime + defines local coarser slantRange (width 40)
+            let diff_child = fa.create_group("pixelOffsets").unwrap();
+            diff_child
+                .new_dataset::<f64>()
+                .shape([nx_diff])
+                .create("slantRange")
+                .unwrap()
+                .write(&sr_coarser)
+                .unwrap();
+            diff_child
+                .create_group("HH")
+                .unwrap()
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx_diff))
+                .create("alongTrackOffset")
+                .unwrap()
+                .write(&diff_raster)
+                .unwrap();
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_PARENT_CHILD_ZDT".to_owned(),
+            product_level: "RUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [100.25, 30.15, 100.40, 30.35],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("parent+child subset must succeed");
+        let _ = srv.join();
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let out_zdt_len = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/zeroDopplerTime")
+            .unwrap()
+            .shape()[0];
+        let out_sr_parent = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/slantRange")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap()
+            .to_vec();
+        let out_sr_eq = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/interferogram/slantRange")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap()
+            .to_vec();
+        let out_eq_ds = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/interferogram/HH/coherenceMagnitude")
+            .unwrap();
+        let out_eq_arr = out_eq_ds.read_2d::<f32>().unwrap();
+        assert_eq!(out_eq_ds.shape(), vec![out_zdt_len, out_sr_eq.len()]);
+        // Verify equal-width child used ITS OWN shifted slantRange column bounds, not parent's.
+        let c0_parent = sr_parent
+            .iter()
+            .position(|&v| v == out_sr_parent[0])
+            .unwrap();
+        let c0_eq = sr_equal_shifted
+            .iter()
+            .position(|&v| v == out_sr_eq[0])
+            .unwrap();
+        assert_ne!(
+            c0_parent, c0_eq,
+            "shifted child slantRange must yield a different source column offset than parent"
+        );
+        let zdt_vals = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/zeroDopplerTime")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let r0 = zdt.iter().position(|&v| v == zdt_vals[0]).unwrap();
+        assert_eq!(
+            out_eq_arr,
+            eq_raster.slice(ndarray::s![
+                r0..r0 + out_zdt_len,
+                c0_eq..c0_eq + out_sr_eq.len()
+            ])
+        );
+
+        // Verify different-width child was NOT written unsliced by parent's small_meta loop.
+        let out_sr_diff = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/slantRange")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap()
+            .to_vec();
+        let out_diff_ds = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/HH/alongTrackOffset")
+            .unwrap();
+        assert_eq!(out_diff_ds.shape(), vec![out_zdt_len, out_sr_diff.len()]);
+        assert!(out_diff_ds.shape()[0] < ny && out_diff_ds.shape()[1] < nx_diff);
+        let c0_diff = sr_coarser
+            .iter()
+            .position(|&v| v == out_sr_diff[0])
+            .unwrap();
+        assert_eq!(
+            out_diff_ds.read_2d::<f32>().unwrap(),
+            diff_raster.slice(ndarray::s![
+                r0..r0 + out_zdt_len,
+                c0_diff..c0_diff + out_sr_diff.len()
+            ])
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_container_with_local_zdt_and_inherited_sr_slices_independently() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("child_local_zdt_inh_sr");
+        let src_path = root.join("src_local_zdt.h5");
+
+        let ny_parent = 80usize;
+        let nx = 60usize;
+        let ny_child = 40usize;
+        let zdt_parent: Vec<f64> = (0..ny_parent).map(|i| i as f64 * 0.004).collect();
+        let zdt_child: Vec<f64> = (0..ny_child).map(|i| i as f64 * 0.008).collect();
+        let sr_shared: Vec<f64> = (0..nx).map(|i| 1_000.0 + i as f64 * 12.0).collect();
+        let child_raster = ndarray::Array2::<f32>::from_shape_fn((ny_child, nx), |(r, c)| {
+            r as f32 * 50.0 + c as f32
+        });
+
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let runw = lsar.create_group("RUNW").unwrap();
+            let geo_grid = runw.create_group("metadata/geolocationGrid").unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([12])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&(0..12).map(|i| i as f64 * 0.028).collect::<Vec<_>>())
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([12])
+                .create("slantRange")
+                .unwrap()
+                .write(
+                    &(0..12)
+                        .map(|i| 1_000.0 + i as f64 * 64.0)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<u32>()
+                .create("epsg")
+                .unwrap()
+                .write_scalar(&4326_u32)
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 12, 12])
+                .create("coordinateX")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((12, 12), |(_, gx)| 100.0 + gx as f64 * 0.05)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+            geo_grid
+                .new_dataset::<f64>()
+                .shape([1, 12, 12])
+                .create("coordinateY")
+                .unwrap()
+                .write(
+                    &ndarray::Array2::from_shape_fn((12, 12), |(gy, _)| 30.0 + gy as f64 * 0.05)
+                        .insert_axis(ndarray::Axis(0)),
+                )
+                .unwrap();
+
+            let fa = runw.create_group("swaths/frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            fa.new_dataset::<f64>()
+                .shape([ny_parent])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&zdt_parent)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx])
+                .create("slantRange")
+                .unwrap()
+                .write(&sr_shared)
+                .unwrap();
+            fa.create_group("HH")
+                .unwrap()
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny_parent, nx))
+                .create("unwrappedPhase")
+                .unwrap()
+                .write(&ndarray::Array2::<f32>::from_elem((ny_parent, nx), 2.0))
+                .unwrap();
+
+            // Child has ONLY local zeroDopplerTime (no slantRange) -> inherits frequencyA/slantRange!
+            let child = fa.create_group("pixelOffsets").unwrap();
+            child
+                .new_dataset::<f64>()
+                .shape([ny_child])
+                .create("zeroDopplerTime")
+                .unwrap()
+                .write(&zdt_child)
+                .unwrap();
+            child
+                .create_group("HH")
+                .unwrap()
+                .new_dataset::<f32>()
+                .chunk((8, 8))
+                .shape((ny_child, nx))
+                .create("alongTrackOffset")
+                .unwrap()
+                .write(&child_raster)
+                .unwrap();
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_LOCAL_ZDT_INH_SR".to_owned(),
+            product_level: "RUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [100.18, 30.18, 100.34, 30.34],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("local zdt + inherited sr must succeed");
+        let _ = srv.join();
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let p_zdt = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/zeroDopplerTime")
+            .unwrap();
+        let c_zdt = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/zeroDopplerTime")
+            .unwrap();
+        let sr = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/slantRange")
+            .unwrap();
+        let child_ds = out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/HH/alongTrackOffset")
+            .unwrap();
+        assert!(c_zdt.shape()[0] < p_zdt.shape()[0]);
+        assert_eq!(child_ds.shape(), vec![c_zdt.shape()[0], sr.shape()[0]]);
+        assert!(out_h5
+            .dataset("/science/LSAR/RUNW/swaths/frequencyA/pixelOffsets/slantRange")
+            .is_err());
+
+        let c_zdt_vals = c_zdt.read_1d::<f64>().unwrap();
+        let sr_vals = sr.read_1d::<f64>().unwrap();
+        let r0 = zdt_child.iter().position(|&v| v == c_zdt_vals[0]).unwrap();
+        let c0 = sr_shared.iter().position(|&v| v == sr_vals[0]).unwrap();
+        assert_eq!(
+            child_ds.read_2d::<f32>().unwrap(),
+            child_raster.slice(ndarray::s![
+                r0..r0 + c_zdt_vals.len(),
+                c0..c0 + sr_vals.len()
+            ])
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_grid_container_retains_ancestor_mask_when_filtered_to_single_polarization() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("shared_grid_pol_mask");
+        let src_path = root.join("src_shared_gunw.h5");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        let unwr_mask =
+            ndarray::Array2::<u32>::from_shape_fn((ny, nx), |(r, c)| (r as u32) * 1000 + c as u32);
+        let po_mask = ndarray::Array2::<u32>::from_elem((ny, nx), 77);
+
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GUNW/grids/frequencyA").unwrap();
+            fa.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            write_fixed_ascii_list(
+                &fa,
+                "listOfPolarizations",
+                &["HH".to_owned(), "HV".to_owned()],
+            )
+            .unwrap();
+
+            // HH and HV share frequencyA's single grid container (no per-group coordinates),
+            // alongside unwrappedInterferogram/mask and unrelated pixelOffsets/mask.
+            let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
+            unwr.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap()
+                .write(&unwr_mask)
+                .unwrap();
+            for pol in ["HH", "HV"] {
+                unwr.create_group(pol)
+                    .unwrap()
+                    .new_dataset::<f32>()
+                    .chunk((16, 16))
+                    .shape((ny, nx))
+                    .create("unwrappedPhase")
+                    .unwrap()
+                    .write(&ndarray::Array2::<f32>::from_elem((ny, nx), 1.25))
+                    .unwrap();
+            }
+
+            let po = fa.create_group("pixelOffsets").unwrap();
+            po.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap()
+                .write(&po_mask)
+                .unwrap();
+            po.create_group("HH")
+                .unwrap()
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("alongTrackOffset")
+                .unwrap()
+                .write(&ndarray::Array2::<f32>::from_elem((ny, nx), 2.5))
+                .unwrap();
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_SHARED_GRID_MASK".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: Some(vec!["unwrappedInterferogram/HH/unwrappedPhase".to_owned()]),
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("shared-grid pol subset must succeed");
+        let _ = srv.join();
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        assert!(out_h5
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .is_ok());
+        assert!(out_h5
+            .group("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HV")
+            .is_err());
+        let out_mask = out_h5
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/mask")
+            .expect("ancestor mask inside shared container must be retained");
+        assert_eq!(
+            out_mask.read_2d::<u32>().unwrap(),
+            unwr_mask
+                .slice(ndarray::s![
+                    res.row_range[0]..res.row_range[1],
+                    res.col_range[0]..res.col_range[1]
+                ])
+                .to_owned()
+        );
+        // Unselected branch's mask must NOT be pulled in.
+        assert!(out_h5
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/pixelOffsets/mask")
+            .is_err());
+        assert_eq!(
+            read_string_list(
+                &out_h5
+                    .dataset("/science/LSAR/GUNW/grids/frequencyA/listOfPolarizations")
+                    .unwrap()
+            )
+            .unwrap(),
+            vec!["HH".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nearest_discovered_container_owns_recovered_subgroup_mask_in_three_grid_goff() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("three_grid_nearest_mask");
+        let src_path = root.join("src_three_grid_goff.h5");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let ny_l1 = 64usize;
+        let nx_l1 = 64usize;
+
+        let xc_root: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc_root: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        // Shifted pixelOffsets grid (same 32x32 shape as frequencyA, different column/row origin)
+        let xc_po: Vec<f64> = (0..nx).map(|i| base_e + 240.0 + i as f64 * 80.0).collect();
+        let yc_po: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_400.0 - j as f64 * 80.0)
+            .collect();
+        let xc_l1: Vec<f64> = (0..nx_l1)
+            .map(|i| base_e + 240.0 + i as f64 * 40.0)
+            .collect();
+        let yc_l1: Vec<f64> = (0..ny_l1)
+            .map(|j| base_n + 2_400.0 - j as f64 * 40.0)
+            .collect();
+
+        let po_hh_mask =
+            ndarray::Array2::<u32>::from_shape_fn((ny, nx), |(r, c)| (r as u32) * 1000 + c as u32);
+        let l1_mask = ndarray::Array2::<u32>::from_shape_fn((ny_l1, nx_l1), |(r, c)| {
+            90_000 + (r as u32) * 100 + c as u32
+        });
+
+        {
+            let f = H5File::create(&src_path).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+
+            // Grid 1: root frequencyA container
+            let fa = lsar.create_group("GOFF/grids/frequencyA").unwrap();
+            fa.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_root)
+                .unwrap();
+            fa.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_root)
+                .unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+            write_fixed_ascii_list(&fa, "listOfLayers", &["layer1".to_owned()]).unwrap();
+
+            // Grid 2: shifted pixelOffsets container owning pixelOffsets/HH/mask (HH itself has no axes)
+            let po = fa.create_group("pixelOffsets").unwrap();
+            po.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            po.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_po)
+                .unwrap();
+            po.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_po)
+                .unwrap();
+            let hh = po.create_group("HH").unwrap();
+            hh.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap()
+                .write(&po_hh_mask)
+                .unwrap();
+
+            // Grid 3: finer layer1 grid inside pixelOffsets/HH/layer1
+            let l1 = hh.create_group("layer1").unwrap();
+            l1.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            l1.new_dataset::<f64>()
+                .shape([nx_l1])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc_l1)
+                .unwrap();
+            l1.new_dataset::<f64>()
+                .shape([ny_l1])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc_l1)
+                .unwrap();
+            l1.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny_l1, nx_l1))
+                .create("mask")
+                .unwrap()
+                .write(&l1_mask)
+                .unwrap();
+            l1.new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny_l1, nx_l1))
+                .create("alongTrackOffset")
+                .unwrap()
+                .write(&ndarray::Array2::<f32>::from_elem((ny_l1, nx_l1), 3.0))
+                .unwrap();
+        }
+
+        let raw_bytes = Arc::new(fs::read(&src_path).unwrap());
+        let (url, _, srv) = spawn_range_http_server(raw_bytes);
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_3GRID_NEAREST_MASK".to_owned(),
+            product_level: "GOFF".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: Some(vec!["alongTrackOffset".to_owned()]),
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res = execute_remote_nisar_subset(&req).expect("three-grid goff subset must succeed");
+        let _ = srv.join();
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let out_root_xc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/xCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_po_xc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/xCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_po_yc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/yCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_hh_mask = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/mask")
+            .unwrap()
+            .read_2d::<u32>()
+            .unwrap();
+
+        let root_c0 = xc_root.iter().position(|&v| v == out_root_xc[0]).unwrap();
+        let po_c0 = xc_po.iter().position(|&v| v == out_po_xc[0]).unwrap();
+        let po_r0 = yc_po.iter().position(|&v| v == out_po_yc[0]).unwrap();
+        assert_ne!(
+            root_c0, po_c0,
+            "shifted pixelOffsets must slice at different column index than frequencyA"
+        );
+        assert_eq!(
+            out_hh_mask,
+            po_hh_mask.slice(ndarray::s![
+                po_r0..po_r0 + out_po_yc.len(),
+                po_c0..po_c0 + out_po_xc.len()
+            ])
+        );
+
+        let out_l1_xc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer1/xCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_l1_yc = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer1/yCoordinates")
+            .unwrap()
+            .read_1d::<f64>()
+            .unwrap();
+        let out_l1_mask = out_h5
+            .dataset("/science/LSAR/GOFF/grids/frequencyA/pixelOffsets/HH/layer1/mask")
+            .unwrap()
+            .read_2d::<u32>()
+            .unwrap();
+        let l1_c0 = xc_l1.iter().position(|&v| v == out_l1_xc[0]).unwrap();
+        let l1_r0 = yc_l1.iter().position(|&v| v == out_l1_yc[0]).unwrap();
+        assert_eq!(
+            out_l1_mask,
+            l1_mask.slice(ndarray::s![
+                l1_r0..l1_r0 + out_l1_yc.len(),
+                l1_c0..l1_c0 + out_l1_xc.len()
+            ])
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gunw_child_grid_inherits_intervening_ancestor_projection() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("gunw_ancestor_proj");
+
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let ny = 32usize;
+        let nx = 32usize;
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 80.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 2_560.0 - j as f64 * 80.0)
+            .collect();
+        let uph_arr =
+            ndarray::Array2::<f32>::from_shape_fn((ny, nx), |(r, c)| (r as f32) * 10.0 + c as f32);
+
+        // Case 1: frequencyA has NO projection; intervening unwrappedInterferogram owns projection
+        // (and NO xCoordinates/yCoordinates); child HH owns xCoordinates/yCoordinates without projection.
+        let src_intervening = root.join("src_intervening_proj.h5");
+        {
+            let f = H5File::create(&src_intervening).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GUNW/grids/frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+
+            let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
+            unwr.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+
+            let hh = unwr.create_group("HH").unwrap();
+            let xds = hh
+                .new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap();
+            xds.write(&xc).unwrap();
+            dimension_scales::set_scale_unnamed(&xds).unwrap();
+            let yds = hh
+                .new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap();
+            yds.write(&yc).unwrap();
+            dimension_scales::set_scale_unnamed(&yds).unwrap();
+            let ds = hh
+                .new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("unwrappedPhase")
+                .unwrap();
+            ds.write(&uph_arr).unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &ds,
+                "/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/yCoordinates",
+                0,
+            )
+            .unwrap();
+            dimension_scales::attach_scale(
+                &f,
+                &ds,
+                "/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/xCoordinates",
+                1,
+            )
+            .unwrap();
+        }
+
+        let bytes_1 = Arc::new(fs::read(&src_intervening).unwrap());
+        let (url_p1, _, srv_p1) = spawn_range_http_server(bytes_1.clone());
+        let req_p1 = NisarMultilevelSubsetRequest {
+            url: url_p1,
+            granule_id: "NISAR_GUNW_ANCESTOR_PROJ".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out_1"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let pre = preflight_remote_nisar_subset(&req_p1)
+            .expect("preflight must resolve intervening ancestor projection");
+        let _ = srv_p1.join();
+        assert!(pre.ok);
+        assert_eq!(pre.projection_epsg, Some(32650));
+
+        let (url_e1, _, srv_e1) = spawn_range_http_server(bytes_1);
+        let req_e1 = NisarMultilevelSubsetRequest {
+            url: url_e1,
+            ..req_p1
+        };
+        let res = execute_remote_nisar_subset(&req_e1)
+            .expect("subset must resolve and preserve intervening ancestor projection");
+        let _ = srv_e1.join();
+        assert_eq!(res.projection_epsg, Some(32650));
+
+        let out_1 = H5File::open(&res.output_path).unwrap();
+        assert_eq!(
+            out_1
+                .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/projection")
+                .expect("ancestor projection dataset must be preserved")
+                .read_scalar::<u32>()
+                .unwrap(),
+            32650
+        );
+        let out_uph = out_1
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .unwrap();
+        assert_eq!(
+            out_uph.read_2d::<f32>().unwrap(),
+            uph_arr.slice(ndarray::s![
+                res.row_range[0]..res.row_range[1],
+                res.col_range[0]..res.col_range[1]
+            ])
+        );
+
+        // Case 2: Both unwrappedInterferogram (owning projection + mask + coords) and HH (coords only)
+        // exist under frequencyA without frequencyA projection; deduplication must prevent duplicate writes.
+        let src_both = root.join("src_both_proj.h5");
+        {
+            let f = H5File::create(&src_both).unwrap();
+            let lsar = f.create_group("science/LSAR").unwrap();
+            let ident = lsar.create_group("identification").unwrap();
+            write_fixed_ascii_list(&ident, "listOfFrequencies", &["A".to_owned()]).unwrap();
+            let fa = lsar.create_group("GUNW/grids/frequencyA").unwrap();
+            write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+
+            let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
+            unwr.new_dataset::<u32>()
+                .create("projection")
+                .unwrap()
+                .write_scalar(&32650_u32)
+                .unwrap();
+            unwr.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            unwr.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            unwr.new_dataset::<u32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("mask")
+                .unwrap()
+                .write(&ndarray::Array2::<u32>::from_elem((ny, nx), 11))
+                .unwrap();
+
+            let hh = unwr.create_group("HH").unwrap();
+            hh.new_dataset::<f64>()
+                .shape([nx])
+                .create("xCoordinates")
+                .unwrap()
+                .write(&xc)
+                .unwrap();
+            hh.new_dataset::<f64>()
+                .shape([ny])
+                .create("yCoordinates")
+                .unwrap()
+                .write(&yc)
+                .unwrap();
+            hh.new_dataset::<f32>()
+                .chunk((16, 16))
+                .shape((ny, nx))
+                .create("unwrappedPhase")
+                .unwrap()
+                .write(&uph_arr)
+                .unwrap();
+        }
+        let bytes_2 = Arc::new(fs::read(&src_both).unwrap());
+        let (url_2, _, srv_2) = spawn_range_http_server(bytes_2);
+        let req_2 = NisarMultilevelSubsetRequest {
+            url: url_2,
+            granule_id: "NISAR_GUNW_ANCESTOR_DEDUP".to_owned(),
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [117.256, 31.856, 117.266, 31.866],
+            output_dir: root.join("out_2"),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let res_2 = execute_remote_nisar_subset(&req_2)
+            .expect("nested HH reusing parent projection must not fail with duplicate creation");
+        let _ = srv_2.join();
+        let out_2 = H5File::open(&res_2.output_path).unwrap();
+        assert_eq!(
+            out_2
+                .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/projection")
+                .unwrap()
+                .read_scalar::<u32>()
+                .unwrap(),
+            32650
+        );
+        assert!(out_2
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/mask")
+            .is_ok());
+        assert_eq!(
+            out_2
+                .group("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram")
+                .unwrap()
+                .attr("gridVersion")
+                .unwrap()
+                .read_scalar::<u32>()
+                .unwrap(),
+            2026
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }
