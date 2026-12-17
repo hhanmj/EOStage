@@ -158,13 +158,14 @@ pub const STEERING_COMMANDS: &[&str] = &[
 /// requires desktop card approval + `AgentApprovalRow` audit persistence before
 /// execution.
 pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
-    matches!(
-        tool_id,
-        "gis_local_process"
-            | "gis_external_execute"
-            | "geo_vector_prepare"
-            | "geo_vector_vectorize"
-    )
+    tool_id.starts_with("mcp__")
+        || matches!(
+            tool_id,
+            "gis_local_process"
+                | "gis_external_execute"
+                | "geo_vector_prepare"
+                | "geo_vector_vectorize"
+        )
 }
 
 /// A1 §3 tiers. `Forbidden` is any step whose tool is not in the catalog.
@@ -388,11 +389,42 @@ pub fn decide_with_cap(
     steps: &[Step],
     estimated_bytes: Option<u64>,
 ) -> Verdict {
+    decide_with_cap_and_taint(mode, tier, steps, estimated_bytes, false)
+}
+
+/// Single confirmation gate enforcing both the `AutoApprove` byte cap and
+/// session/turn web-taint confirmation requirements.
+///
+/// Once external untrusted web content has been ingested during a turn
+/// (`web_tainted = true`), any subsequent side-effect proposal (`Tier::Confirm`
+/// or task/modification/unmapped steps) MUST require explicit desktop card
+/// confirmation regardless of `AutoApprove` or `FullAccess`.
+pub fn decide_with_cap_and_taint(
+    mode: PermissionMode,
+    tier: Tier,
+    steps: &[Step],
+    estimated_bytes: Option<u64>,
+    web_tainted: bool,
+) -> Verdict {
     let verdict = decide(mode, tier, steps);
     if matches!(verdict, Verdict::Auto)
         && mode == PermissionMode::AutoApprove
         && steps.iter().any(|s| matches!(s, Step::CreateTask { .. }))
         && estimated_bytes.is_some_and(|bytes| bytes >= AUTO_APPROVE_MAX_BYTES)
+    {
+        return Verdict::Card {
+            reasons: vec![CardReason::ToolRequiresConfirm],
+        };
+    }
+    if matches!(verdict, Verdict::Auto)
+        && web_tainted
+        && (tier == Tier::Confirm
+            || steps.iter().any(|s| {
+                matches!(
+                    s,
+                    Step::CreateTask { .. } | Step::TaskControl { .. } | Step::Unmapped
+                )
+            }))
     {
         return Verdict::Card {
             reasons: vec![CardReason::ToolRequiresConfirm],

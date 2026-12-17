@@ -170,6 +170,8 @@ export const agent: Messages["agent"] = {
   conclusion: {
     expandDetails: "詳細を展開",
     collapseDetails: "詳細を折りたたむ",
+    verifiedSources: "検証済みウェブ参照元",
+    fetchedBadge: "全文取得済み",
     uncited: "証拠が引用されていません",
     evidence: "根拠",
     referenceCount: "（{count} 件の参照）",
@@ -351,6 +353,8 @@ export const agent: Messages["agent"] = {
     skillRead: "ドメインスキル読み込み",
     nisarSubsetPreflight: "NISAR 部分切り出し事前検証",
     nisarCreateSubsetTask: "NISAR 部分切り出しタスク作成",
+    webSearch: "制御ウェブ検索",
+    webFetch: "公開ウェブページ取得",
     proposePlan: "実行プラン作成",
   },
   thinking: {

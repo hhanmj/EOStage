@@ -117,6 +117,16 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     icon: ShieldCheck,
     defaultBriefZh: "执行研究区边界双源安全校验",
   },
+  web_search: {
+    category: "sensing",
+    icon: Globe,
+    defaultBriefZh: "受控检索公开网页、技术文档与开放地理数据源",
+  },
+  web_fetch: {
+    category: "sensing",
+    icon: FileText,
+    defaultBriefZh: "安全读取并隔离解析公开网页正文",
+  },
   map_workspace_action: {
     category: "spatial",
     icon: Compass,

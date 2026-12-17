@@ -11359,6 +11359,55 @@ export async function saveAgentDisabledItemsBackend(items: {
   return false;
 }
 
+const DEFAULT_WEB_SEARCH_SETTINGS_VIEW = {
+  enabled: true,
+  provider: "auto" as const,
+  searxng_url: "",
+  allow_local_searxng: false,
+  api_keys_ready: {
+    tavily: false,
+    exa: false,
+    serper: false,
+    brave: false,
+  },
+};
+
+export async function loadAgentWebSearchSettings(): Promise<
+  import("@/shell/api/agentBridgeTypes").AgentWebSearchSettingsView
+> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.agent && typeof bridge.agent.webSearchSettingsGet === "function") {
+    return await bridge.agent.webSearchSettingsGet();
+  }
+  return { ...DEFAULT_WEB_SEARCH_SETTINGS_VIEW, api_keys_ready: { ...DEFAULT_WEB_SEARCH_SETTINGS_VIEW.api_keys_ready } };
+}
+
+export async function saveAgentWebSearchSettings(
+  settings: import("@/shell/api/agentBridgeTypes").AgentWebSearchSettingsSave
+): Promise<import("@/shell/api/agentBridgeTypes").AgentWebSearchSettingsView> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.agent && typeof bridge.agent.webSearchSettingsSave === "function") {
+    return await bridge.agent.webSearchSettingsSave(settings);
+  }
+  throw new Error("Desktop agent web search bridge unavailable");
+}
+
+export async function testAgentWebSearchConnection(): Promise<
+  import("@/shell/api/agentBridgeTypes").AgentWebSearchTestResult
+> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.agent && typeof bridge.agent.webSearchTest === "function") {
+    return await bridge.agent.webSearchTest();
+  }
+  return {
+    ok: false,
+    provider: "auto",
+    result_count: 0,
+    latency_ms: 0,
+    message: "Desktop agent web search bridge unavailable",
+  };
+}
+
 export async function getApplicationUsageStatistics(): Promise<ApplicationUsageStatisticsResponse> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();

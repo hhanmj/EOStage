@@ -177,6 +177,13 @@ pub trait UnifiedApplication: Send {
     ) -> Result<Option<serde_json::Map<String, Value>>, Value> {
         Ok(None)
     }
+    /// Whether an application-owned extension tool (such as an external MCP
+    /// connector tool) is explicitly read-only. Defaults to `false` (fail-closed)
+    /// so web-tainted sessions require explicit confirmation before mutating calls.
+    fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
+        let _ = tool_id;
+        false
+    }
     /// Dispatch a desktop-owned extension tool. Returns `None` if `tool_id` is not an extension tool.
     fn application_call_extension_tool(
         &self,

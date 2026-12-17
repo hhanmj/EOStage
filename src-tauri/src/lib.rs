@@ -24,6 +24,7 @@ pub mod pmtiles_writer;
 mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
+pub mod web_tools;
 
 use tauri::{Emitter, Manager};
 
@@ -2625,6 +2626,9 @@ fn run_desktop_with_application_service(
             commands::agent_channels_get,
             commands::agent_disabled_items_get,
             commands::agent_disabled_items_set,
+            commands::agent_web_search_settings_get,
+            commands::agent_web_search_settings_save,
+            commands::agent_web_search_test,
             commands::agent_channels_save,
             commands::agent_channels_test,
             commands::agent_channels_models,

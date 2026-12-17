@@ -7,12 +7,13 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, FileText, LockKeyhole, MapPin } from "lucide-react";
+import { ChevronRight, ExternalLink, FileText, LockKeyhole, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { openExternalUrl } from "@/lib/bridge";
 import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import type { AgentToolRoundPayload } from "@/lib/generated/v3-contracts";
-import type { StreamToolGroupItem } from "@/shell/api/agentStreamLogic";
+import type { StreamToolGroupItem, StreamToolRoundPayload } from "@/shell/api/agentStreamLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
 import {
   projectToolGroup,
@@ -395,9 +396,14 @@ export function AgentToolGroupCard({
                 (typeof rawRec?.output_summary === "string" && rawRec.output_summary.trim()
                   ? rawRec.output_summary.trim()
                   : null);
+              const rawRoundWithSources = rawRound as StreamToolRoundPayload | undefined;
+              const rowWebSources = Array.isArray(rawRoundWithSources?.web_sources)
+                ? rawRoundWithSources.web_sources
+                : [];
               const hasExpandableDetail = Boolean(
                 inputSummary ||
                   outputSummary ||
+                  rowWebSources.length > 0 ||
                   (row.summaryZh && row.summaryZh.trim().length > 0) ||
                   (displayBrief && displayBrief.trim().length > 0)
               );
@@ -571,7 +577,11 @@ export function AgentToolGroupCard({
                     <CollapsiblePanel
                       open={Boolean(
                         isRowDetailOpen &&
-                          (inputSummary || outputSummary || displayBrief || row.summaryZh)
+                          (inputSummary ||
+                            outputSummary ||
+                            displayBrief ||
+                            row.summaryZh ||
+                            rowWebSources.length > 0)
                       )}
                       duration="fast"
                     >
@@ -597,6 +607,30 @@ export function AgentToolGroupCard({
                             <span className="text-sp-text">
                               {outputSummary || displayBrief}
                             </span>
+                          </div>
+                        )}
+                        {rowWebSources.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-1">
+                            {rowWebSources.map((src) => (
+                              <button
+                                key={src.source_id}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (/^https?:\/\//i.test(src.url)) {
+                                    void openExternalUrl(src.url);
+                                  }
+                                }}
+                                title={`${src.title} — ${src.url}`}
+                                className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer"
+                              >
+                                <code className="font-mono text-xs font-semibold text-sp-text">
+                                  [{src.source_id}]
+                                </code>
+                                <span className="max-w-36 truncate">{src.domain}</span>
+                                <ExternalLink className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              </button>
+                            ))}
                           </div>
                         )}
                       </div>

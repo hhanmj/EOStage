@@ -168,6 +168,8 @@ export const agent = {
   conclusion: {
     expandDetails: "展开详情",
     collapseDetails: "收起详情",
+    verifiedSources: "已核验检索来源",
+    fetchedBadge: "已读全文",
     uncited: "未引用证据",
     evidence: "依据",
     referenceCount: "（{count} 条引用）",
@@ -349,6 +351,8 @@ export const agent = {
     skillRead: "加载遥感领域技能包",
     nisarSubsetPreflight: "NISAR 范围裁剪预检",
     nisarCreateSubsetTask: "创建 NISAR 局部裁剪任务",
+    webSearch: "受控联网检索",
+    webFetch: "安全读取公开网页",
     proposePlan: "生成多步检索与执行计划",
   },
   thinking: {

@@ -30,6 +30,9 @@ import type {
   AgentStopAllResult,
   AgentActivityStatus,
   AgentDisabledItems,
+  AgentWebSearchSettingsSave,
+  AgentWebSearchSettingsView,
+  AgentWebSearchTestResult,
 } from "../shell/api/agentBridgeTypes.ts";
 import { t } from "../i18n/index.ts";
 import { explainMessageKey } from "../shell/api/errorExplanations.ts";
@@ -5156,6 +5159,14 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("agent_disabled_items_get") as Promise<AgentDisabledItems>,
       disabledItemsSet: (items: AgentDisabledItems) =>
         dependencies.invoke("agent_disabled_items_set", { items }) as Promise<AgentDisabledItems>,
+      webSearchSettingsGet: () =>
+        dependencies.invoke("agent_web_search_settings_get") as Promise<AgentWebSearchSettingsView>,
+      webSearchSettingsSave: (settings: AgentWebSearchSettingsSave) =>
+        dependencies.invoke("agent_web_search_settings_save", {
+          settings,
+        }) as Promise<AgentWebSearchSettingsView>,
+      webSearchTest: () =>
+        dependencies.invoke("agent_web_search_test") as Promise<AgentWebSearchTestResult>,
       permissionModeGet: (sessionId: string | null) =>
         dependencies.invoke("agent_permission_mode_get", { sessionId: sessionId ?? null }) as Promise<AgentPermissionModeView>,
       permissionModeSetGlobal: (mode: AgentPermissionMode) =>

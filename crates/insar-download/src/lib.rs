@@ -175,9 +175,11 @@ pub use checksum::{
 };
 pub use credentials::{
     clear_active_legacy_earthengine_entry, delete_desktop_agent_model_key,
-    desktop_agent_model_key_ready, read_active_legacy_earthengine_entry,
+    delete_desktop_web_search_api_key, desktop_agent_model_key_ready,
+    desktop_web_search_api_key_ready, read_active_legacy_earthengine_entry,
     read_local_vault_map_readonly, scrub_local_vault_services, store_desktop_agent_model_key,
-    with_desktop_agent_model_key, AGENT_MODEL_KEYRING_SERVICE,
+    store_desktop_web_search_api_key, with_desktop_agent_model_key,
+    with_desktop_web_search_api_key, AGENT_MODEL_KEYRING_SERVICE, AGENT_WEB_SEARCH_KEYRING_SERVICE,
 };
 pub use credentials::{
     clear_desktop_bhoonidhi, clear_desktop_cdse, clear_desktop_earthdata,

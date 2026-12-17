@@ -37,6 +37,9 @@ pub const GACOS_KEYRING_SERVICE: &str = "eostage:gacos";
 /// `eostage:agent-model:<channel id>`; the bare value is the legacy shared
 /// target that `credentials::agent_model` migrates away from.
 pub const AGENT_MODEL_KEYRING_SERVICE: &str = "eostage:agent-model";
+/// Agent web search provider API keys: each provider lives under
+/// `eostage:agent-web-search:<provider>`.
+pub const AGENT_WEB_SEARCH_KEYRING_SERVICE: &str = "eostage:agent-web-search";
 /// Stable OS Keyring service for Google Earth Engine (GEE) credentials.
 #[allow(dead_code)]
 pub const GEE_KEYRING_SERVICE: &str = "eostage:earthengine";
@@ -2253,6 +2256,11 @@ mod agent_model;
 pub use agent_model::{
     delete_desktop_agent_model_key, desktop_agent_model_key_ready, store_desktop_agent_model_key,
     with_desktop_agent_model_key,
+};
+mod web_search;
+pub use web_search::{
+    delete_desktop_web_search_api_key, desktop_web_search_api_key_ready,
+    store_desktop_web_search_api_key, with_desktop_web_search_api_key,
 };
 
 /// Read the legacy `eostage:earthengine` entry (`(optional project_id, secret)`)

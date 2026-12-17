@@ -37,6 +37,48 @@ import { localMarkersToZh } from "./modelTextMarkers.ts";
 import { splitInlineThink } from "./agentThinkSplitLogic.ts";
 import { channelHasUsableModel } from "./channelModels.ts";
 
+export interface AgentVerifiedWebSource {
+  source_id: string;
+  url: string;
+  domain: string;
+  title: string;
+  snippet?: string;
+  provider: string;
+  fetched?: boolean;
+  cited?: boolean;
+}
+
+export type StreamToolRoundPayload = AgentToolRoundPayload & {
+  web_sources?: AgentVerifiedWebSource[];
+};
+
+function parseVerifiedWebSources(raw: unknown): AgentVerifiedWebSource[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed: AgentVerifiedWebSource[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const source_id = typeof rec.source_id === "string" ? rec.source_id.trim() : "";
+    const url = typeof rec.url === "string" ? rec.url.trim() : "";
+    if (!source_id || !/^https?:\/\//i.test(url)) continue;
+    const domain = typeof rec.domain === "string" && rec.domain.trim() ? rec.domain.trim() : url;
+    const title = typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : domain;
+    const snippet = typeof rec.snippet === "string" && rec.snippet.trim() ? rec.snippet.trim() : undefined;
+    const provider = typeof rec.provider === "string" && rec.provider.trim() ? rec.provider.trim() : "web";
+    parsed.push({
+      source_id,
+      url,
+      domain,
+      title,
+      ...(snippet ? { snippet } : {}),
+      provider,
+      fetched: rec.fetched === true,
+      cited: rec.cited === true,
+    });
+  }
+  return parsed.length > 0 ? parsed : undefined;
+}
+
 export type StreamMessageItem = {
   kind: "message";
   seq: number;
@@ -53,7 +95,7 @@ export type StreamToolGroupItem = {
   seq: number;
   run_id: string;
   status: AgentToolRoundStatus;
-  rounds: AgentToolRoundPayload[];
+  rounds: StreamToolRoundPayload[];
 };
 
 export type StreamPlanCardItem = {
@@ -100,6 +142,7 @@ export type StreamConclusionItem = {
   reasoning_off_refused: boolean;
   thinking_text?: string | null;
   thinking_ms?: number | null;
+  web_sources?: AgentVerifiedWebSource[];
 };
 
 export type StreamErrorItem = {
@@ -362,8 +405,9 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           typeof (candidate as Record<string, unknown>).format === "string"
             ? (candidate as AgentExportCard)
             : null;
+        const web_sources = parseVerifiedWebSources(payload.web_sources);
 
-        const roundPayload: AgentToolRoundPayload = {
+        const roundPayload: StreamToolRoundPayload = {
           run_id: runId,
           call_id: callId,
           tool_id: toolId,
@@ -380,6 +424,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           ...(preview_provider !== undefined ? { preview_provider } : {}),
           ...(preview_display_name !== undefined ? { preview_display_name } : {}),
           ...(export_card ? { export_card } : {}),
+          ...(web_sources ? { web_sources } : {}),
         };
 
         const recomputeGroupStatus = (group: StreamToolGroupItem) => {
@@ -539,6 +584,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           payload.thinking_ms >= 0
             ? payload.thinking_ms
             : null;
+        const webSources = parseVerifiedWebSources(payload.web_sources);
         items.push({
           kind: "conclusion",
           seq,
@@ -548,6 +594,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           reasoning_off_refused: payload.reasoning_off_refused === true,
           ...(mergedThinking !== null ? { thinking_text: mergedThinking } : {}),
           ...(thinkingMs !== null ? { thinking_ms: thinkingMs } : {}),
+          ...(webSources ? { web_sources: webSources } : {}),
         });
         break;
       }

@@ -170,6 +170,8 @@ export const agent: Messages["agent"] = {
   conclusion: {
     expandDetails: "Expand details",
     collapseDetails: "Collapse details",
+    verifiedSources: "Verified web sources",
+    fetchedBadge: "Fetched",
     uncited: "No evidence cited",
     evidence: "Evidence",
     referenceCount: "({count} references)",
@@ -352,6 +354,8 @@ export const agent: Messages["agent"] = {
     skillRead: "Load domain skill package",
     nisarSubsetPreflight: "NISAR subset preflight",
     nisarCreateSubsetTask: "Create NISAR subset task",
+    webSearch: "Controlled web search",
+    webFetch: "Fetch public web page",
     proposePlan: "Propose execution plan",
   },
   thinking: {
