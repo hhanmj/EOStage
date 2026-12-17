@@ -6131,8 +6131,8 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomIn")}
             aria-label={t("panels.map.zoomIn")}
-            disabled={globeMode || !mapApi}
-            onClick={() => mapApi?.zoomIn()}
+            disabled={globeMode ? !globeZoomControls : !mapApi}
+            onClick={() => (globeMode ? globeZoomControls?.zoomIn() : mapApi?.zoomIn())}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4" />
@@ -6141,8 +6141,8 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomOut")}
             aria-label={t("panels.map.zoomOut")}
-            disabled={globeMode || !mapApi}
-            onClick={() => mapApi?.zoomOut()}
+            disabled={globeMode ? !globeZoomControls : !mapApi}
+            onClick={() => (globeMode ? globeZoomControls?.zoomOut() : mapApi?.zoomOut())}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
             <Minus className="w-4 h-4" />
