@@ -937,7 +937,7 @@ export function DownloadTaskRow({
                   {nisarMeta.isSubset && (
                     <span
                       data-testid="subset-scissors-badge"
-                      className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary leading-tight"
+                      className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm border border-sp-line bg-transparent px-2 py-1 text-xs text-sp-text-secondary leading-tight"
                       title={t("downloads.row.subsetAoiShort")}
                     >
                       <Scissors className="-rotate-45 h-3 w-3 shrink-0" />
