@@ -500,6 +500,9 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     hlsTrueColorTilesPreview: "HLS true-color HD tile preview",
     quicklookLoadFailed: "Failed to load scene quicklook; map preview unavailable",
     quicklookOverlayPreview: "Quicklook overlay preview",
+    companionDemCreated: "Synced 30m reference DEM download task created",
+    withCompanionDemSuffix: "{base} · Synced 30m reference DEM download task created",
+    allSkippedExisting: "All selected scenes already exist in the destination directory and were skipped.",
   },
   landsat: {
     desktopOnly: "Landsat downloads are available only in the desktop app.",

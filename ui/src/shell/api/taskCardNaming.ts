@@ -110,22 +110,8 @@ export function humanTaskLabel(params: {
         datasetLabel = t("shared.taskCardNaming.demLabel");
       }
     }
-  } else if (rawUpper.includes("NISAR") || taskType.startsWith("nisar")) {
-    const bandLabel =
-      rawLower.includes("nisar.s.") || rawLower.includes("ssar")
-        ? "NISAR S-Band RSLC"
-        : rawLower.includes("nisar.l.")
-          ? "NISAR L-Band RSLC"
-          : rawUpper === "NISAR"
-            ? "NISAR L-Band SAR"
-            : "NISAR";
-    if (taskType === "nisar_subset") {
-      datasetLabel = `${bandLabel} · 字节区间裁剪`;
-    } else if (taskType === "nisar_complete") {
-      datasetLabel = `${bandLabel} · 整景下载`;
-    } else {
-      datasetLabel = bandLabel;
-    }
+  } else if (rawUpper.includes("NISAR") || taskType.startsWith("nisar") || rawLower === "bhoonidhi_sband_products") {
+    datasetLabel = "NISAR";
   } else if (
     rawUpper.includes("SENTINEL-1") ||
     rawUpper.includes("S1") ||
@@ -165,7 +151,10 @@ export function humanTaskLabel(params: {
   }
 
   const count = params.scene_count ?? params.selected_count ?? 1;
-  const countSuffix = count > 1 ? t("shared.taskCardNaming.productCountSuffix", { count }) : "";
+  const countSuffix =
+    datasetLabel !== "NISAR" && count > 1
+      ? t("shared.taskCardNaming.productCountSuffix", { count })
+      : "";
 
   const title = `${datasetLabel}${countSuffix}`;
   const subtitle = providerInfo.label && providerInfo.label !== "—" ? providerInfo.label : (params.provider_id || t("shared.taskCardNaming.sarDataSubtitleFallback"));

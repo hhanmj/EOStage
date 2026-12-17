@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 import type { TaskCardModel } from "@/shell/api/agentConversationLogic";
 import { pauseReasonLine } from "@/shell/api/taskCardLogic";
 import { resolveTaskActionErrorText } from "@/shell/api/taskActionFlow";
+import { normalizeTaskDisplayName } from "@/components/desktop/downloadFilterLogic";
 
 type AgentTaskCardAction = "pause" | "resume" | "cancel" | "retry";
 
@@ -58,7 +59,9 @@ export function AgentTaskCard({ model: m, onTaskAction }: AgentTaskCardProps) {
       <div className="flex items-center gap-2">
         <Download className="h-4 w-4 text-sp-text-secondary shrink-0" />
         <span className="text-sm font-semibold text-sp-text flex-1 truncate">
-          {m.task.name || "未命名任务"}
+          {m.task.name || ("dataset" in m.task && (m.task.dataset || m.task.provider))
+            ? normalizeTaskDisplayName(m.task)
+            : "未命名任务"}
         </span>
         <div className="flex items-center gap-1.5 text-xs text-sp-text-secondary font-medium">
           <span

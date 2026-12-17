@@ -1783,6 +1783,27 @@ impl BootstrapLedger {
         Ok(())
     }
 
+    fn commit_revalidation(
+        &mut self,
+        token: BootstrapReservationToken,
+        revalidated: &NisarSubsetBootstrapRevalidationV2,
+    ) -> Result<(), NisarSubsetPlanningErrorV2> {
+        if revalidated.charged_failure_requests != 0 {
+            self.charge_retryable_attempt(
+                &token,
+                revalidated.charged_failure_requests,
+                revalidated.charged_failure_response_bytes,
+            )?;
+        } else if revalidated.charged_failure_response_bytes != 0 {
+            return Err(NisarSubsetPlanningErrorV2::BootstrapStatisticsInvalid);
+        }
+        self.commit_with_request_count(
+            token,
+            revalidated.actual_response_body_bytes,
+            revalidated.request_count,
+        )
+    }
+
     fn cancel(
         &mut self,
         token: BootstrapReservationToken,
@@ -2017,6 +2038,8 @@ pub struct NisarSubsetBootstrapRevalidationV2 {
     source_validator_sha256: String,
     actual_response_body_bytes: u64,
     request_count: u64,
+    charged_failure_requests: u64,
+    charged_failure_response_bytes: u64,
 }
 
 mod sealed {
@@ -2375,6 +2398,8 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetLocalHdf5MetadataBootstrapV2 
             source_validator_sha256: digest_serializable(&validator)?,
             actual_response_body_bytes: bytes,
             request_count: 1,
+            charged_failure_requests: 0,
+            charged_failure_response_bytes: 0,
         })
     }
 
@@ -2912,6 +2937,7 @@ impl NisarPrefixDurableFailureObservationV2 {
 struct NisarSubsetRangeParseFailureV2 {
     error: NisarSubsetPlanningErrorV2,
     observation: NisarSubsetRangeFailureObservationV2,
+    retry_after: Option<std::time::Duration>,
 }
 
 #[derive(Debug)]
@@ -3139,6 +3165,7 @@ fn range_parse_failure(
             redirect_policy_result: None,
             redirect_rejection_reason: None,
         },
+        retry_after: None,
     })
 }
 
@@ -3232,6 +3259,7 @@ fn parse_exact_range_response(
             failure.observation.transport_diagnostic = Some(
                 NisarSubsetTransportDiagnosticV2::ExactRangeSend(diagnostic.cause),
             );
+            failure.retry_after = diagnostic.retry_after;
             return Err(failure);
         }
         crate::http_transfer::ExactRangeSendOutcome::ProtocolRejected { request_count } => {
@@ -3636,6 +3664,23 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         remaining_wait_budget: std::time::Duration,
         control: &WorkerControl,
     ) -> PlanningRetryWaitOutcome {
+        self.wait_before_planning_retry_with_budget_and_hint(
+            retry,
+            http_status,
+            None,
+            remaining_wait_budget,
+            control,
+        )
+    }
+
+    fn wait_before_planning_retry_with_budget_and_hint(
+        &self,
+        retry: u32,
+        http_status: Option<u16>,
+        retry_after_hint: Option<std::time::Duration>,
+        remaining_wait_budget: std::time::Duration,
+        control: &WorkerControl,
+    ) -> PlanningRetryWaitOutcome {
         if control.is_cancelled() || control.is_paused() {
             return PlanningRetryWaitOutcome::Stopped;
         }
@@ -3667,7 +3712,8 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 }
             }
         }
-        let backoff = (self.planning_retry_backoff)(retry, http_status);
+        let backoff = (self.planning_retry_backoff)(retry, http_status)
+            .max(retry_after_hint.unwrap_or(std::time::Duration::ZERO));
         if backoff > remaining_wait_budget {
             return PlanningRetryWaitOutcome::BudgetExhausted;
         }
@@ -3830,15 +3876,16 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                         &failure.observation,
                     );
                     ledger.fail(reservation, &failure.observation)?;
-                    if attempt < crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
+                    if attempt < planning_max_attempts_for_status(failure.observation.http_status)
                         && metadata_prefix_failure_is_retryable_v2(&failure)
                     {
                         let retry_wait_budget =
                             wait_budget.remaining_for_range(range_wait_remaining);
                         let wait_started = std::time::Instant::now();
-                        let wait_outcome = self.wait_before_planning_retry_with_budget(
+                        let wait_outcome = self.wait_before_planning_retry_with_budget_and_hint(
                             attempt,
                             failure.observation.http_status,
+                            failure.retry_after,
                             retry_wait_budget,
                             control,
                         );
@@ -3956,19 +4003,16 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             ) {
                 Ok(result) => break result,
                 Err(NisarSubsetRangeFetchFailureV2::Parse(failure)) => {
-                    let max_attempts = if failure.observation.http_status == Some(429) {
-                        NISAR_PLANNING_RATE_LIMIT_MAX_ATTEMPTS_V2
-                            .max(crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS)
-                    } else {
-                        crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
-                    };
+                    let max_attempts =
+                        planning_max_attempts_for_status(failure.observation.http_status);
                     if attempt < max_attempts && metadata_prefix_failure_is_retryable_v2(&failure) {
                         let retry_wait_budget =
                             wait_budget.remaining_for_range(range_wait_remaining);
                         let wait_started = std::time::Instant::now();
-                        let wait_outcome = self.wait_before_planning_retry_with_budget(
+                        let wait_outcome = self.wait_before_planning_retry_with_budget_and_hint(
                             attempt,
                             failure.observation.http_status,
+                            failure.retry_after,
                             retry_wait_budget,
                             control,
                         );
@@ -4048,23 +4092,28 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
         let reservation = output
             .ledger
             .reserve(BootstrapCategory::Revalidation, 0, 1, 1)?;
-        let revalidated = self.revalidate_before_freeze(
+        let revalidated = match self.revalidate_before_freeze(
             work,
             &prepared.canonical_intent_sha256,
             output.inventory.evidence().source_validator_sha256(),
             control,
-        )?;
+        ) {
+            Ok(revalidated) => revalidated,
+            Err(error) => {
+                output.ledger.cancel(reservation)?;
+                return Err(error);
+            }
+        };
         if revalidated.source_validator_sha256
             != output.inventory.evidence().source_validator_sha256()
             || revalidated.prepared_intent_sha256 != prepared.canonical_intent_sha256
         {
+            output.ledger.cancel(reservation)?;
             return Err(NisarSubsetPlanningErrorV2::SourceValidatorChanged);
         }
-        output.ledger.commit_with_request_count(
-            reservation,
-            revalidated.actual_response_body_bytes,
-            revalidated.request_count,
-        )?;
+        output
+            .ledger
+            .commit_revalidation(reservation, &revalidated)?;
         self.build_and_checkpoint_physical_plan(
             work,
             plan,
@@ -4214,9 +4263,10 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
                                 let retry_wait_budget =
                                     wait_budget.remaining_for_range(range_wait_remaining);
                                 let wait_started = std::time::Instant::now();
-                                let outcome = self.wait_before_planning_retry_with_budget(
+                                let outcome = self.wait_before_planning_retry_with_budget_and_hint(
                                     u32::from(attempt),
                                     failure.observation.http_status,
+                                    failure.retry_after,
                                     retry_wait_budget,
                                     control,
                                 );
@@ -4484,24 +4534,68 @@ impl NisarSubsetMetadataBootstrapV2 for NisarSubsetHttpMetadataBootstrapV2 {
         let validator = self.source_validator()?;
         let mut wait_budget = self.new_planning_wait_budget();
         let mut range_wait_remaining = wait_budget.next_range_allowance();
-        let (body, request_count) = match self.fetch_exact_range(
-            "planning_revalidation",
-            (0, 1),
-            &validator,
-            &mut range_wait_remaining,
-            &mut wait_budget,
-            control,
-            &mut |_| {},
-        ) {
-            Ok(result) => result,
-            Err(NisarSubsetRangeFetchFailureV2::Planning(error)) => return Err(error),
-            Err(NisarSubsetRangeFetchFailureV2::Parse(failure)) => return Err(failure.error),
+        let mut attempt = 0_u32;
+        let mut charged_failure_requests = 0_u64;
+        let mut charged_failure_response_bytes = 0_u64;
+        let (body, request_count) = loop {
+            attempt += 1;
+            match self.fetch_exact_range(
+                "planning_revalidation",
+                (0, 1),
+                &validator,
+                &mut range_wait_remaining,
+                &mut wait_budget,
+                control,
+                &mut |_| {},
+            ) {
+                Ok(result) => break result,
+                Err(NisarSubsetRangeFetchFailureV2::Planning(error)) => return Err(error),
+                Err(NisarSubsetRangeFetchFailureV2::Parse(failure)) => {
+                    let max_attempts =
+                        planning_max_attempts_for_status(failure.observation.http_status);
+                    if attempt < max_attempts && metadata_prefix_failure_is_retryable_v2(&failure) {
+                        let retry_wait_budget =
+                            wait_budget.remaining_for_range(range_wait_remaining);
+                        let wait_started = std::time::Instant::now();
+                        let wait_outcome = self.wait_before_planning_retry_with_budget_and_hint(
+                            attempt,
+                            failure.observation.http_status,
+                            failure.retry_after,
+                            retry_wait_budget,
+                            control,
+                        );
+                        wait_budget
+                            .charge_range_wait(&mut range_wait_remaining, wait_started.elapsed());
+                        match wait_outcome {
+                            PlanningRetryWaitOutcome::Proceed => {}
+                            PlanningRetryWaitOutcome::Stopped => {
+                                return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
+                            }
+                            PlanningRetryWaitOutcome::BudgetExhausted => {
+                                return Err(failure.error);
+                            }
+                        }
+                        let (failed_requests, failed_bytes) =
+                            actual_failure_charge_v2(&failure.observation);
+                        charged_failure_requests = charged_failure_requests
+                            .checked_add(failed_requests)
+                            .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)?;
+                        charged_failure_response_bytes = charged_failure_response_bytes
+                            .checked_add(failed_bytes)
+                            .ok_or(NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded)?;
+                        continue;
+                    }
+                    return Err(failure.error);
+                }
+            }
         };
         Ok(NisarSubsetBootstrapRevalidationV2 {
             prepared_intent_sha256: startup_prepared_intent_sha256.to_owned(),
             source_validator_sha256: digest_serializable(&validator)?,
             actual_response_body_bytes: body.len() as u64,
             request_count,
+            charged_failure_requests,
+            charged_failure_response_bytes,
         })
     }
 
@@ -5797,6 +5891,15 @@ const NISAR_PLANNING_REQUIRED_COALESCE_MAX_GAP_BYTES_V2: u64 = 512 * 1024;
 const NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2: u64 = 8 * 1024 * 1024;
 const NISAR_PLANNING_REQUIRED_COALESCE_MAX_EXTRA_GAP_BYTES_V2: u64 = 16 * 1024 * 1024;
 const NISAR_PLANNING_RATE_LIMIT_MAX_ATTEMPTS_V2: u32 = 5;
+
+fn planning_max_attempts_for_status(http_status: Option<u16>) -> u32 {
+    if http_status == Some(429) {
+        NISAR_PLANNING_RATE_LIMIT_MAX_ATTEMPTS_V2
+            .max(crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS)
+    } else {
+        crate::nisar_science_transfer_v2::SCIENCE_RANGE_MAX_ATTEMPTS
+    }
+}
 const NISAR_PLANNING_RATE_LIMIT_RETRY_BUDGET_V2: std::time::Duration =
     std::time::Duration::from_secs(185);
 const NISAR_PLANNING_CUMULATIVE_WAIT_BUDGET_V2: std::time::Duration =
@@ -7589,11 +7692,9 @@ fn plan_and_freeze_nisar_subset_v2_with_transfer_progress(
             return Err(error);
         }
     };
-    output.ledger.commit_with_request_count(
-        revalidation_reservation,
-        revalidated.actual_response_body_bytes,
-        revalidated.request_count,
-    )?;
+    output
+        .ledger
+        .commit_revalidation(revalidation_reservation, &revalidated)?;
     ensure_active(control)?;
     if revalidated.prepared_intent_sha256 != startup_intent_sha256 {
         return Err(NisarSubsetPlanningErrorV2::PreparedIntentChanged);

@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { CheckCircle2, FolderOpen, Loader2, Pause, AlertCircle } from "lucide-react";
+import { CheckCircle2, FolderOpen, Loader2, Pause, AlertCircle, Scissors } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon } from "@/components/ui/EmptyStateVisuals";
@@ -13,6 +13,7 @@ import {
   companionStatusSummaryZh,
 } from "@/shell/api/orbitChildRows";
 import {
+  nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
   taskDataTypeKey,
@@ -86,6 +87,7 @@ export function TaskArtifactsVerificationPanel({
           const title = normalizeTaskDisplayName(task);
           const providerLabel = normalizeTaskProviderLabel(task.provider);
           const dataType = taskDataTypeLabel(taskDataTypeKey(task));
+          const nisarMeta = nisarTaskHierarchyMeta(task);
           const totalBytes = typeof task.total_bytes === "number" && task.total_bytes > 0 ? task.total_bytes : null;
           const pct =
             task.status === "completed"
@@ -124,9 +126,25 @@ export function TaskArtifactsVerificationPanel({
                   <span className="truncate text-sm font-semibold text-sp-text" title={title}>
                     {title}
                   </span>
-                  <span className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-0.5 text-xs text-sp-text-secondary">
-                    {dataType}
-                  </span>
+                  {nisarMeta ? (
+                    <>
+                      {nisarMeta.attributeLabel && (
+                        <span className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary">
+                          {nisarMeta.attributeLabel}
+                        </span>
+                      )}
+                      {nisarMeta.isSubset && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary">
+                          <Scissors className="-rotate-45 h-3 w-3 shrink-0" />
+                          <span>{t("downloads.row.rangeSubsetBadge")}</span>
+                        </span>
+                      )}
+                    </>
+                  ) : dataType !== title ? (
+                    <span className="shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-0.5 text-xs text-sp-text-secondary">
+                      {dataType}
+                    </span>
+                  ) : null}
                   {companions.length > 0 && (
                     <span className="shrink-0 rounded-full border border-sp-line bg-sp-surface px-2 py-0.5 text-xs text-sp-text-muted">
                       {t("downloads.artifacts.companionsSummary", {
