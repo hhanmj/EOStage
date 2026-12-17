@@ -724,4 +724,26 @@ test("Overlapping scene_items and extraItems (100 decodable S-Band RSLC + 1 opaq
       isSubset: true,
     },
   );
+  // Unequal overlapping sources without explicit totals: 100-item decoded extraItems prefix
+  // must NEVER override a 101-item scene_items containing 1 opaque final entry.
+  assert.deepEqual(
+    nisarTaskHierarchyMeta(
+      {
+        category: "scene_download",
+        dataset: "NISAR",
+        task_type: "nisar_subset",
+        name: "NISAR",
+        scene_items: shared101Items,
+      },
+      shared101Items.slice(0, 100),
+    ),
+    {
+      band: null,
+      bands: [],
+      productType: null,
+      productTypes: [],
+      attributeLabel: null,
+      isSubset: true,
+    },
+  );
 });

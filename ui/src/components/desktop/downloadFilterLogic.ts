@@ -401,7 +401,7 @@ export function nisarTaskHierarchyMeta(
     detectNisarProductTypeInText(safeTask.source_provider_id);
 
   const rawTotalCount = options?.totalCount ?? safeTask.items_count ?? null;
-  const totalItems =
+  const explicitTotal =
     typeof rawTotalCount === "number" && rawTotalCount > 0 ? rawTotalCount : null;
 
   // Evaluate each populated source independently so overlapping `extraItems` and `scene_items`
@@ -444,6 +444,15 @@ export function nisarTaskHierarchyMeta(
       levelDecodedCount: sceneIdLevelDecodedCount,
     });
   }
+
+  const maxObservedSourceLength = sourceCoverages.reduce(
+    (max, src) => Math.max(max, src.length),
+    0,
+  );
+  const totalItems =
+    explicitTotal !== null || maxObservedSourceLength > 0
+      ? Math.max(explicitTotal ?? 0, maxObservedSourceLength)
+      : null;
 
   const isSourceBandComplete = (src: (typeof sourceCoverages)[number]): boolean =>
     src.length > 0 &&
