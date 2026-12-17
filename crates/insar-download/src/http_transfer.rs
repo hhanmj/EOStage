@@ -1146,6 +1146,7 @@ enum ExactRangeRateLimitWait {
 pub(crate) struct ExactRangeTransportDiagnostic {
     pub(crate) cause: ExactRangeTransportCause,
     pub(crate) http_status: Option<u16>,
+    pub(crate) retry_after: Option<std::time::Duration>,
 }
 
 impl ExactRangeTransportDiagnostic {
@@ -1164,13 +1165,22 @@ impl ExactRangeTransportDiagnostic {
         Self {
             cause,
             http_status: None,
+            retry_after: None,
         }
     }
 
-    const fn retryable_http_status(status: u16) -> Self {
+    fn retryable_http_status_with_headers(
+        status: u16,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Self {
+        let retry_after = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::transient_retry::parse_retry_after_header);
         Self {
             cause: ExactRangeTransportCause::RetryableHttpStatus,
             http_status: Some(status),
+            retry_after,
         }
     }
 
@@ -1178,6 +1188,7 @@ impl ExactRangeTransportDiagnostic {
         Self {
             cause: ExactRangeTransportCause::RequestOther,
             http_status: None,
+            retry_after: None,
         }
     }
 }
@@ -2386,6 +2397,7 @@ impl HttpTransfer {
                                 diagnostic: ExactRangeTransportDiagnostic {
                                     cause: ExactRangeTransportCause::RequestTimeout,
                                     http_status: Some(429),
+                                    retry_after: None,
                                 },
                             };
                         }
@@ -2574,9 +2586,11 @@ impl HttpTransfer {
                 if attempt == maximum_attempts {
                     return ExactRangeSendOutcome::RetryableExhausted {
                         request_count,
-                        diagnostic: ExactRangeTransportDiagnostic::retryable_http_status(
-                            response.status().as_u16(),
-                        ),
+                        diagnostic:
+                            ExactRangeTransportDiagnostic::retryable_http_status_with_headers(
+                                response.status().as_u16(),
+                                response.headers(),
+                            ),
                     };
                 }
             }

@@ -498,6 +498,9 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     hlsTrueColorTilesPreview: "HLS トゥルーカラー高精細タイルプレビュー",
     quicklookLoadFailed: "この画像のクイックルック読み込みに失敗したため、プレビューできません",
     quicklookOverlayPreview: "クイックルック重ね合わせプレビュー",
+    companionDemCreated: "30m 参照 DEM ダウンロードタスクを同期作成しました",
+    withCompanionDemSuffix: "{base} · 30m 参照 DEM ダウンロードタスクを同期作成しました",
+    allSkippedExisting: "選択したシーンは保存先ディレクトリに既に存在するため、スキップしました。",
   },
   landsat: {
     desktopOnly: "Landsat のダウンロードはデスクトップアプリでのみ利用できます。",

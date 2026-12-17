@@ -2204,6 +2204,8 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             estimated_bytes: 158_000_000,
             frequencies: Vec::new(),
             datasets: Vec::new(),
+            band: None,
+            product_level: None,
         })
         .expect("pending external task must be created");
 
@@ -2261,6 +2263,8 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             estimated_bytes: 158_000_000,
             frequencies: Vec::new(),
             datasets: Vec::new(),
+            band: None,
+            product_level: None,
         })
         .expect("duplicate submit must reuse the pending row");
     assert!(duplicate.already_recorded);
@@ -2295,6 +2299,8 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
                 estimated_bytes: 158_000_000,
                 frequencies: Vec::new(),
                 datasets: Vec::new(),
+                band: None,
+                product_level: None,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2339,6 +2345,8 @@ fn pending_subset_deduplication_includes_aoi_frequency_and_layers() {
                     .map(|value| (*value).to_owned())
                     .collect(),
                 datasets: datasets.iter().map(|value| (*value).to_owned()).collect(),
+                band: None,
+                product_level: None,
             })
             .unwrap()
     };
@@ -2376,6 +2384,8 @@ fn two_scene_background_submission_creates_one_two_item_task() {
             estimated_bytes: 1_000,
             frequencies: vec!["A".to_owned()],
             datasets: vec!["HH".to_owned()],
+            band: Some("L".to_owned()),
+            product_level: Some("GSLC".to_owned()),
         })
         .collect::<Vec<_>>();
     let recorded = service
@@ -2385,6 +2395,20 @@ fn two_scene_background_submission_creates_one_two_item_task() {
     let store = TaskStore::open(&database.0).unwrap();
     let task = store.load_task_record(&recorded.task_id).unwrap().unwrap();
     assert_eq!(task.snapshot.candidates.len(), 2);
+    assert_eq!(
+        task.snapshot.candidates[0]
+            .metadata
+            .get("band")
+            .and_then(Value::as_str),
+        Some("L")
+    );
+    assert_eq!(
+        task.snapshot.candidates[0]
+            .metadata
+            .get("processing_level")
+            .and_then(Value::as_str),
+        Some("GSLC")
+    );
     assert_eq!(task.runtime.selected_item_ids.len(), 2);
     assert_eq!(service.task_overview().unwrap().queue.len(), 1);
     let duplicate = service
@@ -2429,6 +2453,8 @@ fn background_download_error_marks_store_row_failed_with_message() {
             estimated_bytes: 158_000_000,
             frequencies: Vec::new(),
             datasets: Vec::new(),
+            band: None,
+            product_level: None,
         })
         .expect("pending task must be created");
     // A failed background download must mark the Store row Failed with the
@@ -2490,6 +2516,8 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
             estimated_bytes: 158_000_000,
             frequencies: Vec::new(),
             datasets: Vec::new(),
+            band: None,
+            product_level: None,
         })
         .expect("pending task must be created");
     // Simulate the user cancelling the row in Download Center.
@@ -2528,6 +2556,8 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
                 estimated_bytes: 158_000_000,
                 frequencies: Vec::new(),
                 datasets: Vec::new(),
+                band: None,
+                product_level: None,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2574,6 +2604,8 @@ fn startup_recovery_marks_stale_pending_external_rows_failed() {
                 estimated_bytes: 158_000_000,
                 frequencies: Vec::new(),
                 datasets: Vec::new(),
+                band: None,
+                product_level: None,
             })
             .expect("stale pending task must be created");
     }

@@ -57,6 +57,79 @@ pub struct PendingExternalDownloadTaskRequest {
     /// Selected science layers/polarizations.
     #[serde(default)]
     pub datasets: Vec<String>,
+    /// Explicit NISAR radar band (`"L"` / `"S"` / `"L-Band"` / `"S-Band"`).
+    #[serde(default)]
+    pub band: Option<String>,
+    /// Explicit NISAR product level (`"RSLC"`, `"GSLC"`, `"GCOV"`, `"GUNW"`, etc.).
+    #[serde(default)]
+    pub product_level: Option<String>,
+}
+
+fn build_pending_external_metadata(
+    clean_dataset: &str,
+    provider_label: &str,
+    request: &PendingExternalDownloadTaskRequest,
+) -> Map<String, Value> {
+    let mut metadata = Map::new();
+    metadata.insert(
+        "dataset".to_owned(),
+        Value::String(clean_dataset.to_owned()),
+    );
+    metadata.insert(
+        "logical_dataset".to_owned(),
+        Value::String(clean_dataset.to_owned()),
+    );
+    metadata.insert(
+        "product_family".to_owned(),
+        Value::String("OPEN_GEODATA".to_owned()),
+    );
+    metadata.insert(
+        "provider".to_owned(),
+        Value::String(provider_label.to_owned()),
+    );
+    metadata.insert("size_bytes".to_owned(), json!(request.estimated_bytes));
+    metadata.insert("subset_frequencies".to_owned(), json!(request.frequencies));
+    metadata.insert("subset_datasets".to_owned(), json!(request.datasets));
+    metadata.insert(
+        "subset_execution_mode".to_owned(),
+        Value::String("http_range".to_owned()),
+    );
+    metadata.insert("external_background_download".to_owned(), Value::Bool(true));
+    metadata.insert(
+        "nisar_subset_transfer_mode".to_owned(),
+        Value::String("remote_range".to_owned()),
+    );
+    metadata.insert(
+        "estimated_subset_bytes".to_owned(),
+        json!(request.estimated_bytes),
+    );
+    if let Some(band) = request
+        .band
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+    {
+        metadata.insert("band".to_owned(), Value::String(band.to_owned()));
+    }
+    if let Some(level) = request
+        .product_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+    {
+        metadata.insert(
+            "processing_level".to_owned(),
+            Value::String(level.to_ascii_uppercase()),
+        );
+        metadata.insert(
+            "product_level".to_owned(),
+            Value::String(level.to_ascii_uppercase()),
+        );
+    }
+    if let Some(bbox) = request.bbox {
+        metadata.insert("bbox".to_owned(), json!(bbox));
+    }
+    metadata
 }
 
 fn sanitize_scalar(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -324,33 +397,7 @@ impl ApplicationService {
             }
         };
         let polygon = build_bbox_polygon_geojson(request.bbox);
-        let mut metadata = Map::new();
-        metadata.insert("dataset".to_owned(), Value::String(clean_dataset.clone()));
-        metadata.insert(
-            "logical_dataset".to_owned(),
-            Value::String(clean_dataset.clone()),
-        );
-        metadata.insert(
-            "product_family".to_owned(),
-            Value::String("OPEN_GEODATA".to_owned()),
-        );
-        metadata.insert("provider".to_owned(), Value::String(provider_label));
-        metadata.insert("size_bytes".to_owned(), json!(request.estimated_bytes));
-        metadata.insert("subset_frequencies".to_owned(), json!(request.frequencies));
-        metadata.insert("subset_datasets".to_owned(), json!(request.datasets));
-        metadata.insert(
-            "subset_execution_mode".to_owned(),
-            Value::String("http_range".to_owned()),
-        );
-        metadata.insert("external_background_download".to_owned(), Value::Bool(true));
-        metadata.insert(
-            "nisar_subset_transfer_mode".to_owned(),
-            Value::String("remote_range".to_owned()),
-        );
-        metadata.insert(
-            "estimated_subset_bytes".to_owned(),
-            json!(request.estimated_bytes),
-        );
+        let metadata = build_pending_external_metadata(&clean_dataset, &provider_label, request);
         let payload = Map::new();
         let snapshot_item = SnapshotItem {
             item_id: item_id.clone(),
@@ -489,39 +536,8 @@ impl ApplicationService {
             }
             let item_id = canonical_external_item_id(&request.item_id, &clean_dataset);
             let polygon = build_bbox_polygon_geojson(request.bbox);
-            let mut metadata = Map::new();
-            metadata.insert("dataset".to_owned(), Value::String(clean_dataset.clone()));
-            metadata.insert(
-                "logical_dataset".to_owned(),
-                Value::String(clean_dataset.clone()),
-            );
-            metadata.insert(
-                "product_family".to_owned(),
-                Value::String("OPEN_GEODATA".to_owned()),
-            );
-            metadata.insert(
-                "provider".to_owned(),
-                Value::String(request.provider_label.clone()),
-            );
-            metadata.insert("size_bytes".to_owned(), json!(request.estimated_bytes));
-            metadata.insert(
-                "estimated_subset_bytes".to_owned(),
-                json!(request.estimated_bytes),
-            );
-            metadata.insert("subset_frequencies".to_owned(), json!(request.frequencies));
-            metadata.insert("subset_datasets".to_owned(), json!(request.datasets));
-            metadata.insert(
-                "subset_execution_mode".to_owned(),
-                Value::String("http_range".to_owned()),
-            );
-            metadata.insert("external_background_download".to_owned(), Value::Bool(true));
-            metadata.insert(
-                "nisar_subset_transfer_mode".to_owned(),
-                Value::String("remote_range".to_owned()),
-            );
-            if let Some(bbox) = request.bbox {
-                metadata.insert("bbox".to_owned(), json!(bbox));
-            }
+            let metadata =
+                build_pending_external_metadata(&clean_dataset, &request.provider_label, request);
             candidates.push(SnapshotItem {
                 item_id: item_id.clone(),
                 provider_id: provider_id.clone(),

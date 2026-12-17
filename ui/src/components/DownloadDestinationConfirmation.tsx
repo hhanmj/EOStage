@@ -221,7 +221,14 @@ export interface DownloadDestinationConfirmationProps {
   onCancel: () => void;
   onCancelPreparation?: () => Promise<void>;
   preparationRequestId?: string;
-  onConfirm: (draft: ConfirmedDownloadTaskDraft) => Promise<void>;
+  onConfirm: (
+    draft: ConfirmedDownloadTaskDraft,
+    companions?: {
+      includeDem: boolean;
+      demConvertToWgs84Ellipsoid: boolean;
+      demExportSarscape: boolean;
+    },
+  ) => Promise<void>;
   selectedScenes?: SceneRow[];
   aoiBbox?: Bbox | null;
   aoiGeometry?: Record<string, unknown> | null;
@@ -291,6 +298,7 @@ export function DownloadDestinationConfirmation({
     beginDownloadDestinationConfirmation,
   );
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
@@ -530,12 +538,24 @@ export function DownloadDestinationConfirmation({
     }
   }
 
+  const confirmDisabled =
+    busy ||
+    !state.outputRoot.trim() ||
+    landsatDeliveryUnavailable ||
+    sentinel2DeliveryUnavailable ||
+    hlsDeliveryUnavailable ||
+    (useUnifiedNisarSheet && unifiedDeliveryChoice === "aoi_subset" && nisarPolarizations.length === 0);
+
   async function handleConfirm() {
-    if (state.status !== "reviewing") return;
+    if (submittingRef.current || state.status !== "reviewing" || confirmDisabled) return;
+    submittingRef.current = true;
     setCancelError(null); setCancelPending(false);
     const submitting = downloadDestinationConfirmationReducer(state, { type: "confirm" });
     dispatch({ type: "confirm" });
-    if (submitting.status !== "submitting") return;
+    if (submitting.status !== "submitting") {
+      submittingRef.current = false;
+      return;
+    }
     try {
       if (useUnifiedNisarSheet && unifiedDeliveryChoice === "aoi_subset" && onConfirmNisarSubset) {
         await onConfirmNisarSubset({
@@ -556,7 +576,16 @@ export function DownloadDestinationConfirmation({
           });
         }
       } else {
-        await onConfirm(submitting.confirmedDraft);
+        await onConfirm(
+          submitting.confirmedDraft,
+          showSentinel1Companions
+            ? {
+                includeDem: sarIncludeDem,
+                demConvertToWgs84Ellipsoid: demConvertToWgs84,
+                demExportSarscape,
+              }
+            : undefined,
+        );
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
@@ -577,6 +606,7 @@ export function DownloadDestinationConfirmation({
         message: cause instanceof Error ? cause.message : String(cause),
       });
     } finally {
+      submittingRef.current = false;
       setCancelPending(false);
     }
   }
@@ -590,9 +620,29 @@ export function DownloadDestinationConfirmation({
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape" && !busy) {
+    if (event.key === "Escape") {
       event.preventDefault();
-      onCancel();
+      if (!busy) {
+        onCancel();
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      if (event.nativeEvent?.isComposing || event.keyCode === 229) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const interactiveControl =
+        tag === "button" ||
+        tag === "a" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(target?.closest?.('[role="button"]'));
+      if (!interactiveControl && !confirmDisabled && state.status === "reviewing") {
+        event.preventDefault();
+        void handleConfirm();
+      }
       return;
     }
     if (event.key !== "Tab") return;
@@ -1410,27 +1460,39 @@ export function DownloadDestinationConfirmation({
           <OpticalPreparationStatus requestId={preparationRequestId} total={state.draft.selectedProductCount} />
         )}
         {state.error && (
-          <div role="alert" className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-sp-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-            <span>{state.error}</span>
-            {onOpenAccountSettings
-              && state.draft.acquisition.frozenParameters?.resource_id === "auxiliary.xyz-tiles.v1"
-              && (
-                String(state.draft.acquisition.frozenParameters?.tile_source_label ?? "").startsWith("tianditu")
-                || ["tianditu_cia", "tianditu_cva"].includes(
-                  String(state.draft.acquisition.frozenParameters?.overlay_source ?? ""),
+          <div role="alert" className="mt-3 flex flex-wrap items-center justify-between gap-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-sp-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            <span className="min-w-0 flex-1">{state.error}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenAccountSettings
+                && state.draft.acquisition.frozenParameters?.resource_id === "auxiliary.xyz-tiles.v1"
+                && (
+                  String(state.draft.acquisition.frozenParameters?.tile_source_label ?? "").startsWith("tianditu")
+                  || ["tianditu_cia", "tianditu_cva"].includes(
+                    String(state.draft.acquisition.frozenParameters?.overlay_source ?? ""),
+                  )
                 )
-              )
-              && /天地图|Tianditu|天地図/.test(state.error) && (
-                <button
-                  type="button"
-                  data-testid="confirm-open-tianditu-account-btn"
-                  disabled={busy}
-                  onClick={() => (onOpenAccountSettings as (accountId?: string) => void)("tianditu")}
-                  className="ml-2 inline-flex items-center font-medium text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
-                >
-                  {t("errors.bridgeText.openTiandituAccount")}
-                </button>
-              )}
+                && /天地图|Tianditu|天地図/.test(state.error) && (
+                  <button
+                    type="button"
+                    data-testid="confirm-open-tianditu-account-btn"
+                    disabled={busy}
+                    onClick={() => (onOpenAccountSettings as (accountId?: string) => void)("tianditu")}
+                    className="inline-flex items-center font-medium text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                  >
+                    {t("errors.bridgeText.openTiandituAccount")}
+                  </button>
+                )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="confirm-retry-btn"
+                disabled={confirmDisabled}
+                onClick={() => void handleConfirm()}
+              >
+                {t("downloads.task.retry")}
+              </Button>
+            </div>
           </div>
         )}
         </div>
@@ -1446,14 +1508,7 @@ export function DownloadDestinationConfirmation({
           <Button
             type="button"
             aria-busy={state.status === "submitting"}
-            disabled={
-              busy
-              || !state.outputRoot.trim()
-              || landsatDeliveryUnavailable
-              || sentinel2DeliveryUnavailable
-              || hlsDeliveryUnavailable
-              || (useUnifiedNisarSheet && unifiedDeliveryChoice === "aoi_subset" && nisarPolarizations.length === 0)
-            }
+            disabled={confirmDisabled}
             onClick={() => void handleConfirm()}
             className="min-w-[120px] justify-center"
           >

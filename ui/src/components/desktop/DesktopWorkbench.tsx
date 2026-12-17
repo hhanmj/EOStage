@@ -427,7 +427,15 @@ import {
   type Json,
   type AdminBoundary,
 } from "@/lib/bridge";
-import { SENTINEL2_L1C_BANDS, SENTINEL2_REFLECTANCE_BANDS } from "@/lib/sentinel2BandSelection";
+import {
+  SENTINEL2_L1C_BANDS,
+  SENTINEL2_REFLECTANCE_BANDS,
+  normalizeHlsBandKeys,
+  normalizeSentinel2BandKeys,
+  normalizeSentinel2L1cBandKeys,
+  type HlsBandPreset,
+  type Sentinel2BandPreset,
+} from "@/lib/sentinel2BandSelection";
 import { ensureCdseCredentialSession, hasSavedProviderLogin } from "@/lib/providerCredentialSessions";
 import { observeOpticalPreparation } from "@/lib/opticalPreparation";
 
@@ -443,6 +451,7 @@ type OpticalConfirmationDelivery = {
   kind: "sentinel2_l2a" | "sentinel2_l1c" | "hls";
   deliveryForm: "safe_archive" | "analysis_bands";
   bandKeys: string[];
+  bandPreset?: Sentinel2BandPreset | HlsBandPreset;
 };
 
 const OPTICAL_BAND_SELECTABLE_RESOURCES = new Set([
@@ -1689,6 +1698,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const loadMoreInFlightRef = useRef(false);
   const sourceSwitchGenerationRef = useRef(0);
   const modeSwitchGenerationRef = useRef(0);
+  const opticalDraftRequestSeqRef = useRef(0);
   const scientificModeRef = useRef(scientificMode);
   scientificModeRef.current = scientificMode;
   const activeSearchOwnerRef = useRef(0);
@@ -7219,6 +7229,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       allMatchPreview,
       aoiBboxOverride,
       aoiGeometryOverride,
+      prefillOpticalDelivery,
     }: {
       resourceId: string;
       batchId: string;
@@ -7234,6 +7245,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       allMatchPreview?: Parameters<typeof createDownloadAcquisitionDraft>[0]["allMatchPreview"];
       aoiBboxOverride?: Bbox | null;
       aoiGeometryOverride?: Record<string, unknown> | null;
+      prefillOpticalDelivery?: OpticalConfirmationDelivery;
     }): Promise<DownloadAcquisitionDraft> => {
       const frozenAoiBbox =
         aoiBboxOverride !== undefined
@@ -7245,7 +7257,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           : workingGeometry;
       if (resourceId === "science.hls.l30.v2" || resourceId === "science.hls.s30.v2") {
         const isS30 = resourceId === "science.hls.s30.v2";
+        const hlsProduct: "L30" | "S30" = isS30 ? "S30" : "L30";
         const allBands = isS30 ? [...HLS_S30_SUPPORTED_BANDS] : [...HLS_L30_SUPPORTED_BANDS];
+        const matchedHlsPrefill = prefillOpticalDelivery?.kind === "hls" ? prefillOpticalDelivery : undefined;
+        const normalizedPrefillBands = matchedHlsPrefill
+          ? normalizeHlsBandKeys(hlsProduct, matchedHlsPrefill.bandKeys)
+          : [];
+        const selectedBandKeys = normalizedPrefillBands.length > 0 ? normalizedPrefillBands : allBands;
+        const sameAsAllBands =
+          selectedBandKeys.length === allBands.length &&
+          allBands.every((key) => selectedBandKeys.includes(key));
+        const prefillPreset = matchedHlsPrefill?.bandPreset;
+        const bandPreset: HlsBandPreset =
+          normalizedPrefillBands.length > 0 &&
+          typeof prefillPreset === "string" &&
+          ["true_color", "false_color", "swir", "all_bands", "custom"].includes(prefillPreset)
+            ? (prefillPreset as HlsBandPreset)
+            : normalizedPrefillBands.length > 0 && !sameAsAllBands
+              ? "custom"
+              : "all_bands";
         return createDownloadAcquisitionDraft({
           sourceBatchId: batchId,
           sourceBatchRevision: revision,
@@ -7261,9 +7291,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           acquisition: {
             kind: "hls",
             frozenParameters: {
-              hls_product: isS30 ? "S30" : "L30",
-              band_preset: "all_bands",
-              selected_band_keys: allBands,
+              hls_product: hlsProduct,
+              band_preset: bandPreset,
+              selected_band_keys: selectedBandKeys,
             },
           },
           destinationPrefill: outputRoot,
@@ -7301,9 +7331,34 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const safeArchiveAvailable = cdseAvailable && !hasExplicitEarthSearchScene;
       const defaultDeliveryForm =
         safeArchiveAvailable && !isMpcProvider && !isL1c ? "safe_archive" : "analysis_bands";
+      const expectedS2Kind = isL1c ? "sentinel2_l1c" : "sentinel2_l2a";
+      const matchedS2Prefill = prefillOpticalDelivery?.kind === expectedS2Kind ? prefillOpticalDelivery : undefined;
+      const resolvedDeliveryForm = matchedS2Prefill
+        ? (matchedS2Prefill.deliveryForm === "safe_archive" && safeArchiveAvailable && !isL1c
+            ? "safe_archive"
+            : "analysis_bands")
+        : defaultDeliveryForm;
       const allBands = isL1c
         ? SENTINEL2_L1C_BANDS.map((b) => b.key)
         : SENTINEL2_REFLECTANCE_BANDS.map((b) => b.key);
+      const normalizedPrefillBands = matchedS2Prefill
+        ? (isL1c
+            ? normalizeSentinel2L1cBandKeys(matchedS2Prefill.bandKeys)
+            : normalizeSentinel2BandKeys(matchedS2Prefill.bandKeys))
+        : [];
+      const selectedBandKeys = normalizedPrefillBands.length > 0 ? normalizedPrefillBands : allBands;
+      const sameAsAllBands =
+        selectedBandKeys.length === allBands.length &&
+        allBands.every((key) => selectedBandKeys.includes(key));
+      const prefillPreset = matchedS2Prefill?.bandPreset;
+      const bandPreset: Sentinel2BandPreset =
+        normalizedPrefillBands.length > 0 &&
+        typeof prefillPreset === "string" &&
+        ["true_color", "vegetation", "all_10m", "all_reflectance", "custom"].includes(prefillPreset)
+          ? (prefillPreset as Sentinel2BandPreset)
+          : normalizedPrefillBands.length > 0 && !sameAsAllBands
+            ? "custom"
+            : "all_reflectance";
       return createDownloadAcquisitionDraft({
         sourceBatchId: batchId,
         sourceBatchRevision: revision,
@@ -7320,15 +7375,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           kind: "sentinel2",
           frozenParameters: {
             product_level: isL1c ? "l1c" : "l2a",
-            delivery_form: defaultDeliveryForm,
+            delivery_form: resolvedDeliveryForm,
             safe_archive_available: safeArchiveAvailable,
             analysis_bands_available: true,
-            band_preset: "all_reflectance",
-            selected_band_keys: allBands,
+            band_preset: bandPreset,
+            selected_band_keys: selectedBandKeys,
           },
         },
         destinationPrefill: outputRoot,
-        layout: defaultDeliveryForm === "safe_archive" ? layout : "direct",
+        layout: resolvedDeliveryForm === "safe_archive" ? layout : "direct",
         taskPolicy: sarDownloadPolicy?.mode || "default",
         concurrency,
       });
@@ -7460,6 +7515,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery,
     reacquireRequested,
     preparationId,
+    managedByConfirmation,
   }: {
     batchId: string;
     revision: number;
@@ -7480,6 +7536,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     opticalDelivery?: OpticalConfirmationDelivery;
     reacquireRequested?: boolean;
     preparationId?: string;
+    managedByConfirmation?: boolean;
   }) => {
     const generation = sourceSwitchGenerationRef.current;
     const originAgentSessionId =
@@ -7544,10 +7601,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       && isMpcSentinel2Resource
       && !hasExplicitEarthSearchProvider;
     const prepId =
-      preparationId ?? (itemId && !useOpticalBandDelivery && !useMpcSafeArchive
+      managedByConfirmation
         ? null
-        : `prep-batch-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+        : (preparationId ?? (itemId && !useOpticalBandDelivery && !useMpcSafeArchive
+            ? null
+            : `prep-batch-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`));
     const prepCount = scope === "all_matching" ? (admissibleCount ?? 1) : (itemIds.length || 1);
+    if (isCurrentRequest()) {
+      setTaskOutcomeNotice(null);
+    }
     if (itemId) {
       setCreatingItemIds((prev) => withCreatePending(prev, itemId));
     } else {
@@ -7583,7 +7645,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           count: prepCount,
           outputRoot,
           status: "preparing",
-          onRetry: () => executeDownloadTask(retryRequest),
+          onRetry: async () => {
+            await executeDownloadTask(retryRequest);
+          },
         };
         return preparationId
           ? prev.map((item) => item.id === prepId ? preparation : item)
@@ -7789,19 +7853,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
       }
       if (!hasTaskReceipt(taskRef)) {
+        const msg = translate("mapWorkbench.results.taskReceiptUnknown");
         if (prepId) {
           setPendingDownloadPreparations((prev) =>
             prev.map((item) =>
               item.id === prepId
-                ? { ...item, status: "failed", error: translate("mapWorkbench.results.taskReceiptUnknown") }
+                ? { ...item, status: "failed", error: msg }
                 : item,
             ),
           );
         }
-        if (isCurrentRequest()) {
-          setTaskOutcomeNotice({ tone: "danger", text: translate("mapWorkbench.results.taskReceiptUnknown") });
+        if (isCurrentRequest() && !managedByConfirmation) {
+          setTaskOutcomeNotice({ tone: "danger", text: msg });
         }
-        return;
+        return { ok: false as const, errorMessage: msg };
       }
       await taskOverviewSource.refreshNow().catch((refreshErr) => {
         console.warn("Refresh task overview before clearing preparation error:", refreshErr);
@@ -7887,7 +7952,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             () => {
               setTaskOutcomeNotice({
                 tone: "neutral",
-                text: "已同步创建 30m 参考 DEM 下载任务",
+                text: translate("mapWorkbench.desktop.companionDemCreated"),
               });
             },
             {
@@ -7904,7 +7969,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           if (demRes.ok && notice) {
             notice = {
               ...notice,
-              text: `${notice.text} · 已同步创建 30m 参考 DEM 下载任务`,
+              text: translate("mapWorkbench.desktop.withCompanionDemSuffix", { base: notice.text }),
             };
           }
         }
@@ -7956,9 +8021,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return next;
         });
       }
+      return { ok: true as const };
     } catch (err) {
       const typedErr = err as TypedError;
       if (typedErr?.needs_account) {
+        const accountMsg =
+          (typeof typedErr.message_zh === "string" && typedErr.message_zh.trim()) ||
+          formatBridgeErrorValue(err) ||
+          translate("mapWorkbench.desktop.actionFailed");
         if (prepId) {
           setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
         }
@@ -7981,6 +8051,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : typedErr
           );
         }
+        return { ok: false as const, needsAccount: true as const, errorMessage: accountMsg };
       } else {
         const resolvedObj =
           err && typeof err === "object" ? (err as Record<string, unknown>) : null;
@@ -8001,6 +8072,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const outcome = resolvedMsg
           ? { tone: "danger" as const, text: resolvedMsg }
           : createTaskOutcomeNotice(err);
+        const errorText =
+          outcome?.text ||
+          (err instanceof Error && err.message.trim() ? err.message.trim() : null) ||
+          formatBridgeErrorValue(err) ||
+          translate("mapWorkbench.desktop.actionFailed");
         const fallbackAccountAction = explicitAccountId
           ? { actionAccountId: explicitAccountId, actionLabel: explicitActionLabel }
           : resolveAccountActionFromError(
@@ -8019,7 +8095,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 ? {
                     ...item,
                     status: "failed",
-                    error: outcome?.text || translate("mapWorkbench.desktop.actionFailed"),
+                    error: errorText,
                     ...(actionAccountId ? { actionAccountId } : {}),
                     ...(actionLabel ? { actionLabel } : {}),
                   }
@@ -8028,7 +8104,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           );
         }
         if (isCurrentRequest()) {
-          setTaskOutcomeNotice(outcome);
+          if (!managedByConfirmation) {
+            setTaskOutcomeNotice(outcome ?? { tone: "danger", text: errorText });
+          }
           const missingInErr = detectMissingComponentsFromError(err, { sourceDatumOrDataset: currentResourceId });
           if (missingInErr.length > 0) {
             setRuntimeComponentPrompt({
@@ -8038,6 +8116,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             });
           }
         }
+        return { ok: false as const, errorMessage: errorText };
       }
     } finally {
       if (stopOpticalObserver) {
@@ -9274,22 +9353,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const batchSettings = confirmedDownloadSettings?.batchId === currentView.batch_id
         ? confirmedDownloadSettings
         : null;
+      const prefillOutputRoot = batchSettings?.outputRoot ?? outputRoot;
       const concurrency = batchSettings?.concurrency ?? sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks;
       const layout = batchSettings?.layout ?? (sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct");
-      if (!batchSettings && isBandSelectableOpticalResource(targetResourceId)) {
+      if (isBandSelectableOpticalResource(targetResourceId)) {
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
         const reqAgentSessionId = activeAgentSessionIdRef.current;
+        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
           revision: currentView.revision ?? 0,
           selectionScope: "exact_item",
           selectedProductIds: [itemId],
-          outputRoot: outputRoot,
+          outputRoot: prefillOutputRoot,
           concurrency,
           layout,
           targetScenes: rowScene ? [rowScene] : [],
+          prefillOpticalDelivery: batchSettings?.opticalDelivery,
           ...(isAgentIsolatedCall
             ? {
                 aoiBboxOverride: agentWs?.workingAoi ?? null,
@@ -9306,7 +9388,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           isAgentIsolatedCall &&
           (effectivePageRouteRef.current !== "agent" ||
             activeAgentSessionIdRef.current !== reqAgentSessionId);
-        if (staleNonAgent || staleAgent) {
+        if (
+          !isMountedRef.current ||
+          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+          staleNonAgent ||
+          staleAgent
+        ) {
           return;
         }
         setDownloadConfirmationDraft(opticalDraft);
@@ -9327,79 +9414,58 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const isBurst = productTypeStr === "SLC-BURST" || productTypeStr === "BURST";
       const sentinel1Slc = (targetResourceId === "science.sentinel-1.standard.v1" || targetResourceId.includes("sentinel-1")) && productTypeStr === "SLC";
 
-      if (!batchSettings) {
-        const rowDraftAoiBbox = isAgentIsolatedCall
-          ? (agentWs?.workingAoi ?? null)
-          : workingAoi;
-        const rowDraftAoiGeometry = isAgentIsolatedCall
-          ? (agentWs?.workingGeometry ?? null)
-          : workingGeometry;
-        setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
-          sourceBatchId: currentView.batch_id,
-          sourceBatchRevision: currentView.revision ?? 0,
-          selectionScope: "exact_item",
-          selectedProductIds: [itemId],
-          frozenResourceId: targetResourceId,
-          frozenAoiBbox: rowDraftAoiBbox ? { ...rowDraftAoiBbox } : null,
-          frozenAoiGeometry: rowDraftAoiGeometry ? structuredClone(rowDraftAoiGeometry) : null,
-          frozenSelectedScenes: rowScene ? [rowScene] : [],
-          acquisition: {
-            kind: sentinel1Slc ? "sentinel1" : isBurst ? "burst" : "generic_sar",
-            frozenParameters: {
-              ...(orbitApplicable
+      const rowDraftAoiBbox = isAgentIsolatedCall
+        ? (agentWs?.workingAoi ?? null)
+        : workingAoi;
+      const rowDraftAoiGeometry = isAgentIsolatedCall
+        ? (agentWs?.workingGeometry ?? null)
+        : workingGeometry;
+      setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
+        sourceBatchId: currentView.batch_id,
+        sourceBatchRevision: currentView.revision ?? 0,
+        selectionScope: "exact_item",
+        selectedProductIds: [itemId],
+        frozenResourceId: targetResourceId,
+        frozenAoiBbox: rowDraftAoiBbox ? { ...rowDraftAoiBbox } : null,
+        frozenAoiGeometry: rowDraftAoiGeometry ? structuredClone(rowDraftAoiGeometry) : null,
+        frozenSelectedScenes: rowScene ? [rowScene] : [],
+        acquisition: {
+          kind: sentinel1Slc ? "sentinel1" : isBurst ? "burst" : "generic_sar",
+          frozenParameters: {
+            ...(orbitApplicable
+              ? {
+                  allow_companion_orbit: true,
+                  download_orbit: batchSettings?.includePreciseOrbit ?? orbitPreference,
+                  allow_companion_gacos: true,
+                  request_gacos: batchSettings?.includeGacos ?? gacosPreference,
+                  source_key: getOrbitPreferenceSourceKey(targetResourceId, productTypeStr),
+                }
+              : sarCompanionApplicable
                 ? {
-                    allow_companion_orbit: true,
-                    download_orbit: orbitPreference,
-                    allow_companion_gacos: true,
-                    request_gacos: gacosPreference,
-                    source_key: getOrbitPreferenceSourceKey(targetResourceId, productTypeStr),
-                  }
-                : sarCompanionApplicable
-                  ? {
-                      request_gacos: gacosPreference,
-                    }
-                  : {}),
-              ...(sarCompanionApplicable
-                ? {
-                    request_dem: demPreference,
-                    dem_convert_to_wgs84_ellipsoid:
-                      companionStateRef.current.demConvertToWgs84Ellipsoid ?? true,
-                    dem_export_sarscape:
-                      companionStateRef.current.demExportSarscape ?? true,
+                    request_gacos: batchSettings?.includeGacos ?? gacosPreference,
                   }
                 : {}),
-            },
+            ...(sarCompanionApplicable
+              ? {
+                  request_dem: batchSettings?.includeDem ?? demPreference,
+                  dem_convert_to_wgs84_ellipsoid:
+                    batchSettings?.demConvertToWgs84Ellipsoid ??
+                    companionStateRef.current.demConvertToWgs84Ellipsoid ??
+                    true,
+                  dem_export_sarscape:
+                    batchSettings?.demExportSarscape ??
+                    companionStateRef.current.demExportSarscape ??
+                    true,
+                }
+              : {}),
           },
-          destinationPrefill: outputRoot,
-          layout,
-          taskPolicy: sarDownloadPolicy?.mode || "default",
-          concurrency,
-        }));
-        return;
-      }
-      setDownloadDrawerOpen(true);
-      await executeDownloadTask({
-        batchId: currentView.batch_id,
-        revision: currentView.revision ?? 0,
-        itemIds: [itemId],
-        outputRoot: batchSettings.outputRoot,
-        concurrency,
+        },
+        destinationPrefill: prefillOutputRoot,
         layout,
-        includePreciseOrbit: batchSettings.includePreciseOrbit ?? (orbitApplicable ? orbitPreference : undefined),
-        includeDem: batchSettings.includeDem ?? (sarCompanionApplicable ? demPreference : undefined),
-        demConvertToWgs84Ellipsoid:
-          batchSettings.demConvertToWgs84Ellipsoid ??
-          companionStateRef.current.demConvertToWgs84Ellipsoid ??
-          true,
-        demExportSarscape:
-          batchSettings.demExportSarscape ??
-          companionStateRef.current.demExportSarscape ??
-          true,
-        includeGacos: batchSettings.includeGacos ?? (sarCompanionApplicable ? gacosPreference : undefined),
-        scope: "row",
-        overrideResourceId: targetResourceId,
-        ...(batchSettings.opticalDelivery ? { opticalDelivery: batchSettings.opticalDelivery } : {}),
-      });
+        taskPolicy: sarDownloadPolicy?.mode || "default",
+        concurrency,
+      }));
+      return;
     } else if (action === "pause" || action === "resume" || action === "retry") {
       const row = (isAgentIsolatedCall ? agentWs?.rowStates : rowStates)?.get(itemId);
       if (row?.task_id) {
@@ -9435,7 +9501,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setTaskOutcomeNotice({ tone: "danger", text: resolveTaskActionErrorText(err, translate("mapWorkbench.desktop.openOutputFailed")) });
       }
     }
-  }, [sourceViews, activeResourceId, productType, rowStates, storageRootPath, sarDownloadPolicy, c1Tasks, taskActionRunner, taskOverviewSource, handleOpenTaskOutput, handleTriggerSearch, downloadGeeResultRow, scenes, aoiLabel, confirmedDownloadSettings, executeDownloadTask, batchFor, loadingBatch, refreshLoadedRowStates, translate]);
+  }, [sourceViews, activeResourceId, productType, rowStates, storageRootPath, sarDownloadPolicy, c1Tasks, taskActionRunner, taskOverviewSource, handleOpenTaskOutput, handleTriggerSearch, downloadGeeResultRow, scenes, aoiLabel, confirmedDownloadSettings, batchFor, loadingBatch, refreshLoadedRowStates, translate]);
 
   // 批量下载勾选场景
   const handleDownloadChecked = useCallback(async () => {
@@ -9473,6 +9539,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (groups.length === 0) return;
       if (groups.length === 1) {
         const grp = groups[0];
+        const batchSettings = confirmedDownloadSettings?.batchId === grp.batchId
+          ? confirmedDownloadSettings
+          : null;
+        const prefillOutputRoot = batchSettings?.outputRoot ?? outputRoot;
+        const prefillConcurrency =
+          batchSettings?.concurrency ??
+          sarDownloadPolicy?.max_concurrent_items ??
+          getTransferEnginePrefs().max_concurrent_tasks;
+        const prefillLayout =
+          batchSettings?.layout ??
+          (sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct");
         const allLandsat = grp.scenes.length > 0 && grp.scenes.every(isMpcLandsatScene);
         if (allLandsat) {
           setLandsatDownloadRequest({
@@ -9490,28 +9567,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               query: {},
             },
             itemIds: grp.ids,
-            outputRoot,
-            concurrency: sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
+            outputRoot: prefillOutputRoot,
+            concurrency: prefillConcurrency,
             taskPolicy: sarDownloadPolicy?.mode || "default",
             isAgentSessionBatch: true,
           });
           return;
         }
         if (isBandSelectableOpticalResource(grp.resourceId)) {
+          const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
           const opticalDraft = await buildOpticalDownloadDraft({
             resourceId: grp.resourceId,
             batchId: grp.batchId,
             revision: grp.revision,
             selectionScope: "checked",
             selectedProductIds: grp.ids,
-            outputRoot,
-            concurrency: sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
-            layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
+            outputRoot: prefillOutputRoot,
+            concurrency: prefillConcurrency,
+            layout: prefillLayout,
             targetScenes: grp.scenes,
+            prefillOpticalDelivery: batchSettings?.opticalDelivery,
             aoiBboxOverride: agentWs?.workingAoi ?? null,
             aoiGeometryOverride: agentWs?.workingGeometry ?? null,
           });
           if (
+            !isMountedRef.current ||
+            opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
             effectivePageRouteRef.current !== "agent" ||
             activeAgentSessionIdRef.current !== agentSid
           ) {
@@ -9551,33 +9632,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 ...(orbitApplicable
                   ? {
                       allow_companion_orbit: true,
-                      download_orbit: orbitPreference,
+                      download_orbit: batchSettings?.includePreciseOrbit ?? orbitPreference,
                       allow_companion_gacos: true,
-                      request_gacos: gacosPreference,
+                      request_gacos: batchSettings?.includeGacos ?? gacosPreference,
                       source_key: getOrbitPreferenceSourceKey(grp.resourceId, productTypeStr),
                     }
                   : sarCompanionApplicable
                     ? {
-                        request_gacos: gacosPreference,
+                        request_gacos: batchSettings?.includeGacos ?? gacosPreference,
                       }
                     : {}),
                 ...(sarCompanionApplicable
                   ? {
-                      request_dem: demPreference,
+                      request_dem: batchSettings?.includeDem ?? demPreference,
                       dem_convert_to_wgs84_ellipsoid:
-                        companionStateRef.current.demConvertToWgs84Ellipsoid ?? true,
+                        batchSettings?.demConvertToWgs84Ellipsoid ??
+                        companionStateRef.current.demConvertToWgs84Ellipsoid ??
+                        true,
                       dem_export_sarscape:
-                        companionStateRef.current.demExportSarscape ?? true,
+                        batchSettings?.demExportSarscape ??
+                        companionStateRef.current.demExportSarscape ??
+                        true,
                     }
                   : {}),
               },
             },
-            destinationPrefill: outputRoot,
-            layout: sarDownloadPolicy?.organize_by_product
-              ? "sar_dataset_processing"
-              : "direct",
+            destinationPrefill: prefillOutputRoot,
+            layout: prefillLayout,
             taskPolicy: sarDownloadPolicy?.mode || "default",
-            concurrency: sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
+            concurrency: prefillConcurrency,
           })
         );
         return;
@@ -9946,6 +10029,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const targetResourceId = activeResourceId;
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
+        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
@@ -9954,10 +10038,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           selectedProductIds: opticalIds,
           outputRoot: batchSettings?.outputRoot ?? outputRoot,
           concurrency: batchSettings?.concurrency ?? sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
-          layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
+          layout: batchSettings?.layout ?? (sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct"),
           targetScenes: matchedScenes,
+          prefillOpticalDelivery: batchSettings?.opticalDelivery,
         });
         if (
+          !isMountedRef.current ||
+          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
           sourceSwitchGenerationRef.current !== reqSourceGen ||
           modeSwitchGenerationRef.current !== reqModeGen ||
           activeResourceIdRef.current !== targetResourceId
@@ -10023,11 +10110,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           : null;
         const productTypeStr = productType?.trim().toUpperCase() || "SLC";
         const orbitApplicable = isSentinel1OrbitApplicable(activeResourceId, productTypeStr);
+        const sarCompanionApplicable = isSentinel1Resource(activeResourceId);
         const orbitPreference = orbitApplicable
           ? (companionStateRef.current.preciseOrbit ?? getPreciseOrbitPreference(activeResourceId, productTypeStr))
           : false;
-        const gacosPreference = orbitApplicable
+        const gacosPreference = sarCompanionApplicable
           ? Boolean(companionStateRef.current.gacos)
+          : false;
+        const demPreference = sarCompanionApplicable
+          ? Boolean(companionStateRef.current.dem)
           : false;
         const isBurst = productTypeStr === "SLC-BURST" || productTypeStr === "BURST";
         const sentinel1Slc = (activeResourceId === "science.sentinel-1.standard.v1" || activeResourceId.includes("sentinel-1")) && productTypeStr === "SLC";
@@ -10053,6 +10144,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     allow_companion_gacos: true,
                     request_gacos: batchSettings?.includeGacos ?? gacosPreference,
                     source_key: getOrbitPreferenceSourceKey(activeResourceId, productTypeStr),
+                  }
+                : sarCompanionApplicable
+                  ? {
+                      request_gacos: batchSettings?.includeGacos ?? gacosPreference,
+                    }
+                  : {}),
+              ...(sarCompanionApplicable
+                ? {
+                    request_dem: batchSettings?.includeDem ?? demPreference,
+                    dem_convert_to_wgs84_ellipsoid:
+                      batchSettings?.demConvertToWgs84Ellipsoid ??
+                      companionStateRef.current.demConvertToWgs84Ellipsoid ??
+                      true,
+                    dem_export_sarscape:
+                      batchSettings?.demExportSarscape ??
+                      companionStateRef.current.demExportSarscape ??
+                      true,
                   }
                 : {}),
             },
@@ -10127,6 +10235,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const targetResourceId = activeResourceId;
       const reqSourceGen = sourceSwitchGenerationRef.current;
       const reqModeGen = modeSwitchGenerationRef.current;
+      const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
       const opticalDraft = await buildOpticalDownloadDraft({
         resourceId: targetResourceId,
         batchId: currentView.batch_id,
@@ -10137,8 +10246,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         concurrency: batchSettings?.concurrency ?? sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
         layout: batchSettings?.layout ?? (sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct"),
         targetScenes: checkedScenes,
+        prefillOpticalDelivery: batchSettings?.opticalDelivery,
       });
       if (
+        !isMountedRef.current ||
+        opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
         sourceSwitchGenerationRef.current !== reqSourceGen ||
         modeSwitchGenerationRef.current !== reqModeGen ||
         activeResourceIdRef.current !== targetResourceId
@@ -13552,7 +13664,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           duplicatePolicy={downloadDuplicatePolicy}
           onDuplicatePolicyChange={setDownloadDuplicatePolicy}
           onOutputRootChange={setDownloadTargetOutputDir}
-          onCancel={() => setDownloadConfirmationDraft(null)}
+          onCancel={() => {
+            opticalDraftRequestSeqRef.current += 1;
+            setDownloadConfirmationDraft(null);
+          }}
           onOpenAccountSettings={(accountId) => {
             if (
               downloadConfirmationDraft?.acquisition.frozenParameters?.download_orbit === true ||
@@ -13591,8 +13706,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               demConvertToWgs84Ellipsoid: resolvedWgs84,
               demExportSarscape: resolvedSarscape,
             }));
+            const confirmingBatchId = downloadConfirmationDraft?.sourceBatchId;
             setConfirmedDownloadSettings((prev) =>
-              prev
+              prev && confirmingBatchId && prev.batchId === confirmingBatchId
                 ? {
                     ...prev,
                     includeDem,
@@ -13624,7 +13740,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 () => {
                   setTaskOutcomeNotice({
                     tone: "neutral",
-                    text: "已同步创建 30m 参考 DEM 下载任务",
+                    text: translate("mapWorkbench.desktop.companionDemCreated"),
                   });
                 },
                 {
@@ -13635,7 +13751,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               void taskOverviewSource.refreshNow().catch(() => {});
             }
           }}
-          onConfirm={async (confirmed) => {
+          onConfirm={async (confirmed, confirmedCompanions) => {
             if (
               confirmed.acquisition.frozenParameters?.dedicated_geodata === true ||
               confirmed.acquisition.frozenParameters?.asf_full_scene === true
@@ -13974,7 +14090,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setDownloadConfirmationDraft(null);
               setTaskOutcomeNotice({
                 tone: "neutral",
-                text: "所选影像已全部存在于目标目录，已按「跳过已有文件」策略略过。",
+                text: translate("mapWorkbench.desktop.allSkippedExisting"),
               });
               return;
             }
@@ -14029,6 +14145,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setCompanionState((prev) => ({ ...prev, gacos: includeGacos }));
             }
             const opticalParams = confirmed.acquisition.frozenParameters;
+            const s2Preset = opticalParams.band_preset;
+            const hlsPreset = opticalParams.band_preset;
             const opticalDelivery: OpticalConfirmationDelivery | undefined =
               confirmed.acquisition.kind === "sentinel2"
                 ? {
@@ -14042,6 +14160,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                           (value): value is string => typeof value === "string",
                         )
                       : [],
+                    ...(typeof s2Preset === "string" &&
+                    ["true_color", "vegetation", "all_10m", "all_reflectance", "custom"].includes(s2Preset)
+                      ? { bandPreset: s2Preset as Sentinel2BandPreset }
+                      : {}),
                   }
                 : confirmed.acquisition.kind === "hls"
                   ? {
@@ -14052,6 +14174,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                             (value): value is string => typeof value === "string",
                           )
                         : [],
+                      ...(typeof hlsPreset === "string" &&
+                      ["true_color", "false_color", "swir", "all_bands", "custom"].includes(hlsPreset)
+                        ? { bandPreset: hlsPreset as HlsBandPreset }
+                        : {}),
                     }
                   : undefined;
             if (agentConfirmBatchMatch && activeAgentSessionIdRef.current && confirmed.outputRoot.trim()) {
@@ -14060,12 +14186,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 confirmed.outputRoot.trim(),
               );
             }
-            const confirmedIncludeDem = companionStateRef.current.dem;
+            const confirmedIncludeDem = confirmedCompanions?.includeDem ?? companionStateRef.current.dem;
             const confirmedDemWgs84 =
-              companionStateRef.current.demConvertToWgs84Ellipsoid ?? true;
+              confirmedCompanions?.demConvertToWgs84Ellipsoid ??
+              companionStateRef.current.demConvertToWgs84Ellipsoid ??
+              true;
             const confirmedDemSarscape =
-              companionStateRef.current.demExportSarscape ?? true;
-            setConfirmedDownloadSettings({
+              confirmedCompanions?.demExportSarscape ??
+              companionStateRef.current.demExportSarscape ??
+              true;
+            const nextConfirmedSettings = {
               batchId: confirmed.sourceBatchId,
               outputRoot: confirmed.outputRoot,
               concurrency: confirmed.concurrency,
@@ -14080,10 +14210,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   }
                 : {}),
               ...(opticalDelivery ? { opticalDelivery } : {}),
-            });
-            setDownloadConfirmationDraft(null);
-            setDownloadDrawerOpen(true);
-            await executeDownloadTask({
+            };
+            const execResult = await executeDownloadTask({
               batchId: confirmed.sourceBatchId,
               revision: confirmed.sourceBatchRevision,
               itemIds,
@@ -14103,7 +14231,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               overrideResourceId: agentConfirmBatchMatch?.resourceId,
               opticalDelivery,
               reacquireRequested: downloadDuplicatePolicy === "overwrite",
+              managedByConfirmation: true,
             });
+            if (!execResult.ok) {
+              throw new Error(execResult.errorMessage);
+            }
+            opticalDraftRequestSeqRef.current += 1;
+            setConfirmedDownloadSettings(nextConfirmedSettings);
+            setDownloadConfirmationDraft(null);
+            setDownloadDrawerOpen(true);
           }}
         />
       )}

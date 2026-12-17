@@ -496,6 +496,9 @@ export const mapWorkbench = {
     hlsTrueColorTilesPreview: "HLS 真彩高清瓦片预览",
     quicklookLoadFailed: "该影像快视图加载失败，暂无法叠加预览",
     quicklookOverlayPreview: "快视图叠加预览",
+    companionDemCreated: "已同步创建 30m 参考 DEM 下载任务",
+    withCompanionDemSuffix: "{base} · 已同步创建 30m 参考 DEM 下载任务",
+    allSkippedExisting: "所选影像已全部存在于目标目录，已按「跳过已有文件」策略略过。",
   },
   landsat: {
     desktopOnly: "Landsat 下载仅在桌面应用中可用。",

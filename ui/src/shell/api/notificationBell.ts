@@ -10,6 +10,25 @@ import type { ApplicationTask } from "./types.ts";
 import type { ShellRoute, SimpleStorage } from "./shellRoutes.ts";
 import { humanTaskLabel } from "./taskCardNaming.ts";
 import { pauseReasonLine } from "./taskCardLogic.ts";
+import { normalizeTaskDisplayName } from "../../components/desktop/downloadFilterLogic.ts";
+
+function resolveNotificationTaskTitle(task: ApplicationTask): string {
+  const normalized = normalizeTaskDisplayName(task).trim();
+  if (normalized && !normalized.startsWith("task-") && !normalized.startsWith("task_")) {
+    return normalized;
+  }
+  const raw = (task.name || "").trim();
+  if (raw && !raw.startsWith("task-") && !raw.startsWith("task_")) {
+    return raw;
+  }
+  const helper = humanTaskLabel({
+    provider_id: task.provider,
+    dataset_id: task.dataset,
+    task_id: task.task_id,
+    selected_count: task.items_count,
+  });
+  return helper.title || t("shared.notificationBell.defaultTaskTitle");
+}
 
 export type BellEventKind =
   | "completed"
@@ -83,17 +102,8 @@ export function deriveTaskEvents(
       // Determine event kind
       const kind: BellEventKind = currentStatus === "completed" ? "completed" : "failed";
 
-      // Format human-friendly title using task name or naming helper
-      let title = (task.name || "").trim();
-      if (!title || title.startsWith("task-") || title.startsWith("task_")) {
-        const helper = humanTaskLabel({
-          provider_id: task.provider,
-          dataset_id: task.dataset,
-          task_id: task.task_id,
-          selected_count: task.items_count,
-        });
-        title = helper.title || t("shared.notificationBell.defaultTaskTitle");
-      }
+      // Format human-friendly title using normalized task name or naming helper
+      const title = resolveNotificationTaskTitle(task);
 
       const occurred_at = task.updated_at
         ? new Date(task.updated_at).getTime()
@@ -116,16 +126,7 @@ export function deriveTaskEvents(
         continue;
       }
 
-      let title = (task.name || "").trim();
-      if (!title || title.startsWith("task-") || title.startsWith("task_")) {
-        const helper = humanTaskLabel({
-          provider_id: task.provider,
-          dataset_id: task.dataset,
-          task_id: task.task_id,
-          selected_count: task.items_count,
-        });
-        title = helper.title || t("shared.notificationBell.defaultTaskTitle");
-      }
+      const title = resolveNotificationTaskTitle(task);
 
       const occurred_at = task.updated_at
         ? new Date(task.updated_at).getTime()

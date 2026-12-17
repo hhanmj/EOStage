@@ -28874,7 +28874,7 @@ pub fn submit_nisar_subset_download_background(
             dataset: "nisar_hdf5_subset".to_owned(),
             provider_label: "NISAR_SUBSET".to_owned(),
             item_id: request.granule_id.clone(),
-            display_name: format!("{} {level} AOI 子集", request.granule_id),
+            display_name: request.granule_id.clone(),
             acquisition_datetime: None,
             bbox: Some(bbox_wgs84),
             output_root: request.output_dir.clone(),
@@ -28884,6 +28884,8 @@ pub fn submit_nisar_subset_download_background(
                 .clone()
                 .unwrap_or_else(|| request.frequency.iter().cloned().collect()),
             datasets: request.datasets.clone().unwrap_or_default(),
+            band: Some(request.band.clone()),
+            product_level: Some(request.product_level.clone()),
         };
         match service.record_pending_external_download_task(&pending_request) {
             Ok(recorded) => (recorded.task_id, recorded.already_recorded),
@@ -28947,16 +28949,15 @@ pub fn submit_nisar_subset_download_background(
                                 dataset: "nisar_hdf5_subset".to_owned(),
                                 provider_label: "NISAR_SUBSET".to_owned(),
                                 item_id: request.granule_id.clone(),
-                                display_name: format!(
-                                    "{} {} AOI 子集",
-                                    request.granule_id, request.product_level
-                                ),
+                                display_name: request.granule_id.clone(),
                                 acquisition_datetime: None,
                                 bbox: Some(request.bbox_wgs84),
                                 output_root: request.output_dir.clone(),
                                 estimated_bytes: estimated_bytes.max(1),
                                 frequencies: Vec::new(),
                                 datasets: Vec::new(),
+                                band: Some(request.band.clone()),
+                                product_level: Some(request.product_level.clone()),
                             },
                             &pending_task_id_for_job,
                             &saved,
@@ -29084,7 +29085,7 @@ pub fn submit_nisar_subset_download_batch_background(
                 dataset: "nisar_hdf5_subset".to_owned(),
                 provider_label: "NISAR_SUBSET".to_owned(),
                 item_id: request.granule_id.clone(),
-                display_name: format!("{} {} AOI 子集", request.granule_id, request.product_level),
+                display_name: request.granule_id.clone(),
                 acquisition_datetime: None,
                 bbox: Some(request.bbox_wgs84),
                 output_root: request.output_dir.clone(),
@@ -29094,6 +29095,8 @@ pub fn submit_nisar_subset_download_batch_background(
                     .clone()
                     .unwrap_or_else(|| request.frequency.iter().cloned().collect()),
                 datasets: request.datasets.clone().unwrap_or_default(),
+                band: Some(request.band.clone()),
+                product_level: Some(request.product_level.clone()),
             },
         )
         .collect::<Vec<_>>();
