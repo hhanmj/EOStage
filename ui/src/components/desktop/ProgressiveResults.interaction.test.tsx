@@ -351,10 +351,13 @@ test("select-all over every match hides below 250 scenes and waits when >= 250 w
     options: { output_root: OUTPUT, concurrency: 3, layout: "sar_dataset_processing", include_precise_orbit: true },
   });
 
-  // Later arrived rows of the same batch go straight to the queue.
+  // Later arrived rows of the same batch still confirm with prefilled directory before enqueueing.
   fireEvent.click(within(row(view, 3)).getByRole("button", { name: "下载", exact: true }));
+  const secondDialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal(script.taskCalls.length, 1);
+  assert.equal((within(secondDialog).getByLabelText("目的目录") as HTMLInputElement).value, OUTPUT);
+  fireEvent.click(within(secondDialog).getByRole("button", { name: "创建下载任务" }));
   await waitFor(() => assert.equal(script.taskCalls.length, 2));
-  assert.equal(view.queryByRole("dialog", { name: "确认下载任务" }), null);
   assert.deepEqual(script.taskCalls[1].itemIds, ["s1-item-003"]);
 });
 

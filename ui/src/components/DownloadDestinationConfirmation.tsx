@@ -221,7 +221,14 @@ export interface DownloadDestinationConfirmationProps {
   onCancel: () => void;
   onCancelPreparation?: () => Promise<void>;
   preparationRequestId?: string;
-  onConfirm: (draft: ConfirmedDownloadTaskDraft) => Promise<void>;
+  onConfirm: (
+    draft: ConfirmedDownloadTaskDraft,
+    companions?: {
+      includeDem: boolean;
+      demConvertToWgs84Ellipsoid: boolean;
+      demExportSarscape: boolean;
+    },
+  ) => Promise<void>;
   selectedScenes?: SceneRow[];
   aoiBbox?: Bbox | null;
   aoiGeometry?: Record<string, unknown> | null;
@@ -556,7 +563,16 @@ export function DownloadDestinationConfirmation({
           });
         }
       } else {
-        await onConfirm(submitting.confirmedDraft);
+        await onConfirm(
+          submitting.confirmedDraft,
+          showSentinel1Companions
+            ? {
+                includeDem: sarIncludeDem,
+                demConvertToWgs84Ellipsoid: demConvertToWgs84,
+                demExportSarscape,
+              }
+            : undefined,
+        );
         if (onConfirmSarCompanions && showSentinel1Companions) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;

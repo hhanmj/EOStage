@@ -14,6 +14,11 @@ import {
   registerTestDesktopShellBridge,
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
+import { opticalTaskReceiptFixture } from "../../test-utils/optical-task-fixture";
+import type {
+  DesktopSentinel2BandTaskRequest,
+  DesktopStandaloneDemTaskRequest,
+} from "@/lib/desktopShellBridge";
 import type { CreateTaskOptions, SourceDescriptor, SourceView } from "@/shell/api/types";
 import type { SceneRow } from "@/lib/bridge";
 
@@ -121,8 +126,14 @@ function storeItem(resourceId: string, index: number) {
   };
 }
 
-function installBridge(resourceId: string, family: "sar" | "optical") {
+function installBridge(
+  resourceId: string,
+  family: "sar" | "optical",
+  opts?: { withDemCore?: boolean },
+) {
   const taskCalls: TaskCall[] = [];
+  const bandTaskCalls: DesktopSentinel2BandTaskRequest[] = [];
+  const demCalls: DesktopStandaloneDemTaskRequest[] = [];
   const batchReads: string[] = [];
   let batchNumber = 1;
   let views = [view(resourceId, "batch-1")];
@@ -136,6 +147,60 @@ function installBridge(resourceId: string, family: "sar" | "optical") {
     ...base,
     application: {
       ...base.application,
+      ...(opts?.withDemCore
+        ? {
+            getRuntimeComponents: async () => ({
+              ok: true,
+              install_root: "D:\\EOStage",
+              manifest_found: true,
+              app_version: "0.1.1-beta.1",
+              host_platform: "windows-x86_64",
+              components: [
+                {
+                  id: "native-gis-runtime",
+                  name: "Native GIS",
+                  kind: "runtime" as const,
+                  version: "1.0.0",
+                  install_root: "runtime/gis",
+                  status: "ready" as const,
+                  file_count: 1,
+                  total_bytes: 1024,
+                  verified: true,
+                  detail: "ready",
+                  capabilities: [],
+                },
+                {
+                  id: "vertical-grid-egm2008",
+                  name: "EGM2008",
+                  kind: "grid" as const,
+                  version: "1.0.0",
+                  install_root: "runtime/grids",
+                  status: "ready" as const,
+                  file_count: 1,
+                  total_bytes: 1024,
+                  verified: true,
+                  detail: "ready",
+                  capabilities: [],
+                },
+              ],
+            }),
+            coreRestore: async () => {
+              const snap = opticalTaskReceiptFixture(
+                { task_id: "init", output_root: DEFAULT_OUTPUT, created_at: "2026-11-01T09:00:00Z" },
+                "dem-",
+                0,
+              );
+              return {
+                ...snap,
+                core: {
+                  ...snap.core,
+                  workbench: null,
+                  tasks: [],
+                },
+              };
+            },
+          }
+        : {}),
       getWorkingAoi: async () => ({
         source_kind: "drawn",
         geometry: { type: "Polygon", coordinates: [] },
@@ -149,6 +214,14 @@ function installBridge(resourceId: string, family: "sar" | "optical") {
         organize_by_product: true,
         default_output_root: DEFAULT_OUTPUT,
       }),
+      createSentinel2BandTask: async (request) => {
+        bandTaskCalls.push(request);
+        return opticalTaskReceiptFixture(request, "sentinel2-bands-");
+      },
+      createStandaloneDemTask: async (request) => {
+        demCalls.push(request);
+        return opticalTaskReceiptFixture(request, "dem-");
+      },
       unified: {
         ...base.application.unified,
         listSources: async () => sources,
@@ -217,7 +290,7 @@ function installBridge(resourceId: string, family: "sar" | "optical") {
       pickDirectory: async () => ({ ok: true, path: CHOSEN_OUTPUT }),
     },
   });
-  return { taskCalls, batchReads };
+  return { taskCalls, bandTaskCalls, demCalls, batchReads };
 }
 
 async function renderWorkbench(resourceId = SAR_RESOURCE_ID) {
@@ -247,7 +320,7 @@ test.afterEach(() => {
   window.location.hash = "";
 });
 
-test("first SAR row download confirms directory and task options, later rows go straight, and a new search requires confirmation again", async () => {
+test("SAR row downloads always confirm, prefill the previous confirmation in the same batch, honor edits, and reset on new search", async () => {
   const { taskCalls, batchReads } = installBridge(SAR_RESOURCE_ID, "sar");
   const rendered = await renderWorkbench();
 
@@ -263,7 +336,7 @@ test("first SAR row download confirms directory and task options, later rows go 
   await waitFor(() => assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT));
   fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
   await waitFor(() => assert.equal(taskCalls.length, 1));
-  await waitFor(() => assert.equal(rendered.queryByRole("dialog", { name: "确认下载任务" }), null));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
   assert.deepEqual(taskCalls[0], {
     batchId: "batch-1",
     revision: 7,
@@ -271,17 +344,32 @@ test("first SAR row download confirms directory and task options, later rows go 
     options: { output_root: CHOSEN_OUTPUT, concurrency: 3, layout: "sar_dataset_processing", include_precise_orbit: true },
   });
 
+  // Second row in the same batch MUST still open confirmation with prefilled directory & switches.
   fireEvent.click(rowDownload(rendered, 2));
+  const secondDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal(taskCalls.length, 1);
+  assert.equal((within(secondDialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT);
+  const secondOrbitCheckbox = within(secondDialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
+  assert.equal(secondOrbitCheckbox.checked, true);
+
+  // User overrides orbit switch in the second dialog -> submitted options use the new value.
+  fireEvent.click(secondOrbitCheckbox);
+  assert.equal(secondOrbitCheckbox.checked, false);
+  fireEvent.click(within(secondDialog).getByRole("button", { name: "创建下载任务" }));
   await waitFor(() => assert.equal(taskCalls.length, 2));
-  assert.equal(rendered.queryByRole("dialog", { name: "确认下载任务" }), null);
-  assert.equal(taskCalls[1].options.output_root, CHOSEN_OUTPUT);
-  assert.equal(taskCalls[1].options.include_precise_orbit, true);
-  assert.deepEqual(taskCalls[1].itemIds, ["s1-item-2"]);
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+  assert.deepEqual(taskCalls[1], {
+    batchId: "batch-1",
+    revision: 7,
+    itemIds: ["s1-item-2"],
+    options: { output_root: CHOSEN_OUTPUT, concurrency: 3, layout: "sar_dataset_processing", include_precise_orbit: false },
+  });
 
   fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
   await waitFor(() => assert.ok(batchReads.includes("batch-2")));
   fireEvent.click(rowDownload(rendered, 1));
-  assert.ok(await rendered.findByRole("dialog", { name: "确认下载任务" }));
+  const nextSearchDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal((within(nextSearchDialog).getByLabelText("目的目录") as HTMLInputElement).value, DEFAULT_OUTPUT);
   assert.equal(taskCalls.length, 2);
 });
 
@@ -333,12 +421,20 @@ test("checked downloads always confirm, create one task for all checked ids, and
     true,
   ));
 
-  // The checked confirmation also supplies this batch's carried-over row settings.
+  // The checked confirmation prefills the subsequent single-row confirmation dialog without skipping it.
   fireEvent.click(rowDownload(rendered, 1));
+  const rowDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal(taskCalls.length, 1);
+  assert.equal((within(rowDialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT);
+  assert.equal(
+    (within(rowDialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement).checked,
+    true,
+  );
+  fireEvent.click(within(rowDialog).getByRole("button", { name: "创建下载任务" }));
   await waitFor(() => assert.equal(taskCalls.length, 2));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
   assert.equal(taskCalls[1].options.output_root, CHOSEN_OUTPUT);
   assert.equal(taskCalls[1].options.include_precise_orbit, true);
-  assert.equal(rendered.queryByRole("dialog", { name: "确认下载任务" }), null);
 
   fireEvent.click(within(rendered.container.querySelector('[data-scene-id="s1-item-2"]') as HTMLElement)
     .getByRole("button", { name: "勾选", exact: true }));
@@ -354,31 +450,52 @@ test("checked downloads always confirm, create one task for all checked ids, and
   assert.equal(taskCalls.length, 2);
 });
 
-test("an optical row uses the same first-download confirmation (exposing delivery/band options) and then goes straight", async () => {
-  const { taskCalls } = installBridge(OPTICAL_RESOURCE_ID, "optical");
+test("optical row downloads always confirm, prefill previous directory/delivery/bands, and use modified choices on the second row", async () => {
+  const { taskCalls, bandTaskCalls } = installBridge(OPTICAL_RESOURCE_ID, "optical");
   const rendered = await renderWorkbench(OPTICAL_RESOURCE_ID);
 
   fireEvent.click(rowDownload(rendered, 1, "optical"));
   const dialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
   assert.equal(taskCalls.length, 0);
-  // Item 6: Sentinel-2 L2A confirmation exposes product label & explicit SAFE / analysis-band choice.
+  assert.equal(bandTaskCalls.length, 0);
+  // Sentinel-2 L2A confirmation exposes product label & explicit SAFE / analysis-band choice.
   assert.ok(within(dialog).getByText("Sentinel-2 L2A", { exact: true }));
   assert.ok(within(dialog).getByRole("radio", { name: /完整 SAFE 产品/ }));
   assert.ok(within(dialog).getByRole("radio", { name: /分析波段/ }));
-  assert.equal(within(dialog).queryByText("generic_sar", { exact: true }), null);
-  assert.equal(within(dialog).queryByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }), null);
+  assert.ok(within(dialog).queryByText("generic_sar", { exact: true }) === null);
+  assert.ok(within(dialog).queryByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) === null);
   assert.ok(within(dialog).queryByText("已默认附带精密轨道") === null);
-  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
-  await waitFor(() => assert.equal(taskCalls.length, 1));
-  assert.deepEqual(taskCalls[0].itemIds, ["s2-item-1"]);
 
+  fireEvent.click(within(dialog).getByRole("button", { name: "选择目录" }));
+  await waitFor(() => assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT));
+  fireEvent.click(within(dialog).getByRole("radio", { name: /分析波段/ }));
+  fireEvent.click(within(dialog).getByRole("radio", { name: /^真彩色/ }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+  await waitFor(() => assert.equal(bandTaskCalls.length, 1));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+  assert.equal(bandTaskCalls[0].item_id, "s2-item-1");
+  assert.equal(bandTaskCalls[0].output_root, CHOSEN_OUTPUT);
+  assert.deepEqual(bandTaskCalls[0].asset_keys, ["B02", "B03", "B04"]);
+
+  // Second optical row MUST still open confirmation with directory, delivery form, and band preset prefilled.
   fireEvent.click(rowDownload(rendered, 2, "optical"));
-  await waitFor(() => assert.equal(taskCalls.length, 2));
-  assert.equal(rendered.queryByRole("dialog", { name: "确认下载任务" }), null);
-  assert.deepEqual(taskCalls[1].itemIds, ["s2-item-2"]);
+  const secondDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal(bandTaskCalls.length, 1);
+  assert.equal((within(secondDialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT);
+  assert.equal((within(secondDialog).getByRole("radio", { name: /分析波段/ }) as HTMLInputElement).checked, true);
+  assert.equal((within(secondDialog).getByRole("radio", { name: /^真彩色/ }) as HTMLInputElement).checked, true);
+
+  // Switch band preset in the second dialog -> submitted asset_keys match the second confirmation.
+  fireEvent.click(within(secondDialog).getByRole("radio", { name: /^植被/ }));
+  fireEvent.click(within(secondDialog).getByRole("button", { name: "创建下载任务" }));
+  await waitFor(() => assert.equal(bandTaskCalls.length, 2));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+  assert.equal(bandTaskCalls[1].item_id, "s2-item-2");
+  assert.equal(bandTaskCalls[1].output_root, CHOSEN_OUTPUT);
+  assert.deepEqual(bandTaskCalls[1].asset_keys, ["B04", "B08"]);
 });
 
-test("unchecking precise orbit in dialog cancels companion orbit and persists preference", async () => {
+test("unchecking precise orbit in dialog cancels companion orbit, prefills next row dialog, and persists preference", async () => {
   const { taskCalls, batchReads } = installBridge(SAR_RESOURCE_ID, "sar");
   const rendered = await renderWorkbench();
 
@@ -395,11 +512,18 @@ test("unchecking precise orbit in dialog cancels companion orbit and persists pr
 
   fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
   await waitFor(() => assert.equal(taskCalls.length, 1));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
   assert.equal(taskCalls[0].options.include_precise_orbit, false);
 
-  // Subsequent download in same batch also gets false
+  // Subsequent download in same batch still opens confirmation with orbit prefilled false.
   fireEvent.click(rowDownload(rendered, 2));
+  const secondDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal(taskCalls.length, 1);
+  const secondCheckbox = within(secondDialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
+  assert.equal(secondCheckbox.checked, false);
+  fireEvent.click(within(secondDialog).getByRole("button", { name: "创建下载任务" }));
   await waitFor(() => assert.equal(taskCalls.length, 2));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
   assert.equal(taskCalls[1].options.include_precise_orbit, false);
 
   // In a new search, the remembered preference is false (uncheck persisted)
@@ -410,4 +534,80 @@ test("unchecking precise orbit in dialog cancels companion orbit and persists pr
   const newCheckbox = within(newDialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
   assert.equal(newCheckbox.checked, false);
   assert.ok(within(newDialog).queryByText("已默认附带精密轨道") === null);
+});
+
+test("SAR companion toggles (GACOS, DEM, WGS84 ellipsoid, SARscape) prefill the second row dialog and honor edits", async () => {
+  const { taskCalls, demCalls } = installBridge(SAR_RESOURCE_ID, "sar", { withDemCore: true });
+  const rendered = await renderWorkbench();
+
+  fireEvent.click(rowDownload(rendered, 1));
+  const dialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "选择目录" }));
+  await waitFor(() => assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT));
+
+  const orbitCheckbox = within(dialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
+  const gacosCheckbox = within(dialog).getByTestId("confirm-checkbox-gacos") as HTMLInputElement;
+  const demCheckbox = within(dialog).getByTestId("confirm-checkbox-dem") as HTMLInputElement;
+
+  fireEvent.click(orbitCheckbox);
+  fireEvent.click(gacosCheckbox);
+  fireEvent.click(demCheckbox);
+
+  const wgs84Checkbox = await within(dialog).findByTestId("confirm-checkbox-dem-wgs84") as HTMLInputElement;
+  const sarscapeCheckbox = within(dialog).getByTestId("confirm-checkbox-dem-sarscape") as HTMLInputElement;
+  assert.equal(wgs84Checkbox.checked, true);
+  assert.equal(sarscapeCheckbox.checked, true);
+  fireEvent.click(wgs84Checkbox);
+  assert.equal(wgs84Checkbox.checked, false);
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+  await waitFor(() => assert.equal(taskCalls.length, 1));
+  await waitFor(() => assert.equal(demCalls.length, 1));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+
+  assert.equal(taskCalls[0].options.output_root, CHOSEN_OUTPUT);
+  assert.equal(taskCalls[0].options.include_precise_orbit, false);
+  assert.equal(demCalls[0].convert_to_wgs84_ellipsoid, false);
+  assert.equal(demCalls[0].export_sarscape, true);
+
+  // Second row opens dialog with all companion options prefilled from row 1.
+  fireEvent.click(rowDownload(rendered, 2));
+  const secondDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal((within(secondDialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT);
+  const secondOrbit = within(secondDialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
+  const secondGacos = within(secondDialog).getByTestId("confirm-checkbox-gacos") as HTMLInputElement;
+  const secondDem = within(secondDialog).getByTestId("confirm-checkbox-dem") as HTMLInputElement;
+  const secondWgs84 = within(secondDialog).getByTestId("confirm-checkbox-dem-wgs84") as HTMLInputElement;
+  const secondSarscape = within(secondDialog).getByTestId("confirm-checkbox-dem-sarscape") as HTMLInputElement;
+
+  assert.equal(secondOrbit.checked, false);
+  assert.equal(secondGacos.checked, true);
+  assert.equal(secondDem.checked, true);
+  assert.equal(secondWgs84.checked, false);
+  assert.equal(secondSarscape.checked, true);
+
+  // Override orbit, GACOS, and DEM sub-toggles in the second dialog -> submitted values reflect row 2 edits.
+  fireEvent.click(secondOrbit);
+  fireEvent.click(secondGacos);
+  fireEvent.click(secondWgs84);
+  fireEvent.click(secondSarscape);
+  fireEvent.click(within(secondDialog).getByRole("button", { name: "创建下载任务" }));
+
+  await waitFor(() => assert.equal(taskCalls.length, 2));
+  await waitFor(() => assert.equal(demCalls.length, 2));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+  assert.equal(taskCalls[1].itemIds[0], "s1-item-2");
+  assert.equal(taskCalls[1].options.output_root, CHOSEN_OUTPUT);
+  assert.equal(taskCalls[1].options.include_precise_orbit, true);
+  assert.equal(demCalls[1].convert_to_wgs84_ellipsoid, true);
+  assert.equal(demCalls[1].export_sarscape, false);
+
+  // Third click in the same batch confirms that row 2's edits (GACOS false, WGS84 true, SARscape false) prefill next.
+  fireEvent.click(rowDownload(rendered, 1));
+  const thirdDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  assert.equal((within(thirdDialog).getByTestId("confirm-checkbox-gacos") as HTMLInputElement).checked, false);
+  assert.equal((within(thirdDialog).getByTestId("confirm-checkbox-dem-wgs84") as HTMLInputElement).checked, true);
+  assert.equal((within(thirdDialog).getByTestId("confirm-checkbox-dem-sarscape") as HTMLInputElement).checked, false);
+  fireEvent.click(within(thirdDialog).getByRole("button", { name: "取消", exact: true }));
+  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
 });
