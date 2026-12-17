@@ -17,13 +17,13 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
     version: "0.1.1",
     date: "2026-12-17",
-    title: "EOStage v0.1.1 正式版：NISAR 全类型在线裁剪、受控联网检索与体验打磨",
+    title: "EOStage v0.1.1 正式版",
     highlights: [
-      "NISAR L/S 波段 16/16 官方产品类型（RSLC/GSLC/GCOV/GUNW/GOFF/RIFG/RUNW/ROFF）在线空间裁剪全面就绪，按研究区范围与产品类型通过 HTTP Range 显著减少传输体积，保留 _SUBSET.h5 规范命名与标准 HDF5/元数据布局（在各工具支持的 NISAR 产品与波段边界内验证兼容 isce3、GMTSAR、GDAL、MintPy L 波段 GUNW 与 GAMMA）。",
-      "新增 ISRO Bhoonidhi 元数据 Range 合并请求与有界限流退避，接入整景 NISAR Store 异步队列与建单失败重试。",
-      "智能体新增受控 web_search/web_fetch：免密钥兜底与系统凭据库 BYOK、直连及用户提供 URL 的预解析 DNS IP 钉扎 SSRF 防护、SourceLedger 可点击引用、粘性网页污染确认门控及三语设置页。",
-      "3D 地球与工作台优化：消除 3D 方位角回北跳变并解耦平滑 3D 缩放速度，修复 ASF 250 景截断、同幅空间归组与 macOS WKWebView 引导页黑屏。",
-      "稳定性加固：修复 100% 落盘卡顿、RevisionConflict 状态丢失与流中 TLS 重置未重试问题，完善 macOS exFAT 兼容性与 Earthdata 认证错误本地化提示。",
+      "全面支持 NISAR L/S 波段全部 16 类官方产品在线空间裁剪，按研究区按需拉取显著减少下载体积，并兼容常用 InSAR 与遥感处理工具。",
+      "智能体新增受控网页搜索与网页读取能力，支持自有密钥配置、来源引用展示与网页内容安全确认。",
+      "优化 3D 地球交互与检索体验：取消 3D 方位角自动回北、平滑缩放手感，修复批量检索截断与引导页黑屏。",
+      "统一任务中心的 NISAR 分类与波段徽章展示，完善下载目标确认失败重试、输入法防误触与伴随 DEM 提示。",
+      "提升限流重试、断流恢复与 macOS exFAT 外置盘兼容性，修复下载 100% 落盘卡顿等问题。",
     ],
   },
   {

@@ -157,7 +157,7 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, eleva
 - [x] **60+ Earth observation datasets:** Sentinel-1, NISAR, Landsat, Sentinel-2, multi-source DEMs, precise orbits, earthquakes, and GNSS
 - [x] **60-year historical imagery:** Esri Wayback timeline and USGS KeyHole (CORONA / KH-7 / KH-9) declassified archives
 - [x] **AOI clipping & offline export:** NISAR remote HTTP Range subsets across all 16/16 L-band & S-band product types (`RSLC`, `GSLC`, `GCOV`, `GUNW`, `GOFF`, `RIFG`, `RUNW`, `ROFF`) preserving canonical `_SUBSET.h5` naming and standard HDF5/metadata layouts (verified with `isce3`, `GMTSAR`, `GDAL`, `MintPy` L-band `GUNW`, and `GAMMA` within each tool's NISAR support boundaries), optical/tile polygon clipping, GeoTIFF and streaming offline PMTiles (up to 2M tiles)
-- [x] **Resumable download engine:** concurrent tasks, pause/resume, integrity verification, and companion orbit/DEM coordination
+- [x] **Resumable download engine:** concurrent tasks, pause/resume, integrity verification, unified NISAR taxonomy, and companion orbit/DEM coordination
 - [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via optional staged native GDAL/PROJ runtime
 - [x] **GeoAgent & extensions:** plain-language search, controlled web search/fetch with SSRF protection (pre-DNS IP pinning on direct and user-supplied URLs) and `SourceLedger` citations, and local spatial analysis on the map, plus skills, MCP connectors, and `.zip` plugins
 - [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows & macOS)

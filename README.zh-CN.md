@@ -157,7 +157,7 @@ SAR、光学、高程、60 年历史影像与 Google Earth Engine 目录全部�
 - [x] **60+ 地球观测数据源**：覆盖 Sentinel-1、NISAR、Landsat、Sentinel-2、多源 DEM、精密轨道、地震目录与 GNSS
 - [x] **60 年历史影像回溯**：内置 Esri Wayback 时间轴与 USGS 锁眼（KeyHole CORONA / KH-7 / KH-9）解密档案
 - [x] **按需裁剪与离线导出**：支持 NISAR L/S 波段全 16/16 官方产品类型（`RSLC`、`GSLC`、`GCOV`、`GUNW`、`GOFF`、`RIFG`、`RUNW`、`ROFF`）远端空间子集，保留 `_SUBSET.h5` 规范命名与标准 HDF5/元数据布局（在各工具支持的 NISAR 产品与波段边界内验证兼容 `isce3`、`GMTSAR`、`GDAL`、`MintPy` L 波段 `GUNW` 与 `GAMMA`），以及光学/瓦片多边形裁剪、GeoTIFF 与流式离线 PMTiles（单文件最高 200 万瓦片）
-- [x] **可恢复下载引擎**：多任务并发、暂停续传、完整性校验落盘与伴随轨道/DEM 协同
+- [x] **可恢复下载引擎**：多任务并发、暂停续传、完整性校验落盘、统一 NISAR 分类与伴随轨道/DEM 协同
 - [x] **高程基准转换**：搭配按需原生 GDAL/PROJ 组件，支持 EGM96 / EGM2008 转 WGS84 椭球高
 - [x] **GeoAgent 与扩展中心**：自然语言检索、受控网页搜索抓取（直连与用户提供 URL 实施预解析 DNS IP 钉扎 SSRF 防护，支持 `SourceLedger` 引用溯源）及本地空间分析上地图，支持技能包、MCP 连接器与 `.zip` 插件
 - [x] **隐私与多语言**：默认零遥测、凭据纯本地存储，支持简体中文、英文与日文（Windows & macOS）
