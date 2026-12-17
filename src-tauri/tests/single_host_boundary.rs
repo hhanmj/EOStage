@@ -525,6 +525,9 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "agent_channels_get",
         "agent_disabled_items_get",
         "agent_disabled_items_set",
+        "agent_web_search_settings_get",
+        "agent_web_search_settings_save",
+        "agent_web_search_test",
         "agent_channels_save",
         "agent_channels_test",
         "agent_channels_models",
@@ -937,6 +940,8 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "agent_channels_get",
         "agent_disabled_items_get",
         "agent_disabled_items_set",
+        "agent_web_search_settings_get",
+        "agent_web_search_test",
         "agent_channels_save",
         "agent_channels_test",
         "agent_channels_models",
@@ -967,6 +972,7 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         assert!(body.contains("map_err(agent_error)"), "{command}");
     }
     for command in [
+        "agent_web_search_settings_save",
         "agent_sync_public_model_registry",
         "agent_oauth_device_start",
         "agent_oauth_device_poll",
