@@ -3060,13 +3060,7 @@ fn card_snapshot(
             let rest = tool.strip_prefix("mcp__").unwrap_or(tool);
             let (connector, op) = rest.split_once("__").unwrap_or(("mcp", rest));
             let source = format!("mcp:{connector}");
-            let summary = input
-                .as_object()
-                .and_then(|obj| {
-                    let keys: Vec<&str> = obj.keys().take(4).map(String::as_str).collect();
-                    (!keys.is_empty()).then(|| format!("{op} ({})", keys.join(", ")))
-                })
-                .unwrap_or_else(|| op.to_owned());
+            let summary = format_mcp_card_product_summary(op, input);
             let snapshot = json!({
                 "kind": "extension_mcp",
                 "tool_id": tool,
@@ -3088,6 +3082,72 @@ fn card_snapshot(
         }
         _ => Err(HostError::Invalid),
     }
+}
+
+fn format_mcp_card_product_summary(op: &str, input: &Value) -> String {
+    let Some(obj) = input.as_object() else {
+        return op.to_owned();
+    };
+    if obj.is_empty() {
+        return op.to_owned();
+    }
+    let clip = |s: &str, max_chars: usize| -> String {
+        if s.chars().count() <= max_chars {
+            return s.to_owned();
+        }
+        let end = s
+            .char_indices()
+            .nth(max_chars.saturating_sub(1))
+            .map(|(idx, _)| idx)
+            .unwrap_or(s.len());
+        format!("{}…", s[..end].trim_end())
+    };
+    let mut parts = Vec::new();
+    for (k, v) in obj.iter().take(4) {
+        let lower_k = k.to_ascii_lowercase();
+        let is_sensitive_key = [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "cookie",
+            "authorization",
+            "api_key",
+            "apikey",
+            "credential",
+            "signature",
+            "auth",
+        ]
+        .iter()
+        .any(|needle| lower_k.contains(needle));
+        if is_sensitive_key {
+            let safe_key = if lower_k.contains("authorization")
+                || lower_k.contains("signature")
+                || lower_k.contains("x-amz-")
+                || lower_k.contains("x-goog-")
+            {
+                format!("{k}: [redacted]")
+            } else {
+                format!("{k}=[redacted]")
+            };
+            parts.push(safe_key);
+            continue;
+        }
+        let rendered_val = match v {
+            Value::String(s) => {
+                let sanitized = crate::web::sanitize_web_prose_for_trace(s);
+                let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("\"{}\"", clip(&normalized, 36))
+            }
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".to_owned(),
+            Value::Array(arr) => format!("[{} items]", arr.len()),
+            Value::Object(map) => format!("{{{} keys}}", map.len()),
+        };
+        parts.push(format!("{k}={rendered_val}"));
+    }
+    format!("{op} ({})", parts.join(", "))
 }
 
 /// The registry resource a card's frozen batch or task came from, by the
@@ -6475,6 +6535,11 @@ fn process_web_tool_output(
                             &content,
                         );
                         obj.insert("content".to_owned(), Value::String(wrapped));
+                    } else {
+                        obj.insert(
+                            "content".to_owned(),
+                            Value::String(crate::web::redact_sensitive_web_text(&content)),
+                        );
                     }
                 }
                 obj.insert(

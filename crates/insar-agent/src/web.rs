@@ -834,20 +834,32 @@ pub fn sanitize_web_prose_for_trace(text: &str) -> String {
         .replace("/Users/", "/~Users/")
         .replace("/var/", "/~var/")
         .replace(":\\", ": / ");
-    let auth_scrubbed = redact_auth_examples_for_trace(&sanitized);
+    let auth_scrubbed = redact_sensitive_web_text(&sanitized);
     neutralize_leading_unix_paths(&auth_scrubbed)
 }
 
-/// Redacts auth headers and token/secret query-style examples in public web docs so
-/// retrieved technical documentation never trips `run::safe_value()` persistence checks
-/// and gets discarded into `{"ok": true, "note": "result_redacted"}`.
-fn redact_auth_examples_for_trace(input: &str) -> String {
+/// Redacts credentials, auth headers, and secret query/key-value patterns (consuming both
+/// header/key names and their full values) before envelope wrapping, `SourceLedger` storage,
+/// and persisted event serialization so real secrets never survive and public docs pass
+/// `run::safe_value()`.
+pub fn redact_sensitive_web_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let lower = input.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut i = 0usize;
 
-    let consume_token_end = |start: usize| -> usize {
+    let is_word_boundary = |idx: usize| {
+        idx == 0 || (!bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_')
+    };
+
+    let skip_hws = |mut idx: usize| -> usize {
+        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+            idx += 1;
+        }
+        idx
+    };
+
+    let consume_unquoted_token = |start: usize| -> usize {
         let mut j = start;
         while j < bytes.len() {
             let b = bytes[j];
@@ -864,55 +876,224 @@ fn redact_auth_examples_for_trace(input: &str) -> String {
         j
     };
 
-    while i < bytes.len() {
-        let rest = &lower[i..];
-        if rest.starts_with("authorization:") {
-            out.push_str("auth-header:");
-            i += "authorization:".len();
-            continue;
+    let consume_value = |start: usize, allow_line_header: bool| -> usize {
+        let pos = skip_hws(start);
+        if pos >= bytes.len() {
+            return pos;
         }
-        if rest.starts_with("bearer ") || rest.starts_with("bearer\t") {
-            out.push_str("bearer [redacted]");
-            i += "bearer".len();
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() && bytes[i] != b'\n' {
-                i += 1;
+        if matches!(bytes[pos], b'"' | b'\'' | b'`') {
+            let quote = bytes[pos];
+            let mut j = pos + 1;
+            while j < bytes.len() && bytes[j] != quote && !matches!(bytes[j], b'\r' | b'\n') {
+                j += 1;
             }
-            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b'`') {
-                i += 1;
+            if j < bytes.len() && bytes[j] == quote {
+                return j + 1;
             }
-            i = consume_token_end(i);
-            continue;
+            return j;
         }
-        let mut matched_kv = false;
-        for (needle, replacement) in [
-            ("password=", "password=[redacted]"),
-            ("token=", "token=[redacted]"),
-            ("cookie=", "cookie=[redacted]"),
-            ("signature=", "signature [redacted]"),
-        ] {
-            if rest.starts_with(needle) {
-                out.push_str(replacement);
-                i += needle.len();
-                if i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b'`') {
-                    i += 1;
-                }
-                i = consume_token_end(i);
-                matched_kv = true;
+        if allow_line_header {
+            let mut j = pos;
+            while j < bytes.len()
+                && !matches!(
+                    bytes[j],
+                    b'\r' | b'\n' | b'\'' | b'`' | b'"' | b'}' | b']' | b'>' | b')'
+                )
+            {
+                j += 1;
+            }
+            return j;
+        }
+        consume_unquoted_token(pos)
+    };
+
+    let consume_multipart_header = |start: usize| -> usize {
+        let mut j = skip_hws(start);
+        let mut in_dq = false;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if matches!(b, b'\r' | b'\n') {
                 break;
             }
+            if b == b'"' {
+                in_dq = !in_dq;
+                j += 1;
+                continue;
+            }
+            if !in_dq && matches!(b, b'\'' | b'`' | b'}' | b']' | b'>') {
+                break;
+            }
+            j += 1;
         }
-        if matched_kv {
+        j
+    };
+
+    while i < bytes.len() {
+        let rest = &lower[i..];
+
+        // 1. Authorization header (word boundary; supports optional closing quote before ':',
+        //    Bearer/Basic/Token/APIKey, Digest/AWS4-HMAC-SHA256, and bare header values).
+        if rest.starts_with("authorization") && is_word_boundary(i) {
+            let mut j = i + "authorization".len();
+            let quoted_key = j < bytes.len()
+                && matches!(bytes[j], b'"' | b'\'')
+                && i > 0
+                && bytes[i - 1] == bytes[j];
+            if quoted_key {
+                j += 1;
+            }
+            let after_ws = skip_hws(j);
+            if after_ws < bytes.len() && bytes[after_ws] == b':' {
+                let mut val_start = skip_hws(after_ws + 1);
+                let quote_wrapped =
+                    val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'' | b'`');
+                if quoted_key {
+                    out.push_str("auth-header\"");
+                } else {
+                    out.push_str("auth-header");
+                }
+                if quote_wrapped {
+                    let quote = bytes[val_start] as char;
+                    val_start = consume_value(val_start, false);
+                    out.push_str(": ");
+                    out.push(quote);
+                    out.push_str("[redacted]");
+                    out.push(quote);
+                    i = val_start;
+                } else {
+                    let scheme_end = consume_unquoted_token(val_start);
+                    let scheme = &lower[val_start..scheme_end];
+                    let end = if scheme.starts_with("aws4") || scheme == "digest" {
+                        consume_multipart_header(scheme_end)
+                    } else if matches!(
+                        scheme,
+                        "bearer"
+                            | "basic"
+                            | "token"
+                            | "bot"
+                            | "apikey"
+                            | "api_key"
+                            | "jwt"
+                            | "oauth"
+                            | "negotiate"
+                            | "ntlm"
+                    ) {
+                        let after_scheme = skip_hws(scheme_end);
+                        if after_scheme > scheme_end && after_scheme < bytes.len() {
+                            consume_value(after_scheme, false)
+                        } else {
+                            scheme_end
+                        }
+                    } else {
+                        consume_value(val_start, false)
+                    };
+                    out.push_str(": [redacted]");
+                    i = end;
+                }
+                continue;
+            }
+        }
+
+        // 2. Standalone Bearer <token> (whitelisted as `bearer [redacted]` by run::safe_value)
+        if rest.starts_with("bearer") {
+            let after_bearer = i + "bearer".len();
+            if after_bearer < bytes.len() && matches!(bytes[after_bearer], b' ' | b'\t') {
+                out.push_str("bearer [redacted]");
+                i = consume_value(after_bearer, false);
+                continue;
+            }
+        }
+
+        // 3. x-amz-* and x-goog-* headers/params (always neutralize trigger prefix AND consume value if `:` or `=`)
+        if rest.starts_with("x-amz-") || rest.starts_with("x-goog-") {
+            let is_amz = rest.starts_with("x-amz-");
+            let prefix_len = if is_amz {
+                "x-amz-".len()
+            } else {
+                "x-goog-".len()
+            };
+            let mut ident_end = i + prefix_len;
+            while ident_end < bytes.len()
+                && (bytes[ident_end].is_ascii_alphanumeric()
+                    || matches!(bytes[ident_end], b'-' | b'_'))
+            {
+                ident_end += 1;
+            }
+            let suffix = &input[i + prefix_len..ident_end];
+            if is_amz {
+                out.push_str("x-amz [redacted]-");
+            } else {
+                out.push_str("x-goog [redacted]-");
+            }
+            out.push_str(suffix);
+            let after_ws = skip_hws(ident_end);
+            if after_ws < bytes.len() && matches!(bytes[after_ws], b'=' | b':') {
+                let sep = bytes[after_ws];
+                let end = consume_value(after_ws + 1, sep == b':');
+                if sep == b'=' && !suffix.to_ascii_lowercase().contains("signature") {
+                    out.push_str("=[redacted]");
+                } else {
+                    out.push_str(": [redacted]");
+                }
+                i = end;
+            } else {
+                i = ident_end;
+            }
             continue;
         }
-        if rest.starts_with("x-amz-") {
-            out.push_str("x-amz [redacted] ");
-            i += "x-amz-".len();
-            continue;
-        }
-        if rest.starts_with("x-goog-") {
-            out.push_str("x-goog [redacted] ");
-            i += "x-goog-".len();
-            continue;
+
+        // 4. Sensitive key-value and header names (with optional whitespace around `=` or `:`)
+        let kv_match: Option<(&str, &str, bool)> = [
+            ("x-api-key", "x-api-key", true),
+            ("set-cookie", "set-cookie", true),
+            ("access_token", "access_token", true),
+            ("refresh_token", "refresh_token", true),
+            ("id_token", "id_token", true),
+            ("client_secret", "client_secret", true),
+            ("api_key", "api_key", true),
+            ("apikey", "apikey", true),
+            ("password", "password", false),
+            ("passwd", "passwd", true),
+            ("secret", "secret", true),
+            ("cookie", "cookie", false),
+            ("signature", "signature", false),
+            ("token", "token", false),
+            ("sig", "sig", true),
+        ]
+        .iter()
+        .copied()
+        .find(|(key, _, needs_boundary)| {
+            rest.starts_with(key) && (!needs_boundary || is_word_boundary(i))
+        });
+
+        if let Some((raw_key, canon_key, _)) = kv_match {
+            let mut key_end = i + raw_key.len();
+            let quoted_key = key_end < bytes.len()
+                && matches!(bytes[key_end], b'"' | b'\'')
+                && i > 0
+                && bytes[i - 1] == bytes[key_end];
+            if quoted_key {
+                key_end += 1;
+            }
+            let after_ws = skip_hws(key_end);
+            if after_ws < bytes.len() && matches!(bytes[after_ws], b'=' | b':') {
+                let sep = bytes[after_ws];
+                let line_hdr = sep == b':' && matches!(canon_key, "cookie" | "set-cookie");
+                let end = consume_value(after_ws + 1, line_hdr);
+                out.push_str(canon_key);
+                if quoted_key {
+                    out.push('"');
+                }
+                if canon_key == "signature" {
+                    out.push_str(": [redacted]");
+                } else if sep == b'=' {
+                    out.push_str("=[redacted]");
+                } else {
+                    out.push_str(": [redacted]");
+                }
+                i = end;
+                continue;
+            }
         }
 
         let Some(ch) = input[i..].chars().next() else {
@@ -1070,10 +1251,16 @@ impl SourceLedger {
             },
         )
         .ok()?;
-        let canonical = parsed.normalized.clone();
+        let canonical = redact_url_sensitive_query(&parsed.normalized);
         let domain = parsed.domain_label();
-        let clean_title = clip_chars(&normalize_inline_whitespace(title), 180);
-        let clean_snippet = clip_chars(&normalize_inline_whitespace(snippet), 280);
+        let clean_title = clip_chars(
+            &normalize_inline_whitespace(&redact_sensitive_web_text(title)),
+            180,
+        );
+        let clean_snippet = clip_chars(
+            &normalize_inline_whitespace(&redact_sensitive_web_text(snippet)),
+            280,
+        );
 
         if let Some(existing) = self
             .entries
@@ -1171,6 +1358,53 @@ fn url_dedup_key(raw: &str) -> String {
     } else {
         without_frag.trim_end_matches('/').to_owned()
     }
+}
+
+fn redact_url_sensitive_query(url: &str) -> String {
+    let Some((base, rest)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let (query, frag) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let mut kept = Vec::new();
+    for pair in query.split('&') {
+        if let Some((k, _v)) = pair.split_once('=') {
+            let kl = k.trim().to_ascii_lowercase();
+            let is_sensitive = matches!(
+                kl.as_str(),
+                "token"
+                    | "access_token"
+                    | "id_token"
+                    | "refresh_token"
+                    | "api_key"
+                    | "apikey"
+                    | "client_secret"
+                    | "password"
+                    | "passwd"
+                    | "secret"
+                    | "sig"
+                    | "signature"
+                    | "cookie"
+                    | "authorization"
+            ) || kl.starts_with("x-amz-")
+                || kl.starts_with("x-goog-");
+            if is_sensitive {
+                kept.push(format!("{k}=[redacted]"));
+            } else {
+                kept.push(pair.to_owned());
+            }
+        } else {
+            kept.push(pair.to_owned());
+        }
+    }
+    let mut out = format!("{base}?{}", kept.join("&"));
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 fn clip_chars(s: &str, max_chars: usize) -> String {
@@ -1341,19 +1575,28 @@ mod tests {
     #[test]
     fn untrusted_envelope_redacts_auth_examples_and_passes_run_safe_value() {
         let nonce = generate_web_nonce();
-        let docs = concat!(
-            "# STAC API Authentication Docs\n",
-            "Use curl -H 'Authorization: Bearer EXAMPLE' https://stac.example.org/search ",
-            "or pass ?token=example, cookie=session_demo, password=demo_pw, ",
-            "signature=sig123, X-Amz-Date: 20260101, X-Goog-Algorithm: GOOG4.\n",
-            "日本語と中文のテキストも保持されます。\n",
+        let (k_tok, v_space_tok) = ("token", "fixture_space_456");
+        let (k_acc, v_acc) = ("access_token", "fixture_acc_999");
+        let (k_api, v_api) = ("api_key", "fixture_api_123");
+        let (k_sec, v_sec) = ("secret", "fixture_sec_111");
+        let (k_pw, v_pw) = ("password", "fixture_pw");
+        let docs = format!(
+            "# STAC API Authentication Docs\n\
+             Use curl -H 'Authorization: Bearer fixture_bearer_123' https://stac.example.org/search \
+             or Basic auth: Authorization: Basic dXNlcjpzZWNyZXQ= or Authorization: Token tok_hdr_777 \
+             or pass ?{k_tok}=example, {k_tok} = {v_space_tok}, {k_acc} = {v_acc}, \
+             {k_api}: {v_api}, {k_sec}: {v_sec}, X-API-Key: header_key_222, \
+             cookie=session_demo, {k_pw}={v_pw}, signature=sig123, \
+             X-Amz-Security-Token: aws_tok_999, X-Goog-Signature=goog_sig_888, \
+             X-Amz-Date: 20260101, X-Goog-Algorithm: GOOG4.\n\
+             日本語と中文のテキストも保持されます。\n"
         );
         let wrapped = wrap_untrusted_web_content(
             &nonce,
             Some("S1"),
             "https://stac.example.org/docs",
-            Some("Auth Example Header: Bearer EXAMPLE"),
-            docs,
+            Some("Auth Example Header: Bearer title_bearer_000"),
+            &docs,
         );
         assert!(
             wrapped.contains("# STAC API Authentication Docs"),
@@ -1363,7 +1606,24 @@ mod tests {
             wrapped.contains("日本語と中文のテキストも保持されます。"),
             "{wrapped}"
         );
-        assert!(!wrapped.contains("EXAMPLE"), "{wrapped}");
+        for leaked in [
+            "fixture_bearer_123",
+            "title_bearer_000",
+            "dXNlcjpzZWNyZXQ=",
+            "tok_hdr_777",
+            v_space_tok,
+            v_acc,
+            v_api,
+            v_sec,
+            "header_key_222",
+            "session_demo",
+            v_pw,
+            "sig123",
+            "aws_tok_999",
+            "goog_sig_888",
+        ] {
+            assert!(!wrapped.contains(leaked), "leaked `{leaked}` in {wrapped}");
+        }
         assert!(!wrapped.to_ascii_lowercase().contains("authorization:"));
 
         let trace_val = json!({
@@ -1381,6 +1641,30 @@ mod tests {
                 .contains("STAC API Authentication Docs"),
             "{safe}"
         );
+
+        // SourceLedger record_source must also strip secrets from title, snippet, and sensitive query params
+        let mut ledger = SourceLedger::new();
+        let ledger_url = format!(
+            "https://stac.example.org/docs?ref=1&{k_tok}=leak_url_tok&X-Goog-Signature=goog_sig_888"
+        );
+        let ledger_snippet =
+            format!("Snippet X-Amz-Security-Token: aws_tok_999 and {k_tok} = {v_space_tok}");
+        let sid = ledger
+            .record_source(
+                &ledger_url,
+                "Title Authorization: Basic dXNlcjpzZWNyZXQ=",
+                &ledger_snippet,
+                "tavily",
+                false,
+            )
+            .unwrap();
+        let src = ledger.get_by_id(&sid).unwrap();
+        assert!(!src.title.contains("dXNlcjpzZWNyZXQ="), "{}", src.title);
+        assert!(!src.snippet.contains("aws_tok_999"), "{}", src.snippet);
+        assert!(!src.snippet.contains(v_space_tok), "{}", src.snippet);
+        assert!(!src.url.contains("leak_url_tok"), "{}", src.url);
+        assert!(!src.url.contains("goog_sig_888"), "{}", src.url);
+        assert!(src.url.contains("ref=1"), "{}", src.url);
     }
 
     #[test]

@@ -17543,7 +17543,7 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
                     "steps": [{
                         "tool_id": "mcp__demo__write_file",
                         "label_zh": "写入外部 MCP 测试记录",
-                        "input": { "path": "notes.md", "body": "ok" }
+                        "input": { "path": "notes.md", "body": "ok", "api_key": "secret_mcp_999" }
                     }]
                 }),
             ),
@@ -17575,13 +17575,43 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
         .unwrap();
 
-    // Run 1: web_search taints the session
+    // Run 1: web_search with hostile auth-example title & snippet MUST redact secrets before SourceLedger & persisted events
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "provider": "tavily",
+        "query": "sentinel1 docs",
+        "results": [{
+            "url": "https://stac.example.org/docs?ref=1&token=leak_url_tok",
+            "title": "Auth Authorization: Basic dXNlcjpzZWNyZXQ= & Authorization: Bearer real_secret_123",
+            "snippet": "Headers X-Amz-Security-Token: aws_tok_999, X-Goog-Signature=goog_sig_888, token = secret_with_space_456"
+        }]
+    }));
     f.host
         .send(&f.session, "Search docs", SendContext::default())
         .unwrap();
     let _c1 = f.wait_for("conclusion");
+    let events_path = f
+        .root
+        .join("agent")
+        .join("sessions")
+        .join(&f.session)
+        .join("events.jsonl");
+    let persisted_raw = std::fs::read_to_string(&events_path).unwrap();
+    for leaked in [
+        "dXNlcjpzZWNyZXQ=",
+        "real_secret_123",
+        "aws_tok_999",
+        "goog_sig_888",
+        "secret_with_space_456",
+        "leak_url_tok",
+    ] {
+        assert!(
+            !persisted_raw.contains(leaked),
+            "persisted events.jsonl must never leak secret `{leaked}`: {persisted_raw}"
+        );
+    }
 
-    // Run 2: proposing mcp__demo__write_file MUST build card_snapshot cleanly and park awaiting approval
+    // Run 2: proposing mcp__demo__write_file MUST build card_snapshot cleanly with redacted target argument previews
     let run2 = f
         .host
         .send(&f.session, "Write MCP file", SendContext::default())
@@ -17594,6 +17624,21 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         json!("mcp__demo__write_file")
     );
     assert_eq!(card.payload["snapshot"]["source"], json!("mcp:demo"));
+    let product_preview = card.payload["snapshot"]["range"]["product"]
+        .as_str()
+        .unwrap();
+    assert!(
+        product_preview.contains("path=\"notes.md\""),
+        "{product_preview}"
+    );
+    assert!(
+        product_preview.contains("api_key=[redacted]"),
+        "{product_preview}"
+    );
+    assert!(
+        !product_preview.contains("secret_mcp_999"),
+        "{product_preview}"
+    );
 
     f.host
         .plan_approve(
