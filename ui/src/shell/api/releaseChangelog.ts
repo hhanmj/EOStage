@@ -15,6 +15,18 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.1.1",
+    date: "2026-12-17",
+    title: "EOStage v0.1.1 正式版：NISAR 全类型在线裁剪、受控联网检索与体验打磨",
+    highlights: [
+      "NISAR L/S 波段 16/16 官方产品类型（RSLC/GSLC/GCOV/GUNW/GOFF/RIFG/RUNW/ROFF）在线空间裁剪全面就绪，传输节省 52%–96%，规范命名 _SUBSET.h5 并原生兼容 isce3、GMTSAR、GAMMA、MintPy 与 GDAL。",
+      "新增 ISRO Bhoonidhi 元数据 Range 合并请求与规划重校验 Retry-After 429 退避策略。",
+      "智能体新增受控 web_search/web_fetch：免密钥兜底与系统凭据库 BYOK、SSRF 预解析 IP 钉扎、SourceLedger 可点击引用、粘性网页污染确认门控及三语设置页。",
+      "3D 地球与工作台优化：消除 3D 方位角回北跳变并解耦平滑 3D 缩放速度，修复矢量 AOI 导入、ASF 250 景截断与 macOS WKWebView 引导页黑屏。",
+      "下载中心统一 NISAR 分类与 L/S 产品层级，加固目标确认弹窗（Fail-Closed 重试、伴随 DEM 守卫与 IME Enter 防误触），修复 100% 落盘卡顿与 macOS exFAT 兼容性。",
+    ],
+  },
+  {
     version: "0.1.1-beta.1",
     date: "2026-12-12",
     title: "EOStage Beta 新功能与稳定性增强",
