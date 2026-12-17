@@ -4997,9 +4997,11 @@ impl AgentHostState {
     pub fn web_search_settings_save(
         &self,
         save: crate::web_tools::WebSearchSettingsSave,
-    ) -> Result<crate::web_tools::WebSearchSettingsView, HostError> {
-        let root = self.root()?;
-        crate::web_tools::save_web_search_settings_view(&root, save).map_err(|_| HostError::Invalid)
+    ) -> Result<crate::web_tools::WebSearchSettingsView, crate::error::ShellError> {
+        let root = self.root().map_err(agent_error)?;
+        crate::web_tools::save_web_search_settings_view(&root, save).map_err(|reason| {
+            crate::error::ShellError::application_service_with_context("INVALID_ARGUMENT", reason)
+        })
     }
 
     pub fn web_search_test(&self) -> Result<crate::web_tools::WebSearchTestResult, HostError> {

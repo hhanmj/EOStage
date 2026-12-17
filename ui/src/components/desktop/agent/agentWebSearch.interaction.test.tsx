@@ -317,3 +317,129 @@ test("AgentWebSearchSettingsTab aborts test connection when settings save fails"
   });
   assert.equal(testCalls, 0, "webSearchTest MUST NOT run after a failed save");
 });
+
+test("AgentWebSearchSettingsTab renders structured ShellError objects without [object Object]", async () => {
+  let rejectSaveWith: unknown = {
+    code: "INVALID_ARGUMENT",
+    message: "SearXNG address blocked by SSRF policy",
+  };
+  let rejectTestWith: unknown = {
+    code: "TIMEOUT",
+    message: "Bing upstream timed out",
+  };
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      webSearchSettingsGet: async () => ({
+        enabled: true,
+        provider: "searxng",
+        searxng_url: "https://searx.example.org",
+        allow_local_searxng: false,
+        api_keys_ready: {
+          tavily: false,
+          exa: false,
+          serper: false,
+          brave: false,
+        },
+      }),
+      webSearchSettingsSave: async () => {
+        throw rejectSaveWith;
+      },
+      webSearchTest: async () => {
+        throw rejectTestWith;
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <AgentWebSearchSettingsTab />
+    </I18nProvider>
+  );
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("web-search-searxng-url-input") !== null, true);
+  });
+
+  // 1. Structured { code, message } save rejection
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  await waitFor(() => {
+    const statusText = view.getByTestId("web-search-status-banner").textContent ?? "";
+    assert.ok(statusText.includes("SearXNG address blocked by SSRF policy"), statusText);
+    assert.equal(statusText.includes("[object Object]"), false, statusText);
+  });
+
+  // 2. ShellError { code, message_key, context } save rejection (real Tauri IPC shape)
+  rejectSaveWith = {
+    code: "INVALID_ARGUMENT",
+    message_key: "application_service.invalid_request",
+    context: "SearXNG URL invalid: localhost blocked",
+  };
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  await waitFor(() => {
+    const statusText = view.getByTestId("web-search-status-banner").textContent ?? "";
+    assert.ok(statusText.includes("SearXNG URL invalid: localhost blocked"), statusText);
+    assert.equal(statusText.includes("[object Object]"), false, statusText);
+  });
+
+  // 3. Structured object test rejection when save succeeds
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      webSearchSettingsGet: async () => ({
+        enabled: true,
+        provider: "auto",
+        searxng_url: "",
+        allow_local_searxng: false,
+        api_keys_ready: {
+          tavily: false,
+          exa: false,
+          serper: false,
+          brave: false,
+        },
+      }),
+      webSearchSettingsSave: async (payload) => ({
+        enabled: payload.enabled,
+        provider: payload.provider,
+        searxng_url: payload.searxng_url,
+        allow_local_searxng: payload.allow_local_searxng,
+        api_keys_ready: {
+          tavily: false,
+          exa: false,
+          serper: false,
+          brave: false,
+        },
+      }),
+      webSearchTest: async () => {
+        throw rejectTestWith;
+      },
+    },
+  });
+
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-test-btn"));
+  });
+  await waitFor(() => {
+    const statusText = view.getByTestId("web-search-status-banner").textContent ?? "";
+    assert.ok(statusText.includes("Bing upstream timed out"), statusText);
+    assert.equal(statusText.includes("[object Object]"), false, statusText);
+  });
+
+  // Empty object fallback still avoids [object Object]
+  rejectTestWith = {};
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-test-btn"));
+  });
+  await waitFor(() => {
+    const statusText = view.getByTestId("web-search-status-banner").textContent ?? "";
+    assert.equal(statusText.includes("[object Object]"), false, statusText);
+  });
+});

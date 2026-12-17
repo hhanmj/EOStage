@@ -4577,7 +4577,6 @@ pub async fn agent_web_search_settings_save(
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<AgentHostState>()
             .web_search_settings_save(settings)
-            .map_err(agent_error)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?

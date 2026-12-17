@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Check, Globe, KeyRound, RefreshCw, ShieldAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { explainErrorCode, explainMessageKey } from "@/shell/api/errorExplanations";
 import {
   loadAgentWebSearchSettings,
   saveAgentWebSearchSettings,
@@ -28,6 +29,33 @@ const BYOK_PROVIDERS: readonly ByokProvider[] = ["tavily", "exa", "serper", "bra
 
 function isByokProvider(p: AgentWebSearchProvider): p is ByokProvider {
   return p === "tavily" || p === "exa" || p === "serper" || p === "brave";
+}
+
+function extractNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function formatWebSearchError(err: unknown, fallback: string): string {
+  const direct = extractNonEmptyString(err);
+  if (direct) return direct;
+  if (err instanceof Error) {
+    return extractNonEmptyString(err.message) ?? fallback;
+  }
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    const detail =
+      extractNonEmptyString(record.reason_zh) ??
+      extractNonEmptyString(record.message) ??
+      extractNonEmptyString(record.error) ??
+      extractNonEmptyString(record.context) ??
+      explainErrorCode(typeof record.code === "string" ? record.code : null) ??
+      explainMessageKey(record.message_key) ??
+      extractNonEmptyString(record.code);
+    if (detail) return detail;
+  }
+  return fallback;
 }
 
 export function AgentWebSearchSettingsTab() {
@@ -69,7 +97,10 @@ export function AgentWebSearchSettingsTab() {
         if (!active) return;
         setStatusMessage({
           tone: "error",
-          text: err instanceof Error ? err.message : String(err),
+          text: formatWebSearchError(
+            err,
+            t("errors.messageKeys.application_service.invalid_request")
+          ),
         });
       })
       .finally(() => {
@@ -122,7 +153,10 @@ export function AgentWebSearchSettingsTab() {
         }
         return true;
       } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
+        const detail = formatWebSearchError(
+          err,
+          t("errors.messageKeys.application_service.invalid_request")
+        );
         setStatusMessage({
           tone: "error",
           text: t("settings.webSearch.saveFailed", { message: detail }),
@@ -185,7 +219,10 @@ export function AgentWebSearchSettingsTab() {
       setStatusMessage({
         tone: "error",
         text: t("settings.webSearch.testFailed", {
-          message: err instanceof Error ? err.message : String(err),
+          message: formatWebSearchError(
+            err,
+            t("errors.messageKeys.application_service.invalid_request")
+          ),
         }),
       });
     } finally {
