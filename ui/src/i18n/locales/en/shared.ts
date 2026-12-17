@@ -532,6 +532,9 @@ export const shared: Messages["shared"] = {
     transferredWithUnknownTotal: "Transferred {done} · Unknown total",
     estimatedTotal: "Est. ~{total}",
     transferredWithEstimatedTotal: "{done} / Est. ~{total}",
+    planningSubset: "Planning subset",
+    planningSubsetBytes: "Planning subset · Read {done}",
+    planningSubsetWithEstimate: "Planning subset · Est. total transfer ~{total}",
     failureReasonNotReturned: "Failure reason not returned",
   },
   taskCardNaming: {

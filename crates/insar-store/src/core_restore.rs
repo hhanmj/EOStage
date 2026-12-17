@@ -1456,19 +1456,35 @@ impl TaskStore {
                 } else {
                     progress.map(|value| value.bytes_completed).unwrap_or(0)
                 },
-                total_bytes: progress
-                    .and_then(|value| value.total_bytes)
-                    .or_else(|| last_known_totals.get(item_id).copied().flatten())
-                    .or_else(|| {
-                        result.and_then(|value| {
+                total_bytes: if matches!(
+                    status,
+                    DownloadItemStatus::Completed | DownloadItemStatus::Skipped
+                ) {
+                    result
+                        .filter(|value| {
                             matches!(
                                 value.outcome,
                                 DownloadOutcome::Completed | DownloadOutcome::Skipped
                             )
-                            .then_some(value.bytes_written)
                         })
-                    })
-                    .or(frozen_total),
+                        .map(|value| value.bytes_written)
+                        .or_else(|| progress.and_then(|value| value.total_bytes))
+                        .or_else(|| last_known_totals.get(item_id).copied().flatten())
+                        .or_else(|| {
+                            (!is_nisar_subset_v2_item(item))
+                                .then_some(frozen_total)
+                                .flatten()
+                        })
+                } else {
+                    progress
+                        .and_then(|value| value.total_bytes)
+                        .or_else(|| last_known_totals.get(item_id).copied().flatten())
+                        .or_else(|| {
+                            (!is_nisar_subset_v2_item(item))
+                                .then_some(frozen_total)
+                                .flatten()
+                        })
+                },
                 source_total_bytes: frozen_total,
                 local_reuse: self
                     .task_item_local_reuse(&request.task_id, item_id)?
@@ -1849,10 +1865,26 @@ impl TaskStore {
                 bytes_completed = bytes_completed
                     .checked_add(item_bytes_completed)
                     .ok_or_else(|| StoreError::invalid("source batch aggregate bytes overflow"))?;
-                let item_total = progress
-                    .and_then(|value| value.total_bytes)
-                    .or_else(|| last_known_totals.get(*task_item_id).copied().flatten())
-                    .or_else(|| result.map(|value| value.bytes_written));
+                let item_total = if matches!(
+                    status,
+                    DownloadItemStatus::Completed | DownloadItemStatus::Skipped
+                ) {
+                    result
+                        .filter(|value| {
+                            matches!(
+                                value.outcome,
+                                DownloadOutcome::Completed | DownloadOutcome::Skipped
+                            )
+                        })
+                        .map(|value| value.bytes_written)
+                        .or_else(|| progress.and_then(|value| value.total_bytes))
+                        .or_else(|| last_known_totals.get(*task_item_id).copied().flatten())
+                } else {
+                    progress
+                        .and_then(|value| value.total_bytes)
+                        .or_else(|| last_known_totals.get(*task_item_id).copied().flatten())
+                        .or_else(|| result.map(|value| value.bytes_written))
+                };
                 total_bytes = match (total_bytes, item_total) {
                     (Some(total), Some(value)) => {
                         Some(total.checked_add(value).ok_or_else(|| {
@@ -3722,7 +3754,11 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
                   AND typeof(json_extract(candidate.value, '$.item.payload.file_size_remote')) = 'integer'
                   AND json_extract(candidate.value, '$.item.payload.file_size_remote') >= 0
                   THEN json_extract(candidate.value, '$.item.payload.file_size_remote') END
-              ) AS frozen_total
+              ) AS frozen_total,
+              CASE WHEN COALESCE(
+                json_extract(candidate.value, '$.metadata.delivery_kind'),
+                json_extract(candidate.value, '$.item.metadata.delivery_kind')
+              ) = 'remote_derived_subset_v2' THEN 1 ELSE 0 END AS is_nisar_subset
             FROM task_inputs t
             JOIN json_each(
               CASE
@@ -3748,6 +3784,7 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
             GROUP BY r.task_id, member.value
           ), selected AS (
             SELECT r.task_id, selected.value AS item_id, candidate.frozen_total,
+              COALESCE(candidate.is_nisar_subset, 0) AS is_nisar_subset,
               CASE state.priority
                 WHEN 0 THEN 'paused' WHEN 1 THEN 'completed' WHEN 2 THEN 'failed'
                 WHEN 3 THEN 'skipped' WHEN 4 THEN 'cancelled' WHEN 5 THEN 'paused'
@@ -3759,10 +3796,15 @@ const TASK_TELEMETRY_SQL: &str = r#"WITH included AS (SELECT value AS task_id FR
           ), per_item AS (
             SELECT s.task_id, s.item_id, s.runtime_status, p.bytes_completed, p.bytes_per_second,
               p.status AS progress_status, r.bytes_written,
-              CASE WHEN s.runtime_status IN ('completed','failed','skipped','cancelled')
+              CASE WHEN r.outcome IN ('completed','skipped')
+                THEN COALESCE(r.bytes_written, r.last_known_total_bytes, p.last_known_total_bytes,
+                  CASE WHEN s.is_nisar_subset = 0 THEN s.frozen_total END)
+                WHEN s.runtime_status IN ('completed','failed','skipped','cancelled')
                 THEN COALESCE(r.last_known_total_bytes, p.last_known_total_bytes,
-                  CASE WHEN r.outcome IN ('completed','skipped') THEN r.bytes_written END, s.frozen_total)
-                ELSE COALESCE(p.last_known_total_bytes, s.frozen_total) END AS effective_total
+                  CASE WHEN s.is_nisar_subset = 0 THEN s.frozen_total END)
+                ELSE COALESCE(p.last_known_total_bytes,
+                  CASE WHEN s.is_nisar_subset = 0 THEN s.frozen_total END)
+              END AS effective_total
             FROM selected s
             LEFT JOIN download_progress p ON p.task_id=s.task_id AND p.item_id=s.item_id
             LEFT JOIN download_results r ON r.task_id=s.task_id AND r.item_id=s.item_id

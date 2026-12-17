@@ -3656,6 +3656,73 @@ fn varlen_unicode_selection_lists_write_and_validate_end_to_end() {
 }
 
 #[test]
+fn fixed_ascii_chunked_selection_list_subsets_cleanly_for_single_polarization() {
+    let case = ready_case_with_selection_and_source_mutation(
+        "fixed-ascii-chunked-selection-list",
+        1,
+        NisarSubsetFrequency::A,
+        "HH",
+        "/science/LSAR/RSLC/swaths/frequencyA/HH",
+        "/science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask",
+        false,
+        |file| {
+            let identification = file.group("/science/LSAR/identification").unwrap();
+            if identification.link_exists("listOfFrequencies") {
+                identification.unlink("listOfFrequencies").unwrap();
+            }
+            let freq_vals = [hdf5::types::FixedAscii::<1>::from_ascii("A").unwrap()];
+            identification
+                .new_dataset::<hdf5::types::FixedAscii<1>>()
+                .shape([1])
+                .chunk([1])
+                .create("listOfFrequencies")
+                .unwrap()
+                .write_raw(&freq_vals)
+                .unwrap();
+
+            let group = file.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            if group.link_exists("listOfPolarizations") {
+                group.unlink("listOfPolarizations").unwrap();
+            }
+            let pol_vals = ["HH", "HV"]
+                .iter()
+                .map(|v| hdf5::types::FixedAscii::<2>::from_ascii(v).unwrap())
+                .collect::<Vec<_>>();
+            group
+                .new_dataset::<hdf5::types::FixedAscii<2>>()
+                .shape([2])
+                .chunk([2])
+                .create("listOfPolarizations")
+                .unwrap()
+                .write_raw(&pol_vals)
+                .unwrap();
+        },
+    );
+    let output_root = case._root.0.join("output");
+    let result = writer(&output_root)
+        .write_and_validate(
+            &case.request,
+            &case.plan,
+            &case.transfer,
+            &case.workspace,
+            &case.metadata,
+            &|| false,
+        )
+        .expect("chunked FixedAscii selection list subsetting to 1 pol must succeed");
+    let output = File::open(result.artifact_path()).unwrap();
+    let pol_ds = output
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/listOfPolarizations")
+        .unwrap();
+    assert_eq!(pol_ds.shape(), vec![1]);
+    assert_eq!(pol_ds.chunk(), Some(vec![1]));
+    let written = pol_ds.read_raw::<hdf5::types::FixedAscii<2>>().unwrap();
+    assert_eq!(
+        written,
+        vec![hdf5::types::FixedAscii::<2>::from_ascii("HH").unwrap()]
+    );
+}
+
+#[test]
 fn request_identity_never_controls_temporary_output_paths() {
     let case = ready_case("request-path-identity");
     let (_workspace_lock, blocks) = case
@@ -6414,4 +6481,302 @@ fn uint16_mask_streaming_write_and_validate_preserves_values_and_dtype() {
 
     super::validate_mask_window_streaming(&out_mask, &material, &blocks, &|| false)
         .expect("validate_mask_window_streaming must verify uint16 mask dataset");
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_candidate_bootstrap_retains_open_fd_across_persist_and_rejects_swapped_path() {
+    let dir = TempDirectory::new("nisar-macos-bootstrap");
+    let candidate_path = dir.0.join("candidate.part");
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    assert!(
+        bootstrap.file.is_some(),
+        "macOS bootstrap must retain its O_CREAT|O_EXCL fd across HDF5 write"
+    );
+    assert!(bootstrap.persisted);
+    fs::write(&candidate_path, b"committed-subset-bytes").unwrap();
+    let sealed = bootstrap.seal().expect("sync and seal succeed");
+    assert_eq!(sealed.identity.size, b"committed-subset-bytes".len() as u64);
+    drop(sealed);
+
+    let swapped_path = dir.0.join("swapped.part");
+    let mut swapped_bootstrap = super::V2CandidateBootstrap::create(&swapped_path).unwrap();
+    swapped_bootstrap.persist_for_write().unwrap();
+    fs::remove_file(&swapped_path).unwrap();
+    fs::write(&swapped_path, b"attacker-swapped-file").unwrap();
+    assert_eq!(
+        swapped_bootstrap.sync(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert!(matches!(
+        swapped_bootstrap.seal(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    ));
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_exfat_ephemeral_inode_rule_is_gated_to_exfat_and_signed_negative_inodes() {
+    use std::os::fd::AsRawFd;
+
+    assert!(super::is_ephemeral_fskit_exfat_inode(
+        18_446_744_073_707_711_155_u64
+    ));
+    assert!(!super::is_ephemeral_fskit_exfat_inode(3_647_517_u64));
+
+    let mut exfat_stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    for (idx, byte) in b"exfat\0".iter().enumerate() {
+        exfat_stat.f_fstypename[idx] = *byte as libc::c_char;
+    }
+    assert!(super::macos_statfs_is_exfat(&exfat_stat));
+
+    let mut apfs_stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    for (idx, byte) in b"apfs\0".iter().enumerate() {
+        apfs_stat.f_fstypename[idx] = *byte as libc::c_char;
+    }
+    assert!(!super::macos_statfs_is_exfat(&apfs_stat));
+
+    let dir = TempDirectory::new("nisar-macos-non-exfat");
+    let path = dir.0.join("probe.h5");
+    let file = fs::File::create(&path).unwrap();
+    let recorded = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: 99,
+        file_id: 18_446_744_073_707_711_155_u64,
+        size: 0,
+    };
+    let committed = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: 99,
+        file_id: 3_647_517_u64,
+        size: 1024,
+    };
+    assert!(
+        !super::macos_candidate_identity_compatible(&recorded, &committed, file.as_raw_fd()),
+        "ephemeral-to-committed inode transition must be rejected on non-exfat mounts"
+    );
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn macos_ephemeral_exfat_recovery_never_deletes_unrelated_positive_inode_replacement() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = TempDirectory::new("nisar-macos-foreign-delete");
+    let target_path = dir.0.join("candidate.part");
+    let foreign_bytes = b"foreign-positive-inode-user-data";
+    fs::write(&target_path, foreign_bytes).unwrap();
+    let dev = fs::metadata(&target_path).unwrap().dev();
+
+    let ephemeral_recorded = super::CandidateFileIdentity {
+        platform: "unix".to_owned(),
+        device_id: dev,
+        file_id: 18_446_744_073_707_711_155_u64,
+        size: 0,
+    };
+
+    // Crash recovery without a live descriptor must refuse to unlink any
+    // positive-inode file on the same device when only an ephemeral inode was
+    // anchored, leaving the foreign file intact.
+    assert_eq!(
+        super::remove_candidate_if_identity_matches(&target_path, &ephemeral_recorded),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&target_path).unwrap(), foreign_bytes);
+
+    // Live cleanup with an open descriptor must likewise keep the swapped
+    // foreign file intact when the open fd no longer matches `target_path`.
+    let displaced_path = dir.0.join("original.part");
+    let live_file = fs::File::create(&displaced_path).unwrap();
+    assert_eq!(
+        super::remove_candidate_if_live_descriptor_matches(
+            &target_path,
+            &ephemeral_recorded,
+            &live_file,
+        ),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&target_path).unwrap(), foreign_bytes);
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn verify_for_write_and_write_v2_candidate_never_truncate_swapped_path() {
+    let dir = TempDirectory::new("nisar-macos-no-trunc-swap");
+    let candidate_path = dir.0.join("candidate.part");
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+
+    // Bootstrap HDF5 path must resolve to our descriptor (`/dev/fd/<n>`), never
+    // to the directory pathname that could be swapped concurrently.
+    let hdf5_target = bootstrap.hdf5_path();
+    assert_ne!(hdf5_target, candidate_path);
+    assert!(
+        hdf5_target
+            .to_str()
+            .is_some_and(|s| s.starts_with("/dev/fd/")),
+        "expected /dev/fd descriptor path, got {hdf5_target:?}"
+    );
+
+    let foreign_bytes = b"important-swapped-target-content";
+    fs::remove_file(&candidate_path).unwrap();
+    fs::write(&candidate_path, foreign_bytes).unwrap();
+
+    assert_eq!(
+        bootstrap.verify_for_write(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+
+    // Calling `create_v2_candidate_hdf5_file` directly with a raw named path instead
+    // of `/dev/fd/<n>` must also fail closed without truncating `candidate_path`.
+    assert!(matches!(
+        super::create_v2_candidate_hdf5_file(&candidate_path),
+        Err(super::NisarSubsetWriteError::OutputUnsafe)
+    ));
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn v2_candidate_cleanup_surfaces_and_preserves_late_swap_st_nlink_error() {
+    let dir = TempDirectory::new("nisar-macos-late-swap-cleanup-err");
+    let candidate_path = dir.0.join("candidate.part");
+    let extra_link = dir.0.join("late-swap-hardlink.part");
+
+    // 1) Explicit `finish()` surfaces `RecoveryInvalid` when `unlinkat` detects `st_nlink != 0`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    let finish_err = cleanup.finish().unwrap_err();
+    assert_eq!(finish_err, super::NisarSubsetWriteError::RecoveryInvalid);
+    assert!(!candidate_path.exists());
+    assert!(extra_link.exists());
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+
+    // 2) Implicit `Drop` also preserves the `RecoveryInvalid` error rather than discarding it silently.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let observed_drop_err = Arc::new(std::sync::Mutex::new(None));
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.attach_error_observer_for_test(Arc::clone(&observed_drop_err));
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    drop(cleanup);
+    assert_eq!(
+        *observed_drop_err.lock().unwrap(),
+        Some(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+}
+
+#[cfg(all(feature = "nisar-subset-production", target_os = "macos"))]
+#[test]
+fn v2_candidate_cleanup_surfaces_late_swap_recovery_invalid_over_cancellation() {
+    let dir = TempDirectory::new("nisar-macos-cancel-late-swap");
+    let candidate_path = dir.0.join("candidate.part");
+    let extra_link = dir.0.join("late-swap-hardlink.part");
+
+    // Normal cancellation with clean cleanup keeps `Cancelled`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut clean_cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    clean_cleanup.bind_identity(bootstrap.identity());
+    clean_cleanup.bind_live_file(bootstrap.try_clone_file());
+    let clean_cancel = super::reconcile_v2_candidate_step_and_cleanup(
+        Err(super::NisarSubsetWriteError::Cancelled),
+        clean_cleanup,
+    )
+    .err();
+    assert_eq!(clean_cancel, Some(super::NisarSubsetWriteError::Cancelled));
+    assert!(!candidate_path.exists());
+    drop(bootstrap);
+
+    // Cancellation paired with late-swap detection (`st_nlink != 0` after `unlinkat`)
+    // must surface `RecoveryInvalid` rather than masking it as `Cancelled`.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    let mut cleanup = super::V2CandidateCleanup::new(candidate_path.clone());
+    cleanup.bind_identity(bootstrap.identity());
+    cleanup.bind_live_file(bootstrap.try_clone_file());
+    let link_target = extra_link.clone();
+    *super::V2_BEFORE_LIVE_UNLINK_HOOK.lock().unwrap() = Some(Box::new(move |path| {
+        fs::hard_link(path, &link_target).unwrap();
+    }));
+    let masked_check = super::reconcile_v2_candidate_step_and_cleanup(
+        Err(super::NisarSubsetWriteError::Cancelled),
+        cleanup,
+    )
+    .err();
+    assert_eq!(
+        masked_check,
+        Some(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert!(extra_link.exists());
+    drop(bootstrap);
+    fs::remove_file(&extra_link).unwrap();
+}
+
+#[cfg(all(feature = "nisar-subset-production", windows))]
+#[test]
+fn windows_pre_anchor_abrupt_exit_auto_deletes_candidate_and_pin_rejects_swap() {
+    const CHILD_ENV: &str = "EOSTAGE_TEST_WINDOWS_ABRUPT_BOOTSTRAP_PATH";
+    if let Some(child_path) = std::env::var_os(CHILD_ENV) {
+        let bootstrap = super::V2CandidateBootstrap::create(Path::new(&child_path)).unwrap();
+        // Skip Drop to simulate abrupt process termination before anchor persistence.
+        std::mem::forget(bootstrap);
+        std::process::exit(0);
+    }
+
+    let dir = TempDirectory::new("nisar-windows-abrupt-pre-anchor");
+    let candidate_path = dir.0.join("candidate.part");
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("nisar_subset_writer::tests::windows_pre_anchor_abrupt_exit_auto_deletes_candidate_and_pin_rejects_swap")
+        .env(CHILD_ENV, &candidate_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        !candidate_path.exists(),
+        "Windows delete-pending handle must auto-delete unanchored candidate on abrupt exit"
+    );
+
+    // Full bootstrap -> persist -> verify -> seal lifecycle succeeds without sharing violations.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    bootstrap.persist_for_write().unwrap();
+    bootstrap.verify_for_write().unwrap();
+    let sealed = bootstrap.seal().unwrap();
+    drop(sealed);
+    fs::remove_file(&candidate_path).unwrap();
+
+    // Swapping the candidate between clearing delete-pending and acquiring the pin
+    // must fail closed with `RecoveryInvalid` without truncating the swapped file.
+    let mut bootstrap = super::V2CandidateBootstrap::create(&candidate_path).unwrap();
+    let foreign_bytes = b"foreign-windows-swap-bytes";
+    *super::V2_WINDOWS_AFTER_CLEAR_BEFORE_PIN_HOOK
+        .lock()
+        .unwrap() = Some(Box::new(move |path| {
+        fs::remove_file(path).unwrap();
+        fs::write(path, foreign_bytes).unwrap();
+    }));
+    assert_eq!(
+        bootstrap.persist_for_write(),
+        Err(super::NisarSubsetWriteError::RecoveryInvalid)
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), foreign_bytes);
 }

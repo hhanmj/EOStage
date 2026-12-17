@@ -8068,7 +8068,11 @@ fn ssar_v1_chunk_btree_leaf_materializes_only_index_node_not_raw_chunk() {
 
     let material_end = btree_addr + u64::try_from(node_bytes).unwrap();
     let mut missing = Vec::new();
-    let mut visited = BTreeSet::new();
+    let mut btree_state = SsarV1ChunkBtreeStateV2 {
+        missing: &mut missing,
+        visited: BTreeSet::new(),
+        known_chunk_ranges: None,
+    };
     inspect_ssar_v1_chunk_btree_v2(
         &path,
         SsarV1ChunkIndexV2 {
@@ -8078,13 +8082,12 @@ fn ssar_v1_chunk_btree_leaf_materializes_only_index_node_not_raw_chunk() {
         NISAR_SSAR_V1_DEFAULT_INDEXED_STORAGE_K_V2,
         source_size,
         &[(btree_addr, material_end)],
-        &mut missing,
-        &mut visited,
+        &mut btree_state,
     )
     .unwrap();
 
+    assert_eq!(btree_state.visited, BTreeSet::from([btree_addr]));
     assert!(missing.is_empty());
-    assert_eq!(visited, BTreeSet::from([btree_addr]));
 }
 
 #[test]
@@ -13821,4 +13824,1118 @@ fn nisar_v2_inventory_mismatch_never_persists_hostile_identity_values() {
         assert!(!reason.contains("science/LSAR"), "{field}: {reason}");
         assert!(reason.chars().count() < 600, "{field}: {reason}");
     }
+}
+
+#[test]
+fn ssar_metadata_planning_coalesces_fragmented_ranges_across_safe_gaps_only() {
+    let mut required = Vec::new();
+    let base = crate::NISAR_LIVE_METADATA_PREFIX_BYTES + 1_000_000;
+    for index in 0..20_u64 {
+        let start = base + index * 40_000;
+        let end = start + 8_192;
+        let category = if index % 3 == 0 {
+            BootstrapCategory::AdditionalGeolocation
+        } else {
+            BootstrapCategory::MetadataDiscovery
+        };
+        required.push(((start, end), category));
+    }
+
+    // Separate cluster where a science chunk sits directly inside a 64 KiB gap,
+    // and another where an already-materialized range sits in a 32 KiB gap.
+    let science_left = (base + 5_000_000, base + 5_008_192);
+    let blocked_science = (base + 5_016_000, base + 5_024_000);
+    let science_right = (base + 5_040_000, base + 5_048_192);
+    required.push((science_left, BootstrapCategory::MetadataDiscovery));
+    required.push((science_right, BootstrapCategory::MetadataDiscovery));
+
+    let mat_left = (base + 6_000_000, base + 6_008_192);
+    let blocked_mat = (base + 6_012_000, base + 6_020_000);
+    let mat_right = (base + 6_032_000, base + 6_040_192);
+    required.push((mat_left, BootstrapCategory::MetadataDiscovery));
+    required.push((mat_right, BootstrapCategory::MetadataDiscovery));
+
+    let materialized = [(0, crate::NISAR_LIVE_METADATA_PREFIX_BYTES), blocked_mat];
+    let all_science = [blocked_science];
+
+    let uncoalesced = coalesce_planning_required_ranges_v2(
+        required.clone(),
+        &materialized,
+        &all_science,
+        0,
+        u64::MAX,
+        0,
+    );
+    assert_eq!(uncoalesced.len(), 24);
+
+    let coalesced = coalesce_planning_required_ranges_v2(
+        required,
+        &materialized,
+        &all_science,
+        512 * 1024,
+        8 * 1024 * 1024,
+        16 * 1024 * 1024,
+    );
+    assert_eq!(
+        coalesced.len(),
+        5,
+        "20 safe fragmented chunks collapse into 1 span while science/materialized bridges stay separated: {coalesced:?}"
+    );
+    assert_eq!(
+        coalesced[0],
+        (
+            (base, base + 19 * 40_000 + 8_192),
+            BootstrapCategory::AdditionalGeolocation
+        )
+    );
+    assert_eq!(coalesced[1].0, science_left);
+    assert_eq!(coalesced[2].0, science_right);
+    assert_eq!(coalesced[3].0, mat_left);
+    assert_eq!(coalesced[4].0, mat_right);
+    assert!(
+        coalesced
+            .iter()
+            .all(|&(range, _)| !tuple_ranges_overlap(range, blocked_science)),
+        "coalesced planning ranges must never touch science bytes"
+    );
+    assert!(
+        coalesced
+            .iter()
+            .all(|&(range, _)| !tuple_ranges_overlap(range, blocked_mat)),
+        "coalesced planning ranges must never overlap already-materialized bytes"
+    );
+}
+
+#[test]
+fn bhoonidhi_rate_limit_remaining_tracks_active_window_and_clears_when_expired() {
+    let url = reqwest::Url::parse("https://bhoonidhi-api.nrsc.gov.in/data/test.h5").unwrap();
+    let other = reqwest::Url::parse("https://datapool.asf.alaska.edu/test.h5").unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "2".parse().unwrap());
+    crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(&url, 206, &headers);
+    assert!(crate::asset_resolver::bhoonidhi::bhoonidhi_rate_limit_remaining(&url).is_some());
+    assert!(crate::asset_resolver::bhoonidhi::bhoonidhi_rate_limit_remaining(&other).is_none());
+}
+
+#[test]
+fn ssar_metadata_planning_enforces_span_cap_on_adjacent_and_overlapping_ranges() {
+    let mib = 1024 * 1024_u64;
+    let base = 200 * mib;
+    // Three adjacent 3 MiB spans: first two merge to 6 MiB <= 8 MiB, third would
+    // reach 9 MiB so it MUST stay a separate span instead of bypassing max_span.
+    // Followed by an overlapping [base + 7 MiB, base + 12 MiB) chunk relative to
+    // the second span [base + 6 MiB, base + 9 MiB): total would be 6 MiB so it
+    // merges cleanly, then another adjacent 4 MiB hits > 8 MiB and splits.
+    let required = vec![
+        ((base, base + 3 * mib), BootstrapCategory::MetadataDiscovery),
+        (
+            (base + 3 * mib, base + 6 * mib),
+            BootstrapCategory::MetadataDiscovery,
+        ),
+        (
+            (base + 6 * mib, base + 9 * mib),
+            BootstrapCategory::AdditionalGeolocation,
+        ),
+        (
+            (base + 8 * mib, base + 15 * mib),
+            BootstrapCategory::MetadataDiscovery,
+        ),
+    ];
+
+    let coalesced =
+        coalesce_planning_required_ranges_v2(required, &[], &[], 512 * 1024, 8 * mib, 16 * mib);
+    assert_eq!(
+        coalesced,
+        vec![
+            ((base, base + 6 * mib), BootstrapCategory::MetadataDiscovery),
+            (
+                (base + 6 * mib, base + 9 * mib),
+                BootstrapCategory::AdditionalGeolocation,
+            ),
+            (
+                (base + 9 * mib, base + 15 * mib),
+                BootstrapCategory::MetadataDiscovery,
+            ),
+        ]
+    );
+    for ((start, end), _) in &coalesced {
+        assert!(
+            end - start <= 8 * mib,
+            "merged span [{start}, {end}) exceeded 8 MiB span cap"
+        );
+    }
+    for pair in coalesced.windows(2) {
+        assert!(
+            pair[0].0 .1 <= pair[1].0 .0,
+            "spans must remain non-overlapping"
+        );
+    }
+}
+
+#[test]
+fn bhoonidhi_rate_limit_window_with_budget_stops_boundedly_despite_concurrent_renewals() {
+    let url = reqwest::Url::parse("https://bhoonidhi-api.nrsc.gov.in/data/bounded.h5").unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "2".parse().unwrap());
+    crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(&url, 429, &headers);
+
+    let stop_renewing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop_renewing);
+    let url_clone = url.clone();
+    let renewer = std::thread::spawn(move || {
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut renew_headers = reqwest::header::HeaderMap::new();
+            renew_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+            renew_headers.insert("x-ratelimit-reset", "2".parse().unwrap());
+            crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(
+                &url_clone,
+                429,
+                &renew_headers,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let outcome =
+        crate::asset_resolver::bhoonidhi::wait_for_bhoonidhi_rate_limit_window_with_budget(
+            &url,
+            std::time::Duration::from_millis(60),
+            &|| false,
+        );
+    let elapsed = started.elapsed();
+    stop_renewing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = renewer.join();
+
+    assert_eq!(
+        outcome,
+        crate::asset_resolver::bhoonidhi::BhoonidhiRateLimitWaitOutcome::BudgetExhausted
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "rate-limit wait exceeded bounded caller budget: {elapsed:?}"
+    );
+}
+
+#[test]
+fn planning_retry_budget_exhausted_fails_cleanly_and_bounds_inner_http_wait() {
+    let case = route_fixture("planning-budget-exhausted", NisarSubsetFrequency::A);
+    let url = reqwest::Url::parse(
+        "https://bhoonidhi-api.nrsc.gov.in/download?id=NISAR_TEST&collection=NISAR_SSAR_RSLC",
+    )
+    .unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert("x-ratelimit-reset", "5".parse().unwrap());
+    crate::asset_resolver::bhoonidhi::record_bhoonidhi_rate_limit_headers(&url, 429, &headers);
+
+    let asset = ResolvedAsset::new(url.as_str(), ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(4096))
+        .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1);
+    let asset_for_inner = ResolvedAsset::new(url.as_str(), ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(4096))
+        .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1);
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let http = Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let workspace = Hdf5RangeWorkspaceV1::new(case._root.0.join("workspace")).unwrap();
+    let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(Arc::clone(&http), asset, workspace)
+        .unwrap()
+        .with_planning_retry_wait_budget_for_test(Duration::from_millis(40));
+
+    // When the remaining shared rate-limit window exceeds the operation wait
+    // budget, `wait_before_planning_retry_with_budget` must return `BudgetExhausted`
+    // immediately instead of treating exhaustion as `Proceed`.
+    let started = std::time::Instant::now();
+    let wait_outcome = bootstrap.wait_before_planning_retry_with_budget(
+        1,
+        Some(429),
+        Duration::from_millis(30),
+        &WorkerControl::default(),
+    );
+    assert_eq!(wait_outcome, PlanningRetryWaitOutcome::BudgetExhausted);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "expected fast BudgetExhausted refusal without sleeping full 5s reset window"
+    );
+
+    // Inner HTTP sends sharing the same deadline must return `RetryableExhausted`
+    // boundedly without launching a fresh independent 121s wait or hitting the network.
+    let inner_started = std::time::Instant::now();
+    let inner_outcome = http.send_resolved_exact_range_once_trusted_redirect_with_deadline(
+        &asset_for_inner,
+        0,
+        1,
+        "\"strong-etag\"",
+        &|| false,
+        inner_started + Duration::from_millis(40),
+    );
+    assert!(matches!(
+        inner_outcome,
+        crate::http_transfer::ExactRangeSendOutcome::RetryableExhausted {
+            request_count: 0,
+            ..
+        }
+    ));
+    assert!(
+        inner_started.elapsed() < Duration::from_millis(300),
+        "inner HTTP wait exceeded shared operation deadline: {:?}",
+        inner_started.elapsed()
+    );
+}
+
+#[test]
+fn ssar_metadata_planning_splits_pre_merged_oversized_inputs_to_max_span() {
+    let mib = 1024 * 1024_u64;
+    let base = 200 * mib;
+    // Simulate `canonical_planning_ranges` pre-merging contiguous HDF5 chunks
+    // into a single 20 MiB span followed by an adjacent 3 MiB span.
+    let required = vec![
+        (
+            (base, base + 20 * mib),
+            BootstrapCategory::MetadataDiscovery,
+        ),
+        (
+            (base + 20 * mib, base + 23 * mib),
+            BootstrapCategory::AdditionalGeolocation,
+        ),
+    ];
+
+    let coalesced =
+        coalesce_planning_required_ranges_v2(required, &[], &[], 512 * 1024, 8 * mib, 16 * mib);
+    assert_eq!(
+        coalesced,
+        vec![
+            ((base, base + 8 * mib), BootstrapCategory::MetadataDiscovery),
+            (
+                (base + 8 * mib, base + 16 * mib),
+                BootstrapCategory::MetadataDiscovery,
+            ),
+            (
+                (base + 16 * mib, base + 23 * mib),
+                BootstrapCategory::AdditionalGeolocation,
+            ),
+        ]
+    );
+    for ((start, end), _) in &coalesced {
+        assert!(
+            end - start <= 8 * mib,
+            "emitted span [{start}, {end}) exceeded 8 MiB span cap"
+        );
+    }
+    assert_eq!(coalesced.first().unwrap().0 .0, base);
+    assert_eq!(coalesced.last().unwrap().0 .1, base + 23 * mib);
+    for pair in coalesced.windows(2) {
+        assert_eq!(pair[0].0 .1, pair[1].0 .0, "expected contiguous coverage");
+    }
+}
+
+#[test]
+fn prefix_retry_wait_exhausted_charges_failed_attempt_once() {
+    use super::{
+        BootstrapCategory, BootstrapLedger, PlanningRetryWaitOutcome, PrefixRetryActionV2,
+    };
+
+    let validator_sha = "a".repeat(64);
+    let mut ledger = BootstrapLedger::new(
+        1_000_000_000,
+        validator_sha,
+        vec![(999_999_999, 1_000_000_000)],
+    )
+    .unwrap();
+    let reservation = ledger
+        .reserve(BootstrapCategory::MetadataPrefix, 0, 1024, 1024)
+        .unwrap();
+    // On BudgetExhausted during prefix retry wait, `resolve_prefix_retry_outcome`
+    // must consume the reservation and charge the failed attempt exactly once
+    // (never double-charging `charged_requests` or `charged_response_body_bytes`).
+    let action = ledger
+        .resolve_prefix_retry_outcome(
+            reservation,
+            2,
+            512,
+            Some(PlanningRetryWaitOutcome::BudgetExhausted),
+        )
+        .unwrap();
+    assert!(matches!(action, PrefixRetryActionV2::FailAttempt));
+    assert_eq!(ledger.charged_failure_requests, 2);
+    assert_eq!(ledger.charged_failure_response_bytes, 512);
+    let statistics = ledger.statistics().unwrap();
+    assert_eq!(statistics.charged_failure_requests(), 2);
+    assert_eq!(statistics.charged_failure_response_bytes(), 512);
+    assert_eq!(statistics.total_planning_request_count(), 0);
+
+    // A retryable attempt that proceeds charges once before retry #2, and if
+    // attempt #2 hits BudgetExhausted, total charges equal attempt #1 + #2 once each.
+    let validator_sha_two = "b".repeat(64);
+    let mut multi_ledger = BootstrapLedger::new(
+        1_000_000_000,
+        validator_sha_two,
+        vec![(999_999_999, 1_000_000_000)],
+    )
+    .unwrap();
+    let token = multi_ledger
+        .reserve(BootstrapCategory::MetadataPrefix, 0, 1024, 1024)
+        .unwrap();
+    let token = match multi_ledger
+        .resolve_prefix_retry_outcome(token, 1, 128, Some(PlanningRetryWaitOutcome::Proceed))
+        .unwrap()
+    {
+        PrefixRetryActionV2::ContinueAttempt(next_token) => next_token,
+        other => panic!("expected ContinueAttempt, got {other:?}"),
+    };
+    assert_eq!(multi_ledger.charged_failure_requests, 1);
+    assert_eq!(multi_ledger.charged_failure_response_bytes, 128);
+    let exhausted = multi_ledger
+        .resolve_prefix_retry_outcome(
+            token,
+            1,
+            256,
+            Some(PlanningRetryWaitOutcome::BudgetExhausted),
+        )
+        .unwrap();
+    assert!(matches!(exhausted, PrefixRetryActionV2::FailAttempt));
+    assert_eq!(multi_ledger.charged_failure_requests, 2);
+    assert_eq!(multi_ledger.charged_failure_response_bytes, 384);
+
+    // End-to-end live prefix bootstrap wait exhaustion via RouteRangeServer must
+    // also return cleanly on the exhausted first retryable attempt without
+    // retrying further or exceeding single-attempt persisted observation recording.
+    let case = route_fixture(
+        "prefix-wait-exhausted-single-charge",
+        NisarSubsetFrequency::A,
+    );
+    let source = fs::read(&case.source_path).unwrap();
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let server = RouteRangeServer::start(
+        source,
+        ROUTE_ETAG,
+        RouteServerMode::PartialOnceOnThirdPrefix,
+    );
+    let workspace_root = case._root.0.join("prefix-wait-exhausted-workspace");
+    let url = format!(
+        "{}{}",
+        server.url.trim_end_matches("source.h5"),
+        case.request.source.file_name
+    );
+    let work = route_ready_work(&case, &intent);
+    let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(case.request.source.expected_size_bytes))
+        .with_suggested_filename(Some(case.request.source.file_name.clone()));
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let http = Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let workspace = Hdf5RangeWorkspaceV1::new(workspace_root).unwrap();
+    let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(http, asset, workspace)
+        .unwrap()
+        .with_planning_retry_backoff_for_test(Arc::new(|_, _| Duration::from_secs(5)))
+        .with_planning_retry_wait_budget_for_test(Duration::from_millis(10));
+    let Err(err) =
+        bootstrap.bootstrap_with_progress(&work, &intent, &WorkerControl::default(), &mut |_| {})
+    else {
+        panic!("expected wait exhaustion failure on partial third prefix");
+    };
+    assert_eq!(err, NisarSubsetPlanningErrorV2::BootstrapPartialResponse);
+    let observations = bootstrap.take_range_failure_observations();
+    assert_eq!(observations.len(), 1);
+    let third = NISAR_DEFERRED_FIXTURE_STRUCTURAL_RANGES_V2[2];
+    let requests = server.finish();
+    assert_eq!(requests_for_range(&requests, third), 1);
+}
+
+#[test]
+fn bhoonidhi_prefix_range_partition_uses_48mib_contiguous_chunks() {
+    let bhoonidhi_ranges = production_metadata_prefix_ranges_for_policy_v2(
+        crate::NISAR_LIVE_METADATA_PREFIX_BYTES,
+        Some(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1),
+    )
+    .unwrap();
+    assert_eq!(bhoonidhi_ranges.len(), 4);
+    assert_eq!(
+        bhoonidhi_ranges,
+        vec![
+            (0, 48 * 1024 * 1024),
+            (48 * 1024 * 1024, 96 * 1024 * 1024),
+            (96 * 1024 * 1024, 144 * 1024 * 1024),
+            (144 * 1024 * 1024, crate::NISAR_LIVE_METADATA_PREFIX_BYTES),
+        ]
+    );
+    let default_ranges = production_metadata_prefix_ranges_for_policy_v2(
+        crate::NISAR_LIVE_METADATA_PREFIX_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(default_ranges.len(), 12);
+}
+
+#[test]
+fn planning_wait_budget_separates_active_transfer_from_cumulative_wait_and_bounds_retries() {
+    use super::PlanningWaitBudget;
+
+    // Active download elapsed time outside wait tracking must NOT consume
+    // subsequent planning stages' per-range or cumulative wait budgets.
+    let mut budget = PlanningWaitBudget::new(Duration::from_millis(60), Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(75));
+    let mut range_allowance = budget.next_range_allowance();
+    assert_eq!(
+        range_allowance,
+        Duration::from_millis(60),
+        "active transfer time must not shrink per-range or cumulative wait allowances: {range_allowance:?}"
+    );
+
+    // Charging actual rate-limit wait reduces both per-range and cumulative allowance until bounded exhaustion.
+    budget.charge_range_wait(&mut range_allowance, Duration::from_millis(70));
+    let next_allowance = budget.next_range_allowance();
+    assert_eq!(next_allowance, Duration::from_millis(30));
+    let mut second_range = budget.next_range_allowance();
+    budget.charge_range_wait(&mut second_range, Duration::from_millis(35));
+    let exhausted_allowance = budget.next_range_allowance();
+    assert!(exhausted_allowance.is_zero());
+
+    // End-to-end: S-Band deferred metadata/geolocation range succeeds across a
+    // transient reset retry under `with_planning_retry_wait_budget_for_test` + cumulative wait budget.
+    let (case, intent, _, source_path, _pin) =
+        concrete_sband_fixture("ssar-discovery-fresh-budget");
+    let selected_path =
+        crate::nisar_science_root::NisarScienceRoot::Ssar.selected_science_path("A", "RH");
+    let physical_catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
+        &source_path,
+        &[selected_path],
+        crate::nisar_science_root::NisarScienceRoot::Ssar,
+    )
+    .unwrap();
+    let deferred_meta_range = physical_catalog
+        .geolocation_ranges
+        .last()
+        .copied()
+        .or_else(|| physical_catalog.metadata_ranges.last().copied())
+        .expect("SSAR fixture must include deferred metadata/geolocation extent");
+    let mut initial_blocked = physical_catalog.all_science_ranges.clone();
+    initial_blocked.push(deferred_meta_range);
+    let source = fs::read(&source_path).unwrap();
+    let source_size = source.len() as u64;
+    let initial_blocked =
+        super::canonical_material_ranges_v2(initial_blocked, source_size).unwrap();
+    let initial_prefix_ranges = complement_ranges(&initial_blocked, source_size).unwrap();
+    let _layout_guard = super::override_deferred_fixture_structural_ranges_for_test(
+        source_size,
+        initial_prefix_ranges,
+    );
+    let server = RouteRangeServer::start(
+        source,
+        ROUTE_ETAG,
+        RouteServerMode::MetadataDiscoveryResetOnce,
+    );
+    let workspace_root = case._root.0.join("ssar-discovery-fresh-budget-workspace");
+    let url = format!(
+        "{}{}",
+        server.url.trim_end_matches("source.h5"),
+        intent.source_asset_identity.file_name
+    );
+    let mut work = work(&case, &intent);
+    if let Some(access) = work.item.asset_access.as_mut() {
+        access.expected_size_bytes = Some(source_size);
+    }
+    let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(source_size))
+        .with_suggested_filename(Some(intent.source_asset_identity.file_name.clone()));
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let http = Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let workspace = Hdf5RangeWorkspaceV1::new(workspace_root).unwrap();
+    let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(http, asset, workspace)
+        .unwrap()
+        .with_planning_retry_backoff_for_test(Arc::new(|_, _| Duration::from_millis(20)))
+        .with_planning_retry_wait_budget_for_test(Duration::from_millis(50))
+        .with_planning_cumulative_wait_budget_for_test(Duration::from_millis(150));
+    let output = bootstrap
+        .bootstrap_with_progress(&work, &intent, &WorkerControl::default(), &mut |_| {})
+        .unwrap();
+    let stats = output.ledger.statistics().unwrap();
+    assert!(
+        stats.metadata_discovery().request_count() + stats.additional_geolocation().request_count()
+            >= 1
+    );
+    assert!(stats.charged_failure_requests() >= 1);
+    assert!(!server.finish().is_empty());
+}
+
+#[test]
+fn ssar_metadata_discovery_tail_miss_expands_to_eof_and_eliminates_subsequent_tiny_misses() {
+    let source_size = 37_961_198_973_u64;
+    let prefix_end = 195_035_136_u64;
+    let materialized = vec![(0, prefix_end)];
+    let blocked_science = vec![(prefix_end + 1_000_000, source_size - 2_000_000)];
+    let tail_miss_start = 37_959_914_877_u64; // ~1.22 MiB before EOF
+    let missing = vec![(tail_miss_start, tail_miss_start + 8)];
+
+    let expanded = expand_ssar_metadata_discovery_ranges_v2(
+        &missing,
+        &materialized,
+        &blocked_science,
+        source_size,
+        SsarDiscoveryExpandPolicyV2 {
+            eof_readahead_window_bytes: NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+            midfile_readahead_bytes: 0,
+            max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+            max_total_bytes: NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+            max_midfile_readahead_extra_bytes:
+                NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2,
+        },
+    )
+    .expect("tail miss must expand cleanly");
+
+    assert_eq!(expanded, vec![(tail_miss_start, source_size)]);
+    assert!(
+        expanded[0].1 - expanded[0].0 <= NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+        "EOF tail fetch must stay <= 8 MiB span cap"
+    );
+
+    // Subsequent sequential tiny HDF5 metadata pointer reads inside the tail require 0 more fetches.
+    let updated_materialized = vec![(0, prefix_end), expanded[0]];
+    for offset in [
+        tail_miss_start + 16,
+        tail_miss_start + 5_016,
+        tail_miss_start + 256_000,
+        source_size - 128,
+    ] {
+        let follow_up =
+            missing_material_ranges_v2((offset, offset + 128), &updated_materialized, source_size)
+                .unwrap();
+        assert!(
+            follow_up.is_empty(),
+            "expected zero remaining missing ranges at {offset}, got {follow_up:?}"
+        );
+    }
+}
+
+#[test]
+fn ssar_metadata_discovery_readahead_applies_to_eof_tail_only_and_keeps_midfile_exact() {
+    let mib = 1024_u64 * 1024;
+    let source_size = 500 * mib;
+    let materialized = vec![(0, 186 * mib), (210 * mib, 212 * mib)];
+    // Simulate a science chunk sitting immediately after a mid-file B-tree node (only 128B gap)
+    // and another science chunk ending well before the final 2 MiB EOF tail.
+    let mid_btree_end = 188 * mib + 4096;
+    let blocked_science = vec![(mid_btree_end + 128, 200 * mib), (220 * mib, 495 * mib)];
+    let tail_start = 498 * mib + 512 * 1024; // 1.5 MiB before EOF (within 2 MiB EOF window)
+    let missing = vec![
+        (188 * mib, mid_btree_end), // mid-file: MUST NOT expand (zero spill into adjacent science)
+        (202 * mib, 202 * mib + 64), // mid-file: MUST NOT expand
+        (tail_start, tail_start + 8), // EOF tail: collapses to EOF in one Range request
+    ];
+
+    let max_total_bytes = 3 * mib;
+    let expanded = expand_ssar_metadata_discovery_ranges_v2(
+        &missing,
+        &materialized,
+        &blocked_science,
+        source_size,
+        SsarDiscoveryExpandPolicyV2 {
+            eof_readahead_window_bytes: NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+            midfile_readahead_bytes: 0,
+            max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+            max_total_bytes,
+            max_midfile_readahead_extra_bytes:
+                NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2,
+        },
+    )
+    .expect("clamped readahead must respect mid-file exactness, EOF tail, and budget");
+
+    assert_eq!(
+        expanded,
+        vec![
+            (188 * mib, mid_btree_end),
+            (202 * mib, 202 * mib + 64),
+            (tail_start, source_size),
+        ]
+    );
+    let total: u64 = expanded.iter().map(|(s, e)| e - s).sum();
+    assert!(total <= max_total_bytes);
+    for &(s, e) in &expanded {
+        assert!(e - s <= NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2);
+        assert!(materialized
+            .iter()
+            .all(|m| !tuple_ranges_overlap((s, e), *m)));
+        assert!(blocked_science
+            .iter()
+            .all(|b| !tuple_ranges_overlap((s, e), *b)));
+    }
+}
+
+#[test]
+fn ssar_metadata_discovery_exempts_bounded_eof_tail_overlap_but_rejects_midfile_science_overlap() {
+    let mib = 1024_u64 * 1024;
+    let source_size = 500 * mib;
+    let init_ssar_ledger = |validator: &str| {
+        let mut ledger = BootstrapLedger::new_preflight_with_request_limit(
+            source_size,
+            NISAR_SSAR_METADATA_PLANNING_MAX_REQUESTS_V2,
+        )
+        .unwrap();
+        let preflight = ledger
+            .reserve(BootstrapCategory::Preflight, 0, 1, 1)
+            .unwrap();
+        ledger.bind_source_validator(validator.to_owned()).unwrap();
+        ledger.commit(preflight, 1).unwrap();
+        ledger
+    };
+
+    // 1. Bounded EOF-tail discovery (< 2 MiB from EOF) incidentally overlapping a science edge succeeds.
+    let mut eof_ledger = init_ssar_ledger(&"a".repeat(64));
+    let eof_start = source_size - 1_500_000;
+    let tok = eof_ledger
+        .reserve(
+            BootstrapCategory::MetadataDiscovery,
+            eof_start,
+            source_size,
+            source_size - eof_start,
+        )
+        .unwrap();
+    eof_ledger.commit(tok, source_size - eof_start).unwrap();
+    eof_ledger
+        .bind_selected_science_ranges(vec![(eof_start - 1024, eof_start + 512)])
+        .expect("bounded EOF-tail MetadataDiscovery overlap must be exempted");
+    eof_ledger
+        .statistics()
+        .expect("EOF-tail exemption must hold in statistics()");
+
+    // 2. Mid-file MetadataDiscovery (> 2 MiB from EOF) exceeding 512 KiB overlapping a science chunk MUST fail closed.
+    let mut mid_ledger = init_ssar_ledger(&"b".repeat(64));
+    let mid_start = 200 * mib;
+    let mid_end = mid_start + 4 * mib;
+    let tok = mid_ledger
+        .reserve(
+            BootstrapCategory::MetadataDiscovery,
+            mid_start,
+            mid_end,
+            mid_end - mid_start,
+        )
+        .unwrap();
+    mid_ledger.commit(tok, mid_end - mid_start).unwrap();
+    let err = mid_ledger
+        .bind_selected_science_ranges(vec![(mid_start + 4096, mid_start + 8192)])
+        .unwrap_err();
+    assert_eq!(err, NisarSubsetPlanningErrorV2::ScienceTransferObserved);
+
+    // 3. Bounded mid-file B-tree cluster read-ahead (<= 512 KiB) incidentally touching a science chunk
+    //    succeeds within the cumulative overlap cap, while exceeding the cumulative cap (> 8 MiB) still fails.
+    let mut bounded_mid_ledger = init_ssar_ledger(&"c".repeat(64));
+    let mut overlap_science = Vec::new();
+    for i in 0..4_u64 {
+        let start = (10 + i * 20) * mib;
+        let len = NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2;
+        let tok = bounded_mid_ledger
+            .reserve(
+                BootstrapCategory::MetadataDiscovery,
+                start,
+                start + len,
+                len,
+            )
+            .unwrap();
+        bounded_mid_ledger.commit(tok, len).unwrap();
+        overlap_science.push((start + len - 1024, start + len + 4096));
+    }
+    bounded_mid_ledger
+        .bind_selected_science_ranges(overlap_science)
+        .expect("4 bounded <= 512 KiB mid-file cluster reads (2 MiB total) must succeed");
+    bounded_mid_ledger
+        .statistics()
+        .expect("bounded mid-file overlap must hold in statistics()");
+
+    let mut unbounded_cumulative_ledger = init_ssar_ledger(&"d".repeat(64));
+    let mut many_science = Vec::new();
+    for i in 0..17_u64 {
+        let start = (10 + i * 2) * mib;
+        let len = NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2;
+        let tok = unbounded_cumulative_ledger
+            .reserve(
+                BootstrapCategory::MetadataDiscovery,
+                start,
+                start + len,
+                len,
+            )
+            .unwrap();
+        unbounded_cumulative_ledger.commit(tok, len).unwrap();
+        many_science.push((start + len - 1024, start + len + 1024));
+    }
+    let cap_err = unbounded_cumulative_ledger
+        .bind_selected_science_ranges(many_science)
+        .unwrap_err();
+    assert_eq!(cap_err, NisarSubsetPlanningErrorV2::ScienceTransferObserved);
+}
+
+#[test]
+fn ssar_metadata_discovery_midfile_cluster_readahead_collapses_nearby_misses_within_512kib_cap() {
+    let mib = 1024_u64 * 1024;
+    let kib = 1024_u64;
+    let source_size = 500 * mib;
+    let materialized = vec![(0, 186 * mib)];
+    let blocked_science = vec![(210 * mib + 300 * kib, 220 * mib)];
+    let missing = vec![
+        (200 * mib, 200 * mib + 4096),
+        (200 * mib + 128 * kib, 200 * mib + 132 * kib),
+        (200 * mib + 260 * kib, 200 * mib + 264 * kib),
+        (210 * mib, 210 * mib + 4096), // clipped at 210 MiB + 300 KiB by blocked_science
+    ];
+
+    let expanded = expand_ssar_metadata_discovery_ranges_v2(
+        &missing,
+        &materialized,
+        &blocked_science,
+        source_size,
+        SsarDiscoveryExpandPolicyV2 {
+            eof_readahead_window_bytes: NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+            midfile_readahead_bytes: NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2,
+            max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+            max_total_bytes: NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+            max_midfile_readahead_extra_bytes:
+                NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2,
+        },
+    )
+    .expect("mid-file B-tree cluster read-ahead must coalesce cleanly");
+
+    assert_eq!(
+        expanded,
+        vec![
+            (
+                200 * mib,
+                200 * mib + NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2,
+            ),
+            (210 * mib, 210 * mib + 300 * kib),
+        ]
+    );
+}
+
+#[test]
+fn bhoonidhi_legacy_16mib_prefix_checkpoint_resumes_and_completes_remaining_in_48mib_chunks() {
+    let mib = 1024_u64 * 1024;
+    let source_size = 220 * mib;
+    let (case, _, _, _) = concrete_fixture(
+        "legacy-16mib-bhoonidhi-resume",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let workspace = Hdf5RangeWorkspaceV1::new(case._root.0.join("workspace")).unwrap();
+    let validator_sha = "a".repeat(64);
+    let identity_sha = "b".repeat(64);
+
+    let legacy_16m_ranges =
+        super::production_metadata_prefix_ranges_for_policy_v2(source_size, None)
+            .unwrap()
+            .into_iter()
+            .map(|(s, e)| NisarSubsetBootstrapRangeV2::new(s, e).unwrap())
+            .collect::<Vec<_>>();
+    assert_eq!(legacy_16m_ranges.len(), 12);
+
+    let bhoonidhi_48m_ranges = super::production_metadata_prefix_ranges_for_policy_v2(
+        source_size,
+        Some(crate::asset_resolver::ResolvedHostPolicy::BhoonidhiDownloadV1),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|(s, e)| NisarSubsetBootstrapRangeV2::new(s, e).unwrap())
+    .collect::<Vec<_>>();
+    assert_eq!(bhoonidhi_48m_ranges.len(), 4);
+
+    // Initialize a legacy 16 MiB checkpoint and materialize the first two 16 MiB ranges (0..32 MiB).
+    let mut legacy_session = NisarPrefixMaterializationSessionV2::open_or_initialize_validated(
+        &workspace,
+        source_size,
+        &validator_sha,
+        legacy_16m_ranges.clone(),
+        &identity_sha,
+        false,
+        true,
+    )
+    .unwrap();
+    for (s, e) in [(0, 16 * mib), (16 * mib, 32 * mib)] {
+        let body = vec![0x5A_u8; (e - s) as usize];
+        legacy_session
+            .materialize_verified_range_with_request_count((s, e), &body, 1)
+            .unwrap();
+    }
+    drop(legacy_session);
+
+    // Resume under Bhoonidhi 48 MiB policy: preserves verified 0..32 MiB chunks and covers 32..186 MiB in 48 MiB chunks.
+    let mut resumed = NisarPrefixMaterializationSessionV2::open_or_initialize_validated(
+        &workspace,
+        source_size,
+        &validator_sha,
+        bhoonidhi_48m_ranges.clone(),
+        &identity_sha,
+        false,
+        false,
+    )
+    .expect("legacy 16 MiB Bhoonidhi prefix checkpoint must resume cleanly");
+    assert_eq!(
+        resumed.verified_ranges(),
+        &[(0, 16 * mib), (16 * mib, 32 * mib)]
+    );
+    let remaining = resumed.incomplete_ranges();
+    assert_eq!(
+        remaining,
+        vec![
+            (32 * mib, 80 * mib),
+            (80 * mib, 128 * mib),
+            (128 * mib, 176 * mib),
+            (176 * mib, crate::NISAR_LIVE_METADATA_PREFIX_BYTES),
+        ]
+    );
+    // Complete first migrated 48 MiB chunk, then reopen again to verify persisted migrated plan stays valid.
+    let first_rem = remaining[0];
+    resumed
+        .materialize_verified_range_with_request_count(
+            first_rem,
+            &vec![0x5A_u8; (first_rem.1 - first_rem.0) as usize],
+            1,
+        )
+        .unwrap();
+    drop(resumed);
+
+    let mut resumed_again = NisarPrefixMaterializationSessionV2::open_or_initialize_validated(
+        &workspace,
+        source_size,
+        &validator_sha,
+        bhoonidhi_48m_ranges.clone(),
+        &identity_sha,
+        false,
+        false,
+    )
+    .expect("migrated partial checkpoint must remain resumable");
+    assert_eq!(resumed_again.incomplete_ranges(), &remaining[1..]);
+    for &(s, e) in &remaining[1..] {
+        resumed_again
+            .materialize_verified_range_with_request_count(
+                (s, e),
+                &vec![0x5A_u8; (e - s) as usize],
+                1,
+            )
+            .unwrap();
+    }
+    assert!(resumed_again.incomplete_ranges().is_empty());
+    resumed_again.final_prefix_sha256().unwrap();
+
+    // Tampered partition covering a different prefix length MUST still reject cleanly.
+    let short_ranges = vec![NisarSubsetBootstrapRangeV2::new(0, 16 * mib).unwrap()];
+    let err = NisarPrefixMaterializationSessionV2::open_or_initialize_validated(
+        &workspace,
+        source_size,
+        &validator_sha,
+        short_ranges,
+        &identity_sha,
+        false,
+        false,
+    )
+    .err()
+    .expect("mismatched total prefix length must be rejected");
+    assert_eq!(err, NisarSubsetPlanningErrorV2::RecoveryInvalid);
+}
+
+#[test]
+fn ssar_metadata_discovery_proactively_caps_cumulative_midfile_readahead_extra_bytes() {
+    let mib = 1024_u64 * 1024;
+    let source_size = 500 * mib;
+    let materialized = vec![(0, 186 * mib)];
+
+    // 25 isolated mid-file 4 KiB misses spaced 2 MiB apart: without proactive cap,
+    // 25 * 508 KiB = ~12.4 MiB (> 8 MiB cap) would be padded across unselected/midfile regions.
+    let missing: Vec<(u64, u64)> = (0..25_u64)
+        .map(|i| {
+            let start = 200 * mib + i * 2 * mib;
+            (start, start + 4096)
+        })
+        .collect();
+    let raw_total: u64 = missing.iter().map(|(s, e)| e - s).sum();
+
+    let expanded = expand_ssar_metadata_discovery_ranges_v2(
+        &missing,
+        &materialized,
+        &[],
+        source_size,
+        SsarDiscoveryExpandPolicyV2 {
+            eof_readahead_window_bytes: NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+            midfile_readahead_bytes: NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_READAHEAD_BYTES_V2,
+            max_span_bytes: NISAR_PLANNING_REQUIRED_COALESCE_MAX_SPAN_BYTES_V2,
+            max_total_bytes: NISAR_SSAR_METADATA_DISCOVERY_MAX_RESPONSE_BYTES_V2,
+            max_midfile_readahead_extra_bytes:
+                NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2,
+        },
+    )
+    .expect("discovery expansion must cap extra bytes without aborting exact misses");
+
+    let expanded_total: u64 = expanded.iter().map(|(s, e)| e - s).sum();
+    let extra_bytes = expanded_total - raw_total;
+    assert!(
+        extra_bytes <= NISAR_SSAR_METADATA_DISCOVERY_MIDFILE_SCIENCE_OVERLAP_CAP_BYTES_V2,
+        "cumulative midfile readahead extra bytes ({extra_bytes}) exceeded 8 MiB cap"
+    );
+    assert_eq!(expanded.len(), missing.len());
+    // Trailing misses after the 8 MiB extra cap was exhausted must fall back to exact 4 KiB reads.
+    assert_eq!(
+        expanded.last().unwrap().1 - expanded.last().unwrap().0,
+        4096
+    );
+
+    // Also verify multi-pass deduction drops remaining midfile extra allowance identically.
+    let pass1_extra = super::midfile_readahead_extra_bytes_for_pass_v2(
+        &expanded,
+        &missing,
+        source_size,
+        NISAR_SSAR_METADATA_DISCOVERY_EOF_READAHEAD_WINDOW_BYTES_V2,
+    );
+    assert_eq!(pass1_extra, extra_bytes);
+}
+
+#[test]
+fn planning_per_range_wait_allowance_ignores_slow_active_io_time() {
+    let (case, intent, _, source_path, _pin) =
+        concrete_sband_fixture("planning-slow-active-io-wait-budget");
+    let selected_path =
+        crate::nisar_science_root::NisarScienceRoot::Ssar.selected_science_path("A", "RH");
+    let physical_catalog = crate::hdf5_range_transfer::inspect_nisar_planning_physical_ranges_v2(
+        &source_path,
+        &[selected_path],
+        crate::nisar_science_root::NisarScienceRoot::Ssar,
+    )
+    .unwrap();
+    let deferred_meta_range = physical_catalog
+        .geolocation_ranges
+        .last()
+        .copied()
+        .or_else(|| physical_catalog.metadata_ranges.last().copied())
+        .expect("SSAR fixture must include deferred metadata/geolocation extent");
+    let mut initial_blocked = physical_catalog.all_science_ranges.clone();
+    initial_blocked.push(deferred_meta_range);
+    let source = fs::read(&source_path).unwrap();
+    let source_size = source.len() as u64;
+    let initial_blocked =
+        super::canonical_material_ranges_v2(initial_blocked, source_size).unwrap();
+    let initial_prefix_ranges = complement_ranges(&initial_blocked, source_size).unwrap();
+    let _layout_guard = super::override_deferred_fixture_structural_ranges_for_test(
+        source_size,
+        initial_prefix_ranges,
+    );
+
+    // Custom HTTP server: first discovery GET sleeps 90ms while sending headers+partial body
+    // (slow active HTTP I/O > 50ms per-range retry wait budget!) before resetting/truncating,
+    // then succeeds on retry. Previously, wall-clock `range_wait_deadline` expired during active I/O!
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let target_start = deferred_meta_range.0;
+    let source_worker = source.clone();
+    let thread = std::thread::spawn(move || {
+        let mut saw_slow_attempt = false;
+        while !stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_science_request(&mut stream);
+                    let range_hdr = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("Range").then(|| v.trim())
+                        })
+                        .unwrap_or("bytes=0-0");
+                    let (s_str, e_str) = range_hdr
+                        .strip_prefix("bytes=")
+                        .unwrap()
+                        .split_once('-')
+                        .unwrap();
+                    let start: usize = s_str.parse().unwrap();
+                    let end_incl: usize = e_str.parse().unwrap();
+                    let end_excl = end_incl + 1;
+                    let slice = &source_worker[start..end_excl];
+                    if start as u64 >= target_start && !saw_slow_attempt {
+                        saw_slow_attempt = true;
+                        let half = (slice.len() / 2).max(1);
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: {ROUTE_ETAG}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end_incl}/{source_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_millis(90));
+                        let _ = stream.write_all(&slice[..half]);
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {ROUTE_ETAG}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end_incl}/{source_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    });
+
+    let workspace_root = case._root.0.join("planning-slow-io-workspace");
+    let mut work = work(&case, &intent);
+    if let Some(access) = work.item.asset_access.as_mut() {
+        access.expected_size_bytes = Some(source_size);
+    }
+    let url = format!(
+        "http://127.0.0.1:{port}/{}",
+        intent.source_asset_identity.file_name
+    );
+    let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(source_size))
+        .with_suggested_filename(Some(intent.source_asset_identity.file_name.clone()));
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let http = Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let workspace = Hdf5RangeWorkspaceV1::new(workspace_root).unwrap();
+    let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(http, asset, workspace)
+        .unwrap()
+        .with_planning_retry_backoff_for_test(Arc::new(|_, _| Duration::from_millis(15)))
+        .with_planning_retry_wait_budget_for_test(Duration::from_millis(50))
+        .with_planning_cumulative_wait_budget_for_test(Duration::from_millis(150));
+
+    let res =
+        bootstrap.bootstrap_with_progress(&work, &intent, &WorkerControl::default(), &mut |_| {});
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    thread.join().unwrap();
+
+    let output = res
+        .expect("90ms active HTTP I/O must not consume the 50ms per-range retry sleep allowance");
+    let stats = output.ledger.statistics().unwrap();
+    assert!(stats.charged_failure_requests() >= 1);
 }

@@ -519,6 +519,9 @@ export const shared = {
     transferredWithUnknownTotal: "已传输 {done} · 总量未知",
     estimatedTotal: "预计 ~{total}",
     transferredWithEstimatedTotal: "{done} / 预计 ~{total}",
+    planningSubset: "规划裁剪中",
+    planningSubsetBytes: "规划裁剪中 · 已读取 {done}",
+    planningSubsetWithEstimate: "规划裁剪中 · 预计总传输 ~{total}",
     failureReasonNotReturned: "失败原因未返回",
   },
   taskCardNaming: {
