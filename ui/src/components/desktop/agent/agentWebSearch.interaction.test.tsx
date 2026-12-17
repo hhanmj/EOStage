@@ -257,3 +257,63 @@ test("Agent conclusion and tool group render verified SourceLedger citations and
     "https://science.nasa.gov/mission/nisar/",
   ]);
 });
+
+test("AgentWebSearchSettingsTab aborts test connection when settings save fails", async () => {
+  let testCalls = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      webSearchSettingsGet: async () => ({
+        enabled: true,
+        provider: "searxng",
+        searxng_url: "https://searx.example.org",
+        allow_local_searxng: false,
+        api_keys_ready: {
+          tavily: false,
+          exa: false,
+          serper: false,
+          brave: false,
+        },
+      }),
+      webSearchSettingsSave: async () => {
+        throw new Error("SearXNG URL invalid: localhost blocked");
+      },
+      webSearchTest: async () => {
+        testCalls += 1;
+        return {
+          ok: true,
+          provider: "searxng",
+          result_count: 1,
+          latency_ms: 10,
+          message: "Connected",
+        };
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <AgentWebSearchSettingsTab />
+    </I18nProvider>
+  );
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("web-search-searxng-url-input") !== null, true);
+  });
+
+  fireEvent.change(view.getByTestId("web-search-searxng-url-input"), {
+    target: { value: "http://127.0.0.1:8080" },
+  });
+
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-test-btn"));
+  });
+
+  await waitFor(() => {
+    const statusText = view.getByTestId("web-search-status-banner").textContent ?? "";
+    assert.ok(statusText.includes("SearXNG URL invalid"), statusText);
+  });
+  assert.equal(testCalls, 0, "webSearchTest MUST NOT run after a failed save");
+});

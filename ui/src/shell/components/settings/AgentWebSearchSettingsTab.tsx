@@ -90,7 +90,7 @@ export function AgentWebSearchSettingsTab() {
       nextDrafts: Partial<Record<ByokProvider, string>>,
       nextCleared: Partial<Record<ByokProvider, boolean>>,
       announceSaved = true
-    ) => {
+    ): Promise<boolean> => {
       setSaving(true);
       try {
         const apiKeysPayload: Record<string, string | null> = {};
@@ -120,12 +120,14 @@ export function AgentWebSearchSettingsTab() {
             text: t("settings.webSearch.savedBanner"),
           });
         }
+        return true;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         setStatusMessage({
           tone: "error",
           text: t("settings.webSearch.saveFailed", { message: detail }),
         });
+        return false;
       } finally {
         setSaving(false);
       }
@@ -159,7 +161,10 @@ export function AgentWebSearchSettingsTab() {
     setTesting(true);
     setStatusMessage(null);
     try {
-      await persistSettings(settings, keyDrafts, clearedKeys, false);
+      const savedOk = await persistSettings(settings, keyDrafts, clearedKeys, false);
+      if (!savedOk) {
+        return;
+      }
       const res: AgentWebSearchTestResult = await testAgentWebSearchConnection();
       if (res.ok) {
         setStatusMessage({

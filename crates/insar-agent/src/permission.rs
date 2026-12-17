@@ -158,13 +158,14 @@ pub const STEERING_COMMANDS: &[&str] = &[
 /// requires desktop card approval + `AgentApprovalRow` audit persistence before
 /// execution.
 pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
-    matches!(
-        tool_id,
-        "gis_local_process"
-            | "gis_external_execute"
-            | "geo_vector_prepare"
-            | "geo_vector_vectorize"
-    )
+    tool_id.starts_with("mcp__")
+        || matches!(
+            tool_id,
+            "gis_local_process"
+                | "gis_external_execute"
+                | "geo_vector_prepare"
+                | "geo_vector_vectorize"
+        )
 }
 
 /// A1 §3 tiers. `Forbidden` is any step whose tool is not in the catalog.

@@ -432,6 +432,9 @@ impl UnifiedApplication for Fake {
     fn application_extension_tools(&self) -> Vec<insar_agent_model::ToolDescription> {
         self.extension_tools.lock().unwrap().clone()
     }
+    fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
+        tool_id == "mcp__demo__read_only_info"
+    }
     fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {
         if tool_id == "geo_vector_prepare"
             && input.get("job_id").and_then(Value::as_str) == Some("nonexistent-job")
@@ -16836,4 +16839,258 @@ fn web_search_and_fetch_populate_source_ledger_and_taint_blocks_auto_side_effect
     assert_eq!(conc_sources[0]["cited"], json!(true));
     assert_eq!(conc_sources[1]["source_id"], json!("S2"));
     assert_eq!(conc_sources[1]["cited"], json!(false));
+}
+
+#[test]
+fn web_metadata_stays_wrapped_and_error_response_sets_taint() {
+    use insar_agent_model::ToolDescription;
+
+    // Step 1: web_search returns results with title & snippet; host MUST strip unwrapped
+    // title/snippet from the tool result returned to model while keeping untrusted_content wrapped.
+    // Step 2: web_fetch fails with remote_touched=true; taint MUST still activate!
+    // Step 3: direct extension download after failed web_fetch MUST still be refused!
+    let search_turn = tool_turn("ws-wrap", "web_search", json!({"query": "sentinel1 docs"}));
+    let fail_fetch_turn = tool_turn(
+        "wf-err",
+        "web_fetch",
+        json!({"url": "https://example.org/broken"}),
+    );
+    let blocked_dl = tool_turn(
+        "dl-after-err",
+        "open_geodata_query",
+        json!({"dataset": "aws_sentinel1_grd", "tool_name": "download", "output_path": "x.zip"}),
+    );
+    let f = fixture(
+        "web-metadata-and-error-taint",
+        vec![
+            search_turn,
+            fail_fetch_turn,
+            blocked_dl,
+            raw_turn("Completed [S1]."),
+        ],
+    );
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "web_search".into(),
+            description: "web search".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "web_fetch".into(),
+            description: "web fetch".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "open_geodata_query".into(),
+            description: "open geodata".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+
+    // First sub-check: web_search only -> inspect trace tool_result to ensure raw title/snippet removed
+    let run_id = f
+        .host
+        .send(&f.session, "Check sentinel1 docs", SendContext::default())
+        .unwrap();
+    let _conc = f.wait_for("conclusion");
+
+    let run_dir = f.root.join("agent").join("runs").join(&run_id);
+    let trace_events = insar_agent::run::read_trace(&run_dir).unwrap();
+    let ws_res = trace_events
+        .iter()
+        .find(|e| e.kind == "tool_result" && e.payload["tool_id"] == "web_search")
+        .expect("web_search tool_result in trace");
+    let summary = &ws_res.payload["summary"];
+    for item in summary["results"].as_array().unwrap() {
+        assert!(
+            item.get("title").is_none(),
+            "raw title leaked outside envelope: {item}"
+        );
+        assert!(
+            item.get("snippet").is_none(),
+            "raw snippet leaked outside envelope: {item}"
+        );
+        assert!(item.get("source_id").is_some());
+    }
+    let wrapped = summary["untrusted_content"].as_str().unwrap();
+    assert!(wrapped.contains("<untrusted_web_content nonce=\""));
+    assert!(wrapped.contains("NISAR Mission Overview"));
+
+    // Second sub-check in a fresh session: FAILED remote web_fetch MUST still taint the session!
+    let f2 = fixture(
+        "web-error-taint-session2",
+        vec![
+            tool_turn(
+                "wf-fail",
+                "web_fetch",
+                json!({"url": "https://example.org/err"}),
+            ),
+            tool_turn(
+                "dl-blocked",
+                "open_geodata_query",
+                json!({"dataset": "aws_sentinel1_grd", "tool_name": "download", "output_path": "y.zip"}),
+            ),
+            raw_turn("Refused after failed fetch."),
+        ],
+    );
+    *f2.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "web_fetch".into(),
+            description: "web fetch".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "open_geodata_query".into(),
+            description: "open geodata".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    *f2.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": false,
+        "tool_id": "web_fetch",
+        "remote_touched": true,
+        "error": "UNSUPPORTED_CONTENT_TYPE: remote resource returned a non-text or unsupported media type"
+    }));
+    f2.host
+        .permission_mode_set_session(&f2.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f2.host
+        .send(
+            &f2.session,
+            "Fetch broken url and download",
+            SendContext::default(),
+        )
+        .unwrap();
+    let _conc2 = f2.wait_for("conclusion");
+
+    let page2 = f2.host.stream_poll(&f2.session, 0).unwrap();
+    let dl_failed2 = page2
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "tool_round"
+                && e.payload["call_id"] == "dl-blocked"
+                && e.payload["status"] == "failed"
+        })
+        .expect("download after failed remote fetch must still be blocked by taint");
+    assert_eq!(dl_failed2.payload["tool_id"], json!("open_geodata_query"));
+}
+
+#[test]
+fn web_taint_persists_across_turns_and_gates_mutating_mcp_tools() {
+    use insar_agent_model::ToolDescription;
+
+    // Turn 1: activate MCP, ingest web_search, execute read-only MCP (allowed) + mutating MCP (blocked), conclude.
+    // Turn 2: under FullAccess WITHOUT new web calls, propose_plan(pause_plan) MUST still require confirm_card!
+    let activate_mcp = tool_turn("act-mcp", "toolset_activate", json!({"toolsets": ["mcp"]}));
+    let search_turn = tool_turn("ws-t1", "web_search", json!({"query": "sentinel1"}));
+    let ro_mcp = tool_turn("mcp-ro", "mcp__demo__read_only_info", json!({"q": "info"}));
+    let mut_mcp = tool_turn(
+        "mcp-mut",
+        "mcp__demo__write_file",
+        json!({"path": "out.txt"}),
+    );
+    let turn1_done = raw_turn("Turn 1 complete [S1].");
+
+    let turn2_plan = tool_turn("plan-t2", "propose_plan", pause_plan(1));
+    let turn2_done = raw_turn("Turn 2 approved and done.");
+
+    let f = fixture(
+        "web-taint-multiturn-mcp",
+        vec![
+            activate_mcp,
+            search_turn,
+            ro_mcp,
+            mut_mcp,
+            turn1_done,
+            turn2_plan,
+            turn2_done,
+        ],
+    );
+    {
+        let mut store = f.host.service().store.lock().unwrap();
+        seed_task(&mut store, &f.root);
+    }
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        ToolDescription {
+            name: "toolset_activate".into(),
+            description: "activate".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "web_search".into(),
+            description: "web search".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "mcp__demo__read_only_info".into(),
+            description: "ro mcp".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "mcp__demo__write_file".into(),
+            description: "mutating mcp".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+
+    // Execute Turn 1
+    f.host
+        .send(
+            &f.session,
+            "Search docs and test mcp",
+            SendContext::default(),
+        )
+        .unwrap();
+    let c1 = f.wait_for("conclusion");
+
+    let calls = f.fake.extension_calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|(n, _)| n == "mcp__demo__read_only_info"),
+        "read-only MCP tool should remain allowed: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|(n, _)| n == "mcp__demo__write_file"),
+        "mutating MCP tool MUST NEVER execute directly under web taint: {calls:?}"
+    );
+
+    // Execute Turn 2 in the SAME session: sticky taint MUST park propose_plan for confirmation even in FullAccess!
+    let run2 = f
+        .host
+        .send(&f.session, "Now pause task-a", SendContext::default())
+        .unwrap();
+    let card = f.wait_for("confirm_card");
+    assert_eq!(card.payload["run_id"], json!(run2));
+    f.host
+        .plan_approve(
+            card.payload["plan_id"].as_str().unwrap(),
+            card.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let c2 = loop {
+        let page = f.host.stream_poll(&f.session, c1.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run2))
+        {
+            break ev;
+        }
+        assert!(std::time::Instant::now() < deadline, "no turn 2 conclusion");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(c2.payload["run_id"], json!(run2));
+
+    // Truncating before all web turns clears persistent session web_taint.json cleanly
+    f.host.session_truncate(&f.session, 1, false).unwrap();
+    let session_dir = f.root.join("agent").join("sessions").join(&f.session);
+    assert!(!session_dir.join("web_taint.json").exists());
 }

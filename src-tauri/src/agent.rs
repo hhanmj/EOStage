@@ -1381,6 +1381,20 @@ impl UnifiedApplication for DesktopGeeAgentService {
             }))),
         }
     }
+    fn application_extension_tool_is_read_only(&self, tool_id: &str) -> bool {
+        if tool_id.starts_with("mcp__") {
+            let Some(dir) = self.inner.data_root() else {
+                return false;
+            };
+            let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() else {
+                return false;
+            };
+            let connectors =
+                crate::application::load_effective_mcp_connectors_at(&dir, &rt_plugins);
+            return crate::mcp_client::is_connector_tool_read_only(&connectors, tool_id);
+        }
+        false
+    }
     fn application_call_extension_tool(
         &self,
         tool_id: &str,
@@ -1461,8 +1475,15 @@ impl UnifiedApplication for DesktopGeeAgentService {
             )));
         }
         if tool_id == "web_fetch" {
+            let Some(app_data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
             let proxy_policy = self.resolve_provider_proxy_policy();
-            return Some(Ok(crate::web_tools::execute_web_fetch(input, proxy_policy)));
+            return Some(Ok(crate::web_tools::execute_web_fetch(
+                &app_data_dir,
+                input,
+                proxy_policy,
+            )));
         }
         if matches!(
             tool_id,

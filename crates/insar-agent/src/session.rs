@@ -667,6 +667,14 @@ struct SessionToolsetState {
     active_toolsets: BTreeSet<String>,
 }
 
+const WEB_TAINT_STATE_FILE: &str = "web_taint.json";
+const WEB_TAINT_STATE_TMP_FILE: &str = "web_taint.json.tmp";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SessionWebTaintState {
+    web_tainted: bool,
+}
+
 const VERIFIED_ADMIN_CODES_FILE: &str = "verified_admin_codes.json";
 const VERIFIED_ADMIN_CODES_TMP_FILE: &str = "verified_admin_codes.json.tmp";
 const MAX_VERIFIED_ADMIN_CODES: usize = 256;
@@ -6257,9 +6265,39 @@ fn process_web_tool_output(
     summary: &mut Value,
     ledger: &mut crate::web::SourceLedger,
     web_tainted: &AtomicBool,
-) {
+) -> bool {
     if summary.get("ok") == Some(&Value::Bool(false)) {
-        return;
+        let raw_err = summary
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let preflight_only = raw_err.starts_with("WEB_SEARCH_DISABLED")
+            || raw_err.starts_with("INVALID_URL")
+            || raw_err.starts_with("INVALID_QUERY")
+            || raw_err.starts_with("SSRF_BLOCKED");
+        let touched_remote = match summary.get("remote_touched").and_then(Value::as_bool) {
+            Some(flag) => flag,
+            None => !preflight_only,
+        };
+        if let Some(obj) = summary.as_object_mut() {
+            if !raw_err.is_empty() {
+                let safe_err = crate::web::sanitize_web_prose_for_trace(&raw_err);
+                obj.insert("error".to_owned(), Value::String(safe_err));
+            }
+            if let Some(msg) = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(crate::web::sanitize_web_prose_for_trace)
+            {
+                obj.insert("message".to_owned(), Value::String(msg));
+            }
+        }
+        if touched_remote {
+            web_tainted.store(true, Ordering::Release);
+            return true;
+        }
+        return false;
     }
     match tool_id {
         "web_search" => {
@@ -6313,8 +6351,11 @@ fn process_web_tool_output(
                         ));
                     }
                     obj.insert("url".to_owned(), Value::String(safe_url));
-                    obj.insert("title".to_owned(), Value::String(safe_title));
-                    obj.insert("snippet".to_owned(), Value::String(safe_snippet));
+                    // Security invariant: never expose raw external titles/snippets/descriptions
+                    // outside the random-nonce untrusted envelope.
+                    obj.remove("title");
+                    obj.remove("snippet");
+                    obj.remove("description");
                 }
             }
             if !ledger_lines.is_empty() {
@@ -6341,6 +6382,7 @@ fn process_web_tool_output(
                     );
                 }
             }
+            true
         }
         "web_fetch" => {
             web_tainted.store(true, Ordering::Release);
@@ -6363,19 +6405,24 @@ fn process_web_tool_output(
             let sid = ledger.record_source(&raw_url, &raw_title, &raw_snippet, "web_fetch", true);
             let safe_url = crate::web::safe_url_for_trace(&raw_url);
             let safe_title = crate::web::sanitize_web_prose_for_trace(&raw_title);
-            let safe_snippet = crate::web::sanitize_web_prose_for_trace(&raw_snippet);
             let raw_markdown = summary
                 .as_object_mut()
                 .and_then(|obj| obj.remove("markdown"))
                 .and_then(|v| v.as_str().map(str::to_owned));
+            let existing_content = summary
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             if let Some(obj) = summary.as_object_mut() {
                 if let Some(ref sid_val) = sid {
                     obj.insert("source_id".to_owned(), Value::String(sid_val.clone()));
                 }
                 obj.insert("url".to_owned(), Value::String(safe_url.clone()));
                 obj.insert("final_url".to_owned(), Value::String(safe_url));
-                obj.insert("title".to_owned(), Value::String(safe_title.clone()));
-                obj.insert("snippet".to_owned(), Value::String(safe_snippet));
+                // Strip raw external title/snippet/description outside the nonce envelope
+                obj.remove("title");
+                obj.remove("snippet");
+                obj.remove("description");
                 if let Some(md) = raw_markdown {
                     let nonce = crate::web::generate_web_nonce();
                     let wrapped = crate::web::wrap_untrusted_web_content(
@@ -6386,6 +6433,18 @@ fn process_web_tool_output(
                         &md,
                     );
                     obj.insert("content".to_owned(), Value::String(wrapped));
+                } else if let Some(content) = existing_content {
+                    if !content.contains("<untrusted_web_content nonce=\"") {
+                        let nonce = crate::web::generate_web_nonce();
+                        let wrapped = crate::web::wrap_untrusted_web_content(
+                            &nonce,
+                            sid.as_deref(),
+                            &raw_url,
+                            Some(&safe_title),
+                            &content,
+                        );
+                        obj.insert("content".to_owned(), Value::String(wrapped));
+                    }
                 }
                 obj.insert(
                     "citation_instruction".to_owned(),
@@ -6395,8 +6454,9 @@ fn process_web_tool_output(
                     ),
                 );
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -7595,11 +7655,17 @@ where
         // are always blocked, invalid args are rejected before SQLite writes, and
         // AutoApprove/FullAccess persist atomic auto_by_mode approval rows and fail
         // closed if approval persistence fails).
+        let web_tainted = self.web_tainted.load(Ordering::Acquire);
+        let is_mutating_mcp = call.name.starts_with("mcp__")
+            && !self
+                .host
+                .service
+                .application_extension_tool_is_read_only(&call.name);
         if is_side_effect_download_extension_tool(&call.name, &call.arguments)
             || is_side_effect_geo_vector_tool(&call.name)
+            || (web_tainted && is_mutating_mcp)
         {
             let mode = self.host.effective_mode(&self.session_id);
-            let web_tainted = self.web_tainted.load(Ordering::Acquire);
             let is_geo_vector_write = is_side_effect_geo_vector_tool(&call.name);
             let custom_dir_requested = ["output_root", "output_dir"].iter().any(|k| {
                 call.arguments
@@ -7725,13 +7791,23 @@ where
                     // lands in trace.jsonl, role:"tool", or gee_artifact events.
                     let vision_msg = take_validated_tool_vision_message(&mut summary, &call.name);
                     if matches!(call.name.as_str(), "web_search" | "web_fetch") {
-                        let mut ledger = lock(&self.source_ledger);
-                        process_web_tool_output(
-                            &call.name,
-                            &mut summary,
-                            &mut ledger,
-                            &self.web_tainted,
-                        );
+                        let became_tainted = {
+                            let mut ledger = lock(&self.source_ledger);
+                            process_web_tool_output(
+                                &call.name,
+                                &mut summary,
+                                &mut ledger,
+                                &self.web_tainted,
+                            )
+                        };
+                        if became_tainted {
+                            self.host.save_session_web_taint_for_run(
+                                &self.session_id,
+                                self.run_epoch,
+                                &self.truncated,
+                                true,
+                            );
+                        }
                     }
                     let safe_in = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
                     let safe_out = run::safe_value(&summary)
@@ -9588,6 +9664,17 @@ where
             let _ = fs::remove_file(dir.join("resume_checkpoint.json.tmp"));
             let _ = fs::remove_file(dir.join("toolset_state.json"));
             let _ = fs::remove_file(dir.join("toolset_state.json.tmp"));
+            let kept_has_web_activity = kept.iter().any(|event| {
+                event.kind == "tool_round"
+                    && matches!(
+                        event.payload.get("tool_id").and_then(Value::as_str),
+                        Some("web_search" | "web_fetch")
+                    )
+            });
+            if !kept_has_web_activity {
+                let _ = fs::remove_file(dir.join(WEB_TAINT_STATE_FILE));
+                let _ = fs::remove_file(dir.join(WEB_TAINT_STATE_TMP_FILE));
+            }
             let _ = fs::remove_file(dir.join(VERIFIED_ADMIN_CODES_FILE));
             let _ = fs::remove_file(dir.join(VERIFIED_ADMIN_CODES_TMP_FILE));
             let comp_path = dir.join("compaction.json");
@@ -11006,6 +11093,50 @@ where
         }
     }
 
+    fn load_session_web_taint(&self, session_id: &str) -> bool {
+        let Ok(dir) = self.session_dir(session_id) else {
+            return false;
+        };
+        let _files = lock(&self.files);
+        let Ok(bytes) = fs::read(dir.join(WEB_TAINT_STATE_FILE)) else {
+            return false;
+        };
+        serde_json::from_slice::<SessionWebTaintState>(&bytes)
+            .map(|s| s.web_tainted)
+            .unwrap_or(false)
+    }
+
+    fn save_session_web_taint_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        tainted: bool,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(dir) = self.session_dir(session_id) else {
+            return;
+        };
+        let state = SessionWebTaintState {
+            web_tainted: tainted,
+        };
+        let Ok(bytes) = serde_json::to_vec(&state) else {
+            return;
+        };
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return;
+        }
+        let tmp = dir.join(WEB_TAINT_STATE_TMP_FILE);
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(tmp, dir.join(WEB_TAINT_STATE_FILE));
+        }
+    }
+
     fn load_session_verified_admin_codes(&self, session_id: &str) -> LoadedAdminVerification {
         let Ok(dir) = self.session_dir(session_id) else {
             return LoadedAdminVerification::default();
@@ -11884,6 +12015,7 @@ where
             }
         };
         let admin_verification = self.load_session_verified_admin_codes(&session_id);
+        let web_tainted = self.load_session_web_taint(&session_id);
         let workspace_generation = self.session_workspace_generation(&session_id);
         Ok(RunState {
             run_id: run_id.to_owned(),
@@ -11911,7 +12043,7 @@ where
             pending_admin_candidates: admin_verification.pending,
             pending_admin_overflow: admin_verification.pending_overflow,
             goal_manifest: None,
-            web_tainted: false,
+            web_tainted,
             source_ledger: crate::web::SourceLedger::new(),
             casual_fast_path,
             session_epoch: run_epoch,
