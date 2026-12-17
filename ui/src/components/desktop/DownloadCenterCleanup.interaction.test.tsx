@@ -1595,3 +1595,97 @@ test("Partial-page (>100 scenes) NISAR task never guesses single product level f
     clearTestDesktopShellBridge();
   }
 });
+
+test("Single-scene SQLite-hydrated NISAR task preserves item.metadata (scissor badge and line-2 freq/pol) over stripped sceneItems", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: {
+          task_id: request.task_id,
+          revision: 1,
+          page_index: 0,
+          page_size: request.page_size,
+          total_count: 1,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed",
+              bytes_completed: 256_000,
+              total_bytes: 256_000,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "sqlite-single-item-1",
+                provider_id: "open_geodata.bhoonidhi_sband_products",
+                display_name: "NISAR_S1_PR_RSLC_038_038_A_001.h5",
+                acquisition_datetime: "2026-12-13T21:11:39Z",
+                footprint_geojson: null,
+                // No nisar_subset_prepared_intent_v2_envelope; relies solely on item.metadata!
+                metadata: {
+                  band: "S",
+                  processing_level: "RSLC",
+                  subset_execution_mode: "http_range",
+                  subset_frequencies: ["frequencyA"],
+                  subset_datasets: ["HH"],
+                },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    },
+  });
+
+  try {
+    const legacySingleSubset = makeParentSarTask({
+      task_id: "nisar-sqlite-single-subset",
+      name: "NISAR",
+      provider: "ISRO Bhoonidhi",
+      source_provider_id: "open_geodata.bhoonidhi_sband_products",
+      dataset: "NISAR",
+      task_type: null,
+      status: "completed",
+      items_count: 1,
+      completed_items_count: 1,
+      scene_items: undefined,
+      scene_ids: undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer open variant="page" tasks={[legacySingleSubset]} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      const row = view.container.querySelector('[data-task-id="nisar-sqlite-single-subset"]') as HTMLElement;
+      assert.equal(row.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    });
+
+    const row = view.container.querySelector('[data-task-id="nisar-sqlite-single-subset"]') as HTMLElement;
+    assert.equal(row.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
+    assert.ok(
+      row.textContent?.includes("频段 A · 极化 HH"),
+      `Expected line-2 subset parameters in row text: ${row.textContent}`,
+    );
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

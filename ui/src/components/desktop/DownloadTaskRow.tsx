@@ -584,10 +584,22 @@ export function DownloadTaskRow({
       ? nisarMetaState
       : null;
   const currentNisarItems: readonly NisarHierarchyItemInput[] =
-    sceneItems && sceneItems.length > 0
-      ? (sceneItems as readonly NisarHierarchyItemInput[])
-      : currentNisarState && currentNisarState.items.length > 0
-        ? currentNisarState.items
+    currentNisarState && currentNisarState.items.length > 0
+      ? currentNisarState.items
+      : sceneItems && sceneItems.length > 0
+        ? (sceneItems as readonly NisarHierarchyItemInput[]).map((item, index) => {
+            const fallbackMeta =
+              (item as { metadata?: Record<string, unknown> | null }).metadata ??
+              (item.item_id
+                ? inlineItems.find((candidate) => candidate.item_id === item.item_id)?.metadata
+                : undefined) ??
+              (item.scene_id
+                ? inlineItems.find((candidate) => candidate.scene_id === item.scene_id)?.metadata
+                : undefined) ??
+              inlineItems[index]?.metadata ??
+              null;
+            return fallbackMeta ? { ...item, metadata: fallbackMeta } : item;
+          })
         : inlineItems;
   const currentNisarTotalCount =
     currentNisarState?.totalCount ??

@@ -1040,13 +1040,6 @@ export function nisarSubsetPlanSummary(
   task: NisarTaskClassificationInput | null | undefined,
   loadedEnvelopeOrMeta?: unknown,
 ): string | null {
-  const itemSources: NisarHierarchyItemInput[] = [
-    ...(task?.items ?? []),
-    ...(task?.scene_items ?? []),
-  ];
-  const isSubset = task ? isNisarSubsetTaskIndicators(task, itemSources) : false;
-  if (!isSubset) return null;
-
   const firstItemMeta =
     task?.items?.[0]?.metadata ?? task?.scene_items?.[0]?.metadata ?? null;
   let loadedEnvelope: unknown = null;
@@ -1066,6 +1059,17 @@ export function nisarSubsetPlanSummary(
       loadedEnvelope = loadedEnvelopeOrMeta;
     }
   }
+
+  const itemSources: NisarHierarchyItemInput[] = [
+    ...(task?.items ?? []),
+    ...(task?.scene_items ?? []),
+    ...(loadedMeta ? [{ metadata: loadedMeta }] : []),
+    ...(loadedEnvelope
+      ? [{ metadata: { nisar_subset_prepared_intent_v2_envelope: loadedEnvelope } }]
+      : []),
+  ];
+  const isSubset = task ? isNisarSubsetTaskIndicators(task, itemSources) : false;
+  if (!isSubset) return null;
 
   const effectiveMeta = loadedMeta ?? firstItemMeta;
   const rawEnvelope =
@@ -1108,6 +1112,11 @@ export function nisarSubsetPlanSummary(
   if (frequencies.length === 0 && Array.isArray(effectiveMeta?.subset_frequencies)) {
     frequencies = uniqueStrings(
       (effectiveMeta.subset_frequencies as unknown[]).map(normalizeFrequencyToken),
+    );
+  }
+  if (polarizations.length === 0 && Array.isArray(effectiveMeta?.subset_polarizations)) {
+    polarizations = uniqueStrings(
+      (effectiveMeta.subset_polarizations as unknown[]).map((v) => String(v ?? "").trim()),
     );
   }
   if (polarizations.length === 0 && Array.isArray(effectiveMeta?.subset_datasets)) {
