@@ -11130,7 +11130,7 @@ where
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
             Err(_) => return true, // fail closed if retained stream cannot be read
         };
-        let mut active_web_calls = std::collections::HashSet::<String>::new();
+        let mut pending_web_calls = std::collections::HashSet::<(String, String)>::new();
         for line in std::io::BufReader::new(file).lines() {
             let Ok(line) = line else {
                 return true;
@@ -11153,6 +11153,12 @@ where
             if !matches!(tool_id, "web_search" | "web_fetch") {
                 continue;
             }
+            let run_id = event
+                .payload
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let call_id = event
                 .payload
                 .get("call_id")
@@ -11169,13 +11175,16 @@ where
                 .get("remote_contacted")
                 .and_then(Value::as_bool)
                 == Some(false);
-            if status == "failed" && explicit_no_contact {
-                active_web_calls.remove(&call_id);
+            if status == "running" {
+                pending_web_calls.insert((run_id, call_id));
+            } else if status == "failed" && explicit_no_contact {
+                pending_web_calls.remove(&(run_id, call_id));
             } else {
-                active_web_calls.insert(call_id);
+                // Any completed or contacted web exposure is strictly irreversible.
+                return true;
             }
         }
-        !active_web_calls.is_empty()
+        !pending_web_calls.is_empty()
     }
 
     fn load_session_web_taint(&self, session_id: &str) -> bool {

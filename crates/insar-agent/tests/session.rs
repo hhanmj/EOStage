@@ -17299,3 +17299,229 @@ fn ssrf_redirect_blocked_after_remote_contact_and_taint_storage_errors_fail_clos
     let err_ev = f3.wait_for("error");
     assert_eq!(err_ev.payload["code"], json!("web_taint_persist_failed"));
 }
+
+#[test]
+fn web_taint_recovery_is_irreversible_across_runs_even_when_call_id_is_reused() {
+    let f = fixture(
+        "web-taint-reused-call-id",
+        vec![
+            // Run 1: web_search with call_id = "reused-call" contacts remote host and succeeds
+            tool_turn("reused-call", "web_search", json!({"query": "NISAR"})),
+            raw_turn("Run 1 complete."),
+            // Run 2: same session reuses call_id = "reused-call" and fails cleanly with no contact
+            tool_turn("reused-call", "web_search", json!({"query": "NISAR"})),
+            raw_turn("Run 2 failed cleanly without remote contact."),
+            // Run 3: after deleting web_taint.json -> MUST still require confirm_card
+            tool_turn("plan-missing", "propose_plan", pause_plan(1)),
+            raw_turn("Run 3 approved."),
+            // Run 4: after setting {"web_tainted": false} -> MUST still require confirm_card
+            tool_turn("plan-false", "propose_plan", pause_plan(1)),
+            raw_turn("Run 4 approved."),
+        ],
+    );
+    {
+        let mut store = f.host.service().store.lock().unwrap();
+        seed_task(&mut store, &f.root);
+    }
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "web_search".into(),
+        description: "web search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+
+    // Run 1: succeeds and taints session
+    f.host
+        .send(&f.session, "Search NISAR", SendContext::default())
+        .unwrap();
+    let c1 = f.wait_for("conclusion");
+
+    // Run 2: reused call_id fails with explicit remote_contacted = false
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": false,
+        "tool_id": "web_search",
+        "remote_contacted": false,
+        "error": "WEB_SEARCH_DISABLED: disabled in settings"
+    }));
+    let run2 = f
+        .host
+        .send(&f.session, "Retry search disabled", SendContext::default())
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let c2 = loop {
+        let page = f.host.stream_poll(&f.session, c1.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run2))
+        {
+            break ev;
+        }
+        assert!(std::time::Instant::now() < deadline, "no run 2 conclusion");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    // Delete web_taint.json completely -> Run 3 MUST recover taint despite reused call_id failure
+    let session_dir = f.root.join("agent").join("sessions").join(&f.session);
+    let _ = std::fs::remove_file(session_dir.join("web_taint.json"));
+    let run3 = f
+        .host
+        .send(
+            &f.session,
+            "Pause after marker removal",
+            SendContext::default(),
+        )
+        .unwrap();
+    let card3 = loop {
+        let page = f.host.stream_poll(&f.session, c2.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "confirm_card" && e.payload["run_id"] == json!(run3))
+        {
+            break ev;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing web_taint.json MUST remain tainted after earlier contacted call"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    f.host
+        .plan_approve(
+            card3.payload["plan_id"].as_str().unwrap(),
+            card3.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let c3 = loop {
+        let page = f.host.stream_poll(&f.session, card3.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run3))
+        {
+            break ev;
+        }
+        assert!(std::time::Instant::now() < deadline, "no run 3 conclusion");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    // Explicit {"web_tainted": false} marker MUST also recover taint deterministically
+    std::fs::write(
+        session_dir.join("web_taint.json"),
+        br#"{"web_tainted":false}"#,
+    )
+    .unwrap();
+    let run4 = f
+        .host
+        .send(
+            &f.session,
+            "Pause with false marker",
+            SendContext::default(),
+        )
+        .unwrap();
+    let card4 = loop {
+        let page = f.host.stream_poll(&f.session, c3.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "confirm_card" && e.payload["run_id"] == json!(run4))
+        {
+            break ev;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "false web_taint.json MUST fall back to irreversible event recovery"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    f.host
+        .plan_approve(
+            card4.payload["plan_id"].as_str().unwrap(),
+            card4.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let _c4 = loop {
+        let page = f.host.stream_poll(&f.session, card4.seq).unwrap();
+        if let Some(ev) = page
+            .events
+            .into_iter()
+            .find(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run4))
+        {
+            break ev;
+        }
+        assert!(std::time::Instant::now() < deadline, "no run 4 conclusion");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    // Pending (in-flight) web call in run-a must NOT be cleared by failed no-contact in run-b reusing call_id
+    let f_pending = fixture(
+        "web-taint-pending-run-call-pair",
+        vec![
+            tool_turn("plan-pending", "propose_plan", pause_plan(1)),
+            raw_turn("Approved after pending cross-run isolation."),
+        ],
+    );
+    {
+        let mut store = f_pending.host.service().store.lock().unwrap();
+        seed_task(&mut store, &f_pending.root);
+    }
+    let sdir_pending = f_pending
+        .root
+        .join("agent")
+        .join("sessions")
+        .join(&f_pending.session);
+    std::fs::create_dir_all(&sdir_pending).unwrap();
+    let running_ev = json!({
+        "seq": 1,
+        "kind": "tool_round",
+        "payload": {
+            "run_id": "run-a",
+            "tool_id": "web_search",
+            "call_id": "shared-call",
+            "status": "running"
+        }
+    });
+    let failed_other_run_ev = json!({
+        "seq": 2,
+        "kind": "tool_round",
+        "payload": {
+            "run_id": "run-b",
+            "tool_id": "web_search",
+            "call_id": "shared-call",
+            "status": "failed",
+            "remote_contacted": false
+        }
+    });
+    std::fs::write(
+        sdir_pending.join("events.jsonl"),
+        format!("{running_ev}\n{failed_other_run_ev}\n"),
+    )
+    .unwrap();
+    f_pending
+        .host
+        .permission_mode_set_session(&f_pending.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f_pending
+        .host
+        .send(
+            &f_pending.session,
+            "Pause with cross-run pending call",
+            SendContext::default(),
+        )
+        .unwrap();
+    let card_pending = f_pending.wait_for("confirm_card");
+    f_pending
+        .host
+        .plan_approve(
+            card_pending.payload["plan_id"].as_str().unwrap(),
+            card_pending.payload["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let _c_pending = f_pending.wait_for("conclusion");
+}
