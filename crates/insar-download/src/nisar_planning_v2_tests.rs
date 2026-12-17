@@ -10226,6 +10226,11 @@ enum RouteServerMode {
     /// metadata prefix Range) is closed without any response (downloader
     /// enhancement D1d).
     MetadataDiscoveryResetOnce,
+    /// The first `planning_revalidation` request (`bytes=0-0` after preflight)
+    /// responds with HTTP 429 Too Many Requests, then succeeds on retry.
+    Revalidation429Once,
+    /// Every `planning_revalidation` request responds with HTTP 429 Too Many Requests.
+    Revalidation429Always,
 }
 
 // A yield-only polling loop can immediately reacquire the Store mutex on Windows
@@ -10309,6 +10314,7 @@ impl RouteRangeServer {
         let worker_science_phase = Arc::clone(&science_phase);
         let mut science_failure_sent = false;
         let mut discovery_reset_sent = false;
+        let mut revalidation_429_sent = false;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&requests);
         let metadata_prefix_ranges =
@@ -10354,6 +10360,25 @@ impl RouteRangeServer {
                             Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
                         })
                 });
+                if request_index > 1
+                    && range == Some((0, 0))
+                    && (matches!(mode, RouteServerMode::Revalidation429Always)
+                        || (matches!(mode, RouteServerMode::Revalidation429Once)
+                            && !revalidation_429_sent))
+                {
+                    revalidation_429_sent = true;
+                    let response = science_response(
+                        "429 Too Many Requests",
+                        &[
+                            ("Retry-After", "0".to_owned()),
+                            ("Content-Length", "0".to_owned()),
+                        ],
+                        &[],
+                    );
+                    stream.write_all(&response).unwrap();
+                    stream.flush().unwrap();
+                    continue;
+                }
                 if request_index > 1 && range == Some((0, 0)) {
                     if let Some(gate) = freeze_gate.as_ref() {
                         gate.revalidation_received.store(true, Ordering::SeqCst);
@@ -10463,6 +10488,8 @@ impl RouteRangeServer {
                     | RouteServerMode::RedirectPartialOnceOnThirdPrefix
                     | RouteServerMode::PreflightResetOnce
                     | RouteServerMode::MetadataDiscoveryResetOnce
+                    | RouteServerMode::Revalidation429Once
+                    | RouteServerMode::Revalidation429Always
                     | RouteServerMode::ValidatorDriftAfter(_) => {
                         let (start, end_inclusive) =
                             range.expect("every V2 request must be exact Range");
@@ -12392,6 +12419,142 @@ fn production_route_v2_retries_a_transient_preflight_failure() {
         backoffs.lock().unwrap().first().copied(),
         Some((1, None)),
         "the first retry waited the first science backoff"
+    );
+}
+
+#[test]
+fn production_route_v2_retries_http_429_during_planning_revalidation() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let label = "production-route-revalidation-429-retry";
+    let case = route_fixture(label, NisarSubsetFrequency::A);
+    let source = fs::read(&case.source_path).unwrap();
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let server = RouteRangeServer::start(source, ROUTE_ETAG, RouteServerMode::Revalidation429Once);
+    let work = route_ready_work(&case, &intent);
+    let database = case._root.0.join(format!("{label}.sqlite"));
+    let mut store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut store, &work);
+    resume_scheduler_task(&mut store, &work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(store));
+    let backoffs = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&backoffs);
+    let worker = Arc::new(
+        route_worker(server.url.clone(), &case, &work.item)
+            .with_nisar_subset_v2_science_retry_backoff_for_test(Arc::new(
+                move |retry, http_status| {
+                    recorded.lock().unwrap().push((retry, http_status));
+                    Duration::ZERO
+                },
+            )),
+    );
+    let scheduler =
+        DownloadScheduler::start_with_store(Arc::clone(&store), worker, Duration::from_millis(25));
+    scheduler.wake();
+    wait_for_route_completed(&store, &work.task.task_id);
+    scheduler.shutdown();
+    let requests = server.finish();
+    let revalidation_requests = requests
+        .iter()
+        .filter(|request| {
+            let lower = request.to_ascii_lowercase();
+            lower.contains("range: bytes=0-0") && lower.contains("if-range:")
+        })
+        .count();
+    assert_eq!(
+        revalidation_requests, 2,
+        "planning_revalidation must retry HTTP 429 and succeed on second attempt: {requests:?}"
+    );
+    assert_eq!(
+        backoffs.lock().unwrap().as_slice(),
+        &[(1, Some(429))],
+        "planning_revalidation 429 retry must invoke rate-limit backoff"
+    );
+}
+
+#[test]
+fn production_route_v2_exhausts_rate_limit_retries_on_persistent_429_during_planning_revalidation()
+{
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let label = "production-route-revalidation-429-exhausted";
+    let case = route_fixture(label, NisarSubsetFrequency::A);
+    let source = fs::read(&case.source_path).unwrap();
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let server =
+        RouteRangeServer::start(source, ROUTE_ETAG, RouteServerMode::Revalidation429Always);
+    let work = route_ready_work(&case, &intent);
+    let database = case._root.0.join(format!("{label}.sqlite"));
+    let mut store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut store, &work);
+    resume_scheduler_task(&mut store, &work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(store));
+    let backoffs = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&backoffs);
+    let worker = Arc::new(
+        route_worker(server.url.clone(), &case, &work.item)
+            .with_nisar_subset_v2_science_retry_backoff_for_test(Arc::new(
+                move |retry, http_status| {
+                    recorded.lock().unwrap().push((retry, http_status));
+                    Duration::ZERO
+                },
+            )),
+    );
+    let scheduler =
+        DownloadScheduler::start_with_store(Arc::clone(&store), worker, Duration::from_millis(25));
+    scheduler.wake();
+    wait_for_route_outcome(&store, &work.task.task_id, DownloadOutcome::Failed);
+    scheduler.shutdown();
+    let requests = server.finish();
+    let revalidation_requests = requests
+        .iter()
+        .filter(|request| {
+            let lower = request.to_ascii_lowercase();
+            lower.contains("range: bytes=0-0") && lower.contains("if-range:")
+        })
+        .count();
+    assert_eq!(
+        revalidation_requests,
+        usize::try_from(NISAR_PLANNING_RATE_LIMIT_MAX_ATTEMPTS_V2).unwrap(),
+        "persistent HTTP 429 during planning_revalidation must retry up to rate-limit max attempts: {requests:?}"
+    );
+    assert_eq!(
+        backoffs.lock().unwrap().as_slice(),
+        &[
+            (1, Some(429)),
+            (2, Some(429)),
+            (3, Some(429)),
+            (4, Some(429)),
+        ]
+    );
+    let store_guard = store.lock().unwrap();
+    let download_snapshot = store_guard
+        .load_download_snapshot(&work.task.task_id)
+        .unwrap();
+    let failure = download_snapshot
+        .results
+        .iter()
+        .find(|result| result.item_id == work.item.item_id)
+        .and_then(|result| result.failure.as_ref())
+        .expect("failed item must record diagnostic failure");
+    assert!(
+        failure.reason_zh.contains("stage=planning_revalidation"),
+        "expected planning_revalidation stage in failure: {}",
+        failure.reason_zh
+    );
+    assert!(
+        failure.reason_zh.contains("http_status=429"),
+        "expected http_status=429 in failure: {}",
+        failure.reason_zh
+    );
+    assert!(
+        failure.reason_zh.contains("attempts=5"),
+        "expected attempts=5 in failure instead of single-attempt abort: {}",
+        failure.reason_zh
     );
 }
 

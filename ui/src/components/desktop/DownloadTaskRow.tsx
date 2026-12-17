@@ -79,12 +79,15 @@ import {
   type TaskOutputRef,
 } from "./DesktopDownloadDrawer.tsx";
 import {
+  isNisarRadarTask,
+  nisarSubsetPlanSummary,
+  nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
-  taskDataChannelLabel,
   shouldHideRedundantDatasetToken,
+  taskDataChannelLabel,
   taskProductBadgeMeta,
-  nisarSubsetPlanSummary,
+  type NisarHierarchyItemInput,
 } from "./downloadFilterLogic.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
@@ -281,9 +284,10 @@ export function DownloadTaskRow({
     items: TaskSceneItem[];
     hiddenCount: number;
   } | null>(null);
-  const [subsetEnvelopeState, setSubsetEnvelopeState] = useState<{
+  const [nisarMetaState, setNisarMetaState] = useState<{
     taskId: string;
     revision: number;
+    firstItem: NisarHierarchyItemInput | null;
     envelope: unknown;
   } | null>(null);
   const latestTaskRef = useRef(task);
@@ -302,15 +306,26 @@ export function DownloadTaskRow({
     scenePage?.taskId === task.task_id &&
     scenePage.revision === task.revision &&
     scenePage.items.length > 0;
-  const hasLoadedSubsetEnvelope =
-    subsetEnvelopeState?.taskId === task.task_id &&
-    subsetEnvelopeState.revision === task.revision;
-  const inlineSubsetEnvelope = (
-    task as { items?: Array<{ metadata?: Record<string, unknown> | null }> | null }
-  ).items?.[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-  const isNisarSubsetTask = isNisarSubsetTaskLike(task);
-  const needSubsetSummaryAutoLoad =
-    isNisarSubsetTask && !inlineSubsetEnvelope && !hasLoadedSubsetEnvelope;
+  const hasLoadedNisarMeta =
+    nisarMetaState?.taskId === task.task_id &&
+    nisarMetaState.revision === task.revision;
+  const inlineFirstItem: NisarHierarchyItemInput | null =
+    (task as { items?: NisarHierarchyItemInput[] | null }).items?.[0] ??
+    (task.scene_items?.[0] as NisarHierarchyItemInput | undefined) ??
+    null;
+  const inlineFirstMetadata = inlineFirstItem?.metadata ?? null;
+  const inlineSubsetEnvelope = inlineFirstMetadata?.nisar_subset_prepared_intent_v2_envelope;
+  const isNisarTask = isNisarRadarTask(task);
+  const initialNisarMeta = isNisarTask ? nisarTaskHierarchyMeta(task, inlineFirstItem) : null;
+  const isNisarSubsetTask =
+    isNisarTask && (isNisarSubsetTaskLike(task) || initialNisarMeta?.isSubset === true);
+  const needNisarMetaAutoLoad =
+    isNisarTask &&
+    !hasCachedSingleScene &&
+    !hasLoadedNisarMeta &&
+    (!initialNisarMeta?.band ||
+      !initialNisarMeta?.productType ||
+      (isNisarSubsetTask && !inlineSubsetEnvelope && !inlineFirstMetadata));
   const [settledSingleSceneTaskKey, setSettledSingleSceneTaskKey] = useState<string | null>(null);
   const singleSceneTaskKey = `${task.task_id}:${task.revision}`;
   const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
@@ -332,7 +347,7 @@ export function DownloadTaskRow({
 
   useEffect(() => {
     if (
-      (!expanded && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad && !needSubsetSummaryAutoLoad) ||
+      (!expanded && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad && !needNisarMetaAutoLoad) ||
       (task.category !== "scene_download" && task.category !== "dem_convert")
     ) {
       return;
@@ -358,11 +373,20 @@ export function DownloadTaskRow({
           current.task_id !== taskId ||
           (expanded && (result.page.revision !== revision || current.revision !== revision))
         ) return;
-        const firstEnvelope =
-          result.page.items[0]?.item?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-        setSubsetEnvelopeState({
+        const rawFirstItem = result.page.items[0]?.item;
+        const firstItem: NisarHierarchyItemInput | null = rawFirstItem
+          ? {
+              item_id: rawFirstItem.item_id,
+              display_name: rawFirstItem.display_name,
+              destination: result.page.items[0]?.destination ?? null,
+              metadata: rawFirstItem.metadata ?? null,
+            }
+          : null;
+        const firstEnvelope = rawFirstItem?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+        setNisarMetaState({
           taskId,
           revision,
+          firstItem,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
         });
         if (fetchFullPage) {
@@ -390,7 +414,7 @@ export function DownloadTaskRow({
     return () => {
       cancelled = true;
     };
-  }, [expanded, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needSubsetSummaryAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
+  }, [expanded, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, task.task_id, task.revision, task.category, activeTaskSnapshot]);
 
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage
@@ -542,12 +566,18 @@ export function DownloadTaskRow({
   const domainEntry = classifyTaskDomain(task);
   const domainLabel = t(domainEntry.labelKey);
   const isDem = task.category === "dem_convert";
-  const badgeMeta = taskProductBadgeMeta(task);
-  const currentSubsetEnvelope =
-    subsetEnvelopeState?.taskId === task.task_id && subsetEnvelopeState.revision === task.revision
-      ? subsetEnvelopeState.envelope
+  const currentNisarState =
+    nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
+      ? nisarMetaState
       : null;
-  const subsetPlanSummary = nisarSubsetPlanSummary(task, currentSubsetEnvelope);
+  const currentNisarItem: NisarHierarchyItemInput | null =
+    sceneItems?.[0] ?? currentNisarState?.firstItem ?? inlineFirstItem;
+  const nisarMeta = nisarTaskHierarchyMeta(task, currentNisarItem);
+  const badgeMeta = taskProductBadgeMeta(task, currentNisarItem);
+  const subsetPlanSummary = nisarSubsetPlanSummary(task, {
+    envelope: currentNisarState?.envelope ?? inlineSubsetEnvelope ?? null,
+    metadata: currentNisarItem?.metadata ?? null,
+  });
   const dataType =
     badgeMeta.label === "精密轨道 POEORB" && Boolean(task.source_task_id)
       ? t("downloads.row.companionOrbitBadge")
@@ -855,7 +885,29 @@ export function DownloadTaskRow({
               >
                 {domainLabel}
               </span>
-              {showProductBadge && (
+              {nisarMeta ? (
+                <>
+                  {nisarMeta.attributeLabel && (
+                    <span
+                      data-testid="nisar-attribute-badge"
+                      className="inline-flex items-center shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary leading-tight"
+                      title={nisarMeta.attributeLabel}
+                    >
+                      {nisarMeta.attributeLabel}
+                    </span>
+                  )}
+                  {nisarMeta.isSubset && (
+                    <span
+                      data-testid="subset-scissors-badge"
+                      className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary leading-tight"
+                      title={t("downloads.row.subsetAoiShort")}
+                    >
+                      <Scissors className="-rotate-45 h-3 w-3 shrink-0" />
+                      <span>{t("downloads.row.rangeSubsetBadge")}</span>
+                    </span>
+                  )}
+                </>
+              ) : showProductBadge ? (
                 <span
                   className={cn(
                     "inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight",
@@ -874,7 +926,7 @@ export function DownloadTaskRow({
                     </span>
                   )}
                 </span>
-              )}
+              ) : null}
               {showDataChannel && (
                 <span
                   data-testid="task-data-channel-badge"

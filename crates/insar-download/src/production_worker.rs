@@ -5219,10 +5219,15 @@ fn nisar_v2_planning_failure_after(
         }
         // The retried planning Ranges name their real attempts (D1c: the
         // preflight; D1d: metadata prefix, metadata discovery and additional
-        // geolocation): every observed failure of the same stage and Range.
+        // geolocation; planning_revalidation retries): every observed failure
+        // of the same stage and Range.
         if matches!(
             observation.stage.as_str(),
-            "preflight" | "metadata_prefix" | "metadata_discovery" | "additional_geolocation"
+            "preflight"
+                | "metadata_prefix"
+                | "metadata_discovery"
+                | "additional_geolocation"
+                | "planning_revalidation"
         ) {
             let attempts = observations
                 .iter()

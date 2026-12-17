@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { setCurrentLocale } from "../../i18n/index.ts";
 import {
   isInternalDatasetId,
+  isNisarRadarTask,
   nisarSubsetPlanSummary,
+  nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   shouldHideRedundantDatasetToken,
   taskDataTypeKey,
@@ -46,14 +48,27 @@ test("taskDataTypeKey 纯逻辑单元测试", async (t) => {
     );
   });
 
-  await t.test("NISAR 家族细分 L 与 S 波段", () => {
-    assert.equal(
-      taskDataTypeKey({ category: "scene_download", dataset: "NISAR L", name: "NISAR L波段 2 景批次" }),
-      "NISAR L"
+  await t.test("NISAR 家族（L/S 波段、整景与裁剪、遗留命名）统一聚合为单一 'NISAR' 筛选分类", () => {
+    const cases = [
+      { category: "scene_download", dataset: "NISAR L", name: "NISAR L波段 2 景批次" },
+      { category: "scene_download", dataset: "NISAR", name: "NISAR S波段 1 景" },
+      { category: "scene_download", dataset: "sar.nisar.l.rslc.provisional.v1", task_type: "nisar_complete" },
+      { category: "scene_download", dataset: "sar.nisar.s.ssar.rslc.v1", task_type: "nisar_subset", name: "NISAR S-Band RSLC · 字节区间裁剪" },
+      { category: "scene_download", dataset: "nisar_hdf5_subset", source_provider_id: "nisar_hdf5_subset", name: "NISAR" },
+      { category: "scene_download", dataset: "bhoonidhi_sband_products", name: "NISAR S-Band GUNW" },
+      { category: "scene_download", dataset: "sar.nisar.l.gslc.v1", task_type: "nisar_subset", name: "NISAR · 字节区间裁剪" },
+    ];
+    for (const c of cases) {
+      assert.equal(taskDataTypeKey(c), "NISAR");
+      assert.equal(isNisarRadarTask(c), true);
+    }
+    assert.notEqual(
+      taskDataTypeKey({ category: "dem_convert", dataset: "dem.nisar-dem.v1", name: "NISAR_DEM" }),
+      "NISAR",
     );
     assert.equal(
-      taskDataTypeKey({ category: "scene_download", dataset: "NISAR", name: "NISAR S波段 1 景" }),
-      "NISAR S"
+      isNisarRadarTask({ category: "dem_convert", dataset: "dem.nisar-dem.v1", name: "NISAR_DEM" }),
+      false,
     );
   });
 
@@ -87,7 +102,7 @@ test("光学数据集内部 ID 不直接作为筛选标签或摘要展示", () =
   assert.equal(isInternalDatasetId(""), false);
 });
 
-test("taskProductBadgeMeta 细分 Sentinel-1 SLC/GRD 与 NISAR S/L 裁剪/完整标识", () => {
+test("taskProductBadgeMeta 与 nisarTaskHierarchyMeta 对称解析 L/S 波段、全部 8 类产品级别与裁剪标志", () => {
   assert.deepEqual(
     taskProductBadgeMeta({
       category: "scene_download",
@@ -110,7 +125,7 @@ test("taskProductBadgeMeta 细分 Sentinel-1 SLC/GRD 与 NISAR S/L 裁剪/完整
       dataset: "sar.nisar.s.ssar.rslc.v1",
       task_type: "nisar_subset",
     }),
-    { label: "NISAR S · 字节区间裁剪", isSubset: true, modeLabel: "字节区间裁剪 (HTTP Range Subset)" }
+    { label: "S-Band · RSLC", isSubset: true, modeLabel: null }
   );
   assert.deepEqual(
     taskProductBadgeMeta({
@@ -118,7 +133,62 @@ test("taskProductBadgeMeta 细分 Sentinel-1 SLC/GRD 与 NISAR S/L 裁剪/完整
       dataset: "sar.nisar.l.rslc.provisional.v1",
       task_type: "nisar_complete",
     }),
-    { label: "NISAR L · 整景下载", isSubset: false, modeLabel: "整景下载 (Full Archive)" }
+    { label: "L-Band · RSLC", isSubset: false, modeLabel: null }
+  );
+
+  const levels = ["RSLC", "GSLC", "GCOV", "GUNW", "GOFF", "RIFG", "RUNW", "ROFF"] as const;
+  for (const level of levels) {
+    const lMeta = nisarTaskHierarchyMeta(
+      {
+        category: "scene_download",
+        dataset: "nisar_hdf5_subset",
+        task_type: "nisar_subset",
+      },
+      {
+        display_name: `NISAR_L2_PR_${level}_001_002_A_001_2005_DHDH_A_20261213T000000.h5`,
+      },
+    );
+    assert.deepEqual(lMeta, {
+      band: "L-Band",
+      productType: level,
+      attributeLabel: `L-Band · ${level}`,
+      isSubset: true,
+    });
+
+    const sMeta = nisarTaskHierarchyMeta(
+      {
+        category: "scene_download",
+        dataset: "bhoonidhi_sband_products",
+        task_type: "nisar_subset",
+      },
+      {
+        metadata: {
+          band: "S",
+          processing_level: level,
+        },
+      },
+    );
+    assert.deepEqual(sMeta, {
+      band: "S-Band",
+      productType: level,
+      attributeLabel: `S-Band · ${level}`,
+      isSubset: true,
+    });
+  }
+
+  // Known band without product level omits trailing middot cleanly
+  assert.deepEqual(
+    nisarTaskHierarchyMeta({
+      category: "scene_download",
+      dataset: "sar.nisar.l.unknown.v1",
+      task_type: "nisar_complete",
+    }),
+    {
+      band: "L-Band",
+      productType: null,
+      attributeLabel: "L-Band",
+      isSubset: false,
+    },
   );
 });
 
@@ -154,12 +224,12 @@ test("ALOS PALSAR 25m Mosaic distinguishes from ALOS-2 and normalizes internal I
   assert.equal(shouldHideRedundantDatasetToken("nasa_ecostress"), true);
 });
 
-test("Extended Bhoonidhi datasets classify cleanly and never collapse into NISAR S", () => {
+test("Extended Bhoonidhi datasets classify cleanly and never collapse into NISAR", () => {
   assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_eos04_mrs_l2b" }), "EOS-04 L2B");
   assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_resourcesat_liss4" }), "LISS-4");
   assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_irs1a_liss" }), "IRS-1A");
   assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_eos04_sm" }), "EOS-04 土壤湿度");
-  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_sband_products" }), "NISAR S");
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_sband_products" }), "NISAR");
   assert.equal(normalizeTaskDisplayName({ name: "bhoonidhi_eos04_mrs_l2b" }), "EOS-04 MRS L2B (ARD)");
   assert.equal(normalizeTaskDisplayName({ name: "bhoonidhi_resourcesat_liss4" }), "ResourceSat-2/2A LISS-4");
   assert.equal(normalizeTaskDisplayName({ name: "bhoonidhi_irs1a_liss" }), "IRS-1A 历史光学 (LISS-1/2)");
@@ -229,13 +299,13 @@ test("asf.catalog NISAR full-scene tasks never misclassify as Sentinel-1 while r
   assert.equal(s1Key, "Sentinel-1");
 });
 
-test("nisarSubsetPlanSummary decodes canonical_intent_json frequency/polarization and avoids dead detail copy", () => {
+test("nisarSubsetPlanSummary renders real subset parameters without repeating Range Subset badge copy and localizes across zh-CN/en/ja", () => {
   const canonicalIntentJson = JSON.stringify({
     selected_frequency: "A",
     selected_frequencies: ["A", "B"],
     selected_polarizations: ["HH", "HV"],
   });
-  const withCanonical = nisarSubsetPlanSummary({
+  const v2Task = {
     task_type: "nisar_subset",
     dataset: "sar.nisar.l.rslc.validated.v1",
     items: [
@@ -249,27 +319,71 @@ test("nisarSubsetPlanSummary decodes canonical_intent_json frequency/polarizatio
         },
       },
     ],
-  });
-  assert.equal(
-    withCanonical,
-    "字节区间裁剪 (HTTP Range Subset) · 频段 A+B · 极化 HH+HV",
-  );
+  };
 
+  try {
+    setCurrentLocale("zh-CN");
+    assert.equal(nisarSubsetPlanSummary(v2Task), "频段 A+B · 极化 HH+HV");
+
+    setCurrentLocale("en");
+    assert.equal(nisarSubsetPlanSummary(v2Task), "Band A+B · Pol HH+HV");
+
+    setCurrentLocale("ja");
+    assert.equal(nisarSubsetPlanSummary(v2Task), "バンド A+B · 偏波 HH+HV");
+  } finally {
+    setCurrentLocale("zh-CN");
+  }
+
+  // Without envelope or metadata parameters, omit line cleanly instead of repeating Range Subset copy
   const withoutEnvelope = nisarSubsetPlanSummary({
     task_type: "nisar_subset",
     dataset: "sar.nisar.l.rslc.validated.v1",
   });
-  assert.equal(withoutEnvelope, "字节区间裁剪 (HTTP Range Subset)");
-  assert.ok(!withoutEnvelope!.includes("见任务详情"));
+  assert.equal(withoutEnvelope, null);
+
+  // Multi-level subset (e.g. GSLC/GUNW) parameters from metadata
+  const multiLevel = nisarSubsetPlanSummary(
+    {
+      dataset: "nisar_hdf5_subset",
+      source_provider_id: "nisar_hdf5_subset",
+    },
+    {
+      metadata: {
+        subset_frequencies: ["frequencyA"],
+        subset_datasets: ["HH", "HV"],
+      },
+    },
+  );
+  assert.equal(multiLevel, "频段 A · 极化 HH+HV");
 });
 
-test("NISAR S-Band complete download uses 整景下载 wording instead of 整档下载", () => {
+test("normalizeTaskDisplayName normalizes legacy and current NISAR titles strictly to 'NISAR'", () => {
+  const rawTitles = [
+    "NISAR",
+    "NISAR L-Band SAR · 整景下载 (2个产品)",
+    "NISAR L-Band 暂行 RSLC · 字节区间裁剪 (2个产品)",
+    "NISAR S-Band RSLC · 字节区间裁剪",
+    "NISAR S-Band RSLC · 字节区间裁剪 (2个产品)",
+    "NISAR_S1_PR_RSLC",
+  ];
+  for (const name of rawTitles) {
+    assert.equal(
+      normalizeTaskDisplayName({
+        category: "scene_download",
+        name,
+        dataset: "sar.nisar.s.ssar.rslc.v1",
+        task_type: "nisar_subset",
+      }),
+      "NISAR",
+    );
+  }
+
   assert.deepEqual(
     taskProductBadgeMeta({
       category: "scene_download",
       dataset: "sar.nisar.s.rslc.provisional.v1",
       task_type: "nisar_complete",
     }),
-    { label: "NISAR S · 整景下载", isSubset: false, modeLabel: "整景下载 (Full Archive)" },
+    { label: "S-Band · RSLC", isSubset: false, modeLabel: null },
   );
 });

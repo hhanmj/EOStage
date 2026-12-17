@@ -1062,3 +1062,298 @@ test("Pinning is active-queue priority only: legacy/completed tasks never render
     window.localStorage.removeItem("eostage.downloadPriorityTaskIds.v1");
   }
 });
+
+test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter pill and symmetric L/S hierarchy", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const v2Intent = (freqs: string[], pols: string[]) =>
+    JSON.stringify({
+      selected_frequency: freqs[0] || "A",
+      selected_frequencies: freqs,
+      selected_polarizations: pols,
+    });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        if (request.task_id === "nisar-l-gslc-multi") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 1,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                {
+                  ordinal: 0,
+                  checked: true,
+                  status: "completed",
+                  bytes_completed: 2_000_000,
+                  total_bytes: 2_000_000,
+                  source_total_bytes: null,
+                  bytes_per_second: 0,
+                  attempt: 1,
+                  destination: null,
+                  failure: null,
+                  finished_at: null,
+                  retryable: false,
+                  local_reuse: null,
+                  orbit_recheck: null,
+                  item: {
+                    item_id: "item-l-gslc-1",
+                    provider_id: "nisar_hdf5_subset",
+                    display_name: "NISAR_L2_PR_GSLC_038_038_A_166_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001.h5",
+                    acquisition_datetime: "2026-12-13T21:11:39Z",
+                    footprint_geojson: null,
+                    metadata: {
+                      band: "L",
+                      processing_level: "GSLC",
+                      subset_frequencies: ["frequencyA"],
+                      subset_datasets: ["HH"],
+                    },
+                    payload: {},
+                    asset_access: null,
+                    execution_policy: null,
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (request.task_id === "nisar-l-gunw-multi") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 1,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                {
+                  ordinal: 0,
+                  checked: true,
+                  status: "completed",
+                  bytes_completed: 1_500_000,
+                  total_bytes: 1_500_000,
+                  source_total_bytes: null,
+                  bytes_per_second: 0,
+                  attempt: 1,
+                  destination: null,
+                  failure: null,
+                  finished_at: null,
+                  retryable: false,
+                  local_reuse: null,
+                  orbit_recheck: null,
+                  item: {
+                    item_id: "item-l-gunw-1",
+                    provider_id: "nisar_hdf5_subset",
+                    display_name: "NISAR_L2_PR_GUNW_038_038_A_166_165_20261213T211139_20261225T211139_P05036_N_F_J_001.h5",
+                    acquisition_datetime: "2026-12-13T21:11:39Z",
+                    footprint_geojson: null,
+                    metadata: {
+                      band: "L",
+                      processing_level: "GUNW",
+                    },
+                    payload: {},
+                    asset_access: null,
+                    execution_policy: null,
+                  },
+                },
+              ],
+            },
+          };
+        }
+        const isSBand = request.task_id === "nisar-s-rslc-legacy";
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: 1,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 1,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "completed",
+                bytes_completed: 1_500_000,
+                total_bytes: 1_500_000,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: `${request.task_id}-item-1`,
+                  provider_id: isSBand ? "bhoonidhi" : "asf.nasa.earthdata",
+                  display_name: isSBand
+                    ? "NISAR_S1_PR_RSLC_004_092_D_085_2005_DHDH_A_20260602T143252_20260602T143326_P05036_N_F_J_001.h5"
+                    : "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001.h5",
+                  acquisition_datetime: "2026-06-02T14:32:52Z",
+                  footprint_geojson: null,
+                  metadata: {
+                    nisar_subset_prepared_intent_v2_envelope: {
+                      envelope_contract: "NisarSubsetPreparedIntentEnvelopeV2",
+                      schema_version: 2,
+                      canonical_intent_json: v2Intent(["A"], ["HH"]),
+                    },
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const tasks: ApplicationTask[] = [
+      makeParentSarTask({
+        task_id: "nisar-l-rslc-v2",
+        name: "NISAR L-Band RSLC · 字节区间裁剪",
+        provider: "ASF",
+        source_provider_id: "asf.nasa.earthdata",
+        dataset: "sar.nisar.l.rslc.validated.v1",
+        task_type: "nisar_subset",
+        status: "running",
+        items_count: 1,
+      }),
+      makeParentSarTask({
+        task_id: "nisar-l-gslc-multi",
+        name: "NISAR · 字节区间裁剪",
+        provider: "ASF",
+        source_provider_id: "nisar_hdf5_subset",
+        dataset: "nisar_hdf5_subset",
+        task_type: "remote_derived_subset_v2",
+        status: "completed",
+        items_count: 1,
+        completed_items_count: 1,
+      }),
+      makeParentSarTask({
+        task_id: "nisar-l-gunw-multi",
+        name: "NISAR L-Band GUNW",
+        provider: "ASF",
+        source_provider_id: "nisar_hdf5_subset",
+        dataset: "sar.nisar.l.gunw.v1",
+        task_type: "nisar_subset",
+        status: "completed",
+        items_count: 1,
+        completed_items_count: 1,
+        scene_ids: [
+          "NISAR_L2_PR_GUNW_038_038_A_166_165_20261213T211139_20261225T211139_P05036_N_F_J_001.h5",
+        ],
+      }),
+      makeParentSarTask({
+        task_id: "nisar-s-rslc-legacy",
+        name: "NISAR S-Band RSLC · 字节区间裁剪",
+        provider: "ISRO Bhoonidhi",
+        source_provider_id: "open_geodata.bhoonidhi_sband_products",
+        dataset: "sar.nisar.s.ssar.rslc.v1",
+        task_type: "nisar_subset",
+        status: "failed",
+        items_count: 2,
+        failed_items_count: 2,
+      }),
+      makeParentSarTask({
+        task_id: "nisar-l-full",
+        name: "NISAR L-Band SAR · 整景下载 (2个产品)",
+        provider: "ASF",
+        source_provider_id: "asf.catalog",
+        dataset: "NISAR",
+        task_type: "nisar_complete",
+        status: "completed",
+        items_count: 2,
+        completed_items_count: 2,
+        scene_ids: [
+          "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001.h5",
+        ],
+      }),
+      makeParentSarTask({
+        task_id: "sentinel-1-ctrl",
+        name: "Sentinel-1",
+        provider: "ASF",
+        source_provider_id: "asf.catalog",
+        dataset: "SENTINEL-1",
+        task_type: "sentinel1_slc",
+        status: "completed",
+        items_count: 1,
+        completed_items_count: 1,
+      }),
+    ];
+
+    const view = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer open variant="page" tasks={tasks} />
+      </I18nProvider>,
+    );
+
+    // Top filter pill bar MUST unify all 5 NISAR tasks into one "NISAR 5" pill, never NISAR L / NISAR S.
+    const filterButtons = Array.from(view.container.querySelectorAll("button")).map((btn) =>
+      (btn.textContent || "").replace(/\s+/g, " ").trim(),
+    );
+    assert.ok(filterButtons.some((txt) => txt === "NISAR5" || txt === "NISAR 5"), `Expected single 'NISAR5' pill in ${JSON.stringify(filterButtons)}`);
+    assert.equal(
+      filterButtons.some((txt) => txt.includes("NISAR L") || txt.includes("NISAR S")),
+      false,
+      `Found split NISAR L/S filter pills: ${JSON.stringify(filterButtons)}`,
+    );
+
+    // Wait for page metadata to hydrate GSLC & S-Band RSLC rows
+    await waitFor(() => {
+      const gslcRow = view.container.querySelector('[data-task-id="nisar-l-gslc-multi"]');
+      assert.ok(gslcRow?.textContent?.includes("L-Band · GSLC"));
+    });
+
+    // Check L-Band GSLC card hierarchy
+    const gslcRow = view.container.querySelector('[data-task-id="nisar-l-gslc-multi"]') as HTMLElement;
+    const gslcTitleEl = gslcRow.querySelector("span.text-sm.font-semibold");
+    assert.equal(gslcTitleEl?.textContent, "NISAR");
+    assert.equal(gslcRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · GSLC");
+    assert.equal(gslcRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    assert.equal(gslcRow.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent, "频段 A · 极化 HH");
+
+    // Check legacy S-Band RSLC card hierarchy: normalized title "NISAR", S-Band · RSLC badge, concise scissor badge without "NISAR S ·", and no repeated "字节区间裁剪 (HTTP Range Subset)" line
+    const sbandRow = view.container.querySelector('[data-task-id="nisar-s-rslc-legacy"]') as HTMLElement;
+    const sbandTitleEl = sbandRow.querySelector("span.text-sm.font-semibold");
+    assert.equal(sbandTitleEl?.textContent, "NISAR");
+    assert.equal(sbandRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
+    assert.equal(sbandRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    assert.equal(sbandRow.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent, "频段 A · 极化 HH");
+    assert.equal(sbandRow.textContent?.includes("字节区间裁剪 (HTTP Range Subset)"), false);
+    assert.equal(sbandRow.textContent?.includes("NISAR S ·"), false);
+
+    // Check L-Band GUNW subset without explicit envelope params omits line 2 cleanly
+    const gunwRow = view.container.querySelector('[data-task-id="nisar-l-gunw-multi"]') as HTMLElement;
+    assert.equal(gunwRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · GUNW");
+    assert.equal(gunwRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    assert.equal(gunwRow.querySelector('[data-testid="nisar-subset-plan-summary"]'), null);
+
+    // Check full-scene NISAR card has NO scissor badge and keeps clean L-Band · RSLC badge
+    const fullRow = view.container.querySelector('[data-task-id="nisar-l-full"]') as HTMLElement;
+    const fullTitleEl = fullRow.querySelector("span.text-sm.font-semibold");
+    assert.equal(fullTitleEl?.textContent, "NISAR");
+    assert.equal(fullRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · RSLC");
+    assert.equal(fullRow.querySelector('[data-testid="subset-scissors-badge"]'), null);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

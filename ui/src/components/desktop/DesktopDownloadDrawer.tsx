@@ -21,6 +21,7 @@ import {
   Copy,
   Maximize2,
   Search,
+  Scissors,
 } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -121,6 +122,7 @@ import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
 import { DownloadFilterBar, taskDataTypeKey } from "./DownloadFilterBar.tsx";
 import {
+  nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
   taskDataTypeLabel,
@@ -1660,15 +1662,37 @@ export function TaskCard({
         {/* 头部：类别徽章 + 标题 + 状态徽章 */}
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 mb-1 flex-wrap">
-              {/* 类别徽章：遵守基线，中性灰阶，颜色只表示状态 */}
-              <span className="rounded-sp-sm border border-sp-line bg-sp-canvas px-2 py-1 text-xs font-semibold text-sp-text-secondary shrink-0">
-                {t(task.category === "dem_convert" ? "downloads.task.demConvert" : "downloads.task.sceneDownload")}
-              </span>
-              <span className="font-mono text-xs text-sp-text-muted truncate">
-                {(normalizeTaskProviderLabel(task.provider) || t("downloads.task.unknownSource"))} · {taskDataTypeLabel(taskDataTypeKey(task))}
-              </span>
-            </div>
+            {(() => {
+              const nisarMeta = nisarTaskHierarchyMeta(task);
+              const compactTypeLabel = taskDataTypeLabel(taskDataTypeKey(task));
+              return (
+                <div className="flex items-center gap-2 mb-1 flex-wrap">
+                  {/* 类别徽章：遵守基线，中性灰阶，颜色只表示状态 */}
+                  <span className="rounded-sp-sm border border-sp-line bg-sp-canvas px-2 py-1 text-xs font-semibold text-sp-text-secondary shrink-0">
+                    {t(task.category === "dem_convert" ? "downloads.task.demConvert" : "downloads.task.sceneDownload")}
+                  </span>
+                  {nisarMeta ? (
+                    <>
+                      {nisarMeta.attributeLabel && (
+                        <span className="rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary shrink-0">
+                          {nisarMeta.attributeLabel}
+                        </span>
+                      )}
+                      {nisarMeta.isSubset && (
+                        <span className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary shrink-0">
+                          <Scissors className="-rotate-45 h-3 w-3 shrink-0" />
+                          <span>{t("downloads.row.rangeSubsetBadge")}</span>
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="font-mono text-xs text-sp-text-muted truncate">
+                      {(normalizeTaskProviderLabel(task.provider) || t("downloads.task.unknownSource"))} · {compactTypeLabel}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
 
             <h3
               className="text-sm font-semibold text-sp-text truncate cursor-default"
@@ -2227,6 +2251,15 @@ export function TaskDetailView({
   const bboxLabel = formatTaskBbox(effectiveBbox);
 
   const domainLabel = t(classifyTaskDomain(task).labelKey);
+  const firstPageHierarchyItem = pageItems[0]
+    ? {
+        item_id: pageItems[0].item.item_id,
+        display_name: pageItems[0].item.display_name,
+        destination: pageItems[0].destination,
+        metadata: pageItems[0].item.metadata,
+      }
+    : null;
+  const detailNisarMeta = nisarTaskHierarchyMeta(task, firstPageHierarchyItem);
   const resolvedProviderLabel = resolveTaskDetailProviderLabel(
     task,
     detailKind,
@@ -2486,7 +2519,26 @@ export function TaskDetailView({
       <div className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3">
         <div>
           <div className="text-xs text-sp-text-muted mb-1">{t("downloads.detail.taskName")}</div>
-          <div className="text-sm font-bold text-sp-text">{displayTitle}</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-bold text-sp-text">{displayTitle}</span>
+            {detailNisarMeta?.attributeLabel && (
+              <span
+                data-testid="detail-nisar-attribute-badge"
+                className="inline-flex items-center shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs font-semibold text-sp-text-secondary"
+              >
+                {detailNisarMeta.attributeLabel}
+              </span>
+            )}
+            {detailNisarMeta?.isSubset && (
+              <span
+                data-testid="detail-subset-scissors-badge"
+                className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-secondary"
+              >
+                <Scissors className="-rotate-45 h-3 w-3 shrink-0" />
+                <span>{t("downloads.row.rangeSubsetBadge")}</span>
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-sp-divider">
