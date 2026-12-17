@@ -329,23 +329,14 @@ pub fn save_web_search_settings_view(
     Ok(get_web_search_settings_view(root))
 }
 
-fn apply_proxy_policy(
-    builder: reqwest::blocking::ClientBuilder,
-    proxy_policy: ProxyPolicy,
-) -> Result<reqwest::blocking::ClientBuilder, String> {
-    match proxy_policy {
-        ProxyPolicy::System => Ok(builder),
-        ProxyPolicy::Direct => Ok(builder.no_proxy()),
-        ProxyPolicy::Manual(manual) => {
-            let proxy = reqwest::Proxy::all(manual.url())
-                .map_err(|e| format!("invalid manual proxy: {e}"))?;
-            Ok(builder.proxy(proxy))
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PublicHopRoute {
+    pub active_proxy: Option<String>,
+    pub resolved_addr: Option<SocketAddr>,
 }
 
 fn build_pinned_fetch_client(host: &str, resolved_addr: SocketAddr) -> Result<Client, String> {
-    // Always bypass proxies on user-supplied fetch targets so an HTTP proxy can never
+    // Always bypass proxies on user-supplied fetch/SearXNG targets so an HTTP proxy can never
     // reach private or loopback hosts on our behalf after IP pinning.
     Client::builder()
         .timeout(Duration::from_secs(WEB_HTTP_TIMEOUT_SECS))
@@ -358,27 +349,105 @@ fn build_pinned_fetch_client(host: &str, resolved_addr: SocketAddr) -> Result<Cl
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
-fn build_search_client(
+pub(crate) fn resolve_public_hop_route_with(
+    parsed: &ParsedHttpUrl,
     proxy_policy: ProxyPolicy,
-    pinned: Option<(&str, SocketAddr)>,
-    force_no_proxy: bool,
+    ssrf_policy: SsrfPolicy,
+    pinned_override: Option<(&str, SocketAddr)>,
+    allow_private_test: bool,
+    proxy_lookup: &impl Fn(&str, &str, u16) -> Result<Option<String>, String>,
+    dns_lookup: &impl Fn(&ParsedHttpUrl, SsrfPolicy) -> Result<SocketAddr, WebPolicyError>,
+) -> Result<PublicHopRoute, String> {
+    if let Some((_host, addr)) = pinned_override {
+        return Ok(PublicHopRoute {
+            active_proxy: None,
+            resolved_addr: Some(addr),
+        });
+    }
+    let active_proxy = if allow_private_test {
+        None
+    } else {
+        match proxy_policy {
+            ProxyPolicy::Direct => None,
+            ProxyPolicy::Manual(manual) => Some(manual.url().to_owned()),
+            ProxyPolicy::System => {
+                proxy_lookup(&parsed.scheme, parsed.host_for_lookup(), parsed.port)?
+            }
+        }
+    };
+    if active_proxy.is_some() {
+        // An explicit or verified system proxy applies to this URL: screen local DNS to reject
+        // private/loopback/reserved IPs if resolvable while permitting proxy-only DNS.
+        match dns_lookup(parsed, ssrf_policy) {
+            Ok(_) => Ok(PublicHopRoute {
+                active_proxy,
+                resolved_addr: None,
+            }),
+            Err(WebPolicyError::DnsResolution { .. }) => Ok(PublicHopRoute {
+                active_proxy,
+                resolved_addr: None,
+            }),
+            Err(e) => Err(format!("SSRF_BLOCKED: DNS blocked: {e}")),
+        }
+    } else {
+        // Direct route (Direct policy or System mode with no active proxy for this URL):
+        // fail closed on any DNS lookup failure or forbidden IP and pin the resolved SocketAddr.
+        let addr = dns_lookup(parsed, ssrf_policy)
+            .map_err(|e| format!("SSRF_BLOCKED: DNS blocked: {e}"))?;
+        Ok(PublicHopRoute {
+            active_proxy: None,
+            resolved_addr: Some(addr),
+        })
+    }
+}
+
+pub(crate) fn build_client_from_public_route(
+    host: &str,
+    route: &PublicHopRoute,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(WEB_HTTP_TIMEOUT_SECS))
         .connect_timeout(Duration::from_secs(WEB_HTTP_TIMEOUT_SECS))
         .redirect(RedirectPolicy::none())
-        .user_agent(USER_AGENT);
-    if let Some((host, addr)) = pinned {
+        .user_agent(USER_AGENT)
+        .no_proxy();
+    if let Some(ref proxy_url) = route.active_proxy {
+        let proxy =
+            reqwest::Proxy::all(proxy_url).map_err(|e| format!("invalid proxy URL: {e}"))?;
+        builder = builder.proxy(proxy);
+    } else if let Some(addr) = route.resolved_addr {
         builder = builder.resolve(host, addr);
-    }
-    if force_no_proxy {
-        builder = builder.no_proxy();
     } else {
-        builder = apply_proxy_policy(builder, proxy_policy)?;
+        return Err("HTTP_CLIENT_INIT_FAILED: missing pinned IP for direct route".to_owned());
     }
     builder
         .build()
         .map_err(|e| format!("failed to build search HTTP client: {e}"))
+}
+
+fn build_public_search_client_for_url(
+    endpoint: &str,
+    proxy_policy: ProxyPolicy,
+    allow_private_test: bool,
+    proxy_lookup: &impl Fn(&str, &str, u16) -> Result<Option<String>, String>,
+    dns_lookup: &impl Fn(&ParsedHttpUrl, SsrfPolicy) -> Result<SocketAddr, WebPolicyError>,
+) -> Result<(ParsedHttpUrl, Client), String> {
+    let policy = SsrfPolicy {
+        allow_private_targets: allow_private_test,
+    };
+    let parsed = parse_and_validate_http_url(endpoint, policy)
+        .map_err(|e| format!("SSRF_BLOCKED: endpoint blocked: {e}"))?;
+    let route = resolve_public_hop_route_with(
+        &parsed,
+        proxy_policy,
+        policy,
+        None,
+        allow_private_test,
+        proxy_lookup,
+        dns_lookup,
+    )?;
+    let client = build_client_from_public_route(parsed.host_for_lookup(), &route)?;
+    Ok((parsed, client))
 }
 
 fn read_response_bounded(
@@ -683,6 +752,20 @@ fn search_tavily(
     params: &AuthenticatedSearchParams<'_>,
     remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
+    search_tavily_with_resolvers(
+        params,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &resolve_and_validate_socket_addr,
+        remote_contacted,
+    )
+}
+
+fn search_tavily_with_resolvers(
+    params: &AuthenticatedSearchParams<'_>,
+    proxy_lookup: &impl Fn(&str, &str, u16) -> Result<Option<String>, String>,
+    dns_lookup: &impl Fn(&ParsedHttpUrl, SsrfPolicy) -> Result<SocketAddr, WebPolicyError>,
+    remote_contacted: &mut bool,
+) -> Result<Vec<SearchResultEntry>, String> {
     let &AuthenticatedSearchParams {
         query,
         max_results,
@@ -692,7 +775,13 @@ fn search_tavily(
         proxy_policy,
         allow_private_test,
     } = params;
-    let client = build_search_client(proxy_policy, None, allow_private_test)?;
+    let (parsed, client) = build_public_search_client_for_url(
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+        proxy_lookup,
+        dns_lookup,
+    )?;
     let depth = if matches!(focus, "docs" | "papers") {
         "advanced"
     } else {
@@ -700,7 +789,7 @@ fn search_tavily(
     };
     *remote_contacted = true;
     let mut resp = client
-        .post(endpoint)
+        .post(&parsed.normalized)
         .json(&json!({
             "api_key": api_key,
             "query": query,
@@ -757,7 +846,13 @@ fn search_exa(
         proxy_policy,
         allow_private_test,
     } = params;
-    let client = build_search_client(proxy_policy, None, allow_private_test)?;
+    let (parsed, client) = build_public_search_client_for_url(
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &resolve_and_validate_socket_addr,
+    )?;
     let mut payload = json!({
         "query": query,
         "numResults": max_results,
@@ -768,7 +863,7 @@ fn search_exa(
     }
     *remote_contacted = true;
     let mut resp = client
-        .post(endpoint)
+        .post(&parsed.normalized)
         .header("x-api-key", api_key)
         .json(&payload)
         .send()
@@ -822,10 +917,16 @@ fn search_serper(
     allow_private_test: bool,
     remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
-    let client = build_search_client(proxy_policy, None, allow_private_test)?;
+    let (parsed, client) = build_public_search_client_for_url(
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &resolve_and_validate_socket_addr,
+    )?;
     *remote_contacted = true;
     let mut resp = client
-        .post(endpoint)
+        .post(&parsed.normalized)
         .header("X-API-KEY", api_key)
         .json(&json!({ "q": query, "num": max_results }))
         .send()
@@ -873,10 +974,16 @@ fn search_brave(
     allow_private_test: bool,
     remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
-    let client = build_search_client(proxy_policy, None, allow_private_test)?;
+    let (parsed, client) = build_public_search_client_for_url(
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &resolve_and_validate_socket_addr,
+    )?;
     *remote_contacted = true;
     let mut resp = client
-        .get(endpoint)
+        .get(&parsed.normalized)
         .header("X-Subscription-Token", api_key)
         .header("Accept", "application/json")
         .query(&[("q", query), ("count", &max_results.to_string())])
@@ -925,7 +1032,7 @@ fn search_searxng(
     max_results: usize,
     base_url: &str,
     allow_local: bool,
-    proxy_policy: ProxyPolicy,
+    _proxy_policy: ProxyPolicy,
     allow_private_test: bool,
     remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
@@ -945,8 +1052,7 @@ fn search_searxng(
             .map_err(|e| format!("SSRF_BLOCKED: SearXNG DNS blocked: {e}"))?;
         // Use pinned direct IP resolution with no proxy fallback consistently on the first
         // local hop and every validated same-origin redirect hop.
-        let client =
-            build_search_client(proxy_policy, Some((parsed.host_for_lookup(), addr)), true)?;
+        let client = build_pinned_fetch_client(parsed.host_for_lookup(), addr)?;
         let req = if redirects == 0 {
             client
                 .get(&parsed.normalized)
@@ -1139,20 +1245,36 @@ fn search_duckduckgo(
     allow_private_test: bool,
     remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
-    let policy = SsrfPolicy {
-        allow_private_targets: allow_private_test,
-    };
-    let parsed = parse_and_validate_http_url(endpoint, policy)
-        .map_err(|e| format!("SSRF_BLOCKED: DuckDuckGo endpoint blocked: {e}"))?;
-    let client = if allow_private_test || matches!(proxy_policy, ProxyPolicy::Direct) {
-        let addr = resolve_and_validate_socket_addr(&parsed, policy)
-            .map_err(|e| format!("SSRF_BLOCKED: DuckDuckGo DNS blocked: {e}"))?;
-        build_search_client(proxy_policy, Some((parsed.host_for_lookup(), addr)), true)?
-    } else {
-        // Hardcoded public DuckDuckGo host: honor configured system/manual proxy while
-        // keeping RedirectPolicy::none() and 2 MiB body cap.
-        build_search_client(proxy_policy, None, false)?
-    };
+    search_duckduckgo_with_resolvers(
+        query,
+        max_results,
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &resolve_and_validate_socket_addr,
+        remote_contacted,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_duckduckgo_with_resolvers(
+    query: &str,
+    max_results: usize,
+    endpoint: &str,
+    proxy_policy: ProxyPolicy,
+    allow_private_test: bool,
+    proxy_lookup: &impl Fn(&str, &str, u16) -> Result<Option<String>, String>,
+    dns_lookup: &impl Fn(&ParsedHttpUrl, SsrfPolicy) -> Result<SocketAddr, WebPolicyError>,
+    remote_contacted: &mut bool,
+) -> Result<Vec<SearchResultEntry>, String> {
+    let (parsed, client) = build_public_search_client_for_url(
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+        proxy_lookup,
+        dns_lookup,
+    )?;
     *remote_contacted = true;
     let mut resp = client
         .post(&parsed.normalized)
@@ -1216,14 +1338,17 @@ pub(crate) fn parse_bing_rss(
     out
 }
 
-pub(crate) fn validate_bing_redirect_target(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_bing_redirect_hop_with(
     current_url: &str,
     location: &str,
     policy: SsrfPolicy,
+    proxy_policy: ProxyPolicy,
     require_https: bool,
-    skip_dns_for_test_pins: bool,
-    proxy_resolves_dns: bool,
-) -> Result<String, String> {
+    host_pins: &[(&str, SocketAddr)],
+    proxy_lookup: &impl Fn(&str, &str, u16) -> Result<Option<String>, String>,
+    dns_lookup: &impl Fn(&ParsedHttpUrl, SsrfPolicy) -> Result<SocketAddr, WebPolicyError>,
+) -> Result<(ParsedHttpUrl, PublicHopRoute), String> {
     let base = reqwest::Url::parse(current_url).map_err(|e| format!("URL_PARSE_FAILED: {e}"))?;
     let candidate = base
         .join(location.trim())
@@ -1243,14 +1368,20 @@ pub(crate) fn validate_bing_redirect_target(
             parsed.host
         ));
     }
-    if !skip_dns_for_test_pins {
-        match resolve_and_validate_socket_addr(&parsed, policy) {
-            Ok(_) => {}
-            Err(WebPolicyError::DnsResolution { .. }) if proxy_resolves_dns => {}
-            Err(e) => return Err(format!("SSRF_BLOCKED: Bing redirect DNS blocked: {e}")),
-        }
-    }
-    Ok(parsed.normalized)
+    let matching_pin = host_pins
+        .iter()
+        .find(|(h, _)| parsed.host.eq_ignore_ascii_case(h))
+        .copied();
+    let route = resolve_public_hop_route_with(
+        &parsed,
+        proxy_policy,
+        policy,
+        matching_pin,
+        false,
+        proxy_lookup,
+        dns_lookup,
+    )?;
+    Ok((parsed, route))
 }
 
 fn search_bing_rss(
@@ -1261,7 +1392,7 @@ fn search_bing_rss(
     allow_private_test: bool,
     remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
-    search_bing_rss_with_pins(
+    search_bing_rss_with_resolvers(
         query,
         max_results,
         endpoint,
@@ -1269,10 +1400,13 @@ fn search_bing_rss(
         allow_private_test,
         &[],
         true,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &resolve_and_validate_socket_addr,
         remote_contacted,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn search_bing_rss_with_pins(
     query: &str,
@@ -1284,42 +1418,59 @@ fn search_bing_rss_with_pins(
     require_https_redirects: bool,
     remote_contacted: &mut bool,
 ) -> Result<Vec<SearchResultEntry>, String> {
+    search_bing_rss_with_resolvers(
+        query,
+        max_results,
+        endpoint,
+        proxy_policy,
+        allow_private_test,
+        host_pins,
+        require_https_redirects,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &resolve_and_validate_socket_addr,
+        remote_contacted,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_bing_rss_with_resolvers(
+    query: &str,
+    max_results: usize,
+    endpoint: &str,
+    proxy_policy: ProxyPolicy,
+    allow_private_test: bool,
+    host_pins: &[(&str, SocketAddr)],
+    require_https_redirects: bool,
+    proxy_lookup: &impl Fn(&str, &str, u16) -> Result<Option<String>, String>,
+    dns_lookup: &impl Fn(&ParsedHttpUrl, SsrfPolicy) -> Result<SocketAddr, WebPolicyError>,
+    remote_contacted: &mut bool,
+) -> Result<Vec<SearchResultEntry>, String> {
     let initial_policy = SsrfPolicy {
         allow_private_targets: allow_private_test,
     };
     let redirect_ssrf_policy = SsrfPolicy::default();
-    let proxy_resolves_dns = !matches!(proxy_policy, ProxyPolicy::Direct);
-    let mut current_url = endpoint.to_owned();
+    let initial_parsed = parse_and_validate_http_url(endpoint, initial_policy)
+        .map_err(|e| format!("SSRF_BLOCKED: Bing endpoint blocked: {e}"))?;
+    let initial_pin = host_pins
+        .iter()
+        .find(|(h, _)| initial_parsed.host.eq_ignore_ascii_case(h))
+        .copied();
+    let initial_route = resolve_public_hop_route_with(
+        &initial_parsed,
+        proxy_policy,
+        initial_policy,
+        initial_pin,
+        allow_private_test,
+        proxy_lookup,
+        dns_lookup,
+    )?;
+
+    let mut current_hop = (initial_parsed, initial_route);
     let mut redirects = 0usize;
 
     let bytes = loop {
-        let hop_policy = if redirects == 0 {
-            initial_policy
-        } else {
-            redirect_ssrf_policy
-        };
-        let parsed = parse_and_validate_http_url(&current_url, hop_policy)
-            .map_err(|e| format!("SSRF_BLOCKED: Bing endpoint blocked: {e}"))?;
-        let matching_pin = host_pins
-            .iter()
-            .find(|(h, _)| parsed.host.eq_ignore_ascii_case(h))
-            .copied();
-        let client = if let Some((pinned_host, pinned_addr)) = matching_pin {
-            build_search_client(proxy_policy, Some((pinned_host, pinned_addr)), true)?
-        } else if allow_private_test || matches!(proxy_policy, ProxyPolicy::Direct) {
-            let addr = resolve_and_validate_socket_addr(&parsed, hop_policy)
-                .map_err(|e| format!("SSRF_BLOCKED: Bing DNS blocked: {e}"))?;
-            build_search_client(proxy_policy, Some((parsed.host_for_lookup(), addr)), true)?
-        } else {
-            // Even when routing fixed Bing domains via system/manual proxy, fail closed if local
-            // DNS resolves to a private/loopback/reserved IP.
-            match resolve_and_validate_socket_addr(&parsed, redirect_ssrf_policy) {
-                Ok(_) => {}
-                Err(WebPolicyError::DnsResolution { .. }) => {}
-                Err(e) => return Err(format!("SSRF_BLOCKED: Bing DNS blocked: {e}")),
-            }
-            build_search_client(proxy_policy, None, false)?
-        };
+        let (parsed, route) = current_hop;
+        let client = build_client_from_public_route(parsed.host_for_lookup(), &route)?;
         *remote_contacted = true;
         let req = if redirects == 0 {
             client.get(&parsed.normalized).query(&[
@@ -1347,13 +1498,15 @@ fn search_bing_rss_with_pins(
             else {
                 return Err("REDIRECT_INVALID: Bing redirect missing Location".to_owned());
             };
-            current_url = validate_bing_redirect_target(
+            current_hop = validate_bing_redirect_hop_with(
                 &parsed.normalized,
                 loc,
                 redirect_ssrf_policy,
+                proxy_policy,
                 require_https_redirects,
-                !host_pins.is_empty(),
-                proxy_resolves_dns,
+                host_pins,
+                proxy_lookup,
+                dns_lookup,
             )?;
             continue;
         }
@@ -2413,29 +2566,43 @@ mod tests {
     #[test]
     fn bing_rss_follows_allowlisted_redirect_and_blocks_ssrf_or_non_bing_hosts() {
         let strict = SsrfPolicy::default();
+        let fake_public_dns =
+            |p: &ParsedHttpUrl, _pol: SsrfPolicy| -> Result<SocketAddr, WebPolicyError> {
+                Ok(SocketAddr::from(([13, 107, 21, 200], p.port)))
+            };
+        let no_system_proxy =
+            |_: &str, _: &str, _: u16| -> Result<Option<String>, String> { Ok(None) };
         // 1. Validation allowlist checks: HTTPS Bing subdomains succeed; HTTP, IPs, and third-party hosts fail
         assert_eq!(
-            validate_bing_redirect_target(
+            validate_bing_redirect_hop_with(
                 "https://www.bing.com/search?q=insar&format=rss",
                 "https://cn.bing.com/search?q=insar&format=rss",
                 strict,
+                ProxyPolicy::Direct,
                 true,
-                true,
-                false,
+                &[],
+                &no_system_proxy,
+                &fake_public_dns,
             )
-            .expect("cn.bing.com HTTPS redirect should be allowed"),
+            .expect("cn.bing.com HTTPS redirect should be allowed")
+            .0
+            .normalized,
             "https://cn.bing.com/search?q=insar&format=rss"
         );
         assert_eq!(
-            validate_bing_redirect_target(
+            validate_bing_redirect_hop_with(
                 "https://www.bing.com/search?q=insar&format=rss",
                 "https://global.bing.com/search?q=insar&format=rss",
                 strict,
+                ProxyPolicy::Direct,
                 true,
-                true,
-                false,
+                &[],
+                &no_system_proxy,
+                &fake_public_dns,
             )
-            .expect("global.bing.com HTTPS redirect should be allowed"),
+            .expect("global.bing.com HTTPS redirect should be allowed")
+            .0
+            .normalized,
             "https://global.bing.com/search?q=insar&format=rss"
         );
         for blocked_loc in [
@@ -2444,13 +2611,15 @@ mod tests {
             "https://169.254.169.254/latest/meta-data/",
             "https://evil.example.com/search?q=insar",
         ] {
-            let err = validate_bing_redirect_target(
+            let err = validate_bing_redirect_hop_with(
                 "https://www.bing.com/search?q=insar&format=rss",
                 blocked_loc,
                 strict,
+                ProxyPolicy::Direct,
                 true,
-                true,
-                false,
+                &[],
+                &no_system_proxy,
+                &fake_public_dns,
             )
             .unwrap_err();
             assert!(err.contains("SSRF_BLOCKED"), "{blocked_loc} -> {err}");
@@ -2653,5 +2822,173 @@ mod tests {
 
         stop_proxy.store(true, Ordering::Relaxed);
         let _ = proxy_thread.join();
+    }
+
+    #[test]
+    fn system_proxy_without_active_proxy_pins_validated_ip_and_fails_closed_on_dns_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let no_system_proxy =
+            |_: &str, _: &str, _: u16| -> Result<Option<String>, String> { Ok(None) };
+        let parsed = parse_and_validate_http_url(
+            "https://www.bing.com/search?q=insar&format=rss",
+            SsrfPolicy::default(),
+        )
+        .unwrap();
+
+        // 1. ProxyPolicy::System with no active proxy for URL pins single DNS lookup result
+        let dns_calls = AtomicUsize::new(0);
+        let route = resolve_public_hop_route_with(
+            &parsed,
+            ProxyPolicy::System,
+            SsrfPolicy::default(),
+            None,
+            false,
+            &no_system_proxy,
+            &|p, _| {
+                dns_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(SocketAddr::from(([13, 107, 21, 200], p.port)))
+            },
+        )
+        .expect("System direct fallback should pin resolved public IP");
+        assert_eq!(dns_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            route,
+            PublicHopRoute {
+                active_proxy: None,
+                resolved_addr: Some(SocketAddr::from(([13, 107, 21, 200], 443))),
+            }
+        );
+
+        // 2. ProxyPolicy::System with no active proxy MUST fail closed on DNS failure & forbidden IP
+        let dns_err = resolve_public_hop_route_with(
+            &parsed,
+            ProxyPolicy::System,
+            SsrfPolicy::default(),
+            None,
+            false,
+            &no_system_proxy,
+            &|p, _| {
+                Err(WebPolicyError::DnsResolution {
+                    host: p.host.clone(),
+                    detail: "NXDOMAIN".to_owned(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(dns_err.contains("SSRF_BLOCKED"), "{dns_err}");
+
+        let ssrf_err = resolve_public_hop_route_with(
+            &parsed,
+            ProxyPolicy::System,
+            SsrfPolicy::default(),
+            None,
+            false,
+            &no_system_proxy,
+            &|_, _| Err(WebPolicyError::ForbiddenTarget("127.0.0.1".to_owned())),
+        )
+        .unwrap_err();
+        assert!(ssrf_err.contains("SSRF_BLOCKED"), "{ssrf_err}");
+
+        // 3. validate_bing_redirect_hop_with under System + no active proxy MUST also fail closed on DNS error
+        let redir_dns_err = validate_bing_redirect_hop_with(
+            "https://www.bing.com/search?q=insar&format=rss",
+            "https://cn.bing.com/search?q=insar&format=rss",
+            SsrfPolicy::default(),
+            ProxyPolicy::System,
+            true,
+            &[],
+            &no_system_proxy,
+            &|p, _| {
+                Err(WebPolicyError::DnsResolution {
+                    host: p.host.clone(),
+                    detail: "NXDOMAIN".to_owned(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(redir_dns_err.contains("SSRF_BLOCKED"), "{redir_dns_err}");
+
+        // 4. End-to-end: search_duckduckgo/search_tavily/search_bing_rss under System + no active proxy
+        //    fail closed without touching any ambient proxy or doing an unvalidated reqwest lookup
+        for provider in ["tavily", "ddg", "bing"] {
+            let mut contacted = false;
+            let fail_dns =
+                |p: &ParsedHttpUrl, _: SsrfPolicy| -> Result<SocketAddr, WebPolicyError> {
+                    Err(WebPolicyError::DnsResolution {
+                        host: p.host.clone(),
+                        detail: "simulated DNS outage".to_owned(),
+                    })
+                };
+            let res = match provider {
+                "tavily" => search_tavily_with_resolvers(
+                    &AuthenticatedSearchParams {
+                        query: "insar",
+                        max_results: 3,
+                        focus: "docs",
+                        api_key: "key",
+                        endpoint: "https://api.tavily.com/search",
+                        proxy_policy: ProxyPolicy::System,
+                        allow_private_test: false,
+                    },
+                    &no_system_proxy,
+                    &fail_dns,
+                    &mut contacted,
+                ),
+                "ddg" => search_duckduckgo_with_resolvers(
+                    "insar",
+                    3,
+                    "https://html.duckduckgo.com/html/",
+                    ProxyPolicy::System,
+                    false,
+                    &no_system_proxy,
+                    &fail_dns,
+                    &mut contacted,
+                ),
+                _ => search_bing_rss_with_resolvers(
+                    "insar",
+                    3,
+                    "https://www.bing.com/search",
+                    ProxyPolicy::System,
+                    false,
+                    &[],
+                    true,
+                    &no_system_proxy,
+                    &fail_dns,
+                    &mut contacted,
+                ),
+            };
+            let err = res.unwrap_err();
+            assert!(err.contains("SSRF_BLOCKED"), "{provider}: {err}");
+            assert!(!contacted, "{provider} must fail closed before network I/O");
+        }
+
+        // 5. End-to-end transport proof: System direct fallback connects ONLY via pinned .resolve() IP
+        let (ddg_mock_url, ddg_rx) = spawn_test_server(vec![(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html".to_owned(),
+            r#"<div class="result"><a class="result__a" href="https://nisar.jpl.nasa.gov/">NISAR</a><a class="result__snippet">Mission</a></div>"#.to_owned(),
+        )]);
+        let mock_port = reqwest::Url::parse(&ddg_mock_url).unwrap().port().unwrap();
+        let mock_addr = SocketAddr::from(([127, 0, 0, 1], mock_port));
+        let dns_pin_calls = AtomicUsize::new(0);
+        let mut ddg_contacted = false;
+        let entries = search_duckduckgo_with_resolvers(
+            "nisar",
+            3,
+            &format!("http://duckduckgo.example:{mock_port}/html/"),
+            ProxyPolicy::System,
+            false,
+            &no_system_proxy,
+            &|_p, _| {
+                dns_pin_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(mock_addr)
+            },
+            &mut ddg_contacted,
+        )
+        .expect("System direct fallback should route directly to pinned SocketAddr");
+        assert!(ddg_contacted);
+        assert_eq!(dns_pin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(entries[0].domain, "nisar.jpl.nasa.gov");
+        assert_eq!(ddg_rx.join().unwrap().len(), 1);
     }
 }

@@ -821,6 +821,27 @@ fn resolve_os_system_proxy(scheme: &str, host: &str, port: u16) -> Option<String
     }
 }
 
+/// Resolves the effective HTTP/HTTPS system proxy URL that applies to `(scheme, host, port)`,
+/// honoring `NO_PROXY` / OS bypass exceptions. Returns `Ok(None)` when requests to the URL
+/// go direct (no active proxy).
+pub(crate) fn resolve_effective_system_proxy_url(
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Result<Option<String>, String> {
+    let detected = match resolve_applicable_env_proxy_with_lookup(scheme, host, port, |k| {
+        std::env::var(k).ok()
+    }) {
+        EnvProxyDecision::Use(raw) => Some(raw),
+        EnvProxyDecision::Bypass => None,
+        EnvProxyDecision::Unset => resolve_os_system_proxy(scheme, host, port),
+    };
+    match detected {
+        Some(raw) => validate_proxy_url_scheme_and_host(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 fn resolve_host_with_deadline_using<F>(
     lookup_host: &str,
     port: u16,
