@@ -4474,6 +4474,7 @@ fn run_subset_internal(
     let mut copied_datasets = Vec::new();
     let mut copied_scale_paths = Vec::new();
     let mut written_paths: HashSet<String> = HashSet::new();
+    let mut copied_group_attr_paths: HashSet<String> = HashSet::new();
     {
         let out_file = H5File::create(&part_path)
             .map_err(|err| format!("HDF5_SUBSET_OUTPUT_CREATE_FAILED: {err}"))?;
@@ -4569,8 +4570,10 @@ fn run_subset_internal(
             let freq_abs = format!("{level_abs}/{container_name}/{freq_name}");
             let dst_freq_grp =
                 ensure_group_path(&dst_level_grp, &format!("{container_name}/{freq_name}"))?;
-            if let Ok(freq_attrs) = freq_grp.attr_names() {
-                copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs, false)?;
+            if copied_group_attr_paths.insert(freq_abs.clone()) {
+                if let Ok(freq_attrs) = freq_grp.attr_names() {
+                    copy_object_attributes(freq_grp.id(), dst_freq_grp.id(), &freq_attrs, false)?;
+                }
             }
 
             let has_root_container = plan.containers.iter().any(|c| c.rel_path.is_empty());
@@ -4591,19 +4594,21 @@ fn run_subset_internal(
             let mut written_layers = BTreeSet::new();
 
             for c in &plan.containers {
-                let dst_container_grp = if c.rel_path.is_empty() {
-                    ensure_group_path(&dst_freq_grp, ".")?
-                } else {
-                    let g = ensure_group_path(&dst_freq_grp, &c.rel_path)?;
-                    if let Ok(attrs) = c.group.attr_names() {
-                        copy_object_attributes(c.group.id(), g.id(), &attrs, false)?;
-                    }
-                    g
-                };
                 let container_abs = if c.rel_path.is_empty() {
                     freq_abs.clone()
                 } else {
                     format!("{freq_abs}/{}", c.rel_path)
+                };
+                let dst_container_grp = if c.rel_path.is_empty() {
+                    ensure_group_path(&dst_freq_grp, ".")?
+                } else {
+                    let g = ensure_group_path(&dst_freq_grp, &c.rel_path)?;
+                    if copied_group_attr_paths.insert(container_abs.clone()) {
+                        if let Ok(attrs) = c.group.attr_names() {
+                            copy_object_attributes(c.group.id(), g.id(), &attrs, false)?;
+                        }
+                    }
+                    g
                 };
 
                 if is_geocoded {
@@ -4614,26 +4619,31 @@ fn run_subset_internal(
                                 Some((p, n)) => (p, n),
                                 None => ("", proj_rel.as_str()),
                             };
-                            if let Ok(src_ds) = freq_grp.dataset(proj_rel) {
-                                let dst_parent = if parent_rel.is_empty() {
-                                    ensure_group_path(&dst_freq_grp, ".")?
-                                } else {
-                                    let pg = ensure_group_path(&dst_freq_grp, parent_rel)?;
-                                    if let Ok(src_pg) = freq_grp.group(parent_rel) {
-                                        if let Ok(attrs) = src_pg.attr_names() {
-                                            copy_object_attributes(
-                                                src_pg.id(),
-                                                pg.id(),
-                                                &attrs,
-                                                false,
-                                            )?;
-                                        }
+                            let src_ds = freq_grp.dataset(proj_rel).map_err(|err| {
+                                format!("NISAR_PROJECTION_DATASET_REOPEN ({freq_name}/{proj_rel}): {err}")
+                            })?;
+                            let dst_parent = if parent_rel.is_empty() {
+                                ensure_group_path(&dst_freq_grp, ".")?
+                            } else {
+                                let pg = ensure_group_path(&dst_freq_grp, parent_rel)?;
+                                let parent_abs = format!("{freq_abs}/{parent_rel}");
+                                if copied_group_attr_paths.insert(parent_abs) {
+                                    let src_pg = freq_grp.group(parent_rel).map_err(|err| {
+                                        format!("NISAR_PROJECTION_GROUP_REOPEN ({freq_name}/{parent_rel}): {err}")
+                                    })?;
+                                    if let Ok(attrs) = src_pg.attr_names() {
+                                        copy_object_attributes(
+                                            src_pg.id(),
+                                            pg.id(),
+                                            &attrs,
+                                            false,
+                                        )?;
                                     }
-                                    pg
-                                };
-                                copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None)?;
-                                copied_scale_paths.push(abs_proj);
-                            }
+                                }
+                                pg
+                            };
+                            copy_dataset_hyperslab_raw(&src_ds, &dst_parent, ds_name, None)?;
+                            copied_scale_paths.push(abs_proj);
                         }
                     }
                     if let Ok(ds_x) = c.group.dataset("xCoordinates") {
@@ -9932,6 +9942,11 @@ mod tests {
             .unwrap();
 
             let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
             unwr.new_dataset::<u32>()
                 .create("projection")
                 .unwrap()
@@ -10982,6 +10997,11 @@ mod tests {
             // HH and HV share frequencyA's single grid container (no per-group coordinates),
             // alongside unwrappedInterferogram/mask and unrelated pixelOffsets/mask.
             let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
             unwr.new_dataset::<u32>()
                 .chunk((16, 16))
                 .shape((ny, nx))
@@ -11307,6 +11327,11 @@ mod tests {
             write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
 
             let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
             unwr.new_dataset::<u32>()
                 .create("projection")
                 .unwrap()
@@ -11413,6 +11438,11 @@ mod tests {
             write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
 
             let unwr = fa.create_group("unwrappedInterferogram").unwrap();
+            unwr.new_attr::<u32>()
+                .create("gridVersion")
+                .unwrap()
+                .write_scalar(&2026_u32)
+                .unwrap();
             unwr.new_dataset::<u32>()
                 .create("projection")
                 .unwrap()
@@ -11488,6 +11518,16 @@ mod tests {
         assert!(out_2
             .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/mask")
             .is_ok());
+        assert_eq!(
+            out_2
+                .group("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram")
+                .unwrap()
+                .attr("gridVersion")
+                .unwrap()
+                .read_scalar::<u32>()
+                .unwrap(),
+            2026
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
