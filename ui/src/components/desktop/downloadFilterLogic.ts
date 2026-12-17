@@ -267,38 +267,13 @@ function collectSingleUnique<T>(values: Iterable<T | null | undefined>): T | nul
   return set.size === 1 ? [...set][0]! : null;
 }
 
-/**
- * 解析 NISAR 任务的对称子属性层级（波段 L-Band/S-Band、产品级别 RSLC..ROFF 与裁剪标识）。
- * 聚合任务下全部已知条目/景 ID（避免仅取首项或未分页完整时按前 100 条误标），并兼容显式元数据与遗留持久化标题。
- */
-export function nisarTaskHierarchyMeta(
-  task: NisarTaskClassificationInput | null | undefined,
-  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
-  options?: { loadedCount?: number | null; totalCount?: number | null },
-): NisarTaskHierarchyMeta | null {
-  if (!isNisarRadarTask(task)) return null;
-  const safeTask = task!;
+function summarizeNisarItemList(items: readonly NisarHierarchyItemInput[]) {
+  const bands = new Set<NisarRadarBand>();
+  const levels = new Set<NisarProductLevel>();
+  let bandDecodedCount = 0;
+  let levelDecodedCount = 0;
 
-  const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
-    ? []
-    : Array.isArray(extraItems)
-      ? extraItems
-      : [extraItems as NisarHierarchyItemInput];
-
-  const itemSources: NisarHierarchyItemInput[] = [
-    ...normalizedExtra,
-    ...(safeTask.items ?? []),
-    ...(safeTask.scene_items ?? []),
-  ];
-
-  const isSubset = isNisarSubsetTaskIndicators(safeTask, itemSources);
-
-  const itemBands = new Set<NisarRadarBand>();
-  const itemLevels = new Set<NisarProductLevel>();
-  let itemBandDecodedCount = 0;
-  let itemLevelDecodedCount = 0;
-
-  for (const item of itemSources) {
+  for (const item of items) {
     const meta = (item.metadata ?? null) as Record<string, unknown> | null;
     const rawBand =
       (typeof meta?.band === "string" ? meta.band : null) ??
@@ -325,8 +300,8 @@ export function nisarTaskHierarchyMeta(
       itemBand = collectSingleUnique(textBandCandidates.map((c) => detectNisarBandInText(c, false)));
     }
     if (itemBand) {
-      itemBands.add(itemBand);
-      itemBandDecodedCount += 1;
+      bands.add(itemBand);
+      bandDecodedCount += 1;
     }
 
     const explicitLevel = [meta?.processing_level, meta?.product_level, meta?.product_type]
@@ -338,10 +313,60 @@ export function nisarTaskHierarchyMeta(
       explicitLevel ??
       collectSingleUnique(textBandCandidates.map((c) => detectNisarProductTypeInText(c)));
     if (itemLevel) {
-      itemLevels.add(itemLevel);
-      itemLevelDecodedCount += 1;
+      levels.add(itemLevel);
+      levelDecodedCount += 1;
     }
   }
+
+  return {
+    count: items.length,
+    bands,
+    levels,
+    bandDecodedCount,
+    levelDecodedCount,
+  };
+}
+
+/**
+ * 解析 NISAR 任务的对称子属性层级（波段 L-Band/S-Band、产品级别 RSLC..ROFF 与裁剪标识）。
+ * 分别独立评估每个条目来源的完整可解码覆盖率（防止重叠 `extraItems` 与 `scene_items` 双重计数），并兼容显式元数据与遗留持久化标题。
+ */
+export function nisarTaskHierarchyMeta(
+  task: NisarTaskClassificationInput | null | undefined,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+  options?: { loadedCount?: number | null; totalCount?: number | null },
+): NisarTaskHierarchyMeta | null {
+  if (!isNisarRadarTask(task)) return null;
+  const safeTask = task!;
+
+  const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
+    ? []
+    : Array.isArray(extraItems)
+      ? extraItems
+      : [extraItems as NisarHierarchyItemInput];
+  const taskItemsList = safeTask.items ?? [];
+  const taskSceneItemsList = safeTask.scene_items ?? [];
+
+  const isSubset = isNisarSubsetTaskIndicators(safeTask, [
+    ...normalizedExtra,
+    ...taskItemsList,
+    ...taskSceneItemsList,
+  ]);
+
+  const extraSummary = summarizeNisarItemList(normalizedExtra);
+  const taskItemsSummary = summarizeNisarItemList(taskItemsList);
+  const taskSceneItemsSummary = summarizeNisarItemList(taskSceneItemsList);
+
+  const itemBands = new Set<NisarRadarBand>([
+    ...extraSummary.bands,
+    ...taskItemsSummary.bands,
+    ...taskSceneItemsSummary.bands,
+  ]);
+  const itemLevels = new Set<NisarProductLevel>([
+    ...extraSummary.levels,
+    ...taskItemsSummary.levels,
+    ...taskSceneItemsSummary.levels,
+  ]);
 
   const sceneIds = (safeTask.scene_ids ?? [])
     .map((id) => (id || "").trim())
@@ -376,28 +401,68 @@ export function nisarTaskHierarchyMeta(
     detectNisarProductTypeInText(safeTask.source_provider_id);
 
   const rawTotalCount = options?.totalCount ?? safeTask.items_count ?? null;
-  const totalCount =
+  const totalItems =
     typeof rawTotalCount === "number" && rawTotalCount > 0 ? rawTotalCount : null;
-  const observedItemCount = Math.max(
-    itemSources.length,
-    sceneIds.length,
-  );
-  const totalItems = totalCount ?? (observedItemCount > 0 ? observedItemCount : null);
-  const loadedCount =
-    options?.loadedCount != null ? options.loadedCount : observedItemCount;
-  const allItemsAccountedFor =
-    totalItems === null ||
-    loadedCount >= totalItems ||
-    sceneIds.length >= totalItems;
 
-  const decodedBandCount = Math.max(itemBandDecodedCount, sceneIdBandDecodedCount);
-  const decodedProductCount = Math.max(itemLevelDecodedCount, sceneIdLevelDecodedCount);
+  // Evaluate each populated source independently so overlapping `extraItems` and `scene_items`
+  // never sum together to mask an opaque/unseen scene.
+  const sourceCoverages: Array<{
+    length: number;
+    effectiveCount: number;
+    bandDecodedCount: number;
+    levelDecodedCount: number;
+  }> = [];
+  if (extraSummary.count > 0) {
+    sourceCoverages.push({
+      length: extraSummary.count,
+      effectiveCount: options?.loadedCount != null ? options.loadedCount : extraSummary.count,
+      bandDecodedCount: extraSummary.bandDecodedCount,
+      levelDecodedCount: extraSummary.levelDecodedCount,
+    });
+  }
+  if (taskItemsSummary.count > 0) {
+    sourceCoverages.push({
+      length: taskItemsSummary.count,
+      effectiveCount: taskItemsSummary.count,
+      bandDecodedCount: taskItemsSummary.bandDecodedCount,
+      levelDecodedCount: taskItemsSummary.levelDecodedCount,
+    });
+  }
+  if (taskSceneItemsSummary.count > 0) {
+    sourceCoverages.push({
+      length: taskSceneItemsSummary.count,
+      effectiveCount: taskSceneItemsSummary.count,
+      bandDecodedCount: taskSceneItemsSummary.bandDecodedCount,
+      levelDecodedCount: taskSceneItemsSummary.levelDecodedCount,
+    });
+  }
+  if (sceneIds.length > 0) {
+    sourceCoverages.push({
+      length: sceneIds.length,
+      effectiveCount: sceneIds.length,
+      bandDecodedCount: sceneIdBandDecodedCount,
+      levelDecodedCount: sceneIdLevelDecodedCount,
+    });
+  }
+
+  const isSourceBandComplete = (src: (typeof sourceCoverages)[number]): boolean =>
+    src.length > 0 &&
+    src.bandDecodedCount === src.length &&
+    (totalItems === null || (src.effectiveCount >= totalItems && src.bandDecodedCount >= totalItems));
+
+  const isSourceProductComplete = (src: (typeof sourceCoverages)[number]): boolean =>
+    src.length > 0 &&
+    src.levelDecodedCount === src.length &&
+    (totalItems === null || (src.effectiveCount >= totalItems && src.levelDecodedCount >= totalItems));
+
   const completeBandCoverage =
-    totalItems === null ||
-    (allItemsAccountedFor && decodedBandCount >= totalItems);
+    sourceCoverages.length === 0
+      ? totalItems === null
+      : sourceCoverages.some(isSourceBandComplete);
   const completeProductCoverage =
-    totalItems === null ||
-    (allItemsAccountedFor && decodedProductCount >= totalItems);
+    sourceCoverages.length === 0
+      ? totalItems === null
+      : sourceCoverages.some(isSourceProductComplete);
 
   const mergedBands = new Set<NisarRadarBand>([...itemBands, ...sceneIdBands]);
   let resolvedBands = NISAR_BAND_ORDER.filter((candidate) => mergedBands.has(candidate));

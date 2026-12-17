@@ -653,3 +653,75 @@ test("Explicit non-NISAR mission tokens in provider or task_type override free-f
     assert.equal(nisarTaskHierarchyMeta(task), null);
   }
 });
+
+test("Overlapping scene_items and extraItems (100 decodable S-Band RSLC + 1 opaque) never double-count to emit S-Band · RSLC", () => {
+  const shared101Items = [
+    ...Array.from({ length: 100 }, (_, i) => ({
+      item_id: `nisar-s-${i}`,
+      display_name: `NISAR_S1_PR_RSLC_038_038_A_${String(i).padStart(3, "0")}.h5`,
+    })),
+    {
+      item_id: "nisar-s-opaque",
+      display_name: "opaque-granule-101",
+    },
+  ];
+  const overlappingTask = {
+    category: "scene_download",
+    dataset: "NISAR",
+    task_type: "nisar_subset",
+    items_count: 101,
+    name: "NISAR",
+    scene_items: shared101Items,
+    items: shared101Items,
+  };
+  assert.deepEqual(
+    nisarTaskHierarchyMeta(overlappingTask, shared101Items, {
+      loadedCount: 101,
+      totalCount: 101,
+    }),
+    {
+      band: null,
+      bands: [],
+      productType: null,
+      productTypes: [],
+      attributeLabel: null,
+      isSubset: true,
+    },
+  );
+  assert.deepEqual(
+    nisarTaskHierarchyMeta(
+      { ...overlappingTask, provider: "ISRO Bhoonidhi" },
+      shared101Items,
+      { loadedCount: 101, totalCount: 101 },
+    ),
+    {
+      band: "S-Band",
+      bands: ["S-Band"],
+      productType: null,
+      productTypes: [],
+      attributeLabel: "S-Band",
+      isSubset: true,
+    },
+  );
+  // Even without explicit items_count / loadedCount, 1 opaque entry in overlapping arrays must remain incomplete
+  assert.deepEqual(
+    nisarTaskHierarchyMeta(
+      {
+        category: "scene_download",
+        dataset: "NISAR",
+        task_type: "nisar_subset",
+        name: "NISAR",
+        scene_items: shared101Items,
+      },
+      shared101Items,
+    ),
+    {
+      band: null,
+      bands: [],
+      productType: null,
+      productTypes: [],
+      attributeLabel: null,
+      isSubset: true,
+    },
+  );
+});
