@@ -93,41 +93,32 @@ fn validate_task_id(task_id: &str) -> Result<(), ApplicationServiceError> {
     Ok(())
 }
 
-fn is_safe_manifest_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-        && !is_windows_reserved_device_name(segment)
-}
-
-fn is_task_owned_manifest_stem(stem: &str, task_stem: &str) -> bool {
-    if !is_safe_manifest_segment(stem) {
-        return false;
-    }
-    if stem == format!("{task_stem}-manifest")
-        || stem == format!("{task_stem}_manifest")
-        || stem == format!("eostage_manifest_{task_stem}")
-        || stem == format!("eostage-manifest-{task_stem}")
-    {
-        return true;
-    }
-    if let Some(slug) = stem.strip_suffix(&format!("_{task_stem}_manifest")) {
-        return is_safe_manifest_segment(slug);
-    }
-    if let Some(slug) = stem.strip_suffix(&format!("-{task_stem}-manifest")) {
-        return is_safe_manifest_segment(slug);
-    }
-    false
+fn has_csv_extension_ci(raw: &str) -> bool {
+    let mut rev = raw.chars().rev();
+    matches!(
+        (rev.next(), rev.next(), rev.next(), rev.next(), rev.next()),
+        (
+            Some('v' | 'V'),
+            Some('s' | 'S'),
+            Some('c' | 'C'),
+            Some('.'),
+            Some(_),
+        )
+    )
 }
 
 fn resolve_manifest_file_name(
     task_id: &str,
     suggested_file_name: Option<&str>,
 ) -> Result<String, ApplicationServiceError> {
-    let task_stem = sanitize_task_id_stem(task_id);
+    let canonical = format!("{}-manifest.csv", sanitize_task_id_stem(task_id));
+    if is_windows_reserved_device_name(&canonical) {
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: "manifest csv task id is invalid".to_owned(),
+        });
+    }
     match suggested_file_name {
-        None => Ok(format!("{task_stem}-manifest.csv")),
+        None => Ok(canonical),
         Some(raw) => {
             if raw.is_empty()
                 || raw.trim() != raw
@@ -144,19 +135,18 @@ fn resolve_manifest_file_name(
                     reason: "manifest csv filename is invalid".to_owned(),
                 });
             }
-            if raw.len() <= 4 || !raw[raw.len() - 4..].eq_ignore_ascii_case(".csv") {
+            if !has_csv_extension_ci(raw) {
                 return Err(ApplicationServiceError::InvalidRequest {
                     reason: "manifest csv filename must end with .csv".to_owned(),
                 });
             }
-            let stem = &raw[..raw.len() - 4];
-            if !is_task_owned_manifest_stem(stem, &task_stem) {
+            if raw != canonical {
                 return Err(ApplicationServiceError::InvalidRequest {
-                    reason: "manifest csv filename must belong to the requested task manifest"
+                    reason: "manifest csv filename must match the task canonical manifest filename"
                         .to_owned(),
                 });
             }
-            Ok(raw.to_owned())
+            Ok(canonical)
         }
     }
 }
@@ -540,7 +530,11 @@ mod tests {
             "manifest.txt",
             ".csv",
             "",
-            // Arbitrary filenames not anchored to task-1's manifest pattern
+            // Multi-byte non-ASCII UTF-8 inputs must be rejected safely without panicking
+            "éabc",
+            "é.csv",
+            "é-task-1-manifest.csv",
+            "日本語.csv",
             "other.csv",
             "manifest.csv",
             "task-2-manifest.csv",
@@ -597,19 +591,33 @@ mod tests {
         let output_root = dir.path().join("atomic-downloads");
         fs::create_dir_all(&output_root).unwrap();
 
-        // Task-owned patterns accept prefixed slug or canonical names
+        // Strict canonical task-owned filename check: task `foo` accepts only `foo-manifest.csv`,
+        // rejecting any prefixed/suffixed lookalikes like `bar-foo-manifest.csv`.
         assert_eq!(
-            resolve_manifest_file_name("task-1", Some("task-1-manifest.csv")).unwrap(),
-            "task-1-manifest.csv"
+            resolve_manifest_file_name("foo", None).unwrap(),
+            "foo-manifest.csv"
         );
         assert_eq!(
-            resolve_manifest_file_name("task-1", Some("eostage_manifest_task-1.csv")).unwrap(),
-            "eostage_manifest_task-1.csv"
+            resolve_manifest_file_name("foo", Some("foo-manifest.csv")).unwrap(),
+            "foo-manifest.csv"
         );
-        assert_eq!(
-            resolve_manifest_file_name("task-1", Some("nisar_task-1_manifest.csv")).unwrap(),
-            "nisar_task-1_manifest.csv"
-        );
+        for non_canonical in [
+            "bar-foo-manifest.csv",
+            "bar_foo_manifest.csv",
+            "eostage_manifest_foo.csv",
+            "eostage-manifest-foo.csv",
+            "foo_manifest.csv",
+            "foo-manifest.CSV",
+            "éabc",
+            "é.csv",
+        ] {
+            let err = resolve_manifest_file_name("foo", Some(non_canonical)).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "V3_APPLICATION_INVALID_REQUEST",
+                "expected '{non_canonical}' to be rejected for task 'foo'"
+            );
+        }
 
         // Bug A guard: if temp_path already exists before create_new(true), it must NOT be unlinked.
         let occupied_temp = output_root.join(".task-1-manifest.csv.tmp-existing");

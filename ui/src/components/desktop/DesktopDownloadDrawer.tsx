@@ -2115,6 +2115,8 @@ export function TaskDetailView({
   useEffect(() => {
     let cancelled = false;
     activeTaskEpochRef.current += 1;
+    setPathsCopying(false);
+    setCsvExporting(false);
     setTaskPage(null);
     setEvents([]);
     setGacosStatus(null);
@@ -2178,6 +2180,8 @@ export function TaskDetailView({
     return () => {
       cancelled = true;
       activeTaskEpochRef.current += 1;
+      setPathsCopying(false);
+      setCsvExporting(false);
     };
   }, [task.task_id, task.revision, detailKind]);
 
@@ -2351,10 +2355,10 @@ export function TaskDetailView({
     const collected =
       hasValidPage0 && taskPage.page_size === MAX_UI_TASK_PAGE_SIZE ? [...taskPage.items] : [];
     let pageIndex = collected.length > 0 ? 1 : 0;
-    let expectedTotal = hasValidPage0 ? taskPage.total_count : Number.POSITIVE_INFINITY;
+    let expectedTotal: number | null = hasValidPage0 ? taskPage.total_count : null;
     const maxPagesGuard = 1000;
 
-    while (collected.length < expectedTotal && pageIndex < maxPagesGuard) {
+    while ((expectedTotal === null || collected.length < expectedTotal) && pageIndex < maxPagesGuard) {
       if (activeTaskEpochRef.current !== requestEpoch) {
         return { ok: false, cancelled: true, error: "" };
       }
@@ -2377,15 +2381,24 @@ export function TaskDetailView({
           (pageRes.context ? `${errorFallback} (${pageRes.context})` : pageRes.error || errorFallback);
         return { ok: false, cancelled: false, error };
       }
-      expectedTotal = pageRes.page.total_count;
+      if (pageRes.page.revision !== targetRevision) {
+        return { ok: false, cancelled: false, error: errorFallback };
+      }
+      if (expectedTotal === null) {
+        expectedTotal = pageRes.page.total_count;
+      } else if (pageRes.page.total_count !== expectedTotal) {
+        return { ok: false, cancelled: false, error: errorFallback };
+      }
       if (pageRes.page.items.length === 0) {
-        if (collected.length < expectedTotal) {
-          return { ok: false, cancelled: false, error: errorFallback };
-        }
         break;
       }
       collected.push(...pageRes.page.items);
       pageIndex += 1;
+    }
+
+    // Fail closed if pagination hit maxPagesGuard or received fewer items than total_count.
+    if (expectedTotal === null || collected.length < expectedTotal) {
+      return { ok: false, cancelled: false, error: errorFallback };
     }
     return { ok: true, items: collected };
   };

@@ -2905,6 +2905,9 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
   const exportCalls: Array<{ task_id: string; csv_content: string; suggested_file_name?: string | null }> = [];
   let failPage1 = false;
   let slowPage1Gate: Promise<void> | null = null;
+  let page1ResponseOverride:
+    | { revision?: number; total_count?: number; items?: typeof page1Items }
+    | null = null;
 
   registerTestDesktopShellBridge({
     ...base,
@@ -2929,13 +2932,13 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
             ok: true,
             page: {
               task_id: request.task_id,
-              revision: request.expected_revision,
+              revision: page1ResponseOverride?.revision ?? request.expected_revision,
               page_index: 1,
               page_size: request.page_size,
-              total_count: 102,
+              total_count: page1ResponseOverride?.total_count ?? 102,
               source_total_bytes: null,
               network_bytes_received: null,
-              items: page1Items,
+              items: page1ResponseOverride?.items ?? page1Items,
             },
           };
         }
@@ -3042,6 +3045,85 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
     });
     assert.equal(exportCalls.length, callsBeforeError);
     assert.ok(view.getByTestId("imagery-csv-export-error").textContent?.includes("page 1 read failed"));
+
+    // 4. Fail-closed checks: mismatched revision, shifted total_count, or empty/truncated page 1
+    failPage1 = false;
+    for (const badOverride of [
+      { revision: 999 },
+      { total_count: 105 },
+      { items: [] },
+    ]) {
+      page1ResponseOverride = badOverride;
+      const prevExports = exportCalls.length;
+      const prevClipboard = clipboardWrites.length;
+      fireEvent.click(exportCsvBtn);
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
+      });
+      assert.equal(exportCalls.length, prevExports);
+
+      fireEvent.click(copyAllBtn);
+      await waitFor(() => {
+        assert.equal(copyAllBtn.disabled, false);
+      });
+      assert.equal(clipboardWrites.length, prevClipboard);
+    }
+    page1ResponseOverride = null;
+
+    // 5. Revision change mid-export & mid-copy resets busy flags cleanly and discards stale resolution
+    let midExportResolve!: () => void;
+    slowPage1Gate = new Promise<void>((resolve) => {
+      midExportResolve = resolve;
+    });
+    const exportsBeforeBump = exportCalls.length;
+    fireEvent.click(exportCsvBtn);
+    await waitFor(() => {
+      assert.equal(exportCsvBtn.disabled, true);
+    });
+    view.rerender(
+      <I18nProvider>
+        <TaskDetailView
+          task={{ ...multiPageTask, revision: 10 }}
+          onBack={() => {}}
+          onOpenFolder={() => {}}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      const btn = view.getByTestId("imagery-export-csv-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    });
+    slowPage1Gate = null;
+    midExportResolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(exportCalls.length, exportsBeforeBump);
+
+    let midCopyResolve!: () => void;
+    slowPage1Gate = new Promise<void>((resolve) => {
+      midCopyResolve = resolve;
+    });
+    const clipsBeforeBump = clipboardWrites.length;
+    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
+    await waitFor(() => {
+      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, true);
+    });
+    view.rerender(
+      <I18nProvider>
+        <TaskDetailView
+          task={{ ...multiPageTask, revision: 11 }}
+          onBack={() => {}}
+          onOpenFolder={() => {}}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      const btn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    });
+    slowPage1Gate = null;
+    midCopyResolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(clipboardWrites.length, clipsBeforeBump);
   } finally {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
