@@ -311,6 +311,16 @@ export const agent = {
     noSourcesTitle: "还没有核验来源",
     noSourcesDesc: "让助手先做一次联网检索，核验过的来源会列在这里，点一下即可打开。",
   },
+  mapFrame: {
+    viewSwitchAria: "地图框视图切换",
+    view2d: "平面",
+    view3d: "地球",
+    switchTo2d: "切换到平面地图（2D）",
+    switchTo3d: "切换到三维地球（3D）",
+    scenes: "{count} 景",
+    allDatasets: "全部",
+    aoi: "研究区：{name}",
+  },
   assistant: {
     commandBar: "命令条",
     commandDisabled: "模型渠道未配置，命令条已禁用",

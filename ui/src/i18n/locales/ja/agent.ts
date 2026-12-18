@@ -313,6 +313,16 @@ export const agent: Messages["agent"] = {
     noSourcesTitle: "検証済みソースはまだありません",
     noSourcesDesc: "まずアシスタントにウェブ検索を依頼してください。検証済みソースがここに表示され、クリックで開けます。",
   },
+  mapFrame: {
+    viewSwitchAria: "地図フレームのビュー切替",
+    view2d: "2D",
+    view3d: "地球",
+    switchTo2d: "2D 平面地図に切り替え",
+    switchTo3d: "3D 地球ビューに切り替え",
+    scenes: "{count} シーン",
+    allDatasets: "すべて",
+    aoi: "対象域：{name}",
+  },
   assistant: {
     commandBar: "コマンドバー",
     commandDisabled: "モデルチャネルが未設定のため、コマンドバーは無効です",

@@ -310,6 +310,11 @@ import {
   WorkspaceFilesPanel,
   WorkspaceTabStarter,
 } from "./WorkspaceExtraTabPanels";
+import { MapFrameStatusBar } from "./MapFrameStatusBar";
+import {
+  resolveMapFrameStatus,
+  type MapFrameView,
+} from "@/shell/api/mapFrame";
 import {
   createFixtureEvents__fixture,
   createFixtureSessions__fixture,
@@ -750,6 +755,17 @@ export function DesktopAgentWorkbench({
 
   const [panelRequested, setPanelRequested] = useState<boolean>(false);
   const [panelIntent, setPanelIntent] = useState<PanelOpenIntent>(null);
+  // 地图框视图（2D 平面 / 3D 地球）：父级未受控时由地图框自己维护，保证顶栏切换条与 WorkbenchMap 一致。
+  const [localGlobeMode, setLocalGlobeMode] = useState<boolean>(false);
+  const effectiveGlobeMode = mapGlobeMode ?? localGlobeMode;
+  const handleMapFrameGlobeChange = useCallback(
+    (enabled: boolean) => {
+      if (enabled && drawActive) onDrawActiveChange?.(false);
+      setLocalGlobeMode(enabled);
+      onMapGlobeModeChange?.(enabled);
+    },
+    [drawActive, onDrawActiveChange, onMapGlobeModeChange],
+  );
 
   const [panelTransitionSource, setPanelTransitionSource] = useState<PanelTransitionSource>("button");
   const [panelClosingAnim, setPanelClosingAnim] = useState(false);
@@ -3612,6 +3628,34 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
     return labels;
   }, [events, sourceNames, effectiveBatchCollection.batches, t]);
+  // 地图框顶栏的检索结果/状态摘要：2D/3D 视图、数据集胶囊、景数与工作台同步上下文。
+  const mapFrameStatus = useMemo(
+    () =>
+      resolveMapFrameStatus({
+        view: effectiveGlobeMode ? "3d" : "2d",
+        aoiLabel: aoiLabel ?? null,
+        hasAoi: Boolean(workbenchAoi),
+        scenesShown: effectiveScenes.length,
+        totalCount: effectiveBatchTotalCount ?? null,
+        batches: effectiveBatchCollection.batches,
+        activeFilter: effectiveBatchCollection.activeFilter,
+        activeBatchId: effectiveActiveBatchId,
+        activeResourceId: effectiveActiveResourceId,
+        shortNameForBatch: (batch) => resolveAgentBatchShortName(batch, sourceNames),
+      }),
+    [
+      effectiveGlobeMode,
+      aoiLabel,
+      workbenchAoi,
+      effectiveScenes.length,
+      effectiveBatchTotalCount,
+      effectiveBatchCollection.batches,
+      effectiveBatchCollection.activeFilter,
+      effectiveActiveBatchId,
+      effectiveActiveResourceId,
+      sourceNames,
+    ],
+  );
   const lastTerminalIdxByRunId = useMemo(() => {
     const map = new Map<string, number>();
     for (let i = 0; i < classifiedItems.length; i++) {
@@ -5472,8 +5516,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   layerKey={mapLayerKey}
                   onLayerChange={onMapLayerChange || (() => {})}
                   globeToggleEnabled
-                  globeMode={mapGlobeMode}
-                  onGlobeModeChange={onMapGlobeModeChange}
+                  globeMode={effectiveGlobeMode}
+                  onGlobeModeChange={handleMapFrameGlobeChange}
                   terrainEnabled={mapTerrainEnabled}
                   onTerrainEnabledChange={onMapTerrainEnabledChange}
                   placeLabelMode={mapPlaceLabelMode}
@@ -5561,6 +5605,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       )}
                     </>
                   }
+                />
+
+                {/* 地图框顶栏联动条：2D 平面 / 3D 地球视图切换、数据集胶囊（与结果清单/检索状态联动）、景数与 AOI 摘要 */}
+                <MapFrameStatusBar
+                  status={mapFrameStatus}
+                  aoiLabel={aoiLabel ?? null}
+                  onViewChange={(view: MapFrameView) => handleMapFrameGlobeChange(view === "3d")}
+                  onSelectDataset={(filter) => handleSelectDatasetFilter(filter)}
                 />
 
                 {/* 地图底部统一数据坞收拢胶囊（点击展开同屏/全屏数据坞） */}

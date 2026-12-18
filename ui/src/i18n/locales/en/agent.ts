@@ -314,6 +314,16 @@ export const agent: Messages["agent"] = {
     noSourcesTitle: "No verified sources yet",
     noSourcesDesc: "Ask the assistant to run a web search first; verified sources will appear here and open with one click.",
   },
+  mapFrame: {
+    viewSwitchAria: "Map frame view switch",
+    view2d: "2D",
+    view3d: "Globe",
+    switchTo2d: "Switch to 2D map",
+    switchTo3d: "Switch to 3D globe",
+    scenes: "{count} scenes",
+    allDatasets: "All",
+    aoi: "AOI: {name}",
+  },
   assistant: {
     commandBar: "Command bar",
     commandDisabled: "No model channel configured; command bar disabled",
