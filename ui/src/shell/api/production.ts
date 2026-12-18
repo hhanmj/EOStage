@@ -70,11 +70,14 @@ export async function getSourceView(resourceId: string): Promise<SourceView | un
   return views.find((v) => v.resource_id === resourceId);
 }
 
-export async function retireSourceView(resourceId: string): Promise<void> {
+export async function retireSourceView(
+  resourceId: string,
+  options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+): Promise<boolean> {
   if (!isTauriDesktopHost()) {
-    return;
+    return false;
   }
-  await defaultUnifiedClient.retireSourceView(resourceId);
+  return defaultUnifiedClient.retireSourceView(resourceId, options);
 }
 
 export async function searchStart(

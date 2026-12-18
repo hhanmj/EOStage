@@ -2691,11 +2691,32 @@ fn fourteen_day_stale_nisar_and_catalogue_source_views_refresh_and_retire_across
     assert!(refreshed_hls.searched_at.is_some());
 
     // 2. Retiring NISAR L-Band source_view (used when Validated takes nisar_products route)
-    //    must fail closed on empty input and cleanly clear the 14-day-old view otherwise.
-    assert!(service.retire_source_view("   ").is_err());
-    service
-        .retire_source_view("science.nisar.l.rslc.provisional.v1")
-        .unwrap();
+    //    must fail closed on invalid input, decline mismatched expected batch, and cleanly clear matching stale view.
+    assert!(service.retire_source_view("   ", None, None).is_err());
+    assert!(service
+        .retire_source_view("science.nisar.l.rslc.provisional.v1", Some(" "), None)
+        .is_err());
+    assert!(service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            None,
+            Some("not-rfc3339"),
+        )
+        .is_err());
+    assert!(!service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            Some("wrong-batch-id"),
+            None,
+        )
+        .unwrap());
+    assert!(service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            Some("batch-nisar-14d"),
+            None,
+        )
+        .unwrap());
     let post_retire_nisar = service
         .source_views()
         .unwrap()

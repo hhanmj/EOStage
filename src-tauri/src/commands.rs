@@ -1319,12 +1319,18 @@ pub async fn application_source_views(
 pub async fn application_retire_source_view(
     window: tauri::WebviewWindow,
     resource_id: String,
-) -> Result<(), ShellError> {
+    expected_batch_id: Option<String>,
+    cutoff_at: Option<String>,
+) -> Result<bool, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ApplicationServiceState>()
-            .retire_source_view(&resource_id)
+            .retire_source_view(
+                &resource_id,
+                expected_batch_id.as_deref(),
+                cutoff_at.as_deref(),
+            )
             .map_err(application_error)
     })
     .await
@@ -7371,9 +7377,14 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_retire_source_view" => {
             let arg_resource_id: String = extract_cdp_arg(args, "resource_id", "resourceId")?;
+            let arg_expected_batch_id: Option<String> =
+                extract_cdp_arg(args, "expected_batch_id", "expectedBatchId")?;
+            let arg_cutoff_at: Option<String> = extract_cdp_arg(args, "cutoff_at", "cutoffAt")?;
             match tauri::async_runtime::block_on(application_retire_source_view(
                 window.clone(),
                 arg_resource_id,
+                arg_expected_batch_id,
+                arg_cutoff_at,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

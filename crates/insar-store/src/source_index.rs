@@ -399,6 +399,20 @@ fn valid_view_key(resource_id: &str, request_id: Option<&str>) -> Result<(), Sto
     Ok(())
 }
 
+fn valid_batch_id(batch_id: &str) -> bool {
+    !batch_id.trim().is_empty() && batch_id.len() <= 128 && !batch_id.chars().any(char::is_control)
+}
+
+fn timestamp_strictly_after(candidate_at: &str, reference_at: &str) -> bool {
+    match (
+        crate::history::parse_rfc3339_utc_nanos(candidate_at),
+        crate::history::parse_rfc3339_utc_nanos(reference_at),
+    ) {
+        (Some(cand), Some(reference)) => cand > reference,
+        _ => candidate_at > reference_at,
+    }
+}
+
 fn batch_timestamp_is_newer(
     candidate_at: &str,
     candidate_batch: &str,
@@ -406,11 +420,11 @@ fn batch_timestamp_is_newer(
     existing_batch: &str,
 ) -> bool {
     match (
-        crate::history::canonical_archive_timestamp(candidate_at),
-        crate::history::canonical_archive_timestamp(existing_at),
+        crate::history::parse_rfc3339_utc_nanos(candidate_at),
+        crate::history::parse_rfc3339_utc_nanos(existing_at),
     ) {
-        (Some((_, cand_ms)), Some((_, exist_ms))) => {
-            (cand_ms, candidate_batch) > (exist_ms, existing_batch)
+        (Some((cand_sec, cand_ns)), Some((exist_sec, exist_ns))) => {
+            (cand_sec, cand_ns, candidate_batch) > (exist_sec, exist_ns, existing_batch)
         }
         _ => (candidate_at, candidate_batch) > (existing_at, existing_batch),
     }
@@ -576,40 +590,88 @@ impl TaskStore {
         Ok(())
     }
 
-    /// Retire any stale unified batch pointer for `resource_id` when a fresh
-    /// non-batch live search (such as multi-tier NISAR or open-geodata) supersedes
-    /// it, preventing old `search_batch_headers` from resurfacing on reload.
+    /// Conditionally retire a stale unified batch pointer for `resource_id`
+    /// when a fresh non-batch live search (such as multi-tier NISAR or
+    /// open-geodata) supersedes it, without ever wiping an active pending
+    /// request or a newer/unexpected batch.
     pub fn retire_source_view(
         &mut self,
         resource_id: &str,
+        expected_batch_id: Option<&str>,
         route_keys: &[StoreBatchRouteKey],
-        at: &str,
-    ) -> Result<(), StoreError> {
+        cutoff_at: &str,
+        updated_at: &str,
+    ) -> Result<bool, StoreError> {
         valid_view_key(resource_id, None)?;
-        if at.trim().is_empty() {
+        if let Some(expected) = expected_batch_id {
+            if !valid_batch_id(expected) {
+                return Err(StoreError::invalid("invalid expected source view batch ID"));
+            }
+        }
+        if crate::history::parse_rfc3339_utc_nanos(cutoff_at).is_none()
+            || crate::history::parse_rfc3339_utc_nanos(updated_at).is_none()
+        {
             return Err(StoreError::invalid("invalid source view retire timestamp"));
         }
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current_batch_id: Option<String> = transaction
+        let current_view: Option<(Option<String>, Option<String>, Option<String>)> = transaction
             .query_row(
-                "SELECT batch_id FROM source_views WHERE resource_id = ?1",
+                "SELECT batch_id, searched_at, pending_request_id
+                 FROM source_views WHERE resource_id = ?1",
                 [resource_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .optional()?
-            .flatten();
-        if let Some(batch_id) = current_batch_id {
-            transaction.execute(
-                "UPDATE search_batch_headers SET view_eligible = 0 WHERE batch_id = ?1",
-                [batch_id],
-            )?;
+            .optional()?;
+        if let Some((current_batch_id, current_searched_at, pending_request_id)) = current_view {
+            if pending_request_id.is_some() {
+                return Ok(false);
+            }
+            if let Some(expected) = expected_batch_id {
+                if current_batch_id
+                    .as_deref()
+                    .is_some_and(|current| current != expected)
+                {
+                    return Ok(false);
+                }
+            }
+            if current_searched_at
+                .as_deref()
+                .is_some_and(|searched_at| timestamp_strictly_after(searched_at, cutoff_at))
+            {
+                return Ok(false);
+            }
+        }
+
+        let expected_created_at: Option<String> = match expected_batch_id {
+            Some(expected) => transaction
+                .query_row(
+                    "SELECT created_at FROM search_batch_headers WHERE batch_id = ?1",
+                    [expected],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => None,
+        };
+        if expected_created_at
+            .as_deref()
+            .is_some_and(|created_at| timestamp_strictly_after(created_at, cutoff_at))
+        {
+            return Ok(false);
+        }
+
+        let mut retired_any_header = false;
+        let mut header_batches_to_retire = Vec::<String>::new();
+        if let Some(expected) = expected_batch_id {
+            if expected_created_at.is_some() {
+                header_batches_to_retire.push(expected.to_owned());
+            }
         }
         if !route_keys.is_empty() {
-            let mut stmt = transaction.prepare(
-                "UPDATE search_batch_headers
-                 SET view_eligible = 0
+            let mut query_stmt = transaction.prepare(
+                "SELECT batch_id, created_at
+                 FROM search_batch_headers
                  WHERE view_eligible = 1
                    AND provider_id = ?1
                    AND logical_dataset IS ?2
@@ -617,27 +679,67 @@ impl TaskStore {
                    AND dataset IS ?4",
             )?;
             for key in route_keys {
-                stmt.execute(params![
-                    key.provider_id,
-                    key.logical_dataset,
-                    key.native_collection_id,
-                    key.dataset,
-                ])?;
+                let rows = query_stmt.query_map(
+                    params![
+                        key.provider_id,
+                        key.logical_dataset,
+                        key.native_collection_id,
+                        key.dataset,
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?;
+                for row in rows {
+                    let (cand_batch_id, cand_created_at) = row?;
+                    if timestamp_strictly_after(&cand_created_at, cutoff_at) {
+                        continue;
+                    }
+                    if let (Some(expected), Some(exp_created_at)) =
+                        (expected_batch_id, expected_created_at.as_deref())
+                    {
+                        if cand_batch_id != expected
+                            && batch_timestamp_is_newer(
+                                &cand_created_at,
+                                &cand_batch_id,
+                                exp_created_at,
+                                expected,
+                            )
+                        {
+                            continue;
+                        }
+                    }
+                    header_batches_to_retire.push(cand_batch_id);
+                }
             }
         }
-        transaction.execute(
+        header_batches_to_retire.sort();
+        header_batches_to_retire.dedup();
+        if !header_batches_to_retire.is_empty() {
+            let mut update_header = transaction.prepare(
+                "UPDATE search_batch_headers SET view_eligible = 0
+                 WHERE batch_id = ?1 AND view_eligible = 1",
+            )?;
+            for batch_id in &header_batches_to_retire {
+                if update_header.execute([batch_id])? > 0 {
+                    retired_any_header = true;
+                }
+            }
+        }
+
+        let updated_view_rows = transaction.execute(
             "UPDATE source_views
              SET batch_id = NULL,
                  searched_at = NULL,
                  item_count = 0,
-                 pending_request_id = NULL,
                  last_error_json = NULL,
                  updated_at = ?2
-             WHERE resource_id = ?1",
-            params![resource_id, at],
+             WHERE resource_id = ?1
+               AND pending_request_id IS NULL
+               AND (?3 IS NULL OR batch_id IS NULL OR batch_id = ?3)
+               AND (batch_id IS NOT NULL OR searched_at IS NOT NULL OR last_error_json IS NOT NULL)",
+            params![resource_id, updated_at, expected_batch_id],
         )?;
         transaction.commit()?;
-        Ok(())
+        Ok(retired_any_header || updated_view_rows > 0)
     }
 
     /// A failed search records only its typed error; the batch pointer stays.

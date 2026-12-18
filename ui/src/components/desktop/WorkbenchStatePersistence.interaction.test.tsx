@@ -593,3 +593,328 @@ for (const trigger of ["search", "refresh"] as const) {
     }
   });
 }
+
+test("stale pre-terminal sourceViews response resolving after same-run settlement is discarded cleanly", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  const stalePreTerminalRead = deferred<SourceView[]>();
+  let deferPreTerminal = false;
+  let deferredCalls = 0;
+  let terminalReady = false;
+  let searchProgressCalls = 0;
+  let views = [view("batch-1")];
+  const freshAt = new Date().toISOString();
+  const batchReads: string[] = [];
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: { type: "Polygon", coordinates: [] },
+        bbox: { west: 120, south: 30, east: 121, north: 31 },
+        crs: "EPSG:4326",
+        display_name: "Test AOI",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "manual",
+        max_concurrent_items: 3,
+        organize_by_product: true,
+        default_output_root: "D:\\ScenePort\\default",
+      }),
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [source()],
+        sourceViews: async () => {
+          if (deferPreTerminal) {
+            deferPreTerminal = false;
+            deferredCalls += 1;
+            return stalePreTerminalRead.promise;
+          }
+          return views;
+        },
+        searchStart: async () => progress("search-race", false),
+        searchProgress: async (requestId) => {
+          searchProgressCalls += 1;
+          if (!terminalReady) {
+            return progress(requestId, false);
+          }
+          views = [view("batch-2", freshAt)];
+          return progress(requestId, true, "batch-2");
+        },
+        batchPage: async (batchId, revision, page, pageSize) => {
+          batchReads.push(batchId);
+          const firstItem = batchId === "batch-2" ? 3 : 1;
+          return {
+            batch_id: batchId,
+            revision,
+            page,
+            page_size: pageSize,
+            total_count: 2,
+            items: [storeItem(firstItem), storeItem(firstItem + 1)],
+            rows: [],
+          };
+        },
+      },
+    },
+  });
+
+  const rendered = await renderWorkbench();
+  assert.ok(rendered.getByTestId("stale-batch-banner"));
+
+  fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
+  await waitFor(() => assert.ok(searchProgressCalls >= 1));
+
+  // Switch away and back during pre-terminal polling so route-sync starts an
+  // in-flight sourceViews({ fresh: true }) snapshot read BEFORE settlement.
+  fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
+  await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+  deferPreTerminal = true;
+  fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
+  await waitFor(() => assert.equal(deferredCalls, 1));
+
+  // Let same-run terminal settlement finish first.
+  terminalReady = true;
+  await waitFor(() => assert.ok(rendered.container.querySelector('[data-scene-id="s1-item-3"]')));
+  assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
+  const batch2Index = batchReads.indexOf("batch-2");
+  assert.ok(batch2Index >= 0);
+
+  // Now resolve the earlier pre-terminal read with the stale 2024 snapshot.
+  await act(async () => {
+    stalePreTerminalRead.resolve([view("batch-1", STALE_TIME)]);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+
+  assert.ok(rendered.container.querySelector('[data-scene-id="s1-item-3"]'));
+  assert.equal(rendered.container.querySelector('[data-scene-id="s1-item-1"]'), null);
+  assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
+  assert.equal(
+    batchReads.slice(batch2Index + 1).includes("batch-1"),
+    false,
+    `expected no stale batch-1 reload after batch-2 settlement: ${JSON.stringify(batchReads)}`,
+  );
+});
+
+test("search settlement retries terminate after bounded attempts when post-terminal read keeps failing", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  let failSettlementReads = false;
+  let searchProgressCalls = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: { type: "Polygon", coordinates: [] },
+        bbox: { west: 120, south: 30, east: 121, north: 31 },
+        crs: "EPSG:4326",
+        display_name: "Test AOI",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "manual",
+        max_concurrent_items: 3,
+        organize_by_product: true,
+        default_output_root: "D:\\ScenePort\\default",
+      }),
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [source()],
+        sourceViews: async () => {
+          if (failSettlementReads) {
+            throw new Error("settlement sourceViews failed");
+          }
+          return [view("batch-1")];
+        },
+        searchStart: async () => {
+          failSettlementReads = true;
+          return progress("search-bounded-retry", false);
+        },
+        searchProgress: async (requestId) => {
+          searchProgressCalls += 1;
+          return progress(requestId, true, "batch-2");
+        },
+        batchPage: async (batchId, revision, page, pageSize) => ({
+          batch_id: batchId,
+          revision,
+          page,
+          page_size: pageSize,
+          total_count: 2,
+          items: [storeItem(1), storeItem(2)],
+          rows: [],
+        }),
+      },
+    },
+  });
+
+  const rendered = await renderWorkbench();
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
+    await waitFor(
+      () => {
+        const btn = rendered.getByRole("button", { name: "检索", exact: true }) as HTMLButtonElement;
+        assert.equal(searchProgressCalls, 5);
+        assert.equal(btn.disabled, false);
+        assert.ok(rendered.getByText(/更多结果加载失败/));
+      },
+      { timeout: 4000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(searchProgressCalls, 5);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("retireSourceView persistence failure logs structured error and surfaces warning while keeping local non-batch freshness", async () => {
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const base = createWorkbenchTestDesktopShellBridge();
+  const serverViews: SourceView[] = [
+    {
+      resource_id: nisarResourceId,
+      batch_id: "batch-nisar-14d",
+      revision: 0,
+      item_count: 1,
+      searched_at: fourteenDaysAgo,
+      pending_request_id: null,
+      last_error: null,
+    },
+  ];
+  const retireAttemptArgs: Array<{ resourceId: string; expectedBatchId?: string | null }> = [];
+  window.localStorage.setItem("eostage.workbench.activeResourceId", nisarResourceId);
+  updateWorkbenchToolOptions({
+    nisarProductLevel: "RSLC",
+    nisarReleaseTiers: ["validated"],
+  });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      desktopActiveResourceGet: async () => nisarResourceId,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[94.8, 29.4], [95.0, 29.4], [95.0, 29.6], [94.8, 29.6], [94.8, 29.4]]],
+        },
+        bbox: { west: 94.8, south: 29.4, east: 95.0, north: 29.6 },
+        crs: "EPSG:4326",
+        display_name: "派镇, 米林市, 林芝市",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "manual",
+        max_concurrent_items: 3,
+        organize_by_product: true,
+        default_output_root: "D:\\ScenePort\\default",
+      }),
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset !== "nisar_products") {
+          return base.application.openGeodataQuery(req as never);
+        }
+        return {
+          ok: true,
+          dataset: "nisar_products",
+          count: 1,
+          items: [
+            {
+              id: "NISAR_L1_PR_RSLC_ERR_001",
+              title: "NISAR_L1_PR_RSLC_ERR_001",
+              datetime: "2026-12-10T00:00:00Z",
+              product_level: "RSLC",
+              product_type: "NISAR_RSLC",
+              release_tier: "validated",
+              short_name: "NISAR_L1_RSLC_V1",
+              collection_concept_id: "C3622236985-ASF",
+              href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_ERR_001.h5",
+              size_bytes: 26_000_000_000,
+              bbox: [94.8, 29.4, 95.0, 29.6],
+            },
+          ],
+        };
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: nisarResourceId,
+            group_id: "nisar",
+            display_name_zh: "NISAR L 波段 SAR",
+            family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 250,
+            accounts: ["earthdata"],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          },
+        ],
+        sourceViews: async () => serverViews.map((v) => ({ ...v })),
+        retireSourceView: async (resourceId: string, options?: { expectedBatchId?: string | null }) => {
+          retireAttemptArgs.push({ resourceId, expectedBatchId: options?.expectedBatchId ?? null });
+          throw new Error("sqlite retire locked");
+        },
+        batchPage: async (batchId, revision, page, pageSize) => ({
+          batch_id: batchId,
+          revision,
+          page,
+          page_size: pageSize,
+          total_count: 1,
+          items: [
+            {
+              ...storeItem(1),
+              item_id: "nisar-old-14d-scene",
+              display_name: "nisar-old-14d-scene",
+            },
+          ],
+          rows: [],
+        }),
+      },
+    },
+  });
+
+  const warnLogs: unknown[][] = [];
+  const originalWarn = console.warn;
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args);
+  };
+  HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    window.location.hash = "#/workbench";
+    const rendered = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    await waitFor(() => assert.ok(rendered.container.querySelector('[data-scene-id="nisar-old-14d-scene"]')));
+    assert.ok(rendered.getByTestId("stale-batch-banner"));
+
+    fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
+    await waitFor(() =>
+      assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_ERR_001"]')),
+    );
+    assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
+    assert.deepEqual(retireAttemptArgs, [
+      { resourceId: nisarResourceId, expectedBatchId: "batch-nisar-14d" },
+    ]);
+    assert.ok(
+      warnLogs.some((entry) => String(entry[0]).includes("Failed to persist retired stale source view")),
+      `expected structured warn log, got ${JSON.stringify(warnLogs)}`,
+    );
+    await waitFor(() => assert.ok(rendered.getByText(/操作未能完成/)));
+
+    // Client-side clearedSourceBatches guard stays active across tab switch despite DB failure.
+    fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
+    await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+    fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
+    await waitFor(() => assert.ok(rendered.getByTestId("manual-workbench")));
+    assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_ERR_001"]'));
+    assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
+  } finally {
+    console.warn = originalWarn;
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});

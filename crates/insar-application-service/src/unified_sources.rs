@@ -436,10 +436,16 @@ impl ApplicationService {
             .collect())
     }
 
-    /// Retire a stale unified `source_views` pointer (and mark its prior
-    /// `view_eligible` route headers ineligible) when a fresh non-batch search
-    /// supersedes it, so reloads and tab switches never resurrect an old batch.
-    pub fn retire_source_view(&self, resource_id: &str) -> Result<(), ApplicationServiceError> {
+    /// Conditionally retire a stale unified `source_views` pointer (and mark
+    /// matching pre-cutoff `view_eligible` route headers ineligible) when a
+    /// fresh non-batch search supersedes it, without wiping active pending
+    /// requests or newer batches.
+    pub fn retire_source_view(
+        &self,
+        resource_id: &str,
+        expected_batch_id: Option<&str>,
+        cutoff_at: Option<&str>,
+    ) -> Result<bool, ApplicationServiceError> {
         if resource_id.trim().is_empty()
             || resource_id.len() > 128
             || resource_id.chars().any(char::is_control)
@@ -448,8 +454,23 @@ impl ApplicationService {
                 reason: "invalid source view resource ID".to_owned(),
             });
         }
+        if expected_batch_id.is_some_and(|id| {
+            id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control)
+        }) {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "invalid expected source view batch ID".to_owned(),
+            });
+        }
+        if let Some(cutoff) = cutoff_at {
+            if chrono::DateTime::parse_from_rfc3339(cutoff).is_err() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "invalid source view retire cutoff timestamp".to_owned(),
+                });
+            }
+        }
         let store = self.store_handle()?;
         let now = now_rfc3339();
+        let effective_cutoff = cutoff_at.unwrap_or(&now);
         let mut store = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
@@ -467,8 +488,13 @@ impl ApplicationService {
                     == Some(resource_id)
             })
             .collect::<Vec<_>>();
-        store.retire_source_view(resource_id, &matching_keys, &now)?;
-        Ok(())
+        Ok(store.retire_source_view(
+            resource_id,
+            expected_batch_id,
+            &matching_keys,
+            effective_cutoff,
+            &now,
+        )?)
     }
 
     /// Persist a source-view transition from the search worker. Failure to

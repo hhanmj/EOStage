@@ -4989,8 +4989,15 @@ export function createTauriDesktopShellBridge(
       unified: {
         listSources: () => dependencies.invoke("application_list_sources") as Promise<SourceDescriptor[]>,
         sourceViews: () => dependencies.invoke("application_source_views") as Promise<SourceView[]>,
-        retireSourceView: (resourceId: string) =>
-          dependencies.invoke("application_retire_source_view", { resourceId }) as Promise<void>,
+        retireSourceView: (
+          resourceId: string,
+          options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+        ) =>
+          dependencies.invoke("application_retire_source_view", {
+            resourceId,
+            ...(options?.expectedBatchId ? { expectedBatchId: options.expectedBatchId } : {}),
+            ...(options?.cutoffAt ? { cutoffAt: options.cutoffAt } : {}),
+          }) as Promise<boolean | void>,
         searchStart: (request: UnifiedSearchRequest, options?: { bypassCache?: boolean }) =>
           dependencies.invoke(
             "application_search_start",

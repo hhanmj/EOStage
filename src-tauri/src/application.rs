@@ -4013,8 +4013,11 @@ impl ApplicationServiceState {
     pub fn retire_source_view(
         &self,
         resource_id: &str,
-    ) -> Result<(), insar_application_service::ApplicationServiceError> {
-        self.service.retire_source_view(resource_id)
+        expected_batch_id: Option<&str>,
+        cutoff_at: Option<&str>,
+    ) -> Result<bool, insar_application_service::ApplicationServiceError> {
+        self.service
+            .retire_source_view(resource_id, expected_batch_id, cutoff_at)
     }
 
     pub fn provider_capabilities(

@@ -474,9 +474,15 @@ fn record_source_view_success_handles_millis_vs_seconds_z_and_retire_prevents_re
         // Retiring the source view clears the pointer and marks all matching route headers ineligible.
         let route_keys = store.list_view_eligible_route_keys().unwrap();
         assert!(!route_keys.is_empty());
-        store
-            .retire_source_view("science.landsat", &route_keys, "2026-12-18T09:00:00Z")
-            .unwrap();
+        assert!(store
+            .retire_source_view(
+                "science.landsat",
+                Some("nisar-ms"),
+                &route_keys,
+                "2026-12-18T09:00:00Z",
+                "2026-12-18T09:00:00Z",
+            )
+            .unwrap());
         let retired = store.load_source_views().unwrap().remove(0);
         assert_eq!(retired.batch_id, None);
         assert_eq!(retired.searched_at, None);
@@ -488,4 +494,197 @@ fn record_source_view_success_handles_millis_vs_seconds_z_and_retire_prevents_re
     assert_eq!(view.batch_id, None);
     assert_eq!(view.searched_at, None);
     assert!(latest_landsat(&reopened).is_empty());
+}
+
+#[test]
+fn record_source_view_success_handles_subsec_nanos_and_timezone_offsets() {
+    let db = Temp::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+    // +08:00 at 12:00 equals 04:00Z, which is earlier than 08:00Z even though local hour 12 > 08.
+    save_with(
+        &mut store,
+        batch(
+            "landsat-plus08-old",
+            "2026-12-18T12:00:00+08:00",
+            "landsat-c2-l2",
+        ),
+        true,
+    );
+    save_with(
+        &mut store,
+        batch(
+            "landsat-utc-ns0",
+            "2026-12-18T08:00:00.000100000Z",
+            "landsat-c2-l2",
+        ),
+        true,
+    );
+    save_with(
+        &mut store,
+        batch(
+            "landsat-utc-ns1",
+            "2026-12-18T08:00:00.000100001Z",
+            "landsat-c2-l2",
+        ),
+        true,
+    );
+    save_with(
+        &mut store,
+        batch(
+            "landsat-minus05-newest",
+            "2026-12-18T03:00:01-05:00",
+            "landsat-c2-l2",
+        ),
+        true,
+    );
+
+    store
+        .record_source_view_success(
+            "science.landsat",
+            "landsat-plus08-old",
+            None,
+            "2026-12-18T08:00:00Z",
+        )
+        .unwrap();
+    store
+        .record_source_view_success(
+            "science.landsat",
+            "landsat-utc-ns0",
+            None,
+            "2026-12-18T08:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(
+        store.load_source_views().unwrap()[0].batch_id.as_deref(),
+        Some("landsat-utc-ns0")
+    );
+
+    // Sub-millisecond nanosecond advancement (100_000ns -> 100_001ns) must win,
+    // and regressing back to the 100_000ns batch must be ignored.
+    store
+        .record_source_view_success(
+            "science.landsat",
+            "landsat-utc-ns1",
+            None,
+            "2026-12-18T08:00:00Z",
+        )
+        .unwrap();
+    store
+        .record_source_view_success(
+            "science.landsat",
+            "landsat-utc-ns0",
+            None,
+            "2026-12-18T08:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(
+        store.load_source_views().unwrap()[0].batch_id.as_deref(),
+        Some("landsat-utc-ns1")
+    );
+
+    // -05:00 at 03:00:01 equals 08:00:01Z, which supersedes 08:00:00.000100001Z.
+    store
+        .record_source_view_success(
+            "science.landsat",
+            "landsat-minus05-newest",
+            None,
+            "2026-12-18T08:00:02Z",
+        )
+        .unwrap();
+    assert_eq!(
+        store.load_source_views().unwrap()[0].batch_id.as_deref(),
+        Some("landsat-minus05-newest")
+    );
+}
+
+#[test]
+fn retire_source_view_preserves_pending_expected_mismatch_and_newer_batches() {
+    let db = Temp::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+    save_with(
+        &mut store,
+        batch("landsat-old-14d", "2026-12-04T08:00:00Z", "landsat-c2-l2"),
+        true,
+    );
+    save_with(
+        &mut store,
+        batch(
+            "landsat-new-today",
+            "2026-12-18T17:00:00.000000001+08:00",
+            "landsat-c2-l2",
+        ),
+        true,
+    );
+    store
+        .record_source_view_success(
+            "science.landsat",
+            "landsat-new-today",
+            None,
+            "2026-12-18T09:00:01Z",
+        )
+        .unwrap();
+    let route_keys = store.list_view_eligible_route_keys().unwrap();
+
+    // 1. Retiring while expecting an older batch must NOT wipe the newer batch.
+    assert!(!store
+        .retire_source_view(
+            "science.landsat",
+            Some("landsat-old-14d"),
+            &route_keys,
+            "2026-12-18T09:00:05Z",
+            "2026-12-18T09:00:05Z",
+        )
+        .unwrap());
+    let view = store.load_source_views().unwrap().remove(0);
+    assert_eq!(view.batch_id.as_deref(), Some("landsat-new-today"));
+    assert!(latest_landsat(&store)
+        .iter()
+        .any(|h| h == "landsat-new-today"));
+
+    // 2. Retiring with cutoff earlier than the newer batch (even across offsets & nanos)
+    //    must NOT wipe the newer batch.
+    assert!(!store
+        .retire_source_view(
+            "science.landsat",
+            None,
+            &route_keys,
+            "2026-12-18T09:00:00.000000000Z",
+            "2026-12-18T09:00:05Z",
+        )
+        .unwrap());
+    assert_eq!(
+        store.load_source_views().unwrap()[0].batch_id.as_deref(),
+        Some("landsat-new-today")
+    );
+
+    // 3. Active pending request prevents retiring even a matching expected batch.
+    store
+        .mark_source_view_pending("science.landsat", "req-active", "2026-12-18T09:00:02Z")
+        .unwrap();
+    assert!(!store
+        .retire_source_view(
+            "science.landsat",
+            Some("landsat-new-today"),
+            &route_keys,
+            "2026-12-18T09:00:10Z",
+            "2026-12-18T09:00:10Z",
+        )
+        .unwrap());
+    let pending_view = store.load_source_views().unwrap().remove(0);
+    assert_eq!(pending_view.batch_id.as_deref(), Some("landsat-new-today"));
+    assert_eq!(
+        pending_view.pending_request_id.as_deref(),
+        Some("req-active")
+    );
+
+    // 4. Invalid timestamp inputs fail closed.
+    assert!(store
+        .retire_source_view(
+            "science.landsat",
+            None,
+            &route_keys,
+            "not-a-timestamp",
+            "2026-12-18T09:00:10Z",
+        )
+        .is_err());
 }
