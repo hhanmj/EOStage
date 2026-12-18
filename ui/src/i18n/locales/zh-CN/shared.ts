@@ -393,6 +393,7 @@ export const shared = {
     emptyProxyError: "代理地址不能为空",
     credentialsForbiddenError: "为保障账户凭据安全，代理地址不能包含用户名或密码等敏感信息",
     missingPortError: "手动代理必须指定显式端口号（例如 :7890）",
+    unsupportedSchemeError: "仅支持 http:// 或 https:// 代理协议",
     invalidPortRangeError: "代理端口号必须在 1 至 65535 之间",
     invalidProxyFormatError: "代理地址格式无效，请检查主机名与端口",
     proxyModes: {

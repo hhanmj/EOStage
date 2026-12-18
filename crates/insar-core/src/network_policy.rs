@@ -569,8 +569,14 @@ impl ManualProxy {
     }
 
     /// Parses a credential-free `http://host:port` or `https://host:port` proxy URL.
+    /// Accepts explicit default ports such as `:443` on `https://` and `:80` on `http://`
+    /// while still rejecting missing ports and port `0`.
     pub fn from_url(raw: &str) -> Result<Self, &'static str> {
-        let parsed = url::Url::parse(raw.trim()).map_err(|_| "invalid_proxy_url")?;
+        let trimmed = raw.trim();
+        let parsed = url::Url::parse(trimmed).map_err(|_| "invalid_proxy_url")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("unsupported_proxy_scheme");
+        }
         if !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.path() != "/"
@@ -580,7 +586,7 @@ impl ManualProxy {
             return Err("invalid_proxy_url");
         }
         let host = parsed.host_str().ok_or("invalid_proxy_host")?;
-        let port = parsed.port().ok_or("invalid_proxy_port")?;
+        let port = extract_explicit_proxy_port(trimmed, &parsed)?;
         Self::new_with_scheme(parsed.scheme(), host, port)
     }
 
@@ -602,6 +608,37 @@ impl ManualProxy {
             format!("{scheme}://{}:{}", self.host(), self.port)
         }
     }
+}
+
+fn extract_explicit_proxy_port(raw: &str, parsed: &url::Url) -> Result<u16, &'static str> {
+    match parsed.port() {
+        Some(0) => return Err("invalid_proxy_port"),
+        Some(port) => return Ok(port),
+        None => {}
+    }
+    let after_scheme = raw
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .ok_or("invalid_proxy_url")?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let port_suffix = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once("]:")
+            .map(|(_, port)| port)
+            .ok_or("invalid_proxy_port")?
+    } else {
+        authority
+            .split_once(':')
+            .map(|(_, port)| port)
+            .ok_or("invalid_proxy_port")?
+    };
+    let explicit_port = port_suffix
+        .parse::<u16>()
+        .map_err(|_| "invalid_proxy_port")?;
+    if explicit_port == 0 {
+        return Err("invalid_proxy_port");
+    }
+    Ok(explicit_port)
 }
 
 impl std::fmt::Debug for ManualProxy {
@@ -705,6 +742,29 @@ mod tests {
         assert_eq!(https.url(), "https://proxy.example:8443");
         let v6 = ManualProxy::new_with_scheme("HTTPS", "[::1]", 8443).unwrap();
         assert_eq!(v6.url(), "https://[::1]:8443");
+        // Explicit default ports (443 on https://, 80 on http://) must pass validation cleanly.
+        let https_default = ManualProxy::from_url("https://proxy.example:443").unwrap();
+        assert_eq!(https_default.url(), "https://proxy.example:443");
+        let http_default = ManualProxy::from_url("http://proxy.example:80").unwrap();
+        assert_eq!(http_default.url(), "http://proxy.example:80");
+        let v6_default = ManualProxy::from_url("https://[::1]:443").unwrap();
+        assert_eq!(v6_default.url(), "https://[::1]:443");
+        assert_eq!(
+            ManualProxy::from_url("https://proxy.example").unwrap_err(),
+            "invalid_proxy_port"
+        );
+        assert_eq!(
+            ManualProxy::from_url("http://proxy.example").unwrap_err(),
+            "invalid_proxy_port"
+        );
+        assert_eq!(
+            ManualProxy::from_url("http://127.0.0.1:0").unwrap_err(),
+            "invalid_proxy_port"
+        );
+        assert_eq!(
+            ManualProxy::from_url("socks5://127.0.0.1:1080").unwrap_err(),
+            "unsupported_proxy_scheme"
+        );
         assert!(ManualProxy::new_with_scheme("ftp", "proxy.example", 21).is_err());
     }
 

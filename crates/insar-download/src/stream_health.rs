@@ -564,4 +564,62 @@ mod tests {
             .expect("stalled socket read must exit cleanly without leaking blocked thread");
         let _ = server.join();
     }
+
+    #[test]
+    fn dropping_watchdog_stream_reader_while_blocked_on_silent_peer_terminates_cleanly_on_read_timeout(
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nABCD",
+                );
+                let _ = s.flush();
+                // Keep socket silently idle much longer than the client read timeout.
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(120))
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("http://{addr}/drop-while-blocked"))
+            .send()
+            .unwrap();
+        let mut reader = WatchdogStreamReader::new(resp, true, 4096, Duration::from_millis(120));
+        let handle = reader.take_reader_handle_for_test().unwrap();
+
+        let mut buf = [0_u8; 16];
+        let first = reader.read(&mut buf).unwrap();
+        assert_eq!(&buf[..first], b"ABCD");
+
+        // Drop reader immediately while the background reader is blocked on the silent socket
+        // without polling until timeout; shutdown + bounded socket timeout must terminate
+        // the worker thread promptly without waiting for the peer's 600ms sleep.
+        let dropped_at = Instant::now();
+        drop(reader);
+        handle
+            .join()
+            .expect("dropped WatchdogStreamReader worker must terminate cleanly");
+        assert!(
+            dropped_at.elapsed() < Duration::from_millis(350),
+            "dropped reader thread must exit via bounded socket read_timeout before server sleep ends (elapsed={:?})",
+            dropped_at.elapsed()
+        );
+        let _ = server.join();
+    }
 }

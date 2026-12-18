@@ -1468,16 +1468,47 @@ mod tests {
             insar_core::ProxyPolicy::Direct
         );
 
-        // 6. Port 0 is rejected by validation on save
-        let err = service
-            .save_network_settings(&crate::ApplicationNetworkSettings {
-                proxy_enabled: true,
-                proxy_url: "http://127.0.0.1:0".to_owned(),
-                global_mode: Some(insar_core::GlobalProxyMode::Manual),
-                ..Default::default()
-            })
-            .unwrap_err();
-        assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+        // 6. Port 0 and unsupported socks5 scheme are rejected consistently on save
+        for bad_url in [
+            "http://127.0.0.1:0",
+            "https://proxy.example",
+            "socks5://127.0.0.1:1080",
+        ] {
+            let err = service
+                .save_network_settings(&crate::ApplicationNetworkSettings {
+                    proxy_enabled: true,
+                    proxy_url: bad_url.to_owned(),
+                    global_mode: Some(insar_core::GlobalProxyMode::Manual),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+        }
+
+        // 7. Save/reload round-trip accepts explicit default ports (:443, :80) and standard manual ports
+        for valid_url in [
+            "https://proxy.example:443",
+            "http://proxy.example:80",
+            "http://127.0.0.1:7890",
+        ] {
+            let saved = service
+                .save_network_settings(&crate::ApplicationNetworkSettings {
+                    proxy_enabled: true,
+                    proxy_url: valid_url.to_owned(),
+                    global_mode: Some(insar_core::GlobalProxyMode::Manual),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(saved.proxy_url, valid_url);
+            let reloaded = service.get_network_settings().unwrap();
+            assert_eq!(reloaded.proxy_url, valid_url);
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata),
+                insar_core::ProxyPolicy::Manual(
+                    insar_core::ManualProxy::from_url(valid_url).unwrap()
+                )
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -214,4 +214,16 @@ test("preserves https proxy scheme across edits and rejects port 0 on blur", asy
     assert.match(view.container.textContent || "", /1 至 65535|between 1 and 65535/);
   });
   assert.equal(savedPayloads.length, 1);
+
+  // Entering socks5:// host rejects consistently with clear HTTP/HTTPS protocol guidance
+  fireEvent.change(portInput, { target: { value: "1080" } });
+  fireEvent.change(hostInput, { target: { value: "socks5://127.0.0.1" } });
+  fireEvent.blur(hostInput);
+  await waitFor(() => {
+    assert.match(
+      view.container.textContent || "",
+      /仅支持 http:\/\/ 或 https:\/\/ 代理协议|Only http:\/\/ or https:\/\//,
+    );
+  });
+  assert.equal(savedPayloads.length, 1);
 });

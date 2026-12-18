@@ -114,7 +114,7 @@ export interface ParsedManualProxyFields {
   hasPersistedUrl: boolean;
 }
 
-const SUPPORTED_PROXY_SCHEMES = new Set(["http", "https", "socks5", "socks5h"]);
+const SUPPORTED_PROXY_SCHEMES = new Set(["http", "https"]);
 
 export function parseManualProxyFields(rawUrl?: string | null): ParsedManualProxyFields {
   const raw = rawUrl?.trim() || "";
@@ -173,11 +173,11 @@ export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: stri
     };
   }
 
-  // 2. 检查协议及显式端口（保留 https / socks5 / socks5h，不再被改写为 http://）
+  // 2. 检查协议及显式端口（仅支持 http:// / https://，与后端 reqwest HTTP 代理校验保持一致）
   const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\/(.*)$/i);
   const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : "http";
   if (!SUPPORTED_PROXY_SCHEMES.has(scheme)) {
-    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+    return { ok: false, error_zh: t("shared.networkSettings.unsupportedSchemeError") };
   }
   const authority = schemeMatch ? schemeMatch[2] : trimmed;
   if (!authority) {

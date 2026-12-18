@@ -28955,6 +28955,52 @@ fn scan_local_slc_dates_in_directory(dir: &Path) -> Result<Value, String> {
     }))
 }
 
+fn build_nisar_subset_progress_callback(
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+    granule_id: String,
+    total_estimate: Option<u64>,
+    emit_event: impl Fn(serde_json::Value) + Send + Sync + 'static,
+) -> insar_download::nisar_multilevel_subset::NisarMultilevelProgressCallback {
+    let last_store_write = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let total_estimate = total_estimate.filter(|v| *v > 0);
+    std::sync::Arc::new(move |ev| {
+        emit_event(serde_json::json!({
+            "task_id": task_id,
+            "granule_id": granule_id,
+            "bytes_fetched": ev.bytes_fetched,
+            "bytes_per_second": ev.bytes_per_second,
+            "stalled": ev.stalled,
+        }));
+        let should_persist = if ev.stalled || ev.bytes_per_second == 0.0 {
+            if let Ok(mut guard) = last_store_write.lock() {
+                *guard = Some(std::time::Instant::now());
+            }
+            true
+        } else if let Ok(mut guard) = last_store_write.lock() {
+            let due =
+                guard.is_none_or(|prev| prev.elapsed() >= std::time::Duration::from_millis(350));
+            if due {
+                *guard = Some(std::time::Instant::now());
+            }
+            due
+        } else {
+            false
+        };
+        if should_persist {
+            let total_opt = total_estimate.map(|est| est.max(ev.bytes_fetched));
+            service.report_pending_external_download_progress(
+                "nisar_hdf5_subset",
+                &task_id,
+                &granule_id,
+                ev.bytes_fetched,
+                total_opt,
+                ev.bytes_per_second,
+            );
+        }
+    })
+}
+
 /// Submit one NISAR HDF5 AOI subset download for BACKGROUND execution and
 /// return immediately. Task-creation entry points must never run remote HDF5
 /// HTTP Range reads, metadata probes, or the subset writer inline: the modal
@@ -29051,23 +29097,18 @@ pub fn submit_nisar_subset_download_background(
             })
             .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
         let progress_app = app.clone();
-        let progress_task_id = pending_task_id_for_job.clone();
-        let progress_granule_id = granule_id_worker.clone();
         let nisar_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
             proxy_policy: Some(nisar_proxy),
             stall_timeout: None,
-            on_progress: Some(std::sync::Arc::new(move |ev| {
-                let _ = progress_app.emit(
-                    "nisar:subset-progress",
-                    serde_json::json!({
-                        "task_id": progress_task_id,
-                        "granule_id": progress_granule_id,
-                        "bytes_fetched": ev.bytes_fetched,
-                        "bytes_per_second": ev.bytes_per_second,
-                        "stalled": ev.stalled,
-                    }),
-                );
-            })),
+            on_progress: Some(build_nisar_subset_progress_callback(
+                service.clone(),
+                pending_task_id_for_job.clone(),
+                granule_id_worker.clone(),
+                (estimated_bytes > 0).then_some(estimated_bytes),
+                move |payload| {
+                    let _ = progress_app.emit("nisar:subset-progress", payload);
+                },
+            )),
         };
         let result =
             match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
@@ -29287,24 +29328,19 @@ pub fn submit_nisar_subset_download_batch_background(
                 })
                 .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
             let progress_app = app.clone();
-            let progress_task_id = task_id_for_job.clone();
-            let progress_granule_id = request.granule_id.clone();
             let nisar_opts =
                 insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
                     proxy_policy: Some(nisar_proxy),
                     stall_timeout: None,
-                    on_progress: Some(std::sync::Arc::new(move |ev| {
-                        let _ = progress_app.emit(
-                            "nisar:subset-progress",
-                            serde_json::json!({
-                                "task_id": progress_task_id,
-                                "granule_id": progress_granule_id,
-                                "bytes_fetched": ev.bytes_fetched,
-                                "bytes_per_second": ev.bytes_per_second,
-                                "stalled": ev.stalled,
-                            }),
-                        );
-                    })),
+                    on_progress: Some(build_nisar_subset_progress_callback(
+                        service.clone(),
+                        task_id_for_job.clone(),
+                        request.granule_id.clone(),
+                        request.estimated_subset_bytes,
+                        move |payload| {
+                            let _ = progress_app.emit("nisar:subset-progress", payload);
+                        },
+                    )),
                 };
             match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
                 request,
@@ -46676,6 +46712,89 @@ mod raster_probe_source_tests {
         assert_eq!(result["available"], false);
         assert_eq!(result["reason_code"], "DEM_INVALID_RASTER");
         assert_eq!(result["source_path"], Value::Null);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nisar_subset_progress_callback_emits_and_updates_displayed_speed_on_stall() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-progress-cb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        ));
+        let recorded = service
+            .record_pending_external_download_task(
+                &insar_application_service::PendingExternalDownloadTaskRequest {
+                    dataset: "nisar_hdf5_subset".to_owned(),
+                    provider_label: "NISAR_SUBSET".to_owned(),
+                    item_id: "NISAR_CB_TEST_01".to_owned(),
+                    display_name: "NISAR_CB_TEST_01".to_owned(),
+                    acquisition_datetime: None,
+                    bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                    output_root: out_dir,
+                    estimated_bytes: 2_000_000,
+                    frequencies: vec!["A".to_owned()],
+                    datasets: vec!["HHHH".to_owned()],
+                    band: Some("S".to_owned()),
+                    product_level: Some("GCOV".to_owned()),
+                    cache_key: None,
+                },
+            )
+            .unwrap();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let emitted_sink = std::sync::Arc::clone(&emitted);
+        let cb = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            "NISAR_CB_TEST_01".to_owned(),
+            Some(2_000_000),
+            move |payload| {
+                emitted_sink.lock().unwrap().push(payload);
+            },
+        );
+        cb(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 500_000,
+                bytes_per_second: 1_500_000.0,
+                stalled: false,
+            },
+        );
+        let active = service.task_overview().unwrap();
+        let active_row = active
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(active_row.active_bytes, 500_000);
+        assert_eq!(active_row.bytes_per_second, 1_500_000.0);
+
+        cb(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 500_000,
+                bytes_per_second: 0.0,
+                stalled: true,
+            },
+        );
+        let stalled = service.task_overview().unwrap();
+        let stalled_row = stalled
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(stalled_row.active_bytes, 500_000);
+        assert_eq!(stalled_row.bytes_per_second, 0.0);
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+
+        let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);
     }
 }

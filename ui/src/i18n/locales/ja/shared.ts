@@ -395,6 +395,7 @@ export const shared: Messages["shared"] = {
     emptyProxyError: "プロキシアドレスを空にすることはできません",
     credentialsForbiddenError: "アカウント資格情報を保護するため、プロキシアドレスにユーザー名やパスワードなどの機密情報を含めることはできません",
     missingPortError: "手動プロキシには明示的なポート番号を指定する必要があります（例：:7890）",
+    unsupportedSchemeError: "http:// または https:// プロキシプロトコルのみ対応しています",
     invalidPortRangeError: "プロキシのポート番号は 1 から 65535 の間である必要があります",
     invalidProxyFormatError: "プロキシアドレスの形式が無効です。ホスト名とポートを確認してください",
     proxyModes: {

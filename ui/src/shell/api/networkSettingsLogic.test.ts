@@ -141,7 +141,7 @@ test("every non-green probe error code has a hover reason", () => {
   }
 });
 
-test("preserves https/socks schemes and rejects port 0 in proxy validation", () => {
+test("preserves https scheme, accepts explicit default ports, and rejects socks5 and port 0 consistently", () => {
   const parsedHttps = parseManualProxyFields("https://proxy.example:443");
   assert.equal(parsedHttps.scheme, "https");
   assert.equal(parsedHttps.host, "proxy.example");
@@ -151,15 +151,17 @@ test("preserves https/socks schemes and rejects port 0 in proxy validation", () 
     "https://proxy.example:8443",
   );
   assert.equal(
-    assembleManualProxyUrl("socks5://127.0.0.1", "1080", "http"),
-    "socks5://127.0.0.1:1080",
-  );
-  assert.equal(
     assembleManualProxyUrl("127.0.0.1", "7897"),
     "http://127.0.0.1:7897",
   );
-  assert.equal(validateProxyUrl("https://127.0.0.1:443").ok, true);
-  assert.equal(validateProxyUrl("socks5://127.0.0.1:1080").ok, true);
+  assert.equal(validateProxyUrl("https://proxy.example:443").ok, true);
+  assert.equal(validateProxyUrl("http://proxy.example:80").ok, true);
+  assert.equal(validateProxyUrl("http://127.0.0.1:7890").ok, true);
+  const socks5Result = validateProxyUrl("socks5://127.0.0.1:1080");
+  assert.equal(socks5Result.ok, false);
+  assert.equal(socks5Result.error_zh, "仅支持 http:// 或 https:// 代理协议");
+  assert.equal(validateProxyUrl("socks5h://127.0.0.1:1080").ok, false);
   assert.equal(validateProxyUrl("http://127.0.0.1:0").ok, false);
   assert.equal(validateProxyUrl("https://127.0.0.1:0").ok, false);
+  assert.equal(validateProxyUrl("https://proxy.example").ok, false);
 });

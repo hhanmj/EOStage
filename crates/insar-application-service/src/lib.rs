@@ -14401,20 +14401,12 @@ pub(crate) fn validate_network_settings(
         let trimmed = settings.proxy_url.trim();
         let url = Url::parse(trimmed)
             .map_err(|_| invalid_request("proxy_url must contain an HTTP proxy host and port"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || matches!(url.port(), None | Some(0))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || insar_core::ManualProxy::from_url(trimmed).is_err()
-        {
-            return Err(invalid_request(
-                "proxy_url must contain only an HTTP proxy host and port",
-            ));
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid_request("仅支持 http:// 或 https:// 代理协议"));
         }
+        insar_core::ManualProxy::from_url(trimmed).map_err(|_| {
+            invalid_request("proxy_url must contain only an HTTP proxy host and port")
+        })?;
     }
     let manual_url_empty = settings.proxy_url.trim().is_empty();
     if (settings.global_mode == Some(insar_core::GlobalProxyMode::Manual)

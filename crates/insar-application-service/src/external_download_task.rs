@@ -741,6 +741,40 @@ impl ApplicationService {
         })
     }
 
+    /// Persist live active byte/speed progress onto an active pending external
+    /// download task row so Download Center renders live speed during transfer
+    /// and resets immediately to `0 B/s` when a stream stalls.
+    pub fn report_pending_external_download_progress(
+        &self,
+        dataset: &str,
+        task_id: &str,
+        item_id: &str,
+        bytes_completed: u64,
+        total_bytes: Option<u64>,
+        bytes_per_second: f64,
+    ) {
+        let clean_dataset = sanitize_scalar(dataset, "open_geodata", 48);
+        let canonical_item = canonical_external_item_id(item_id, &clean_dataset);
+        let now_sec = Utc::now()
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+            .replace("+00:00", "Z");
+        let _ = self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            store.update_external_download_progress_atomic(
+                task_id,
+                &canonical_item,
+                bytes_completed,
+                total_bytes,
+                bytes_per_second,
+                &now_sec,
+            )?;
+            Ok(())
+        });
+    }
+
     /// True when the visible background task row was cancelled/stopped by the
     /// user — the background job checks this before starting a transfer and
     /// before finalizing so a Download Center cancel is never bypassed.
@@ -1360,6 +1394,78 @@ mod tests {
             .expect("record long id_b");
         assert!(!r_b.already_recorded);
         assert_ne!(r_a.task_id, r_b.task_id);
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_external_download_progress_drops_displayed_speed_to_zero_on_stall() {
+        let dir = std::env::temp_dir().join(format!(
+            "test_ext_progress_stall_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let store_path = dir.join("store.sqlite3");
+        let output_root = dir.join("out");
+        std::fs::create_dir_all(&output_root).unwrap();
+        let service =
+            ApplicationService::new(ApplicationServiceConfig::business_store(&store_path));
+        let recorded = service
+            .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: "NISAR_L2_GCOV_001".to_owned(),
+                display_name: "NISAR_L2_GCOV_001".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root,
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+            })
+            .expect("record pending subset task");
+
+        // 1. Active stream emits non-zero speed -> Download Center task overview shows active speed > 0.
+        service.report_pending_external_download_progress(
+            "nisar_hdf5_subset",
+            &recorded.task_id,
+            "NISAR_L2_GCOV_001",
+            250_000,
+            Some(1_000_000),
+            2_400_000.0,
+        );
+        let active_overview = service.task_overview().unwrap();
+        let active_row = active_overview
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .expect("task visible in overview");
+        assert_eq!(active_row.status, TaskLifecycleStatus::Running);
+        assert_eq!(active_row.active_bytes, 250_000);
+        assert_eq!(active_row.bytes_per_second, 2_400_000.0);
+
+        // 2. Half-open stall emits bytes_per_second = 0.0 -> displayed speed drops to 0.0 B/s.
+        service.report_pending_external_download_progress(
+            "nisar_hdf5_subset",
+            &recorded.task_id,
+            "NISAR_L2_GCOV_001",
+            250_000,
+            Some(1_000_000),
+            0.0,
+        );
+        let stalled_overview = service.task_overview().unwrap();
+        let stalled_row = stalled_overview
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .expect("stalled task visible in overview");
+        assert_eq!(stalled_row.status, TaskLifecycleStatus::Running);
+        assert_eq!(stalled_row.active_bytes, 250_000);
+        assert_eq!(stalled_row.bytes_per_second, 0.0);
 
         let _ = service.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

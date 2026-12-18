@@ -2686,6 +2686,8 @@ fn read_response_bytes_with_stall_watchdog(
     let mut body = Vec::new();
     let mut buf = [0_u8; 64 * 1024];
     let mut last_stalled_emit_at = Instant::now();
+    let mut rate_window_started = Instant::now();
+    let mut rate_window_bytes: u64 = 0;
     loop {
         if cancel.is_some_and(|check| check()) {
             saw_cancel.store(true, Ordering::Relaxed);
@@ -2698,6 +2700,20 @@ fn read_response_bytes_with_stall_watchdog(
                 last_stalled_emit_at = now;
                 watchdog.record_bytes(n, now);
                 body.extend_from_slice(&buf[..n]);
+                rate_window_bytes = rate_window_bytes.saturating_add(n as u64);
+                let elapsed = now.saturating_duration_since(rate_window_started);
+                if elapsed >= Duration::from_millis(350) {
+                    if let Some(cb) = on_progress {
+                        let bps = (rate_window_bytes as f64) / elapsed.as_secs_f64().max(1e-3);
+                        cb(NisarMultilevelProgressEvent {
+                            bytes_fetched: base_bytes_fetched.saturating_add(body.len() as u64),
+                            bytes_per_second: bps,
+                            stalled: false,
+                        });
+                    }
+                    rate_window_started = now;
+                    rate_window_bytes = 0;
+                }
             }
             Err(ref err) if watchdog.is_enabled() && crate::stream_health::is_io_timeout(err) => {
                 let now = Instant::now();
@@ -2716,6 +2732,8 @@ fn read_response_bytes_with_stall_watchdog(
                         });
                     }
                     last_stalled_emit_at = now;
+                    rate_window_started = now;
+                    rate_window_bytes = 0;
                 }
                 if timed_out_or_stalled {
                     return Err(format!(

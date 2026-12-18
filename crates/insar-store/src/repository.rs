@@ -4627,6 +4627,75 @@ impl TaskStore {
         Ok(Some(runtime.revision))
     }
 
+    /// Persist live active progress (bytes completed + throughput, including explicit
+    /// `0.0` B/s on stream stalls) onto a Store-tracked pending external download item.
+    pub fn update_external_download_progress_atomic(
+        &mut self,
+        task_id: &str,
+        item_id: &str,
+        bytes_completed: u64,
+        total_bytes: Option<u64>,
+        bytes_per_second: f64,
+        updated_at: &str,
+    ) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(runtime) =
+            crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            runtime.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        ) || !runtime.selected_item_ids.iter().any(|id| id == item_id)
+            || runtime.completed_item_ids.iter().any(|id| id == item_id)
+            || runtime.failed_item_ids.iter().any(|id| id == item_id)
+            || runtime.cancelled_item_ids.iter().any(|id| id == item_id)
+            || runtime.paused_item_ids.iter().any(|id| id == item_id)
+            || runtime.skipped_item_ids.iter().any(|id| id == item_id)
+        {
+            return Ok(());
+        }
+        if !runtime.active_item_ids.iter().any(|id| id == item_id) {
+            let mut activate_req = insar_core::StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: runtime.revision,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::ActivateItems,
+                    item_ids: vec![item_id.to_owned()],
+                },
+                event_id: format!("geodata:{task_id}:{item_id}:activate"),
+                occurred_at: updated_at.to_owned(),
+            };
+            crate::runtime::update_scheduler_runtime_in_transaction(
+                &transaction,
+                &mut activate_req,
+                None,
+            )?;
+        }
+        let download_rev = crate::download::current_download_revision(&transaction, task_id)?;
+        let safe_bps = if bytes_per_second.is_finite() && bytes_per_second >= 0.0 {
+            bytes_per_second
+        } else {
+            0.0
+        };
+        let progress = insar_core::DownloadItemProgress {
+            task_id: task_id.to_owned(),
+            item_id: item_id.to_owned(),
+            status: insar_core::DownloadItemStatus::Active,
+            bytes_completed,
+            total_bytes: total_bytes.filter(|v| *v > 0),
+            bytes_per_second: safe_bps,
+            attempt: 1,
+            updated_at: updated_at.to_owned(),
+        };
+        crate::download::persist_download_progress(&transaction, &progress, download_rev, false)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Persist a background download failure onto its Store-tracked task row:
     /// the item result carries the structured failure code + reason so the
     /// Download Center shows the failure cleanly (never a stuck Queued row).
