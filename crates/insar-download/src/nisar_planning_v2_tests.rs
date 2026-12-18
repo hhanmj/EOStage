@@ -13288,6 +13288,86 @@ fn production_route_v2_freeze_boundary_pause_and_cancel_are_nonfailed_terminal_c
     }
 }
 
+#[test]
+fn production_route_v2_cancel_running_item_reclaims_recovery_workspace_preserving_completed_h5() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let label = "production-route-cancel-running-reclaim";
+    let case = route_fixture(label, NisarSubsetFrequency::A);
+    let source = fs::read(&case.source_path).unwrap();
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let server = RouteRangeServer::start(source, ROUTE_ETAG, RouteServerMode::Exact);
+    let work = route_ready_work(&case, &intent);
+    fs::create_dir_all(&work.task.output_root).unwrap();
+    let completed_h5 = work.task.output_root.join("completed_sibling_SUBSET.h5");
+    let completed_sentinel = b"FINALIZED_SIBLING_H5_MUST_SURVIVE_CANCEL";
+    fs::write(&completed_h5, completed_sentinel).unwrap();
+
+    let database = case._root.0.join(format!("{label}.sqlite"));
+    let mut initial_store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut initial_store, &work);
+    resume_scheduler_task(&mut initial_store, &work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(initial_store));
+
+    let (boundary_tx, boundary_rx) = mpsc::channel();
+    let worker = route_worker(server.url.clone(), &case, &work.item)
+        .with_nisar_subset_v2_after_science_commit_hook_for_test(Arc::new(
+            move |index, control| {
+                assert_eq!(index, 0);
+                boundary_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !control.is_cancelled() {
+                    assert!(Instant::now() < deadline, "science cancel was not observed");
+                    wait_for_route_progress();
+                }
+            },
+        ));
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        Arc::new(worker),
+        Duration::from_millis(25),
+    );
+    scheduler.wake();
+    boundary_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    let recovery_root = route_recovery_root(&work);
+    assert!(
+        recovery_root.join("ranges.part").is_file(),
+        "ranges.part must exist while science transfer is in progress"
+    );
+
+    update_route_item_state(
+        &mut store.lock().unwrap(),
+        &work,
+        TaskStateCommandKind::CancelItems,
+        "cancel-running-item",
+    );
+    scheduler.wake();
+    wait_for_route_outcome(&store, &work.task.task_id, DownloadOutcome::Cancelled);
+    scheduler.shutdown();
+    let _ = server.finish();
+
+    assert!(
+        !recovery_root.exists(),
+        "cancelling a running V2 item must reclaim its temporary ranges.part workspace"
+    );
+    assert!(
+        !work
+            .task
+            .output_root
+            .join(".nisar-subset-v2-recovery")
+            .exists(),
+        "empty .nisar-subset-v2-recovery parent must be removed"
+    );
+    assert_eq!(
+        fs::read(&completed_h5).unwrap(),
+        completed_sentinel,
+        "completed .h5 output must never be touched by workspace cleanup"
+    );
+}
+
 fn pause_route_after_planning_once(
     case: &ReadyCase,
     server_url: &str,

@@ -115,6 +115,9 @@ pub use datav_geometry_verification::{
     DATAV_BATCH_GEOMETRY_RESOLVER_ID, DATAV_BATCH_RESUME_SCHEMA_VERSION,
     DATAV_EXACT_GEOMETRY_RESOLVER_ID, DATAV_GEOMETRY_VERIFICATION_SCHEMA_VERSION,
 };
+use external_download_task::{
+    cleanup_cancelled_external_nisar_caches, cleanup_deleted_task_temporary_workspaces,
+};
 pub use external_download_task::{
     PendingExternalDownloadTaskRequest, RecordExternalDownloadTaskRequest,
     RecordedExternalDownloadTask,
@@ -12635,7 +12638,7 @@ impl ApplicationService {
                 | TaskStateCommandKind::RetryItems
                 | TaskStateCommandKind::ReacquireItems
         );
-        self.mutate_business_store(|store| {
+        let outcome = self.mutate_business_store(|store| {
             let updated = if retry_command {
                 store.update_task_and_clear_orbit_rechecks(request)?
             } else {
@@ -12662,7 +12665,26 @@ impl ApplicationService {
                 })?;
             }
             Ok(())
-        })
+        });
+        if outcome.is_ok()
+            && matches!(
+                request.command.kind,
+                TaskStateCommandKind::CancelTask | TaskStateCommandKind::CancelItems
+            )
+        {
+            if let Ok(Some(record)) = self.with_business_runtime(|runtime| {
+                let store = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                store
+                    .load_task_record(&request.task_id)
+                    .map_err(ApplicationServiceError::from)
+            }) {
+                cleanup_cancelled_external_nisar_caches(&record, &request.command);
+            }
+        }
+        outcome
     }
 
     pub fn update_download_task_view(
@@ -12699,11 +12721,26 @@ impl ApplicationService {
         &self,
         request: &StoreDeleteHistoryRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        self.mutate_business_store(|store| {
+        let cleanup_target = self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let record = store.load_task_record(&request.task_id)?;
+            let has_active_recovery_dep = store
+                .has_active_nisar_archived_recovery_dependent(&request.task_id)
+                .unwrap_or(true);
+            Ok((record, has_active_recovery_dep))
+        })?;
+        let snapshot = self.mutate_business_store(|store| {
             store
                 .delete_history(request)
                 .map_err(ApplicationServiceError::from)
-        })
+        })?;
+        if let (Some(record), false) = cleanup_target {
+            cleanup_deleted_task_temporary_workspaces(&record);
+        }
+        Ok(snapshot)
     }
 
     pub fn download_snapshot(

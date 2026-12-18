@@ -3557,6 +3557,52 @@ impl Hdf5RangeWorkspaceV1 {
             .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)
     }
 
+    /// Safely remove a task/item-scoped NISAR Range recovery workspace
+    /// (`.nisar-subset-v2-recovery/<hash>` or `.insar-nisar-range/<task_id>`)
+    /// only when it exists, passes `PinnedDirectory` identity verification, and
+    /// is not locked by an active worker. Never touches finalized `.h5` files.
+    pub fn cleanup_if_unlocked(workspace_root: &Path) -> Result<bool, Hdf5RangeTransferError> {
+        let allowed_parent = workspace_root
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, ".nisar-subset-v2-recovery" | ".insar-nisar-range"));
+        if !allowed_parent {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let metadata = match fs::symlink_metadata(workspace_root) {
+            Ok(md) => md,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = workspace_root.parent() {
+                    if fs::read_dir(parent)
+                        .ok()
+                        .is_some_and(|mut entries| entries.next().is_none())
+                    {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+                return Ok(false);
+            }
+            Err(_) => return Err(Hdf5RangeTransferError::WorkspaceInvalid),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let workspace = Self::open_existing(workspace_root.to_path_buf())?;
+        let lock = workspace.acquire_lock()?;
+        drop(lock);
+        workspace.cleanup_after_success()?;
+        if let Some(parent) = workspace_root.parent() {
+            if fs::read_dir(parent)
+                .ok()
+                .is_some_and(|mut entries| entries.next().is_none())
+            {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn part_path(&self) -> PathBuf {
         self.fixed_child("ranges.part")
     }

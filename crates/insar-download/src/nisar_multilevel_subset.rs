@@ -8,17 +8,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdf5::types::{FixedAscii, TypeDescriptor, VarLenAscii, VarLenUnicode};
 use hdf5::{File as H5File, Group as H5Group};
@@ -42,7 +42,9 @@ use hdf5_sys::h5t::{
 };
 use insar_core::ProviderNetworkPolicy;
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, LOCATION, RANGE, RETRY_AFTER};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_RANGE, ETAG, LAST_MODIFIED, LOCATION, RANGE, RETRY_AFTER,
+};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +73,14 @@ const RANGE_BLOCK_BYTES: u64 = 8 * 1024 * 1024;
 const COALESCE_GAP_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_COALESCE_SPAN_BYTES: u64 = 24 * 1024 * 1024;
 const MIN_BHOONIDHI_PACE: Duration = Duration::from_millis(2300);
+
+const PERSISTENT_CACHE_DIR_NAME: &str = ".eostage-nisar-cache";
+const PERSISTENT_CACHE_SCHEMA_VERSION: u32 = 1;
+const PERSISTENT_CACHE_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+const PERSISTENT_CACHE_CHECKPOINT_RANGES: usize = 8;
+const PERSISTENT_CACHE_STALE_SECS: u64 = 7 * 24 * 3600;
+const PERSISTENT_CACHE_CORRUPT_STALE_SECS: u64 = 3600;
+const PERSISTENT_CACHE_MAX_META_BYTES: u64 = 16 * 1024 * 1024;
 
 // ============================================================================
 // Public Request / Response Models
@@ -405,21 +415,156 @@ enum RangeAuthMode {
     Bhoonidhi(Box<Mutex<Option<BhoonidhiSessionGuard>>>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheDisposition {
+    Remove,
+    Preserve,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistentSparseCacheMeta {
+    schema_version: u32,
+    granule_id: String,
+    total_size: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    cached_ranges: Vec<[u64; 2]>,
+    updated_at_unix_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PersistentCacheSpec {
+    output_dir: PathBuf,
+    cache_key: String,
+    granule_id: String,
+}
+
+struct PersistentCacheBacking {
+    cache_root: PathBuf,
+    cache_dir: PathBuf,
+    granule_id: String,
+    lock_file: Option<File>,
+    meta_seq: u64,
+    unflushed_bytes: u64,
+    unflushed_ranges: usize,
+}
+
 struct SparseCacheState {
-    file: File,
+    file: Option<File>,
     intervals: Vec<(u64, u64)>,
-    cache_path: PathBuf,
+    ephemeral_path: Option<PathBuf>,
+    persistent: Option<PersistentCacheBacking>,
+    disposition: CacheDisposition,
+    total_size: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl SparseCacheState {
+    fn set_disposition(&mut self, disposition: CacheDisposition) {
+        if self.persistent.is_some() {
+            self.disposition = disposition;
+        }
+    }
+
+    fn flush_and_checkpoint_if_needed(&mut self, force: bool) -> Result<(), String> {
+        if self.disposition != CacheDisposition::Preserve || self.total_size == 0 {
+            return Ok(());
+        }
+        let Some(backing) = self.persistent.as_mut() else {
+            return Ok(());
+        };
+        if !force
+            && backing.unflushed_bytes < PERSISTENT_CACHE_CHECKPOINT_BYTES
+            && backing.unflushed_ranges < PERSISTENT_CACHE_CHECKPOINT_RANGES
+        {
+            return Ok(());
+        }
+        if let Some(file) = self.file.as_mut() {
+            file.flush()
+                .map_err(|err| format!("VFD_CACHE_FLUSH_FAILED: {err}"))?;
+            file.sync_data()
+                .map_err(|err| format!("VFD_CACHE_SYNC_FAILED: {err}"))?;
+        }
+        let meta = PersistentSparseCacheMeta {
+            schema_version: PERSISTENT_CACHE_SCHEMA_VERSION,
+            granule_id: backing.granule_id.clone(),
+            total_size: self.total_size,
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+            cached_ranges: self.intervals.iter().map(|&(s, e)| [s, e]).collect(),
+            updated_at_unix_secs: unix_now_secs(),
+        };
+        write_meta_json_atomic(&backing.cache_dir, &mut backing.meta_seq, &meta)?;
+        backing.unflushed_bytes = 0;
+        backing.unflushed_ranges = 0;
+        Ok(())
+    }
+
+    fn reset_persistent_cache_contents(&mut self) -> Result<(), String> {
+        self.intervals.clear();
+        self.total_size = 0;
+        self.etag = None;
+        self.last_modified = None;
+        if let Some(file) = self.file.as_mut() {
+            file.set_len(0)
+                .map_err(|err| format!("VFD_CACHE_TRUNCATE_FAILED: {err}"))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|err| format!("VFD_CACHE_SEEK_FAILED: {err}"))?;
+            file.sync_data()
+                .map_err(|err| format!("VFD_CACHE_SYNC_FAILED: {err}"))?;
+        }
+        if let Some(backing) = self.persistent.as_mut() {
+            backing.unflushed_bytes = 0;
+            backing.unflushed_ranges = 0;
+            let meta_path = backing.cache_dir.join("meta.json");
+            let _ = fs::remove_file(meta_path);
+        }
+        Ok(())
+    }
+
+    fn cleanup_backing(&mut self) {
+        self.file.take();
+        if let Some(mut backing) = self.persistent.take() {
+            backing.lock_file.take();
+            let _ = fs::remove_dir_all(&backing.cache_dir);
+            remove_dir_if_empty(&backing.cache_root);
+        }
+        if let Some(path) = self.ephemeral_path.take() {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 impl Drop for SparseCacheState {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.cache_path);
+        if self.disposition == CacheDisposition::Remove {
+            self.cleanup_backing();
+        } else {
+            let _ = self.flush_and_checkpoint_if_needed(true);
+            self.file.take();
+            if let Some(mut backing) = self.persistent.take() {
+                backing.lock_file.take();
+            }
+            if let Some(path) = self.ephemeral_path.take() {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
+}
+
+struct RemoteRangeResponse {
+    total_size: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    bytes: Vec<u8>,
 }
 
 struct HttpRangeSession {
     url: String,
     total_size: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
     client: Client,
     auth: RangeAuthMode,
     is_bhoonidhi: bool,
@@ -428,7 +573,309 @@ struct HttpRangeSession {
     requests_count: AtomicU64,
     bytes_fetched: AtomicU64,
     last_error: Mutex<Option<String>>,
+    saw_cancel: AtomicBool,
     cancel: Option<CancelCheck>,
+}
+
+/// RAII guard for the `.part` output file created by a multilevel subset run.
+/// Disarmed only after `fs::rename(&part_path, &final_path)` succeeds so any
+/// error, panic, or cancellation removes only the exact `.part` file created by
+/// this run and never touches any pre-existing finalized `.h5` file.
+struct PartFileCleanupGuard {
+    part_path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileCleanupGuard {
+    fn new(part_path: PathBuf) -> Self {
+        Self {
+            part_path,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.part_path);
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn remove_dir_if_empty(dir: &Path) {
+    if let Ok(mut entries) = fs::read_dir(dir) {
+        if entries.next().is_none() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn is_valid_cache_key(key: &str) -> bool {
+    (16..=64).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Compute a deterministic, path-safe cache key for persistent sparse Range caching.
+pub fn compute_nisar_multilevel_cache_key(
+    req: &NisarMultilevelSubsetRequest,
+) -> Result<String, String> {
+    use sha2::Digest;
+    let parsed = Url::parse(&req.url).map_err(|err| format!("INVALID_REMOTE_HDF5_URL: {err}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path();
+    let granule = req.granule_id.trim();
+    let level = req.product_level.trim().to_ascii_uppercase();
+    let band = req.band.trim().to_ascii_uppercase();
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"NisarMultilevelSparseCacheKeyV1");
+    for part in [
+        granule,
+        level.as_str(),
+        band.as_str(),
+        scheme.as_str(),
+        host.as_str(),
+        path,
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    Ok(hex[..32].to_owned())
+}
+
+fn open_cache_lock_file(path: &Path, create: bool) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if create {
+        opts.create(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW_CACHE: i32 = 0x0000_0100;
+        #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+        const O_NOFOLLOW_CACHE: i32 = 0x0000_8000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "arm", target_arch = "aarch64"))
+        ))]
+        const O_NOFOLLOW_CACHE: i32 = 0x0002_0000;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const O_NOFOLLOW_CACHE: i32 = 0;
+        opts.custom_flags(O_NOFOLLOW_CACHE);
+    }
+    opts.open(path)
+        .map_err(|err| format!("NISAR_CACHE_LOCK_OPEN_FAILED: {err}"))
+}
+
+fn write_meta_json_atomic(
+    cache_dir: &Path,
+    meta_seq: &mut u64,
+    meta: &PersistentSparseCacheMeta,
+) -> Result<(), String> {
+    *meta_seq = meta_seq.saturating_add(1);
+    let tmp_path = cache_dir.join(format!(
+        "meta.json.tmp.{}.{}",
+        std::process::id(),
+        *meta_seq
+    ));
+    let meta_path = cache_dir.join("meta.json");
+    let encoded = serde_json::to_vec(meta).map_err(|err| format!("CACHE_META_ENCODE: {err}"))?;
+    {
+        let mut tmp = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|err| format!("CACHE_META_TMP_CREATE: {err}"))?;
+        if let Err(err) = tmp
+            .write_all(&encoded)
+            .and_then(|_| tmp.flush())
+            .and_then(|_| tmp.sync_all())
+        {
+            drop(tmp);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("CACHE_META_TMP_WRITE: {err}"));
+        }
+    }
+    if let Err(err) = fs::rename(&tmp_path, &meta_path) {
+        #[cfg(windows)]
+        {
+            if meta_path.exists() {
+                let _ = fs::remove_file(&meta_path);
+                if fs::rename(&tmp_path, &meta_path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("CACHE_META_RENAME: {err}"));
+    }
+    Ok(())
+}
+
+fn validate_loaded_meta(
+    meta: &PersistentSparseCacheMeta,
+    expected_granule_id: &str,
+    sparse_len: u64,
+) -> Option<Vec<(u64, u64)>> {
+    if meta.schema_version != PERSISTENT_CACHE_SCHEMA_VERSION
+        || meta.granule_id != expected_granule_id
+        || meta.total_size == 0
+        || sparse_len > meta.total_size
+    {
+        return None;
+    }
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(meta.cached_ranges.len());
+    for &[s, e] in &meta.cached_ranges {
+        if s >= e || e > meta.total_size || e > sparse_len {
+            return None;
+        }
+        if let Some((_, prev_e)) = intervals.last_mut() {
+            if s < *prev_e {
+                return None;
+            }
+            if s == *prev_e {
+                *prev_e = e;
+                continue;
+            }
+        }
+        intervals.push((s, e));
+    }
+    Some(intervals)
+}
+
+fn read_persistent_meta_bounded(meta_path: &Path) -> Option<PersistentSparseCacheMeta> {
+    let md = fs::symlink_metadata(meta_path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() || md.len() > PERSISTENT_CACHE_MAX_META_BYTES {
+        return None;
+    }
+    let bytes = fs::read(meta_path).ok()?;
+    serde_json::from_slice::<PersistentSparseCacheMeta>(&bytes).ok()
+}
+
+/// Remove a single scene's persistent cache directory if present and not locked.
+pub fn cleanup_nisar_multilevel_cache_if_unlocked(
+    output_dir: &Path,
+    cache_key: &str,
+) -> Result<bool, String> {
+    if !is_valid_cache_key(cache_key) {
+        return Err("NISAR_CACHE_KEY_INVALID".to_owned());
+    }
+    let cache_root = output_dir.join(PERSISTENT_CACHE_DIR_NAME);
+    let cache_dir = cache_root.join(cache_key);
+    let md = match fs::symlink_metadata(&cache_dir) {
+        Ok(md) => md,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            remove_dir_if_empty(&cache_root);
+            return Ok(false);
+        }
+        Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err("NISAR_CACHE_DIR_INVALID".to_owned());
+    }
+    let lock_path = cache_dir.join("cache.lock");
+    if let Ok(lock_md) = fs::symlink_metadata(&lock_path) {
+        if lock_md.is_file() {
+            let lock_file = open_cache_lock_file(&lock_path, false)?;
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    let _ = lock_file.unlock();
+                    drop(lock_file);
+                }
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(err)) => {
+                    return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(&cache_dir).map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
+    remove_dir_if_empty(&cache_root);
+    Ok(true)
+}
+
+fn entry_mtime_age_secs(path: &Path) -> Option<u64> {
+    let modified = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    SystemTime::now()
+        .duration_since(modified)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
+    let cache_root = output_dir.join(PERSISTENT_CACHE_DIR_NAME);
+    let Ok(root_md) = fs::symlink_metadata(&cache_root) else {
+        return;
+    };
+    if root_md.file_type().is_symlink() || !root_md.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&cache_root) else {
+        return;
+    };
+    let now_secs = unix_now_secs();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if skip_cache_key.is_some_and(|skip| skip == name_str.as_ref()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if md.file_type().is_symlink() || !md.is_dir() {
+            continue;
+        }
+        let meta_path = path.join("meta.json");
+        let stale = match read_persistent_meta_bounded(&meta_path) {
+            Some(meta) if meta.schema_version == PERSISTENT_CACHE_SCHEMA_VERSION => {
+                now_secs.saturating_sub(meta.updated_at_unix_secs) > PERSISTENT_CACHE_STALE_SECS
+            }
+            _ => {
+                let dir_age = entry_mtime_age_secs(&path).unwrap_or(0);
+                let meta_age = entry_mtime_age_secs(&meta_path).unwrap_or(dir_age);
+                dir_age.min(meta_age) > PERSISTENT_CACHE_CORRUPT_STALE_SECS
+            }
+        };
+        if !stale {
+            continue;
+        }
+        let lock_path = path.join("cache.lock");
+        if let Ok(lock_md) = fs::symlink_metadata(&lock_path) {
+            if lock_md.is_file() {
+                let Ok(lock_file) = open_cache_lock_file(&lock_path, false) else {
+                    continue;
+                };
+                match lock_file.try_lock() {
+                    Ok(()) => {
+                        let _ = lock_file.unlock();
+                        drop(lock_file);
+                    }
+                    Err(_) => continue,
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+    remove_dir_if_empty(&cache_root);
 }
 
 static VFD_DRIVER_ID: OnceLock<Result<hid_t, String>> = OnceLock::new();
@@ -632,7 +1079,11 @@ fn ensure_http_range_vfd_id() -> Result<hid_t, String> {
 // ============================================================================
 
 impl HttpRangeSession {
-    fn open(url: &str, cancel: Option<CancelCheck>) -> Result<Arc<Self>, String> {
+    fn open(
+        url: &str,
+        persistent_target: Option<PersistentCacheSpec>,
+        cancel: Option<CancelCheck>,
+    ) -> Result<Arc<Self>, String> {
         if cancel.as_ref().is_some_and(|check| check()) {
             return Err("NISAR_SUBSET_CANCELLED".to_owned());
         }
@@ -672,6 +1123,109 @@ impl HttpRangeSession {
             RangeAuthMode::None
         };
 
+        let (cache_state, loaded_meta) = Self::open_cache_state(persistent_target)?;
+
+        let mut session = Self {
+            url: url.to_owned(),
+            total_size: 0,
+            etag: None,
+            last_modified: None,
+            client,
+            auth,
+            is_bhoonidhi,
+            last_request_at: Mutex::new(None),
+            cache: Mutex::new(cache_state),
+            requests_count: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            saw_cancel: AtomicBool::new(false),
+            cancel,
+        };
+
+        if let Some(meta) = loaded_meta {
+            // Existing persistent cache passed local structural validation; validate
+            // source size + ETag/Last-Modified with a 1-byte probe before reusing.
+            let probe = match session.fetch_range_raw(0, 0) {
+                Ok(p) => p,
+                Err(err) => {
+                    if err == "NISAR_SUBSET_CANCELLED" || session.was_cancelled() {
+                        session.set_cache_disposition(CacheDisposition::Remove);
+                    }
+                    return Err(err);
+                }
+            };
+            let validator_matches = meta.total_size == probe.total_size
+                && !probe.bytes.is_empty()
+                && meta.etag == probe.etag
+                && meta.last_modified == probe.last_modified
+                && session.cached_byte_zero_matches(probe.bytes[0]);
+            if validator_matches {
+                session.total_size = probe.total_size;
+                session.etag = probe.etag.clone();
+                session.last_modified = probe.last_modified.clone();
+                if let Ok(mut guard) = session.cache.lock() {
+                    guard.total_size = probe.total_size;
+                    guard.etag = probe.etag;
+                    guard.last_modified = probe.last_modified;
+                }
+                let prefix_end = INITIAL_PREFIX_BYTES.min(session.total_size);
+                if let Err(err) = session.prefetch_range(0, prefix_end) {
+                    if err == "NISAR_SUBSET_CANCELLED" || session.was_cancelled() {
+                        session.set_cache_disposition(CacheDisposition::Remove);
+                    }
+                    return Err(err);
+                }
+                return Ok(Arc::new(session));
+            }
+            // Source changed or failed byte-0 sanity check: reset cleanly and
+            // continue from the freshly probed metadata/byte-0.
+            session.reset_persistent_cache()?;
+            session.total_size = probe.total_size;
+            session.etag = probe.etag.clone();
+            session.last_modified = probe.last_modified.clone();
+            session.set_cache_remote_identity(probe.total_size, probe.etag, probe.last_modified)?;
+            session.insert_cached_bytes(0, &probe.bytes)?;
+            if session.total_size > 1 {
+                let prefix_end = INITIAL_PREFIX_BYTES.min(session.total_size);
+                if let Err(err) = session.prefetch_range(1, prefix_end) {
+                    if err == "NISAR_SUBSET_CANCELLED" || session.was_cancelled() {
+                        session.set_cache_disposition(CacheDisposition::Remove);
+                    }
+                    return Err(err);
+                }
+            }
+            session.checkpoint_cache(true)?;
+            return Ok(Arc::new(session));
+        }
+
+        // Fresh session: initial prefix fetch establishes Content-Range total_size,
+        // remote validators, and seeds HDF5 superblock + prefix.
+        let prefix = match session.fetch_range_raw(0, INITIAL_PREFIX_BYTES - 1) {
+            Ok(p) => p,
+            Err(err) => {
+                if err == "NISAR_SUBSET_CANCELLED" || session.was_cancelled() {
+                    session.set_cache_disposition(CacheDisposition::Remove);
+                }
+                return Err(err);
+            }
+        };
+        session.total_size = prefix.total_size;
+        session.etag = prefix.etag.clone();
+        session.last_modified = prefix.last_modified.clone();
+        session.set_cache_remote_identity(prefix.total_size, prefix.etag, prefix.last_modified)?;
+        session.insert_cached_bytes(0, &prefix.bytes)?;
+        session.checkpoint_cache(true)?;
+        Ok(Arc::new(session))
+    }
+
+    fn open_cache_state(
+        persistent_target: Option<PersistentCacheSpec>,
+    ) -> Result<(SparseCacheState, Option<PersistentSparseCacheMeta>), String> {
+        if let Some(spec) = persistent_target {
+            if let Ok((state, meta)) = Self::try_open_persistent_cache(&spec) {
+                return Ok((state, meta));
+            }
+        }
         let seq = VFD_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let cache_path = std::env::temp_dir().join(format!(
             "eostage_nisar_h5vfd_{}_{}.bin",
@@ -685,30 +1239,175 @@ impl HttpRangeSession {
             .write(true)
             .open(&cache_path)
             .map_err(|err| format!("VFD_CACHE_CREATE_FAILED: {err}"))?;
-
-        let mut session = Self {
-            url: url.to_owned(),
-            total_size: 0,
-            client,
-            auth,
-            is_bhoonidhi,
-            last_request_at: Mutex::new(None),
-            cache: Mutex::new(SparseCacheState {
-                file,
+        Ok((
+            SparseCacheState {
+                file: Some(file),
                 intervals: Vec::new(),
-                cache_path,
-            }),
-            requests_count: AtomicU64::new(0),
-            bytes_fetched: AtomicU64::new(0),
-            last_error: Mutex::new(None),
-            cancel,
+                ephemeral_path: Some(cache_path),
+                persistent: None,
+                disposition: CacheDisposition::Remove,
+                total_size: 0,
+                etag: None,
+                last_modified: None,
+            },
+            None,
+        ))
+    }
+
+    fn try_open_persistent_cache(
+        spec: &PersistentCacheSpec,
+    ) -> Result<(SparseCacheState, Option<PersistentSparseCacheMeta>), String> {
+        if !is_valid_cache_key(&spec.cache_key) {
+            return Err("NISAR_CACHE_KEY_INVALID".to_owned());
+        }
+        let cache_root = spec.output_dir.join(PERSISTENT_CACHE_DIR_NAME);
+        let cache_dir = cache_root.join(&spec.cache_key);
+        fs::create_dir_all(&cache_dir)
+            .map_err(|err| format!("NISAR_CACHE_DIR_CREATE_FAILED: {err}"))?;
+        for dir in [&cache_root, &cache_dir] {
+            let md = fs::symlink_metadata(dir)
+                .map_err(|err| format!("NISAR_CACHE_DIR_STAT_FAILED: {err}"))?;
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return Err("NISAR_CACHE_DIR_UNSAFE".to_owned());
+            }
+        }
+        let lock_path = cache_dir.join("cache.lock");
+        let lock_file = open_cache_lock_file(&lock_path, true)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err("NISAR_CACHE_BUSY".to_owned());
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
+            }
+        }
+
+        let sparse_path = cache_dir.join("ranges.sparse");
+        let meta_path = cache_dir.join("meta.json");
+        let mut valid_resume: Option<(PersistentSparseCacheMeta, Vec<(u64, u64)>)> = None;
+
+        if let Ok(sparse_md) = fs::symlink_metadata(&sparse_path) {
+            if !sparse_md.file_type().is_symlink() && sparse_md.is_file() {
+                if let Some(meta) = read_persistent_meta_bounded(&meta_path) {
+                    if let Some(intervals) =
+                        validate_loaded_meta(&meta, &spec.granule_id, sparse_md.len())
+                    {
+                        if !intervals.is_empty() {
+                            valid_resume = Some((meta, intervals));
+                        }
+                    }
+                }
+            } else {
+                return Err("NISAR_CACHE_SPARSE_UNSAFE".to_owned());
+            }
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(valid_resume.is_none())
+            .open(&sparse_path)
+            .map_err(|err| format!("VFD_CACHE_CREATE_FAILED: {err}"))?;
+        if valid_resume.is_none() {
+            let _ = fs::remove_file(&meta_path);
+        }
+
+        let (meta_opt, intervals, total_size, etag, last_modified) = match valid_resume {
+            Some((meta, intervals)) => {
+                let total = meta.total_size;
+                let etag = meta.etag.clone();
+                let lm = meta.last_modified.clone();
+                (Some(meta), intervals, total, etag, lm)
+            }
+            None => (None, Vec::new(), 0, None, None),
         };
 
-        // Initial prefix fetch establishes Content-Range total_size & seeds HDF5 superblock + prefix.
-        let (total, prefix_bytes) = session.fetch_range_raw(0, INITIAL_PREFIX_BYTES - 1)?;
-        session.total_size = total;
-        session.insert_cached_bytes(0, &prefix_bytes)?;
-        Ok(Arc::new(session))
+        Ok((
+            SparseCacheState {
+                file: Some(file),
+                intervals,
+                ephemeral_path: None,
+                persistent: Some(PersistentCacheBacking {
+                    cache_root,
+                    cache_dir,
+                    granule_id: spec.granule_id.clone(),
+                    lock_file: Some(lock_file),
+                    meta_seq: 0,
+                    unflushed_bytes: 0,
+                    unflushed_ranges: 0,
+                }),
+                disposition: CacheDisposition::Preserve,
+                total_size,
+                etag,
+                last_modified,
+            },
+            meta_opt,
+        ))
+    }
+
+    fn cached_byte_zero_matches(&self, expected: u8) -> bool {
+        let Ok(mut guard) = self.cache.lock() else {
+            return false;
+        };
+        let has_zero = guard
+            .intervals
+            .first()
+            .is_some_and(|&(s, e)| s == 0 && e >= 1);
+        if !has_zero {
+            return true;
+        }
+        let Some(file) = guard.file.as_mut() else {
+            return false;
+        };
+        let mut buf = [0u8; 1];
+        if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        buf[0] == expected
+    }
+
+    fn reset_persistent_cache(&self) -> Result<(), String> {
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| "VFD_CACHE_LOCK_POISONED".to_owned())?;
+        guard.reset_persistent_cache_contents()
+    }
+
+    fn set_cache_remote_identity(
+        &self,
+        total_size: u64,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| "VFD_CACHE_LOCK_POISONED".to_owned())?;
+        guard.total_size = total_size;
+        guard.etag = etag;
+        guard.last_modified = last_modified;
+        Ok(())
+    }
+
+    fn checkpoint_cache(&self, force: bool) -> Result<(), String> {
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| "VFD_CACHE_LOCK_POISONED".to_owned())?;
+        guard.flush_and_checkpoint_if_needed(force)
+    }
+
+    fn set_cache_disposition(&self, disposition: CacheDisposition) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.set_disposition(disposition);
+        }
+    }
+
+    fn was_cancelled(&self) -> bool {
+        self.saw_cancel.load(Ordering::Relaxed) || self.cancel.as_ref().is_some_and(|check| check())
     }
 
     fn close_remote_auth(&self) {
@@ -730,14 +1429,16 @@ impl HttpRangeSession {
             .cache
             .lock()
             .map_err(|_| "VFD_CACHE_LOCK_POISONED".to_owned())?;
-        guard
-            .file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|err| format!("VFD_CACHE_SEEK_FAILED: {err}"))?;
-        guard
-            .file
-            .write_all(data)
-            .map_err(|err| format!("VFD_CACHE_WRITE_FAILED: {err}"))?;
+        {
+            let file = guard
+                .file
+                .as_mut()
+                .ok_or_else(|| "VFD_CACHE_CLOSED".to_owned())?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|err| format!("VFD_CACHE_SEEK_FAILED: {err}"))?;
+            file.write_all(data)
+                .map_err(|err| format!("VFD_CACHE_WRITE_FAILED: {err}"))?;
+        }
         guard.intervals.push((offset, end));
         guard.intervals.sort_by_key(|(s, _)| *s);
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(guard.intervals.len());
@@ -751,7 +1452,22 @@ impl HttpRangeSession {
             merged.push((s, e));
         }
         guard.intervals = merged;
+        if let Some(backing) = guard.persistent.as_mut() {
+            backing.unflushed_bytes = backing.unflushed_bytes.saturating_add(data.len() as u64);
+            backing.unflushed_ranges = backing.unflushed_ranges.saturating_add(1);
+        }
+        guard.flush_and_checkpoint_if_needed(false)?;
         Ok(())
+    }
+
+    fn next_cached_start_after(&self, offset: u64) -> Option<u64> {
+        let guard = self.cache.lock().ok()?;
+        for &(cs, _ce) in &guard.intervals {
+            if cs > offset {
+                return Some(cs);
+            }
+        }
+        None
     }
 
     fn first_missing_subrange(&self, start: u64, end: u64) -> Option<(u64, u64)> {
@@ -781,13 +1497,13 @@ impl HttpRangeSession {
             .cache
             .lock()
             .map_err(|_| "VFD_CACHE_LOCK_POISONED".to_owned())?;
-        guard
+        let file = guard
             .file
-            .seek(SeekFrom::Start(offset))
+            .as_mut()
+            .ok_or_else(|| "VFD_CACHE_CLOSED".to_owned())?;
+        file.seek(SeekFrom::Start(offset))
             .map_err(|err| format!("VFD_CACHE_SEEK_FAILED: {err}"))?;
-        guard
-            .file
-            .read_exact(out)
+        file.read_exact(out)
             .map_err(|err| format!("VFD_CACHE_READ_FAILED: {err}"))
     }
 
@@ -803,11 +1519,11 @@ impl HttpRangeSession {
                 return Err("VFD_PREFETCH_LOOP_LIMIT".to_owned());
             }
             let fetch_end_incl = miss_end.saturating_sub(1).min(self.total_size - 1);
-            let (_, bytes) = self.fetch_range_raw(miss_start, fetch_end_incl)?;
-            if bytes.is_empty() {
+            let resp = self.fetch_range_raw(miss_start, fetch_end_incl)?;
+            if resp.bytes.is_empty() {
                 return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
             }
-            self.insert_cached_bytes(miss_start, &bytes)?;
+            self.insert_cached_bytes(miss_start, &resp.bytes)?;
         }
         Ok(())
     }
@@ -831,21 +1547,25 @@ impl HttpRangeSession {
         let want_end = offset + avail;
 
         let mut iter = 0usize;
-        while let Some((miss_start, _miss_end)) = self.first_missing_subrange(want_start, want_end)
-        {
+        while let Some((miss_start, miss_end)) = self.first_missing_subrange(want_start, want_end) {
             iter += 1;
             if iter > 64 {
                 return Err("VFD_READ_LOOP_LIMIT".to_owned());
             }
+            let next_cached = self
+                .next_cached_start_after(miss_start)
+                .unwrap_or(self.total_size)
+                .max(miss_end);
             let aligned_end = miss_start
                 .saturating_add(RANGE_BLOCK_BYTES.max(want_end - miss_start))
-                .min(self.total_size);
+                .min(self.total_size)
+                .min(next_cached);
             let fetch_end_incl = aligned_end.saturating_sub(1);
-            let (_, bytes) = self.fetch_range_raw(miss_start, fetch_end_incl)?;
-            if bytes.is_empty() {
+            let resp = self.fetch_range_raw(miss_start, fetch_end_incl)?;
+            if resp.bytes.is_empty() {
                 return Err("VFD_EMPTY_RANGE_RESPONSE".to_owned());
             }
-            self.insert_cached_bytes(miss_start, &bytes)?;
+            self.insert_cached_bytes(miss_start, &resp.bytes)?;
         }
         self.read_cached_slice(want_start, target)
     }
@@ -871,8 +1591,37 @@ impl HttpRangeSession {
         }
     }
 
-    fn fetch_range_raw(&self, start: u64, end_inclusive: u64) -> Result<(u64, Vec<u8>), String> {
+    fn check_mid_transfer_identity(
+        &self,
+        total_size: u64,
+        etag: &Option<String>,
+        last_modified: &Option<String>,
+    ) -> Result<(), String> {
+        if self.total_size > 0 {
+            if total_size != self.total_size {
+                return Err(
+                    "REMOTE_HDF5_SOURCE_CHANGED: total size changed mid-transfer".to_owned(),
+                );
+            }
+            if self.etag != *etag {
+                return Err("REMOTE_HDF5_SOURCE_CHANGED: ETag changed mid-transfer".to_owned());
+            }
+            if self.last_modified != *last_modified {
+                return Err(
+                    "REMOTE_HDF5_SOURCE_CHANGED: Last-Modified changed mid-transfer".to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_range_raw(
+        &self,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<RemoteRangeResponse, String> {
         if self.cancel.as_ref().is_some_and(|check| check()) {
+            self.saw_cancel.store(true, Ordering::Relaxed);
             return Err("NISAR_SUBSET_CANCELLED".to_owned());
         }
         let range_hdr = format!("bytes={start}-{end_inclusive}");
@@ -880,6 +1629,7 @@ impl HttpRangeSession {
 
         for attempt in 0..6 {
             if self.cancel.as_ref().is_some_and(|check| check()) {
+                self.saw_cancel.store(true, Ordering::Relaxed);
                 return Err("NISAR_SUBSET_CANCELLED".to_owned());
             }
             self.pace_if_bhoonidhi();
@@ -1061,6 +1811,18 @@ impl HttpRangeSession {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_owned();
+                let etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let last_modified = resp
+                    .headers()
+                    .get(LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
                 let bytes = match resp.bytes() {
                     Ok(b) => b.to_vec(),
                     Err(err) => {
@@ -1075,28 +1837,57 @@ impl HttpRangeSession {
                     .split_once('/')
                     .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
                     .unwrap_or_else(|| start.saturating_add(bytes.len() as u64));
+                self.check_mid_transfer_identity(parsed_total, &etag, &last_modified)?;
                 self.requests_count.fetch_add(1, Ordering::Relaxed);
                 self.bytes_fetched
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                return Ok((parsed_total, bytes));
+                return Ok(RemoteRangeResponse {
+                    total_size: parsed_total,
+                    etag,
+                    last_modified,
+                    bytes,
+                });
             }
 
             if status == StatusCode::OK {
+                let etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let last_modified = resp
+                    .headers()
+                    .get(LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
                 let bytes = resp
                     .bytes()
                     .map_err(|err| format!("RANGE_200_BODY_READ_FAILED: {err}"))?
                     .to_vec();
+                let total = bytes.len() as u64;
+                self.check_mid_transfer_identity(total, &etag, &last_modified)?;
                 self.requests_count.fetch_add(1, Ordering::Relaxed);
                 self.bytes_fetched
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                let total = bytes.len() as u64;
                 if start == 0 {
                     let take = (end_inclusive + 1).min(total) as usize;
-                    return Ok((total, bytes[..take].to_vec()));
+                    return Ok(RemoteRangeResponse {
+                        total_size: total,
+                        etag,
+                        last_modified,
+                        bytes: bytes[..take].to_vec(),
+                    });
                 }
                 let s = (start as usize).min(bytes.len());
                 let e = (end_inclusive as usize + 1).min(bytes.len());
-                return Ok((total, bytes[s..e].to_vec()));
+                return Ok(RemoteRangeResponse {
+                    total_size: total,
+                    etag,
+                    last_modified,
+                    bytes: bytes[s..e].to_vec(),
+                });
             }
 
             if status.is_server_error() && attempt < 4 {
@@ -1111,10 +1902,11 @@ impl HttpRangeSession {
 
 fn open_remote_hdf5(
     url: &str,
+    persistent_target: Option<PersistentCacheSpec>,
     cancel: Option<CancelCheck>,
 ) -> Result<(H5File, Arc<HttpRangeSession>, String), String> {
     let driver_id = ensure_http_range_vfd_id()?;
-    let session = HttpRangeSession::open(url, cancel)?;
+    let session = HttpRangeSession::open(url, persistent_target, cancel)?;
     let key = format!(
         "vfd-key-{}-{}",
         std::process::id(),
@@ -1141,6 +1933,9 @@ fn open_remote_hdf5(
             H5Fopen(c_key.as_ptr(), H5F_ACC_RDONLY, fapl.id())
         });
         if file_id < 0 {
+            if session.was_cancelled() {
+                return Err("NISAR_SUBSET_CANCELLED".to_owned());
+            }
             let reason = session
                 .last_error
                 .lock()
@@ -1153,7 +1948,10 @@ fn open_remote_hdf5(
             .map_err(|err| format!("HDF5_FROM_ID_FAILED: {err}"))
     })();
 
-    if open_res.is_err() {
+    if let Err(ref err) = open_res {
+        if err == "NISAR_SUBSET_CANCELLED" || session.was_cancelled() {
+            session.set_cache_disposition(CacheDisposition::Remove);
+        }
         if let Ok(mut map) = vfd_sessions_map().lock() {
             map.remove(&key);
         }
@@ -3782,6 +4580,9 @@ fn run_subset_internal(
     ),
     String,
 > {
+    if cancel.as_ref().is_some_and(|check| check()) {
+        return Err("NISAR_SUBSET_CANCELLED".to_owned());
+    }
     let level = req.product_level.trim().to_ascii_uppercase();
     if level == "SME2" {
         return Err(
@@ -3789,15 +4590,86 @@ fn run_subset_internal(
                 .to_owned(),
         );
     }
+    if req.granule_id.trim().is_empty() {
+        return Err("NISAR_GRANULE_ID_EMPTY".to_owned());
+    }
     let is_geocoded = is_geocoded_grid_level(&level);
 
-    let (src_file, session, session_key) = open_remote_hdf5(&req.url, cancel.clone())?;
-    let _guard = RemoteHdf5Guard {
+    let persistent_target = if execute_copy {
+        let cache_key = compute_nisar_multilevel_cache_key(req)?;
+        sweep_stale_nisar_cache(&req.output_dir, Some(&cache_key));
+        Some(PersistentCacheSpec {
+            output_dir: req.output_dir.clone(),
+            cache_key,
+            granule_id: req.granule_id.clone(),
+        })
+    } else {
+        let _ = Url::parse(&req.url).map_err(|err| format!("INVALID_REMOTE_HDF5_URL: {err}"))?;
+        None
+    };
+
+    let (src_file, session, session_key) =
+        open_remote_hdf5(&req.url, persistent_target, cancel.clone())?;
+    let guard = RemoteHdf5Guard {
         file: Some(src_file),
         session: Arc::clone(&session),
         session_key,
     };
-    let h5f = _guard
+    let outcome = run_subset_with_guard(
+        req,
+        &level,
+        is_geocoded,
+        execute_copy,
+        &guard,
+        cancel.as_ref(),
+    );
+    match outcome {
+        Ok(res) => {
+            if execute_copy {
+                guard
+                    .session
+                    .set_cache_disposition(CacheDisposition::Remove);
+            }
+            drop(guard);
+            Ok(res)
+        }
+        Err(err) => {
+            let cancelled = err == "NISAR_SUBSET_CANCELLED"
+                || guard.session.was_cancelled()
+                || cancel.as_ref().is_some_and(|check| check());
+            if cancelled {
+                guard
+                    .session
+                    .set_cache_disposition(CacheDisposition::Remove);
+                drop(guard);
+                Err("NISAR_SUBSET_CANCELLED".to_owned())
+            } else {
+                // Keep CacheDisposition::Preserve on non-cancel errors so Drop
+                // flushes ranges.sparse and atomically saves meta.json for resume.
+                drop(guard);
+                Err(err)
+            }
+        }
+    }
+}
+
+fn run_subset_with_guard(
+    req: &NisarMultilevelSubsetRequest,
+    level: &str,
+    is_geocoded: bool,
+    execute_copy: bool,
+    guard: &RemoteHdf5Guard,
+    cancel: Option<&CancelCheck>,
+) -> Result<
+    (
+        Option<NisarMultilevelSubsetPreflight>,
+        Option<NisarMultilevelSubsetResult>,
+    ),
+    String,
+> {
+    let level = level.to_owned();
+    let session = Arc::clone(&guard.session);
+    let h5f = guard
         .file
         .as_ref()
         .ok_or_else(|| "HDF5_FILE_UNAVAILABLE".to_owned())?;
@@ -4470,6 +5342,7 @@ fn run_subset_internal(
     if part_path.exists() {
         let _ = fs::remove_file(&part_path);
     }
+    let mut part_guard = PartFileCleanupGuard::new(part_path.clone());
 
     let mut copied_datasets = Vec::new();
     let mut copied_scale_paths = Vec::new();
@@ -4928,7 +5801,6 @@ fn run_subset_internal(
     }
 
     if cancel.as_ref().is_some_and(|check| check()) {
-        let _ = fs::remove_file(&part_path);
         return Err("NISAR_SUBSET_CANCELLED".to_owned());
     }
     if final_path.exists() {
@@ -4936,6 +5808,7 @@ fn run_subset_internal(
     }
     fs::rename(&part_path, &final_path)
         .map_err(|err| format!("HDF5_SUBSET_RENAME_FAILED: {err}"))?;
+    part_guard.disarm();
     let out_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
 
     Ok((
@@ -5508,8 +6381,11 @@ mod tests {
                 );
             }
         });
-        let err = match HttpRangeSession::open(&format!("http://127.0.0.1:{port}/granule.h5"), None)
-        {
+        let err = match HttpRangeSession::open(
+            &format!("http://127.0.0.1:{port}/granule.h5"),
+            None,
+            None,
+        ) {
             Ok(_) => panic!("unauthorized external redirect must fail"),
             Err(err) => err,
         };
@@ -5574,6 +6450,8 @@ mod tests {
         let edl_session = HttpRangeSession {
             url: format!("http://127.0.0.1:{origin_port}/granule.h5"),
             total_size: 0,
+            etag: None,
+            last_modified: None,
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -5586,23 +6464,29 @@ mod tests {
             is_bhoonidhi: false,
             last_request_at: Mutex::new(None),
             cache: Mutex::new(SparseCacheState {
-                file: edl_cache_file,
+                file: Some(edl_cache_file),
                 intervals: Vec::new(),
-                cache_path: edl_cache_path,
+                ephemeral_path: Some(edl_cache_path),
+                persistent: None,
+                disposition: CacheDisposition::Remove,
+                total_size: 0,
+                etag: None,
+                last_modified: None,
             }),
             requests_count: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            saw_cancel: AtomicBool::new(false),
             cancel: None,
         };
-        let (total, bytes) = edl_session
+        let resp = edl_session
             .fetch_range_raw(0, 3)
             .expect("Earthdata single OAuth return-to-initial hop must succeed");
         let _ = origin_srv.join();
         let _ = oauth_srv.join();
         let _ = cdn_srv.join();
-        assert_eq!(total, 8);
-        assert_eq!(&bytes, b"\x89HDF");
+        assert_eq!(resp.total_size, 8);
+        assert_eq!(&resp.bytes, b"\x89HDF");
     }
 
     // ------------------------------------------------------------------
@@ -11529,6 +12413,674 @@ mod tests {
             2026
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct ConfigurableRangeServerOpts {
+        bytes: Arc<Vec<u8>>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        fail_after_requests: Option<usize>,
+        cancel_after_requests: Option<(usize, Arc<AtomicBool>)>,
+    }
+
+    fn spawn_configurable_range_server(
+        opts: ConfigurableRangeServerOpts,
+    ) -> (
+        String,
+        Arc<AtomicU64>,
+        Arc<Mutex<Vec<(u64, u64)>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let bytes_served = Arc::new(AtomicU64::new(0));
+        let bytes_served_ref = Arc::clone(&bytes_served);
+        let requested_ranges = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let requested_ranges_ref = Arc::clone(&requested_ranges);
+
+        let handle = thread::spawn(move || {
+            let start_t = Instant::now();
+            let mut last_req = Instant::now();
+            let mut had_req = false;
+            let mut req_count = 0usize;
+            while start_t.elapsed() < Duration::from_secs(15) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        had_req = true;
+                        last_req = Instant::now();
+                        req_count += 1;
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).is_err() {
+                            continue;
+                        }
+                        let mut range_hdr = None;
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0
+                                || h == "\r\n"
+                                || h == "\n"
+                            {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("Range") {
+                                    range_hdr = Some(v.trim().to_owned());
+                                }
+                            }
+                        }
+                        if opts
+                            .fail_after_requests
+                            .is_some_and(|limit| req_count > limit)
+                        {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        let total = opts.bytes.len();
+                        let (s, e_incl) = range_hdr
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .and_then(|r| r.split_once('-'))
+                            .map(|(a, b)| {
+                                let s =
+                                    a.parse::<usize>().unwrap_or(0).min(total.saturating_sub(1));
+                                let e = b
+                                    .parse::<usize>()
+                                    .unwrap_or(total.saturating_sub(1))
+                                    .min(total.saturating_sub(1))
+                                    .max(s);
+                                (s, e)
+                            })
+                            .unwrap_or((0, total.saturating_sub(1)));
+                        requested_ranges_ref
+                            .lock()
+                            .unwrap()
+                            .push((s as u64, e_incl as u64));
+                        let slice = &opts.bytes[s..=e_incl];
+                        bytes_served_ref.fetch_add(slice.len() as u64, Ordering::Relaxed);
+                        let mut hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{e_incl}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            slice.len()
+                        );
+                        if let Some(etag) = &opts.etag {
+                            hdr.push_str(&format!("ETag: {etag}\r\n"));
+                        }
+                        if let Some(lm) = &opts.last_modified {
+                            hdr.push_str(&format!("Last-Modified: {lm}\r\n"));
+                        }
+                        hdr.push_str("\r\n");
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(slice);
+                        let _ = stream.flush();
+                        if let Some((limit, ref flag)) = opts.cancel_after_requests {
+                            if req_count >= limit {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if had_req && last_req.elapsed() > Duration::from_millis(250) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (
+            format!("http://127.0.0.1:{port}/granule.h5"),
+            bytes_served,
+            requested_ranges,
+            handle,
+        )
+    }
+
+    fn build_large_gslc_resume_fixture(
+        src_path: &Path,
+        fill_offset: f32,
+    ) -> (usize, usize, ndarray::Array2<TestCplx32>) {
+        let ny = 256usize;
+        let nx = 256usize;
+        let (base_e, base_n) = project_lonlat_to_utm(117.25, 31.85, 50, false);
+        let xc: Vec<f64> = (0..nx).map(|i| base_e + i as f64 * 40.0).collect();
+        let yc: Vec<f64> = (0..ny)
+            .map(|j| base_n + 10_000.0 - j as f64 * 40.0)
+            .collect();
+        let mut grid_vals = ndarray::Array2::from_elem((ny, nx), TestCplx32 { r: 0.0, i: 0.0 });
+        for r in 0..ny {
+            for c in 0..nx {
+                grid_vals[[r, c]] = TestCplx32 {
+                    r: fill_offset + (r as f32) * 1000.0 + (c as f32),
+                    i: -(c as f32) * 0.5,
+                };
+            }
+        }
+        let f = H5File::create(src_path).unwrap();
+        let ssar = f.create_group("science/SSAR").unwrap();
+        let ident = ssar.create_group("identification").unwrap();
+        write_fixed_ascii_list(
+            &ident,
+            "listOfFrequencies",
+            &["A".to_owned(), "B".to_owned()],
+        )
+        .unwrap();
+        let grids = ssar.create_group("GSLC/grids").unwrap();
+        let fa = grids.create_group("frequencyA").unwrap();
+        write_fixed_ascii_list(&fa, "listOfPolarizations", &["HH".to_owned()]).unwrap();
+        fa.new_dataset::<i32>()
+            .create("projection")
+            .unwrap()
+            .write_scalar(&32650i32)
+            .unwrap();
+        fa.new_dataset::<f64>()
+            .shape([nx])
+            .create("xCoordinates")
+            .unwrap()
+            .write(&xc)
+            .unwrap();
+        fa.new_dataset::<f64>()
+            .shape([ny])
+            .create("yCoordinates")
+            .unwrap()
+            .write(&yc)
+            .unwrap();
+        // 18+ MiB padding dataset in frequencyB pushes frequencyA/HH chunks past INITIAL_PREFIX_BYTES (16 MiB).
+        let fb = grids.create_group("frequencyB").unwrap();
+        let big = ndarray::Array2::<f32>::from_elem((2200, 2400), 1.5);
+        fb.new_dataset::<f32>()
+            .chunk((275, 300))
+            .shape((2200, 2400))
+            .create("HH")
+            .unwrap()
+            .write(&big)
+            .unwrap();
+        fa.new_dataset::<TestCplx32>()
+            .chunk((64, 64))
+            .shape((ny, nx))
+            .create("HH")
+            .unwrap()
+            .write(&grid_vals)
+            .unwrap();
+        (ny, nx, grid_vals)
+    }
+
+    #[test]
+    fn persistent_sparse_cache_resumes_after_mid_transfer_failure_without_refetching() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("persistent_resume");
+        let src_path = root.join("src_gslc_resume.h5");
+        let (_, _, grid_vals) = build_large_gslc_resume_fixture(&src_path, 0.0);
+        let bytes = Arc::new(fs::read(&src_path).unwrap());
+        assert!(bytes.len() as u64 > INITIAL_PREFIX_BYTES);
+
+        // Baseline fresh run to measure total remote bytes needed without cache.
+        let baseline_dir = root.join("baseline_out");
+        let (url_base, _, _, srv_base) =
+            spawn_configurable_range_server(ConfigurableRangeServerOpts {
+                bytes: Arc::clone(&bytes),
+                etag: Some("\"nisar-v1\"".to_owned()),
+                last_modified: Some("Wed, 01 Jan 2026 00:00:00 GMT".to_owned()),
+                fail_after_requests: None,
+                cancel_after_requests: None,
+            });
+        let baseline_res = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url_base,
+            granule_id: "NISAR_RESUME_GSLC_001".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.305, 31.905],
+            output_dir: baseline_dir.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .expect("baseline run must succeed");
+        let _ = srv_base.join();
+        assert!(!baseline_dir.join(PERSISTENT_CACHE_DIR_NAME).exists());
+
+        // Attempt 1: fail after initial prefix read.
+        let out_dir = root.join("resume_out");
+        let (url_1, served_1, ranges_1, srv_1) =
+            spawn_configurable_range_server(ConfigurableRangeServerOpts {
+                bytes: Arc::clone(&bytes),
+                etag: Some("\"nisar-v1\"".to_owned()),
+                last_modified: Some("Wed, 01 Jan 2026 00:00:00 GMT".to_owned()),
+                fail_after_requests: Some(1),
+                cancel_after_requests: None,
+            });
+        let req_1 = NisarMultilevelSubsetRequest {
+            url: url_1,
+            granule_id: "NISAR_RESUME_GSLC_001".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.305, 31.905],
+            output_dir: out_dir.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let err_1 = execute_remote_nisar_subset(&req_1)
+            .expect_err("attempt 1 must fail after request budget");
+        let _ = srv_1.join();
+        assert!(!err_1.contains("CANCELLED"));
+        // Incomplete .part must not linger, while persistent cache must remain.
+        assert!(
+            !out_dir
+                .join("NISAR_RESUME_GSLC_001_SUBSET.h5.part")
+                .exists(),
+            ".part must be removed on failure"
+        );
+        let cache_key = compute_nisar_multilevel_cache_key(&req_1).unwrap();
+        let cache_dir = out_dir.join(PERSISTENT_CACHE_DIR_NAME).join(&cache_key);
+        assert!(cache_dir.join("ranges.sparse").is_file());
+        assert!(cache_dir.join("meta.json").is_file());
+        let saved_meta =
+            read_persistent_meta_bounded(&cache_dir.join("meta.json")).expect("valid meta.json");
+        assert_eq!(saved_meta.schema_version, PERSISTENT_CACHE_SCHEMA_VERSION);
+        assert_eq!(saved_meta.granule_id, "NISAR_RESUME_GSLC_001");
+        assert_eq!(saved_meta.total_size, bytes.len() as u64);
+        assert_eq!(saved_meta.etag.as_deref(), Some("\"nisar-v1\""));
+        assert!(!saved_meta.cached_ranges.is_empty());
+        let attempt1_served = served_1.load(Ordering::Relaxed);
+        assert!(attempt1_served >= INITIAL_PREFIX_BYTES);
+        let attempt1_ranges = ranges_1.lock().unwrap().clone();
+
+        // Attempt 2: resume on a fresh loopback port with same ETag.
+        let (url_2, served_2, ranges_2, srv_2) =
+            spawn_configurable_range_server(ConfigurableRangeServerOpts {
+                bytes: Arc::clone(&bytes),
+                etag: Some("\"nisar-v1\"".to_owned()),
+                last_modified: Some("Wed, 01 Jan 2026 00:00:00 GMT".to_owned()),
+                fail_after_requests: None,
+                cancel_after_requests: None,
+            });
+        let req_2 = NisarMultilevelSubsetRequest {
+            url: url_2,
+            ..req_1
+        };
+        let res_2 = execute_remote_nisar_subset(&req_2).expect("attempt 2 must resume and succeed");
+        let _ = srv_2.join();
+
+        let attempt2_served = served_2.load(Ordering::Relaxed);
+        assert!(
+            attempt2_served < baseline_res.remote_bytes_fetched,
+            "resumed attempt 2 must fetch strictly fewer bytes ({attempt2_served}) than fresh baseline ({})",
+            baseline_res.remote_bytes_fetched
+        );
+        // Verify attempt 2 sent only 1-byte probe (0..=0) for validation and did NOT re-fetch cached intervals.
+        let attempt2_ranges = ranges_2.lock().unwrap().clone();
+        assert_eq!(attempt2_ranges[0], (0, 0));
+        for &(s2, e2) in &attempt2_ranges[1..] {
+            for &(s1, e1) in &attempt1_ranges {
+                assert!(
+                    e2 < s1 || s2 > e1,
+                    "attempt 2 re-fetched cached interval [{s1}..={e1}] via [{s2}..={e2}]"
+                );
+            }
+        }
+
+        // Bit-exact scientific verification against source slice.
+        let out_h5 = H5File::open(&res_2.output_path).unwrap();
+        let out_hh = out_h5
+            .dataset("/science/SSAR/GSLC/grids/frequencyA/HH")
+            .unwrap()
+            .read_2d::<TestCplx32>()
+            .unwrap();
+        assert_eq!(
+            out_hh,
+            grid_vals.slice(ndarray::s![
+                res_2.row_range[0]..res_2.row_range[1],
+                res_2.col_range[0]..res_2.col_range[1]
+            ])
+        );
+        // Cache directory and empty .eostage-nisar-cache parent must be cleaned on success.
+        assert!(!cache_dir.exists());
+        assert!(!out_dir.join(PERSISTENT_CACHE_DIR_NAME).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_sparse_cache_invalidates_on_etag_change_and_corrupted_sparse_file() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("persistent_invalidation");
+        let src_v1 = root.join("src_v1.h5");
+        let src_v2 = root.join("src_v2.h5");
+        build_large_gslc_resume_fixture(&src_v1, 0.0);
+        let (_, _, grid_v2) = build_large_gslc_resume_fixture(&src_v2, 500_000.0);
+        let bytes_v1 = Arc::new(fs::read(&src_v1).unwrap());
+        let bytes_v2 = Arc::new(fs::read(&src_v2).unwrap());
+
+        // Case A: ETag changes upstream between attempt 1 and attempt 2.
+        let out_etag = root.join("out_etag");
+        let (url_1, _, _, srv_1) = spawn_configurable_range_server(ConfigurableRangeServerOpts {
+            bytes: Arc::clone(&bytes_v1),
+            etag: Some("\"etag-v1\"".to_owned()),
+            last_modified: None,
+            fail_after_requests: Some(1),
+            cancel_after_requests: None,
+        });
+        let req_1 = NisarMultilevelSubsetRequest {
+            url: url_1,
+            granule_id: "NISAR_ETAG_CHANGE".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.305, 31.905],
+            output_dir: out_etag.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        assert!(execute_remote_nisar_subset(&req_1).is_err());
+        let _ = srv_1.join();
+
+        let (url_2, _, _, srv_2) = spawn_configurable_range_server(ConfigurableRangeServerOpts {
+            bytes: Arc::clone(&bytes_v2),
+            etag: Some("\"etag-v2\"".to_owned()),
+            last_modified: None,
+            fail_after_requests: None,
+            cancel_after_requests: None,
+        });
+        let res_2 = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url_2,
+            ..req_1.clone()
+        })
+        .expect("changed ETag must invalidate cache and complete cleanly");
+        let _ = srv_2.join();
+        let out_h5 = H5File::open(&res_2.output_path).unwrap();
+        let out_hh = out_h5
+            .dataset("/science/SSAR/GSLC/grids/frequencyA/HH")
+            .unwrap()
+            .read_2d::<TestCplx32>()
+            .unwrap();
+        assert_eq!(
+            out_hh,
+            grid_v2.slice(ndarray::s![
+                res_2.row_range[0]..res_2.row_range[1],
+                res_2.col_range[0]..res_2.col_range[1]
+            ])
+        );
+        assert!(!out_etag.join(PERSISTENT_CACHE_DIR_NAME).exists());
+
+        // Case B: Corrupted / truncated ranges.sparse fails closed into a fresh fetch.
+        let out_corrupt = root.join("out_corrupt");
+        let (url_3, _, _, srv_3) = spawn_configurable_range_server(ConfigurableRangeServerOpts {
+            bytes: Arc::clone(&bytes_v2),
+            etag: Some("\"etag-v2\"".to_owned()),
+            last_modified: None,
+            fail_after_requests: Some(1),
+            cancel_after_requests: None,
+        });
+        let req_3 = NisarMultilevelSubsetRequest {
+            url: url_3,
+            granule_id: "NISAR_CORRUPT_SPARSE".to_owned(),
+            output_dir: out_corrupt.clone(),
+            ..req_1
+        };
+        assert!(execute_remote_nisar_subset(&req_3).is_err());
+        let _ = srv_3.join();
+
+        let corrupt_key = compute_nisar_multilevel_cache_key(&req_3).unwrap();
+        let sparse_path = out_corrupt
+            .join(PERSISTENT_CACHE_DIR_NAME)
+            .join(&corrupt_key)
+            .join("ranges.sparse");
+        // Truncate ranges.sparse well below cached_ranges bounds.
+        OpenOptions::new()
+            .write(true)
+            .open(&sparse_path)
+            .unwrap()
+            .set_len(16)
+            .unwrap();
+
+        let (url_4, served_4, _, srv_4) =
+            spawn_configurable_range_server(ConfigurableRangeServerOpts {
+                bytes: Arc::clone(&bytes_v2),
+                etag: Some("\"etag-v2\"".to_owned()),
+                last_modified: None,
+                fail_after_requests: None,
+                cancel_after_requests: None,
+            });
+        let res_4 = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url_4,
+            ..req_3
+        })
+        .expect("truncated ranges.sparse must fail closed into clean fresh fetch");
+        let _ = srv_4.join();
+        assert!(served_4.load(Ordering::Relaxed) >= INITIAL_PREFIX_BYTES);
+        let out_h5_4 = H5File::open(&res_4.output_path).unwrap();
+        let out_hh_4 = out_h5_4
+            .dataset("/science/SSAR/GSLC/grids/frequencyA/HH")
+            .unwrap()
+            .read_2d::<TestCplx32>()
+            .unwrap();
+        assert_eq!(
+            out_hh_4,
+            grid_v2.slice(ndarray::s![
+                res_4.row_range[0]..res_4.row_range[1],
+                res_4.col_range[0]..res_4.col_range[1]
+            ])
+        );
+        assert!(!out_corrupt.join(PERSISTENT_CACHE_DIR_NAME).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_cancel_mid_transfer_deletes_part_and_persistent_cache() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("cancel_cleanup");
+        let src_path = root.join("src_cancel.h5");
+        build_large_gslc_resume_fixture(&src_path, 0.0);
+        let bytes = Arc::new(fs::read(&src_path).unwrap());
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (url, _, _, srv) = spawn_configurable_range_server(ConfigurableRangeServerOpts {
+            bytes,
+            etag: Some("\"cancel-etag\"".to_owned()),
+            last_modified: None,
+            fail_after_requests: None,
+            cancel_after_requests: Some((2, Arc::clone(&cancel_flag))),
+        });
+        let out_dir = root.join("out_cancel");
+        let req = NisarMultilevelSubsetRequest {
+            url,
+            granule_id: "NISAR_CANCEL_CLEANUP".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.305, 31.905],
+            output_dir: out_dir.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        let err = execute_remote_nisar_subset_with_cancel(&req, cancel_flag)
+            .expect_err("mid-transfer cancel must return NISAR_SUBSET_CANCELLED");
+        let _ = srv.join();
+        assert_eq!(err, "NISAR_SUBSET_CANCELLED");
+        assert!(!out_dir.join(PERSISTENT_CACHE_DIR_NAME).exists());
+        assert!(!out_dir.join("NISAR_CANCEL_CLEANUP_SUBSET.h5.part").exists());
+        assert!(!out_dir.join("NISAR_CANCEL_CLEANUP_SUBSET.h5").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_existing_subset_h5_is_preserved_when_collision_subset_fails() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("preexisting_h5_protected");
+        let src_path = root.join("src_collision_fail.h5");
+        build_large_gslc_resume_fixture(&src_path, 0.0);
+        let bytes = Arc::new(fs::read(&src_path).unwrap());
+
+        // First count how many requests a clean execution takes so we can fail
+        // specifically on the last data chunk copy (AFTER collision .part creation).
+        let probe_out = root.join("probe_out");
+        let (url_probe, _, ranges_probe, srv_probe) =
+            spawn_configurable_range_server(ConfigurableRangeServerOpts {
+                bytes: Arc::clone(&bytes),
+                etag: None,
+                last_modified: None,
+                fail_after_requests: None,
+                cancel_after_requests: None,
+            });
+        execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url_probe,
+            granule_id: "NISAR_PROTECTED_SCENE".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.305, 31.905],
+            output_dir: probe_out,
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .unwrap();
+        let _ = srv_probe.join();
+        let total_reqs = ranges_probe.lock().unwrap().len();
+        assert!(total_reqs >= 2);
+
+        let out_dir = root.join("protected_out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let preexisting_h5 = out_dir.join("NISAR_PROTECTED_SCENE_SUBSET.h5");
+        let sentinel = b"PREEXISTING_VALID_SUBSET_H5_DO_NOT_TOUCH";
+        fs::write(&preexisting_h5, sentinel).unwrap();
+
+        let (url_fail, _, _, srv_fail) =
+            spawn_configurable_range_server(ConfigurableRangeServerOpts {
+                bytes,
+                etag: None,
+                last_modified: None,
+                fail_after_requests: Some(total_reqs - 1),
+                cancel_after_requests: None,
+            });
+        let err = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url_fail,
+            granule_id: "NISAR_PROTECTED_SCENE".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.305, 31.905],
+            output_dir: out_dir.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        })
+        .expect_err("failing collision subset must return Err");
+        let _ = srv_fail.join();
+        assert!(!err.is_empty());
+
+        // Pre-existing file MUST be 100% untouched, and no .part file may remain.
+        assert_eq!(fs::read(&preexisting_h5).unwrap(), sentinel);
+        for entry in fs::read_dir(&out_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.ends_with(".part"),
+                "no .part file should remain after RAII drop: {name}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphan_stale_cache_gc_sweeps_expired_and_corrupt_entries_safely() {
+        let root = test_temp_root("orphan_gc");
+        let cache_root = root.join(PERSISTENT_CACHE_DIR_NAME);
+        let now = unix_now_secs();
+
+        // 1. Expired (> 7 days old) valid meta.json -> MUST be removed.
+        let stale_dir = cache_root.join("0000000000000001");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("ranges.sparse"), b"stale").unwrap();
+        let mut stale_seq = 0;
+        write_meta_json_atomic(
+            &stale_dir,
+            &mut stale_seq,
+            &PersistentSparseCacheMeta {
+                schema_version: PERSISTENT_CACHE_SCHEMA_VERSION,
+                granule_id: "STALE_GRANULE".to_owned(),
+                total_size: 1024,
+                etag: None,
+                last_modified: None,
+                cached_ranges: vec![[0, 5]],
+                updated_at_unix_secs: now.saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600),
+            },
+        )
+        .unwrap();
+
+        // 2. Corrupt meta.json older than 1 hour -> MUST be removed.
+        let corrupt_dir = cache_root.join("0000000000000002");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_meta = corrupt_dir.join("meta.json");
+        fs::write(&corrupt_meta, b"{corrupt").unwrap();
+        let two_hours_ago =
+            filetime::FileTime::from_unix_time((now.saturating_sub(7200)) as i64, 0);
+        filetime::set_file_mtime(&corrupt_meta, two_hours_ago).unwrap();
+        filetime::set_file_mtime(&corrupt_dir, two_hours_ago).unwrap();
+
+        // 3. Fresh valid meta.json -> MUST be preserved.
+        let fresh_dir = cache_root.join("0000000000000003");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        let mut fresh_seq = 0;
+        write_meta_json_atomic(
+            &fresh_dir,
+            &mut fresh_seq,
+            &PersistentSparseCacheMeta {
+                schema_version: PERSISTENT_CACHE_SCHEMA_VERSION,
+                granule_id: "FRESH_GRANULE".to_owned(),
+                total_size: 1024,
+                etag: None,
+                last_modified: None,
+                cached_ranges: vec![[0, 5]],
+                updated_at_unix_secs: now.saturating_sub(60),
+            },
+        )
+        .unwrap();
+
+        // 4. Stale (> 7 days old) BUT actively locked -> MUST be skipped.
+        let locked_dir = cache_root.join("0000000000000004");
+        fs::create_dir_all(&locked_dir).unwrap();
+        let mut locked_seq = 0;
+        write_meta_json_atomic(
+            &locked_dir,
+            &mut locked_seq,
+            &PersistentSparseCacheMeta {
+                schema_version: PERSISTENT_CACHE_SCHEMA_VERSION,
+                granule_id: "LOCKED_GRANULE".to_owned(),
+                total_size: 1024,
+                etag: None,
+                last_modified: None,
+                cached_ranges: vec![[0, 5]],
+                updated_at_unix_secs: now.saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600),
+            },
+        )
+        .unwrap();
+        let lock_handle = open_cache_lock_file(&locked_dir.join("cache.lock"), true).unwrap();
+        lock_handle.try_lock().unwrap();
+
+        sweep_stale_nisar_cache(&root, None);
+
+        assert!(!stale_dir.exists(), "expired 7-day cache must be swept");
+        assert!(!corrupt_dir.exists(), "old corrupt cache must be swept");
+        assert!(fresh_dir.exists(), "fresh cache must be preserved");
+        assert!(locked_dir.exists(), "locked cache must never be deleted");
+
+        let _ = lock_handle.unlock();
+        drop(lock_handle);
         let _ = fs::remove_dir_all(&root);
     }
 }

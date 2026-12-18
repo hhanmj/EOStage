@@ -63,6 +63,10 @@ pub struct PendingExternalDownloadTaskRequest {
     /// Explicit NISAR product level (`"RSLC"`, `"GSLC"`, `"GCOV"`, `"GUNW"`, etc.).
     #[serde(default)]
     pub product_level: Option<String>,
+    /// Deterministic cache key under `<output_root>/.eostage-nisar-cache/<cache_key>`
+    /// for cleaning up sparse cache on task cancel/delete.
+    #[serde(default)]
+    pub cache_key: Option<String>,
 }
 
 fn build_pending_external_metadata(
@@ -128,6 +132,17 @@ fn build_pending_external_metadata(
     }
     if let Some(bbox) = request.bbox {
         metadata.insert("bbox".to_owned(), json!(bbox));
+    }
+    if let Some(cache_key) = request.cache_key.as_deref().map(str::trim).filter(|value| {
+        (16..=64).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }) {
+        metadata.insert(
+            "nisar_subset_cache_key".to_owned(),
+            Value::String(cache_key.to_owned()),
+        );
     }
     metadata
 }
@@ -793,6 +808,71 @@ impl ApplicationService {
                 .map_err(ApplicationServiceError::from)
         })
     }
+}
+
+pub(crate) fn cleanup_cancelled_external_nisar_caches(
+    record: &insar_store::StoredTask,
+    command: &insar_core::StoreTaskCommand,
+) {
+    if record.snapshot.provider_id != "open_geodata.nisar_hdf5_subset" {
+        return;
+    }
+    let cancel_all = matches!(command.kind, insar_core::TaskStateCommandKind::CancelTask);
+    for item in &record.snapshot.candidates {
+        if !cancel_all && !command.item_ids.iter().any(|id| id == &item.item_id) {
+            continue;
+        }
+        if let Some(cache_key) = item
+            .metadata
+            .get("nisar_subset_cache_key")
+            .and_then(Value::as_str)
+        {
+            let _ =
+                insar_download::nisar_multilevel_subset::cleanup_nisar_multilevel_cache_if_unlocked(
+                    &record.snapshot.output_root,
+                    cache_key,
+                );
+        }
+    }
+}
+
+pub(crate) fn cleanup_deleted_task_temporary_workspaces(record: &insar_store::StoredTask) {
+    if record.snapshot.provider_id == "open_geodata.nisar_hdf5_subset" {
+        for item in &record.snapshot.candidates {
+            if let Some(cache_key) = item
+                .metadata
+                .get("nisar_subset_cache_key")
+                .and_then(Value::as_str)
+            {
+                let _ = insar_download::nisar_multilevel_subset::cleanup_nisar_multilevel_cache_if_unlocked(
+                    &record.snapshot.output_root,
+                    cache_key,
+                );
+            }
+        }
+        return;
+    }
+    for item in &record.snapshot.candidates {
+        let is_v2 = item.metadata.get("delivery_kind").and_then(Value::as_str)
+            == Some(insar_download::NISAR_SUBSET_V2_DELIVERY_KIND)
+            || item
+                .metadata
+                .contains_key("nisar_subset_prepared_intent_v2_envelope");
+        if is_v2 {
+            let ws_root = insar_download::nisar_subset_v2_recovery_workspace_root_for(
+                &record.snapshot.output_root,
+                &record.snapshot.task_id,
+                &item.item_id,
+            );
+            let _ = insar_download::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&ws_root);
+        }
+    }
+    let v1_ws_root = record
+        .snapshot
+        .output_root
+        .join(".insar-nisar-range")
+        .join(&record.snapshot.task_id);
+    let _ = insar_download::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&v1_ws_root);
 }
 
 #[cfg(test)]

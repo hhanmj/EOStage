@@ -422,4 +422,34 @@ impl TaskStore {
         }
         Ok(Some(proof))
     }
+
+    /// True if an un-tombstoned, non-terminal archived-recovery successor task
+    /// still references `source_task_id` and may read its recovery workspace.
+    pub fn has_active_nisar_archived_recovery_dependent(
+        &self,
+        source_task_id: &str,
+    ) -> Result<bool, StoreError> {
+        let has_table: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'nisar_archived_recovery_v2')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(false);
+        }
+        self.connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM nisar_archived_recovery_v2 r
+                    JOIN task_runtime tr ON tr.task_id = r.task_id
+                    WHERE r.source_task_id = ?1
+                      AND NOT EXISTS (SELECT 1 FROM task_tombstones t WHERE t.task_id = r.task_id)
+                      AND tr.status IN ('queued', 'running', 'paused')
+                )",
+                [source_task_id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+    }
 }

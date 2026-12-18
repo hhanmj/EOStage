@@ -2206,6 +2206,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             datasets: Vec::new(),
             band: None,
             product_level: None,
+            cache_key: None,
         })
         .expect("pending external task must be created");
 
@@ -2265,6 +2266,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             datasets: Vec::new(),
             band: None,
             product_level: None,
+            cache_key: None,
         })
         .expect("duplicate submit must reuse the pending row");
     assert!(duplicate.already_recorded);
@@ -2301,6 +2303,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
                 datasets: Vec::new(),
                 band: None,
                 product_level: None,
+                cache_key: None,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2347,6 +2350,7 @@ fn pending_subset_deduplication_includes_aoi_frequency_and_layers() {
                 datasets: datasets.iter().map(|value| (*value).to_owned()).collect(),
                 band: None,
                 product_level: None,
+                cache_key: None,
             })
             .unwrap()
     };
@@ -2386,6 +2390,7 @@ fn two_scene_background_submission_creates_one_two_item_task() {
             datasets: vec!["HH".to_owned()],
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
+            cache_key: None,
         })
         .collect::<Vec<_>>();
     let recorded = service
@@ -2455,6 +2460,7 @@ fn background_download_error_marks_store_row_failed_with_message() {
             datasets: Vec::new(),
             band: None,
             product_level: None,
+            cache_key: None,
         })
         .expect("pending task must be created");
     // A failed background download must mark the Store row Failed with the
@@ -2518,6 +2524,7 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
             datasets: Vec::new(),
             band: None,
             product_level: None,
+            cache_key: None,
         })
         .expect("pending task must be created");
     // Simulate the user cancelling the row in Download Center.
@@ -2558,6 +2565,7 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
                 datasets: Vec::new(),
                 band: None,
                 product_level: None,
+                cache_key: None,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2606,6 +2614,7 @@ fn startup_recovery_marks_stale_pending_external_rows_failed() {
                 datasets: Vec::new(),
                 band: None,
                 product_level: None,
+                cache_key: None,
             })
             .expect("stale pending task must be created");
     }
@@ -2691,4 +2700,236 @@ fn bhoonidhi_sband_batch_accepts_explicit_frequency_a_and_rejects_frequency_b() 
         ),
         "expected NisarSubsetV2UnsupportedFrequency, got {rejected:?}"
     );
+}
+
+#[test]
+fn deleting_cancelled_or_failed_v2_task_reclaims_recovery_workspace_safely() {
+    let database = TempStore::new("v2-delete-reclaim");
+    freeze_source(&database.0);
+    let service = fixture_service(&database.0);
+
+    let output_root = std::env::temp_dir().join(format!(
+        "insar-v2-delete-reclaim-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&output_root).unwrap();
+    let completed_h5 = output_root.join("completed_scene_SUBSET.h5");
+    fs::write(&completed_h5, b"FINALIZED_H5_PROTECTED").unwrap();
+
+    let prepared = service
+        .prepare_nisar_subset_batch_v2(&NisarPrepareSubsetBatchV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            source_item_ids: vec![ITEM_1.to_owned(), ITEM_2.to_owned()],
+            expected_workbench_revision: 0,
+            subset_draft_geometry: rectangle(-1.0, -1.0, 25.0, 25.0),
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned()],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .expect("prepare two-item V2 batch");
+    let task_id = "v2-delete-reclaim-task";
+    service
+        .confirm_nisar_subset_batch_task_v2(&NisarConfirmSubsetBatchTaskV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            expected_workbench_revision: prepared.workbench_revision,
+            items: prepared
+                .intents
+                .iter()
+                .map(|entry| NisarConfirmSubsetBatchItemV2 {
+                    source_item_id: entry.source_item_id.clone(),
+                    prepared_intent: entry.intent.clone(),
+                })
+                .collect(),
+            task_id: task_id.to_owned(),
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-09-21T10:00:01Z".to_owned(),
+        })
+        .expect("confirm V2 batch");
+
+    let ws_item1 =
+        insar_download::nisar_subset_v2_recovery_workspace_root_for(&output_root, task_id, ITEM_1);
+    let ws_item2 =
+        insar_download::nisar_subset_v2_recovery_workspace_root_for(&output_root, task_id, ITEM_2);
+    for ws in [&ws_item1, &ws_item2] {
+        fs::create_dir_all(ws).unwrap();
+        fs::write(ws.join("ranges.part"), b"sparse-part-data").unwrap();
+        fs::write(ws.join("science-checkpoint-v2.json"), b"{}").unwrap();
+    }
+
+    // Active/paused task deletion must be rejected and preserve workspaces.
+    let task = TaskStore::open(&database.0)
+        .unwrap()
+        .load_task_record(task_id)
+        .unwrap()
+        .unwrap();
+    assert!(service.task_delete_history(task_id.to_owned()).is_err());
+    assert!(ws_item1.join("ranges.part").is_file());
+
+    // Fail item 1 and cancel item 2 -> task becomes terminal Failed, keeping workspaces until delete.
+    {
+        let mut store = TaskStore::open(&database.0).unwrap();
+        let rev = store
+            .load_task_record(task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: rev,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkFailed,
+                    item_ids: vec![ITEM_1.to_owned()],
+                },
+                event_id: "fail-item-1".to_owned(),
+                occurred_at: "2026-09-21T10:00:02Z".to_owned(),
+            })
+            .unwrap();
+        let rev2 = store
+            .load_task_record(task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: rev2,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec![ITEM_2.to_owned()],
+                },
+                event_id: "cancel-item-2".to_owned(),
+                occurred_at: "2026-09-21T10:00:03Z".to_owned(),
+            })
+            .unwrap();
+    }
+    let _ = task;
+    assert!(ws_item1.join("ranges.part").is_file());
+    assert!(ws_item2.join("ranges.part").is_file());
+
+    // While a workspace lock is held, cleanup_if_unlocked must fail closed and preserve it.
+    let held_lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(ws_item1.join("range-workspace-v1.lock"))
+        .unwrap();
+    held_lock_file.try_lock().unwrap();
+    assert!(matches!(
+        insar_download::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&ws_item1),
+        Err(insar_download::Hdf5RangeTransferError::WorkspaceBusy)
+    ));
+    assert!(ws_item1.join("ranges.part").is_file());
+    drop(held_lock_file);
+
+    // Explicit task deletion reclaims both temporary V2 workspaces without touching completed .h5.
+    service
+        .task_delete_history(task_id.to_owned())
+        .expect("deleting terminal V2 task must succeed");
+    assert!(!ws_item1.exists());
+    assert!(!ws_item2.exists());
+    assert!(!output_root.join(".nisar-subset-v2-recovery").exists());
+    assert_eq!(fs::read(&completed_h5).unwrap(), b"FINALIZED_H5_PROTECTED");
+
+    service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&output_root);
+}
+
+#[test]
+fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
+    let database = TempStore::new("ext-nisar-cache-cleanup");
+    let service = fixture_service(&database.0);
+    let output_root = std::env::temp_dir().join(format!(
+        "insar-ext-cache-cleanup-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&output_root).unwrap();
+
+    let cache_key_a = "0123456789abcdef0123456789abcdef";
+    let cache_dir_a = output_root.join(".eostage-nisar-cache").join(cache_key_a);
+    fs::create_dir_all(&cache_dir_a).unwrap();
+    fs::write(cache_dir_a.join("ranges.sparse"), b"cached-a").unwrap();
+    fs::write(cache_dir_a.join("meta.json"), b"{}").unwrap();
+
+    let rec_a = service
+        .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: "NISAR_EXT_CANCEL_CACHE".to_owned(),
+            display_name: "NISAR Ext Cancel".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([116.9, 31.2, 117.2, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 1000,
+            frequencies: vec!["A".to_owned()],
+            datasets: vec!["HH".to_owned()],
+            band: Some("L".to_owned()),
+            product_level: Some("GSLC".to_owned()),
+            cache_key: Some(cache_key_a.to_owned()),
+        })
+        .unwrap();
+
+    // Cancelling a queued nisar_hdf5_subset task must clean its cache directory.
+    service
+        .task_action(
+            rec_a.task_id,
+            rec_a.revision,
+            insar_application_service::UnifiedTaskAction::Cancel,
+        )
+        .unwrap();
+    assert!(!cache_dir_a.exists());
+
+    // Deleting a failed nisar_hdf5_subset task must also clean its cache directory.
+    let cache_key_b = "fedcba9876543210fedcba9876543210";
+    let cache_dir_b = output_root.join(".eostage-nisar-cache").join(cache_key_b);
+    fs::create_dir_all(&cache_dir_b).unwrap();
+    fs::write(cache_dir_b.join("ranges.sparse"), b"cached-b").unwrap();
+    fs::write(cache_dir_b.join("meta.json"), b"{}").unwrap();
+
+    let rec_b = service
+        .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: "NISAR_EXT_DELETE_CACHE".to_owned(),
+            display_name: "NISAR Ext Delete".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([117.3, 31.2, 117.6, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 1000,
+            frequencies: vec!["A".to_owned()],
+            datasets: vec!["HH".to_owned()],
+            band: Some("L".to_owned()),
+            product_level: Some("GSLC".to_owned()),
+            cache_key: Some(cache_key_b.to_owned()),
+        })
+        .unwrap();
+    service
+        .mark_pending_external_download_task_failed(
+            &rec_b.task_id,
+            "NISAR_EXT_DELETE_CACHE",
+            "NISAR_SUBSET_BACKGROUND_FAILED",
+            "network drop",
+        )
+        .unwrap();
+    // Failed task must preserve cache before deletion for retry.
+    assert!(cache_dir_b.exists());
+    service.task_delete_history(rec_b.task_id).unwrap();
+    assert!(!cache_dir_b.exists());
+    assert!(!output_root.join(".eostage-nisar-cache").exists());
+
+    service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&output_root);
 }

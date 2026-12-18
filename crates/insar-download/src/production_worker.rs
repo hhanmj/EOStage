@@ -1188,6 +1188,25 @@ impl ProductionDownloadWorker {
     #[cfg(feature = "nisar-subset-production")]
     fn execute_nisar_subset_v2_inner(
         &self,
+        work: DownloadWork,
+        control: WorkerControl,
+        authority: &NisarExecutionPlanFreezeAuthority,
+        progress: &mut dyn FnMut(DownloadItemProgress),
+    ) -> DownloadItemResult {
+        let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
+        let result = self.execute_nisar_subset_v2_body(work, control, authority, progress);
+        if result.outcome == DownloadOutcome::Cancelled {
+            // All Hdf5RangeWorkspaceV1, bootstrap, range_transfer, writer, and lock
+            // handles inside execute_nisar_subset_v2_body have been dropped. Reclaim
+            // only this item's temporary recovery workspace if unlocked.
+            let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
+        }
+        result
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    fn execute_nisar_subset_v2_body(
+        &self,
         mut work: DownloadWork,
         control: WorkerControl,
         authority: &NisarExecutionPlanFreezeAuthority,
@@ -3026,6 +3045,14 @@ impl ProductionDownloadWorker {
             }
         }
         let result = self.run_nisar_remote_subset(&work, &control, progress, evidence);
+        if control.is_cancelled() && work.task.initial_selected_item_ids.len() == 1 {
+            let workspace_root = work
+                .task
+                .output_root
+                .join(".insar-nisar-range")
+                .join(&work.task.task_id);
+            let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
+        }
         match result {
             Ok((destination, bytes_written)) => {
                 if let Some(evidence) = evidence {
@@ -4948,18 +4975,29 @@ fn normalize_sentinel_product_type(value: &str) -> Option<String> {
     matches!(family, "SLC" | "GRD" | "RAW" | "OCN").then(|| family.to_string())
 }
 
-#[cfg(feature = "nisar-subset-production")]
-pub(crate) fn nisar_subset_v2_recovery_workspace_root(work: &DownloadWork) -> PathBuf {
+pub fn nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
     let mut digest = Sha256::new();
     digest.update(b"NisarSubsetV2RecoveryWorkspaceIdentity");
-    for value in [&work.task.task_id, &work.item.item_id] {
+    for value in [task_id, item_id] {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
     }
-    work.task
-        .output_root
+    output_root
         .join(".nisar-subset-v2-recovery")
         .join(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(feature = "nisar-subset-production")]
+pub(crate) fn nisar_subset_v2_recovery_workspace_root(work: &DownloadWork) -> PathBuf {
+    nisar_subset_v2_recovery_workspace_root_for(
+        &work.task.output_root,
+        &work.task.task_id,
+        &work.item.item_id,
+    )
 }
 
 #[cfg(feature = "nisar-subset-production")]
