@@ -667,8 +667,28 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let clean_dataset = store
+                .load_task_record(task_id)
+                .ok()
+                .flatten()
+                .and_then(|record| {
+                    record
+                        .snapshot
+                        .provider_id
+                        .strip_prefix("open_geodata.")
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "open_geodata".to_owned());
+            let normalized_results: Vec<insar_core::DownloadItemResult> = results
+                .iter()
+                .map(|result| {
+                    let mut item = result.clone();
+                    item.item_id = canonical_external_item_id(&result.item_id, &clean_dataset);
+                    item
+                })
+                .collect();
             Ok(store
-                .finalize_external_download_batch_atomic(task_id, results, &now_sec)?
+                .finalize_external_download_batch_atomic(task_id, &normalized_results, &now_sec)?
                 .is_some())
         })
     }

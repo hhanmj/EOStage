@@ -46852,11 +46852,16 @@ mod raster_probe_source_tests {
         let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(&store_path),
         ));
+        let g1_raw_id = format!("NISAR_L2_PR_GCOV_001:FRAME_{}", "A".repeat(80));
+        let g2_raw_id = format!("NISAR_L2_PR_GCOV_002:FRAME_{}", "B".repeat(80));
+        assert!(g1_raw_id.contains(':') && g1_raw_id.len() > 96);
+        assert!(g2_raw_id.contains(':') && g2_raw_id.len() > 96);
+
         let batch_reqs = [
             insar_application_service::PendingExternalDownloadTaskRequest {
                 dataset: "nisar_hdf5_subset".to_owned(),
                 provider_label: "NISAR_SUBSET".to_owned(),
-                item_id: "NISAR_BATCH_G1".to_owned(),
+                item_id: g1_raw_id.clone(),
                 display_name: "NISAR_BATCH_G1".to_owned(),
                 acquisition_datetime: None,
                 bbox: Some([117.1, 31.7, 117.4, 32.0]),
@@ -46871,7 +46876,7 @@ mod raster_probe_source_tests {
             insar_application_service::PendingExternalDownloadTaskRequest {
                 dataset: "nisar_hdf5_subset".to_owned(),
                 provider_label: "NISAR_SUBSET".to_owned(),
-                item_id: "NISAR_BATCH_G2".to_owned(),
+                item_id: g2_raw_id.clone(),
                 display_name: "NISAR_BATCH_G2".to_owned(),
                 acquisition_datetime: None,
                 bbox: Some([117.1, 31.7, 117.4, 32.0]),
@@ -46891,7 +46896,7 @@ mod raster_probe_source_tests {
         let cb1 = build_nisar_subset_progress_callback(
             std::sync::Arc::clone(&service),
             recorded.task_id.clone(),
-            "NISAR_BATCH_G1".to_owned(),
+            g1_raw_id.clone(),
             Some(1_000_000),
             |_| {},
         );
@@ -46917,7 +46922,7 @@ mod raster_probe_source_tests {
         fs::write(&g1_file, vec![0_u8; 16]).unwrap();
         let g1_result = insar_core::DownloadItemResult {
             task_id: recorded.task_id.clone(),
-            item_id: "NISAR_BATCH_G1".to_owned(),
+            item_id: g1_raw_id.clone(),
             outcome: insar_core::DownloadOutcome::Completed,
             destination: g1_file,
             bytes_written: 950_000,
@@ -46935,7 +46940,7 @@ mod raster_probe_source_tests {
         let cb2 = build_nisar_subset_progress_callback(
             std::sync::Arc::clone(&service),
             recorded.task_id.clone(),
-            "NISAR_BATCH_G2".to_owned(),
+            g2_raw_id.clone(),
             Some(1_000_000),
             |_| {},
         );
@@ -46957,6 +46962,120 @@ mod raster_probe_source_tests {
         assert_eq!(row_stalled.terminal_bytes, 950_000);
         assert_eq!(row_stalled.active_bytes, 200_000);
         assert_eq!(row_stalled.transferred_bytes, 1_150_000);
+
+        // Granule 2 then fails mid-loop and settles in Store.
+        let g2_result = insar_core::DownloadItemResult {
+            task_id: recorded.task_id.clone(),
+            item_id: g2_raw_id,
+            outcome: insar_core::DownloadOutcome::Failed,
+            destination: root.join("out/NISAR_BATCH_G2_SUBSET.h5"),
+            bytes_written: 0,
+            attempt_count: 2,
+            failure: Some(insar_core::DownloadFailure {
+                code: "NISAR_SUBSET_BACKGROUND_FAILED".to_owned(),
+                reason_zh: "远端流传输超时中断".to_owned(),
+                retryable: true,
+            }),
+            finished_at: "2026-12-18T00:00:30Z".to_owned(),
+        };
+        assert!(settle_nisar_subset_batch_granule_in_store(
+            &service,
+            &recorded.task_id,
+            &g2_result
+        ));
+
+        // Full batch finalization using raw (>96-char, colon-containing) item IDs must
+        // canonicalize identically, hit `already_settled`, and preserve outcomes/totals
+        // without duplicate result rows or invalid state transitions.
+        assert!(service
+            .finalize_pending_external_download_batch(
+                &recorded.task_id,
+                &[g1_result, g2_result],
+                250,
+            )
+            .expect("batch finalization after mid-loop settlement must succeed"));
+
+        let after_finalize = service.task_overview().unwrap();
+        let summary = after_finalize
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .map(|t| {
+                (
+                    t.status.clone(),
+                    t.revision,
+                    t.completed_count,
+                    t.failed_count,
+                    t.terminal_bytes,
+                    t.active_bytes,
+                    t.transferred_bytes,
+                    t.bytes_per_second,
+                )
+            })
+            .or_else(|| {
+                after_finalize
+                    .history_page
+                    .items
+                    .iter()
+                    .find(|t| t.task_id == recorded.task_id)
+                    .map(|t| {
+                        (
+                            t.status.clone(),
+                            t.revision,
+                            t.completed_count,
+                            t.failed_count,
+                            t.terminal_bytes,
+                            t.active_bytes,
+                            t.transferred_bytes,
+                            t.bytes_per_second,
+                        )
+                    })
+            })
+            .expect("finalized batch task must remain visible in overview");
+        let (
+            final_status,
+            final_revision,
+            completed_count,
+            failed_count,
+            terminal_bytes,
+            active_bytes,
+            transferred_bytes,
+            bytes_per_second,
+        ) = summary;
+        assert_eq!(final_status, insar_core::TaskLifecycleStatus::Failed);
+        assert_eq!(completed_count, 1);
+        assert_eq!(failed_count, 1);
+        assert_eq!(terminal_bytes, 950_000);
+        assert_eq!(active_bytes, 0);
+        assert_eq!(transferred_bytes, 950_000);
+        assert_eq!(bytes_per_second, 0.0);
+
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: final_revision,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|item| item.status == insar_core::DownloadItemStatus::Completed)
+                .map(|item| item.bytes_completed)
+                .collect::<Vec<_>>(),
+            vec![950_000]
+        );
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|item| item.status == insar_core::DownloadItemStatus::Failed)
+                .map(|item| item.bytes_completed)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
 
         let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);
