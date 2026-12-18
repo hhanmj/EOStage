@@ -918,3 +918,189 @@ test("retireSourceView persistence failure logs structured error and surfaces wa
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
   }
 });
+
+test("declined retirement during pending search reconciles via guarded fresh read and survives pending-then-cancel", async () => {
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const freshAt = new Date().toISOString();
+  const base = createWorkbenchTestDesktopShellBridge();
+  const queryDeferred = deferred<Record<string, unknown>>();
+  let serverViews: SourceView[] = [
+    {
+      resource_id: nisarResourceId,
+      batch_id: "batch-nisar-14d",
+      revision: 0,
+      item_count: 1,
+      searched_at: fourteenDaysAgo,
+      pending_request_id: null,
+      last_error: null,
+    },
+  ];
+  let sourceViewReads = 0;
+  let postDeclineReconcileReads = 0;
+  let retireCalls = 0;
+  let searchActiveNoticeTextCount = 0;
+
+  window.localStorage.setItem("eostage.workbench.activeResourceId", nisarResourceId);
+  updateWorkbenchToolOptions({
+    nisarProductLevel: "RSLC",
+    nisarReleaseTiers: ["validated"],
+  });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      desktopActiveResourceGet: async () => nisarResourceId,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[94.8, 29.4], [95.0, 29.4], [95.0, 29.6], [94.8, 29.6], [94.8, 29.4]]],
+        },
+        bbox: { west: 94.8, south: 29.4, east: 95.0, north: 29.6 },
+        crs: "EPSG:4326",
+        display_name: "派镇, 米林市, 林芝市",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "manual",
+        max_concurrent_items: 3,
+        organize_by_product: true,
+        default_output_root: "D:\\ScenePort\\default",
+      }),
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset !== "nisar_products") {
+          return base.application.openGeodataQuery(req as never);
+        }
+        return queryDeferred.promise;
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: nisarResourceId,
+            group_id: "nisar",
+            display_name_zh: "NISAR L 波段 SAR",
+            family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 250,
+            accounts: ["earthdata"],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          },
+        ],
+        sourceViews: async () => {
+          sourceViewReads += 1;
+          if (retireCalls > 0) {
+            postDeclineReconcileReads += 1;
+          }
+          return serverViews.map((v) => ({ ...v }));
+        },
+        retireSourceView: async () => {
+          retireCalls += 1;
+          // Simulate backend declining retirement because a concurrent request became pending/newer.
+          return false;
+        },
+        batchPage: async (batchId, revision, page, pageSize) => ({
+          batch_id: batchId,
+          revision,
+          page,
+          page_size: pageSize,
+          total_count: 1,
+          items: [
+            {
+              ...storeItem(1),
+              item_id: batchId === "batch-nisar-newer" ? "nisar-new-scene" : "nisar-old-14d-scene",
+              display_name:
+                batchId === "batch-nisar-newer" ? "nisar-new-scene" : "nisar-old-14d-scene",
+            },
+          ],
+          rows: [],
+        }),
+      },
+    },
+  });
+
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    window.location.hash = "#/workbench";
+    const rendered = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    await waitFor(() =>
+      assert.ok(rendered.container.querySelector('[data-scene-id="nisar-old-14d-scene"]')),
+    );
+    assert.ok(rendered.getByTestId("stale-batch-banner"));
+
+    // Start non-batch NISAR search; while in flight, a newer/pending unified state lands on backend.
+    fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
+    await waitFor(() => assert.ok(sourceViewReads >= 1));
+    serverViews = [
+      {
+        resource_id: nisarResourceId,
+        batch_id: "batch-nisar-newer",
+        revision: 0,
+        item_count: 1,
+        searched_at: freshAt,
+        pending_request_id: "req-concurrent-pending",
+        last_error: null,
+      },
+    ];
+
+    queryDeferred.resolve({
+      ok: true,
+      dataset: "nisar_products",
+      count: 1,
+      items: [
+        {
+          id: "NISAR_L1_PR_RSLC_RACE_001",
+          title: "NISAR_L1_PR_RSLC_RACE_001",
+          datetime: "2026-12-10T00:00:00Z",
+          product_level: "RSLC",
+          product_type: "NISAR_RSLC",
+          release_tier: "validated",
+          short_name: "NISAR_L1_RSLC_V1",
+          collection_concept_id: "C3622236985-ASF",
+          href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_RACE_001.h5",
+          size_bytes: 26_000_000_000,
+          bbox: [94.8, 29.4, 95.0, 29.6],
+        },
+      ],
+    });
+
+    await waitFor(() =>
+      assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_RACE_001"]')),
+    );
+    await waitFor(() => assert.equal(retireCalls, 1));
+    // Declined retirement (false) triggers guarded fresh sourceViews reconcile, NOT error UI.
+    await waitFor(() => assert.ok(postDeclineReconcileReads >= 1));
+    searchActiveNoticeTextCount = rendered.queryAllByText(/操作未能完成/).length;
+    assert.equal(searchActiveNoticeTextCount, 0);
+    assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
+
+    // Simulate the concurrent pending search subsequently cancelling cleanly on backend,
+    // leaving batch-nisar-newer without pending_request_id, then switch tabs to confirm
+    // clearedSourceBatches was not left blocking reconciliation with authoritative backend state.
+    serverViews = [
+      {
+        resource_id: nisarResourceId,
+        batch_id: "batch-nisar-newer",
+        revision: 0,
+        item_count: 1,
+        searched_at: freshAt,
+        pending_request_id: null,
+        last_error: null,
+      },
+    ];
+    fireEvent.click(rendered.getByTestId("rail-nav-downloads"));
+    await waitFor(() => assert.ok(rendered.getByRole("heading", { name: "下载与任务中心" })));
+    fireEvent.click(rendered.getByTestId("rail-nav-workbench"));
+    await waitFor(() => assert.ok(rendered.getByTestId("manual-workbench")));
+    assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_RACE_001"]'));
+    assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});

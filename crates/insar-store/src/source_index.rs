@@ -624,12 +624,13 @@ impl TaskStore {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((current_batch_id, current_searched_at, pending_request_id)) = current_view {
+        let mut current_batch_id: Option<String> = None;
+        if let Some((view_batch_id, current_searched_at, pending_request_id)) = current_view {
             if pending_request_id.is_some() {
                 return Ok(false);
             }
             if let Some(expected) = expected_batch_id {
-                if current_batch_id
+                if view_batch_id
                     .as_deref()
                     .is_some_and(|current| current != expected)
                 {
@@ -642,18 +643,40 @@ impl TaskStore {
             {
                 return Ok(false);
             }
+            current_batch_id = view_batch_id;
         }
 
-        let expected_created_at: Option<String> = match expected_batch_id {
+        let expected_header: Option<(String, StoreBatchRouteKey)> = match expected_batch_id {
             Some(expected) => transaction
                 .query_row(
-                    "SELECT created_at FROM search_batch_headers WHERE batch_id = ?1",
+                    "SELECT created_at, provider_id, logical_dataset, native_collection_id, dataset
+                     FROM search_batch_headers WHERE batch_id = ?1",
                     [expected],
-                    |row| row.get(0),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            StoreBatchRouteKey {
+                                provider_id: row.get(1)?,
+                                logical_dataset: row.get(2)?,
+                                native_collection_id: row.get(3)?,
+                                dataset: row.get(4)?,
+                            },
+                        ))
+                    },
                 )
                 .optional()?,
             None => None,
         };
+        if let Some(expected) = expected_batch_id {
+            let matches_current_view = current_batch_id.as_deref() == Some(expected);
+            let matches_route = expected_header
+                .as_ref()
+                .is_some_and(|(_, route_key)| route_keys.contains(route_key));
+            if !matches_current_view && !matches_route {
+                return Ok(false);
+            }
+        }
+        let expected_created_at = expected_header.map(|(created_at, _)| created_at);
         if expected_created_at
             .as_deref()
             .is_some_and(|created_at| timestamp_strictly_after(created_at, cutoff_at))

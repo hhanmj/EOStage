@@ -688,3 +688,100 @@ fn retire_source_view_preserves_pending_expected_mismatch_and_newer_batches() {
         )
         .is_err());
 }
+
+#[test]
+fn retire_source_view_rejects_cross_resource_batch_when_target_view_is_empty() {
+    let db = Temp::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+
+    // Save a view-eligible Sentinel-1 batch on resource B.
+    let s1_batch = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "batch-for-sentinel1".to_owned(),
+        provider_id: "asf".to_owned(),
+        created_at: "2026-12-04T08:00:00Z".to_owned(),
+        aoi_name: "fixture".to_owned(),
+        aoi_geojson: None,
+        query: json!({"logical_dataset": "sentinel-1.slc"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        search_stats: None,
+        candidates: vec![SnapshotItem {
+            item_id: "s1-scene-1".to_owned(),
+            provider_id: "asf".to_owned(),
+            display_name: "s1-scene-1".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: Map::new(),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }],
+    };
+    save_with(&mut store, s1_batch, true);
+    store
+        .record_source_view_success(
+            "science.sentinel-1",
+            "batch-for-sentinel1",
+            None,
+            "2026-12-04T08:00:00Z",
+        )
+        .unwrap();
+
+    // Target resource A has an absent/null source_views row.
+    // Retiring resource A with resource B's batch_id (even with empty or A-only route keys)
+    // must decline cleanly and leave resource B's batch eligible and intact.
+    assert!(!store
+        .retire_source_view(
+            "science.landsat",
+            Some("batch-for-sentinel1"),
+            &[],
+            "2026-12-18T09:00:00Z",
+            "2026-12-18T09:00:00Z",
+        )
+        .unwrap());
+
+    // Even when resource A already has an empty/null source_views row (pending cancelled, batch=NULL)
+    // and valid Landsat route keys exist, passing resource B's batch_id must still decline cleanly.
+    save_with(
+        &mut store,
+        batch("batch-landsat-old", "2026-12-01T08:00:00Z", "landsat-c2-l2"),
+        true,
+    );
+    let landsat_keys: Vec<_> = store
+        .list_view_eligible_route_keys()
+        .unwrap()
+        .into_iter()
+        .filter(|key| key.provider_id == "microsoft.planetary-computer")
+        .collect();
+    store
+        .mark_source_view_pending("science.landsat", "req-l8", "2026-12-18T08:50:00Z")
+        .unwrap();
+    store
+        .clear_source_view_pending("science.landsat", "req-l8", "2026-12-18T08:55:00Z")
+        .unwrap();
+    assert!(!store
+        .retire_source_view(
+            "science.landsat",
+            Some("batch-for-sentinel1"),
+            &landsat_keys,
+            "2026-12-18T09:00:00Z",
+            "2026-12-18T09:00:00Z",
+        )
+        .unwrap());
+
+    let views = store.load_source_views().unwrap();
+    let s1_view = views
+        .iter()
+        .find(|v| v.resource_id == "science.sentinel-1")
+        .unwrap();
+    assert_eq!(s1_view.batch_id.as_deref(), Some("batch-for-sentinel1"));
+    let eligible_headers = store.latest_frozen_batch_headers_per_route().unwrap();
+    assert!(eligible_headers
+        .iter()
+        .any(|h| h.batch_id == "batch-for-sentinel1"));
+    assert!(eligible_headers
+        .iter()
+        .any(|h| h.batch_id == "batch-landsat-old"));
+}

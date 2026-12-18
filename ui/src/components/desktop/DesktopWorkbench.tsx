@@ -2671,7 +2671,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     async (
       resourceId: string,
       options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
-    ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    ): Promise<{ ok: boolean; retired: boolean; errorMessage?: string }> => {
       sourceViewReadRevisionRef.current += 1;
       const prevView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
       const clearedEntry = clearedSourceBatchesRef.current.get(resourceId);
@@ -2680,38 +2680,72 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         : null;
       const expectedBatchId = options?.expectedBatchId ?? prevView?.batch_id ?? clearedBatchId ?? null;
       const prevRevision = prevView?.revision ?? 0;
+      const provisionalClearedKey =
+        expectedBatchId && !prevView?.pending_request_id
+          ? `${expectedBatchId}:${prevRevision}`
+          : null;
 
-      if (expectedBatchId) {
-        // Keep client-side navigation protected until backend confirms retirement.
-        clearedSourceBatchesRef.current.set(resourceId, `${expectedBatchId}:${prevRevision}`);
+      if (provisionalClearedKey) {
+        // Keep client-side navigation protected until backend confirms or declines retirement.
+        clearedSourceBatchesRef.current.set(resourceId, provisionalClearedKey);
       }
 
-      const updateViews = (views: SourceView[]): SourceView[] =>
-        views.map((view) =>
-          view.resource_id === resourceId
-            ? {
-                ...view,
-                batch_id: null,
-                item_count: 0,
-                searched_at: null,
-                pending_request_id: null,
-                last_error: null,
-              }
-            : view,
-        );
-      sourceViewsRef.current = updateViews(sourceViewsRef.current);
-      setSourceViews((prev) => updateViews(prev));
-      agentKnownSourceViewsRef.current = updateViews(agentKnownSourceViewsRef.current);
+      if (expectedBatchId && !prevView?.pending_request_id) {
+        const updateViews = (views: SourceView[]): SourceView[] =>
+          views.map((view) =>
+            view.resource_id === resourceId &&
+            !view.pending_request_id &&
+            view.batch_id === expectedBatchId
+              ? {
+                  ...view,
+                  batch_id: null,
+                  item_count: 0,
+                  searched_at: null,
+                  last_error: null,
+                }
+              : view,
+          );
+        sourceViewsRef.current = updateViews(sourceViewsRef.current);
+        setSourceViews((prev) => updateViews(prev));
+        agentKnownSourceViewsRef.current = updateViews(agentKnownSourceViewsRef.current);
+      }
+
       try {
-        await retireSourceView(resourceId, {
+        const retired = await retireSourceView(resourceId, {
           expectedBatchId,
           cutoffAt: options?.cutoffAt ?? null,
         });
+        if (retired === false) {
+          if (
+            provisionalClearedKey &&
+            clearedSourceBatchesRef.current.get(resourceId) === provisionalClearedKey
+          ) {
+            clearedSourceBatchesRef.current.delete(resourceId);
+          }
+          const reconcileRevision = ++sourceViewReadRevisionRef.current;
+          try {
+            const rawViews = await getSourceViews({ fresh: true });
+            if (reconcileRevision === sourceViewReadRevisionRef.current) {
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const visibleViews = filterVisibleSourceViews(rawViews);
+              sourceViewsRef.current = visibleViews;
+              setSourceViews(visibleViews);
+            }
+          } catch (reconcileError) {
+            console.warn("[DesktopWorkbench] Failed to reconcile declined source-view retirement:", {
+              resourceId,
+              expectedBatchId,
+              error: formatBridgeErrorValue(reconcileError) || String(reconcileError),
+            });
+          }
+          return { ok: true, retired: false };
+        }
         if (nonBatchScenesActiveRef.current || activeResourceIdRef.current !== resourceId) {
           clearedSourceBatchesRef.current.delete(resourceId);
         }
         sourceViewReadRevisionRef.current += 1;
-        return { ok: true };
+        return { ok: true, retired: true };
       } catch (error) {
         const detail = formatBridgeErrorValue(error);
         console.warn("[DesktopWorkbench] Failed to persist retired stale source view:", {
@@ -2719,8 +2753,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           expectedBatchId,
           error: detail || String(error),
         });
-        if (expectedBatchId) {
-          clearedSourceBatchesRef.current.set(resourceId, `${expectedBatchId}:${prevRevision}`);
+        if (provisionalClearedKey) {
+          clearedSourceBatchesRef.current.set(resourceId, provisionalClearedKey);
         }
         const noticeText = detail && detail !== "[object Object]"
           ? `${translate("mapWorkbench.desktop.actionFailed")}（${detail}）`
@@ -2728,10 +2762,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (activeResourceIdRef.current === resourceId) {
           setTaskOutcomeNotice({ tone: "danger", text: noticeText });
         }
-        return { ok: false, errorMessage: noticeText };
+        return { ok: false, retired: false, errorMessage: noticeText };
       }
     },
-    [translate],
+    [translate, filterVisibleSourceViews],
   );
 
   // Drop the old source immediately, before any request for the next source.
