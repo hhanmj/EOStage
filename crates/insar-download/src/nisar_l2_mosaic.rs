@@ -673,9 +673,26 @@ fn read_dataset_raw_bytes(ds: &hdf5::Dataset) -> Result<(Vec<usize>, Vec<u8>, Sc
     Ok((shape, buf, kind))
 }
 
+fn encode_integer_fill_checked(value: i128, kind: ScalarKind) -> Option<Vec<u8>> {
+    match kind {
+        ScalarKind::U8 => u8::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        ScalarKind::I8 => i8::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        ScalarKind::U16 => u16::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        ScalarKind::I16 => i16::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        ScalarKind::U32 => u32::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        ScalarKind::I32 => i32::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        ScalarKind::U64 => u64::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        ScalarKind::I64 => i64::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
+        _ => None,
+    }
+}
+
 /// Reads an EXPLICIT scalar/1-element fill value from either the `_FillValue` attribute
-/// or `H5D_FILL_VALUE_USER_DEFINED`. Validates dataspace extent == 1 and matching type
-/// class/size before calling `H5Aread` so multi-element attributes can never overflow.
+/// or `H5D_FILL_VALUE_USER_DEFINED`. Validates dataspace extent == 1 before calling `H5Aread`
+/// so multi-element attributes can never overflow. For integer and float datasets, converts
+/// scalar attributes of any compatible width (e.g. NASA `GUNW` `connectedComponents` `uint16`
+/// carrying an `int64` `_FillValue = 65535`) with strict range checks preventing truncation
+/// or wraparound.
 fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<Vec<u8>> {
     let elem_size = kind.elem_size();
     let cname = CString::new("_FillValue").ok()?;
@@ -699,17 +716,83 @@ fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<
                 };
                 let attr_tid = H5Aget_type(aid);
                 let ds_tid = H5Dget_type(src_ds.id());
-                let type_matches = attr_tid >= 0
-                    && ds_tid >= 0
-                    && H5Tget_class(attr_tid) == H5Tget_class(ds_tid)
-                    && H5Tget_size(attr_tid) == elem_size
-                    && H5Tget_size(ds_tid) == elem_size;
-                let mut fill = vec![0u8; elem_size];
-                let rc = if is_single_elem && type_matches {
-                    H5Aread(aid, ds_tid, fill.as_mut_ptr() as *mut c_void)
-                } else {
-                    -1
-                };
+                let converted_fill: Option<Vec<u8>> =
+                    if is_single_elem && attr_tid >= 0 && ds_tid >= 0 {
+                        let attr_class = H5Tget_class(attr_tid);
+                        let ds_class = H5Tget_class(ds_tid);
+                        let attr_size = H5Tget_size(attr_tid);
+                        if kind.is_integer()
+                            && attr_class == H5T_class_t::H5T_INTEGER
+                            && (1..=8).contains(&attr_size)
+                        {
+                            if H5Tget_sign(attr_tid) == H5T_SGN_NONE {
+                                let mut val = 0u64;
+                                let rc = H5Aread(
+                                    aid,
+                                    *hdf5_sys::h5t::H5T_NATIVE_UINT64,
+                                    (&mut val as *mut u64) as *mut c_void,
+                                );
+                                if rc >= 0 {
+                                    encode_integer_fill_checked(i128::from(val), kind)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let mut val = 0i64;
+                                let rc = H5Aread(
+                                    aid,
+                                    *hdf5_sys::h5t::H5T_NATIVE_INT64,
+                                    (&mut val as *mut i64) as *mut c_void,
+                                );
+                                if rc >= 0 {
+                                    encode_integer_fill_checked(i128::from(val), kind)
+                                } else {
+                                    None
+                                }
+                            }
+                        } else if matches!(kind, ScalarKind::F32 | ScalarKind::F64)
+                            && attr_class == H5T_class_t::H5T_FLOAT
+                            && (1..=8).contains(&attr_size)
+                        {
+                            let mut val = 0.0f64;
+                            let rc = H5Aread(
+                                aid,
+                                *hdf5_sys::h5t::H5T_NATIVE_DOUBLE,
+                                (&mut val as *mut f64) as *mut c_void,
+                            );
+                            if rc >= 0 {
+                                match kind {
+                                    ScalarKind::F64 => Some(val.to_ne_bytes().to_vec()),
+                                    ScalarKind::F32 => {
+                                        let f = val as f32;
+                                        if val.is_finite() && !f.is_finite() {
+                                            None
+                                        } else {
+                                            Some(f.to_ne_bytes().to_vec())
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else if attr_class == ds_class
+                            && attr_size == elem_size
+                            && H5Tget_size(ds_tid) == elem_size
+                        {
+                            let mut fill = vec![0u8; elem_size];
+                            let rc = H5Aread(aid, ds_tid, fill.as_mut_ptr() as *mut c_void);
+                            if rc >= 0 {
+                                Some(fill)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                 if attr_tid >= 0 {
                     H5Tclose(attr_tid);
                 }
@@ -717,8 +800,8 @@ fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<
                     H5Tclose(ds_tid);
                 }
                 H5Aclose(aid);
-                if rc >= 0 {
-                    return Some(fill);
+                if converted_fill.is_some() {
+                    return converted_fill;
                 }
             }
         }
@@ -2773,7 +2856,10 @@ pub fn execute_nisar_l2_mosaic(
 
                         // Strictly gate GUNW unwrapped-phase offset estimation binding quality
                         // layers strictly to each pixel's own placed donor frame!
-                        let phase_shift_rad = if is_2d && is_unwrapped_phase && placement_pos > 0 {
+                        let (phase_shift_rad, sec_cc_for_shift) = if is_2d
+                            && is_unwrapped_phase
+                            && placement_pos > 0
+                        {
                             let sec_coh = read_frame_scalar_layer_with_fill(
                                 &frame_grp,
                                 "coherenceMagnitude",
@@ -2833,9 +2919,9 @@ pub fn execute_nisar_l2_mosaic(
                             })?;
                             let shift = rec.applied_offset_rad;
                             gunw_phase_offsets.push(rec);
-                            shift
+                            (shift, sec_cc)
                         } else {
-                            0.0
+                            (0.0, None)
                         };
 
                         // Record this frame's own coherence/connectedComponents payload untouched.
@@ -2915,7 +3001,39 @@ pub fn execute_nisar_l2_mosaic(
                                             if !raw_val.is_finite() {
                                                 continue;
                                             }
-                                            let adj_val = raw_val + phase_shift_rad;
+                                            // Only shift GUNW unwrappedPhase on valid connected
+                                            // component pixels (`cc > 0` and not fill); leave
+                                            // `cc == 0` unconnected placeholder values untouched!
+                                            let should_apply_shift = if phase_shift_rad != 0.0 {
+                                                if let Some((cc_buf, cc_kind, cc_fill)) =
+                                                    sec_cc_for_shift.as_ref()
+                                                {
+                                                    let cc_es = cc_kind.elem_size();
+                                                    let ccs = sidx * cc_es;
+                                                    let cc_is_fill =
+                                                        cc_fill.as_deref().is_some_and(|fill| {
+                                                            &cc_buf[ccs..ccs + cc_es] == fill
+                                                        });
+                                                    if cc_is_fill {
+                                                        false
+                                                    } else {
+                                                        let cc_val = read_as_f64_scalar(
+                                                            cc_buf, sidx, *cc_kind,
+                                                        )
+                                                        .unwrap_or(0.0);
+                                                        cc_val > 0.0
+                                                    }
+                                                } else {
+                                                    true
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            let adj_val = if should_apply_shift {
+                                                raw_val + phase_shift_rad
+                                            } else {
+                                                raw_val
+                                            };
                                             if has_data[midx] {
                                                 if let Some(ex_val) =
                                                     read_as_f64_scalar(&out_bytes, midx, kind)
@@ -4901,6 +5019,280 @@ mod tests {
             !out_dir.exists(),
             "must reject 1D string vs 2D float BEFORE creating output_dir or staging .part"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gunw_uint16_connected_components_with_int64_fill_value_backfills_anchor() {
+        let _guard = lock_hdf5_test();
+        let dir = temp_dir("gunw_u16_i64_fill");
+        let p73 = dir.join("NISAR_L2_PR_GUNW_036_163_D_073_037_2000_SH.h5");
+        let p74 = dir.join("NISAR_L2_PR_GUNW_036_163_D_074_037_2000_SH.h5");
+        let out_dir = dir.join("out");
+
+        let x = [600000.0, 600080.0, 600160.0, 600240.0];
+        let y = [
+            3300000.0, 3299920.0, 3299840.0, 3299760.0, 3299680.0, 3299600.0,
+        ];
+
+        let write_frame =
+            |path: &Path, granule: &str, frame: u32, unw: &[f32], coh: &[f32], cc: &[u16]| {
+                let f = H5File::create(path).unwrap();
+                let grp = write_basic_nisar_meta(
+                    &f,
+                    "LSAR",
+                    "GUNW",
+                    granule,
+                    frame,
+                    32646,
+                    ("2026-12-10T12:24:28", "2026-12-10T12:24:57"),
+                );
+                let unw_grp = grp.create_group("unwrappedInterferogram").unwrap();
+                write_axes(&unw_grp, &x, &y);
+                let hh = unw_grp.create_group("HH").unwrap();
+                hh.new_dataset::<f32>()
+                    .shape([6, 4])
+                    .create("unwrappedPhase")
+                    .unwrap()
+                    .write_raw(unw)
+                    .unwrap();
+                hh.new_dataset::<f32>()
+                    .shape([6, 4])
+                    .create("coherenceMagnitude")
+                    .unwrap()
+                    .write_raw(coh)
+                    .unwrap();
+                let cc_ds = hh
+                    .new_dataset::<u16>()
+                    .shape([6, 4])
+                    .create("connectedComponents")
+                    .unwrap();
+                cc_ds.write_raw(cc).unwrap();
+                // Store _FillValue=65535 as scalar int64 (matches real NASA NISAR GUNW!).
+                cc_ds
+                    .new_attr::<i64>()
+                    .create("_FillValue")
+                    .unwrap()
+                    .write_scalar(&65535i64)
+                    .unwrap();
+            };
+
+        // Frame 74 has more valid phase pixels (anchor), but row 0 has cc=65535 (fill).
+        let mut unw74 = vec![1.0f32; 24];
+        for v in &mut unw74[0..4] {
+            *v = f32::NAN;
+        }
+        let coh74 = vec![0.9f32; 24];
+        let mut cc74 = vec![2u16; 24];
+        for v in &mut cc74[0..4] {
+            *v = 65535u16;
+        }
+
+        // Frame 73 covers rows 0..4 (overlap rows 1..4 = 12 high-coh cc>0 px), fills row 0 with cc=8.
+        let mut unw73 = vec![f32::NAN; 24];
+        let mut coh73 = vec![f32::NAN; 24];
+        let mut cc73 = vec![65535u16; 24];
+        for i in 0..16 {
+            unw73[i] = 1.0f32;
+            coh73[i] = 0.9f32;
+            cc73[i] = 8u16;
+        }
+
+        write_frame(
+            &p73,
+            "NISAR_L2_PR_GUNW_036_163_D_073_037_2000_SH",
+            73,
+            &unw73,
+            &coh73,
+            &cc73,
+        );
+        write_frame(
+            &p74,
+            "NISAR_L2_PR_GUNW_036_163_D_074_037_2000_SH",
+            74,
+            &unw74,
+            &coh74,
+            &cc74,
+        );
+
+        let res = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p74],
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .unwrap();
+        assert_eq!(res.primary_anchor_frame, 74);
+
+        let out_f = H5File::open(&res.output_path).unwrap();
+        let cc_out = out_f
+            .dataset(
+                "science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/connectedComponents",
+            )
+            .unwrap()
+            .read_raw::<u16>()
+            .unwrap();
+        assert_eq!(
+            &cc_out[0..4],
+            &[8, 8, 8, 8],
+            "int64 _FillValue=65535 on uint16 must be backfilled from secondary"
+        );
+        assert_eq!(
+            &cc_out[4..24],
+            &vec![2u16; 20][..],
+            "anchor valid cc=2 pixels must stay untouched"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gunw_preserves_cc_zero_placeholder_pixels_unshifted() {
+        let _guard = lock_hdf5_test();
+        let dir = temp_dir("gunw_cc_zero_unshifted");
+        let p73 = dir.join("NISAR_L2_PR_GUNW_036_163_D_073_037_2000_SH.h5");
+        let p74 = dir.join("NISAR_L2_PR_GUNW_036_163_D_074_037_2000_SH.h5");
+        let out_dir = dir.join("out");
+
+        let x = [600000.0, 600080.0, 600160.0, 600240.0];
+        let y = [
+            3300000.0, 3299920.0, 3299840.0, 3299760.0, 3299680.0, 3299600.0,
+        ];
+
+        let write_frame =
+            |path: &Path, granule: &str, frame: u32, unw: &[f32], coh: &[f32], cc: &[u16]| {
+                let f = H5File::create(path).unwrap();
+                let grp = write_basic_nisar_meta(
+                    &f,
+                    "LSAR",
+                    "GUNW",
+                    granule,
+                    frame,
+                    32646,
+                    ("2026-12-10T12:24:28", "2026-12-10T12:24:57"),
+                );
+                let unw_grp = grp.create_group("unwrappedInterferogram").unwrap();
+                write_axes(&unw_grp, &x, &y);
+                let hh = unw_grp.create_group("HH").unwrap();
+                hh.new_dataset::<f32>()
+                    .shape([6, 4])
+                    .create("unwrappedPhase")
+                    .unwrap()
+                    .write_raw(unw)
+                    .unwrap();
+                hh.new_dataset::<f32>()
+                    .shape([6, 4])
+                    .create("coherenceMagnitude")
+                    .unwrap()
+                    .write_raw(coh)
+                    .unwrap();
+                let cc_ds = hh
+                    .new_dataset::<u16>()
+                    .shape([6, 4])
+                    .create("connectedComponents")
+                    .unwrap();
+                cc_ds.write_raw(cc).unwrap();
+                cc_ds
+                    .new_attr::<i64>()
+                    .create("_FillValue")
+                    .unwrap()
+                    .write_scalar(&65535i64)
+                    .unwrap();
+            };
+
+        let two_pi = (2.0 * PI) as f32;
+
+        // Frame 74 (anchor): row 0 is NaN (filled by F73), rows 1..6 have phase = 1.5 + 2*pi.
+        let mut unw74 = vec![1.5f32 + two_pi; 24];
+        for v in &mut unw74[0..4] {
+            *v = f32::NAN;
+        }
+        let coh74 = vec![0.9f32; 24];
+        let mut cc74 = vec![2u16; 24];
+        for v in &mut cc74[0..4] {
+            *v = 65535u16;
+        }
+
+        // Frame 73 (secondary): rows 1..4 overlap at phase = 1.5 (needs +2*pi shift).
+        // Row 0 (secondary-only): cols 0..2 are cc==0 placeholder 0.0, cols 2..4 are cc==8 (phase 0.5).
+        let mut unw73 = vec![f32::NAN; 24];
+        let mut coh73 = vec![f32::NAN; 24];
+        let mut cc73 = vec![65535u16; 24];
+        for i in 4..16 {
+            unw73[i] = 1.5f32;
+            coh73[i] = 0.9f32;
+            cc73[i] = 8u16;
+        }
+        // Unconnected cc==0 placeholders in row 0 cols 0..2.
+        unw73[0] = 0.0;
+        coh73[0] = 0.1;
+        cc73[0] = 0;
+        unw73[1] = 0.0;
+        coh73[1] = 0.1;
+        cc73[1] = 0;
+        // Connected cc==8 pixels in row 0 cols 2..4 (one legitimately at 0.0 rad, one at 0.5 rad).
+        unw73[2] = 0.0;
+        coh73[2] = 0.9;
+        cc73[2] = 8;
+        unw73[3] = 0.5;
+        coh73[3] = 0.9;
+        cc73[3] = 8;
+
+        write_frame(
+            &p73,
+            "NISAR_L2_PR_GUNW_036_163_D_073_037_2000_SH",
+            73,
+            &unw73,
+            &coh73,
+            &cc73,
+        );
+        write_frame(
+            &p74,
+            "NISAR_L2_PR_GUNW_036_163_D_074_037_2000_SH",
+            74,
+            &unw74,
+            &coh74,
+            &cc74,
+        );
+
+        let res = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p74],
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .unwrap();
+        assert_eq!(res.primary_anchor_frame, 74);
+        assert_eq!(res.gunw_phase_offsets.len(), 1);
+        assert_eq!(res.gunw_phase_offsets[0].integer_cycles, 1);
+
+        let out_f = H5File::open(&res.output_path).unwrap();
+        let unw_out = out_f
+            .dataset("science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .unwrap()
+            .read_raw::<f32>()
+            .unwrap();
+        assert_eq!(unw_out[0], 0.0, "cc==0 placeholder 0.0 must remain 0.0");
+        assert_eq!(unw_out[1], 0.0, "cc==0 placeholder 0.0 must remain 0.0");
+        assert!(
+            (unw_out[2] - two_pi).abs() < 1e-5,
+            "cc>0 pixel with phase 0.0 must still shift by +2*pi, got {}",
+            unw_out[2]
+        );
+        assert!(
+            (unw_out[3] - (0.5 + two_pi)).abs() < 1e-5,
+            "cc>0 pixel with phase 0.5 must shift by +2*pi, got {}",
+            unw_out[3]
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
