@@ -409,7 +409,7 @@ export function collectDeliveredFilePaths(
 }
 
 export function buildTaskManifestCsvFileName(taskId: string): string {
-  const stem = taskId.replace(/[^A-Za-z0-9_-]/g, "_") || "task";
+  const stem = taskId.replace(/[^A-Za-z0-9_-]/gu, "_") || "task";
   return `${stem}-manifest.csv`;
 }
 

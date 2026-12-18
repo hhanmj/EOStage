@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   buildTaskManifestCsvContent,
+  buildTaskManifestCsvFileName,
   collectDeliveredFilePaths,
   escapeCsvCell,
   formatAcquisitionTimestamp,
@@ -89,4 +90,10 @@ test("collectDeliveredFilePaths deduplicates concrete file paths and skips direc
   assert.deepEqual(paths, ["/mnt/EXT_DRIVE/A.h5", "/mnt/EXT_DRIVE/C.h5"]);
   assert.equal(resolveDeliveredFilePath({ destination: "/mnt/EXT_DRIVE/", status: "completed" }, "/mnt/EXT_DRIVE"), null);
   assert.equal(formatAcquisitionTimestamp("2026-12-13T21:11:05.000000Z"), "2026-12-13 21:11:05 UTC");
+});
+
+test("buildTaskManifestCsvFileName treats astral Unicode code points as single characters matching Rust .chars()", () => {
+  assert.equal(buildTaskManifestCsvFileName("foo😀"), "foo_-manifest.csv");
+  assert.equal(buildTaskManifestCsvFileName("éabc"), "_abc-manifest.csv");
+  assert.equal(buildTaskManifestCsvFileName("task-1"), "task-1-manifest.csv");
 });

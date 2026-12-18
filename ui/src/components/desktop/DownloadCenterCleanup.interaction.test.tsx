@@ -3132,3 +3132,128 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
     clearTestDesktopShellBridge();
   }
 });
+
+test("Item 89 multi-page: 1000-page safety cap fails closed without copying or exporting partial data", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const clipboardWrites: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  const exportCalls: Array<{ task_id: string }> = [];
+  let maxPageRequested = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        maxPageRequested = Math.max(maxPageRequested, request.page_index);
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: request.expected_revision,
+            page_index: request.page_index,
+            page_size: request.page_size,
+            total_count: 1001,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: request.page_index,
+                checked: true,
+                status: "completed" as const,
+                bytes_completed: 1024,
+                total_bytes: 1024,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: `/mnt/EXT_DRIVE/ITEM_${request.page_index}.h5`,
+                failure: null,
+                started_at: "2026-12-18T01:00:00Z",
+                finished_at: "2026-12-18T01:01:00Z",
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: `item-${request.page_index}`,
+                  provider_id: "nisar_hdf5_subset",
+                  display_name: `ITEM_${request.page_index}.h5`,
+                  acquisition_datetime: "2026-12-13T21:11:05Z",
+                  footprint_geojson: null,
+                  metadata: {},
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+      exportDownloadTaskManifestCsv: async (request) => {
+        exportCalls.push({ task_id: request.task_id });
+        return {
+          ok: true,
+          output_path: `/mnt/EXT_DRIVE/${request.suggested_file_name}`,
+          directory: "/mnt/EXT_DRIVE",
+        };
+      },
+    },
+  });
+
+  try {
+    const capTask = makeParentSarTask({
+      task_id: "task-cap-1000",
+      revision: 1,
+      name: "Capped 1001-item Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "completed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 1001,
+      completed_items_count: 1001,
+      failed_items_count: 0,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <TaskDetailView task={capTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-export-csv-btn") !== null);
+    });
+
+    // Exporting hits the 1000-page guard with only 1000 of 1001 items collected -> fails closed cleanly
+    fireEvent.click(view.getByTestId("imagery-export-csv-btn"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
+    });
+    assert.equal(maxPageRequested, 999);
+    assert.equal(exportCalls.length, 0);
+
+    // Copy All File Paths also fails closed without writing partial paths to clipboard
+    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
+    await waitFor(() => {
+      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, false);
+    });
+    assert.equal(clipboardWrites.length, 0);
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+    clearTestDesktopShellBridge();
+  }
+});
