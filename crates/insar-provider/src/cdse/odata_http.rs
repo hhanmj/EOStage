@@ -11,7 +11,7 @@ use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use url::Url;
 
 use super::odata_mapper::{
-    map_odata_page, map_odata_record_value, map_odata_records, sentinel2_collection_descriptor,
+    map_odata_page, map_odata_record_value, sentinel2_collection_descriptor,
 };
 use super::odata_types::ODataPage;
 use super::query::{
@@ -159,6 +159,9 @@ impl ODataHttpEngine {
         let query = &insar_core::clamp_catalogue_search_query(query);
         let mut current = query.clone();
         let started = std::time::Instant::now();
+        if crate::cdse::query::requires_compact_aoi_transport(&current, self.route_use) {
+            return self.search_spatial_all(query, cancelled, started);
+        }
         let mut request = match build_odata_request_for_use(&current, self.route_use) {
             Ok(request) => request,
             Err(error) if spatial_search::can_replan(query, &error) => {
@@ -166,13 +169,26 @@ impl ODataHttpEngine {
             }
             Err(error) => return Err(error),
         };
+        let exact_aoi = current
+            .aoi_geojson
+            .as_ref()
+            .filter(|aoi| {
+                !crate::catalog::spatial::is_single_convex_le5_non_antimeridian_geojson(aoi)
+            })
+            .and_then(crate::catalog::spatial::PreparedCatalogueAoi::from_geojson);
         let facts = request.facts().clone();
         if self.route_use == RouteUse::Production && current.cursor.is_none() {
             if let Some(target) = facts
                 .result_limit
                 .filter(|t| *t > crate::cdse::query::CDSE_SENTINEL2_MAX_PAGE_SIZE)
             {
-                return self.search_all_production_concurrent(&request, &facts, target, cancelled);
+                return self.search_all_production_concurrent(
+                    &request,
+                    &facts,
+                    target,
+                    exact_aoi.as_ref(),
+                    cancelled,
+                );
             }
         }
         let initial_skip = request.current_skip();
@@ -263,28 +279,31 @@ impl ODataHttpEngine {
                             "matched_count_closure",
                         ));
                     }
-                    return map_odata_records(
+                    return super::odata_mapper::map_odata_records_with_aoi(
                         &records,
                         &facts,
                         expected_matched_count,
                         None,
                         pages_loaded as u64,
                         loaded_after_page == expected,
+                        exact_aoi.as_ref(),
                     );
                 }
                 Some(cursor) => {
-                    if facts
-                        .result_limit
-                        .is_some_and(|target| records.len() as u64 >= target)
-                    {
-                        return map_odata_records(
+                    if let Some(target) = facts.result_limit {
+                        if let Ok(resp) = super::odata_mapper::map_odata_records_with_aoi(
                             &records,
                             &facts,
                             expected_matched_count,
                             None,
                             pages_loaded as u64,
                             false,
-                        );
+                            exact_aoi.as_ref(),
+                        ) {
+                            if resp.products.len() as u64 >= target {
+                                return Ok(resp);
+                            }
+                        }
                     }
                     if !seen_cursors.insert(cursor.clone()) {
                         return Err(odata_error(
@@ -319,6 +338,7 @@ impl ODataHttpEngine {
         request: &ODataRequest,
         facts: &super::query::Sentinel2SearchFacts,
         target: u64,
+        exact_aoi: Option<&crate::catalog::spatial::PreparedCatalogueAoi>,
         cancelled: &dyn Fn() -> bool,
     ) -> ProviderResult<CatalogSearchResponse> {
         let page_size = crate::cdse::query::CDSE_SENTINEL2_MAX_PAGE_SIZE;
@@ -433,25 +453,29 @@ impl ODataHttpEngine {
                                 "matched_count_closure",
                             ));
                         }
-                        return map_odata_records(
+                        return super::odata_mapper::map_odata_records_with_aoi(
                             &records,
                             facts,
                             expected_matched_count,
                             None,
                             pages_loaded as u64,
                             loaded_after_page == expected,
+                            exact_aoi,
                         );
                     }
                     Some(next_skip) => {
-                        if records.len() as u64 >= target {
-                            return map_odata_records(
-                                &records,
-                                facts,
-                                expected_matched_count,
-                                None,
-                                pages_loaded as u64,
-                                false,
-                            );
+                        if let Ok(resp) = super::odata_mapper::map_odata_records_with_aoi(
+                            &records,
+                            facts,
+                            expected_matched_count,
+                            None,
+                            pages_loaded as u64,
+                            false,
+                            exact_aoi,
+                        ) {
+                            if resp.products.len() as u64 >= target {
+                                return Ok(resp);
+                            }
                         }
                         if next_skip != loaded_after_page || loaded_after_page >= expected {
                             return Err(odata_error(
@@ -489,6 +513,17 @@ impl ODataHttpEngine {
         let query = &insar_core::clamp_catalogue_search_query(query);
         let mut current = query.clone();
         let started = Instant::now();
+        if crate::cdse::query::requires_compact_aoi_transport(&current, self.route_use) {
+            return Err(ContractError::new(
+                "STAC_RESPONSE_INVALID",
+                "Sentinel-2 OData 分块空间检索需要完整结果归并排序",
+                Map::from_iter([(
+                    "reason".to_owned(),
+                    Value::String("streaming_cap_order".to_owned()),
+                )]),
+            )
+            .expect("streaming_cap_order context is safe"));
+        }
         let mut request = match build_odata_request_for_use(&current, self.route_use) {
             Ok(request) => request,
             Err(error) if spatial_search::can_replan(query, &error) => {
@@ -504,13 +539,27 @@ impl ODataHttpEngine {
             }
             Err(error) => return Err(error),
         };
+        let exact_aoi = current
+            .aoi_geojson
+            .as_ref()
+            .filter(|aoi| {
+                !crate::catalog::spatial::is_single_convex_le5_non_antimeridian_geojson(aoi)
+            })
+            .and_then(crate::catalog::spatial::PreparedCatalogueAoi::from_geojson);
         let facts = request.facts().clone();
         let page_size = crate::cdse::query::CDSE_SENTINEL2_MAX_PAGE_SIZE;
 
         if self.route_use == RouteUse::Production && current.cursor.is_none() {
             if let Some(target) = facts.result_limit.filter(|t| *t > page_size) {
                 return self.search_streaming_production_concurrent(
-                    &request, &facts, target, cancelled, started, sink, progress,
+                    &request,
+                    &facts,
+                    target,
+                    exact_aoi.as_ref(),
+                    cancelled,
+                    started,
+                    sink,
+                    progress,
                 );
             }
         }
@@ -523,6 +572,7 @@ impl ODataHttpEngine {
         let mut pages_loaded = 0_usize;
         let mut seen_cursors = current.cursor.clone().into_iter().collect::<HashSet<_>>();
         let mut admitted_by_id = HashMap::<String, ProviderProduct>::new();
+        let mut exact_matched_ids = HashSet::<String>::new();
         let mut item_errors = Vec::new();
         let mut returned_count = 0_u64;
 
@@ -614,13 +664,22 @@ impl ODataHttpEngine {
                             }
                         } else {
                             mapped_record_count += 1;
+                            let intersects = exact_aoi.as_ref().is_none_or(|aoi| {
+                                product
+                                    .footprint_geojson
+                                    .as_ref()
+                                    .is_some_and(|footprint| aoi.intersects_footprint(footprint))
+                            });
                             admitted_by_id.insert(product.product_id.clone(), product.clone());
-                            if facts
-                                .result_limit
-                                .is_none_or(|limit| returned_count < limit)
-                            {
-                                returned_count += 1;
-                                page_admitted.push(product);
+                            if intersects {
+                                exact_matched_ids.insert(product.product_id.clone());
+                                if facts
+                                    .result_limit
+                                    .is_none_or(|limit| returned_count < limit)
+                                {
+                                    returned_count += 1;
+                                    page_admitted.push(product);
+                                }
                             }
                         }
                     }
@@ -663,7 +722,7 @@ impl ODataHttpEngine {
                 transport_part_count: 1,
                 raw_fetched_count: fetched_record_count,
                 mapped_count: mapped_record_count,
-                exact_matched_count: admitted_by_id.len() as u64,
+                exact_matched_count: exact_matched_ids.len() as u64,
                 unique_admitted_count: returned_count,
                 requested_limit: facts.result_limit,
                 remote_total: expected_matched_count,
@@ -672,9 +731,10 @@ impl ODataHttpEngine {
 
             if let Some(exhausted) = remote_exhausted {
                 let unique_count = admitted_by_id.len() as u64;
+                let exact_matched_count = exact_matched_ids.len() as u64;
                 let working_set_satisfied = facts
                     .result_limit
-                    .map(|target| unique_count >= target || exhausted)
+                    .map(|target| exact_matched_count >= target || exhausted)
                     .unwrap_or(exhausted);
                 if !working_set_satisfied {
                     return Err(odata_error(
@@ -693,7 +753,7 @@ impl ODataHttpEngine {
                     profile_filtered_record_count: 0,
                     exact_duplicate_record_count,
                     unique_provider_product_count: unique_count,
-                    exact_matched_count: unique_count,
+                    exact_matched_count,
                     returned_count,
                     remote_exhausted: exhausted,
                     working_set_satisfied,
@@ -736,6 +796,7 @@ impl ODataHttpEngine {
         request: &ODataRequest,
         facts: &super::query::Sentinel2SearchFacts,
         target: u64,
+        exact_aoi: Option<&crate::catalog::spatial::PreparedCatalogueAoi>,
         cancelled: &dyn Fn() -> bool,
         started: Instant,
         sink: &mut S,
@@ -753,6 +814,7 @@ impl ODataHttpEngine {
         let mut pages_loaded = 0_usize;
         let mut base_skip = 0_u64;
         let mut admitted_by_id = HashMap::<String, ProviderProduct>::new();
+        let mut exact_matched_ids = HashSet::<String>::new();
         let mut returned_count = 0_u64;
         let mut item_errors = Vec::new();
 
@@ -871,10 +933,18 @@ impl ODataHttpEngine {
                                 }
                             } else {
                                 mapped_record_count += 1;
+                                let intersects = exact_aoi.is_none_or(|aoi| {
+                                    product.footprint_geojson.as_ref().is_some_and(|footprint| {
+                                        aoi.intersects_footprint(footprint)
+                                    })
+                                });
                                 admitted_by_id.insert(product.product_id.clone(), product.clone());
-                                if returned_count < target {
-                                    returned_count += 1;
-                                    page_admitted.push(product);
+                                if intersects {
+                                    exact_matched_ids.insert(product.product_id.clone());
+                                    if returned_count < target {
+                                        returned_count += 1;
+                                        page_admitted.push(product);
+                                    }
                                 }
                             }
                         }
@@ -921,7 +991,7 @@ impl ODataHttpEngine {
                     transport_part_count: 1,
                     raw_fetched_count: fetched_record_count,
                     mapped_count: mapped_record_count,
-                    exact_matched_count: admitted_by_id.len() as u64,
+                    exact_matched_count: exact_matched_ids.len() as u64,
                     unique_admitted_count: returned_count,
                     requested_limit: facts.result_limit,
                     remote_total: expected_matched_count,
@@ -930,7 +1000,8 @@ impl ODataHttpEngine {
 
                 if let Some(exhausted) = done_exhausted {
                     let unique_count = admitted_by_id.len() as u64;
-                    let working_set_satisfied = unique_count >= target || exhausted;
+                    let exact_matched_count = exact_matched_ids.len() as u64;
+                    let working_set_satisfied = exact_matched_count >= target || exhausted;
                     if !working_set_satisfied {
                         return Err(odata_error(
                             "CDSE_ODATA_WORKING_SET_INCOMPLETE",
@@ -948,7 +1019,7 @@ impl ODataHttpEngine {
                         profile_filtered_record_count: 0,
                         exact_duplicate_record_count,
                         unique_provider_product_count: unique_count,
-                        exact_matched_count: unique_count,
+                        exact_matched_count,
                         returned_count,
                         remote_exhausted: exhausted,
                         working_set_satisfied,

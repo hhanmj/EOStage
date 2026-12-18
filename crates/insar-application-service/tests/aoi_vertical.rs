@@ -388,13 +388,12 @@ fn working_administrative_aoi_reaches_asf_intersection_plan_and_frozen_batch() {
     assert_eq!(provider_request.query.aoi_geojson, Some(geometry.clone()));
     assert_eq!(provider_request.query.max_results, Some(20));
     let plan = plan_sar_query(&provider_request.query).expect("ASF query plans");
-    assert_eq!(plan.aoi_mode, AoiPlanMode::Exact);
+    assert_eq!(plan.aoi_mode, AoiPlanMode::Bbox);
     let intersects_with = plan
         .params
         .get("intersectsWith")
-        .expect("actual AOI becomes intersectsWith");
-    assert!(intersects_with.starts_with("POLYGON"));
-    assert!(intersects_with.contains("110.8 31.2"));
+        .expect("actual AOI projects to conservative bbox intersectsWith");
+    assert!(intersects_with.starts_with("POLYGON(("));
     assert!(!intersects_with.contains("107.8 28.5"));
     assert_eq!(plan.params.get("beamMode").map(String::as_str), Some("IW"));
     assert_eq!(

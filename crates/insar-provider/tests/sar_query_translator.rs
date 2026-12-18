@@ -3,7 +3,7 @@ use insar_provider::asf::query::{plan_asf_query, plan_sar_query, AoiPlanMode};
 use serde_json::json;
 
 #[test]
-fn large_authoritative_aoi_remains_exact_instead_of_becoming_a_simplified_shape() {
+fn large_authoritative_aoi_projects_to_conservative_bbox_on_wire() {
     let mut ring = (0..1_024)
         .map(|index| {
             let angle = std::f64::consts::TAU * index as f64 / 1_024.0;
@@ -19,8 +19,9 @@ fn large_authoritative_aoi_remains_exact_instead_of_becoming_a_simplified_shape(
     })))
     .expect("large authoritative AOI projects");
 
-    assert_eq!(plan.aoi_mode, AoiPlanMode::Exact);
-    assert!(plan.params["intersectsWith"].len() > 12_000);
+    assert_eq!(plan.aoi_mode, AoiPlanMode::Bbox);
+    assert!(plan.params["intersectsWith"].starts_with("POLYGON(("));
+    assert!(plan.params["intersectsWith"].len() < 256);
 }
 
 #[test]
@@ -105,7 +106,7 @@ fn valid_raw_aoi_remains_the_remote_projection_authority() {
     .expect("valid raw AOI projects");
 
     assert_eq!(plan.aoi_mode, AoiPlanMode::Exact);
-    assert!(plan.params["intersectsWith"].starts_with("POLYGON ((0 0"));
+    assert!(plan.params["intersectsWith"].starts_with("POLYGON ((0 0,"));
     assert!(!plan.params["intersectsWith"].contains("-5"));
 }
 

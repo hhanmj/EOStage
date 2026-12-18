@@ -52,7 +52,46 @@ pub fn stac_sorts_newest_first(provider_id: &str) -> bool {
 /// remote STAC `/search` requests compact `intersects` to a 5-position bounding
 /// envelope while retaining `PreparedCatalogueAoi` locally for exact
 /// positive-area overlap admission (`SAR-REG-010`).
+#[allow(dead_code)]
 pub const COMPLEX_REQUEST_AOI_MAX_POSITIONS: usize = 16;
+
+pub(crate) fn is_exact_axis_aligned_bbox_ring(ring: &[Value]) -> bool {
+    if ring.len() != 5 {
+        return false;
+    }
+    let Some(points) = ring
+        .iter()
+        .map(|pos| {
+            let values = pos.as_array()?;
+            Some((values.first()?.as_f64()?, values.get(1)?.as_f64()?))
+        })
+        .collect::<Option<Vec<(f64, f64)>>>()
+    else {
+        return false;
+    };
+    if points[0] != points[4] {
+        return false;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in &points[..4] {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    min_x < max_x
+        && (max_x - min_x) <= 180.0
+        && min_y < max_y
+        && points[..4]
+            .iter()
+            .all(|&(x, y)| (x == min_x || x == max_x) && (y == min_y || y == max_y))
+}
 
 fn aoi_requires_compact_envelope(aoi: &Map<String, Value>) -> bool {
     if serde_json::to_vec(aoi)
@@ -66,34 +105,21 @@ fn aoi_requires_compact_envelope(aoi: &Map<String, Value>) -> bool {
         aoi.get("coordinates").and_then(Value::as_array),
     ) {
         (Some("Polygon"), Some(rings)) => {
-            rings.len() > 1
+            rings.len() != 1
                 || rings
                     .first()
                     .and_then(Value::as_array)
-                    .is_some_and(|ring| ring.len() > COMPLEX_REQUEST_AOI_MAX_POSITIONS)
+                    .is_none_or(|ring| !is_exact_axis_aligned_bbox_ring(ring))
         }
-        (Some("MultiPolygon"), Some(polygons)) => {
-            if polygons.len() > 1 {
-                return true;
-            }
-            polygons.iter().any(|poly| {
-                poly.as_array().is_some_and(|rings| {
-                    rings.len() > 1
-                        || rings
-                            .first()
-                            .and_then(Value::as_array)
-                            .is_some_and(|ring| ring.len() > COMPLEX_REQUEST_AOI_MAX_POSITIONS)
-                })
-            })
-        }
+        (Some("MultiPolygon"), _) | (Some("Feature"), _) | (Some("FeatureCollection"), _) => true,
         _ => false,
     }
 }
 
-/// Replace complex or oversized administrative AOI geometries (> 16 vertices,
-/// interior holes, multi-polygons, or > 24 KiB) with a compact bounding box
-/// for the remote STAC request while returning the exact `PreparedCatalogueAoi`
-/// for local positive-area intersection filtering (`SAR-REG-010`).
+/// Replace any non-rectangular, multi-ring, MultiPolygon, or high-vertex AOI
+/// with its conservative bounding box for the remote STAC request while
+/// returning the exact `PreparedCatalogueAoi` for local positive-area
+/// intersection filtering (`SAR-REG-010`).
 pub fn compact_complex_request_aoi(
     query: &CatalogSearchQuery,
 ) -> ProviderResult<(

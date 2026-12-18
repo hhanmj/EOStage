@@ -37,9 +37,6 @@ const MAX_CURSOR_BYTES: usize = 256;
 const MAX_DATASET_FILTERS: usize = 128;
 const MAX_METADATA_ITEMS: usize = 512;
 const MAX_TEXT_BYTES: usize = 256;
-const MAX_POLYGONS: usize = 32;
-const MAX_RINGS: usize = 128;
-const MAX_POSITIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsgsM2mSceneSearchState {
@@ -202,8 +199,12 @@ impl UsgsM2mSceneSearchClient {
         let query = &insar_core::clamp_catalogue_search_query(query);
         let facts = decode_search_facts(query, use_case)?;
         let satellite_filter = self.satellite_filter(&facts, cancelled)?;
+        let exact_aoi = query
+            .aoi_geojson
+            .as_ref()
+            .and_then(crate::catalog::spatial::PreparedCatalogueAoi::from_geojson);
         self.fetch_page(query, &facts, satellite_filter.as_ref(), cancelled)?
-            .into_response(&facts, use_case)
+            .into_response(&facts, use_case, exact_aoi.as_ref())
     }
 
     fn search_all_for_use(
@@ -226,6 +227,10 @@ impl UsgsM2mSceneSearchClient {
             return Err(scene_error(UsgsM2mErrorCode::ConfigInvalid));
         }
         let initial_facts = decode_search_facts_for_admission(query, use_case, admission)?;
+        let exact_aoi = query
+            .aoi_geojson
+            .as_ref()
+            .and_then(crate::catalog::spatial::PreparedCatalogueAoi::from_geojson);
         let satellite_filter = self.satellite_filter(&initial_facts, cancelled)?;
         let mut current_query = query.clone();
         let mut pages = 0_usize;
@@ -279,7 +284,7 @@ impl UsgsM2mSceneSearchClient {
             }
 
             let exact_matched_count = unique.values().try_fold(0_u64, |count, product| {
-                scene_matches_query(product, &initial_facts)
+                scene_matches_query(product, &initial_facts, exact_aoi.as_ref())
                     .map(|matches| count + u64::from(matches))
             })?;
             match page.next_cursor {
@@ -310,13 +315,13 @@ impl UsgsM2mSceneSearchClient {
         let unique_provider_product_count = unique.len() as u64;
         let mut products = unique
             .into_values()
-            .filter_map(
-                |product| match scene_matches_query(&product, &initial_facts) {
+            .filter_map(|product| {
+                match scene_matches_query(&product, &initial_facts, exact_aoi.as_ref()) {
                     Ok(true) => Some(Ok(product)),
                     Ok(false) => None,
                     Err(error) => Some(Err(error)),
-                },
-            )
+                }
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let exact_matched_count = products.len() as u64;
         let working_set_satisfied = initial_facts
@@ -759,20 +764,18 @@ fn closed_string_set(
     Ok(result)
 }
 
-#[derive(Default)]
-struct GeometryLimits {
-    polygons: usize,
-    rings: usize,
-    positions: usize,
-}
-
 fn validate_direct_aoi(aoi: &Map<String, Value>) -> Result<(), UsgsM2mError> {
     if aoi.len() != 2 || !aoi.contains_key("type") || !aoi.contains_key("coordinates") {
         return Err(scene_error(UsgsM2mErrorCode::ConfigInvalid));
     }
-    let mut limits = GeometryLimits::default();
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     match aoi.get("type").and_then(Value::as_str) {
-        Some("Polygon") => validate_polygon(aoi.get("coordinates"), &mut limits)?,
+        Some("Polygon") => validate_polygon(aoi.get("coordinates"), &mut bounds)?,
         Some("MultiPolygon") => {
             let polygons = aoi
                 .get("coordinates")
@@ -780,37 +783,111 @@ fn validate_direct_aoi(aoi: &Map<String, Value>) -> Result<(), UsgsM2mError> {
                 .filter(|values| !values.is_empty())
                 .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
             for polygon in polygons {
-                validate_polygon(Some(polygon), &mut limits)?;
+                validate_polygon(Some(polygon), &mut bounds)?;
             }
         }
         _ => return Err(scene_error(UsgsM2mErrorCode::ConfigInvalid)),
+    }
+    if !(bounds[0] < bounds[2] && bounds[1] < bounds[3]) {
+        return Err(scene_error(UsgsM2mErrorCode::ConfigInvalid));
     }
     Ok(())
 }
 
 fn validate_polygon(
     coordinates: Option<&Value>,
-    limits: &mut GeometryLimits,
+    bounds: &mut [f64; 4],
 ) -> Result<(), UsgsM2mError> {
-    limits.polygons += 1;
     let rings = coordinates
         .and_then(Value::as_array)
         .filter(|values| !values.is_empty())
         .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
-    limits.rings += rings.len();
-    if limits.polygons > MAX_POLYGONS || limits.rings > MAX_RINGS {
-        return Err(scene_error(UsgsM2mErrorCode::ConfigInvalid));
-    }
     for ring in rings {
         let positions = ring
             .as_array()
+            .filter(|values| values.len() >= 4 && values.first() == values.last())
             .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
-        limits.positions += positions.len();
-        if limits.positions > MAX_POSITIONS {
-            return Err(scene_error(UsgsM2mErrorCode::ConfigInvalid));
+        for position in positions {
+            let values = position
+                .as_array()
+                .filter(|values| values.len() == 2)
+                .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
+            let lon = values[0]
+                .as_f64()
+                .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v))
+                .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
+            let lat = values[1]
+                .as_f64()
+                .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v))
+                .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
+            bounds[0] = bounds[0].min(lon);
+            bounds[1] = bounds[1].min(lat);
+            bounds[2] = bounds[2].max(lon);
+            bounds[3] = bounds[3].max(lat);
         }
     }
     Ok(())
+}
+
+fn bbox_polygon_ring_json(west: f64, south: f64, east: f64, north: f64) -> Value {
+    json!([[
+        [west, south],
+        [east, south],
+        [east, north],
+        [west, north],
+        [west, south]
+    ]])
+}
+
+fn conservative_spatial_filter_geojson(
+    aoi_geojson: &Map<String, Value>,
+) -> Result<Value, UsgsM2mError> {
+    if let Some(canonical) = crate::catalog::spatial::authoritative_catalogue_geometry(aoi_geojson)
+    {
+        if let Some(envelope) = insar_core::wrapped_aoi_envelope(&canonical) {
+            if envelope.request_windows.len() == 1 {
+                let win = &envelope.request_windows[0];
+                return Ok(json!({
+                    "type": "Polygon",
+                    "coordinates": bbox_polygon_ring_json(win.west, win.south, win.east, win.north),
+                }));
+            }
+            if !envelope.request_windows.is_empty() {
+                let polys: Vec<Value> = envelope
+                    .request_windows
+                    .into_iter()
+                    .map(|win| bbox_polygon_ring_json(win.west, win.south, win.east, win.north))
+                    .collect();
+                return Ok(json!({
+                    "type": "MultiPolygon",
+                    "coordinates": polys,
+                }));
+            }
+        }
+    }
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    match aoi_geojson.get("type").and_then(Value::as_str) {
+        Some("Polygon") => validate_polygon(aoi_geojson.get("coordinates"), &mut bounds)?,
+        Some("MultiPolygon") => {
+            let polygons = aoi_geojson
+                .get("coordinates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
+            for polygon in polygons {
+                validate_polygon(Some(polygon), &mut bounds)?;
+            }
+        }
+        _ => return Err(scene_error(UsgsM2mErrorCode::ConfigInvalid)),
+    }
+    Ok(json!({
+        "type": "Polygon",
+        "coordinates": bbox_polygon_ring_json(bounds[0], bounds[1], bounds[2], bounds[3]),
+    }))
 }
 
 fn query_fingerprint(
@@ -978,12 +1055,13 @@ fn build_scene_search_payload(
         .aoi_geojson
         .as_ref()
         .ok_or_else(|| scene_error(UsgsM2mErrorCode::ConfigInvalid))?;
+    let spatial_geojson = conservative_spatial_filter_geojson(aoi_geojson)?;
     let mut scene_filter = Map::from_iter([
         (
             "spatialFilter".to_owned(),
             json!({
                 "filterType": "geojson",
-                "geoJson": Value::Object(aoi_geojson.clone()),
+                "geoJson": spatial_geojson,
             }),
         ),
         (
@@ -1047,16 +1125,19 @@ impl ParsedScenePage {
         self,
         facts: &LandsatC2L2SearchFacts,
         use_case: RouteUse,
+        exact_aoi: Option<&crate::catalog::spatial::PreparedCatalogueAoi>,
     ) -> Result<CatalogSearchResponse, UsgsM2mError> {
         let unique_provider_product_count = self.products.len() as u64;
         let mut products = self
             .products
             .into_values()
-            .filter_map(|product| match scene_matches_query(&product, facts) {
-                Ok(true) => Some(Ok(product)),
-                Ok(false) => None,
-                Err(error) => Some(Err(error)),
-            })
+            .filter_map(
+                |product| match scene_matches_query(&product, facts, exact_aoi) {
+                    Ok(true) => Some(Ok(product)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
         let exact_matched_count = products.len() as u64;
         let remote_exhausted = self.next_cursor.is_none();
@@ -1530,7 +1611,17 @@ fn take_footprint(
 fn scene_matches_query(
     product: &ProviderProduct,
     facts: &LandsatC2L2SearchFacts,
+    exact_aoi: Option<&crate::catalog::spatial::PreparedCatalogueAoi>,
 ) -> Result<bool, UsgsM2mError> {
+    if let Some(aoi) = exact_aoi {
+        let footprint = product
+            .footprint_geojson
+            .as_ref()
+            .ok_or_else(|| scene_error(UsgsM2mErrorCode::ResponseInvalid))?;
+        if !aoi.intersects_footprint(footprint) {
+            return Ok(false);
+        }
+    }
     let acquisition = product
         .acquisition_datetime
         .as_deref()
@@ -2072,6 +2163,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.products.len(), 1);
+    }
+
+    #[test]
+    fn complex_20000_vertex_concave_aoi_projects_to_bbox_and_filters_locally() {
+        let segments = 20_000usize;
+        let mut ring = Vec::with_capacity(segments + 6);
+        for i in 0..=segments {
+            let x = 110.0 + (i as f64) / (segments as f64);
+            let y = 30.0 + if i % 2 == 0 { 0.0 } else { 0.002 };
+            ring.push(json!([x, y]));
+        }
+        ring.push(json!([111.0, 30.4]));
+        ring.push(json!([110.4, 30.4]));
+        ring.push(json!([110.4, 31.0]));
+        ring.push(json!([110.0, 31.0]));
+        ring.push(json!([110.0, 30.0]));
+
+        let mut dense_query = query();
+        dense_query.aoi_geojson = json!({
+            "type": "Polygon",
+            "coordinates": [ring]
+        })
+        .as_object()
+        .cloned();
+        dense_query.result_limit = Some(5);
+
+        let facts = decode_search_facts(&dense_query, RouteUse::OfflineFixture)
+            .expect("20k-vertex concave AOI validates without vertex-count rejection");
+        let payload = build_scene_search_payload(&dense_query, &facts, None)
+            .expect("builds compact spatialFilter");
+        let remote_gj = &payload["sceneFilter"]["spatialFilter"]["geoJson"];
+        assert_eq!(remote_gj["type"], "Polygon");
+        assert_eq!(remote_gj["coordinates"][0].as_array().unwrap().len(), 5);
+
+        let mut bbox_corner_scene = scene(
+            "LC91230452026001LGN00",
+            "LC09_L2SP_123045_20260101_20260103_02_T1",
+            "2026/01/01",
+            "l2sp",
+        );
+        bbox_corner_scene["spatialCoverage"] = json!({
+            "type": "Polygon",
+            "coordinates": [[[110.55, 30.55], [110.95, 30.55], [110.95, 30.95], [110.55, 30.95], [110.55, 30.55]]]
+        });
+        let mut inside_scene = scene(
+            "LC91230452026002LGN00",
+            "LC09_L2SP_123045_20260102_20260104_02_T1",
+            "2026/01/02",
+            "l2sp",
+        );
+        inside_scene["spatialCoverage"] = json!({
+            "type": "Polygon",
+            "coordinates": [[[110.05, 30.5], [110.35, 30.5], [110.35, 30.9], [110.05, 30.9], [110.05, 30.5]]]
+        });
+
+        let (router, _) =
+            fixture_router(vec![page(vec![bbox_corner_scene, inside_scene], 2, 1, 2)]);
+        let response = router
+            .search_catalog_offline(&dense_query, &|| false)
+            .expect("20k-vertex search completes with exact local post-filter");
+        assert_eq!(response.products.len(), 1);
+        assert_eq!(response.products[0].product_id, "LC91230452026002LGN00");
+        assert_eq!(
+            response.products[0].display_name,
+            "LC09_L2SP_123045_20260102_20260104_02_T1"
+        );
     }
 
     #[test]

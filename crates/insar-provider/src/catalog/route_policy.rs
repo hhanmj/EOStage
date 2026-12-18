@@ -601,6 +601,10 @@ impl DatasetRoutePolicyRegistry {
         Ok(route)
     }
 
+    pub const fn all_routes(&self) -> &'static [DatasetRoutePolicy] {
+        ROUTES
+    }
+
     pub fn validate_filter_keys(
         &self,
         logical_dataset: &str,

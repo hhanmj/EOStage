@@ -105,6 +105,30 @@ fn score(
     CoverageScore { ratio, overlap }
 }
 
+pub(super) fn filter_sar_products_by_exact_aoi(
+    products: &mut Vec<SarProduct>,
+    query: &SarSearchQuery,
+) {
+    let Some(aoi_geojson) = query.aoi_geojson.as_ref() else {
+        return;
+    };
+    let Some(aoi) = authoritative_geometry_from_map(aoi_geojson) else {
+        return;
+    };
+    if crate::catalog::spatial::is_exact_axis_aligned_rect_geometry(&aoi) {
+        return;
+    }
+    let Some(prepared) = crate::catalog::spatial::PreparedCatalogueAoi::new(&aoi) else {
+        return;
+    };
+    products.retain(|product| {
+        product
+            .footprint_geojson
+            .as_ref()
+            .is_none_or(|footprint| prepared.intersects_footprint(footprint))
+    });
+}
+
 pub(super) fn prioritize_sar_products(
     products: &mut Vec<SarProduct>,
     query: &SarSearchQuery,

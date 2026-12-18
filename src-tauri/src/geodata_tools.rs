@@ -1102,6 +1102,75 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
     });
 }
 
+fn filter_open_dem_tiles_by_aoi(payload: &mut Value, aoi_geojson: Option<&Value>) {
+    let Some(aoi_obj) = aoi_geojson.and_then(Value::as_object) else {
+        return;
+    };
+    let Some(prepared) = insar_provider::catalog::PreparedCatalogueAoi::from_geojson(aoi_obj)
+    else {
+        return;
+    };
+    let Some(tiles) = payload.get_mut("tiles").and_then(Value::as_array_mut) else {
+        return;
+    };
+    tiles.retain(|tile| {
+        let Some(arr) = tile.get("tile_bbox").and_then(Value::as_array) else {
+            return true;
+        };
+        if arr.len() < 4 {
+            return true;
+        }
+        if let (Some(w), Some(s), Some(e), Some(n)) = (
+            arr[0].as_f64(),
+            arr[1].as_f64(),
+            arr[2].as_f64(),
+            arr[3].as_f64(),
+        ) {
+            if w < e && s < n {
+                let rect = json!({
+                    "type": "Polygon",
+                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+                });
+                if let Some(rect_obj) = rect.as_object() {
+                    return prepared.intersects_footprint(rect_obj);
+                }
+            }
+        }
+        true
+    });
+    let new_count = tiles.len();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("tile_count".to_owned(), json!(new_count));
+    }
+}
+
+fn validate_and_derive_bbox_from_aoi_geojson(aoi: &Value) -> Result<[f64; 4], String> {
+    if !aoi.is_object() {
+        return Err("INVALID_AOI_GEOJSON: 研究区 GeoJSON 必须为对象".to_owned());
+    }
+    let bbox = insar_provider::bhoonidhi::derive_bbox_from_geojson(aoi).map_err(|err| {
+        format!(
+            "INVALID_AOI_GEOJSON: 研究区 GeoJSON 多边形无效 ({})",
+            err.user_message
+        )
+    })?;
+    Ok([bbox.west, bbox.south, bbox.east, bbox.north])
+}
+
+pub(crate) fn normalize_open_geodata_req_bbox(
+    req: &OpenGeodataQueryRequest,
+    derive_missing_bbox: bool,
+) -> Result<OpenGeodataQueryRequest, String> {
+    let mut normalized = req.clone();
+    if let Some(ref aoi_val) = req.aoi_geojson {
+        let derived = validate_and_derive_bbox_from_aoi_geojson(aoi_val)?;
+        if derive_missing_bbox && normalized.bbox.is_none() {
+            normalized.bbox = Some(derived);
+        }
+    }
+    Ok(normalized)
+}
+
 #[cfg(test)]
 fn parse_scutil_proxy_output(raw: &str) -> Option<String> {
     let mut http_enable = false;
@@ -17377,6 +17446,8 @@ fn parse_copernicus_pod_odata_entries(entries: &[Value]) -> Vec<Value> {
 pub(crate) fn preflight_validate_open_geodata_request(
     req: &OpenGeodataQueryRequest,
 ) -> Result<(), String> {
+    let normalized_req = normalize_open_geodata_req_bbox(req, true)?;
+    let req = &normalized_req;
     let dataset = req.dataset.trim().to_ascii_lowercase();
     if dataset.is_empty() {
         return Err("OPEN_GEODATA_INVALID_ARGS: 缺少 dataset 参数".to_owned());
@@ -17920,6 +17991,8 @@ pub fn execute_open_geodata_query_with_progress(
             req.gee_params.as_ref(),
         );
     }
+    let normalized_req = normalize_open_geodata_req_bbox(req, !is_cloud_suite_dispatch)?;
+    let req = &normalized_req;
     let default_out_dir = app_data_dir.join("open_geodata");
 
     match dataset.as_str() {
@@ -17927,7 +18000,9 @@ pub fn execute_open_geodata_query_with_progress(
             validate_supported_tool_name(req, &["search"], &dataset)?;
             let bbox = validate_required_bbox(req.bbox, &dataset)?;
             let product = req.dem_product.as_deref().unwrap_or("cop30");
-            resolve_open_dem_tiles(product, bbox)
+            let mut payload = resolve_open_dem_tiles(product, bbox)?;
+            filter_open_dem_tiles_by_aoi(&mut payload, req.aoi_geojson.as_ref());
+            Ok(payload)
         }
         "mca_xzqh" => {
             validate_supported_tool_name(req, &["search", "download"], "mca_xzqh")?;
@@ -24889,6 +24964,12 @@ pub fn execute_open_geodata_query_with_progress(
                         }
                     }));
                 }
+                filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
+                verified_scenes.retain(|vs| {
+                    items
+                        .iter()
+                        .any(|it| it["id"].as_str() == Some(vs.item_id.as_str()))
+                });
 
                 let mut downloaded_file: Option<String> = None;
                 let mut downloaded_bytes: u64 = 0;
@@ -27838,6 +27919,7 @@ pub fn execute_open_geodata_query_with_progress(
                     "geometry": geometry,
                 }));
             }
+            filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
             let mut already_exists = false;
             let mut target_item_id_out: Option<String> = None;
@@ -28479,6 +28561,7 @@ fn execute_open_earth_env_dataset_query(
         }
         _ => unreachable!(),
     }
+    filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
     let mut downloaded_file: Option<String> = None;
     let mut downloaded_bytes: u64 = 0;
@@ -30807,6 +30890,7 @@ fn execute_aws_sentinel1_grd_query(
         }
         items.push(item_json);
     }
+    filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
     let mut downloaded_file: Option<String> = None;
     let mut downloaded_bytes: u64 = 0;
@@ -37457,6 +37541,75 @@ files = [\n\
                 "edge_straddling_concave"
             ]
         );
+    }
+
+    #[test]
+    fn open_geodata_20000_vertex_concave_polygon_derives_bbox_and_filters_dem_and_items() {
+        let mut ring = Vec::with_capacity(20_005);
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([110.0 + 5.0 * t, 18.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([115.0, 18.0 + 2.0 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([115.0 - 3.0 * t, 20.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([112.0, 20.0 + 2.0 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([112.0 - 2.0 * t, 22.0]));
+        }
+        ring.push(json!([110.0, 22.0]));
+        ring.push(json!([110.0, 18.0]));
+        assert!(ring.len() > 20_000);
+
+        let aoi = json!({ "type": "Polygon", "coordinates": [ring] });
+        let req = OpenGeodataQueryRequest {
+            dataset: "copernicus_dem_glo30".into(),
+            bbox: None,
+            aoi_geojson: Some(aoi.clone()),
+            ..Default::default()
+        };
+        let normalized = normalize_open_geodata_req_bbox(&req, true)
+            .expect("20k-vertex concave AOI should derive conservative bbox without rejection");
+        assert_eq!(normalized.bbox, Some([110.0, 18.0, 115.0, 22.0]));
+
+        let mut dem_payload = json!({
+            "tile_count": 2,
+            "tiles": [
+                {"tile_id": "N18E110", "tile_bbox": [110.0, 18.0, 111.0, 19.0]},
+                {"tile_id": "NOTCH_MISS", "tile_bbox": [113.0, 20.5, 114.5, 21.5]}
+            ]
+        });
+        filter_open_dem_tiles_by_aoi(&mut dem_payload, Some(&aoi));
+        assert_eq!(dem_payload["tile_count"], 1);
+        assert_eq!(dem_payload["tiles"][0]["tile_id"], "N18E110");
+
+        let mut items = vec![
+            json!({"id": "arm_scene", "bbox": [110.2, 18.2, 111.2, 19.2]}),
+            json!({"id": "notch_miss_scene", "bbox": [113.0, 20.5, 114.5, 21.5]}),
+        ];
+        filter_open_geodata_items_by_aoi(&mut items, Some(&aoi));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "arm_scene");
+
+        // Malformed / out-of-range AOI must remain fail-closed.
+        let bad_req = OpenGeodataQueryRequest {
+            dataset: "copernicus_dem_glo30".into(),
+            aoi_geojson: Some(json!({
+                "type": "Polygon",
+                "coordinates": [[[250.0, 18.0], [251.0, 18.0], [251.0, 19.0], [250.0, 18.0]]]
+            })),
+            ..Default::default()
+        };
+        assert!(normalize_open_geodata_req_bbox(&bad_req, true).is_err());
     }
 
     #[test]

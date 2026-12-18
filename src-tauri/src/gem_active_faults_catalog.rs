@@ -1035,6 +1035,12 @@ pub(crate) fn execute_gem_active_faults_query_with_url(
         raw_feature: Value,
     }
 
+    let exact_aoi = req
+        .aoi_geojson
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(insar_provider::catalog::PreparedCatalogueAoi::from_geojson);
+
     let mut used_ids: HashSet<String> = HashSet::with_capacity(features.len());
     let mut matches: Vec<MatchedFault> = Vec::new();
     let default_empty_map = serde_json::Map::new();
@@ -1057,6 +1063,11 @@ pub(crate) fn execute_gem_active_faults_query_with_url(
 
         if !lines_intersect_bbox(&lines, spec.bbox) {
             continue;
+        }
+        if let Some(ref prepared_aoi) = exact_aoi {
+            if !prepared_aoi.intersects_linestrings(&lines) {
+                continue;
+            }
         }
         let slip_type_raw = props.get("slip_type").and_then(Value::as_str);
         if !spec.slip_type.matches(slip_type_raw) {
@@ -1936,5 +1947,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gem_active_faults_20000_vertex_concave_polygon_filters_notch_fault_via_prepared_aoi() {
+        let segments = 20_000usize;
+        let mut ring = Vec::with_capacity(segments + 6);
+        for i in 0..=segments {
+            let x = 94.0 + (i as f64) / (segments as f64);
+            let y = 29.0 + if i % 2 == 0 { 0.0 } else { 0.002 };
+            ring.push(json!([x, y]));
+        }
+        ring.push(json!([95.0, 29.4]));
+        ring.push(json!([94.4, 29.4]));
+        ring.push(json!([94.4, 30.0]));
+        ring.push(json!([94.0, 30.0]));
+        ring.push(json!([94.0, 29.0]));
+
+        let aoi_obj = json!({
+            "type": "Polygon",
+            "coordinates": [ring]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let prepared = insar_provider::catalog::PreparedCatalogueAoi::from_geojson(&aoi_obj)
+            .expect("20k-vertex AOI must prepare cleanly");
+        assert!(!prepared.intersects_linestrings(&[vec![[94.6, 29.6], [94.9, 29.8]]]));
+        assert!(prepared.intersects_linestrings(&[vec![[94.1, 29.5], [94.3, 29.8]]]));
     }
 }

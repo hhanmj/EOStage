@@ -1202,6 +1202,7 @@ pub(crate) fn execute_bhoonidhi_catalog_query_with_hooks(
                     map_bhoonidhi_feature_item(feat, &parsed, parsed.resolved_out_dir.as_deref())
                 })
                 .collect();
+            super::filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
             let chosen = if parsed.is_download && !items.is_empty() {
                 if let Some(ref tid) = parsed.target_item_id {
                     let found = items
@@ -2563,5 +2564,119 @@ mod tests {
             dl_bytes
         );
         let _ = fs::remove_file(&dl_path);
+    }
+
+    #[test]
+    fn bhoonidhi_catalog_20000_vertex_concave_polygon_filters_notch_locally() {
+        let tmp = TempDir::new().unwrap();
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let state = MockSessionState::new("tok-20k");
+        let (base_url, recorded) = spawn_loopback_server(|req, _| {
+            if req.target == "/data/search" {
+                return LoopbackReply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: serde_json::to_vec(&json!({
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "id": "HIT_ARM",
+                                "collection": "ResourceSat-2A_LISS4-MX70_L2",
+                                "geometry": {"type": "Polygon", "coordinates": [[[76.05, 28.05], [76.25, 28.05], [76.25, 28.25], [76.05, 28.25], [76.05, 28.05]]]},
+                                "properties": {"datetime": "2024-05-01T05:30:00Z", "Online": "Y"}
+                            },
+                            {
+                                "id": "CORNER_MISS_IN_NOTCH",
+                                "collection": "ResourceSat-2A_LISS4-MX70_L2",
+                                "geometry": {"type": "Polygon", "coordinates": [[[76.60, 28.60], [76.95, 28.60], [76.95, 28.95], [76.60, 28.95], [76.60, 28.60]]]},
+                                "properties": {"datetime": "2024-05-02T05:30:00Z", "Online": "Y"}
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                };
+            }
+            LoopbackReply {
+                status: 404,
+                headers: vec![],
+                body: vec![],
+            }
+        });
+        let factory = {
+            let st = state.clone();
+            move || -> Result<Box<dyn BhoonidhiSessionOps>, String> {
+                Ok(Box::new(MockSessionHandle {
+                    state: st.clone(),
+                    logged_out: false,
+                }))
+            }
+        };
+        fs::write(
+            app_dir.join("network-settings.json"),
+            serde_json::to_vec(&json!({ "mpc_test_base_url": base_url })).unwrap(),
+        )
+        .unwrap();
+
+        // Build a 20,000+ vertex L-shaped polygon over [76, 28]..[77, 29] with NE notch [76.5, 28.5]..[77, 29].
+        let mut ring = Vec::with_capacity(20_005);
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([76.0 + t, 28.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([77.0, 28.0 + 0.5 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([77.0 - 0.5 * t, 28.5]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([76.5, 28.5 + 0.5 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([76.5 - 0.5 * t, 29.0]));
+        }
+        ring.push(json!([76.0, 29.0]));
+        ring.push(json!([76.0, 28.0]));
+        assert!(ring.len() > 20_000);
+
+        let aoi_geojson = json!({ "type": "Polygon", "coordinates": [ring] });
+        let normalized_req = crate::geodata_tools::normalize_open_geodata_req_bbox(
+            &OpenGeodataQueryRequest {
+                dataset: "bhoonidhi_resourcesat_liss4".into(),
+                tool_name: Some("search".into()),
+                bbox: None,
+                aoi_geojson: Some(aoi_geojson),
+                start_date: Some("2024-05-01".into()),
+                end_date: Some("2024-05-30".into()),
+                keyword: Some("2024-05-01..2024-05-30|ALL|search".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("20k-vertex polygon should derive conservative bbox without rejecting");
+        assert_eq!(normalized_req.bbox, Some([76.0, 28.0, 77.0, 29.0]));
+
+        let search_url = format!("{base_url}/data/search");
+        let dl_url = format!("{base_url}/download");
+        let res = execute_bhoonidhi_catalog_query_with_hooks(
+            &app_dir,
+            &normalized_req,
+            &factory,
+            &search_url,
+            &dl_url,
+            true,
+            Some(Duration::from_millis(1)),
+        )
+        .expect("search should succeed and filter locally against real AOI");
+        assert_eq!(res["count"], 1);
+        let items = res["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "HIT_ARM");
+        assert_eq!(recorded.lock().unwrap().len(), 1);
     }
 }
