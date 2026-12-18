@@ -79,15 +79,15 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
       {
         category: "improvements",
         items: [
-          "统一任务中心 NISAR 分类与 L/S 波段微标展示，精简任务卡片并在取消或删除裁剪任务时自动回收临时工作区、保护已有输出，完善伴随 DEM 与下载目录确认提示。",
+          "统一任务中心 NISAR 分类、L/S 波段微标及全品类科学参数摘要展示，支持任务详情一键复制真实交付文件路径与直接导出 CSV 清单，取消或删除裁剪任务时自动回收临时工作区并保护已有输出，完善伴随 DEM 与下载目录确认提示。",
           "优化 3D 地球独立缩放手感，完善模型选择器交互与对话模型独立记忆，升级昼夜双主题视觉层次。",
         ],
         itemsEn: [
-          "Unified NISAR grouping and L/S-band badges in the Download Center, decluttered task cards, automatically reclaimed temporary subset workspaces on cancel or delete while protecting existing outputs, and refined companion DEM and directory confirmation prompts.",
+          "Unified Download Center NISAR grouping, L/S-band badges, and cross-category scientific parameter card summaries, added concrete file path copy and direct CSV manifest export in task details, automatically reclaimed temporary subset workspaces on cancel or delete while protecting existing outputs, and refined companion DEM and directory confirmation prompts.",
           "Tuned independent 3D globe zoom feel, improved model picker layout and per-chat model memory, and upgraded light and dark visual contrast.",
         ],
         itemsJa: [
-          "ダウンロードセンターの NISAR 分類と L/S バンドバッジを統一し、タスクカードを簡潔化、キャンセル・削除時に既存の出力ファイルを保護しつつ一時作業ディレクトリを自動回収し、伴随 DEM と保存先確認の案内を改善しました。",
+          "ダウンロードセンターの NISAR 分類・L/S バンドバッジと全カテゴリ共通の科学パラメータ要約を統一し、タスク詳細での実ファイルパス一括コピーと CSV マニフェスト直接書き出しに対応、キャンセル・削除時の既存出力保護と一時作業領域回収、および伴随 DEM と保存先確認案内を改善しました。",
           "3D 地球の独立ズーム操作感、モデル選択の操作性と会話ごとのモデル記憶、ライト・ダーク両テーマの視認性を向上しました。",
         ],
       },
