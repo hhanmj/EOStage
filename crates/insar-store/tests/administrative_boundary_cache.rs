@@ -133,3 +133,55 @@ fn cached_geometry_is_revalidated_when_loaded() {
         .load_administrative_boundary("nominatim", "relation:7")
         .is_err());
 }
+
+#[test]
+fn cache_capacity_constants_and_large_canonical_polygon_roundtrip_without_union() {
+    use insar_store::{
+        ADMIN_BOUNDARY_CACHE_DEFAULT_TTL_SECONDS, ADMIN_BOUNDARY_CACHE_MAX_BYTES,
+        ADMIN_BOUNDARY_CACHE_MAX_ENTRIES,
+    };
+
+    assert_eq!(ADMIN_BOUNDARY_CACHE_MAX_ENTRIES, 1_024);
+    assert_eq!(ADMIN_BOUNDARY_CACHE_MAX_BYTES, 128 * 1024 * 1024);
+    assert_eq!(ADMIN_BOUNDARY_CACHE_DEFAULT_TTL_SECONDS, 90 * 24 * 60 * 60);
+
+    // Construct a canonical ring with > 4,096 vertices so cache load exercises
+    // the structural fast path (validated_already_canonical_polygonal_geojson).
+    let steps = 4_500usize;
+    let mut ring = Vec::with_capacity(steps + 1);
+    for i in 0..steps {
+        let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
+        ring.push(json!([
+            114.3 + 0.25 * angle.cos(),
+            30.5 + 0.25 * angle.sin()
+        ]));
+    }
+    ring.push(ring[0].clone());
+    let large_geometry = json!({
+        "type": "Polygon",
+        "coordinates": [ring]
+    })
+    .as_object()
+    .expect("large polygon object")
+    .clone();
+    let parsed = insar_core::validated_already_canonical_polygonal_geojson(&large_geometry)
+        .expect("large canonical polygon validates");
+
+    let mut large_entry = entry("datav", "420100");
+    large_entry.geometry = large_geometry;
+    large_entry.bbox = parsed.bbox;
+
+    let database = TempDatabase::new("large-canonical");
+    {
+        let mut store = TaskStore::open(database.path()).expect("open store");
+        store
+            .upsert_administrative_boundary(&large_entry)
+            .expect("persist large canonical boundary");
+    }
+    let reopened = TaskStore::open_existing(database.path()).expect("reopen store");
+    let loaded = reopened
+        .load_administrative_boundary("datav", "420100")
+        .expect("load large canonical boundary")
+        .expect("large boundary present");
+    assert_eq!(loaded.provider_object_id, "420100");
+}

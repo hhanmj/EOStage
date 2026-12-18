@@ -86,6 +86,39 @@ pub fn validated_authoritative_polygonal_geojson(
     canonical_authoritative_polygonal_geojson(value, false)
 }
 
+/// Fast fail-closed validation for already-canonicalized authoritative
+/// Polygon/MultiPolygon geometries (e.g., post-transform provider output or
+/// SQLite boundary cache hits). Rejects malformed GeoJSON, non-finite or
+/// out-of-range coordinates, unclosed/zero-edge rings, zero-area polygons, and
+/// oversized payloads without re-running an expensive Boolean union on large
+/// (> 4,096 vertex) geometries. Small geometries within the simple-feature
+/// bounds still run exact `valid_multipolygon` verification.
+pub fn validated_already_canonical_polygonal_geojson(
+    value: &Map<String, Value>,
+) -> Option<ValidatedAuthoritativePolygonalGeometry> {
+    let serialized = serde_json::to_vec(&Value::Object(value.clone())).ok()?;
+    if serialized.len() > MAX_AUTHORITATIVE_POLYGONAL_JSON_BYTES {
+        return None;
+    }
+    let geometry = parse_polygonal(value)?;
+    if !structurally_valid_authoritative_geometry(&geometry) {
+        return None;
+    }
+    if geometry_within_bounds(&geometry) && !valid_multipolygon(&geometry) {
+        return None;
+    }
+    let area = geometry.unsigned_area();
+    if !area.is_finite() || area <= 0.0 {
+        return None;
+    }
+    let bbox = geometry_bbox(&geometry)?;
+    Some(ValidatedAuthoritativePolygonalGeometry {
+        geometry,
+        geojson: value.clone(),
+        bbox,
+    })
+}
+
 /// Canonicalizes a reviewed Provider/import Polygon/MultiPolygon before it
 /// becomes AOI authority. This is the native equivalent of Golden's unary-union
 /// repair and is intentionally separate from remote ASF request projection.
