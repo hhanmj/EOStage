@@ -2231,13 +2231,9 @@ pub fn execute_nisar_l2_mosaic(
             .push((plan, rel_ds, rel_sub));
     }
 
-    // All validation passed! Create staging `.part` HDF5 directly with H5F_ACC_EXCL
-    // using a unique CSPRNG/SHA-256 nonce filename (zero create-close-reopen TOCTOU!).
-    ensure_real_dir(&req.output_dir).map_err(NisarL2MosaicError::UnsafePath)?;
-    let target_path = req.output_dir.join(&output_filename);
-    check_target_not_symlink(&target_path).map_err(NisarL2MosaicError::UnsafePath)?;
-
-    let mut datasets_mosaicked = Vec::new();
+    // Pre-validate EVERY dataset path in the all-frame union across ALL constituent frames
+    // (existence, rank, scalar/non-scalar compatibility, raster dtype & shape) BEFORE creating
+    // the output directory or staging `.part` HDF5 file!
     let mut expected_raster_paths: BTreeSet<String> = BTreeSet::new();
     for (freq, plans) in &plans_by_freq {
         let freq_path = format!("/science/{primary_band}/{primary_level}/grids/{freq}");
@@ -2249,18 +2245,94 @@ pub fn execute_nisar_l2_mosaic(
             };
             for rel_ds in rel_datasets {
                 let abs_ds = format!("{abs_container}/{rel_ds}");
-                if let Some(first_shape) = plan
-                    .placements
-                    .iter()
-                    .find_map(|p| files[p.frame_idx].dataset(&abs_ds).ok().map(|d| d.shape()))
-                {
-                    if first_shape.len() >= 2 {
+                let mut ref_spec: Option<(usize, Option<ScalarKind>, Option<usize>)> = None;
+                for p in &plan.placements {
+                    let ds = files[p.frame_idx].dataset(&abs_ds).map_err(|err| {
+                        NisarL2MosaicError::InconsistentRasterSchema {
+                            dataset: abs_ds.clone(),
+                            reason: format!(
+                                "frame {} missing dataset '{abs_ds}': {err}",
+                                frame_numbers[p.frame_idx]
+                            ),
+                        }
+                    })?;
+                    let shape = ds.shape();
+                    let kind = classify_dataset_scalar_kind(&ds);
+                    let rank = shape.len();
+                    if rank >= 2 && kind.is_none() {
+                        return Err(NisarL2MosaicError::UnsupportedDatasetType {
+                            dataset: abs_ds.clone(),
+                            reason: format!("shape={shape:?} unsupported"),
+                        });
+                    }
+                    if rank == 2 && (shape[0] != p.ny || shape[1] != p.nx) {
+                        return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                            dataset: abs_ds.clone(),
+                            reason: format!(
+                                "frame {} shape mismatch: expected [{}, {}], got {shape:?}",
+                                frame_numbers[p.frame_idx], p.ny, p.nx
+                            ),
+                        });
+                    }
+                    if rank == 3 && (shape[1] != p.ny || shape[2] != p.nx) {
+                        return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                            dataset: abs_ds.clone(),
+                            reason: format!(
+                                "frame {} 3D shape mismatch: expected [_, {}, {}], got {shape:?}",
+                                frame_numbers[p.frame_idx], p.ny, p.nx
+                            ),
+                        });
+                    }
+                    let nbands_opt = if rank == 3 { Some(shape[0]) } else { None };
+                    match ref_spec {
+                        None => ref_spec = Some((rank, kind, nbands_opt)),
+                        Some((ref_rank, ref_kind, ref_nbands)) => {
+                            if rank != ref_rank {
+                                return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                                    dataset: abs_ds.clone(),
+                                    reason: format!(
+                                        "frame {} rank mismatch: expected rank {ref_rank}, got {shape:?}",
+                                        frame_numbers[p.frame_idx]
+                                    ),
+                                });
+                            }
+                            if kind != ref_kind {
+                                return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                                    dataset: abs_ds.clone(),
+                                    reason: format!(
+                                        "frame {} dtype mismatch: expected {ref_kind:?}, got {kind:?}",
+                                        frame_numbers[p.frame_idx]
+                                    ),
+                                });
+                            }
+                            if nbands_opt != ref_nbands {
+                                return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                                    dataset: abs_ds.clone(),
+                                    reason: format!(
+                                        "frame {} band count mismatch: expected {ref_nbands:?}, got {nbands_opt:?}",
+                                        frame_numbers[p.frame_idx]
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some((ref_rank, _, _)) = ref_spec {
+                    if ref_rank >= 2 {
                         expected_raster_paths.insert(abs_ds);
                     }
                 }
             }
         }
     }
+
+    // All validation passed! Create staging `.part` HDF5 directly with H5F_ACC_EXCL
+    // using a unique CSPRNG/SHA-256 nonce filename (zero create-close-reopen TOCTOU!).
+    ensure_real_dir(&req.output_dir).map_err(NisarL2MosaicError::UnsafePath)?;
+    let target_path = req.output_dir.join(&output_filename);
+    check_target_not_symlink(&target_path).map_err(NisarL2MosaicError::UnsafePath)?;
+
+    let mut datasets_mosaicked = Vec::new();
     let mut expected_dataset_checks: Vec<(String, Vec<usize>, ScalarKind, usize)> = Vec::new();
     let mut expected_axis_checks: Vec<(String, usize, f64, f64)> = Vec::new();
     let mut overlap_stats = Vec::new();
@@ -4754,6 +4826,81 @@ mod tests {
             err,
             NisarL2MosaicError::InsufficientGunwTiePoints { found: 0, .. }
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_1d_string_vs_2d_float_at_same_path_before_staging() {
+        let _lock = lock_hdf5_test();
+        let dir = temp_dir("str1d_vs_f2d");
+        let p73 = dir.join("sf73.h5");
+        let p74 = dir.join("sf74.h5");
+        let out_dir = dir.join("out_must_not_exist");
+        let x: Vec<f64> = (0..4).map(|i| 500_000.0 + i as f64 * 10.0).collect();
+        let y73: Vec<f64> = (0..4).map(|i| 3_250_000.0 - i as f64 * 10.0).collect();
+        let y74: Vec<f64> = (2..6).map(|i| 3_250_000.0 - i as f64 * 10.0).collect();
+
+        {
+            let f = H5File::create(&p73).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GCOV",
+                "NISAR_L2_PR_GCOV_037_163_D_073_2005_DHDH_A_20261206T225743",
+                73,
+                32646,
+                ("2026-12-06T22:57:43", "2026-12-06T22:58:18"),
+            );
+            write_axes(&grp, &x, &y73);
+            // Frame 73 stores `conflict_layer` as a 1D string dataset!
+            let s = FixedAscii::<16>::from_ascii(b"hello").unwrap();
+            grp.new_dataset::<FixedAscii<16>>()
+                .shape([1])
+                .create("conflict_layer")
+                .unwrap()
+                .write_raw(&[s])
+                .unwrap();
+        }
+        {
+            let f = H5File::create(&p74).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GCOV",
+                "NISAR_L2_PR_GCOV_037_163_D_074_2005_DHDH_A_20261206T225818",
+                74,
+                32646,
+                ("2026-12-06T22:58:18", "2026-12-06T22:58:53"),
+            );
+            write_axes(&grp, &x, &y74);
+            // Frame 74 stores `conflict_layer` as a 2D float32 raster!
+            grp.new_dataset::<f32>()
+                .shape([4, 4])
+                .create("conflict_layer")
+                .unwrap()
+                .write_raw(&vec![1.0f32; 16])
+                .unwrap();
+        }
+
+        let err = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p74],
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            NisarL2MosaicError::InconsistentRasterSchema { .. }
+        ));
+        assert!(
+            !out_dir.exists(),
+            "must reject 1D string vs 2D float BEFORE creating output_dir or staging .part"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
