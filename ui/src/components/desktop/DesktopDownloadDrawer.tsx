@@ -122,12 +122,12 @@ import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
 import { DownloadFilterBar, taskDataTypeKey } from "./DownloadFilterBar.tsx";
 import {
-  nisarSubsetPlanSummary,
   nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
   taskDataTypeLabel,
   taskMatchesStatusFilter,
+  taskScienceParamSummary,
   type DownloadStatusFilter,
 } from "./downloadFilterLogic.ts";
 import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts";
@@ -2257,13 +2257,15 @@ export function TaskDetailView({
     display_name: entry.item.display_name,
     destination: entry.destination,
     metadata: entry.item.metadata,
+    payload: entry.item.payload,
   }));
   const detailNisarMeta = nisarTaskHierarchyMeta(task, allPageHierarchyItems, {
     loadedCount: allPageHierarchyItems.length,
     totalCount: taskPage?.total_count ?? task.items_count ?? null,
   });
   const firstPageMetadata = pageItems[0]?.item.metadata ?? null;
-  const detailSubsetPlanSummary = nisarSubsetPlanSummary(task, {
+  const detailSubsetPlanSummary = taskScienceParamSummary(task, {
+    items: allPageHierarchyItems,
     envelope:
       firstPageMetadata && typeof firstPageMetadata === "object"
         ? (firstPageMetadata as Record<string, unknown>).nisar_subset_prepared_intent_v2_envelope

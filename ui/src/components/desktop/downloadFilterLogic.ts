@@ -1,4 +1,5 @@
 import { t } from "../../i18n/index.ts";
+import { classifyTaskDomain } from "./taskTaxonomy.ts";
 
 export type NisarRadarBand = "L-Band" | "S-Band";
 export type NisarProductLevel =
@@ -27,6 +28,7 @@ export interface NisarHierarchyItemInput {
   display_name?: string | null;
   destination?: string | null;
   metadata?: Record<string, unknown> | null;
+  payload?: Record<string, unknown> | null;
 }
 
 export interface NisarTaskClassificationInput {
@@ -38,7 +40,10 @@ export interface NisarTaskClassificationInput {
   name?: string | null;
   task_type?: string | null;
   auxiliary_kind?: string | null;
+  batch_id?: string | null;
   items_count?: number | null;
+  items_unit?: string | null;
+  frozen_search_params?: object | null;
   scene_ids?: readonly string[] | null;
   scene_items?: readonly NisarHierarchyItemInput[] | null;
   items?: readonly NisarHierarchyItemInput[] | null;
@@ -112,6 +117,9 @@ function isNisarSubsetTaskIndicators(
   items: readonly NisarHierarchyItemInput[],
 ): boolean {
   const taskType = (task.task_type || "").trim().toLowerCase();
+  if (taskType === "nisar_complete") {
+    return false;
+  }
   const dsLower = (task.dataset || "").trim().toLowerCase();
   const spLower = (task.source_provider_id || "").trim().toLowerCase();
   const provLower = (task.provider || "").trim().toLowerCase();
@@ -1029,6 +1037,1201 @@ function uniqueStrings(values: Array<string | null | undefined>): string[] {
   return out;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function compactJoinValues(
+  values: Array<string | null | undefined>,
+  maxInline = 3,
+  separator = "/",
+): string | null {
+  const unique = uniqueStrings(values);
+  if (unique.length === 0) return null;
+  if (unique.length <= maxInline) return unique.join(separator);
+  return t("downloads.row.scienceParamMore", {
+    items: unique.slice(0, 2).join(separator),
+    count: unique.length - 2,
+  });
+}
+
+function extractScienceSummaryContext(loadedContext?: unknown): {
+  loadedItems: readonly NisarHierarchyItemInput[];
+  loadedMeta: Record<string, unknown> | null;
+  loadedEnvelope: unknown;
+} {
+  if (Array.isArray(loadedContext)) {
+    return {
+      loadedItems: loadedContext.filter((entry): entry is NisarHierarchyItemInput => isRecord(entry)),
+      loadedMeta: null,
+      loadedEnvelope: null,
+    };
+  }
+  if (!isRecord(loadedContext)) {
+    return { loadedItems: [], loadedMeta: null, loadedEnvelope: null };
+  }
+  const hasStructuredFields =
+    "items" in loadedContext || "metadata" in loadedContext || "envelope" in loadedContext;
+  if (!hasStructuredFields) {
+    return { loadedItems: [], loadedMeta: null, loadedEnvelope: loadedContext };
+  }
+  const loadedItems = Array.isArray(loadedContext.items)
+    ? loadedContext.items.filter((entry): entry is NisarHierarchyItemInput => isRecord(entry))
+    : [];
+  const loadedMeta = isRecord(loadedContext.metadata) ? loadedContext.metadata : null;
+  const loadedEnvelope = isRecord(loadedContext.envelope)
+    ? loadedContext.envelope
+    : loadedMeta?.nisar_subset_prepared_intent_v2_envelope ?? null;
+  return { loadedItems, loadedMeta, loadedEnvelope };
+}
+
+function collectTaskScienceItems(
+  task: NisarTaskClassificationInput,
+  loadedContext?: unknown,
+): {
+  items: NisarHierarchyItemInput[];
+  loadedMeta: Record<string, unknown> | null;
+  loadedEnvelope: unknown;
+} {
+  const { loadedItems, loadedMeta, loadedEnvelope } = extractScienceSummaryContext(loadedContext);
+  const items: NisarHierarchyItemInput[] = [
+    ...loadedItems,
+    ...(task.items ?? []),
+    ...(task.scene_items ?? []),
+  ];
+  if (loadedMeta || loadedEnvelope) {
+    items.push({
+      metadata: {
+        ...(loadedMeta ?? {}),
+        ...(loadedEnvelope
+          ? { nisar_subset_prepared_intent_v2_envelope: loadedEnvelope }
+          : {}),
+      },
+    });
+  }
+  return { items, loadedMeta, loadedEnvelope };
+}
+
+function itemTextCandidates(item: NisarHierarchyItemInput): string[] {
+  const meta = isRecord(item.metadata) ? item.metadata : null;
+  const props = isRecord(meta?.properties) ? meta.properties : null;
+  return uniqueStrings([
+    typeof meta?.provider_product_id === "string" ? meta.provider_product_id.trim() : null,
+    typeof meta?.primary_file_name === "string" ? meta.primary_file_name.trim() : null,
+    typeof meta?.landsat_product_id === "string" ? meta.landsat_product_id.trim() : null,
+    typeof meta?.scene_id === "string" ? meta.scene_id.trim() : null,
+    typeof props?.ID === "string" ? props.ID.trim() : null,
+    typeof props?.landsat_product_id === "string" ? props.landsat_product_id.trim() : null,
+    typeof item.display_name === "string" ? item.display_name.trim() : null,
+    typeof item.scene_id === "string" ? item.scene_id.trim() : null,
+    typeof item.item_id === "string" ? item.item_id.trim() : null,
+    typeof item.destination === "string" ? item.destination.trim() : null,
+  ]);
+}
+
+function stringValue(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function positiveIntString(value: unknown): string | null {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+    return String(value);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return parsed > 0 ? String(parsed) : null;
+  }
+  return null;
+}
+
+function normalizeOrbitDir(raw: unknown): "ascending" | "descending" | null {
+  if (typeof raw !== "string") return null;
+  const upper = raw.trim().toUpperCase();
+  if (upper === "A" || upper === "ASC" || upper === "ASCENDING") return "ascending";
+  if (upper === "D" || upper === "DESC" || upper === "DESCENDING") return "descending";
+  return null;
+}
+
+function formatOrbitLabel(dir: "ascending" | "descending"): string {
+  return dir === "ascending"
+    ? t("downloads.row.scienceOrbitAsc")
+    : t("downloads.row.scienceOrbitDesc");
+}
+
+function extractSubsetParamsFromRecord(
+  meta: Record<string, unknown> | null,
+  rawEnvelope: unknown,
+): { frequencies: string[]; polarizations: string[]; layers: string[] } {
+  let frequencies: string[] = [];
+  let polarizations: string[] = [];
+  let layers: string[] = [];
+
+  if (isRecord(rawEnvelope)) {
+    let intentRecord: Record<string, unknown> | null = null;
+    if (
+      typeof rawEnvelope.canonical_intent_json === "string" &&
+      rawEnvelope.canonical_intent_json.length <= 2_000_000
+    ) {
+      try {
+        const parsed = JSON.parse(rawEnvelope.canonical_intent_json);
+        if (isRecord(parsed)) {
+          intentRecord = parsed;
+        }
+      } catch {
+        intentRecord = null;
+      }
+    }
+    const freqSource = intentRecord ?? rawEnvelope;
+    frequencies = uniqueStrings(
+      Array.isArray(freqSource.selected_frequencies)
+        ? freqSource.selected_frequencies.map(normalizeFrequencyToken)
+        : freqSource.selected_frequency != null
+          ? [normalizeFrequencyToken(freqSource.selected_frequency)]
+          : [],
+    );
+    polarizations = uniqueStrings(
+      Array.isArray(freqSource.selected_polarizations)
+        ? freqSource.selected_polarizations.map((v) => String(v ?? "").trim())
+        : [],
+    );
+  }
+
+  if (frequencies.length === 0 && Array.isArray(meta?.subset_frequencies)) {
+    frequencies = uniqueStrings(meta.subset_frequencies.map(normalizeFrequencyToken));
+  }
+  if (polarizations.length === 0 && Array.isArray(meta?.subset_polarizations)) {
+    polarizations = uniqueStrings(meta.subset_polarizations.map((v) => String(v ?? "").trim()));
+  }
+  if (polarizations.length === 0 && Array.isArray(meta?.subset_datasets)) {
+    layers = uniqueStrings(meta.subset_datasets.map(normalizeSubsetLayerToken));
+  }
+  return { frequencies, polarizations, layers };
+}
+
+function summarizeNisarSubset(
+  task: NisarTaskClassificationInput,
+  loadedContext?: unknown,
+): string | null {
+  const { items, loadedMeta, loadedEnvelope } = collectTaskScienceItems(task, loadedContext);
+  if (!isNisarSubsetTaskIndicators(task, items)) return null;
+
+  const freqEntries: string[] = [];
+  const polEntries: string[] = [];
+  const layerEntries: string[] = [];
+
+  for (const item of items) {
+    const meta = isRecord(item.metadata) ? item.metadata : null;
+    const envelope = meta?.nisar_subset_prepared_intent_v2_envelope;
+    const parsed = extractSubsetParamsFromRecord(meta, envelope);
+    if (parsed.frequencies.length > 0) {
+      freqEntries.push(parsed.frequencies.join("+"));
+    }
+    if (parsed.polarizations.length > 0) {
+      polEntries.push(parsed.polarizations.join("+"));
+    } else if (parsed.layers.length > 0) {
+      const allPols = parsed.layers.every((layer) => /^(HH|HV|VH|VV|RH|RV|LH|LV)$/i.test(layer));
+      if (allPols) {
+        polEntries.push(
+          uniqueStrings(parsed.layers.map((layer) => layer.toUpperCase())).join("+"),
+        );
+      } else {
+        layerEntries.push(...parsed.layers);
+      }
+    }
+  }
+
+  // Fallback for direct envelope/meta calls without items
+  if (freqEntries.length === 0 && polEntries.length === 0 && layerEntries.length === 0) {
+    const parsed = extractSubsetParamsFromRecord(loadedMeta, loadedEnvelope);
+    if (parsed.frequencies.length > 0) freqEntries.push(parsed.frequencies.join("+"));
+    if (parsed.polarizations.length > 0) {
+      polEntries.push(parsed.polarizations.join("+"));
+    } else if (parsed.layers.length > 0) {
+      const allPols = parsed.layers.every((layer) => /^(HH|HV|VH|VV|RH|RV|LH|LV)$/i.test(layer));
+      if (allPols) {
+        polEntries.push(uniqueStrings(parsed.layers.map((layer) => layer.toUpperCase())).join("+"));
+      } else {
+        layerEntries.push(...parsed.layers);
+      }
+    }
+  }
+
+  const parts: string[] = [];
+  const freqSummary = compactJoinValues(freqEntries, 3, "/");
+  if (freqSummary) {
+    parts.push(t("downloads.row.subsetParamBand", { value: freqSummary }));
+  }
+  const polSummary = compactJoinValues(polEntries, 3, "/");
+  if (polSummary) {
+    parts.push(t("downloads.row.subsetParamPolarization", { value: polSummary }));
+  } else {
+    const layerSummary = compactJoinValues(layerEntries, 3, ", ");
+    if (layerSummary) {
+      parts.push(t("downloads.row.subsetParamLayers", { value: layerSummary }));
+    }
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+const NISAR_POL_2CHAR_MAP: Readonly<Record<string, readonly string[]>> = {
+  DH: ["HH", "HV"],
+  DV: ["VV", "VH"],
+  SH: ["HH"],
+  SV: ["VV"],
+  QP: ["HH", "HV", "VH", "VV"],
+  CR: ["RH", "RV"],
+  CL: ["LH", "LV"],
+  NA: [],
+};
+function decodeNisarPolCode(rawCode: string): { freq: string | null; pol: string | null } {
+  const code = rawCode.trim().toUpperCase();
+  if (code.length === 4) {
+    const p1 = code.slice(0, 2);
+    const p2 = code.slice(2, 4);
+    const list1 = NISAR_POL_2CHAR_MAP[p1];
+    const list2 = NISAR_POL_2CHAR_MAP[p2];
+    if (list1 && list2 && (p1 !== "NA" || p2 !== "NA")) {
+      const freq =
+        p1 !== "NA" && p2 !== "NA"
+          ? "A+B"
+          : p1 !== "NA"
+            ? "A"
+            : "B";
+      const orderedPols = uniqueStrings([...list1, ...list2]);
+      return {
+        freq,
+        pol: orderedPols.length > 0 ? orderedPols.join("+") : null,
+      };
+    }
+  }
+  if (code.length === 2 && NISAR_POL_2CHAR_MAP[code] && code !== "NA") {
+    return {
+      freq: null,
+      pol: NISAR_POL_2CHAR_MAP[code].join("+"),
+    };
+  }
+  return { freq: null, pol: null };
+}
+
+function parseNisarGranuleFilename(raw: string): {
+  freq: string | null;
+  pol: string | null;
+  orbit: "ascending" | "descending" | null;
+  track: string | null;
+} {
+  const text = raw.trim();
+  if (!text) return { freq: null, pol: null, orbit: null, track: null };
+
+  const fullMatch =
+    /(?:^|[^A-Z0-9])NISAR_[LS][12]_[A-Z0-9]{2}_(?:RSLC|GSLC|GCOV|GUNW|GOFF|RIFG|RUNW|ROFF|SME2)_(\d{3})_(\d{3})_([AD])_(\d{3})_(\d{4})_([A-Z]{4})(?:_|\.|$)/i.exec(
+      text,
+    );
+  if (fullMatch) {
+    const track = positiveIntString(fullMatch[2]);
+    const orbit = normalizeOrbitDir(fullMatch[3]);
+    const decoded = decodeNisarPolCode(fullMatch[6]!);
+    return {
+      freq: decoded.freq,
+      pol: decoded.pol,
+      orbit,
+      track,
+    };
+  }
+
+  const pairMatch =
+    /(?:^|[^A-Z0-9])NISAR_[LS][12]_[A-Z0-9]{2}_(?:GUNW|GOFF|RIFG|RUNW|ROFF)_(\d{3})_(\d{3})_([AD])_(\d{3})_(\d{3})(?:_|\.|$)/i.exec(
+      text,
+    );
+  if (pairMatch) {
+    return {
+      freq: null,
+      pol: null,
+      orbit: normalizeOrbitDir(pairMatch[3]),
+      track: positiveIntString(pairMatch[4]),
+    };
+  }
+
+  const pol4Match =
+    /_((?:DH|DV|SH|SV|QP|CR|CL)(?:DH|DV|SH|SV|QP|CR|CL|NA)|NA(?:DH|DV|SH|SV|QP|CR|CL))(?:_|\.|$)/i.exec(
+      text,
+    );
+  const decoded = pol4Match ? decodeNisarPolCode(pol4Match[1]!) : { freq: null, pol: null };
+  return {
+    freq: decoded.freq,
+    pol: decoded.pol,
+    orbit: null,
+    track: null,
+  };
+}
+
+function normalizePolListString(raw: unknown): string | null {
+  if (Array.isArray(raw)) {
+    const tokens = uniqueStrings(
+      raw.flatMap((entry) =>
+        typeof entry === "string"
+          ? entry.split(/[\s,+/]+/).map((t) => t.trim().toUpperCase()).filter(Boolean)
+          : [],
+      ),
+    );
+    return tokens.length > 0 ? tokens.join("+") : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim().toUpperCase();
+    if (!trimmed) return null;
+    const decoded = decodeNisarPolCode(trimmed);
+    if (decoded.pol) return decoded.pol;
+    const tokens = uniqueStrings(
+      trimmed.split(/[\s,+/]+/).map((t) => t.trim()).filter(Boolean),
+    );
+    return tokens.length > 0 ? tokens.join("+") : null;
+  }
+  return null;
+}
+
+function summarizeNisarFullScene(
+  task: NisarTaskClassificationInput,
+  items: readonly NisarHierarchyItemInput[],
+): string | null {
+  const freqs: string[] = [];
+  const pols: string[] = [];
+  const orbits: string[] = [];
+  const tracks: string[] = [];
+
+  const processItem = (
+    meta: Record<string, unknown> | null,
+    texts: readonly string[],
+  ) => {
+    const props = isRecord(meta?.properties) ? meta.properties : null;
+    let parsedFile: ReturnType<typeof parseNisarGranuleFilename> = {
+      freq: null,
+      pol: null,
+      orbit: null,
+      track: null,
+    };
+    for (const candidate of texts) {
+      const next = parseNisarGranuleFilename(candidate);
+      parsedFile = {
+        freq: parsedFile.freq ?? next.freq,
+        pol: parsedFile.pol ?? next.pol,
+        orbit: parsedFile.orbit ?? next.orbit,
+        track: parsedFile.track ?? next.track,
+      };
+    }
+
+    const freqA = stringValue(meta?.frequency_a_polarization) ?? stringValue(props?.frequency_a_polarization);
+    const freqB = stringValue(meta?.frequency_b_polarization) ?? stringValue(props?.frequency_b_polarization);
+    const metaFreqList =
+      (Array.isArray(meta?.frequencies) ? meta.frequencies : null) ??
+      (Array.isArray(props?.frequencies) ? props.frequencies : null) ??
+      (meta?.frequency != null ? [meta.frequency] : null) ??
+      (props?.frequency != null ? [props.frequency] : null);
+    let itemFreq: string | null = null;
+    if (metaFreqList) {
+      const norm = uniqueStrings(metaFreqList.map(normalizeFrequencyToken));
+      if (norm.length > 0) itemFreq = norm.join("+");
+    } else if (freqA || freqB) {
+      itemFreq = freqA && freqB ? "A+B" : freqA ? "A" : "B";
+    } else {
+      itemFreq = parsedFile.freq;
+    }
+    if (itemFreq) freqs.push(itemFreq);
+
+    let itemPol: string | null = null;
+    if (freqA || freqB) {
+      const polTokens = uniqueStrings(
+        [freqA, freqB].flatMap((entry) =>
+          entry ? entry.split(/[\s,+/]+/).map((p) => p.trim().toUpperCase()).filter(Boolean) : [],
+        ),
+      );
+      itemPol = polTokens.join("+") || null;
+    }
+    if (!itemPol) {
+      itemPol =
+        normalizePolListString(meta?.polarizations) ??
+        normalizePolListString(props?.polarizations) ??
+        parsedFile.pol ??
+        normalizePolListString(meta?.polarization) ??
+        normalizePolListString(props?.polarization) ??
+        normalizePolListString(props?.Polarization);
+    }
+    if (itemPol) pols.push(itemPol);
+
+    const orbitDir =
+      normalizeOrbitDir(meta?.flight_direction) ??
+      normalizeOrbitDir(meta?.orbit_direction) ??
+      normalizeOrbitDir(props?.flight_direction) ??
+      normalizeOrbitDir(props?.orbit_direction) ??
+      normalizeOrbitDir(props?.Node) ??
+      normalizeOrbitDir(props?.node) ??
+      parsedFile.orbit;
+    if (orbitDir) orbits.push(formatOrbitLabel(orbitDir));
+
+    const track =
+      positiveIntString(meta?.relative_orbit) ??
+      positiveIntString(meta?.track) ??
+      positiveIntString(props?.relative_orbit) ??
+      positiveIntString(props?.track) ??
+      positiveIntString(props?.Track) ??
+      parsedFile.track;
+    if (track) tracks.push(track);
+  };
+
+  for (const item of items) {
+    processItem(isRecord(item.metadata) ? item.metadata : null, itemTextCandidates(item));
+  }
+  for (const sceneId of task.scene_ids ?? []) {
+    if (sceneId && sceneId.trim()) {
+      processItem(null, [sceneId.trim()]);
+    }
+  }
+  if (
+    freqs.length === 0 &&
+    pols.length === 0 &&
+    orbits.length === 0 &&
+    tracks.length === 0 &&
+    task.name
+  ) {
+    processItem(null, [task.name]);
+  }
+
+  const parts: string[] = [];
+  const freqSummary = compactJoinValues(freqs, 3, "/");
+  if (freqSummary) parts.push(t("downloads.row.subsetParamBand", { value: freqSummary }));
+  const polSummary = compactJoinValues(pols, 3, "/");
+  if (polSummary) parts.push(t("downloads.row.subsetParamPolarization", { value: polSummary }));
+  const orbitSummary = compactJoinValues(orbits, 3, "/");
+  if (orbitSummary) parts.push(orbitSummary);
+  const trackSummary = compactJoinValues(tracks, 3, "/");
+  if (trackSummary) parts.push(t("downloads.row.scienceTrack", { value: trackSummary }));
+
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+const S1_FILENAME_POL_MAP: Readonly<Record<string, string>> = {
+  DV: "VV+VH",
+  DH: "HH+HV",
+  SV: "VV",
+  SH: "HH",
+};
+
+function parseOtherSarFilename(raw: string): {
+  mode: string | null;
+  subswath: string | null;
+  pol: string | null;
+  track: string | null;
+} {
+  const text = raw.trim();
+  if (!text) return { mode: null, subswath: null, pol: null, track: null };
+
+  const s1Match =
+    /(?:^|[^A-Z0-9])S1[ABCD]_(IW|EW|SM|WV|S[1-6])_(?:SLC|GRD[HM]?|RAW|OCN)__?(?:[012][SA])(DH|DV|SH|SV)(?:_|\.|$)/i.exec(
+      text,
+    );
+  if (s1Match) {
+    return {
+      mode: s1Match[1]!.toUpperCase(),
+      subswath: null,
+      pol: S1_FILENAME_POL_MAP[s1Match[2]!.toUpperCase()] ?? null,
+      track: null,
+    };
+  }
+
+  const burstMatch =
+    /(?:^|[^A-Z0-9])S1_\d+_((?:IW|EW)[1-5])_\d{8}T\d{6}_(VV|VH|HH|HV)(?:_|-|$)/i.exec(text);
+  if (burstMatch) {
+    const swath = burstMatch[1]!.toUpperCase();
+    return {
+      mode: swath.slice(0, 2),
+      subswath: swath,
+      pol: burstMatch[2]!.toUpperCase(),
+      track: null,
+    };
+  }
+
+  const operaTrackMatch = /OPERA_L\d_[^_]+_T(\d{3})[-_]/i.exec(text);
+  const swathMatch = /(?:^|[_-])((?:IW|EW)[1-5])(?:[_.-]|$)/i.exec(text);
+  const swath = swathMatch ? swathMatch[1]!.toUpperCase() : null;
+  return {
+    mode: swath ? swath.slice(0, 2) : null,
+    subswath: swath,
+    pol: null,
+    track: operaTrackMatch ? positiveIntString(operaTrackMatch[1]) : null,
+  };
+}
+
+function summarizeOtherSar(
+  task: NisarTaskClassificationInput,
+  items: readonly NisarHierarchyItemInput[],
+): string | null {
+  const modes: string[] = [];
+  const subswaths: string[] = [];
+  const pols: string[] = [];
+  const orbits: string[] = [];
+  const tracks: string[] = [];
+
+  const processItem = (
+    meta: Record<string, unknown> | null,
+    texts: readonly string[],
+  ) => {
+    const props = isRecord(meta?.properties) ? meta.properties : null;
+    const burst = isRecord(meta?.burst) ? meta.burst : isRecord(props?.burst) ? props.burst : null;
+    let parsedFile: ReturnType<typeof parseOtherSarFilename> = {
+      mode: null,
+      subswath: null,
+      pol: null,
+      track: null,
+    };
+    for (const candidate of texts) {
+      const next = parseOtherSarFilename(candidate);
+      parsedFile = {
+        mode: parsedFile.mode ?? next.mode,
+        subswath: parsedFile.subswath ?? next.subswath,
+        pol: parsedFile.pol ?? next.pol,
+        track: parsedFile.track ?? next.track,
+      };
+    }
+
+    const mode =
+      stringValue(meta?.beam_mode) ??
+      stringValue(props?.beam_mode) ??
+      stringValue(props?.beamMode) ??
+      stringValue(props?.beamModeType) ??
+      stringValue(props?.mode) ??
+      stringValue(props?.Mode) ??
+      stringValue(props?.operational_mode) ??
+      parsedFile.mode;
+    if (mode) modes.push(mode.toUpperCase());
+
+    const subswath =
+      stringValue(meta?.subswath) ??
+      stringValue(meta?.beam_swath) ??
+      stringValue(props?.subswath) ??
+      stringValue(props?.beam_swath) ??
+      stringValue(props?.beamSwath) ??
+      stringValue(burst?.subswath) ??
+      parsedFile.subswath;
+    if (subswath) subswaths.push(subswath.toUpperCase());
+
+    const pol =
+      normalizePolListString(meta?.polarizations) ??
+      normalizePolListString(props?.polarizations) ??
+      normalizePolListString(props?.["sar:polarizations"]) ??
+      normalizePolListString(meta?.polarization) ??
+      normalizePolListString(props?.polarization) ??
+      normalizePolListString(props?.Polarization) ??
+      parsedFile.pol;
+    if (pol) pols.push(pol);
+
+    const orbit =
+      normalizeOrbitDir(meta?.flight_direction) ??
+      normalizeOrbitDir(meta?.orbit_direction) ??
+      normalizeOrbitDir(props?.flight_direction) ??
+      normalizeOrbitDir(props?.orbit_direction) ??
+      normalizeOrbitDir(props?.ascendingDescending) ??
+      normalizeOrbitDir(props?.Node) ??
+      normalizeOrbitDir(props?.node);
+    if (orbit) orbits.push(formatOrbitLabel(orbit));
+
+    const track =
+      positiveIntString(meta?.relative_orbit) ??
+      positiveIntString(meta?.track) ??
+      positiveIntString(meta?.path) ??
+      positiveIntString(props?.relative_orbit) ??
+      positiveIntString(props?.relativeOrbit) ??
+      positiveIntString(props?.relativeOrbitNumber) ??
+      positiveIntString(props?.track) ??
+      positiveIntString(props?.Track) ??
+      positiveIntString(props?.pathNumber) ??
+      positiveIntString(props?.path) ??
+      parsedFile.track;
+    if (track) tracks.push(track);
+  };
+
+  for (const item of items) {
+    processItem(isRecord(item.metadata) ? item.metadata : null, itemTextCandidates(item));
+  }
+  for (const sceneId of task.scene_ids ?? []) {
+    if (sceneId && sceneId.trim()) {
+      processItem(null, [sceneId.trim()]);
+    }
+  }
+  if (
+    modes.length === 0 &&
+    subswaths.length === 0 &&
+    pols.length === 0 &&
+    orbits.length === 0 &&
+    tracks.length === 0 &&
+    task.name
+  ) {
+    processItem(null, [task.name]);
+  }
+
+  const parts: string[] = [];
+  const modeSummary = compactJoinValues(modes, 3, "/");
+  if (modeSummary) parts.push(t("downloads.row.scienceMode", { value: modeSummary }));
+  const subswathSummary = compactJoinValues(subswaths, 3, "/");
+  if (subswathSummary) parts.push(t("downloads.row.scienceSubswath", { value: subswathSummary }));
+  const polSummary = compactJoinValues(pols, 3, "/");
+  if (polSummary) parts.push(t("downloads.row.subsetParamPolarization", { value: polSummary }));
+  const orbitSummary = compactJoinValues(orbits, 3, "/");
+  if (orbitSummary) parts.push(orbitSummary);
+  const trackSummary = compactJoinValues(tracks, 3, "/");
+  if (trackSummary) parts.push(t("downloads.row.scienceTrack", { value: trackSummary }));
+
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function normalizeOpticalPlatformToken(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  const s2 = /^(?:SENTINEL[-_\s]?2|S2)([ABC])(?:_|$|\b)/i.exec(value);
+  if (s2) return `S2${s2[1]!.toUpperCase()}`;
+  const landsatScene = /^L[CETM]0?([45789])_L[12][A-Z]{2}_/i.exec(value);
+  if (landsatScene) return `L${landsatScene[1]}`;
+  const landsatMeta = /^(?:LANDSAT[-_\s]?|LC0?)([45789])$/i.exec(value);
+  if (landsatMeta) return `L${landsatMeta[1]}`;
+  const s3 = /^(?:SENTINEL[-_\s]?3|S3)([AB])(?:_|$|\b)/i.exec(value);
+  if (s3) return `S3${s3[1]!.toUpperCase()}`;
+  const hls = /^HLS\.([LS]30)\./i.exec(value);
+  if (hls) return hls[1]!.toUpperCase();
+  if (/^ENMAP/i.test(value)) return "EnMAP";
+  if (/^EMIT/i.test(value)) return "EMIT";
+  if (/^ECOSTRESS/i.test(value)) return "ECOSTRESS";
+  return null;
+}
+
+function hasFullOpticalProductFilename(raw: string): boolean {
+  const value = raw.trim();
+  return (
+    /^S2[ABC]_MSI(L1C|L2A)_/i.test(value) ||
+    /^L[CETM]0?[45789]_L[12][A-Z]{2}_/i.test(value) ||
+    /^S3[AB]_(OL|SL|SY)_/i.test(value) ||
+    /^HLS\.[LS]30\./i.test(value) ||
+    /^ENMAP\d*/i.test(value) ||
+    /^EMIT_L2A_/i.test(value)
+  );
+}
+
+function extractBandKeys(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+      .filter(Boolean);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    return raw
+      .split(/[\s,/]+/)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function summarizeOptical(
+  task: NisarTaskClassificationInput,
+  items: readonly NisarHierarchyItemInput[],
+): string | null {
+  // CRITICAL: Never read or display cloud cover (cloud_cover / eo:cloud_cover / cloud_cover_lte) on task cards.
+  const platforms: string[] = [];
+  const bands: string[] = [];
+  let hasFullProductEvidence = false;
+
+  const isBandDeliveryTask =
+    task.task_type === "sentinel2_band_subset" ||
+    task.items_unit === "files" ||
+    /-(?:bands|assets)-(?:batch-)?/i.test(task.batch_id || "");
+
+  const frozen = isRecord(task.frozen_search_params) ? task.frozen_search_params : null;
+  if (frozen) {
+    bands.push(
+      ...extractBandKeys(frozen.selected_bands),
+      ...extractBandKeys(frozen.asset_keys),
+      ...extractBandKeys(frozen.delivery_band_keys),
+    );
+  }
+
+  for (const item of items) {
+    const meta = isRecord(item.metadata) ? item.metadata : null;
+    const props = isRecord(meta?.properties) ? meta.properties : null;
+    const payload = isRecord(item.payload) ? item.payload : null;
+    const s2Spec = isRecord(payload?.sentinel2_l1c_band_spec) ? payload.sentinel2_l1c_band_spec : null;
+
+    const itemBands = [
+      ...extractBandKeys(meta?.delivery_asset_key),
+      ...extractBandKeys(s2Spec?.band_key),
+      ...extractBandKeys(payload?.band_key),
+      ...extractBandKeys(meta?.selected_bands),
+      ...extractBandKeys(meta?.bands),
+      ...extractBandKeys(meta?.band_keys),
+      ...extractBandKeys(meta?.delivery_band_keys),
+      ...extractBandKeys(meta?.asset_keys),
+    ];
+    bands.push(...itemBands);
+
+    const metaPlatform =
+      stringValue(meta?.platform) ??
+      stringValue(meta?.spacecraft) ??
+      stringValue(props?.platform) ??
+      stringValue(props?.spacecraft);
+    if (metaPlatform) {
+      const normalized = normalizeOpticalPlatformToken(metaPlatform);
+      if (normalized) platforms.push(normalized);
+    }
+
+    if (
+      meta?.full_product === true ||
+      meta?.delivery_kind === "landsat_c2_l2_bundle_batch"
+    ) {
+      hasFullProductEvidence = true;
+    }
+
+    for (const text of itemTextCandidates(item)) {
+      const fromText = normalizeOpticalPlatformToken(text);
+      if (fromText) platforms.push(fromText);
+      if (hasFullOpticalProductFilename(text)) {
+        hasFullProductEvidence = true;
+      }
+      if (isBandDeliveryTask && itemBands.length === 0) {
+        const s2Band = /_(B(?:0?[1-9]|1[0-2]|8A))(?:_\d+m)?\.(?:jp2|tif{1,2})/i.exec(text);
+        if (s2Band) bands.push(s2Band[1]!.toUpperCase());
+        const lsBand = /_(SR_B[1-7]|ST_B10|QA_PIXEL)\.(?:tif{1,2})/i.exec(text);
+        if (lsBand) bands.push(lsBand[1]!.toUpperCase());
+      }
+    }
+  }
+
+  for (const sceneId of task.scene_ids ?? []) {
+    if (!sceneId || !sceneId.trim()) continue;
+    const trimmed = sceneId.trim();
+    const fromId = normalizeOpticalPlatformToken(trimmed);
+    if (fromId) platforms.push(fromId);
+    if (hasFullOpticalProductFilename(trimmed)) {
+      hasFullProductEvidence = true;
+    }
+  }
+
+  const parts: string[] = [];
+  const platformSummary = compactJoinValues(platforms, 3, "/");
+  if (platformSummary) {
+    parts.push(t("downloads.row.sciencePlatform", { value: platformSummary }));
+  }
+
+  const bandSummary = compactJoinValues(bands, 4, "/");
+  if (bandSummary) {
+    parts.push(t("downloads.row.scienceBands", { value: bandSummary }));
+  } else if (!isBandDeliveryTask && hasFullProductEvidence) {
+    parts.push(t("downloads.row.scienceFullBands"));
+  }
+
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+const DEM_RESOLUTION_MAP: Readonly<Record<string, string>> = {
+  COP30: "30m",
+  "DEM.COP30.V1": "30m",
+  COP90: "90m",
+  "DEM.COP90.V1": "90m",
+  FABDEM: "30m",
+  "DEM.FABDEM.V1": "30m",
+  NASADEM: "30m",
+  "DEM.NASADEM.V1": "30m",
+  SRTMGL1: "30m",
+  SRTM_GL1: "30m",
+  SRTM_GL1_ELLIPSOIDAL: "30m",
+  "DEM.SRTM-GL1.V1": "30m",
+  "DEM.SRTM-GL1-ELLIPSOIDAL.V1": "30m",
+  SRTMGL3: "90m",
+  SRTM_GL3: "90m",
+  "DEM.SRTM-GL3.V1": "90m",
+  AW3D30: "30m",
+  AW3D30_ELLIPSOIDAL: "30m",
+  "DEM.AW3D30.V1": "30m",
+  "DEM.AW3D30-ELLIPSOIDAL.V1": "30m",
+  ASTER_GDEM: "30m",
+  ASTER_GDEM_V3: "30m",
+  ASTGTM: "30m",
+  "DEM.ASTER-GDEM.V3": "30m",
+  GEM15: "15m",
+  GEM15_DTM: "15m",
+  GEM15_DSM: "15m",
+  NISAR_DEM: "30m",
+  "DEM.NISAR-DEM.V1": "30m",
+};
+
+const DEM_NATIVE_ORTHOMETRIC_DATUM_MAP: Readonly<Record<string, string>> = {
+  COP30: "EGM2008",
+  "DEM.COP30.V1": "EGM2008",
+  COP90: "EGM2008",
+  "DEM.COP90.V1": "EGM2008",
+  FABDEM: "EGM2008",
+  "DEM.FABDEM.V1": "EGM2008",
+  AW3D30: "EGM2008",
+  "DEM.AW3D30.V1": "EGM2008",
+  NASADEM: "EGM96",
+  "DEM.NASADEM.V1": "EGM96",
+  SRTMGL1: "EGM96",
+  SRTM_GL1: "EGM96",
+  "DEM.SRTM-GL1.V1": "EGM96",
+  SRTMGL3: "EGM96",
+  SRTM_GL3: "EGM96",
+  "DEM.SRTM-GL3.V1": "EGM96",
+  ASTER_GDEM: "EGM96",
+  ASTER_GDEM_V3: "EGM96",
+  ASTGTM: "EGM96",
+  "DEM.ASTER-GDEM.V3": "EGM96",
+};
+
+function summarizeDem(
+  task: NisarTaskClassificationInput,
+  items: readonly NisarHierarchyItemInput[],
+): string | null {
+  const datasetUpper = (task.dataset || "").trim().toUpperCase();
+  const sourceProvUpper = (task.source_provider_id || "").trim().toUpperCase();
+  const frozen = isRecord(task.frozen_search_params) ? task.frozen_search_params : null;
+  const frozenSnap = isRecord(frozen?.frozen_dem_snapshot) ? frozen.frozen_dem_snapshot : null;
+
+  let resolution: string | null =
+    DEM_RESOLUTION_MAP[datasetUpper] ?? DEM_RESOLUTION_MAP[sourceProvUpper] ?? null;
+  let datumLabel: string | null = null;
+  const formats: string[] = [];
+
+  if (
+    datasetUpper.includes("ELLIPSOIDAL") ||
+    sourceProvUpper.includes("ELLIPSOIDAL")
+  ) {
+    datumLabel = t("downloads.row.scienceDatumWgs84");
+  }
+
+  let explicitRawOnly = false;
+  let explicitOrthometricDatum: string | null = null;
+  let hasEllipsoidDeliverable = false;
+  let hasSarscapeDeliverable = false;
+  let hasGeoTiffDeliverable = false;
+
+  const inspectRecord = (rec: Record<string, unknown> | null) => {
+    if (!rec) return;
+    if (!resolution && typeof rec.resolution_m === "number" && Number.isFinite(rec.resolution_m) && rec.resolution_m > 0) {
+      resolution = `${rec.resolution_m}m`;
+    }
+    if (!resolution && typeof rec.dataset === "string") {
+      resolution = DEM_RESOLUTION_MAP[rec.dataset.trim().toUpperCase()] ?? null;
+    }
+
+    const targetDatum = stringValue(rec.target_vertical_datum)?.toUpperCase() ?? null;
+    const sourceDatum = stringValue(rec.source_vertical_datum)?.toUpperCase() ?? null;
+    if (targetDatum === "WGS84_ELLIPSOID" || targetDatum === "WGS84") {
+      datumLabel = t("downloads.row.scienceDatumWgs84");
+    } else if (targetDatum === "EGM2008" || targetDatum === "EGM96") {
+      explicitOrthometricDatum = targetDatum;
+    }
+
+    const convertFlag =
+      typeof rec.convert_to_wgs84_ellipsoid === "boolean"
+        ? rec.convert_to_wgs84_ellipsoid
+        : typeof rec.dem_convert_to_wgs84_ellipsoid === "boolean"
+          ? rec.dem_convert_to_wgs84_ellipsoid
+          : typeof rec.auto_convert_ellipsoid === "boolean"
+            ? rec.auto_convert_ellipsoid
+            : typeof rec.convertToWgs84Ellipsoid === "boolean"
+              ? rec.convertToWgs84Ellipsoid
+              : null;
+    const sarscapeFlag =
+      typeof rec.export_sarscape === "boolean"
+        ? rec.export_sarscape
+        : typeof rec.dem_export_sarscape === "boolean"
+          ? rec.dem_export_sarscape
+          : typeof rec.exportSarscape === "boolean"
+            ? rec.exportSarscape
+            : null;
+
+    if (convertFlag === true || sarscapeFlag === true) {
+      datumLabel = t("downloads.row.scienceDatumWgs84");
+    } else if (convertFlag === false && sarscapeFlag === false) {
+      explicitRawOnly = true;
+      if (!explicitOrthometricDatum && (sourceDatum === "EGM2008" || sourceDatum === "EGM96")) {
+        explicitOrthometricDatum = sourceDatum;
+      }
+    }
+
+    const outputMode = stringValue(rec.output_mode)?.toLowerCase();
+    if (outputMode === "sarscape") {
+      hasGeoTiffDeliverable = true;
+      hasSarscapeDeliverable = true;
+      datumLabel = t("downloads.row.scienceDatumWgs84");
+    } else if (outputMode === "ellipsoid") {
+      hasGeoTiffDeliverable = true;
+      datumLabel = t("downloads.row.scienceDatumWgs84");
+    } else if (outputMode === "raw") {
+      hasGeoTiffDeliverable = true;
+    }
+    if (sarscapeFlag === true) {
+      hasGeoTiffDeliverable = true;
+      hasSarscapeDeliverable = true;
+    } else if (convertFlag === true) {
+      hasGeoTiffDeliverable = true;
+    }
+
+    if (Array.isArray(rec.output_formats)) {
+      for (const fmt of rec.output_formats) {
+        if (typeof fmt === "string" && fmt.trim()) formats.push(fmt.trim());
+      }
+    } else if (typeof rec.output_format === "string" && rec.output_format.trim()) {
+      formats.push(rec.output_format.trim());
+    }
+
+    if (Array.isArray(rec.dem_deliverables)) {
+      for (const d of rec.dem_deliverables) {
+        if (!isRecord(d)) continue;
+        const role = stringValue(d.role)?.toLowerCase() ?? "";
+        const path = stringValue(d.path)?.toLowerCase() ?? "";
+        if (role === "ellipsoid_dem") {
+          hasEllipsoidDeliverable = true;
+          hasGeoTiffDeliverable = true;
+        } else if (role === "sarscape_dem" || role === "sarscape_hdr" || role === "sarscape_sml") {
+          hasSarscapeDeliverable = true;
+        } else if (role === "raw_dem" || path.endsWith(".tif") || path.endsWith(".tiff")) {
+          hasGeoTiffDeliverable = true;
+        }
+      }
+    }
+  };
+
+  inspectRecord(frozen);
+  inspectRecord(frozenSnap);
+  for (const item of items) {
+    inspectRecord(isRecord(item.metadata) ? item.metadata : null);
+    inspectRecord(isRecord(item.payload) ? item.payload : null);
+    const itemDeliverables = (item as { dem_deliverables?: unknown }).dem_deliverables;
+    if (Array.isArray(itemDeliverables)) {
+      inspectRecord({ dem_deliverables: itemDeliverables });
+    }
+  }
+
+  if (hasEllipsoidDeliverable || hasSarscapeDeliverable) {
+    datumLabel = t("downloads.row.scienceDatumWgs84");
+  } else if (!datumLabel) {
+    const inferredOrthometric =
+      explicitOrthometricDatum ??
+      (explicitRawOnly || hasGeoTiffDeliverable
+        ? DEM_NATIVE_ORTHOMETRIC_DATUM_MAP[datasetUpper] ??
+          DEM_NATIVE_ORTHOMETRIC_DATUM_MAP[sourceProvUpper] ??
+          null
+        : null);
+    if (inferredOrthometric) {
+      datumLabel = t("downloads.row.scienceDatumOrthometric", { datum: inferredOrthometric });
+    }
+  }
+
+  if (hasGeoTiffDeliverable) formats.push("GeoTIFF");
+  if (hasSarscapeDeliverable) formats.push("SARscape");
+
+  const parts: string[] = [];
+  if (resolution) parts.push(resolution);
+  if (datumLabel) parts.push(datumLabel);
+  const formatSummary = compactJoinValues(formats, 3, "/");
+  if (formatSummary) parts.push(formatSummary);
+
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function formatUtcString(hour: unknown, minute: unknown, rawUtc: unknown): string | null {
+  if (typeof hour === "number" && Number.isInteger(hour) && hour >= 0 && hour <= 23) {
+    const min =
+      typeof minute === "number" && Number.isInteger(minute) && minute >= 0 && minute <= 59
+        ? minute
+        : 0;
+    return `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")} UTC`;
+  }
+  if (typeof rawUtc === "string" && rawUtc.trim()) {
+    const trimmed = rawUtc.trim();
+    return /utc/i.test(trimmed) ? trimmed : `${trimmed} UTC`;
+  }
+  return null;
+}
+
+function summarizeAtmosphere(
+  task: NisarTaskClassificationInput,
+  items: readonly NisarHierarchyItemInput[],
+  typeKey: string,
+): string | null {
+  const isGacos =
+    typeKey === "GACOS" ||
+    (task.source_provider_id || "").toLowerCase().includes("gacos") ||
+    (task.provider || "").toLowerCase().includes("gacos") ||
+    (task.dataset || "").toLowerCase().includes("gacos");
+
+  const frozen = isRecord(task.frozen_search_params) ? task.frozen_search_params : null;
+  const utcs: string[] = [];
+  const formats: string[] = [];
+  const variables: string[] = [];
+  const dates: string[] = [];
+
+  const collectDates = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const entry of raw) {
+      if (typeof entry === "string" && /^\d{4}-\d{2}-\d{2}$/.test(entry.trim())) {
+        dates.push(entry.trim());
+      }
+    }
+  };
+
+  if (frozen) {
+    const u = formatUtcString(frozen.utc_hour ?? frozen.hour, frozen.minute, frozen.utc);
+    if (u) utcs.push(u);
+    collectDates(frozen.dates);
+    if (Array.isArray(frozen.variables) || Array.isArray(frozen.selected_variables)) {
+      const rawVars = (frozen.variables ?? frozen.selected_variables) as unknown[];
+      for (const v of rawVars) {
+        if (typeof v === "string" && v.trim()) variables.push(v.trim());
+      }
+    }
+  }
+
+  for (const item of items) {
+    const meta = isRecord(item.metadata) ? item.metadata : null;
+    const payload = isRecord(item.payload) ? item.payload : null;
+    for (const rec of [payload, meta]) {
+      if (!rec) continue;
+      const u = formatUtcString(rec.hour ?? rec.utc_hour, rec.minute, rec.utc);
+      if (u) utcs.push(u);
+      const rawFmt =
+        stringValue(rec.output_format) ??
+        stringValue(rec.format) ??
+        stringValue(rec.product_format);
+      if (rawFmt) {
+        const lower = rawFmt.toLowerCase();
+        formats.push(
+          lower === "binary"
+            ? "Binary (.ztd)"
+            : lower === "geotiff"
+              ? "GeoTIFF"
+              : rawFmt,
+        );
+      }
+      collectDates(rec.dates);
+      const varList = rec.variables ?? rec.selected_variables;
+      if (Array.isArray(varList)) {
+        for (const v of varList) {
+          if (typeof v === "string" && v.trim()) variables.push(v.trim());
+        }
+      } else if (typeof rec.era5_preset === "string" && rec.era5_preset.trim()) {
+        variables.push(rec.era5_preset.trim());
+      }
+    }
+  }
+
+  for (const sceneId of task.scene_ids ?? []) {
+    if (typeof sceneId === "string" && /^\d{4}-\d{2}-\d{2}$/.test(sceneId.trim())) {
+      dates.push(sceneId.trim());
+    }
+  }
+
+  const parts: string[] = [];
+  const varSummary = compactJoinValues(variables, 3, "/");
+  if (!isGacos && varSummary) {
+    parts.push(t("downloads.row.scienceVariables", { value: varSummary }));
+  }
+  const utcSummary = compactJoinValues(utcs, 3, "/");
+  if (utcSummary) parts.push(utcSummary);
+  const formatSummary = compactJoinValues(formats, 3, "/");
+  if (formatSummary) parts.push(formatSummary);
+  const uniqueDateCount = uniqueStrings(dates).length;
+  if (uniqueDateCount > 0) {
+    parts.push(t("downloads.row.scienceDateCount", { count: uniqueDateCount }));
+  }
+
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/**
+ * Unified scientific parameter summary (Line 1.5) for Download Center cards across
+ * all remote sensing categories (NISAR subset & full-scene, Sentinel-1 & other SAR,
+ * Optical without cloud cover, DEM, Atmosphere/GACOS/ERA5), for both single-scene
+ * and multi-scene tasks. Extracts ONLY real attributes present in task/item metadata
+ * or official canonical scene filenames — never fabricates defaults.
+ */
+export function taskScienceParamSummary(
+  task: NisarTaskClassificationInput | null | undefined,
+  loadedContext?: unknown,
+): string | null {
+  if (!task) return null;
+
+  const auxLower = (task.auxiliary_kind || "").trim().toLowerCase();
+  const spLower = (task.source_provider_id || "").trim().toLowerCase();
+  const dsLower = (task.dataset || "").trim().toLowerCase();
+  const typeKey = taskDataTypeKey(task);
+  if (
+    auxLower === "aux_poeorb" ||
+    auxLower === "aux_resorb" ||
+    typeKey === "精密轨道 POEORB" ||
+    spLower === "orbit.sentinel-1.poeorb.v1" ||
+    spLower === "sentinel1.orbit" ||
+    dsLower === "poeorb" ||
+    dsLower === "resorb"
+  ) {
+    return null;
+  }
+
+  const { items } = collectTaskScienceItems(task, loadedContext);
+
+  if (isNisarRadarTask(task)) {
+    if (isNisarSubsetTaskIndicators(task, items)) {
+      return summarizeNisarSubset(task, loadedContext);
+    }
+    return summarizeNisarFullScene(task, items);
+  }
+
+  if (task.category === "dem_convert" || typeKey === "DEM 高程" || typeKey === "builtin:dem_convert") {
+    return summarizeDem(task, items);
+  }
+
+  if (
+    typeKey === "GACOS" ||
+    typeKey === "ERA5 气象" ||
+    typeKey === "NOAA 气象" ||
+    typeKey === "Sentinel-5P" ||
+    classifyTaskDomain(task).domain === "atmospheric_correction"
+  ) {
+    return summarizeAtmosphere(task, items, typeKey);
+  }
+
+  const domain = classifyTaskDomain(task).domain;
+  if (
+    domain === "optical_imagery" ||
+    typeKey === "Landsat" ||
+    typeKey === "HLS" ||
+    typeKey === "Sentinel-2" ||
+    typeKey === "Sentinel-3" ||
+    typeKey === "LISS-4" ||
+    typeKey === "IRS-1A" ||
+    typeKey === "DLR EnMAP" ||
+    typeKey === "NASA EMIT" ||
+    typeKey === "ECOSTRESS" ||
+    typeKey === "MODIS NDVI" ||
+    typeKey === "NASA 黑夜灯光" ||
+    typeKey === "ESA WorldCover" ||
+    typeKey === "JRC 地表水"
+  ) {
+    return summarizeOptical(task, items);
+  }
+
+  if (
+    domain === "sar_imagery" ||
+    typeKey.startsWith("Sentinel-1") ||
+    typeKey === "OPERA RTC-S1" ||
+    typeKey === "MPC Sentinel-1 RTC" ||
+    typeKey === "ALOS-2" ||
+    typeKey === "ALOS PALSAR" ||
+    typeKey === "EOS-04 L2B" ||
+    typeKey === "EOS-04 土壤湿度" ||
+    typeKey === "SAR 影像"
+  ) {
+    return summarizeOtherSar(task, items);
+  }
+
+  return null;
+}
+
 /**
  * Sanitized subset parameter summary for Download Center cards: reads the
  * Store-frozen prepared-intent envelope (V2 RSLC) or multi-level subset
@@ -1040,108 +2243,6 @@ export function nisarSubsetPlanSummary(
   task: NisarTaskClassificationInput | null | undefined,
   loadedEnvelopeOrMeta?: unknown,
 ): string | null {
-  const firstItemMeta =
-    task?.items?.[0]?.metadata ?? task?.scene_items?.[0]?.metadata ?? null;
-  let loadedEnvelope: unknown = null;
-  let loadedMeta: Record<string, unknown> | null = null;
-  if (loadedEnvelopeOrMeta && typeof loadedEnvelopeOrMeta === "object" && !Array.isArray(loadedEnvelopeOrMeta)) {
-    const rec = loadedEnvelopeOrMeta as Record<string, unknown>;
-    if ("metadata" in rec || "envelope" in rec) {
-      loadedMeta =
-        rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
-          ? (rec.metadata as Record<string, unknown>)
-          : null;
-      loadedEnvelope =
-        rec.envelope && typeof rec.envelope === "object"
-          ? rec.envelope
-          : loadedMeta?.nisar_subset_prepared_intent_v2_envelope;
-    } else {
-      loadedEnvelope = loadedEnvelopeOrMeta;
-    }
-  }
-
-  const itemSources: NisarHierarchyItemInput[] = [
-    ...(task?.items ?? []),
-    ...(task?.scene_items ?? []),
-    ...(loadedMeta ? [{ metadata: loadedMeta }] : []),
-    ...(loadedEnvelope
-      ? [{ metadata: { nisar_subset_prepared_intent_v2_envelope: loadedEnvelope } }]
-      : []),
-  ];
-  const isSubset = task ? isNisarSubsetTaskIndicators(task, itemSources) : false;
-  if (!isSubset) return null;
-
-  const effectiveMeta = loadedMeta ?? firstItemMeta;
-  const rawEnvelope =
-    loadedEnvelope && typeof loadedEnvelope === "object"
-      ? loadedEnvelope
-      : effectiveMeta?.nisar_subset_prepared_intent_v2_envelope;
-
-  let frequencies: string[] = [];
-  let polarizations: string[] = [];
-  let layers: string[] = [];
-
-  if (rawEnvelope && typeof rawEnvelope === "object") {
-    const env = rawEnvelope as Record<string, unknown>;
-    let intentRecord: Record<string, unknown> | null = null;
-    if (typeof env.canonical_intent_json === "string" && env.canonical_intent_json.length <= 2_000_000) {
-      try {
-        const parsed = JSON.parse(env.canonical_intent_json);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          intentRecord = parsed as Record<string, unknown>;
-        }
-      } catch {
-        intentRecord = null;
-      }
-    }
-    const freqSource = intentRecord ?? env;
-    frequencies = uniqueStrings(
-      Array.isArray(freqSource.selected_frequencies)
-        ? (freqSource.selected_frequencies as unknown[]).map(normalizeFrequencyToken)
-        : freqSource.selected_frequency != null
-          ? [normalizeFrequencyToken(freqSource.selected_frequency)]
-          : [],
-    );
-    polarizations = uniqueStrings(
-      Array.isArray(freqSource.selected_polarizations)
-        ? (freqSource.selected_polarizations as unknown[]).map((v) => String(v ?? "").trim())
-        : [],
-    );
-  }
-
-  if (frequencies.length === 0 && Array.isArray(effectiveMeta?.subset_frequencies)) {
-    frequencies = uniqueStrings(
-      (effectiveMeta.subset_frequencies as unknown[]).map(normalizeFrequencyToken),
-    );
-  }
-  if (polarizations.length === 0 && Array.isArray(effectiveMeta?.subset_polarizations)) {
-    polarizations = uniqueStrings(
-      (effectiveMeta.subset_polarizations as unknown[]).map((v) => String(v ?? "").trim()),
-    );
-  }
-  if (polarizations.length === 0 && Array.isArray(effectiveMeta?.subset_datasets)) {
-    layers = uniqueStrings(
-      (effectiveMeta.subset_datasets as unknown[]).map(normalizeSubsetLayerToken),
-    );
-  }
-
-  const parts: string[] = [];
-  if (frequencies.length > 0) {
-    parts.push(t("downloads.row.subsetParamBand", { value: frequencies.join("+") }));
-  }
-  if (polarizations.length > 0) {
-    parts.push(t("downloads.row.subsetParamPolarization", { value: polarizations.join("+") }));
-  } else if (layers.length > 0) {
-    const allPols = layers.every((layer) => /^(HH|HV|VH|VV|RH|RV)$/i.test(layer));
-    if (allPols) {
-      parts.push(
-        t("downloads.row.subsetParamPolarization", {
-          value: layers.map((layer) => layer.toUpperCase()).join("+"),
-        }),
-      );
-    } else {
-      parts.push(t("downloads.row.subsetParamLayers", { value: layers.join(", ") }));
-    }
-  }
-  return parts.length > 0 ? parts.join(" · ") : null;
+  if (!task || !isNisarRadarTask(task)) return null;
+  return summarizeNisarSubset(task, loadedEnvelopeOrMeta);
 }

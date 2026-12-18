@@ -1808,3 +1808,285 @@ test("Card faces across Optical, DEM, GACOS, and Sentinel-1 omit internal catego
     assert.ok(view.getByText("光学影像"));
   });
 });
+
+test("Multi-scene & single-scene tasks across NISAR full-scene, Sentinel-1, Optical (no cloud cover), and DEM auto-load page 0 for Line 1.5 without redundant IPC calls on progress ticks", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const taskPageCalls: Record<string, number> = {};
+
+  const makePageItem = (
+    ordinal: number,
+    itemId: string,
+    providerId: string,
+    displayName: string,
+    metadata: Record<string, unknown>,
+  ) => ({
+    ordinal,
+    checked: true,
+    status: "completed" as const,
+    bytes_completed: 1_000_000,
+    total_bytes: 1_000_000,
+    source_total_bytes: null,
+    bytes_per_second: 0,
+    attempt: 1,
+    destination: null,
+    failure: null,
+    finished_at: null,
+    retryable: false,
+    local_reuse: null,
+    orbit_recheck: null,
+    item: {
+      item_id: itemId,
+      provider_id: providerId,
+      display_name: displayName,
+      acquisition_datetime: "2026-12-01T00:00:00Z",
+      footprint_geojson: null,
+      metadata,
+      payload: {},
+      asset_access: null,
+      execution_policy: null,
+    },
+  });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        taskPageCalls[request.task_id] = (taskPageCalls[request.task_id] ?? 0) + 1;
+        if (request.task_id === "auto-nisar-full-2") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 2,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(
+                  0,
+                  "nf-1",
+                  "asf.catalog",
+                  "NISAR_L1_PR_RSLC_034_112_A_018_2005_DHDH_A_20261201T000000.h5",
+                  { band: "L", processing_level: "RSLC", flight_direction: "ASCENDING", relative_orbit: 112 },
+                ),
+                makePageItem(
+                  1,
+                  "nf-2",
+                  "asf.catalog",
+                  "NISAR_L1_PR_RSLC_034_112_A_019_2005_DHDH_A_20261201T000030.h5",
+                  { band: "L", processing_level: "RSLC", flight_direction: "ASCENDING", relative_orbit: 112 },
+                ),
+              ],
+            },
+          };
+        }
+        if (request.task_id === "auto-s1-multi-2") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 2,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(0, "s1-1", "asf.catalog", "S1A_IW_SLC__1SDV_20261201T000000", {
+                  flight_direction: "ASCENDING",
+                  relative_orbit: 128,
+                }),
+                makePageItem(1, "s1-2", "asf.catalog", "S1B_IW_SLC__1SDV_20261207T000000", {
+                  flight_direction: "ASCENDING",
+                  relative_orbit: 128,
+                }),
+              ],
+            },
+          };
+        }
+        if (request.task_id === "auto-landsat-multi-2") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 2,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(0, "ls-1", "usgs.eros.m2m", "LC08_L2SP_123039_20261101_20261108_02_T1", {
+                  spacecraft: "landsat_8",
+                  cloud_cover: 15.2,
+                  "eo:cloud_cover": 15.2,
+                }),
+                makePageItem(1, "ls-2", "usgs.eros.m2m", "LC09_L2SP_123039_20261109_20261116_02_T1", {
+                  spacecraft: "landsat_9",
+                  cloud_cover: 3.8,
+                  "eo:cloud_cover": 3.8,
+                }),
+              ],
+            },
+          };
+        }
+        if (request.task_id === "auto-dem-cop30") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 1,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(0, "dem-1", "compat.dem", "COP30", {
+                  convert_to_wgs84_ellipsoid: true,
+                  export_sarscape: false,
+                  dem_deliverables: [
+                    { role: "raw_dem", path: "/tmp/cop30.tif", size_bytes: 1024 },
+                    { role: "ellipsoid_dem", path: "/tmp/cop30_ell.tif", size_bytes: 1024 },
+                  ],
+                }),
+              ],
+            },
+          };
+        }
+        return { ok: false, error: "not mocked", code: "NOT_FOUND" };
+      },
+    },
+  });
+
+  try {
+    const nisarFullTask = makeParentSarTask({
+      task_id: "auto-nisar-full-2",
+      revision: 1,
+      name: "NISAR",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "NISAR",
+      task_type: "nisar_complete",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      done_bytes: 100_000,
+      total_bytes: 2_000_000,
+      scene_ids: undefined,
+      scene_items: undefined,
+    });
+    const s1MultiTask = makeParentSarTask({
+      task_id: "auto-s1-multi-2",
+      revision: 1,
+      name: "Sentinel-1 SLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+      scene_ids: undefined,
+      scene_items: undefined,
+    });
+    const landsatMultiTask = makeParentSarTask({
+      task_id: "auto-landsat-multi-2",
+      revision: 1,
+      name: "Landsat C2 L2",
+      provider: "USGS M2M",
+      source_provider_id: "optical.landsat.c2.l2",
+      dataset: "optical.landsat.c2.l2",
+      task_type: null,
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+      scene_ids: undefined,
+      scene_items: undefined,
+    });
+    const demTask: ApplicationTask = {
+      task_id: "auto-dem-cop30",
+      revision: 1,
+      category: "dem_convert",
+      task_type: "dem_convert",
+      name: "Copernicus DEM 30m (GLO-30)",
+      provider: "Copernicus AWS",
+      source_provider_id: "dem.cop30.v1",
+      dataset: "COP30",
+      status: "completed",
+      done_bytes: 2048,
+      total_bytes: 2048,
+      items_count: 1,
+      completed_items_count: 1,
+    };
+
+    const view = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer
+          open
+          variant="page"
+          tasks={[nisarFullTask, s1MultiTask, landsatMultiTask, demTask]}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      const nisarRow = view.container.querySelector('[data-task-id="auto-nisar-full-2"]');
+      const s1Row = view.container.querySelector('[data-task-id="auto-s1-multi-2"]');
+      const lsRow = view.container.querySelector('[data-task-id="auto-landsat-multi-2"]');
+      const demRow = view.container.querySelector('[data-task-id="auto-dem-cop30"]');
+
+      assert.equal(
+        nisarRow?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "频段 A+B · 极化 HH+HV · 升轨 · Track 112",
+      );
+      assert.equal(
+        s1Row?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "模式 IW · 极化 VV+VH · 升轨 · Track 128",
+      );
+      assert.equal(
+        lsRow?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "平台 L8/L9 · 全波段",
+      );
+      assert.equal(
+        demRow?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "30m · 椭球高 (WGS84) · GeoTIFF",
+      );
+    });
+
+    // Strictly verify NO cloud cover leaked onto Optical card & NO internal category pills
+    const lsRow = view.container.querySelector('[data-task-id="auto-landsat-multi-2"]') as HTMLElement;
+    assert.equal(lsRow.textContent?.includes("云量"), false);
+    assert.equal(lsRow.textContent?.toLowerCase().includes("cloud"), false);
+    assert.equal(lsRow.textContent?.includes("15.2"), false);
+    assert.equal(lsRow.textContent?.includes("3.8"), false);
+    for (const forbidden of ["雷达影像", "光学影像", "辅助数据", "大气校正数据"]) {
+      assert.equal(view.container.textContent?.includes(forbidden), false);
+    }
+
+    // Progress tick (done_bytes advances while revision/status unchanged) must NOT fire duplicate taskPage IPC calls
+    const callsBeforeTick = taskPageCalls["auto-nisar-full-2"] ?? 0;
+    assert.equal(callsBeforeTick, 1);
+    view.rerender(
+      <I18nProvider>
+        <DesktopDownloadDrawer
+          open
+          variant="page"
+          tasks={[
+            { ...nisarFullTask, done_bytes: 500_000 },
+            s1MultiTask,
+            landsatMultiTask,
+            demTask,
+          ]}
+        />
+      </I18nProvider>,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(taskPageCalls["auto-nisar-full-2"], 1);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
