@@ -68,6 +68,7 @@ import {
   buildTaskManifestCsvContent,
   buildTaskManifestCsvFileName,
   classifyDetailTaskKind,
+  collectDeliveredFilePaths,
   computeTaskDetailDeliveredBytes,
   demDeliverableRoleI18nKey,
   extractDemDeliverables,
@@ -2048,6 +2049,7 @@ export function TaskDetailView({
   const [itemQuery, setItemQuery] = useState("");
   const [itemStatusFilter, setItemStatusFilter] = useState<"all" | "completed" | "failed">("all");
   const [listCopyCount, setListCopyCount] = useState<number | null>(null);
+  const [pathsCopying, setPathsCopying] = useState(false);
   const [copiedItemKey, setCopiedItemKey] = useState<string | null>(null);
   const [csvExporting, setCsvExporting] = useState(false);
   const [csvExportFeedback, setCsvExportFeedback] = useState<
@@ -2055,6 +2057,7 @@ export function TaskDetailView({
     | { kind: "error"; message: string }
     | null
   >(null);
+  const activeTaskEpochRef = useRef(0);
 
   const detailKind = useMemo(() => classifyDetailTaskKind(task), [task]);
   const isGacos = detailKind === "gacos";
@@ -2104,12 +2107,14 @@ export function TaskDetailView({
     setCopyState("idle");
     setPathCopyState("idle");
     setPreviewItem(null);
+    setPathsCopying(false);
     setCsvExporting(false);
     setCsvExportFeedback(null);
   }, [task.task_id]);
 
   useEffect(() => {
     let cancelled = false;
+    activeTaskEpochRef.current += 1;
     setTaskPage(null);
     setEvents([]);
     setGacosStatus(null);
@@ -2172,6 +2177,7 @@ export function TaskDetailView({
     void loadDetails();
     return () => {
       cancelled = true;
+      activeTaskEpochRef.current += 1;
     };
   }, [task.task_id, task.revision, detailKind]);
 
@@ -2314,29 +2320,108 @@ export function TaskDetailView({
     });
   }, [pageItems, itemQuery, itemStatusFilter, outputDir]);
 
-  const deliveredFilePaths = useMemo(() => {
-    const seen = new Set<string>();
-    const paths: string[] = [];
-    for (const entry of filteredPageItems) {
-      const resolved = resolveDeliveredFilePath(entry, outputDir);
-      if (resolved && !seen.has(resolved)) {
-        seen.add(resolved);
-        paths.push(resolved);
-      }
+  const loadedDeliveredPaths = useMemo(
+    () => collectDeliveredFilePaths(pageItems, outputDir),
+    [pageItems, outputDir],
+  );
+  const hasCompletedTaskItems =
+    (task.completed_items_count ?? 0) > 0 || itemCounts.completed > 0 || itemCounts.skipped > 0;
+  const canCopyAllPaths =
+    loadedDeliveredPaths.length > 0 || (isPageTruncated && hasCompletedTaskItems);
+
+  const loadAllTaskItems = async (
+    errorFallback: string,
+  ): Promise<
+    | { ok: true; items: NonNullable<typeof taskPage>["items"] }
+    | { ok: false; cancelled: boolean; error: string }
+  > => {
+    const requestEpoch = activeTaskEpochRef.current;
+    const targetTaskId = task.task_id;
+    const targetRevision = task.revision;
+
+    const hasValidPage0 =
+      taskPage !== null &&
+      taskPage.task_id === targetTaskId &&
+      taskPage.revision === targetRevision &&
+      taskPage.page_index === 0;
+    if (hasValidPage0 && taskPage.total_count <= taskPage.items.length) {
+      return { ok: true, items: taskPage.items };
     }
-    return paths;
-  }, [filteredPageItems, outputDir]);
+
+    const collected =
+      hasValidPage0 && taskPage.page_size === MAX_UI_TASK_PAGE_SIZE ? [...taskPage.items] : [];
+    let pageIndex = collected.length > 0 ? 1 : 0;
+    let expectedTotal = hasValidPage0 ? taskPage.total_count : Number.POSITIVE_INFINITY;
+    const maxPagesGuard = 1000;
+
+    while (collected.length < expectedTotal && pageIndex < maxPagesGuard) {
+      if (activeTaskEpochRef.current !== requestEpoch) {
+        return { ok: false, cancelled: true, error: "" };
+      }
+      const pageRes = await loadApplicationTaskPage({
+        task_id: targetTaskId,
+        expected_revision: targetRevision,
+        page_index: pageIndex,
+        page_size: MAX_UI_TASK_PAGE_SIZE,
+      });
+      if (activeTaskEpochRef.current !== requestEpoch) {
+        return { ok: false, cancelled: true, error: "" };
+      }
+      if (!pageRes.ok) {
+        const messageZh =
+          "message_zh" in pageRes && typeof pageRes.message_zh === "string"
+            ? pageRes.message_zh.trim()
+            : "";
+        const error =
+          messageZh ||
+          (pageRes.context ? `${errorFallback} (${pageRes.context})` : pageRes.error || errorFallback);
+        return { ok: false, cancelled: false, error };
+      }
+      expectedTotal = pageRes.page.total_count;
+      if (pageRes.page.items.length === 0) {
+        if (collected.length < expectedTotal) {
+          return { ok: false, cancelled: false, error: errorFallback };
+        }
+        break;
+      }
+      collected.push(...pageRes.page.items);
+      pageIndex += 1;
+    }
+    return { ok: true, items: collected };
+  };
 
   const handleCopyAllPaths = async () => {
-    if (deliveredFilePaths.length === 0) return;
+    if (!canCopyAllPaths || pathsCopying) return;
+    const requestEpoch = activeTaskEpochRef.current;
+    setPathsCopying(true);
+    setActionError(null);
     try {
+      const allRes = await loadAllTaskItems(t("downloads.detail.copyFailed"));
+      if (activeTaskEpochRef.current !== requestEpoch) return;
+      if (!allRes.ok) {
+        if (!allRes.cancelled) {
+          setActionError(allRes.error || t("downloads.detail.copyFailed"));
+        }
+        return;
+      }
+      const allDeliveredPaths = collectDeliveredFilePaths(allRes.items, outputDir);
+      if (allDeliveredPaths.length === 0) return;
       const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
       if (!clipboard || typeof clipboard.writeText !== "function") return;
-      await clipboard.writeText(deliveredFilePaths.join("\n"));
-      setListCopyCount(deliveredFilePaths.length);
+      await clipboard.writeText(allDeliveredPaths.join("\n"));
+      if (activeTaskEpochRef.current !== requestEpoch) return;
+      setListCopyCount(allDeliveredPaths.length);
       window.setTimeout(() => setListCopyCount(null), 2000);
-    } catch {
-      // Ignore clipboard failure
+    } catch (err: unknown) {
+      if (activeTaskEpochRef.current === requestEpoch) {
+        setActionError(
+          err instanceof Error && err.message ? err.message : t("downloads.detail.copyFailed"),
+        );
+      }
+    } finally {
+      if (activeTaskEpochRef.current === requestEpoch) {
+        setPathsCopying(false);
+      }
     }
   };
 
@@ -2353,19 +2438,33 @@ export function TaskDetailView({
   };
 
   const handleExportCsv = async () => {
-    if (filteredPageItems.length === 0 || csvExporting) return;
-    const csvContent = buildTaskManifestCsvContent(filteredPageItems, outputDir);
-    const suggestedFileName = buildTaskManifestCsvFileName(task.task_id);
+    if (pageItems.length === 0 || csvExporting) return;
+    const requestEpoch = activeTaskEpochRef.current;
+    setCsvExporting(true);
+    setCsvExportFeedback(null);
+    try {
+      const allRes = await loadAllTaskItems(t("downloads.detail.exportCsvFailed"));
+      if (activeTaskEpochRef.current !== requestEpoch) return;
+      if (!allRes.ok) {
+        if (!allRes.cancelled) {
+          setCsvExportFeedback({
+            kind: "error",
+            message: allRes.error || t("downloads.detail.exportCsvFailed"),
+          });
+        }
+        return;
+      }
 
-    if (isTauriDesktopHost()) {
-      setCsvExporting(true);
-      setCsvExportFeedback(null);
-      try {
+      const csvContent = buildTaskManifestCsvContent(allRes.items, outputDir);
+      const suggestedFileName = buildTaskManifestCsvFileName(task.task_id);
+
+      if (isTauriDesktopHost()) {
         const result = await exportApplicationDownloadTaskManifestCsv({
           task_id: task.task_id,
           csv_content: csvContent,
           suggested_file_name: suggestedFileName,
         });
+        if (activeTaskEpochRef.current !== requestEpoch) return;
         if (result.ok) {
           setCsvExportFeedback({
             kind: "success",
@@ -2384,26 +2483,30 @@ export function TaskDetailView({
               : result.error || t("downloads.detail.exportCsvFailed"));
           setCsvExportFeedback({ kind: "error", message });
         }
-      } catch (err: unknown) {
+        return;
+      }
+
+      if (typeof document === "undefined") return;
+      const blob = new Blob([`\uFEFF${csvContent}`], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = suggestedFileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      if (activeTaskEpochRef.current === requestEpoch) {
         const message =
           err instanceof Error && err.message ? err.message : t("downloads.detail.exportCsvFailed");
         setCsvExportFeedback({ kind: "error", message });
-      } finally {
+      }
+    } finally {
+      if (activeTaskEpochRef.current === requestEpoch) {
         setCsvExporting(false);
       }
-      return;
     }
-
-    if (typeof document === "undefined") return;
-    const blob = new Blob([`\uFEFF${csvContent}`], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = suggestedFileName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
   };
 
   const demRawDownloadOnly = useMemo(
@@ -3243,21 +3346,22 @@ export function TaskDetailView({
                   <button
                     type="button"
                     data-testid="imagery-copy-all-paths-btn"
-                    disabled={deliveredFilePaths.length === 0}
+                    disabled={!canCopyAllPaths || pathsCopying}
+                    aria-busy={pathsCopying}
                     title={
-                      deliveredFilePaths.length === 0
+                      !canCopyAllPaths
                         ? t("downloads.detail.noDeliveredFilesToCopy")
                         : t("downloads.detail.copyAllPaths")
                     }
                     onClick={() => void handleCopyAllPaths()}
                     className={cn(
                       "inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold",
-                      deliveredFilePaths.length === 0
+                      !canCopyAllPaths || pathsCopying
                         ? "text-sp-text-muted opacity-50 cursor-not-allowed"
                         : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer",
                     )}
                   >
-                    <Copy className="h-3 w-3" />
+                    {pathsCopying ? <Loader2 className="h-3 w-3 animate-spin" /> : <Copy className="h-3 w-3" />}
                     <span>
                       {listCopyCount !== null
                         ? t("downloads.detail.copiedCount", { count: listCopyCount })
@@ -3267,16 +3371,17 @@ export function TaskDetailView({
                   <button
                     type="button"
                     data-testid="imagery-export-csv-btn"
-                    disabled={filteredPageItems.length === 0 || csvExporting}
+                    disabled={pageItems.length === 0 || csvExporting}
+                    aria-busy={csvExporting}
                     onClick={() => void handleExportCsv()}
                     className={cn(
                       "inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold",
-                      filteredPageItems.length === 0 || csvExporting
+                      pageItems.length === 0 || csvExporting
                         ? "text-sp-text-muted opacity-50 cursor-not-allowed"
                         : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer",
                     )}
                   >
-                    <Download className="h-3 w-3" />
+                    {csvExporting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
                     <span>{t("downloads.detail.exportCsv")}</span>
                   </button>
                 </div>

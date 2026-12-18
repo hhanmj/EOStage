@@ -30,6 +30,25 @@ pub struct ExportDownloadTaskManifestCsvResponse {
     pub directory: String,
 }
 
+const RESERVED_WINDOWS_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_windows_reserved_device_name(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    if stem.is_empty() {
+        return false;
+    }
+    let upper = stem.to_ascii_uppercase();
+    RESERVED_WINDOWS_DEVICE_NAMES.contains(&upper.as_str())
+}
+
 fn sanitize_task_id_stem(task_id: &str) -> String {
     let sanitized: String = task_id
         .chars()
@@ -56,8 +75,17 @@ fn validate_task_id(task_id: &str) -> Result<(), ApplicationServiceError> {
         || task_id.chars().any(char::is_control)
         || task_id.contains('/')
         || task_id.contains('\\')
+        || task_id.contains(':')
         || task_id.contains("..")
+        || !task_id.chars().any(|ch| ch.is_ascii_alphanumeric())
+        || is_windows_reserved_device_name(task_id)
     {
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: "manifest csv task id is invalid".to_owned(),
+        });
+    }
+    let stem = sanitize_task_id_stem(task_id);
+    if is_windows_reserved_device_name(&stem) {
         return Err(ApplicationServiceError::InvalidRequest {
             reason: "manifest csv task id is invalid".to_owned(),
         });
@@ -65,12 +93,41 @@ fn validate_task_id(task_id: &str) -> Result<(), ApplicationServiceError> {
     Ok(())
 }
 
+fn is_safe_manifest_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        && !is_windows_reserved_device_name(segment)
+}
+
+fn is_task_owned_manifest_stem(stem: &str, task_stem: &str) -> bool {
+    if !is_safe_manifest_segment(stem) {
+        return false;
+    }
+    if stem == format!("{task_stem}-manifest")
+        || stem == format!("{task_stem}_manifest")
+        || stem == format!("eostage_manifest_{task_stem}")
+        || stem == format!("eostage-manifest-{task_stem}")
+    {
+        return true;
+    }
+    if let Some(slug) = stem.strip_suffix(&format!("_{task_stem}_manifest")) {
+        return is_safe_manifest_segment(slug);
+    }
+    if let Some(slug) = stem.strip_suffix(&format!("-{task_stem}-manifest")) {
+        return is_safe_manifest_segment(slug);
+    }
+    false
+}
+
 fn resolve_manifest_file_name(
     task_id: &str,
     suggested_file_name: Option<&str>,
 ) -> Result<String, ApplicationServiceError> {
+    let task_stem = sanitize_task_id_stem(task_id);
     match suggested_file_name {
-        None => Ok(format!("{}-manifest.csv", sanitize_task_id_stem(task_id))),
+        None => Ok(format!("{task_stem}-manifest.csv")),
         Some(raw) => {
             if raw.is_empty()
                 || raw.trim() != raw
@@ -81,14 +138,22 @@ fn resolve_manifest_file_name(
                 || raw.contains(':')
                 || raw.contains("..")
                 || raw.starts_with('.')
+                || is_windows_reserved_device_name(raw)
             {
                 return Err(ApplicationServiceError::InvalidRequest {
                     reason: "manifest csv filename is invalid".to_owned(),
                 });
             }
-            if !raw.to_ascii_lowercase().ends_with(".csv") || raw.len() <= 4 {
+            if raw.len() <= 4 || !raw[raw.len() - 4..].eq_ignore_ascii_case(".csv") {
                 return Err(ApplicationServiceError::InvalidRequest {
                     reason: "manifest csv filename must end with .csv".to_owned(),
+                });
+            }
+            let stem = &raw[..raw.len() - 4];
+            if !is_task_owned_manifest_stem(stem, &task_stem) {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv filename must belong to the requested task manifest"
+                        .to_owned(),
                 });
             }
             Ok(raw.to_owned())
@@ -182,60 +247,131 @@ fn ensure_target_not_symlink_or_dir(target: &Path) -> Result<(), ApplicationServ
     }
 }
 
+struct OwnedTempFile<'a> {
+    path: Option<&'a Path>,
+}
+
+impl<'a> OwnedTempFile<'a> {
+    fn arm(path: &'a Path) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for OwnedTempFile<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn create_unique_temp_path(dir: &Path, file_name: &str) -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        ".{file_name}.tmp-{}-{nonce}-{seq}",
+        std::process::id()
+    ))
+}
+
+fn replace_target_file(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn write_opened_temp_and_replace<F>(
+    mut file: fs::File,
+    temp_path: &Path,
+    target_path: &Path,
+    payload: &[u8],
+    replace_fn: F,
+) -> Result<(), ApplicationServiceError>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    // Cleanup is armed only after `create_new(true)` succeeded, so we never
+    // unlink a pre-existing file owned by another process or writer.
+    let owned_temp = OwnedTempFile::arm(temp_path);
+
+    file.write_all(payload)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| ApplicationServiceError::InvalidRequest {
+            reason: format!("manifest csv could not be written ({})", err.kind()),
+        })?;
+    drop(file);
+
+    ensure_target_not_symlink_or_dir(target_path)?;
+
+    // Replace atomically in place without unlinking `target_path` beforehand.
+    replace_fn(temp_path, target_path).map_err(|err| ApplicationServiceError::InvalidRequest {
+        reason: format!("manifest csv could not be saved ({})", err.kind()),
+    })?;
+    owned_temp.defuse();
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_atomic_csv_with_replacer<F>(
+    temp_path: &Path,
+    target_path: &Path,
+    payload: &[u8],
+    replace_fn: F,
+) -> Result<(), ApplicationServiceError>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(temp_path)
+        .map_err(|err| ApplicationServiceError::InvalidRequest {
+            reason: format!("manifest csv could not be written ({})", err.kind()),
+        })?;
+    write_opened_temp_and_replace(file, temp_path, target_path, payload, replace_fn)
+}
+
 fn write_atomic_csv(
     dir: &Path,
     file_name: &str,
     target_path: &Path,
     payload: &[u8],
 ) -> Result<(), ApplicationServiceError> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let seq = TEMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = dir.join(format!(
-        ".{file_name}.tmp-{}-{nonce}-{seq}",
-        std::process::id()
-    ));
-
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
+    const MAX_TEMP_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let temp_path = create_unique_temp_path(dir, file_name);
+        let file = match OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&temp_path)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ApplicationServiceError::InvalidRequest {
-            reason: format!("manifest csv could not be written ({})", err.kind()),
-        });
-    }
-
-    if let Err(err) = ensure_target_not_symlink_or_dir(target_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&temp_path, target_path) {
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            if let Err(check_err) = ensure_target_not_symlink_or_dir(target_path) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(check_err);
+            .open(&temp_path)
+        {
+            Ok(file) => file,
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_TEMP_ATTEMPTS =>
+            {
+                continue;
             }
-            if fs::remove_file(target_path).is_ok() && fs::rename(&temp_path, target_path).is_ok() {
-                return Ok(());
+            Err(err) => {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: format!("manifest csv could not be written ({})", err.kind()),
+                });
             }
-        }
-        let _ = fs::remove_file(&temp_path);
-        return Err(ApplicationServiceError::InvalidRequest {
-            reason: format!("manifest csv could not be saved ({})", err.kind()),
-        });
+        };
+        return write_opened_temp_and_replace(
+            file,
+            &temp_path,
+            target_path,
+            payload,
+            replace_target_file,
+        );
     }
-    Ok(())
+    unreachable!("MAX_TEMP_ATTEMPTS loop always returns")
 }
 
 impl ApplicationService {
@@ -404,6 +540,23 @@ mod tests {
             "manifest.txt",
             ".csv",
             "",
+            // Arbitrary filenames not anchored to task-1's manifest pattern
+            "other.csv",
+            "manifest.csv",
+            "task-2-manifest.csv",
+            "task-1.csv",
+            "task-1-other.csv",
+            "task-1..csv",
+            // Windows reserved device names
+            "CON.csv",
+            "prn.csv",
+            "AUX.csv",
+            "nul.csv",
+            "COM1.csv",
+            "com9.csv",
+            "LPT1.csv",
+            "lpt9.csv",
+            "CON.task-1.csv",
         ] {
             let err = service
                 .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
@@ -415,11 +568,13 @@ mod tests {
             assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST", "{bad_name}");
             assert!(
                 !output_root.exists(),
-                "rejected filename must not create output_root"
+                "rejected filename '{bad_name}' must not create output_root"
             );
         }
 
-        for bad_task in ["../task", "task/1", "task\\1", ""] {
+        for bad_task in [
+            "../task", "task/1", "task\\1", "", "___", "CON", "nul", "COM1", "LPT9",
+        ] {
             let err = service
                 .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
                     task_id: bad_task.to_owned(),
@@ -430,9 +585,70 @@ mod tests {
             assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST", "{bad_task}");
             assert!(
                 !output_root.exists(),
-                "rejected task_id must not create output_root"
+                "rejected task_id '{bad_task}' must not create output_root"
             );
         }
+    }
+
+    #[test]
+    fn manifest_export_accepts_task_owned_manifest_patterns_and_preserves_files_on_temp_or_replace_failure(
+    ) {
+        let dir = TempDirGuard::new("atomic-guards");
+        let output_root = dir.path().join("atomic-downloads");
+        fs::create_dir_all(&output_root).unwrap();
+
+        // Task-owned patterns accept prefixed slug or canonical names
+        assert_eq!(
+            resolve_manifest_file_name("task-1", Some("task-1-manifest.csv")).unwrap(),
+            "task-1-manifest.csv"
+        );
+        assert_eq!(
+            resolve_manifest_file_name("task-1", Some("eostage_manifest_task-1.csv")).unwrap(),
+            "eostage_manifest_task-1.csv"
+        );
+        assert_eq!(
+            resolve_manifest_file_name("task-1", Some("nisar_task-1_manifest.csv")).unwrap(),
+            "nisar_task-1_manifest.csv"
+        );
+
+        // Bug A guard: if temp_path already exists before create_new(true), it must NOT be unlinked.
+        let occupied_temp = output_root.join(".task-1-manifest.csv.tmp-existing");
+        fs::write(&occupied_temp, "do-not-delete").unwrap();
+        let target_path = output_root.join("task-1-manifest.csv");
+        let err_a = write_atomic_csv_with_replacer(
+            &occupied_temp,
+            &target_path,
+            b"new",
+            replace_target_file,
+        )
+        .unwrap_err();
+        assert_eq!(err_a.code(), "V3_APPLICATION_INVALID_REQUEST");
+        assert!(
+            occupied_temp.exists(),
+            "pre-existing temp file not created by us must remain intact"
+        );
+        assert_eq!(fs::read_to_string(&occupied_temp).unwrap(), "do-not-delete");
+
+        // Bug B guard: if replacement fails, existing manifest at target_path must remain intact.
+        fs::write(&target_path, "prior-manifest-content").unwrap();
+        let fresh_temp = output_root.join(".task-1-manifest.csv.tmp-fresh");
+        let err_b = write_atomic_csv_with_replacer(
+            &fresh_temp,
+            &target_path,
+            b"replacement-content",
+            |_src, _dst| Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+        )
+        .unwrap_err();
+        assert_eq!(err_b.code(), "V3_APPLICATION_INVALID_REQUEST");
+        assert!(
+            !fresh_temp.exists(),
+            "our newly created temp file must be cleaned up on replacement failure"
+        );
+        assert_eq!(
+            fs::read_to_string(&target_path).unwrap(),
+            "prior-manifest-content",
+            "existing manifest must never be deleted when replacement fails"
+        );
     }
 
     #[cfg(unix)]

@@ -2850,3 +2850,203 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
     clearTestDesktopShellBridge();
   }
 });
+
+test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfiltered and abort cleanly on page-1 failure", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const clipboardWrites: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  const makeItem = (ordinal: number, completed: boolean, label: string) => ({
+    ordinal,
+    checked: true,
+    status: (completed ? "completed" : "failed") as "completed" | "failed",
+    bytes_completed: completed ? 1024 : 0,
+    total_bytes: completed ? 1024 : null,
+    source_total_bytes: null,
+    bytes_per_second: 0,
+    attempt: 1,
+    destination: completed ? `/mnt/EXT_DRIVE/${label}` : "/mnt/EXT_DRIVE",
+    failure: completed ? null : { code: "DL001", reason_zh: "连接超时", retryable: true },
+    started_at: "2026-12-18T01:00:00Z",
+    finished_at: "2026-12-18T01:01:00Z",
+    retryable: !completed,
+    local_reuse: null,
+    orbit_recheck: null,
+    item: {
+      item_id: `item-${ordinal}`,
+      provider_id: "nisar_hdf5_subset",
+      display_name: label,
+      acquisition_datetime: "2026-12-13T21:11:05.000000Z",
+      footprint_geojson: null,
+      metadata: {},
+      payload: {},
+      asset_access: null,
+      execution_policy: null,
+    },
+  });
+
+  const page0Items = Array.from({ length: 100 }, (_, i) =>
+    makeItem(i, i === 99, i === 99 ? "NISAR_PAGE0_ITEM99.h5" : `NISAR_PAGE0_FAIL_${i}.h5`),
+  );
+  const page1Items = [
+    makeItem(100, true, "NISAR_PAGE1_ITEM100.h5"),
+    makeItem(101, false, "NISAR_PAGE1_FAIL_101.h5"),
+  ];
+
+  const fetchedPageIndices: number[] = [];
+  const exportCalls: Array<{ task_id: string; csv_content: string; suggested_file_name?: string | null }> = [];
+  let failPage1 = false;
+  let slowPage1Gate: Promise<void> | null = null;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        fetchedPageIndices.push(request.page_index);
+        if (request.page_index === 1) {
+          if (slowPage1Gate) {
+            await slowPage1Gate;
+          }
+          if (failPage1) {
+            return {
+              ok: false,
+              error: "分页读取失败",
+              code: "V3_STORE_IO",
+              context: "page 1 read failed",
+            };
+          }
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: request.expected_revision,
+              page_index: 1,
+              page_size: request.page_size,
+              total_count: 102,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: page1Items,
+            },
+          };
+        }
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: request.expected_revision,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 102,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: page0Items,
+          },
+        };
+      },
+      exportDownloadTaskManifestCsv: async (request) => {
+        exportCalls.push(request);
+        return {
+          ok: true,
+          output_path: `/mnt/EXT_DRIVE/${request.suggested_file_name}`,
+          directory: "/mnt/EXT_DRIVE",
+        };
+      },
+    },
+  });
+
+  try {
+    const multiPageTask = makeParentSarTask({
+      task_id: "task-multipage-1",
+      revision: 9,
+      name: "Multi-page Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "completed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 102,
+      completed_items_count: 2,
+      failed_items_count: 100,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <TaskDetailView task={multiPageTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-copy-all-paths-btn") !== null);
+    });
+    assert.deepEqual(fetchedPageIndices, [0]);
+
+    // Filter down to only failed items in the list UI — task-wide Copy All Paths and CSV Export must ignore UI filter & page truncation.
+    const filterInput = view.getByTestId("imagery-list-search-input") as HTMLInputElement;
+    fireEvent.change(filterInput, { target: { value: "NO_SUCH_FILTER_MATCH" } });
+
+    const copyAllBtn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    const exportCsvBtn = view.getByTestId("imagery-export-csv-btn") as HTMLButtonElement;
+    assert.equal(copyAllBtn.disabled, false);
+    assert.equal(exportCsvBtn.disabled, false);
+
+    // 1. Copy All File Paths fetches page 1 without redundantly re-fetching page 0 and copies page 0 + page 1 concrete paths
+    fireEvent.click(copyAllBtn);
+    await waitFor(() => {
+      assert.equal(clipboardWrites.length, 1);
+    });
+    assert.deepEqual(fetchedPageIndices, [0, 1]);
+    assert.equal(
+      clipboardWrites[0],
+      "/mnt/EXT_DRIVE/NISAR_PAGE0_ITEM99.h5\n/mnt/EXT_DRIVE/NISAR_PAGE1_ITEM100.h5",
+    );
+
+    // 2. CSV Export disables button while loading page 1, fetches page 1, and exports all 102 rows (header + 102 items)
+    let gateResolve!: () => void;
+    slowPage1Gate = new Promise<void>((resolve) => {
+      gateResolve = resolve;
+    });
+
+    fireEvent.click(exportCsvBtn);
+    await waitFor(() => {
+      assert.equal(exportCsvBtn.disabled, true);
+    });
+    slowPage1Gate = null;
+    gateResolve();
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-csv-export-success") !== null);
+    });
+    assert.equal(exportCalls.length, 1);
+    const exportedLines = exportCalls[0]!.csv_content.split("\n");
+    assert.equal(exportedLines.length, 103); // 1 header + 102 rows
+    assert.ok(exportCalls[0]!.csv_content.includes("/mnt/EXT_DRIVE/NISAR_PAGE0_ITEM99.h5"));
+    assert.ok(exportCalls[0]!.csv_content.includes("/mnt/EXT_DRIVE/NISAR_PAGE1_ITEM100.h5"));
+    assert.ok(exportCalls[0]!.csv_content.includes("NISAR_PAGE1_FAIL_101.h5"));
+
+    // 3. Page 1 failure aborts cleanly without invoking exportDownloadTaskManifestCsv
+    failPage1 = true;
+    const callsBeforeError = exportCalls.length;
+    fireEvent.click(exportCsvBtn);
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
+    });
+    assert.equal(exportCalls.length, callsBeforeError);
+    assert.ok(view.getByTestId("imagery-csv-export-error").textContent?.includes("page 1 read failed"));
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+    clearTestDesktopShellBridge();
+  }
+});

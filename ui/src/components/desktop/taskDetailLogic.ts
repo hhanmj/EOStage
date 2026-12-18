@@ -376,6 +376,38 @@ export interface ManifestCsvItemLike {
   };
 }
 
+const CSV_FORMULA_DIRECT_TRIGGER = /^[\t\r=+\-@]/;
+const CSV_FORMULA_LEADING_SPACE_TRIGGER = /^[\s\u0000-\u001f]+[=+\-@]/;
+
+/**
+ * RFC 4180 CSV cell serializer with spreadsheet formula injection neutralization.
+ * Prefixes `'` whenever a cell starts with `=`, `+`, `-`, `@`, `\t`, `\r` (or
+ * leading whitespace/control characters followed by a formula operator).
+ */
+export function escapeCsvCell(value: string): string {
+  const neutralized =
+    CSV_FORMULA_DIRECT_TRIGGER.test(value) || CSV_FORMULA_LEADING_SPACE_TRIGGER.test(value)
+      ? `'${value}`
+      : value;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
+export function collectDeliveredFilePaths(
+  items: ReadonlyArray<{ destination?: string | null; status?: string | null }>,
+  taskDestinationRoot?: string | null,
+): string[] {
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const entry of items) {
+    const resolved = resolveDeliveredFilePath(entry, taskDestinationRoot);
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      paths.push(resolved);
+    }
+  }
+  return paths;
+}
+
 export function buildTaskManifestCsvFileName(taskId: string): string {
   const stem = taskId.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "task";
   return `${stem}-manifest.csv`;
@@ -385,7 +417,6 @@ export function buildTaskManifestCsvContent(
   items: readonly ManifestCsvItemLike[],
   taskDestinationRoot?: string | null,
 ): string {
-  const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`;
   const header = [
     "filename",
     "scene_id",
@@ -409,16 +440,16 @@ export function buildTaskManifestCsvContent(
     const startedAt = formatTaskTimestamp(entry.started_at) ?? "";
     const finishedAt = formatTaskTimestamp(entry.finished_at) ?? "";
     return [
-      escapeCsv(filename),
-      escapeCsv(entry.item.item_id),
-      escapeCsv(entry.status),
+      escapeCsvCell(filename),
+      escapeCsvCell(entry.item.item_id),
+      escapeCsvCell(entry.status),
       String(entry.bytes_completed ?? 0),
       entry.total_bytes != null ? String(entry.total_bytes) : "",
-      escapeCsv(formatAcquisitionTimestamp(entry.item.acquisition_datetime)),
-      escapeCsv(startedAt),
-      escapeCsv(finishedAt),
-      escapeCsv(deliveredPath ?? ""),
-      escapeCsv(entry.failure?.reason_zh ?? ""),
+      escapeCsvCell(formatAcquisitionTimestamp(entry.item.acquisition_datetime)),
+      escapeCsvCell(startedAt),
+      escapeCsvCell(finishedAt),
+      escapeCsvCell(deliveredPath ?? ""),
+      escapeCsvCell(entry.failure?.reason_zh ?? ""),
     ].join(",");
   });
   return [header, ...rows].join("\n");
