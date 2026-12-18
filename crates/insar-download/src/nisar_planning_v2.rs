@@ -7775,7 +7775,10 @@ fn build_proposed_plan_v2(
     inventory: &NisarSubsetVerifiedMetadataInventoryV2,
 ) -> Result<NisarSubsetPlanV2, NisarSubsetPlanningErrorV2> {
     let graph = build_nisar_subset_source_dependency_graph_v2(inventory).map_err(|error| {
-        set_nisar_v2_planning_diagnostic(format!("dependency graph build failed ({error})"));
+        set_nisar_v2_planning_diagnostic(format!(
+            "dependency graph build failed ({})",
+            error.diagnostic_code()
+        ));
         NisarSubsetPlanningErrorV2::DependencyGraphInvalid
     })?;
     if graph
@@ -7803,7 +7806,10 @@ fn build_proposed_plan_v2(
         },
     )
     .map_err(|error| {
-        set_nisar_v2_planning_diagnostic(format!("plan build failed ({error})"));
+        set_nisar_v2_planning_diagnostic(format!(
+            "plan build failed ({})",
+            error.diagnostic_code()
+        ));
         NisarSubsetPlanningErrorV2::FinalPlanInvalid
     })
 }
@@ -7883,7 +7889,10 @@ fn validate_plan_binding(
     intent: &NisarSubsetPreparedIntentEnvelopeV2,
 ) -> Result<(), NisarSubsetPlanningErrorV2> {
     plan.validate().map_err(|error| {
-        set_nisar_v2_planning_diagnostic(format!("plan validate failed ({error})"));
+        set_nisar_v2_planning_diagnostic(format!(
+            "plan validate failed ({})",
+            error.diagnostic_code()
+        ));
         NisarSubsetPlanningErrorV2::FrozenPlanInvalid
     })?;
     let mut mismatches = Vec::new();

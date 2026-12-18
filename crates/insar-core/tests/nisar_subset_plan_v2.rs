@@ -1779,3 +1779,51 @@ fn tampered_effective_geometry_beyond_quantization_tolerance_and_concave_bridge_
         ))
     );
 }
+
+#[test]
+fn diagnostic_code_returns_static_labels_without_leaking_untrusted_node_names() {
+    let mut graph = dependency_graph();
+    graph.nodes.push(NisarSubsetSourceDependencyNodeV2 {
+        source_path: "/group/Bearer abc123".to_owned(),
+        kind: NisarSubsetSourceDependencyNodeKindV2::Unknown,
+        attribute_name: None,
+    });
+    let err = NisarSubsetPlanV2::build_from_prepared_intent(
+        NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+            source_product_identity: validated_product_identity(),
+            source_asset_identity: asset_identity(),
+            source_capability: source_capability(),
+            source_footprint: rectangle(120.0, 20.0, 122.0, 22.0),
+            requested_geometry: rectangle(120.2, 20.2, 121.2, 21.2),
+            selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: vec![NisarSubsetFrequency::A],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .unwrap(),
+        graph,
+        metadata_evidence(vec![]),
+    )
+    .unwrap_err();
+    let code = err.diagnostic_code();
+    assert_eq!(code, "unknown_dependency_node");
+    assert!(!code.contains("Bearer") && !code.contains("abc123") && !code.contains("/group"));
+    assert_eq!(
+        NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the frozen source footprint".to_owned()
+        )
+        .diagnostic_code(),
+        "effective_outside_source_footprint"
+    );
+    assert_eq!(
+        NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the requested geometry".to_owned()
+        )
+        .diagnostic_code(),
+        "effective_outside_requested_geometry"
+    );
+    assert_eq!(
+        NisarSubsetPlanV2Error::IdentityMismatch("/group/Bearer abc123".to_owned())
+            .diagnostic_code(),
+        "identity_mismatch"
+    );
+}

@@ -92,6 +92,131 @@ pub enum NisarSubsetPlanV2Error {
     PlanTooLarge,
 }
 
+impl NisarSubsetPlanV2Error {
+    /// Returns a fixed static diagnostic code suitable for persisted logs
+    /// without interpolating dynamic paths, node names, or untrusted text.
+    pub fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::GeometryInvalid { geometry, reason } => match (geometry, reason) {
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidGeoJson,
+                ) => "geometry_invalid_source_geojson",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidCoordinate,
+                ) => "geometry_invalid_source_coordinate",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::CoordinateOutOfRange,
+                ) => "geometry_invalid_source_out_of_range",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::EmptyGeometry,
+                ) => "geometry_invalid_source_empty",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidTopology,
+                ) => "geometry_invalid_source_topology",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+                ) => "geometry_invalid_source_canonicalization",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidGeoJson,
+                ) => "geometry_invalid_requested_geojson",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidCoordinate,
+                ) => "geometry_invalid_requested_coordinate",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::CoordinateOutOfRange,
+                ) => "geometry_invalid_requested_out_of_range",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::EmptyGeometry,
+                ) => "geometry_invalid_requested_empty",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidTopology,
+                ) => "geometry_invalid_requested_topology",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+                ) => "geometry_invalid_requested_canonicalization",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidGeoJson,
+                ) => "geometry_invalid_effective_geojson",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidCoordinate,
+                ) => "geometry_invalid_effective_coordinate",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::CoordinateOutOfRange,
+                ) => "geometry_invalid_effective_out_of_range",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::EmptyGeometry,
+                ) => "geometry_invalid_effective_empty",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidTopology,
+                ) => "geometry_invalid_effective_topology",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+                ) => "geometry_invalid_effective_canonicalization",
+            },
+            Self::AntimeridianUnsupported { geometry } => match geometry {
+                NisarSubsetGeometryRoleV2::SourceFootprint => "antimeridian_unsupported_source",
+                NisarSubsetGeometryRoleV2::Requested => "antimeridian_unsupported_requested",
+                NisarSubsetGeometryRoleV2::Effective => "antimeridian_unsupported_effective",
+            },
+            Self::EmptyEffectiveGeometry => "empty_effective_geometry",
+            Self::SourceIdentityInvalid(_) => "source_identity_invalid",
+            Self::SourceCapabilityInvalid(_) => "source_capability_invalid",
+            Self::PolarizationInvalid(_) => "polarization_invalid",
+            Self::DependencyClosureInvalid(_) => "dependency_closure_invalid",
+            Self::DependencyGraphInvalid(message) => {
+                if message.starts_with("unknown or unclassified source node:") {
+                    "unknown_dependency_node"
+                } else {
+                    "dependency_graph_invalid"
+                }
+            }
+            Self::EstimateInvalid(_) => "estimate_invalid",
+            Self::IdentityMismatch(message) => match message.as_str() {
+                "effective geometry extends outside the frozen source footprint" => {
+                    "effective_outside_source_footprint"
+                }
+                "effective geometry extends outside the requested geometry" => {
+                    "effective_outside_requested_geometry"
+                }
+                "effective geometry is not the source/request intersection" => {
+                    "effective_intersection_mismatch"
+                }
+                "stored geometry is not canonical" => "stored_geometry_not_canonical",
+                "source footprint digest" => "source_footprint_digest_mismatch",
+                "canonical geometry digest" => "canonical_geometry_digest_mismatch",
+                "prepared intent geometry authority" => "prepared_intent_geometry_mismatch",
+                "canonical prepared intent digest" => "prepared_intent_digest_mismatch",
+                "canonical semantic plan digest" => "semantic_plan_digest_mismatch",
+                "plan provenance binding" => "plan_provenance_mismatch",
+                _ if message.starts_with("prepared intent binding:") => {
+                    "prepared_intent_binding_mismatch"
+                }
+                _ => "identity_mismatch",
+            },
+            Self::ContractInvalid(_) => "contract_invalid",
+            Self::PlanTooLarge => "plan_too_large",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NisarSubsetSourceProductIdentityV2 {

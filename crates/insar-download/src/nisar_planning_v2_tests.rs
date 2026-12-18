@@ -15979,7 +15979,7 @@ fn final_plan_invalid_and_binding_diagnostics_preserve_exact_reason() {
     let diagnostic = super::take_last_nisar_v2_planning_diagnostic()
         .expect("FinalPlanInvalid must record the specific inner failure reason");
     assert!(
-        diagnostic.contains("plan build failed") && diagnostic.contains("NISAR_SUBSET_PLAN_V2_"),
+        diagnostic.contains("plan build failed") && diagnostic.contains("contract_invalid"),
         "unexpected diagnostic: {diagnostic}"
     );
 
@@ -15993,8 +15993,48 @@ fn final_plan_invalid_and_binding_diagnostics_preserve_exact_reason() {
     let diagnostic = super::take_last_nisar_v2_planning_diagnostic()
         .expect("validate_plan_binding failure must record the specific reason");
     assert!(
-        diagnostic.contains("plan validate failed"),
+        diagnostic.contains("plan validate failed (")
+            && diagnostic.contains("dependency_closure_invalid"),
         "unexpected diagnostic: {diagnostic}"
+    );
+
+    // Unknown node names must never leak through validate_plan_binding diagnostics
+    // (even plain short words after a slash such as "abc123" in "/group/Bearer abc123").
+    super::clear_nisar_v2_planning_diagnostic();
+    let mut unknown_node_plan = valid_plan.clone();
+    unknown_node_plan.source_dependency_graph.nodes.push(
+        insar_core::NisarSubsetSourceDependencyNodeV2 {
+            source_path: "/group/Bearer abc123".to_owned(),
+            kind: insar_core::NisarSubsetSourceDependencyNodeKindV2::Unknown,
+            attribute_name: None,
+        },
+    );
+    let err = super::validate_plan_binding(&unknown_node_plan, &prepared_envelope).unwrap_err();
+    assert_eq!(err, NisarSubsetPlanningErrorV2::FrozenPlanInvalid);
+    let diagnostic = super::take_last_nisar_v2_planning_diagnostic()
+        .expect("unknown node validation failure must emit static diagnostic code");
+    assert!(
+        diagnostic.contains("unknown_dependency_node"),
+        "expected static variant code, got: {diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("abc123") && !diagnostic.contains("Bearer"),
+        "diagnostic must not leak untrusted node name: {diagnostic}"
+    );
+
+    // Dependency graph build error diagnostic codes must also drop raw node paths.
+    let dep_err =
+        crate::nisar_subset_writer::NisarSubsetSourceDependencyGraphBuildErrorV2::MissingDependency(
+            "/group/Bearer abc123".to_owned(),
+        );
+    assert_eq!(dep_err.diagnostic_code(), "missing_dependency");
+    let conflict_err =
+        crate::nisar_subset_writer::NisarSubsetSourceDependencyGraphBuildErrorV2::ConflictingNode(
+            "/group/Bearer abc123".to_owned(),
+        );
+    assert_eq!(
+        conflict_err.diagnostic_code(),
+        "conflicting_dependency_node"
     );
 
     let mut mismatched_envelope = prepared_envelope.clone();
