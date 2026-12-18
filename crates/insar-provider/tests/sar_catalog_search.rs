@@ -118,10 +118,14 @@ fn sentinel_feature_collection(indices: impl IntoIterator<Item = usize>) -> Valu
 }
 
 fn seasat_feature_at(index: u64, start_time: &str) -> Value {
-    // Mirrors the recorded SEASAT row shape (SS_01502_STD_F2536): the SEASAT
-    // mapper classifies a single .h5 primary from the file-fact map.
+    // Mirrors the recorded SEASAT row shape (SS_01502_STD_F2536): real ASF rows
+    // include a Polygon geometry footprint alongside the single .h5 file-fact map.
     json!({
         "type": "Feature",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[160.0, 10.0], [161.0, 10.0], [161.0, 11.0], [160.0, 11.0], [160.0, 10.0]]]
+        },
         "properties": {
             "productID": format!("SS_FINITE_{index:06}"),
             "granuleName": format!("SS_FINITE_{index:06}"),
