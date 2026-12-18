@@ -181,6 +181,8 @@ export const settings: Messages["settings"] = {
   },
   updates: {
     title: "Software Updates",
+    autoCheckTitle: "Automatically check for updates",
+    autoCheckDescription: "Periodically check official releases and notify you when an update is available without downloading automatically.",
     autoDownloadTitle: "Download and install updates automatically",
     autoDownloadDescription: "Automatically download new releases in the background and launch the installer. Disabled by default.",
   },

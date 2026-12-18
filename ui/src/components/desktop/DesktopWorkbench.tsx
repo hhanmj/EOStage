@@ -257,16 +257,23 @@ import { checkAppUpdate, downloadAndApplyAppUpdate, openExternalUrl } from "@/li
 import {
   type AppUpdateCheckResultView,
   type CoordinatedUpdateCheckOutcome,
+  UPDATE_CHECK_COOLDOWN_MS,
   canInstallInApp,
   isVersionSkipped,
   normalizeVersionTag,
+  readAutoCheckEnabled,
   readAutoUpdateEnabled,
   readLastAutoTriggeredVersion,
   readLastUpdateCheckAt,
+  readSeenUpdateNotificationVersion,
   readSkippedUpdateVersion,
+  resolveInstallSuccessMessage,
+  shouldRecordUpdateCheckCooldown,
+  shouldRunPeriodicUpdateCheck,
   subscribeAutoUpdatePreferenceChanged,
   writeLastAutoTriggeredVersion,
   writeLastUpdateCheckAt,
+  writeSeenUpdateNotificationVersion,
   writeSkippedUpdateVersion,
 } from "@/shell/api/appUpdateUi";
 import {
@@ -1071,16 +1078,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string | null>(() =>
     readSkippedUpdateVersion()
   );
+  const [seenUpdateNotificationVersion, setSeenUpdateNotificationVersion] = useState<
+    string | null
+  >(() => readSeenUpdateNotificationVersion());
+  const [autoCheckEnabled, setAutoCheckEnabled] = useState<boolean>(() =>
+    readAutoCheckEnabled()
+  );
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() =>
     readAutoUpdateEnabled()
   );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateInstallBusyVersion, setUpdateInstallBusyVersion] = useState<string | null>(null);
+  const [updateExitingForInstall, setUpdateExitingForInstall] = useState(false);
   const [updateInstallStatuses, setUpdateInstallStatuses] = useState<
     Record<string, AppUpdateDialogStatusMessage>
   >({});
-  const startupUpdateCheckedRef = useRef(false);
   const updateCheckGenRef = useRef(0);
+  const updateCheckInFlightRef = useRef(false);
   const updateInstallInFlightRef = useRef(false);
   const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
   const updateDialogOpenRef = useRef(false);
@@ -1102,11 +1116,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return () => {
       updateSectionMountedRef.current = false;
       updateCheckGenRef.current += 1;
+      updateCheckInFlightRef.current = false;
     };
   }, []);
 
   useEffect(() => {
     return subscribeAutoUpdatePreferenceChanged(() => {
+      setAutoCheckEnabled(readAutoCheckEnabled());
       setAutoUpdateEnabled(readAutoUpdateEnabled());
     });
   }, []);
@@ -1145,6 +1161,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         delete next[targetVersion];
         return next;
       });
+      let keepLockedForExit = false;
       try {
         const res = await downloadAndApplyAppUpdate({
           version: snapshot.latest_version!,
@@ -1176,9 +1193,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (snapshot.latest_version) {
           writeLastAutoTriggeredVersion(snapshot.latest_version);
         }
-        const okMsg = res.launched
-          ? translate("shell.appUpdate.launchedSuccess")
-          : translate("shell.appUpdate.downloadedFallback");
+        if (res.should_exit) {
+          keepLockedForExit = true;
+          setUpdateExitingForInstall(true);
+        }
+        const okMsg = resolveInstallSuccessMessage(res, translate);
         if (targetVersion) {
           setUpdateInstallStatuses((prev) => ({
             ...prev,
@@ -1212,7 +1231,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
       } finally {
         autoTriggeredInFlightVersionRef.current = null;
-        updateInstallInFlightRef.current = false;
+        if (!keepLockedForExit) {
+          updateInstallInFlightRef.current = false;
+        }
         if (updateSectionMountedRef.current) {
           setUpdateInstallBusyVersion(null);
         }
@@ -1224,44 +1245,52 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const runCoordinatedUpdateCheck =
     useCallback(async (): Promise<CoordinatedUpdateCheckOutcome> => {
       const gen = ++updateCheckGenRef.current;
-      const res = await checkAppUpdate();
-      if (!updateSectionMountedRef.current || updateCheckGenRef.current !== gen) {
-        return { stale: true };
+      updateCheckInFlightRef.current = true;
+      try {
+        const res = await checkAppUpdate();
+        if (!updateSectionMountedRef.current || updateCheckGenRef.current !== gen) {
+          return { stale: true };
+        }
+        if (!res) {
+          return { stale: false, result: null };
+        }
+        // Only record the 6-hour cooldown after a definitive release status; never silence checks after offline/transient errors.
+        if (shouldRecordUpdateCheckCooldown(res.status)) {
+          writeLastUpdateCheckAt(Date.now());
+          latestUpdateVersionRef.current = normalizeVersionTag(res.latest_version);
+          setLatestUpdateResult(res);
+        }
+        const normVersion = normalizeVersionTag(res.latest_version);
+        if (!updateDialogOpenRef.current) {
+          setUpdateInstallStatuses((prev) => {
+            if (!res.has_update || !normVersion) {
+              return Object.keys(prev).length === 0 ? prev : {};
+            }
+            const kept = prev[normVersion];
+            return kept ? { [normVersion]: kept } : {};
+          });
+        }
+        if (
+          res.has_update &&
+          res.latest_version &&
+          normVersion &&
+          !updateInstallInFlightRef.current &&
+          !updateDialogOpenRef.current &&
+          readAutoUpdateEnabled() &&
+          !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
+          canInstallInApp(res) &&
+          readLastAutoTriggeredVersion() !== normVersion &&
+          autoTriggeredInFlightVersionRef.current !== normVersion
+        ) {
+          autoTriggeredInFlightVersionRef.current = normVersion;
+          void startAppUpdateInstall(res, { isAuto: true });
+        }
+        return { stale: false, result: res };
+      } finally {
+        if (updateCheckGenRef.current === gen) {
+          updateCheckInFlightRef.current = false;
+        }
       }
-      if (!res) {
-        return { stale: false, result: null };
-      }
-      writeLastUpdateCheckAt(Date.now());
-      if (res.status === "update_available" || res.status === "up_to_date") {
-        latestUpdateVersionRef.current = normalizeVersionTag(res.latest_version);
-        setLatestUpdateResult(res);
-      }
-      const normVersion = normalizeVersionTag(res.latest_version);
-      if (!updateDialogOpenRef.current) {
-        setUpdateInstallStatuses((prev) => {
-          if (!res.has_update || !normVersion) {
-            return Object.keys(prev).length === 0 ? prev : {};
-          }
-          const kept = prev[normVersion];
-          return kept ? { [normVersion]: kept } : {};
-        });
-      }
-      if (
-        res.has_update &&
-        res.latest_version &&
-        normVersion &&
-        !updateInstallInFlightRef.current &&
-        !updateDialogOpenRef.current &&
-        readAutoUpdateEnabled() &&
-        !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
-        canInstallInApp(res) &&
-        readLastAutoTriggeredVersion() !== normVersion &&
-        autoTriggeredInFlightVersionRef.current !== normVersion
-      ) {
-        autoTriggeredInFlightVersionRef.current = normVersion;
-        void startAppUpdateInstall(res, { isAuto: true });
-      }
-      return { stale: false, result: res };
     }, [startAppUpdateInstall]);
 
   const availableTitlebarUpdate = useMemo(() => {
@@ -1274,32 +1303,52 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return latestUpdateResult;
   }, [latestUpdateResult, skippedUpdateVersion]);
 
+  const hasUnreadUpdateNotice = useMemo(() => {
+    if (!availableTitlebarUpdate?.has_update || !availableTitlebarUpdate.latest_version) {
+      return false;
+    }
+    return (
+      normalizeVersionTag(availableTitlebarUpdate.latest_version) !==
+      normalizeVersionTag(seenUpdateNotificationVersion)
+    );
+  }, [availableTitlebarUpdate, seenUpdateNotificationVersion]);
+
+  const markUpdateNotificationRead = useCallback((version?: string | null) => {
+    const norm = normalizeVersionTag(version ?? latestUpdateVersionRef.current);
+    if (!norm) return;
+    setSeenUpdateNotificationVersion(norm);
+    writeSeenUpdateNotificationVersion(norm);
+  }, []);
+
   useEffect(() => {
-    // Privacy (PRIV-REG-001 / PRODUCT.md): Never send startup update checks unless the user explicitly opts in.
+    // Auto-check (notify only) is enabled by default; silent auto-download remains opt-in via autoDownloadInstall.
     if (
       isFixtureBackend() ||
       typeof window === "undefined" ||
-      !autoUpdateEnabled ||
-      startupUpdateCheckedRef.current
+      !autoCheckEnabled
     ) {
       return;
     }
-    const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
-    const lastCheckAt = readLastUpdateCheckAt();
-    if (lastCheckAt > 0 && Date.now() - lastCheckAt < SIX_HOURS_MS) {
-      return;
-    }
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled || startupUpdateCheckedRef.current) return;
-      startupUpdateCheckedRef.current = true;
+    const triggerIfDue = () => {
+      if (cancelled || updateCheckInFlightRef.current) return;
+      if (!shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
+        return;
+      }
       void runCoordinatedUpdateCheck().catch(() => {});
-    }, 2500);
+    };
+    const startupTimer = window.setTimeout(triggerIfDue, 2500);
+    const periodicTimer = window.setInterval(triggerIfDue, UPDATE_CHECK_COOLDOWN_MS);
+    window.addEventListener("focus", triggerIfDue);
+    window.addEventListener("online", triggerIfDue);
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(startupTimer);
+      window.clearInterval(periodicTimer);
+      window.removeEventListener("focus", triggerIfDue);
+      window.removeEventListener("online", triggerIfDue);
     };
-  }, [autoUpdateEnabled, runCoordinatedUpdateCheck]);
+  }, [autoCheckEnabled, autoUpdateEnabled, runCoordinatedUpdateCheck]);
 
   const { sync: syncOfficialModels, reset: resetOfficialModelSync } = useOfficialCatalogAutoSync();
   const refreshingAccountRef = useRef(false);
@@ -2409,6 +2458,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     navigate(item.route);
   }, [navigate]);
 
+  const effectiveBellUnreadCount =
+    notificationState.unreadIds.length + (hasUnreadUpdateNotice ? 1 : 0);
+
   const handleMarkAllNotificationsRead = useCallback(() => {
     setNotificationState((prev) => {
       const next = markAllRead(prev);
@@ -2417,7 +2469,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       return next;
     });
-  }, []);
+    if (availableTitlebarUpdate?.latest_version) {
+      markUpdateNotificationRead(availableTitlebarUpdate.latest_version);
+    }
+  }, [availableTitlebarUpdate?.latest_version, markUpdateNotificationRead]);
 
   const handleClearReadNotifications = useCallback(() => {
     setNotificationState((prev) => {
@@ -12705,7 +12760,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             </span>
           ) : null
         }
-        unreadCount={notificationState.unreadIds.length}
+        unreadCount={effectiveBellUnreadCount}
         notifications={notificationState.items}
         unreadIds={notificationState.unreadIds}
         onNotificationClick={handleNotificationClick}
@@ -12741,6 +12796,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           setDownloadDrawerOpen(true);
         }}
         availableUpdate={availableTitlebarUpdate}
+        updateNotificationUnread={hasUnreadUpdateNotice}
         updateInstallBusy={Boolean(
           updateInstallBusyVersion &&
             availableTitlebarUpdate?.latest_version &&
@@ -12752,7 +12808,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               null)
             : null
         }
-        onOpenUpdateDialog={() => {
+        onOpenUpdateDialog={(upd) => {
+          markUpdateNotificationRead(upd.latest_version);
           setUpdateDialogOpen(true);
         }}
         newChat={
@@ -12806,13 +12863,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           sessionsRefreshKey={`${agentOpenSessionId ?? ""}|${activeSessionTitle ?? ""}`}
           fontSize={shellFontSize}
           onFontSizeChange={changeShellFontSize}
-          unreadCount={notificationState.unreadIds.length}
+          unreadCount={effectiveBellUnreadCount}
           notifications={notificationState.items}
           unreadIds={notificationState.unreadIds}
           onNotificationClick={handleNotificationClick}
           onMarkAllRead={handleMarkAllNotificationsRead}
           onClearRead={handleClearReadNotifications}
           onInboxOpenChange={setInboxDrawerOpen}
+          availableUpdate={availableTitlebarUpdate}
+          updateNotificationUnread={hasUnreadUpdateNotice}
+          onOpenUpdateDialog={(upd) => {
+            markUpdateNotificationRead(upd.latest_version);
+            setUpdateDialogOpen(true);
+          }}
           accountStatus={eostageAccount}
           onOpenLogin={() => setEostageLoginOpen(true)}
           onOpenBilling={(tab) => setEostageBillingState({ open: true, tab: tab ?? "balance" })}
@@ -12845,13 +12908,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onReplayWelcome={() => setWelcomeOnboardingOpen(true)}
           onCheckAppUpdate={runCoordinatedUpdateCheck}
           onUpdateChecked={(res) => {
-            setLatestUpdateResult(res);
-            writeLastUpdateCheckAt(Date.now());
+            if (shouldRecordUpdateCheckCooldown(res.status)) {
+              setLatestUpdateResult(res);
+              writeLastUpdateCheckAt(Date.now());
+            }
           }}
           onStartAppUpdate={(res) => {
             setLatestUpdateResult(res);
             setSkippedUpdateVersion(null);
             writeSkippedUpdateVersion(null);
+            markUpdateNotificationRead(res.latest_version);
             setUpdateDialogOpen(true);
             if (canInstallInApp(res)) {
               void startAppUpdateInstall(res);
@@ -13513,6 +13579,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             update={availableTitlebarUpdate}
             downloading={Boolean(updateInstallBusyVersion)}
             downloadingVersion={updateInstallBusyVersion}
+            exiting={updateExitingForInstall}
             statusByVersion={updateInstallStatuses}
             onStartDownload={startAppUpdateInstall}
             onClose={() => setUpdateDialogOpen(false)}

@@ -100,6 +100,7 @@ export interface DesktopTitlebarProps {
   onOpenDownloadDrawer?: (taskId?: string) => void;
   // Top-bar release update pill
   availableUpdate?: AppUpdateCheckResultView | null;
+  updateNotificationUnread?: boolean;
   updateInstallBusy?: boolean;
   updateInstallStatus?: { kind: "success" | "error"; text: string; version?: string } | null;
   onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
@@ -212,6 +213,7 @@ export function DesktopTitlebar({
   onOpenDownloadCenter,
   onOpenDownloadDrawer,
   availableUpdate = null,
+  updateNotificationUnread,
   updateInstallBusy = false,
   updateInstallStatus = null,
   onOpenUpdateDialog,
@@ -1246,6 +1248,9 @@ export function DesktopTitlebar({
               unreadIds={unreadIds}
               onNotificationClick={onNotificationClick}
               onMarkAllRead={onMarkAllRead}
+              availableUpdate={availableUpdate}
+              updateNotificationUnread={updateNotificationUnread}
+              onOpenUpdateDialog={onOpenUpdateDialog}
             />
           </div>
         )}

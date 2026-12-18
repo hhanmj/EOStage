@@ -192,6 +192,8 @@ export const settings = {
   },
   updates: {
     title: "软件更新",
+    autoCheckTitle: "自动检查更新",
+    autoCheckDescription: "定期检查 GitHub 正式发布版本，发现新版本时仅提示通知，不会擅自下载或安装。",
     autoDownloadTitle: "自动下载并安装更新",
     autoDownloadDescription: "发现新版本时自动在后台下载并启动安装程序，默认关闭，开启前不会自动下载。",
   },

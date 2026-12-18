@@ -45,6 +45,7 @@ export interface AppUpdateInstallResult {
   sha256: string;
   size_bytes: number;
   launched: boolean;
+  should_exit?: boolean;
   install_strategy: string;
   message_zh: string;
 }
@@ -55,10 +56,14 @@ export interface ParsedChangelogSection {
 }
 
 export const UPDATE_SKIPPED_VERSION_STORAGE_KEY = "eostage.update.skippedVersion.v1";
+export const UPDATE_AUTO_CHECK_STORAGE_KEY = "eostage.update.autoCheck.v1";
 export const UPDATE_AUTO_INSTALL_STORAGE_KEY = "eostage.update.autoDownloadInstall.v1";
 export const UPDATE_LAST_CHECK_AT_STORAGE_KEY = "eostage.update.lastCheckAt.v1";
 export const UPDATE_LAST_AUTO_TRIGGERED_VERSION_STORAGE_KEY =
   "eostage.update.lastAutoTriggeredVersion.v1";
+export const UPDATE_SEEN_NOTIFICATION_VERSION_STORAGE_KEY =
+  "eostage.update.seenNotificationVersion.v1";
+export const UPDATE_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const AUTO_UPDATE_PREF_EVENT = "eostage:auto-update-pref-changed";
 
 function getDefaultStorage(): SimpleStorage | null {
@@ -117,6 +122,34 @@ export function isVersionSkipped(
   return Boolean(a && b && a === b);
 }
 
+export function readAutoCheckEnabled(storage?: SimpleStorage | null): boolean {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return true;
+  try {
+    const val = s.getItem(UPDATE_AUTO_CHECK_STORAGE_KEY);
+    if (val === null || val === "") return true;
+    return val !== "0" && val !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export function writeAutoCheckEnabled(
+  enabled: boolean,
+  storage?: SimpleStorage | null
+): void {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return;
+  try {
+    s.setItem(UPDATE_AUTO_CHECK_STORAGE_KEY, enabled ? "1" : "0");
+    if (!storage) {
+      notifyAutoUpdatePreferenceChanged();
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export function readAutoUpdateEnabled(storage?: SimpleStorage | null): boolean {
   const s = storage ?? getDefaultStorage();
   if (!s) return false;
@@ -125,6 +158,43 @@ export function readAutoUpdateEnabled(storage?: SimpleStorage | null): boolean {
   } catch {
     return false;
   }
+}
+
+export function readSeenUpdateNotificationVersion(storage?: SimpleStorage | null): string | null {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return null;
+  try {
+    const clean = normalizeVersionTag(s.getItem(UPDATE_SEEN_NOTIFICATION_VERSION_STORAGE_KEY));
+    return clean || null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSeenUpdateNotificationVersion(
+  version: string | null,
+  storage?: SimpleStorage | null
+): void {
+  const s = storage ?? getDefaultStorage();
+  if (!s) return;
+  try {
+    const clean = normalizeVersionTag(version);
+    s.setItem(UPDATE_SEEN_NOTIFICATION_VERSION_STORAGE_KEY, clean);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function shouldRecordUpdateCheckCooldown(status: string | null | undefined): boolean {
+  return status === "update_available" || status === "up_to_date";
+}
+
+export function shouldRunPeriodicUpdateCheck(
+  nowMs: number,
+  lastCheckAtMs: number,
+  cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS
+): boolean {
+  return lastCheckAtMs <= 0 || nowMs - lastCheckAtMs >= cooldownMs;
 }
 
 export function notifyAutoUpdatePreferenceChanged(): void {
@@ -291,4 +361,26 @@ export function canInstallInApp(update: AppUpdateCheckResultView | null | undefi
     Boolean(update.installer_download_url?.trim()) &&
     Boolean(update.installer_sha256?.trim())
   );
+}
+
+export type AppUpdateInstallMessageKey =
+  | "shell.appUpdate.downloadedFallback"
+  | "shell.appUpdate.launchedMacosDmg"
+  | "shell.appUpdate.launchedWindowsExit"
+  | "shell.appUpdate.launchedSuccess";
+
+export function resolveInstallSuccessMessage(
+  res: Pick<AppUpdateInstallResult, "launched" | "install_strategy" | "should_exit">,
+  translateFn: (key: AppUpdateInstallMessageKey) => string
+): string {
+  if (!res.launched) {
+    return translateFn("shell.appUpdate.downloadedFallback");
+  }
+  if (res.install_strategy === "macos_installer") {
+    return translateFn("shell.appUpdate.launchedMacosDmg");
+  }
+  if (res.should_exit || res.install_strategy === "windows_installer") {
+    return translateFn("shell.appUpdate.launchedWindowsExit");
+  }
+  return translateFn("shell.appUpdate.launchedSuccess");
 }
