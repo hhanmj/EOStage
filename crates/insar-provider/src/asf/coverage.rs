@@ -125,7 +125,7 @@ pub(super) fn filter_sar_products_by_exact_aoi(
         product
             .footprint_geojson
             .as_ref()
-            .is_none_or(|footprint| prepared.intersects_footprint(footprint))
+            .is_some_and(|footprint| prepared.intersects_footprint(footprint))
     });
 }
 
@@ -167,4 +167,98 @@ pub(super) fn prioritize_sar_products(
         });
     }
     products.extend(ranked.into_iter().map(|(_, product, _)| product));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_product(id: &str, footprint: Option<Value>) -> SarProduct {
+        serde_json::from_value(json!({
+            "product_key": format!("asf:{id}"),
+            "provider_product_id": id,
+            "product_id": id,
+            "provider": "asf",
+            "dataset": "SENTINEL-1",
+            "processing_level": "SLC",
+            "beam_mode": "IW",
+            "polarization": "VV",
+            "flight_direction": "ASCENDING",
+            "acquisition_start": "2024-01-01T00:00:00Z",
+            "acquisition_stop": "2024-01-01T00:00:25Z",
+            "download_url": format!("https://datapool.asf.alaska.edu/SLC/SA/{id}.zip"),
+            "footprint_geojson": footprint
+        }))
+        .expect("valid sample SarProduct")
+    }
+
+    #[test]
+    fn filter_sar_products_by_exact_aoi_rejects_missing_footprint_under_polygonal_aoi() {
+        // L-shaped concave polygon over [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [110.0, 18.0],
+                [112.0, 18.0],
+                [112.0, 19.0],
+                [111.0, 19.0],
+                [111.0, 20.0],
+                [110.0, 20.0],
+                [110.0, 18.0]
+            ]]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let query_with_poly: SarSearchQuery = serde_json::from_value(json!({
+            "dataset": "SENTINEL-1",
+            "bbox": null,
+            "aoi_geojson": concave_aoi,
+            "start": "2024-01-01",
+            "end": "2024-01-31",
+            "max_results": 10
+        }))
+        .unwrap();
+
+        let mut products = vec![
+            sample_product(
+                "ARM_HIT",
+                Some(json!({
+                    "type": "Polygon",
+                    "coordinates": [[[110.2, 18.2], [110.8, 18.2], [110.8, 18.8], [110.2, 18.8], [110.2, 18.2]]]
+                })),
+            ),
+            sample_product(
+                "NOTCH_FALSE_HIT",
+                Some(json!({
+                    "type": "Polygon",
+                    "coordinates": [[[111.2, 19.2], [111.8, 19.2], [111.8, 19.8], [111.2, 19.8], [111.2, 19.2]]]
+                })),
+            ),
+            sample_product("MISSING_FOOTPRINT", None),
+        ];
+
+        filter_sar_products_by_exact_aoi(&mut products, &query_with_poly);
+        let ids: Vec<Option<&str>> = products
+            .iter()
+            .map(|p| p.provider_product_id.as_deref())
+            .collect();
+        assert_eq!(ids, vec![Some("ARM_HIT")]);
+
+        // Without a polygonal AOI, bbox-only search semantics preserve missing-footprint products.
+        let query_bbox_only: SarSearchQuery = serde_json::from_value(json!({
+            "dataset": "SENTINEL-1",
+            "bbox": {"west": 110.0, "south": 18.0, "east": 112.0, "north": 20.0, "crs": "EPSG:4326"},
+            "aoi_geojson": null,
+            "start": "2024-01-01",
+            "end": "2024-01-31",
+            "max_results": 10
+        }))
+        .unwrap();
+        let mut bbox_products = vec![sample_product("MISSING_FOOTPRINT", None)];
+        filter_sar_products_by_exact_aoi(&mut bbox_products, &query_bbox_only);
+        assert_eq!(bbox_products.len(), 1);
+    }
 }

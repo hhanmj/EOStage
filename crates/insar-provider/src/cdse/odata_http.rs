@@ -124,31 +124,186 @@ impl ODataHttpEngine {
         cancelled: &dyn Fn() -> bool,
     ) -> ProviderResult<CatalogSearchResponse> {
         let query = &insar_core::clamp_catalogue_search_query(query);
-        let request = build_odata_request_for_use(query, self.route_use)?;
-        let page = self.fetch_raw_page(query, &request, cancelled)?;
-        if query.cursor.is_none() && page.matched_count.is_none() {
-            return Err(odata_error(
-                "CDSE_ODATA_PAGE_INVALID",
-                "Sentinel-2 OData 首页缺少匹配总数",
-                "matched_count",
-            ));
-        }
-        if page.next_skip.is_some_and(|skip| {
-            page.start_skip.checked_add(page.records.len() as u64) != Some(skip)
-        }) {
-            return Err(odata_error(
-                "CDSE_ODATA_CURSOR_UNTRUSTED",
-                "Sentinel-2 续页偏移未连续推进",
-                "skip_progress",
-            ));
-        }
-        let next_cursor = page.next_cursor;
-        let page = ODataPage {
-            matched_count: page.matched_count,
-            next_link: None,
-            value: page.records,
+        let mut current = query.clone();
+        let mut request = build_odata_request_for_use(&current, self.route_use)?;
+        let exact_aoi = current
+            .aoi_geojson
+            .as_ref()
+            .filter(|aoi| {
+                !crate::catalog::spatial::is_single_convex_le5_non_antimeridian_geojson(aoi)
+            })
+            .and_then(crate::catalog::spatial::PreparedCatalogueAoi::from_geojson);
+        let Some(exact_aoi) = exact_aoi else {
+            let page = self.fetch_raw_page(&current, &request, cancelled)?;
+            if current.cursor.is_none() && page.matched_count.is_none() {
+                return Err(odata_error(
+                    "CDSE_ODATA_PAGE_INVALID",
+                    "Sentinel-2 OData 首页缺少匹配总数",
+                    "matched_count",
+                ));
+            }
+            if page.next_skip.is_some_and(|skip| {
+                page.start_skip.checked_add(page.records.len() as u64) != Some(skip)
+            }) {
+                return Err(odata_error(
+                    "CDSE_ODATA_CURSOR_UNTRUSTED",
+                    "Sentinel-2 续页偏移未连续推进",
+                    "skip_progress",
+                ));
+            }
+            let next_cursor = page.next_cursor;
+            let page = ODataPage {
+                matched_count: page.matched_count,
+                next_link: None,
+                value: page.records,
+            };
+            return map_odata_page(page, request.facts(), next_cursor);
         };
-        map_odata_page(page, request.facts(), next_cursor)
+
+        let facts = request.facts().clone();
+        let initial_skip = request.current_skip();
+        let mut records = Vec::new();
+        let mut expected_matched_count = None;
+        let mut pages_loaded = 0_usize;
+        let mut seen_cursors = current.cursor.clone().into_iter().collect::<HashSet<_>>();
+
+        loop {
+            if pages_loaded >= CDSE_SENTINEL2_MAX_PAGES {
+                return Err(odata_error(
+                    "CDSE_ODATA_PAGE_BUDGET_EXCEEDED",
+                    "Sentinel-2 OData 查询超过安全分页上限",
+                    "page_budget",
+                ));
+            }
+            if records.len() as u64 >= CDSE_SENTINEL2_MAX_LOADED_RECORDS {
+                return Err(odata_error(
+                    "CDSE_ODATA_RESULT_LIMIT_EXCEEDED",
+                    "Sentinel-2 OData 查询超过安全记录上限",
+                    "record_budget",
+                ));
+            }
+            let page = self.fetch_raw_page(&current, &request, cancelled)?;
+            let page_count = page.matched_count;
+            let expected = match expected_matched_count {
+                None => {
+                    if current.cursor.is_none() && page_count.is_none() {
+                        return Err(odata_error(
+                            "CDSE_ODATA_PAGE_INVALID",
+                            "Sentinel-2 OData 首页缺少匹配总数",
+                            "matched_count",
+                        ));
+                    }
+                    page_count
+                }
+                Some(expected) => {
+                    if page_count.is_some_and(|actual| actual != expected) {
+                        return Err(odata_error(
+                            "CDSE_ODATA_PAGE_INVALID",
+                            "Sentinel-2 OData 页面匹配总数不一致",
+                            "matched_count",
+                        ));
+                    }
+                    Some(expected)
+                }
+            };
+            expected_matched_count = expected;
+            if page.next_skip.is_some_and(|skip| {
+                page.start_skip.checked_add(page.records.len() as u64) != Some(skip)
+            }) {
+                return Err(odata_error(
+                    "CDSE_ODATA_CURSOR_UNTRUSTED",
+                    "Sentinel-2 续页偏移未连续推进",
+                    "skip_progress",
+                ));
+            }
+            let loaded_after_page = initial_skip
+                .checked_add(records.len() as u64)
+                .and_then(|value| value.checked_add(page.records.len() as u64))
+                .ok_or_else(|| {
+                    odata_error(
+                        "CDSE_ODATA_PAGE_INVALID",
+                        "Sentinel-2 OData 页面偏移无效",
+                        "loaded_skip_overflow",
+                    )
+                })?;
+            if page.records.is_empty() && page.next_cursor.is_some() {
+                return Err(odata_error(
+                    "CDSE_ODATA_CURSOR_UNTRUSTED",
+                    "Sentinel-2 OData 空页不能继续分页",
+                    "empty_page",
+                ));
+            }
+            records.extend(page.records);
+            pages_loaded += 1;
+            if records.len() as u64 > CDSE_SENTINEL2_MAX_LOADED_RECORDS {
+                return Err(odata_error(
+                    "CDSE_ODATA_RESULT_LIMIT_EXCEEDED",
+                    "Sentinel-2 OData 查询超过安全记录上限",
+                    "record_budget",
+                ));
+            }
+            match page.next_cursor {
+                None => {
+                    let remote_exhausted = expected
+                        .map(|total| loaded_after_page == total)
+                        .unwrap_or(true);
+                    return super::odata_mapper::map_odata_records_with_aoi(
+                        &records,
+                        &facts,
+                        expected_matched_count,
+                        None,
+                        pages_loaded as u64,
+                        remote_exhausted,
+                        Some(&exact_aoi),
+                    );
+                }
+                Some(cursor) => {
+                    if let Some(target) = facts.result_limit {
+                        match super::odata_mapper::map_odata_records_with_aoi(
+                            &records,
+                            &facts,
+                            expected_matched_count,
+                            Some(cursor.clone()),
+                            pages_loaded as u64,
+                            false,
+                            Some(&exact_aoi),
+                        ) {
+                            Ok(resp) if resp.products.len() as u64 >= target => {
+                                return Ok(resp);
+                            }
+                            Ok(_) => {}
+                            Err(err) if err.code == "CDSE_ODATA_WORKING_SET_INCOMPLETE" => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    if !seen_cursors.insert(cursor.clone()) {
+                        return Err(odata_error(
+                            "CDSE_ODATA_CURSOR_UNTRUSTED",
+                            "Sentinel-2 OData 续页地址重复",
+                            "cursor_cycle",
+                        ));
+                    }
+                    if expected.is_some_and(|total| loaded_after_page >= total)
+                        || page.next_skip != Some(loaded_after_page)
+                    {
+                        return Err(odata_error(
+                            "CDSE_ODATA_CURSOR_UNTRUSTED",
+                            "Sentinel-2 OData 续页超出匹配总数",
+                            "matched_count_closure",
+                        ));
+                    }
+                    current.cursor = Some(cursor);
+                    request = build_odata_request_for_use(&current, self.route_use)?;
+                    if cancelled() {
+                        return Err(odata_error(
+                            "CDSE_ODATA_CANCELLED",
+                            "Sentinel-2 OData 查询已取消",
+                            "between_pages",
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn search_all(
@@ -270,7 +425,21 @@ impl ODataHttpEngine {
             match page.next_cursor {
                 None => {
                     let limit_reached = facts.result_limit.is_some_and(|target| {
-                        records.len() as u64 >= target && loaded_after_page < expected
+                        let enough = if exact_aoi.is_some() {
+                            super::odata_mapper::map_odata_records_with_aoi(
+                                &records,
+                                &facts,
+                                expected_matched_count,
+                                None,
+                                pages_loaded as u64,
+                                false,
+                                exact_aoi.as_ref(),
+                            )
+                            .is_ok_and(|resp| resp.products.len() as u64 >= target)
+                        } else {
+                            records.len() as u64 >= target
+                        };
+                        enough && loaded_after_page < expected
                     });
                     if loaded_after_page != expected && !limit_reached {
                         return Err(odata_error(
@@ -444,8 +613,21 @@ impl ODataHttpEngine {
                 }
                 match next_skip {
                     None => {
-                        let limit_reached =
-                            records.len() as u64 >= target && loaded_after_page < expected;
+                        let limit_reached = if exact_aoi.is_some() {
+                            super::odata_mapper::map_odata_records_with_aoi(
+                                &records,
+                                facts,
+                                expected_matched_count,
+                                None,
+                                pages_loaded as u64,
+                                false,
+                                exact_aoi,
+                            )
+                            .is_ok_and(|resp| resp.products.len() as u64 >= target)
+                                && loaded_after_page < expected
+                        } else {
+                            records.len() as u64 >= target && loaded_after_page < expected
+                        };
                         if loaded_after_page != expected && !limit_reached {
                             return Err(odata_error(
                                 "CDSE_ODATA_PAGE_INVALID",
@@ -693,7 +875,7 @@ impl ODataHttpEngine {
             let remote_exhausted = match page.next_cursor.as_deref() {
                 None => {
                     let limit_reached = facts.result_limit.is_some_and(|target| {
-                        admitted_by_id.len() as u64 >= target && loaded_after_page < expected
+                        exact_matched_ids.len() as u64 >= target && loaded_after_page < expected
                     });
                     if loaded_after_page != expected && !limit_reached {
                         return Err(odata_error(
@@ -707,7 +889,7 @@ impl ODataHttpEngine {
                 Some(_)
                     if facts
                         .result_limit
-                        .is_some_and(|target| admitted_by_id.len() as u64 >= target) =>
+                        .is_some_and(|target| exact_matched_ids.len() as u64 >= target) =>
                 {
                     Some(false)
                 }
@@ -837,7 +1019,7 @@ impl ODataHttpEngine {
                 None => target,
                 Some(expected) => target
                     .min(expected)
-                    .saturating_sub(admitted_by_id.len() as u64),
+                    .saturating_sub(exact_matched_ids.len() as u64),
             };
             let wave = wave_goal.div_ceil(100).clamp(1, 3) as usize;
             let wave_len = wave.min(CDSE_SENTINEL2_MAX_PAGES - pages_loaded);
@@ -957,8 +1139,8 @@ impl ODataHttpEngine {
 
                 let done_exhausted = match next_skip {
                     None => {
-                        let limit_reached =
-                            admitted_by_id.len() as u64 >= target && loaded_after_page < expected;
+                        let limit_reached = exact_matched_ids.len() as u64 >= target
+                            && loaded_after_page < expected;
                         if loaded_after_page != expected && !limit_reached {
                             return Err(odata_error(
                                 "CDSE_ODATA_PAGE_INVALID",
@@ -969,7 +1151,7 @@ impl ODataHttpEngine {
                         Some(loaded_after_page == expected)
                     }
                     Some(ns) => {
-                        if admitted_by_id.len() as u64 >= target {
+                        if exact_matched_ids.len() as u64 >= target {
                             Some(false)
                         } else if ns != loaded_after_page || loaded_after_page >= expected {
                             return Err(odata_error(
@@ -1567,5 +1749,158 @@ mod tests {
         assert!(!normalized.contains("\r\ncookie:"));
         assert!(!normalized.contains("\r\nreferer:"));
         worker.join().expect("proxy worker");
+    }
+
+    #[test]
+    fn search_page_filters_exact_aoi_and_refills_across_paged_responses() {
+        // Concave L-shaped polygon over [116.0, 39.5]..[117.0, 40.5] with NE notch [116.5, 40.0]..[117.0, 40.5].
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [116.0, 39.5], [117.0, 39.5], [117.0, 40.0],
+                [116.5, 40.0], [116.5, 40.5], [116.0, 40.5], [116.0, 39.5]
+            ]]
+        });
+        let make_record = |id: &str, name: &str, w: f64, s: f64, e: f64, n: f64| {
+            json!({
+                "Id": id,
+                "Name": name,
+                "Collection": {"Name": "SENTINEL-2"},
+                "Online": true,
+                "ContentLength": 521297168_i64,
+                "ContentDate": {
+                    "Start": "2024-06-02T02:55:29.024000Z",
+                    "End": "2024-06-02T02:55:29.024000Z"
+                },
+                "GeoFootprint": {
+                    "type": "Polygon",
+                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+                },
+                "Checksum": [
+                    {"Algorithm": "MD5", "Value": "75f1cc48edef845e87c4dc86d415c396"}
+                ],
+                "Attributes": [
+                    {"Name": "productType", "Value": "S2MSI2A"},
+                    {"Name": "cloudCover", "Value": 5.0}
+                ]
+            })
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let origin = format!("http://{address}");
+        let rec1 = make_record(
+            "11111111-1111-4111-8111-111111111111",
+            "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044701.SAFE",
+            116.6,
+            40.1,
+            116.9,
+            40.4,
+        );
+        let rec2 = make_record(
+            "22222222-2222-4222-8222-222222222222",
+            "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044702.SAFE",
+            116.65,
+            40.15,
+            116.95,
+            40.45,
+        );
+        let rec3 = make_record(
+            "33333333-3333-4333-8333-333333333333",
+            "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044703.SAFE",
+            116.1,
+            39.6,
+            116.4,
+            39.9,
+        );
+
+        let requests_served = std::sync::Arc::new(AtomicUsize::new(0));
+        let served_clone = std::sync::Arc::clone(&requests_served);
+        let worker_origin = origin.clone();
+        let worker = thread::spawn(move || {
+            for (idx, rec) in [rec1, rec2, rec3].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().expect("accepted request");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = [0_u8; 8192];
+                let n = stream.read(&mut req).expect("read request");
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                served_clone.fetch_add(1, Ordering::SeqCst);
+                let body = if idx < 2 {
+                    let parsed = Url::parse(&format!("{worker_origin}{target}")).expect("req url");
+                    let next_skip = (idx + 1).to_string();
+                    let mut next_url = parsed.clone();
+                    next_url.query_pairs_mut().clear().extend_pairs(
+                        parsed
+                            .query_pairs()
+                            .filter(|(k, _)| k != "$skip")
+                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                            .chain(std::iter::once(("$skip".to_owned(), next_skip))),
+                    );
+                    serde_json::to_string(&json!({
+                        "@odata.count": 3,
+                        "value": [rec],
+                        "@odata.nextLink": next_url.as_str()
+                    }))
+                    .unwrap()
+                } else {
+                    serde_json::to_string(&json!({
+                        "@odata.count": 3,
+                        "value": [rec]
+                    }))
+                    .unwrap()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("write response");
+            }
+        });
+
+        let endpoint = Url::parse(&format!("{origin}/odata/v1/")).expect("loopback endpoint");
+        let engine = ODataHttpEngine::new(
+            endpoint,
+            Duration::from_secs(2),
+            ProviderNetworkPolicy::direct(),
+        )
+        .expect("engine");
+        let paged_query: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": concave_aoi,
+            "result_limit": 1,
+            "cursor": null,
+            "filters": {
+                "product_type": "S2MSI2A",
+                "datetime": {
+                    "start": "2024-06-01T00:00:00Z",
+                    "end": "2024-06-05T00:00:00Z"
+                }
+            }
+        }))
+        .expect("valid paged OData query");
+
+        let resp = engine
+            .search_page(&paged_query, &|| false)
+            .expect("search_page should filter corner false hits and refill across pages");
+        worker.join().expect("server worker");
+        assert_eq!(requests_served.load(Ordering::SeqCst), 3);
+        assert!(
+            resp.item_errors.is_empty(),
+            "unexpected item errors: {:?}",
+            resp.item_errors
+        );
+        assert_eq!(resp.products.len(), 1);
+        assert_eq!(
+            resp.products[0].product_id,
+            "33333333-3333-4333-8333-333333333333"
+        );
+        assert_eq!(resp.stats.exact_matched_count, 1);
+        assert_eq!(resp.stats.returned_count, 1);
+        assert!(resp.stats.remote_exhausted);
     }
 }
