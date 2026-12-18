@@ -366,6 +366,7 @@ pub(crate) fn probe_channel_for(id: &str) -> Option<insar_core::NetworkSourceCha
         "opentopography" => Some(insar_core::NetworkSourceChannel::Dem),
         "gee" => Some(insar_core::NetworkSourceChannel::Gee),
         "gacos" => Some(insar_core::NetworkSourceChannel::Gacos),
+        "comet_licsar" => Some(insar_core::NetworkSourceChannel::CometLicsar),
         _ => None,
     }
 }
@@ -1005,6 +1006,10 @@ mod tests {
             policy_for_channel(insar_core::NetworkSourceChannel::Mpc, &direct),
             ProviderNetworkPolicy::direct()
         );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::CometLicsar, &direct),
+            ProviderNetworkPolicy::direct()
+        );
     }
 
     #[test]
@@ -1203,6 +1208,10 @@ mod tests {
             insar_core::NetworkSourceChannel::Bhoonidhi,
             insar_core::SourceProxyOverride::Manual,
         );
+        split.source_overrides.insert(
+            insar_core::NetworkSourceChannel::CometLicsar,
+            insar_core::SourceProxyOverride::Manual,
+        );
         let expected_split = insar_core::ProxyPolicy::Manual(
             insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap(),
         );
@@ -1212,6 +1221,7 @@ mod tests {
         );
         assert_eq!(probe_policy_for("gee", &split), expected_split);
         assert_eq!(probe_policy_for("bhoonidhi", &split), expected_split);
+        assert_eq!(probe_policy_for("comet_licsar", &split), expected_split);
 
         let manual = ApplicationNetworkSettings {
             proxy_enabled: true,

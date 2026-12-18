@@ -391,7 +391,6 @@ export const shared: Messages["shared"] = {
   networkSettings: {
     bhoonidhiName: "ISRO Bhoonidhi (NISAR S バンド)",
     defaultExceptionBadge: "デフォルト例外",
-    defaultProxyBadge: "既定でプロキシ",
     emptyProxyError: "プロキシアドレスを空にすることはできません",
     credentialsForbiddenError: "アカウント資格情報を保護するため、プロキシアドレスにユーザー名やパスワードなどの機密情報を含めることはできません",
     missingPortError: "手動プロキシには明示的なポート番号を指定する必要があります（例：:7890）",

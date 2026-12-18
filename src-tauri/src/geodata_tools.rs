@@ -24941,7 +24941,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 &chosen_vs.tif_url,
                                 None,
                                 None,
-                                None,
+                                Some(is_trusted_builtin_geodata_host),
                                 false,
                                 120,
                                 "LICSAR_GEOTIFF",
@@ -40669,6 +40669,27 @@ files = [\n\
         assert!(
             preview_proxy_err.contains("INVALID_PROXY_URL"),
             "got: {preview_proxy_err}"
+        );
+
+        // 5b. Per-channel comet_licsar override routes JASMIN/LiCSAR via manual proxy while global & earthdata stay Direct
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"global_mode":"direct","proxy_url":"http://127.0.0.1:7897","source_overrides":{"comet_licsar":"manual","earthdata":"follow_global"}}"#,
+        )
+        .unwrap();
+        let licsar_url = reqwest::Url::parse(
+            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/123/test.tif",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_geodata_proxy_setting_for_url(&root, &licsar_url, false).unwrap(),
+            (false, false, Some("http://127.0.0.1:7897".to_owned()))
+        );
+        let earthdata_url =
+            reqwest::Url::parse("https://datapool.asf.alaska.edu/test.tif").unwrap();
+        assert_eq!(
+            resolve_geodata_proxy_setting_for_url(&root, &earthdata_url, false).unwrap(),
+            (false, true, None)
         );
 
         // 6. Unscoped client with ambient proxy preserves caller Policy::none(), timeout, and user-agent

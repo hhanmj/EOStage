@@ -618,7 +618,7 @@ export const settings = {
     autoSaved: "网络分流策略已保存；新请求使用新设置，活动任务将在安全边界自动采用",
     overridesTitle: "数据源独立分流策略",
     overridesBadge: "已持久生效",
-    overridesDescription: "针对不同数据源独立设置网络出口。默认仅 Google Earth Engine 与 ISRO Bhoonidhi 走代理，其余通道遵循全局策略（直连）。",
+    overridesDescription: "针对不同数据源独立设置网络出口并测试连接。默认仅 Google Earth Engine 与 ISRO Bhoonidhi 走代理，其余通道遵循全局策略（直连）。",
     overridesReset: "恢复默认分流",
     effectiveRoutes: {
       direct: "当前生效：直连",
@@ -634,6 +634,7 @@ export const settings = {
       dem: "DEM（OpenTopography / AWS）",
       gacos: "GACOS 大气改正",
       mpc: "Microsoft Planetary Computer",
+      comet_licsar: "COMET-LiCSAR 干涉图门户",
     },
     probeTitle: "连通性探测",
     probeDescription: "逐提供方探测各数据中心入口（按当前代理策略）。",

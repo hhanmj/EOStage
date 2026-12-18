@@ -10,52 +10,74 @@ export const DEFAULT_GLOBAL_PROXY_MODE: GlobalProxyMode = "direct";
 
 export interface SourceProxyMeta {
   id: SourceChannelId;
+  probeId: string;
   name_zh: string;
-  badge_zh?: string;
+  site: string;
   default_override: SourceProxyOverride;
 }
 
 export const KNOWN_NETWORK_SOURCES: SourceProxyMeta[] = [
   {
     id: "gee",
+    probeId: "gee",
     name_zh: "Google Earth Engine",
-    get badge_zh() { return t("shared.networkSettings.defaultProxyBadge"); },
+    site: "https://earthengine.google.com/",
     default_override: "system",
   },
   {
     id: "bhoonidhi",
+    probeId: "bhoonidhi",
     get name_zh() { return t("shared.networkSettings.bhoonidhiName"); },
-    get badge_zh() { return t("shared.networkSettings.defaultProxyBadge"); },
+    site: "https://bhoonidhi.nrsc.gov.in/",
     default_override: "system",
   },
   {
     id: "earthdata",
+    probeId: "earthdata",
     name_zh: "NASA Earthdata / ASF",
+    site: "https://search.asf.alaska.edu/",
     default_override: "follow_global",
   },
   {
     id: "cdse",
+    probeId: "cdse",
     name_zh: "Copernicus Data Space",
+    site: "https://dataspace.copernicus.eu/",
     default_override: "follow_global",
   },
   {
     id: "usgs_m2m",
+    probeId: "usgs_m2m",
     name_zh: "USGS EarthExplorer",
+    site: "https://earthexplorer.usgs.gov/",
     default_override: "follow_global",
   },
   {
     id: "dem",
+    probeId: "opentopography",
     name_zh: "DEM / OpenTopography",
+    site: "https://portal.opentopography.org/",
     default_override: "follow_global",
   },
   {
     id: "gacos",
+    probeId: "gacos",
     name_zh: "GACOS",
+    site: "http://www.gacos.net/",
     default_override: "follow_global",
   },
   {
     id: "mpc",
+    probeId: "mpc",
     name_zh: "Microsoft Planetary Computer",
+    site: "https://planetarycomputer.microsoft.com/",
+    default_override: "follow_global",
+  },
+  {
+    id: "comet_licsar",
+    probeId: "comet_licsar",
+    name_zh: "COMET-LiCSAR Interferometry Portal",
+    site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
     default_override: "follow_global",
   },
 ];

@@ -37,7 +37,15 @@ describe("工作台调试 核心业务行为契约与自检", () => {
       "system",
       "ISRO Bhoonidhi 默认必须为系统代理例外"
     );
-    for (const directChannel of ["earthdata", "cdse", "usgs_m2m", "dem", "gacos", "mpc"]) {
+    for (const directChannel of [
+      "earthdata",
+      "cdse",
+      "usgs_m2m",
+      "dem",
+      "gacos",
+      "mpc",
+      "comet_licsar",
+    ]) {
       assert.equal(
         defaults.source_overrides[directChannel],
         "follow_global",

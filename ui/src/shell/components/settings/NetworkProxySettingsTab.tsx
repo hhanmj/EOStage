@@ -601,10 +601,10 @@ export function NetworkProxySettingsTab() {
         </div>
       </div>
 
-      {/* 2. 按数据源独立分流配置表 */}
+      {/* 2. 按数据源独立分流与连通性统一卡片（9 通道 1:1 对应） */}
       <div className="eo-settings-section" data-testid="network-channel-overrides-section">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex flex-col gap-1">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
             <h3 className="text-[13px] font-semibold text-sp-text-secondary">
               {t("settings.network.overridesTitle")}
             </h3>
@@ -612,52 +612,132 @@ export function NetworkProxySettingsTab() {
               {t("settings.network.overridesDescription")}
             </p>
           </div>
-          <button
-            type="button"
-            data-testid="network-reset-channel-defaults"
-            onClick={handleResetChannelOverrides}
-            className="eo-settings-btn-secondary shrink-0"
-          >
-            <RotateCcw className="h-4 w-4 shrink-0" />
-            <span>{t("settings.network.overridesReset")}</span>
-          </button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="network-test-connection"
+              onClick={handleRunConnectionTest}
+              disabled={testingConnection}
+              aria-busy={testingConnection}
+              className="eo-settings-btn-secondary min-w-[116px] justify-center shrink-0 disabled:opacity-50"
+            >
+              {showTestingSpinner ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+              ) : (
+                <Activity className="h-4 w-4 shrink-0" />
+              )}
+              <span>{t("settings.network.testConnection")}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="network-reset-channel-defaults"
+              onClick={handleResetChannelOverrides}
+              className="eo-settings-btn-secondary shrink-0"
+            >
+              <RotateCcw className="h-4 w-4 shrink-0" />
+              <span>{t("settings.network.overridesReset")}</span>
+            </button>
+          </div>
         </div>
 
         <div className="eo-settings-card" data-testid="network-channel-overrides-card">
-          <div className="eo-settings-card-content divide-y divide-sp-divider">
+          <div
+            className={`eo-settings-card-content divide-y divide-sp-divider transition-opacity duration-200 ${
+              testingConnection && probeStatus ? "opacity-60" : ""
+            }`}
+          >
             {KNOWN_NETWORK_SOURCES.map((src) => {
               const currentOverride = sourceOverrides[src.id] ?? src.default_override;
               const effectiveMode = resolveEffectiveChannelMode(globalMode, currentOverride);
-              const isDefaultProxyChannel = src.default_override !== "follow_global";
               const effectiveBadgeClass =
                 effectiveMode === "direct"
                   ? "border-sp-line bg-sp-canvas text-sp-text-secondary"
                   : effectiveMode === "system"
                     ? "border-sp-line bg-sp-surface-muted text-sp-accent-fill"
                     : "border-sp-line bg-sp-warning-bg text-sp-warning-text";
+              const ep =
+                TEST_ENDPOINTS.find((item) => item.id === src.probeId) ?? {
+                  id: src.probeId,
+                  name: t(`settings.network.channels.${src.id}` as MessageKey),
+                  site: src.site,
+                };
+              const result = probeStatus?.results.find((r) => r.id === ep.id);
+              const reason =
+                result && !result.ok
+                  ? result.error_code in PROBE_ERROR_REASONS
+                    ? t(`settings.network.probeReasons.${result.error_code}` as MessageKey)
+                    : t("settings.network.genericProbeFailure", { code: result.error_code })
+                  : undefined;
               return (
                 <div
                   key={src.id}
                   data-testid={`network-channel-row-${src.id}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-3 py-2"
+                  className="grid grid-cols-1 gap-2 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_104px_auto_132px] sm:items-center sm:gap-3"
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <h4 className="min-w-0 truncate text-[13px] font-normal text-sp-text">
-                      {t(`settings.network.channels.${src.id}` as MessageKey)}
-                    </h4>
-                    {isDefaultProxyChannel && (
+                  <div className="flex min-w-0 items-center">
+                    <a
+                      href={ep.site}
+                      data-testid={`network-channel-link-${src.id}`}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        void handleOpenProviderSite(ep.site);
+                      }}
+                      className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-sp-text hover:text-sp-accent-strong cursor-pointer"
+                      title={ep.site}
+                    >
+                      <h4 className="min-w-0 truncate text-[13px] font-normal text-current">
+                        {t(`settings.network.channels.${src.id}` as MessageKey)}
+                      </h4>
+                      <ExternalLink className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                    </a>
+                  </div>
+                  <div
+                    data-testid={`network-probe-status-${src.id}`}
+                    className="flex min-w-[104px] items-center justify-start sm:justify-end gap-2 font-mono text-xs whitespace-nowrap"
+                  >
+                    {testingConnection && !probeStatus ? (
+                      <span className="inline-flex items-center gap-1 text-sp-text-muted">
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        <span>{t("settings.network.probing")}</span>
+                      </span>
+                    ) : !probeStatus ? (
+                      <span className="text-sp-text-muted">{t("settings.network.notProbed")}</span>
+                    ) : !result ? (
+                      <span className="text-sp-text-muted">—</span>
+                    ) : result.ok ? (
+                      <>
+                        <span className="text-sp-success-text tabular-nums">{result.latency_ms} ms</span>
+                        <CheckCircle2
+                          className="h-4 w-4 shrink-0 text-sp-success-text"
+                          aria-label={t("settings.network.reachable")}
+                        />
+                      </>
+                    ) : (
                       <span
-                        data-testid={`network-channel-default-badge-${src.id}`}
-                        className="inline-flex shrink-0 items-center rounded-full border border-sp-line bg-sp-surface-muted px-2 py-0 text-xs text-sp-accent-fill"
+                        className="inline-flex items-center gap-1 text-sp-danger-text"
+                        title={reason}
                       >
-                        {t("shared.networkSettings.defaultProxyBadge")}
+                        <AlertCircle
+                          className="h-4 w-4 shrink-0"
+                          aria-label={t("settings.network.unreachable")}
+                        />
+                        <span>
+                          {result.error_code === "timeout" ||
+                          result.error_code === "probe_deadline_exceeded"
+                            ? t("settings.network.statusTimeout")
+                            : result.error_code === "tls_error"
+                              ? t("settings.network.statusTlsError")
+                              : result.error_code === "proxy_configuration_rejected"
+                                ? t("settings.network.statusProxyRejected")
+                                : t("settings.network.unreachable")}
+                        </span>
                       </span>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex items-center justify-start sm:justify-end gap-2 sm:contents">
                     <span
                       data-testid={`network-channel-effective-${src.id}`}
-                      className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0 text-xs ${effectiveBadgeClass}`}
+                      className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0 text-xs whitespace-nowrap ${effectiveBadgeClass}`}
                     >
                       {t(`settings.network.effectiveRoutes.${effectiveMode}` as MessageKey)}
                     </span>
@@ -672,116 +752,15 @@ export function NetworkProxySettingsTab() {
                         )
                       }
                       options={overrideOptions}
-                      className="w-[132px]"
+                      className="w-[132px] shrink-0"
                     />
                   </div>
                 </div>
               );
             })}
           </div>
-        </div>
-      </div>
-
-      {/* 3. 真实连通性探测区域（覆盖 9 大遥感与云端平台） */}
-      <div className="eo-settings-section">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex flex-col gap-1">
-            <h3 className="text-[13px] font-semibold text-sp-text-secondary">
-              {t("settings.network.probeTitle")}
-            </h3>
-            <p className="text-[13px] text-sp-text-secondary">
-              {t("settings.network.probeDescription")}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={handleRunConnectionTest}
-            disabled={testingConnection}
-            aria-busy={testingConnection}
-            className="eo-settings-btn-secondary min-w-[116px] justify-center shrink-0 disabled:opacity-50"
-          >
-            {showTestingSpinner ? (
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-            ) : (
-              <Activity className="h-4 w-4 shrink-0" />
-            )}
-            <span>{t("settings.network.testConnection")}</span>
-          </button>
-        </div>
-
-        <div className="eo-settings-card">
-          <div
-            className={`eo-settings-card-content divide-y divide-sp-divider transition-opacity duration-200 ${
-              testingConnection && probeStatus ? "opacity-60" : ""
-            }`}
-          >
-            {TEST_ENDPOINTS.map((ep) => {
-              const result = probeStatus?.results.find((r) => r.id === ep.id);
-              const reason =
-                result && !result.ok
-                  ? result.error_code in PROBE_ERROR_REASONS
-                    ? t(`settings.network.probeReasons.${result.error_code}` as MessageKey)
-                    : t("settings.network.genericProbeFailure", { code: result.error_code })
-                  : undefined;
-              return (
-                <div
-                  key={ep.id}
-                  data-testid={`network-probe-row-${ep.id}`}
-                  className="flex items-center justify-between gap-3 px-3 py-2 text-[13px]"
-                >
-                  <a
-                    href={ep.site}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      void handleOpenProviderSite(ep.site);
-                    }}
-                    className="flex min-w-0 items-center gap-1 text-sp-text hover:text-sp-accent-strong cursor-pointer"
-                    title={ep.site}
-                  >
-                    <span className="truncate">{ep.name}</span>
-                    <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
-                  </a>
-                  <div className="flex shrink-0 items-center gap-2 font-mono text-xs">
-                    {!probeStatus && (
-                      <span className="text-sp-text-muted">{t("settings.network.notProbed")}</span>
-                    )}
-                    {probeStatus && !result && <span className="text-sp-text-muted">—</span>}
-                    {probeStatus &&
-                      result &&
-                      (result.ok ? (
-                        <>
-                          <span className="text-sp-success-text">{result.latency_ms} ms</span>
-                          <CheckCircle2
-                            className="h-4 w-4 text-sp-success-text"
-                            aria-label={t("settings.network.reachable")}
-                          />
-                        </>
-                      ) : (
-                        <span
-                          className="inline-flex items-center gap-1 text-sp-danger-text"
-                          title={reason}
-                        >
-                          <AlertCircle
-                            className="h-4 w-4"
-                            aria-label={t("settings.network.unreachable")}
-                          />
-                          {result.error_code === "timeout" ||
-                          result.error_code === "probe_deadline_exceeded"
-                            ? t("settings.network.statusTimeout")
-                            : result.error_code === "tls_error"
-                              ? t("settings.network.statusTlsError")
-                              : result.error_code === "proxy_configuration_rejected"
-                                ? t("settings.network.statusProxyRejected")
-                                : t("settings.network.unreachable")}
-                        </span>
-                      ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
           {probeStatus && (
-            <div className="eo-settings-card-beard">
+            <div className="eo-settings-card-beard" data-testid="network-probe-timestamp">
               <span className="font-mono text-xs">
                 {t("settings.network.probeTime", { time: probeStatus.tested_at })}
               </span>

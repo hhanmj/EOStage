@@ -495,7 +495,7 @@ export const settings: Messages["settings"] = {
     autoSaveHint: "Mode changes, channel overrides, and completed proxy address edits save automatically. Saved changes apply to new requests and at the next safe boundary for active tasks.",
     autoSaved: "Network routing saved; new requests use it and active tasks adopt it at a safe boundary",
     overridesTitle: "Per-channel proxy routing", overridesBadge: "Persisted",
-    overridesDescription: "Override the outbound route per data source. Google Earth Engine and ISRO Bhoonidhi default to system proxy while all other sources follow Global Direct.",
+    overridesDescription: "Override the outbound route and test connectivity per data source. Google Earth Engine and ISRO Bhoonidhi default to system proxy while all other sources follow Global Direct.",
     overridesReset: "Reset defaults",
     effectiveRoutes: {
       direct: "Effective: Direct",
@@ -511,6 +511,7 @@ export const settings: Messages["settings"] = {
       dem: "DEM (OpenTopography / AWS)",
       gacos: "GACOS Atmospheric Correction",
       mpc: "Microsoft Planetary Computer",
+      comet_licsar: "COMET-LiCSAR Interferometry Portal",
     },
     probeTitle: "Connectivity probes", probeDescription: "Probe each data-center entry point by provider using the current proxy policy.",
     probing: "Probing…", testConnection: "Test connection", providerEndpoint: "Provider endpoint",

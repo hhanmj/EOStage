@@ -496,7 +496,7 @@ export const settings: Messages["settings"] = {
     autoSaveHint: "モード切替、チャネル別設定、またはプロキシ入力の完了時に自動保存されます。新しい要求へ即時適用され、実行中タスクは安全な境界で採用します。",
     autoSaved: "ネットワーク振り分けポリシーを保存しました。新しい要求に適用され、実行中タスクは安全な境界で採用します",
     overridesTitle: "データソース別の接続経路設定", overridesBadge: "永続化済み",
-    overridesDescription: "データソースごとに送信経路を個別に切り替えられます。既定では GEE と ISRO Bhoonidhi のみシステムプロキシを使用し、他は直接接続します。",
+    overridesDescription: "データソースごとに送信経路を設定し、接続性を確認できます。既定では GEE と ISRO Bhoonidhi のみシステムプロキシを使用し、他は直接接続します。",
     overridesReset: "既定に戻す",
     effectiveRoutes: {
       direct: "適用中：直接接続",
@@ -512,6 +512,7 @@ export const settings: Messages["settings"] = {
       dem: "DEM (OpenTopography / AWS)",
       gacos: "GACOS 大気補正",
       mpc: "Microsoft Planetary Computer",
+      comet_licsar: "COMET-LiCSAR 干渉計ポータル",
     },
     probeTitle: "接続性の確認", probeDescription: "現在のプロキシポリシーで、プロバイダーごとにデータセンターの入口を確認します。",
     probing: "確認中…", testConnection: "接続をテスト", providerEndpoint: "プロバイダーのエンドポイント",

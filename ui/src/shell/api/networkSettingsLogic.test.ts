@@ -78,14 +78,30 @@ test("saving the system mode persists an enabled proxy with an empty url", () =>
   }
 });
 
-test("per-channel defaults route only GEE and Bhoonidhi through proxy while all others stay direct", () => {
+test("per-channel defaults route only GEE and Bhoonidhi through proxy while all others stay direct (9/9 parity)", () => {
   assert.deepEqual(
     KNOWN_NETWORK_SOURCES.map((s) => s.id),
-    ["gee", "bhoonidhi", "earthdata", "cdse", "usgs_m2m", "dem", "gacos", "mpc"],
+    [
+      "gee",
+      "bhoonidhi",
+      "earthdata",
+      "cdse",
+      "usgs_m2m",
+      "dem",
+      "gacos",
+      "mpc",
+      "comet_licsar",
+    ],
+  );
+  assert.equal(KNOWN_NETWORK_SOURCES.length, TEST_ENDPOINTS.length);
+  assert.deepEqual(
+    KNOWN_NETWORK_SOURCES.map((s) => s.probeId).sort(),
+    TEST_ENDPOINTS.map((ep) => ep.id).sort(),
   );
   const defaults = getDefaultNetworkProxySettings();
   assert.equal(defaults.global_mode, "direct");
   for (const src of KNOWN_NETWORK_SOURCES) {
+    assert.equal((src as { badge_zh?: string }).badge_zh, undefined);
     const eff = resolveEffectiveChannelMode(
       defaults.global_mode,
       defaults.source_overrides[src.id]!,
@@ -96,11 +112,17 @@ test("per-channel defaults route only GEE and Bhoonidhi through proxy while all 
       assert.equal(eff, "direct");
     }
   }
-  const normalized = normalizeSourceOverrides({ gee: "manual", unknown_key: "manual" } as Record<string, string>);
+  const normalized = normalizeSourceOverrides({
+    gee: "manual",
+    comet_licsar: "manual",
+    unknown_key: "manual",
+  } as Record<string, string>);
   assert.equal(normalized.gee, "manual");
+  assert.equal(normalized.comet_licsar, "manual");
   assert.equal(normalized.bhoonidhi, "system");
   assert.equal(normalized.earthdata, "follow_global");
   assert.equal(resolveEffectiveChannelMode("direct", normalized.gee), "manual");
+  assert.equal(resolveEffectiveChannelMode("direct", normalized.comet_licsar), "manual");
   assert.equal(resolveEffectiveChannelMode("direct", normalized.earthdata), "direct");
 });
 

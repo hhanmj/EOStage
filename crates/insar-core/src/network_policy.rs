@@ -57,10 +57,11 @@ pub enum NetworkSourceChannel {
     Dem,
     Gacos,
     Mpc,
+    CometLicsar,
 }
 
 impl NetworkSourceChannel {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Gee,
         Self::Bhoonidhi,
         Self::Earthdata,
@@ -69,6 +70,7 @@ impl NetworkSourceChannel {
         Self::Dem,
         Self::Gacos,
         Self::Mpc,
+        Self::CometLicsar,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -81,24 +83,33 @@ impl NetworkSourceChannel {
             Self::Dem => "dem",
             Self::Gacos => "gacos",
             Self::Mpc => "mpc",
+            Self::CometLicsar => "comet_licsar",
         }
     }
 
     pub const fn default_override(self) -> SourceProxyOverride {
         match self {
             Self::Gee | Self::Bhoonidhi => SourceProxyOverride::System,
-            Self::Earthdata | Self::Cdse | Self::UsgsM2m | Self::Dem | Self::Gacos | Self::Mpc => {
-                SourceProxyOverride::FollowGlobal
-            }
+            Self::Earthdata
+            | Self::Cdse
+            | Self::UsgsM2m
+            | Self::Dem
+            | Self::Gacos
+            | Self::Mpc
+            | Self::CometLicsar => SourceProxyOverride::FollowGlobal,
         }
     }
 
     pub const fn default_fallback_policy(self) -> ProviderNetworkPolicy {
         match self {
             Self::Gee | Self::Bhoonidhi => ProviderNetworkPolicy::system(),
-            Self::Earthdata | Self::Cdse | Self::UsgsM2m | Self::Dem | Self::Gacos | Self::Mpc => {
-                ProviderNetworkPolicy::direct()
-            }
+            Self::Earthdata
+            | Self::Cdse
+            | Self::UsgsM2m
+            | Self::Dem
+            | Self::Gacos
+            | Self::Mpc
+            | Self::CometLicsar => ProviderNetworkPolicy::direct(),
         }
     }
 
@@ -115,6 +126,12 @@ impl NetworkSourceChannel {
             }
             "gacos" => Some(Self::Gacos),
             "mpc" | "planetary_computer" | "earth_search" => Some(Self::Mpc),
+            "comet_licsar"
+            | "licsar"
+            | "comet.licsar.portal"
+            | "sar.comet.licsar.interferogram.v1"
+            | "science.comet.licsar.v1"
+            | "open_geodata.comet_licsar" => Some(Self::CometLicsar),
             _ => None,
         }
     }
@@ -155,6 +172,10 @@ impl NetworkSourceChannel {
             || dns_name_matches(&host, "blob.core.windows.net")
         {
             Some(Self::Mpc)
+        } else if dns_name_matches(&host, "jasmin.ac.uk")
+            || dns_name_matches(&host, "comet.nerc.ac.uk")
+        {
+            Some(Self::CometLicsar)
         } else {
             None
         }
@@ -313,6 +334,7 @@ pub struct ChannelProxyPolicies {
     pub dem: ProviderNetworkPolicy,
     pub gacos: ProviderNetworkPolicy,
     pub mpc: ProviderNetworkPolicy,
+    pub comet_licsar: ProviderNetworkPolicy,
     pub fallback: ProviderNetworkPolicy,
 }
 
@@ -327,6 +349,7 @@ impl Default for ChannelProxyPolicies {
             dem: ProviderNetworkPolicy::direct(),
             gacos: ProviderNetworkPolicy::direct(),
             mpc: ProviderNetworkPolicy::direct(),
+            comet_licsar: ProviderNetworkPolicy::direct(),
             fallback: ProviderNetworkPolicy::direct(),
         }
     }
@@ -343,6 +366,7 @@ impl ChannelProxyPolicies {
             dem: policy,
             gacos: policy,
             mpc: policy,
+            comet_licsar: policy,
             fallback: policy,
         }
     }
@@ -361,6 +385,8 @@ impl ChannelProxyPolicies {
             gacos: resolve_channel_proxy(settings, NetworkSourceChannel::Gacos)
                 .to_provider_policy(),
             mpc: resolve_channel_proxy(settings, NetworkSourceChannel::Mpc).to_provider_policy(),
+            comet_licsar: resolve_channel_proxy(settings, NetworkSourceChannel::CometLicsar)
+                .to_provider_policy(),
             fallback: resolve_global_proxy(settings).to_provider_policy(),
         }
     }
@@ -375,6 +401,7 @@ impl ChannelProxyPolicies {
             NetworkSourceChannel::Dem => self.dem,
             NetworkSourceChannel::Gacos => self.gacos,
             NetworkSourceChannel::Mpc => self.mpc,
+            NetworkSourceChannel::CometLicsar => self.comet_licsar,
         }
     }
 
@@ -798,6 +825,7 @@ mod tests {
             NetworkSourceChannel::Dem,
             NetworkSourceChannel::Gacos,
             NetworkSourceChannel::Mpc,
+            NetworkSourceChannel::CometLicsar,
         ] {
             assert_eq!(
                 resolve_channel_proxy(&settings, ch),
@@ -805,6 +833,21 @@ mod tests {
                 "channel {ch:?} must default to direct"
             );
         }
+        assert_eq!(
+            NetworkSourceChannel::from_url(
+                &url::Url::parse(
+                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/"
+                )
+                .unwrap()
+            ),
+            Some(NetworkSourceChannel::CometLicsar)
+        );
+        assert_eq!(
+            NetworkSourceChannel::from_url(
+                &url::Url::parse("https://comet.nerc.ac.uk/COMET-LiCS-portal/").unwrap()
+            ),
+            Some(NetworkSourceChannel::CometLicsar)
+        );
     }
 
     #[test]

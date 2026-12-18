@@ -93,18 +93,38 @@ test("saved Direct mode is the first render after re-entry from another page", a
   });
 });
 
-test("per-channel routing renders all 8 channels with GEE and Bhoonidhi default proxy and supports selective manual override + reset", async () => {
+test("per-channel routing renders all 9 unified channels with inline probe, clickable portal links, no default-proxy badge, and selective override + reset", async () => {
   let persisted: Record<string, unknown> = {
     ...directSettings,
     global_mode: "direct",
   };
   const savedPayloads: Record<string, unknown>[] = [];
+  const openedSites: string[] = [];
+  let probeCalled = 0;
   const application = {
     getNetworkSettings: async () => ({ ...persisted }),
     saveNetworkSettings: async (settings: Record<string, unknown>) => {
       savedPayloads.push(settings);
       persisted = { ...settings };
       return settings;
+    },
+    openExternalUrl: async (url: string) => {
+      openedSites.push(url);
+      return { ok: true, url };
+    },
+    probeProviderConnectivity: async () => {
+      probeCalled += 1;
+      return [
+        { id: "cdse", site: "https://dataspace.copernicus.eu/", ok: true, latency_ms: 412, http_status: 200, error_code: "http_reached" },
+        { id: "earthdata", site: "https://search.asf.alaska.edu/", ok: true, latency_ms: 510, http_status: 200, error_code: "http_reached" },
+        { id: "bhoonidhi", site: "https://bhoonidhi.nrsc.gov.in/", ok: true, latency_ms: 620, http_status: 200, error_code: "http_reached" },
+        { id: "usgs_m2m", site: "https://earthexplorer.usgs.gov/", ok: true, latency_ms: 330, http_status: 200, error_code: "http_reached" },
+        { id: "mpc", site: "https://planetarycomputer.microsoft.com/", ok: true, latency_ms: 295, http_status: 200, error_code: "http_reached" },
+        { id: "opentopography", site: "https://portal.opentopography.org/", ok: true, latency_ms: 480, http_status: 200, error_code: "http_reached" },
+        { id: "gee", site: "https://earthengine.google.com/", ok: true, latency_ms: 210, http_status: 200, error_code: "http_reached" },
+        { id: "gacos", site: "http://www.gacos.net/", ok: true, latency_ms: 650, http_status: 200, error_code: "http_reached" },
+        { id: "comet_licsar", site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/", ok: true, latency_ms: 715, http_status: 200, error_code: "http_reached" },
+      ];
     },
   };
   registerTestDesktopShellBridge({
@@ -115,14 +135,32 @@ test("per-channel routing renders all 8 channels with GEE and Bhoonidhi default 
   const view = render(<ProxiedNetworkProxySettingsTab />);
   await waitFor(() => {
     assert.ok(view.getByTestId("network-channel-row-gee"));
-    assert.ok(view.getByTestId("network-channel-default-badge-gee"));
-    assert.ok(view.getByTestId("network-channel-default-badge-bhoonidhi"));
-    assert.equal(view.queryByTestId("network-channel-default-badge-earthdata"), null);
+    assert.ok(view.getByTestId("network-channel-row-comet_licsar"));
+    assert.equal(view.queryByTestId("network-channel-default-badge-gee"), null);
+    assert.equal(view.queryByTestId("network-channel-default-badge-bhoonidhi"), null);
+    assert.equal(view.queryByText("默认走代理"), null);
+    assert.equal(view.queryByTestId("network-probe-row-gee"), null);
     assert.match(view.getByTestId("network-channel-effective-gee").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-earthdata").textContent || "", /直连/);
+    assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /直连/);
   });
 
-  // Configure manual port 7897 while global_mode stays direct, then set GEE to manual
+  // External portal link on channel row opens official site cleanly
+  fireEvent.click(view.getByTestId("network-channel-link-comet_licsar"));
+  await waitFor(() => {
+    assert.deepEqual(openedSites, ["https://comet.nerc.ac.uk/COMET-LiCS-portal/"]);
+  });
+
+  // Header "测试连接" button runs connectivity probe and shows inline latency + timestamp
+  fireEvent.click(view.getByTestId("network-test-connection"));
+  await waitFor(() => {
+    assert.equal(probeCalled, 1);
+    assert.match(view.getByTestId("network-probe-status-comet_licsar").textContent || "", /715 ms/);
+    assert.match(view.getByTestId("network-probe-status-dem").textContent || "", /480 ms/);
+    assert.ok(view.getByTestId("network-probe-timestamp"));
+  });
+
+  // Configure manual port 7897 while global_mode stays direct, then set GEE and COMET-LiCSAR to manual
   const portInput = view.container.querySelector("#network-proxy-port") as HTMLInputElement;
   fireEvent.change(portInput, { target: { value: "7897" } });
   fireEvent.blur(portInput);
@@ -132,15 +170,16 @@ test("per-channel routing renders all 8 channels with GEE and Bhoonidhi default 
     assert.equal(savedPayloads[0]!.global_mode, "direct");
   });
 
-  // Open GEE channel SpSelect and select "手动代理"
-  const geeTrigger = view.getByTestId("network-channel-select-gee");
-  fireEvent.click(geeTrigger);
+  // Open COMET-LiCSAR channel SpSelect and select "手动代理"
+  const licsarTrigger = view.getByTestId("network-channel-select-comet_licsar");
+  fireEvent.click(licsarTrigger);
   const manualOpt = await view.findByRole("option", { name: "手动代理" });
   fireEvent.click(manualOpt);
   await waitFor(() => {
     assert.equal(savedPayloads.length, 2);
     const overrides = savedPayloads[1]!.source_overrides as Record<string, string>;
-    assert.equal(overrides.gee, "manual");
+    assert.equal(overrides.comet_licsar, "manual");
+    assert.equal(overrides.gee, "system");
     assert.equal(overrides.bhoonidhi, "system");
     assert.equal(overrides.earthdata, "follow_global");
     assert.equal(savedPayloads[1]!.global_mode, "direct");
@@ -156,6 +195,7 @@ test("per-channel routing renders all 8 channels with GEE and Bhoonidhi default 
     assert.equal(overrides.gee, "system");
     assert.equal(overrides.bhoonidhi, "system");
     assert.equal(overrides.earthdata, "follow_global");
+    assert.equal(overrides.comet_licsar, "follow_global");
     assert.equal(savedPayloads[2]!.global_mode, "direct");
   });
 });
@@ -175,6 +215,7 @@ test("preserves https proxy scheme across edits and rejects port 0 on blur", asy
       dem: "follow_global",
       gacos: "follow_global",
       mpc: "follow_global",
+      comet_licsar: "follow_global",
     },
   };
   const savedPayloads: Record<string, unknown>[] = [];

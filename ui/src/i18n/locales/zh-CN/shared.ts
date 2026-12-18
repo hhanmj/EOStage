@@ -389,7 +389,6 @@ export const shared = {
   networkSettings: {
     bhoonidhiName: "ISRO Bhoonidhi Portal",
     defaultExceptionBadge: "默认例外",
-    defaultProxyBadge: "默认走代理",
     emptyProxyError: "代理地址不能为空",
     credentialsForbiddenError: "为保障账户凭据安全，代理地址不能包含用户名或密码等敏感信息",
     missingPortError: "手动代理必须指定显式端口号（例如 :7890）",

@@ -131,7 +131,8 @@ export type SourceChannelId =
   | "usgs_m2m"
   | "dem"
   | "gacos"
-  | "mpc";
+  | "mpc"
+  | "comet_licsar";
 
 export interface NetworkProxySettings {
   global_mode: GlobalProxyMode;
