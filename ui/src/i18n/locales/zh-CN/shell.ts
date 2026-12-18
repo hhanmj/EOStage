@@ -484,6 +484,12 @@ export const shell = {
     notifications: "通知",
     notificationsHint: "通知：任务完成/失败与需要确认的事项",
     notificationsDescription: "任务完成、失败与需要确认的事项",
+    changelogLatest: "最新",
+    changelogCategories: {
+      fixes: "问题修复",
+      features: "新功能",
+      improvements: "体验优化",
+    },
     markAllRead: "全部已读",
     noNotifications: "暂无新通知",
     unread: "未读",

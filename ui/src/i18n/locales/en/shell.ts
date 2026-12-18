@@ -486,6 +486,12 @@ export const shell: Messages["shell"] = {
     notifications: "Notifications",
     notificationsHint: "Notifications: completed or failed tasks and items requiring confirmation",
     notificationsDescription: "Completed and failed tasks, and items requiring confirmation",
+    changelogLatest: "Latest",
+    changelogCategories: {
+      fixes: "Bug Fixes",
+      features: "New Features",
+      improvements: "Improvements",
+    },
     markAllRead: "Mark all read",
     noNotifications: "No new notifications",
     unread: "Unread",

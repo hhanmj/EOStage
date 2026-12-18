@@ -13,6 +13,8 @@ import {
   RELEASE_CHANGELOG_ENTRIES,
   hasUnreadReleaseNotice,
   markReleaseChangelogSeen,
+  resolveReleaseEntrySections,
+  resolveReleaseEntryTitle,
 } from "@/shell/api/releaseChangelog";
 import {
   SpringDropdownSurface,
@@ -57,7 +59,7 @@ export function NotificationPopover({
   onPinnedChange,
   initialTab,
 }: NotificationPopoverProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<NotificationFilterTab>(initialTab ?? "all");
   const [kindFilter, setKindFilter] = useState<NotificationKindFilter>("all");
@@ -375,38 +377,79 @@ export function NotificationPopover({
 
         {tab === "changelog" ? (
           <div data-testid="notification-changelog-list" className="flex flex-col gap-3 p-3 select-text">
-            {RELEASE_CHANGELOG_ENTRIES.map((entry, idx) => (
-              <div
-                key={entry.version}
-                className="rounded-[10px] border border-[#e4e4e7] bg-[#fafafa] p-3 text-xs dark:border-[#27272a] dark:bg-[#222226]"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-1.5 font-semibold text-[#18181b] dark:text-[#f4f4f5]">
-                    <Tag className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
-                    <span>v{entry.version}</span>
-                    {idx === 0 && (
-                      <span className="rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-text">
-                        最新
-                      </span>
-                    )}
+            {RELEASE_CHANGELOG_ENTRIES.map((entry, idx) => {
+              const sections = resolveReleaseEntrySections(entry, locale);
+              return (
+                <div
+                  key={entry.version}
+                  data-testid={`changelog-entry-${entry.version}`}
+                  className="rounded-[10px] border border-[#e4e4e7] bg-[#fafafa] p-3 text-xs dark:border-[#27272a] dark:bg-[#222226]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="inline-flex items-center gap-1.5 font-semibold text-[#18181b] dark:text-[#f4f4f5]">
+                      <Tag className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
+                      <span>v{entry.version}</span>
+                      {idx === 0 && (
+                        <span className="rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-text">
+                          {t("shell.titlebar.changelogLatest")}
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-mono text-xs text-[#71717a] dark:text-[#a1a1aa] tabular-nums">
+                      {entry.date}
+                    </span>
                   </div>
-                  <span className="font-mono text-xs text-[#71717a] dark:text-[#a1a1aa] tabular-nums">
-                    {entry.date}
-                  </span>
+                  <div className="mt-1 font-medium text-[#18181b] dark:text-[#f4f4f5]">
+                    {resolveReleaseEntryTitle(entry, locale)}
+                  </div>
+                  {sections.length > 0 ? (
+                    <div
+                      data-testid={`changelog-sections-${entry.version}`}
+                      className="mt-2 space-y-2"
+                    >
+                      {sections.map((section) => (
+                        <div
+                          key={section.category}
+                          data-testid={`changelog-section-${entry.version}-${section.category}`}
+                        >
+                          <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[#3f3f46] dark:text-[#d4d4d8]">
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "h-1.5 w-1.5 rounded-full shrink-0",
+                                section.category === "fixes"
+                                  ? "bg-amber-500 dark:bg-amber-400"
+                                  : section.category === "features"
+                                    ? "bg-emerald-500 dark:bg-emerald-400"
+                                    : "bg-sky-500 dark:bg-sky-400"
+                              )}
+                            />
+                            <span>{t(`shell.titlebar.changelogCategories.${section.category}`)}</span>
+                          </div>
+                          <ul className="mt-1 space-y-1 text-xs leading-relaxed text-[#52525b] dark:text-[#a1a1aa]">
+                            {section.items.map((line, i) => (
+                              <li key={i} className="flex items-start gap-1.5">
+                                <span className="mt-1.5 h-1 w-1 rounded-full bg-sp-text-muted shrink-0" />
+                                <span className="min-w-0 break-words">{line}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#52525b] dark:text-[#a1a1aa]">
+                      {(entry.highlights ?? []).map((line, i) => (
+                        <li key={i} className="flex items-start gap-1.5">
+                          <span className="mt-1.5 h-1 w-1 rounded-full bg-sp-text-muted shrink-0" />
+                          <span className="min-w-0 break-words">{line}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
-                <div className="mt-1 font-medium text-[#18181b] dark:text-[#f4f4f5]">
-                  {entry.title}
-                </div>
-                <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#52525b] dark:text-[#a1a1aa]">
-                  {entry.highlights.map((line, i) => (
-                    <li key={i} className="flex items-start gap-1.5">
-                      <span className="mt-1.5 h-1 w-1 rounded-full bg-sp-text-muted shrink-0" />
-                      <span>{line}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : filteredItems.length === 0 ? (
           <div

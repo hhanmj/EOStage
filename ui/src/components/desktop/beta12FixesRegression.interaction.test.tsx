@@ -9,8 +9,13 @@ import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
-import { I18nProvider } from "../../i18n";
-import { RELEASE_CHANGELOG_ENTRIES } from "@/shell/api/releaseChangelog";
+import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
+import {
+  RELEASE_CHANGELOG_CATEGORY_ORDER,
+  RELEASE_CHANGELOG_ENTRIES,
+  resolveReleaseEntrySections,
+} from "@/shell/api/releaseChangelog";
+import { NotificationPopover } from "./NotificationPopover";
 import {
   extractClipboardFiles,
   mergeUniqueComposerAttachments,
@@ -97,16 +102,94 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     clearTestDesktopShellBridge();
   });
 
-  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.1 与 0.1.0-beta.1 版本说明", () => {
+  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.1 与 0.1.0-beta.1 版本说明，且按 问题修复 -> 新功能 -> 体验优化 渲染中英文分类", () => {
     assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 2);
     assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.1");
     assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.0-beta.1");
+    assert.deepEqual(RELEASE_CHANGELOG_CATEGORY_ORDER, ["fixes", "features", "improvements"]);
     assert.equal(
       RELEASE_CHANGELOG_ENTRIES.some(
-        (e) => e.version.startsWith("2026.11.") || e.version === "2.1.0" || e.version === "2.0.0"
+        (e) => e.version.startsWith("2026.11.") || e.version === "2.1.0" || e.version === "2.0.0" || e.version === "0.1.1-beta.1"
       ),
       false
     );
+
+    const v011SectionsZh = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "zh-CN");
+    assert.deepEqual(
+      v011SectionsZh.map((s) => s.category),
+      ["fixes", "features", "improvements"],
+    );
+
+    try {
+      // 1. zh-CN rendering inside NotificationPopover
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+      const zhView = render(
+        <I18nProvider>
+          <NotificationPopover open onClose={() => {}} initialTab="changelog" />
+        </I18nProvider>,
+      );
+      const zhList = zhView.getByTestId("notification-changelog-list");
+      const zhSections = Array.from(
+        zhView.getByTestId("changelog-sections-0.1.1").children,
+      ) as HTMLElement[];
+      assert.deepEqual(
+        zhSections.map((el) => el.getAttribute("data-testid")),
+        [
+          "changelog-section-0.1.1-fixes",
+          "changelog-section-0.1.1-features",
+          "changelog-section-0.1.1-improvements",
+        ],
+      );
+      const zhText = zhList.textContent || "";
+      const fixIdxZh = zhText.indexOf("问题修复");
+      const featIdxZh = zhText.indexOf("新功能");
+      const impIdxZh = zhText.indexOf("体验优化");
+      assert.ok(fixIdxZh >= 0 && featIdxZh > fixIdxZh && impIdxZh > featIdxZh, zhText);
+      for (const s of zhSections) {
+        assert.ok(s.querySelectorAll("li").length >= 2, "Each category must have concise items");
+      }
+      // Unreleased/removed entries must remain absent
+      assert.equal(zhText.includes("0.1.1-beta.1"), false);
+      assert.equal(zhText.includes("免费模型"), false);
+      assert.equal(zhText.includes("HyP3"), false);
+      // Legacy 0.1.0-beta.1 flat highlights still render cleanly
+      const legacyCardZh = zhView.getByTestId("changelog-entry-0.1.0-beta.1");
+      assert.ok(legacyCardZh.textContent?.includes("EOStage Beta 功能概览"));
+      assert.ok(legacyCardZh.querySelectorAll("li").length === 4);
+      zhView.unmount();
+
+      // 2. en rendering inside NotificationPopover
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+      const enView = render(
+        <I18nProvider>
+          <NotificationPopover open onClose={() => {}} initialTab="changelog" />
+        </I18nProvider>,
+      );
+      const enList = enView.getByTestId("notification-changelog-list");
+      const enSections = Array.from(
+        enView.getByTestId("changelog-sections-0.1.1").children,
+      ) as HTMLElement[];
+      assert.deepEqual(
+        enSections.map((el) => el.getAttribute("data-testid")),
+        [
+          "changelog-section-0.1.1-fixes",
+          "changelog-section-0.1.1-features",
+          "changelog-section-0.1.1-improvements",
+        ],
+      );
+      const enText = enList.textContent || "";
+      const fixIdxEn = enText.indexOf("Bug Fixes");
+      const featIdxEn = enText.indexOf("New Features");
+      const impIdxEn = enText.indexOf("Improvements");
+      assert.ok(fixIdxEn >= 0 && featIdxEn > fixIdxEn && impIdxEn > featIdxEn, enText);
+      assert.equal(enText.includes("0.1.1-beta.1"), false);
+      assert.equal(enText.includes("free model"), false);
+      assert.ok(enView.getByTestId("changelog-entry-0.1.0-beta.1").textContent?.includes("v0.1.0-beta.1"));
+      enView.unmount();
+    } finally {
+      window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+      setCurrentLocale("zh-CN");
+    }
   });
 
   await suite.test("#3 暗黑模式勾选框与主填充前景统一使用 text-sp-accent-ink", () => {

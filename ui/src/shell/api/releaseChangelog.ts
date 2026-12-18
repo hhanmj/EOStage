@@ -3,12 +3,31 @@
  * 应用内置更新日志数据源与未读版本红点追踪（供左上角消息中心「更新日志」页签展示）。
  */
 import type { SimpleStorage } from "./shellRoutes.ts";
+import type { Locale } from "../../i18n/types.ts";
+
+export type ReleaseChangelogCategoryKey = "fixes" | "features" | "improvements";
+
+export const RELEASE_CHANGELOG_CATEGORY_ORDER: readonly ReleaseChangelogCategoryKey[] = [
+  "fixes",
+  "features",
+  "improvements",
+] as const;
+
+export interface ReleaseChangelogSection {
+  category: ReleaseChangelogCategoryKey;
+  items: readonly string[];
+  itemsEn?: readonly string[];
+  itemsJa?: readonly string[];
+}
 
 export interface ReleaseChangelogEntry {
   version: string;
   date: string;
   title: string;
-  highlights: readonly string[];
+  titleEn?: string;
+  titleJa?: string;
+  sections?: readonly ReleaseChangelogSection[];
+  highlights?: readonly string[];
 }
 
 export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion";
@@ -18,12 +37,60 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
     version: "0.1.1",
     date: "2026-12-17",
     title: "EOStage v0.1.1 正式版",
-    highlights: [
-      "全面支持 NISAR L/S 波段全部 16 类官方产品在线空间裁剪，按研究区按需拉取显著减少下载体积，并兼容常用 InSAR 与遥感处理工具。",
-      "智能体新增受控网页搜索与网页读取能力，支持自有密钥配置、来源引用展示与网页内容安全确认。",
-      "优化 3D 地球交互与检索体验：取消 3D 方位角自动回北、平滑缩放手感，修复批量检索截断与引导页黑屏。",
-      "统一任务中心的 NISAR 分类与波段徽章展示，完善下载目标确认失败重试、输入法防误触与伴随 DEM 提示。",
-      "提升限流重试、断流恢复与 macOS exFAT 外置盘兼容性，修复下载 100% 落盘卡顿等问题。",
+    titleEn: "EOStage v0.1.1",
+    titleJa: "EOStage v0.1.1",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复批量检索分页截断、限流重试断流、下载 100% 落盘卡顿及 macOS exFAT 外置盘兼容问题。",
+          "修复首次启动引导页底图黑屏与 3D 地球缩放时方位角自动回正北方向的问题。",
+          "修复下载确认弹窗输入法回车误触发提交及任务创建失败缺少重试入口的问题。",
+        ],
+        itemsEn: [
+          "Fixed batch search pagination truncation, rate-limit retry drops, 100% completion stalls, and macOS exFAT drive compatibility.",
+          "Fixed the first-run onboarding mosaic black screen and unintended 3D globe bearing snap-to-north on zoom.",
+          "Fixed accidental Enter submission during IME input in download confirmation and added retry support when task creation fails.",
+        ],
+        itemsJa: [
+          "一括検索のページング欠落、レート制限リトライ時の切断、100%完了時の停止、および macOS exFAT 外付けドライブの互換性を修正しました。",
+          "初回オンボーディング画面の黒画面と、3D 地球ズーム時に方位が自動で北へ戻る問題を修正しました。",
+          "ダウンロード確認画面での入力変換確定時の誤送信を防止し、タスク作成失敗時の再試行に対応しました。",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "全面支持 NISAR L/S 双波段全部 16 类官方产品在线空间裁剪，按研究区按需拉取显著减少下载体积，并兼容常用 InSAR 与遥感处理工具。",
+          "智能体新增受控网页搜索与网页读取能力，支持自有密钥配置、来源引用展示与网页内容安全确认。",
+          "地图工作台新增 2D/3D 地球视图切换、多格式矢量拖放导入与本地 GIS 图层管理，智能体支持本地文件扫描与多格式结果导出。",
+        ],
+        itemsEn: [
+          "Added online spatial subsetting across all 16 official NISAR L/S-band product types, significantly reducing transfer size for local AOIs while remaining compatible with common InSAR and remote-sensing tools.",
+          "Added controlled web search and page fetch for the assistant with custom API key support, source citations, and web content safety confirmation.",
+          "Added 2D/3D globe view switching, multi-format vector drag-and-drop import, and local GIS layer management, plus safe local file scanning and multi-format export in the assistant.",
+        ],
+        itemsJa: [
+          "NISAR L/S 両バンドの全 16 種類の公式プロダクトでオンライン空間切り出しに対応し、対象領域に応じた転送量削減と主要 InSAR・リモートセンシングツールとの互換性を確保しました。",
+          "アシスタントに制御された Web 検索・ページ取得を追加し、独自 API キー設定、出典表示、Web コンテンツ安全性確認に対応しました。",
+          "2D/3D 地球ビュー切り替え、ベクタドラッグ＆ドロップ読込、ローカル GIS レイヤー管理を追加し、安全なローカルファイル参照と各種エクスポートに対応しました。",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "统一任务中心 NISAR 分类与 L/S 波段微标展示，精简任务卡片视图并完善伴随 DEM 与下载目录确认提示。",
+          "优化 3D 地球独立缩放手感，完善模型选择器交互与对话模型独立记忆，升级昼夜双主题视觉层次。",
+        ],
+        itemsEn: [
+          "Unified NISAR grouping and L/S-band badges in the Download Center, decluttered task cards, and refined companion DEM and directory confirmation prompts.",
+          "Tuned independent 3D globe zoom feel, improved model picker layout and per-chat model memory, and upgraded light and dark visual contrast.",
+        ],
+        itemsJa: [
+          "ダウンロードセンターの NISAR 分類と L/S バンドバッジを統一し、タスクカードを簡潔化して伴随 DEM と保存先確認の案内を改善しました。",
+          "3D 地球の独立ズーム操作感、モデル選択の操作性と会話ごとのモデル記憶、ライト・ダーク両テーマの視認性を向上しました。",
+        ],
+      },
     ],
   },
   {
@@ -38,6 +105,46 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
     ],
   },
 ];
+
+export interface ResolvedReleaseChangelogSection {
+  category: ReleaseChangelogCategoryKey;
+  items: readonly string[];
+}
+
+export function resolveReleaseEntryTitle(
+  entry: ReleaseChangelogEntry,
+  locale: Locale = "zh-CN",
+): string {
+  if (locale === "en" && entry.titleEn) return entry.titleEn;
+  if (locale === "ja" && entry.titleJa) return entry.titleJa;
+  return entry.title;
+}
+
+export function resolveReleaseEntrySections(
+  entry: ReleaseChangelogEntry,
+  locale: Locale = "zh-CN",
+): ResolvedReleaseChangelogSection[] {
+  if (!entry.sections || entry.sections.length === 0) return [];
+  const byCategory = new Map<ReleaseChangelogCategoryKey, ReleaseChangelogSection>();
+  for (const section of entry.sections) {
+    byCategory.set(section.category, section);
+  }
+  const ordered: ResolvedReleaseChangelogSection[] = [];
+  for (const category of RELEASE_CHANGELOG_CATEGORY_ORDER) {
+    const section = byCategory.get(category);
+    if (!section) continue;
+    const items =
+      locale === "en"
+        ? section.itemsEn ?? section.items
+        : locale === "ja"
+          ? section.itemsJa ?? section.items
+          : section.items;
+    if (items.length > 0) {
+      ordered.push({ category, items });
+    }
+  }
+  return ordered;
+}
 
 export function getLatestReleaseVersion(): string {
   return RELEASE_CHANGELOG_ENTRIES[0]?.version ?? "0.1.0-beta.1";
