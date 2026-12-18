@@ -383,10 +383,10 @@ export function NotificationPopover({
                 <div
                   key={entry.version}
                   data-testid={`changelog-entry-${entry.version}`}
-                  className="rounded-[10px] border border-[#e4e4e7] bg-[#fafafa] p-3 text-xs dark:border-[#27272a] dark:bg-[#222226]"
+                  className="rounded-card border border-sp-line bg-sp-card p-3 text-xs"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="inline-flex items-center gap-1.5 font-semibold text-[#18181b] dark:text-[#f4f4f5]">
+                    <div className="inline-flex items-center gap-1.5 font-semibold text-sp-text">
                       <Tag className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
                       <span>v{entry.version}</span>
                       {idx === 0 && (
@@ -395,11 +395,11 @@ export function NotificationPopover({
                         </span>
                       )}
                     </div>
-                    <span className="font-mono text-xs text-[#71717a] dark:text-[#a1a1aa] tabular-nums">
+                    <span className="font-mono text-xs text-sp-text-muted tabular-nums">
                       {entry.date}
                     </span>
                   </div>
-                  <div className="mt-1 font-medium text-[#18181b] dark:text-[#f4f4f5]">
+                  <div className="mt-1 font-medium text-sp-text">
                     {resolveReleaseEntryTitle(entry, locale)}
                   </div>
                   {sections.length > 0 ? (
@@ -412,21 +412,21 @@ export function NotificationPopover({
                           key={section.category}
                           data-testid={`changelog-section-${entry.version}-${section.category}`}
                         >
-                          <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[#3f3f46] dark:text-[#d4d4d8]">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-sp-text-secondary">
                             <span
                               aria-hidden="true"
                               className={cn(
                                 "h-1.5 w-1.5 rounded-full shrink-0",
                                 section.category === "fixes"
-                                  ? "bg-amber-500 dark:bg-amber-400"
+                                  ? "bg-sp-sem-amber-dot"
                                   : section.category === "features"
-                                    ? "bg-emerald-500 dark:bg-emerald-400"
-                                    : "bg-sky-500 dark:bg-sky-400"
+                                    ? "bg-sp-sem-emerald-dot"
+                                    : "bg-sp-sem-cobalt-dot"
                               )}
                             />
                             <span>{t(`shell.titlebar.changelogCategories.${section.category}`)}</span>
                           </div>
-                          <ul className="mt-1 space-y-1 text-xs leading-relaxed text-[#52525b] dark:text-[#a1a1aa]">
+                          <ul className="mt-1 space-y-1 text-xs leading-relaxed text-sp-text-secondary">
                             {section.items.map((line, i) => (
                               <li key={i} className="flex items-start gap-1.5">
                                 <span className="mt-1.5 h-1 w-1 rounded-full bg-sp-text-muted shrink-0" />
@@ -438,7 +438,7 @@ export function NotificationPopover({
                       ))}
                     </div>
                   ) : (
-                    <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-[#52525b] dark:text-[#a1a1aa]">
+                    <ul className="mt-1.5 space-y-1 text-xs leading-relaxed text-sp-text-secondary">
                       {(entry.highlights ?? []).map((line, i) => (
                         <li key={i} className="flex items-start gap-1.5">
                           <span className="mt-1.5 h-1 w-1 rounded-full bg-sp-text-muted shrink-0" />

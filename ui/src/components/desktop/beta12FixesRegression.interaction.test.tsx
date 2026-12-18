@@ -115,8 +115,13 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     );
 
     const v011SectionsZh = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "zh-CN");
+    const v011SectionsEn = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "en");
     assert.deepEqual(
       v011SectionsZh.map((s) => s.category),
+      ["fixes", "features", "improvements"],
+    );
+    assert.deepEqual(
+      v011SectionsEn.map((s) => s.category),
       ["fixes", "features", "improvements"],
     );
 
@@ -145,9 +150,14 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       const featIdxZh = zhText.indexOf("新功能");
       const impIdxZh = zhText.indexOf("体验优化");
       assert.ok(fixIdxZh >= 0 && featIdxZh > fixIdxZh && impIdxZh > featIdxZh, zhText);
-      for (const s of zhSections) {
-        assert.ok(s.querySelectorAll("li").length >= 2, "Each category must have concise items");
-      }
+      zhSections.forEach((s, idx) => {
+        const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
+        assert.ok(items.length >= 2, `zh-CN section ${idx} must have >=2 bullets`);
+        for (const item of items) {
+          assert.ok(item.length > 0, `zh-CN section ${idx} must have non-empty bullet text`);
+        }
+        assert.deepEqual(items, [...v011SectionsZh[idx].items]);
+      });
       // Unreleased/removed entries must remain absent
       assert.equal(zhText.includes("0.1.1-beta.1"), false);
       assert.equal(zhText.includes("免费模型"), false);
@@ -155,7 +165,11 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       // Legacy 0.1.0-beta.1 flat highlights still render cleanly
       const legacyCardZh = zhView.getByTestId("changelog-entry-0.1.0-beta.1");
       assert.ok(legacyCardZh.textContent?.includes("EOStage Beta 功能概览"));
-      assert.ok(legacyCardZh.querySelectorAll("li").length === 4);
+      const legacyItemsZh = Array.from(legacyCardZh.querySelectorAll("li")).map(
+        (li) => li.textContent?.trim() ?? "",
+      );
+      assert.equal(legacyItemsZh.length, 4);
+      assert.ok(legacyItemsZh.every((item) => item.length > 0));
       zhView.unmount();
 
       // 2. en rendering inside NotificationPopover
@@ -182,9 +196,20 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       const featIdxEn = enText.indexOf("New Features");
       const impIdxEn = enText.indexOf("Improvements");
       assert.ok(fixIdxEn >= 0 && featIdxEn > fixIdxEn && impIdxEn > featIdxEn, enText);
+      enSections.forEach((s, idx) => {
+        const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
+        assert.ok(items.length >= 2, `en section ${idx} must have >=2 bullets`);
+        for (const item of items) {
+          assert.ok(item.length > 0, `en section ${idx} must have non-empty bullet text`);
+        }
+        assert.deepEqual(items, [...v011SectionsEn[idx].items]);
+      });
       assert.equal(enText.includes("0.1.1-beta.1"), false);
       assert.equal(enText.includes("free model"), false);
-      assert.ok(enView.getByTestId("changelog-entry-0.1.0-beta.1").textContent?.includes("v0.1.0-beta.1"));
+      assert.equal(enText.includes("HyP3"), false);
+      const legacyCardEn = enView.getByTestId("changelog-entry-0.1.0-beta.1");
+      assert.ok(legacyCardEn.textContent?.includes("v0.1.0-beta.1"));
+      assert.equal(legacyCardEn.querySelectorAll("li").length, 4);
       enView.unmount();
     } finally {
       window.localStorage.removeItem(LOCALE_STORAGE_KEY);
