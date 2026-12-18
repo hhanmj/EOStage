@@ -50,10 +50,12 @@ import {
   type DesktopGacosSubmissionResult,
 } from "@/lib/desktopShellBridge";
 import {
+  exportApplicationDownloadTaskManifestCsv,
   getGacosRequestStatus,
   isTauriDesktopHost,
   loadApplicationTaskEventPage,
   loadApplicationTaskPage,
+  openApplicationTaskOutput,
   revealLocalFile,
   updateApplicationDownloadTask,
   type TaskEventProjection,
@@ -63,18 +65,23 @@ import { isReviewedPublicPreviewUrl } from "@/lib/catalogPreview";
 import { hasPendingNisarRecovery } from "@/lib/sourceOperationCoordination";
 import { FrozenProductPreview } from "@/components/FrozenProductPreview";
 import {
+  buildTaskManifestCsvContent,
+  buildTaskManifestCsvFileName,
   classifyDetailTaskKind,
+  collectDeliveredFilePaths,
   computeTaskDetailDeliveredBytes,
   demDeliverableRoleI18nKey,
   extractDemDeliverables,
   extractPathBasename,
   extractSnapshotItemQuicklookUrl,
+  formatAcquisitionTimestamp,
   formatTaskBbox,
   formatTaskDuration,
   hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
   isDemRawDownloadOnly,
   middleTruncateFilename,
+  resolveDeliveredFilePath,
   resolveTaskDetailProviderLabel,
 } from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
@@ -127,6 +134,7 @@ import {
   normalizeTaskProviderLabel,
   taskDataTypeLabel,
   taskMatchesStatusFilter,
+  taskScienceParamSummary,
   type DownloadStatusFilter,
 } from "./downloadFilterLogic.ts";
 import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts";
@@ -2041,7 +2049,15 @@ export function TaskDetailView({
   const [itemQuery, setItemQuery] = useState("");
   const [itemStatusFilter, setItemStatusFilter] = useState<"all" | "completed" | "failed">("all");
   const [listCopyCount, setListCopyCount] = useState<number | null>(null);
+  const [pathsCopying, setPathsCopying] = useState(false);
   const [copiedItemKey, setCopiedItemKey] = useState<string | null>(null);
+  const [csvExporting, setCsvExporting] = useState(false);
+  const [csvExportFeedback, setCsvExportFeedback] = useState<
+    | { kind: "success"; outputPath: string; directory: string }
+    | { kind: "error"; message: string }
+    | null
+  >(null);
+  const activeTaskEpochRef = useRef(0);
 
   const detailKind = useMemo(() => classifyDetailTaskKind(task), [task]);
   const isGacos = detailKind === "gacos";
@@ -2091,10 +2107,16 @@ export function TaskDetailView({
     setCopyState("idle");
     setPathCopyState("idle");
     setPreviewItem(null);
+    setPathsCopying(false);
+    setCsvExporting(false);
+    setCsvExportFeedback(null);
   }, [task.task_id]);
 
   useEffect(() => {
     let cancelled = false;
+    activeTaskEpochRef.current += 1;
+    setPathsCopying(false);
+    setCsvExporting(false);
     setTaskPage(null);
     setEvents([]);
     setGacosStatus(null);
@@ -2157,6 +2179,9 @@ export function TaskDetailView({
     void loadDetails();
     return () => {
       cancelled = true;
+      activeTaskEpochRef.current += 1;
+      setPathsCopying(false);
+      setCsvExporting(false);
     };
   }, [task.task_id, task.revision, detailKind]);
 
@@ -2256,10 +2281,20 @@ export function TaskDetailView({
     display_name: entry.item.display_name,
     destination: entry.destination,
     metadata: entry.item.metadata,
+    payload: entry.item.payload,
   }));
   const detailNisarMeta = nisarTaskHierarchyMeta(task, allPageHierarchyItems, {
     loadedCount: allPageHierarchyItems.length,
     totalCount: taskPage?.total_count ?? task.items_count ?? null,
+  });
+  const firstPageMetadata = pageItems[0]?.item.metadata ?? null;
+  const detailSubsetPlanSummary = taskScienceParamSummary(task, {
+    items: allPageHierarchyItems,
+    envelope:
+      firstPageMetadata && typeof firstPageMetadata === "object"
+        ? (firstPageMetadata as Record<string, unknown>).nisar_subset_prepared_intent_v2_envelope
+        : null,
+    metadata: firstPageMetadata,
   });
   const resolvedProviderLabel = resolveTaskDetailProviderLabel(
     task,
@@ -2283,24 +2318,123 @@ export function TaskDetailView({
         return false;
       }
       if (!q) return true;
-      const label = (extractPathBasename(entry.destination) ?? entry.item.display_name ?? entry.item.item_id).toLowerCase();
+      const deliveredPath = resolveDeliveredFilePath(entry, outputDir);
+      const label = (extractPathBasename(deliveredPath) ?? entry.item.display_name ?? entry.item.item_id).toLowerCase();
       return label.includes(q) || entry.item.item_id.toLowerCase().includes(q);
     });
-  }, [pageItems, itemQuery, itemStatusFilter]);
+  }, [pageItems, itemQuery, itemStatusFilter, outputDir]);
+
+  const loadedDeliveredPaths = useMemo(
+    () => collectDeliveredFilePaths(pageItems, outputDir),
+    [pageItems, outputDir],
+  );
+  const hasCompletedTaskItems =
+    (task.completed_items_count ?? 0) > 0 || itemCounts.completed > 0 || itemCounts.skipped > 0;
+  const canCopyAllPaths =
+    loadedDeliveredPaths.length > 0 || (isPageTruncated && hasCompletedTaskItems);
+
+  const loadAllTaskItems = async (
+    errorFallback: string,
+  ): Promise<
+    | { ok: true; items: NonNullable<typeof taskPage>["items"] }
+    | { ok: false; cancelled: boolean; error: string }
+  > => {
+    const requestEpoch = activeTaskEpochRef.current;
+    const targetTaskId = task.task_id;
+    const targetRevision = task.revision;
+
+    const hasValidPage0 =
+      taskPage !== null &&
+      taskPage.task_id === targetTaskId &&
+      taskPage.revision === targetRevision &&
+      taskPage.page_index === 0;
+    if (hasValidPage0 && taskPage.total_count <= taskPage.items.length) {
+      return { ok: true, items: taskPage.items };
+    }
+
+    const collected =
+      hasValidPage0 && taskPage.page_size === MAX_UI_TASK_PAGE_SIZE ? [...taskPage.items] : [];
+    let pageIndex = collected.length > 0 ? 1 : 0;
+    let expectedTotal: number | null = hasValidPage0 ? taskPage.total_count : null;
+    const maxPagesGuard = 1000;
+
+    while ((expectedTotal === null || collected.length < expectedTotal) && pageIndex < maxPagesGuard) {
+      if (activeTaskEpochRef.current !== requestEpoch) {
+        return { ok: false, cancelled: true, error: "" };
+      }
+      const pageRes = await loadApplicationTaskPage({
+        task_id: targetTaskId,
+        expected_revision: targetRevision,
+        page_index: pageIndex,
+        page_size: MAX_UI_TASK_PAGE_SIZE,
+      });
+      if (activeTaskEpochRef.current !== requestEpoch) {
+        return { ok: false, cancelled: true, error: "" };
+      }
+      if (!pageRes.ok) {
+        const messageZh =
+          "message_zh" in pageRes && typeof pageRes.message_zh === "string"
+            ? pageRes.message_zh.trim()
+            : "";
+        const error =
+          messageZh ||
+          (pageRes.context ? `${errorFallback} (${pageRes.context})` : pageRes.error || errorFallback);
+        return { ok: false, cancelled: false, error };
+      }
+      if (pageRes.page.revision !== targetRevision) {
+        return { ok: false, cancelled: false, error: errorFallback };
+      }
+      if (expectedTotal === null) {
+        expectedTotal = pageRes.page.total_count;
+      } else if (pageRes.page.total_count !== expectedTotal) {
+        return { ok: false, cancelled: false, error: errorFallback };
+      }
+      if (pageRes.page.items.length === 0) {
+        break;
+      }
+      collected.push(...pageRes.page.items);
+      pageIndex += 1;
+    }
+
+    // Fail closed if pagination hit maxPagesGuard or received fewer items than total_count.
+    if (expectedTotal === null || collected.length < expectedTotal) {
+      return { ok: false, cancelled: false, error: errorFallback };
+    }
+    return { ok: true, items: collected };
+  };
 
   const handleCopyAllPaths = async () => {
-    const lines = filteredPageItems.map(
-      (entry) => entry.destination || entry.item.display_name || entry.item.item_id,
-    );
-    if (lines.length === 0) return;
+    if (!canCopyAllPaths || pathsCopying) return;
+    const requestEpoch = activeTaskEpochRef.current;
+    setPathsCopying(true);
+    setActionError(null);
     try {
+      const allRes = await loadAllTaskItems(t("downloads.detail.copyFailed"));
+      if (activeTaskEpochRef.current !== requestEpoch) return;
+      if (!allRes.ok) {
+        if (!allRes.cancelled) {
+          setActionError(allRes.error || t("downloads.detail.copyFailed"));
+        }
+        return;
+      }
+      const allDeliveredPaths = collectDeliveredFilePaths(allRes.items, outputDir);
+      if (allDeliveredPaths.length === 0) return;
       const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
       if (!clipboard || typeof clipboard.writeText !== "function") return;
-      await clipboard.writeText(lines.join("\n"));
-      setListCopyCount(lines.length);
+      await clipboard.writeText(allDeliveredPaths.join("\n"));
+      if (activeTaskEpochRef.current !== requestEpoch) return;
+      setListCopyCount(allDeliveredPaths.length);
       window.setTimeout(() => setListCopyCount(null), 2000);
-    } catch {
-      // Ignore clipboard failure
+    } catch (err: unknown) {
+      if (activeTaskEpochRef.current === requestEpoch) {
+        setActionError(
+          err instanceof Error && err.message ? err.message : t("downloads.detail.copyFailed"),
+        );
+      }
+    } finally {
+      if (activeTaskEpochRef.current === requestEpoch) {
+        setPathsCopying(false);
+      }
     }
   };
 
@@ -2316,30 +2450,76 @@ export function TaskDetailView({
     }
   };
 
-  const handleExportCsv = () => {
-    if (filteredPageItems.length === 0 || typeof document === "undefined") return;
-    const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`;
-    const rows = [
-      ["filename", "status", "bytes", "acquisition_time", "path"].join(","),
-      ...filteredPageItems.map((entry) =>
-        [
-          escapeCsv(extractPathBasename(entry.destination) ?? entry.item.display_name ?? entry.item.item_id),
-          escapeCsv(entry.status),
-          String(entry.total_bytes ?? entry.bytes_completed ?? 0),
-          escapeCsv(entry.item.acquisition_datetime ?? ""),
-          escapeCsv(entry.destination ?? ""),
-        ].join(","),
-      ),
-    ];
-    const blob = new Blob([`\uFEFF${rows.join("\n")}`], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${task.task_id}-manifest.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  const handleExportCsv = async () => {
+    if (pageItems.length === 0 || csvExporting) return;
+    const requestEpoch = activeTaskEpochRef.current;
+    setCsvExporting(true);
+    setCsvExportFeedback(null);
+    try {
+      const allRes = await loadAllTaskItems(t("downloads.detail.exportCsvFailed"));
+      if (activeTaskEpochRef.current !== requestEpoch) return;
+      if (!allRes.ok) {
+        if (!allRes.cancelled) {
+          setCsvExportFeedback({
+            kind: "error",
+            message: allRes.error || t("downloads.detail.exportCsvFailed"),
+          });
+        }
+        return;
+      }
+
+      const csvContent = buildTaskManifestCsvContent(allRes.items, outputDir);
+      const suggestedFileName = buildTaskManifestCsvFileName(task.task_id);
+
+      if (isTauriDesktopHost()) {
+        const result = await exportApplicationDownloadTaskManifestCsv({
+          task_id: task.task_id,
+          csv_content: csvContent,
+          suggested_file_name: suggestedFileName,
+        });
+        if (activeTaskEpochRef.current !== requestEpoch) return;
+        if (result.ok) {
+          setCsvExportFeedback({
+            kind: "success",
+            outputPath: result.output_path,
+            directory: result.directory,
+          });
+        } else {
+          const messageZh =
+            "message_zh" in result && typeof result.message_zh === "string" && result.message_zh.trim()
+              ? result.message_zh.trim()
+              : null;
+          const message =
+            messageZh ||
+            (result.context
+              ? `${t("downloads.detail.exportCsvFailed")} (${result.context})`
+              : result.error || t("downloads.detail.exportCsvFailed"));
+          setCsvExportFeedback({ kind: "error", message });
+        }
+        return;
+      }
+
+      if (typeof document === "undefined") return;
+      const blob = new Blob([`\uFEFF${csvContent}`], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = suggestedFileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      if (activeTaskEpochRef.current === requestEpoch) {
+        const message =
+          err instanceof Error && err.message ? err.message : t("downloads.detail.exportCsvFailed");
+        setCsvExportFeedback({ kind: "error", message });
+      }
+    } finally {
+      if (activeTaskEpochRef.current === requestEpoch) {
+        setCsvExporting(false);
+      }
+    }
   };
 
   const demRawDownloadOnly = useMemo(
@@ -2540,6 +2720,14 @@ export function TaskDetailView({
               </span>
             )}
           </div>
+          {detailSubsetPlanSummary && (
+            <div
+              data-testid="detail-nisar-subset-summary"
+              className="text-xs text-sp-text-muted mt-1"
+            >
+              {detailSubsetPlanSummary}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-sp-divider">
@@ -2927,15 +3115,16 @@ export function TaskDetailView({
           ) : pageItems.length > 0 ? (
             <div className="space-y-2 max-h-72 overflow-y-auto">
               {pageItems.map((entry) => {
+                const deliveredOrbitPath = resolveDeliveredFilePath(entry, outputDir);
                 const eofName =
-                  extractPathBasename(entry.destination) ??
+                  extractPathBasename(deliveredOrbitPath) ??
                   entry.orbit_recheck?.expected_file_name ??
                   entry.item.display_name;
                 const orbitType =
                   entry.orbit_recheck?.orbit_type ??
-                  (entry.destination?.includes("RESORB")
+                  (deliveredOrbitPath?.includes("RESORB")
                     ? "RESORB"
-                    : entry.destination?.includes("POEORB")
+                    : deliveredOrbitPath?.includes("POEORB")
                       ? "POEORB"
                       : null);
                 return (
@@ -2958,7 +3147,7 @@ export function TaskDetailView({
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
                       <span className="truncate font-mono">
-                        {entry.item.acquisition_datetime || entry.item.display_name}
+                        {formatAcquisitionTimestamp(entry.item.acquisition_datetime) || entry.item.display_name}
                       </span>
                       <span className="font-mono tabular-nums shrink-0">
                         {entry.total_bytes
@@ -3044,9 +3233,10 @@ export function TaskDetailView({
           ) : pageItems.length > 0 ? (
             <div className="space-y-2">
               {pageItems.map((entry) => {
+                const deliveredDemPath = resolveDeliveredFilePath(entry, outputDir);
                 const deliverables = extractDemDeliverables({
                   metadata: (entry.item as { metadata?: Record<string, unknown> | null }).metadata,
-                  destination: entry.destination,
+                  destination: deliveredDemPath,
                   bytes_completed: entry.bytes_completed,
                 });
                 if (deliverables.length > 0) {
@@ -3112,13 +3302,13 @@ export function TaskDetailView({
                     </div>
                   );
                 }
-                const fileName = extractPathBasename(entry.destination) ?? entry.item.display_name;
+                const fileName = extractPathBasename(deliveredDemPath) ?? entry.item.display_name;
                 return (
                   <div
                     key={entry.item.item_id}
                     className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
                   >
-                    <span className="font-mono text-sp-text truncate" title={entry.destination ?? fileName}>
+                    <span className="font-mono text-sp-text truncate" title={deliveredDemPath ?? fileName}>
                       {middleTruncateFilename(fileName)}
                     </span>
                     <span className="font-mono tabular-nums text-sp-text-muted shrink-0">
@@ -3169,10 +3359,22 @@ export function TaskDetailView({
                   <button
                     type="button"
                     data-testid="imagery-copy-all-paths-btn"
+                    disabled={!canCopyAllPaths || pathsCopying}
+                    aria-busy={pathsCopying}
+                    title={
+                      !canCopyAllPaths
+                        ? t("downloads.detail.noDeliveredFilesToCopy")
+                        : t("downloads.detail.copyAllPaths")
+                    }
                     onClick={() => void handleCopyAllPaths()}
-                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold",
+                      !canCopyAllPaths || pathsCopying
+                        ? "text-sp-text-muted opacity-50 cursor-not-allowed"
+                        : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer",
+                    )}
                   >
-                    <Copy className="h-3 w-3" />
+                    {pathsCopying ? <Loader2 className="h-3 w-3 animate-spin" /> : <Copy className="h-3 w-3" />}
                     <span>
                       {listCopyCount !== null
                         ? t("downloads.detail.copiedCount", { count: listCopyCount })
@@ -3182,15 +3384,69 @@ export function TaskDetailView({
                   <button
                     type="button"
                     data-testid="imagery-export-csv-btn"
-                    onClick={handleExportCsv}
-                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                    disabled={pageItems.length === 0 || csvExporting}
+                    aria-busy={csvExporting}
+                    onClick={() => void handleExportCsv()}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold",
+                      pageItems.length === 0 || csvExporting
+                        ? "text-sp-text-muted opacity-50 cursor-not-allowed"
+                        : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer",
+                    )}
                   >
-                    <Download className="h-3 w-3" />
+                    {csvExporting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
                     <span>{t("downloads.detail.exportCsv")}</span>
                   </button>
                 </div>
               )}
             </div>
+            {csvExportFeedback?.kind === "success" && (
+              <div
+                data-testid="imagery-csv-export-success"
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-success-bg px-3 py-2 text-xs text-sp-success-text"
+              >
+                <span className="truncate font-mono" title={csvExportFeedback.outputPath}>
+                  {t("downloads.detail.exportCsvSuccess", { path: csvExportFeedback.outputPath })}
+                </span>
+                {(onOpenFolder || isTauriDesktopHost()) && (
+                  <button
+                    type="button"
+                    data-testid="imagery-csv-export-open-folder-btn"
+                    onClick={() => {
+                      if (onOpenFolder) {
+                        void handleOpenFolderClick();
+                      } else {
+                        void openApplicationTaskOutput({
+                          task_id: task.task_id,
+                          expected_revision: task.revision,
+                        });
+                      }
+                    }}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-accent-strong hover:bg-sp-hover cursor-pointer"
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                    <span>{t("downloads.detail.openFolder")}</span>
+                  </button>
+                )}
+              </div>
+            )}
+            {csvExportFeedback?.kind === "error" && (
+              <div
+                data-testid="imagery-csv-export-error"
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-sp-sm bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+              >
+                <span>{csvExportFeedback.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setCsvExportFeedback(null)}
+                  className="shrink-0 text-[13px] font-semibold hover:underline cursor-pointer"
+                >
+                  {t("downloads.task.close")}
+                </button>
+              </div>
+            )}
             {(pageItems.length > 1 || hasFailedPageItems) && (
               <div className="flex flex-wrap items-center gap-2">
                 {pageItems.length > 1 && (
@@ -3280,17 +3536,20 @@ export function TaskDetailView({
                       entry.item.metadata,
                       entry.item.item_id,
                     );
-                    const fileLabel = extractPathBasename(entry.destination) ?? readableSceneName;
+                    const deliveredFilePath = resolveDeliveredFilePath(entry, outputDir);
+                    const fileLabel = extractPathBasename(deliveredFilePath) ?? readableSceneName;
                     const metaBadges = extractItemMetadataBadges(entry.item);
                     const itemCopyNameKey = `name:${entry.item.item_id}`;
                     const itemCopyPathKey = `path:${entry.item.item_id}`;
+                    const startedLabel = formatTaskTimestamp(entry.started_at);
+                    const finishedLabel = formatTaskTimestamp(entry.finished_at);
                     return (
                       <div
                         key={entry.item.item_id}
                         className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2 min-w-0">
-                          <span className="font-mono font-semibold text-sp-text truncate" title={entry.destination ?? entry.item.display_name}>
+                          <span className="font-mono font-semibold text-sp-text truncate" title={deliveredFilePath ?? readableSceneName}>
                             {fileLabel}
                           </span>
                           <div className="flex items-center gap-2 shrink-0">
@@ -3303,10 +3562,11 @@ export function TaskDetailView({
                               <Copy className="h-2.5 w-2.5" />
                               <span>{copiedItemKey === itemCopyNameKey ? t("downloads.detail.copied") : t("downloads.detail.copyFilename")}</span>
                             </button>
-                            {entry.destination && (
+                            {deliveredFilePath && (
                               <button
                                 type="button"
-                                onClick={() => void handleCopySingleItem(itemCopyPathKey, entry.destination!)}
+                                data-testid={`imagery-copy-path-btn-${entry.item.item_id}`}
+                                onClick={() => void handleCopySingleItem(itemCopyPathKey, deliveredFilePath)}
                                 title={t("downloads.detail.copyPath")}
                                 className="inline-flex h-6 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-muted hover:text-sp-text hover:bg-sp-hover cursor-pointer"
                               >
@@ -3337,7 +3597,7 @@ export function TaskDetailView({
                         <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
                           <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <span className="truncate font-mono">
-                              {entry.item.acquisition_datetime ?? entry.item.provider_id}
+                              {formatAcquisitionTimestamp(entry.item.acquisition_datetime) || entry.item.provider_id}
                             </span>
                             {metaBadges.map((badge) => (
                               <span
@@ -3354,6 +3614,19 @@ export function TaskDetailView({
                               : formatBytes(entry.bytes_completed)}
                           </span>
                         </div>
+                        {(startedLabel || finishedLabel) && (
+                          <div
+                            data-testid={`imagery-item-timestamps-${entry.item.item_id}`}
+                            className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-sp-text-muted"
+                          >
+                            {startedLabel && (
+                              <span>{t("downloads.detail.itemStartedAt", { time: startedLabel })}</span>
+                            )}
+                            {finishedLabel && (
+                              <span>{t("downloads.detail.itemFinishedAt", { time: finishedLabel })}</span>
+                            )}
+                          </div>
+                        )}
                         {entry.failure?.reason_zh && (
                           <div className="text-sp-danger-text">{entry.failure.reason_zh}</div>
                         )}

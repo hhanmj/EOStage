@@ -3,60 +3,204 @@ import type {
   NetworkProxySettings,
   GlobalProxyMode,
   SourceProxyOverride,
+  SourceChannelId,
 } from "./types.ts";
 
-export const DEFAULT_GLOBAL_PROXY_MODE: GlobalProxyMode = "system";
+export const DEFAULT_GLOBAL_PROXY_MODE: GlobalProxyMode = "direct";
 
 export interface SourceProxyMeta {
-  id: string;
+  id: SourceChannelId;
+  probeId: string;
   name_zh: string;
-  badge_zh?: string;
+  site: string;
   default_override: SourceProxyOverride;
 }
 
 export const KNOWN_NETWORK_SOURCES: SourceProxyMeta[] = [
   {
-    id: "cdse",
-    name_zh: "Copernicus Data Space (CDSE)",
-    default_override: "follow_global",
-  },
-  {
-    id: "earthdata",
-    name_zh: "NASA Earthdata (ASF DAAC)",
-    default_override: "follow_global",
-  },
-  {
-    id: "bhoonidhi",
-    get name_zh() { return t("shared.networkSettings.bhoonidhiName"); },
-    get badge_zh() { return t("shared.networkSettings.defaultExceptionBadge"); },
+    id: "gee",
+    probeId: "gee",
+    name_zh: "Google Earth Engine",
+    site: "https://earthengine.google.com/",
     default_override: "system",
   },
   {
+    id: "bhoonidhi",
+    probeId: "bhoonidhi",
+    get name_zh() { return t("shared.networkSettings.bhoonidhiName"); },
+    site: "https://bhoonidhi.nrsc.gov.in/",
+    default_override: "system",
+  },
+  {
+    id: "earthdata",
+    probeId: "earthdata",
+    name_zh: "NASA Earthdata / ASF",
+    site: "https://search.asf.alaska.edu/",
+    default_override: "follow_global",
+  },
+  {
+    id: "cdse",
+    probeId: "cdse",
+    name_zh: "Copernicus Data Space",
+    site: "https://dataspace.copernicus.eu/",
+    default_override: "follow_global",
+  },
+  {
     id: "usgs_m2m",
-    name_zh: "USGS EarthExplorer / M2M",
+    probeId: "usgs_m2m",
+    name_zh: "USGS EarthExplorer",
+    site: "https://earthexplorer.usgs.gov/",
+    default_override: "follow_global",
+  },
+  {
+    id: "dem",
+    probeId: "opentopography",
+    name_zh: "DEM / OpenTopography",
+    site: "https://portal.opentopography.org/",
+    default_override: "follow_global",
+  },
+  {
+    id: "gacos",
+    probeId: "gacos",
+    name_zh: "GACOS",
+    site: "http://www.gacos.net/",
     default_override: "follow_global",
   },
   {
     id: "mpc",
-    name_zh: "Microsoft Planetary Computer (MPC)",
+    probeId: "mpc",
+    name_zh: "Microsoft Planetary Computer",
+    site: "https://planetarycomputer.microsoft.com/",
+    default_override: "follow_global",
+  },
+  {
+    id: "comet_licsar",
+    probeId: "comet_licsar",
+    name_zh: "COMET-LiCSAR Interferometry Portal",
+    site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
     default_override: "follow_global",
   },
 ];
 
-export function getDefaultNetworkProxySettings(): NetworkProxySettings {
-  const overrides: Record<string, SourceProxyOverride> = {};
+export function getDefaultSourceOverrides(): Record<SourceChannelId, SourceProxyOverride> {
+  const overrides = {} as Record<SourceChannelId, SourceProxyOverride>;
   for (const src of KNOWN_NETWORK_SOURCES) {
     overrides[src.id] = src.default_override;
   }
+  return overrides;
+}
+
+export function normalizeSourceOverrides(
+  raw?: Record<string, string | undefined> | null,
+): Record<SourceChannelId, SourceProxyOverride> {
+  const normalized = getDefaultSourceOverrides();
+  if (!raw || typeof raw !== "object") {
+    return normalized;
+  }
+  for (const src of KNOWN_NETWORK_SOURCES) {
+    const val = raw[src.id];
+    if (
+      val === "follow_global" ||
+      val === "direct" ||
+      val === "system" ||
+      val === "manual"
+    ) {
+      normalized[src.id] = val;
+    } else if (val === "auto") {
+      normalized[src.id] = "system";
+    }
+  }
+  return normalized;
+}
+
+export function resolveEffectiveChannelMode(
+  globalMode: GlobalProxyMode,
+  overrideMode: SourceProxyOverride,
+): GlobalProxyMode {
+  return overrideMode === "follow_global" ? globalMode : overrideMode;
+}
+
+export function getDefaultNetworkProxySettings(): NetworkProxySettings {
   return {
     global_mode: DEFAULT_GLOBAL_PROXY_MODE,
     manual_host: "127.0.0.1",
     manual_port: 7890,
-    source_overrides: overrides,
+    source_overrides: getDefaultSourceOverrides(),
   };
 }
 
-export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: string } {
+export interface ParsedManualProxyFields {
+  scheme: string;
+  host: string;
+  port: string;
+  hasPersistedUrl: boolean;
+}
+
+const SUPPORTED_PROXY_SCHEMES = new Set(["http", "https"]);
+
+export function parseManualProxyFields(rawUrl?: string | null): ParsedManualProxyFields {
+  const raw = rawUrl?.trim() || "";
+  if (raw) {
+    const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):\/\/(.+)$/i);
+    const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : "http";
+    const authority = schemeMatch ? schemeMatch[2] : raw;
+    if (SUPPORTED_PROXY_SCHEMES.has(scheme)) {
+      const explicitPortMatch = authority.match(/^(?:\[[^\]]+\]|[^/:]+):(\d+)(?:\/.*)?$/);
+      try {
+        const parsed = new URL(`http://${authority}`);
+        const host = parsed.hostname || "127.0.0.1";
+        const port = explicitPortMatch?.[1] || parsed.port || "7890";
+        return {
+          scheme,
+          host,
+          port,
+          hasPersistedUrl: true,
+        };
+      } catch {
+        // Keep defaults when malformed.
+      }
+    }
+  }
+  return { scheme: "http", host: "127.0.0.1", port: "7890", hasPersistedUrl: false };
+}
+
+export function assembleManualProxyUrl(
+  host: string,
+  port: string,
+  defaultScheme = "http",
+): string {
+  const trimmedHost = host.trim();
+  const trimmedPort = port.trim();
+  if (!trimmedHost || !trimmedPort) return "";
+  const schemeMatch = trimmedHost.match(/^([a-z][a-z0-9+.-]*):\/\/(.*)$/i);
+  const scheme = schemeMatch
+    ? schemeMatch[1].toLowerCase()
+    : defaultScheme.trim().toLowerCase() || "http";
+  const cleanHost = (schemeMatch ? schemeMatch[2] : trimmedHost).replace(/\/+$/, "");
+  if (!cleanHost) return "";
+  return `${scheme}://${cleanHost}:${trimmedPort}`;
+}
+
+function isValidDnsHostname(host: string): boolean {
+  const lowered = host.trim().toLowerCase();
+  const normalized = lowered.endsWith(".") ? lowered.slice(0, -1) : lowered;
+  if (normalized.length === 0 || normalized.length > 253) {
+    return false;
+  }
+  const labels = normalized.split(".");
+  return labels.every(
+    (label) =>
+      label.length >= 1 &&
+      label.length <= 63 &&
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+  );
+}
+
+export function validateProxyUrl(rawUrl: string): {
+  ok: boolean;
+  normalizedUrl?: string;
+  error_zh?: string;
+} {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     return { ok: false, error_zh: t("shared.networkSettings.emptyProxyError") };
@@ -70,33 +214,76 @@ export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: stri
     };
   }
 
-  // 2. 检查协议及显式端口
-  const urlCandidate =
-    trimmed.startsWith("http://") || trimmed.startsWith("https://")
-      ? trimmed
-      : `http://${trimmed}`;
+  // 2. 检查协议、RFC 1123/IP 主机名、显式端口及可选单根路径 `/`（与后端 ManualProxy::from_url 保持完全一致）
+  const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\/(.*)$/i);
+  const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : "http";
+  if (!SUPPORTED_PROXY_SCHEMES.has(scheme)) {
+    return { ok: false, error_zh: t("shared.networkSettings.unsupportedSchemeError") };
+  }
+  const rest = schemeMatch ? schemeMatch[2] : trimmed;
+  if (!rest || /[?#]/.test(rest)) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+  }
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx !== -1 && slashIdx !== rest.length - 1) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+  }
+  const authority = slashIdx === rest.length - 1 ? rest.slice(0, -1) : rest;
+  if (!authority) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+  }
+
+  const explicitPortMatch = authority.match(/^(?:\[([^\]]+)\]|([^/:]+)):(\d+)$/);
+  if (!explicitPortMatch) {
+    const bareHost = authority.replace(/^\[|\]$/g, "");
+    if (!bareHost) {
+      return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+    }
+    return {
+      ok: false,
+      error_zh: t("shared.networkSettings.missingPortError"),
+    };
+  }
+
+  const portNum = Number(explicitPortMatch[3]);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidPortRangeError") };
+  }
 
   try {
-    const parsed = new URL(urlCandidate);
-    if (!parsed.port) {
-      return {
-        ok: false,
-        error_zh: t("shared.networkSettings.missingPortError"),
-      };
+    const parsed = new URL(`${scheme}://${authority}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash ||
+      !parsed.hostname
+    ) {
+      return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
     }
-    const portNum = Number(parsed.port);
-    if (isNaN(portNum) || portNum < 1 || portNum > 65535) {
-      return { ok: false, error_zh: t("shared.networkSettings.invalidPortRangeError") };
+    const hostname = parsed.hostname;
+    const isBracketedIpv6 = hostname.startsWith("[") && hostname.endsWith("]");
+    if (!isBracketedIpv6 && !isValidDnsHostname(hostname)) {
+      return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
     }
-    return { ok: true };
+    return {
+      ok: true,
+      normalizedUrl: `${scheme}://${hostname}:${portNum}`,
+    };
   } catch (_e) {
     return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
   }
 }
 
+export function normalizeProxyUrl(rawUrl: string): string | null {
+  const checked = validateProxyUrl(rawUrl);
+  return checked.ok ? (checked.normalizedUrl ?? null) : null;
+}
+
 export const PROXY_MODE_OPTIONS: { value: GlobalProxyMode; label_zh: string }[] = [
-  { value: "system", get label_zh() { return t("shared.networkSettings.proxyModes.system"); } },
   { value: "direct", get label_zh() { return t("shared.networkSettings.proxyModes.direct"); } },
+  { value: "system", get label_zh() { return t("shared.networkSettings.proxyModes.system"); } },
   { value: "manual", get label_zh() { return t("shared.networkSettings.proxyModes.manual"); } },
 ];
 
@@ -105,36 +292,42 @@ export const SOURCE_OVERRIDE_OPTIONS: {
   label_zh: string;
 }[] = [
   { value: "follow_global", get label_zh() { return t("shared.networkSettings.sourceOverrides.follow_global"); } },
-  { value: "system", get label_zh() { return t("shared.networkSettings.sourceOverrides.system"); } },
   { value: "direct", get label_zh() { return t("shared.networkSettings.sourceOverrides.direct"); } },
+  { value: "system", get label_zh() { return t("shared.networkSettings.sourceOverrides.system"); } },
   { value: "manual", get label_zh() { return t("shared.networkSettings.sourceOverrides.manual"); } },
 ];
 
-/// The three-way UI projection of the persisted two-field proxy state:
-/// disabled = direct, enabled with an empty URL = automatic system proxy,
-/// enabled with a URL = manual HTTP proxy.
+/// Project the global mode from persisted settings, preferring `global_mode` when
+/// present and falling back cleanly to legacy two-field `{ proxy_enabled, proxy_url }`.
 export function projectProxyMode(settings: {
   proxy_enabled: boolean;
   proxy_url: string;
+  global_mode?: GlobalProxyMode | null;
 }): GlobalProxyMode {
+  if (
+    settings.global_mode === "direct" ||
+    settings.global_mode === "system" ||
+    settings.global_mode === "manual"
+  ) {
+    return settings.global_mode;
+  }
   if (!settings.proxy_enabled) return "direct";
   if (!settings.proxy_url || !settings.proxy_url.trim()) return "system";
   return "manual";
 }
 
-/// The persisted payload fields for one UI mode selection. The automatic
-/// system mode persists an enabled proxy with an empty URL; the backend keeps
-/// that representation and builds system-proxy clients from it.
+/// Compatibility helper preserving the persisted fields for a UI mode selection.
 export function proxyFieldsForMode(
   mode: GlobalProxyMode,
   manual: { host: string; port: string },
+  options?: { preserveManualUrl?: boolean },
 ): { proxy_enabled: boolean; proxy_url: string } {
+  const host = manual.host.trim();
+  const port = manual.port.trim();
+  const manualUrl = host && port ? `http://${host}:${port}` : "";
   return {
     proxy_enabled: mode !== "direct",
-    proxy_url:
-      mode === "manual"
-        ? `http://${manual.host.trim()}:${manual.port.trim()}`
-        : "",
+    proxy_url: mode === "manual" || options?.preserveManualUrl ? manualUrl : "",
   };
 }
 

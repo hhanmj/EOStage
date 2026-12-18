@@ -405,11 +405,12 @@ export const shared: Messages["shared"] = {
     emptyProxyError: "Proxy address cannot be empty",
     credentialsForbiddenError: "To protect account credentials, the proxy address cannot contain sensitive info such as a username or password",
     missingPortError: "Manual proxy must specify an explicit port number (for example :7890)",
+    unsupportedSchemeError: "Only http:// or https:// proxy protocols are supported",
     invalidPortRangeError: "Proxy port number must be between 1 and 65535",
     invalidProxyFormatError: "Invalid proxy address format; check the hostname and port",
     proxyModes: {
-      direct: "Direct Connection",
-      system: "Auto-detect System Proxy (Recommended Default)",
+      direct: "Direct Connection (Recommended)",
+      system: "Auto-detect System Proxy",
       manual: "Manual HTTP Proxy",
     },
     sourceOverrides: {

@@ -5,7 +5,8 @@ import {
   SENTINEL2_L2A_PROVIDER_ID,
 } from "../../lib/sentinel2Catalog.ts";
 import type { ApplicationTask } from "../../shell/api/types.ts";
-import { isGacosWebformTask } from "../../shell/api/taskLogic.ts";
+import { formatTaskTimestamp, isGacosWebformTask } from "../../shell/api/taskLogic.ts";
+import { formatReadableSceneId } from "../../shell/api/sceneProgress.ts";
 import { isCanonicalDemDatasetId } from "../../shell/api/taskCardNaming.ts";
 import {
   normalizeTaskDisplayName,
@@ -285,6 +286,173 @@ export function extractPathBasename(pathOrName?: string | null): string | null {
   if (!trimmed) return null;
   const parts = trimmed.split(/[\\/]/);
   return parts[parts.length - 1]?.trim() || trimmed;
+}
+
+const DELIVERED_ITEM_STATUSES = new Set(["completed", "succeeded", "skipped"]);
+
+function normalizePathForCompare(raw: string): string {
+  let norm = raw.trim().replace(/\\/g, "/");
+  if (norm.length > 1 && !/^[A-Za-z]:\/?$/.test(norm)) {
+    norm = norm.replace(/\/+$/, "");
+  }
+  if (/^[A-Za-z]:/.test(norm)) {
+    norm = norm[0].toLowerCase() + norm.slice(1);
+  }
+  return norm;
+}
+
+/**
+ * Return `entry.destination` only when it refers to a genuinely delivered
+ * concrete file path rather than the task's parent save directory or an
+ * undelivered/partial path.
+ */
+export function resolveDeliveredFilePath(
+  entry: { destination?: string | null; status?: string | null } | null | undefined,
+  taskDestinationRoot?: string | null,
+): string | null {
+  if (!entry || typeof entry.destination !== "string") return null;
+  const trimmed = entry.destination.trim();
+  if (!trimmed) return null;
+  if (/[\\/]$/.test(trimmed) || /^[A-Za-z]:$/.test(trimmed)) return null;
+
+  const status = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
+  if (status && !DELIVERED_ITEM_STATUSES.has(status)) {
+    return null;
+  }
+
+  if (typeof taskDestinationRoot === "string" && taskDestinationRoot.trim().length > 0) {
+    if (normalizePathForCompare(trimmed) === normalizePathForCompare(taskDestinationRoot)) {
+      return null;
+    }
+  }
+
+  const base = extractPathBasename(trimmed);
+  if (!base || base === "." || base === "..") return null;
+  if (base.toLowerCase().endsWith(".part")) return null;
+
+  if (!status && !/\.[A-Za-z0-9]{1,12}$/.test(base)) {
+    return null;
+  }
+
+  return trimmed;
+}
+
+/**
+ * Format NASA/CMR/STAC ISO-8601 acquisition timestamps cleanly without
+ * trailing `.000000` fractional-second noise or raw `T` separators.
+ */
+export function formatAcquisitionTimestamp(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const isoMatch = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$/i.exec(
+    trimmed,
+  );
+  if (!isoMatch) return trimmed;
+  const [, datePart, timePart, fracRaw, tzRaw] = isoMatch;
+  const trimmedFrac = fracRaw ? fracRaw.replace(/0+$/, "") : "";
+  const fracSuffix = trimmedFrac ? `.${trimmedFrac}` : "";
+  const tzSuffix = !tzRaw
+    ? ""
+    : tzRaw.toUpperCase() === "Z" || tzRaw === "+00:00" || tzRaw === "-00:00"
+      ? " UTC"
+      : ` ${tzRaw}`;
+  return `${datePart} ${timePart}${fracSuffix}${tzSuffix}`;
+}
+
+export interface ManifestCsvItemLike {
+  status: string;
+  bytes_completed: number;
+  total_bytes: number | null;
+  destination: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  failure?: { reason_zh?: string | null } | null;
+  item: {
+    item_id: string;
+    display_name: string;
+    acquisition_datetime?: string | null;
+    metadata?: Record<string, unknown> | null;
+  };
+}
+
+const CSV_FORMULA_DIRECT_TRIGGER = /^[\t\r=+\-@]/;
+const CSV_FORMULA_LEADING_SPACE_TRIGGER = /^[\s\u0000-\u001f]+[=+\-@]/;
+
+/**
+ * RFC 4180 CSV cell serializer with spreadsheet formula injection neutralization.
+ * Prefixes `'` whenever a cell starts with `=`, `+`, `-`, `@`, `\t`, `\r` (or
+ * leading whitespace/control characters followed by a formula operator).
+ */
+export function escapeCsvCell(value: string): string {
+  const neutralized =
+    CSV_FORMULA_DIRECT_TRIGGER.test(value) || CSV_FORMULA_LEADING_SPACE_TRIGGER.test(value)
+      ? `'${value}`
+      : value;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
+export function collectDeliveredFilePaths(
+  items: ReadonlyArray<{ destination?: string | null; status?: string | null }>,
+  taskDestinationRoot?: string | null,
+): string[] {
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const entry of items) {
+    const resolved = resolveDeliveredFilePath(entry, taskDestinationRoot);
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      paths.push(resolved);
+    }
+  }
+  return paths;
+}
+
+export function buildTaskManifestCsvFileName(taskId: string): string {
+  const stem = taskId.replace(/[^A-Za-z0-9_-]/gu, "_") || "task";
+  return `${stem}-manifest.csv`;
+}
+
+export function buildTaskManifestCsvContent(
+  items: readonly ManifestCsvItemLike[],
+  taskDestinationRoot?: string | null,
+): string {
+  const header = [
+    "filename",
+    "scene_id",
+    "status",
+    "bytes_completed",
+    "total_bytes",
+    "acquisition_time",
+    "started_at",
+    "finished_at",
+    "file_path",
+    "error_message",
+  ].join(",");
+  const rows = items.map((entry) => {
+    const deliveredPath = resolveDeliveredFilePath(entry, taskDestinationRoot);
+    const readableSceneName = formatReadableSceneId(
+      entry.item.display_name,
+      entry.item.metadata,
+      entry.item.item_id,
+    );
+    const filename = extractPathBasename(deliveredPath) ?? readableSceneName;
+    const startedAt = formatTaskTimestamp(entry.started_at) ?? "";
+    const finishedAt = formatTaskTimestamp(entry.finished_at) ?? "";
+    return [
+      escapeCsvCell(filename),
+      escapeCsvCell(entry.item.item_id),
+      escapeCsvCell(entry.status),
+      String(entry.bytes_completed ?? 0),
+      entry.total_bytes != null ? String(entry.total_bytes) : "",
+      escapeCsvCell(formatAcquisitionTimestamp(entry.item.acquisition_datetime)),
+      escapeCsvCell(startedAt),
+      escapeCsvCell(finishedAt),
+      escapeCsvCell(deliveredPath ?? ""),
+      escapeCsvCell(entry.failure?.reason_zh ?? ""),
+    ].join(",");
+  });
+  return [header, ...rows].join("\n");
 }
 
 function isNonEmptyKnownProvider(

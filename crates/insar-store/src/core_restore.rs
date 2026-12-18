@@ -612,6 +612,72 @@ fn latest_failure_event_failure(
     }))
 }
 
+fn load_task_item_started_at(
+    connection: &Connection,
+    task_id: &str,
+    page_item_ids: &[&str],
+) -> Result<HashMap<String, String>, StoreError> {
+    if page_item_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let page_set: std::collections::HashSet<&str> = page_item_ids.iter().copied().collect();
+    let mut statement = connection.prepare(
+        "SELECT event_type, occurred_at, item_id, payload_json \
+         FROM task_events \
+         WHERE task_id = ?1 \
+           AND event_type IN ('activate_items', 'mark_active', 'started', 'body_started', 'retry_items', 'retry_task') \
+         ORDER BY sequence ASC",
+    )?;
+    let mut started_at: HashMap<String, String> = HashMap::new();
+    let rows = statement.query_map([task_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (event_type, occurred_at, item_id, payload_json) = row?;
+        let is_retry = matches!(event_type.as_str(), "retry_items" | "retry_task");
+        let mut matched_any = false;
+        if let Some(single_id) = item_id {
+            matched_any = true;
+            if page_set.contains(single_id.as_str()) {
+                if is_retry {
+                    started_at.remove(single_id.as_str());
+                } else {
+                    started_at.insert(single_id, occurred_at.clone());
+                }
+            }
+        }
+        if let Ok(payload) = serde_json::from_str::<Value>(&payload_json) {
+            if let Some(ids) = payload
+                .get("command")
+                .and_then(|cmd| cmd.get("item_ids"))
+                .and_then(Value::as_array)
+            {
+                for id_val in ids {
+                    if let Some(id) = id_val.as_str() {
+                        matched_any = true;
+                        if page_set.contains(id) {
+                            if is_retry {
+                                started_at.remove(id);
+                            } else {
+                                started_at.insert(id.to_owned(), occurred_at.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if is_retry && !matched_any && event_type == "retry_task" {
+            started_at.clear();
+        }
+    }
+    Ok(started_at)
+}
+
 #[cfg(test)]
 mod public_download_failure_tests {
     use super::*;
@@ -1390,6 +1456,17 @@ impl TaskStore {
         let start = usize::try_from(offset)
             .map_err(|_| StoreError::invalid("task page offset exceeds platform range"))?;
         let end = start.saturating_add(request.page_size as usize);
+        let page_item_ids: Vec<&str> = task
+            .runtime
+            .selected_item_ids
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .map(|(_, item_id)| item_id.as_str())
+            .collect();
+        let started_at_by_id =
+            load_task_item_started_at(&self.connection, &request.task_id, &page_item_ids)?;
         let mut items = Vec::new();
         for (ordinal, item_id) in task
             .runtime
@@ -1501,7 +1578,19 @@ impl TaskStore {
                     .unwrap_or(0),
                 destination: result.map(|value| value.destination.clone()),
                 failure,
-                finished_at: result.map(|value| value.finished_at.clone()),
+                started_at: started_at_by_id.get(item_id.as_str()).cloned(),
+                finished_at: if matches!(
+                    status,
+                    DownloadItemStatus::Completed
+                        | DownloadItemStatus::Failed
+                        | DownloadItemStatus::Skipped
+                        | DownloadItemStatus::Cancelled
+                        | DownloadItemStatus::Interrupted
+                ) {
+                    result.map(|value| value.finished_at.clone())
+                } else {
+                    None
+                },
                 orbit_recheck: orbit_rechecks_by_id.get(item_id.as_str()).cloned(),
                 retryable: matches!(
                     status,

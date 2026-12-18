@@ -94,6 +94,8 @@ import {
   type DesktopTaskEventPageRequest,
   type DesktopTaskHistoryPageRequest,
   type DesktopOpenTaskOutputRequest,
+  type DesktopExportDownloadTaskManifestCsvRequest,
+  type DesktopExportDownloadTaskManifestCsvResult,
   type DesktopListTaskConflictFilesRequest,
   type DesktopDeleteTaskConflictFilesRequest,
   type DesktopTaskConflictFileListResult,
@@ -995,6 +997,8 @@ export type NetworkSettings = {
   ok: true;
   proxy_enabled: boolean;
   proxy_url: string;
+  global_mode?: "direct" | "system" | "manual";
+  source_overrides?: Record<string, "follow_global" | "direct" | "system" | "manual">;
   cache_enabled: boolean;
   cache_dir: string;
   cache_limit_mb: number;
@@ -2688,6 +2692,20 @@ export async function openApplicationTaskOutput(
   return getDesktopShellBridge().application.openTaskOutput(request);
 }
 
+export async function exportApplicationDownloadTaskManifestCsv(
+  request: DesktopExportDownloadTaskManifestCsvRequest,
+): Promise<DesktopExportDownloadTaskManifestCsvResult | ApiError> {
+  const app = getDesktopShellBridge().application;
+  if (typeof app.exportDownloadTaskManifestCsv !== "function") {
+    return {
+      ok: false,
+      error: "当前桌面宿主不支持任务清单 CSV 导出",
+      code: "V3_APPLICATION_UNAVAILABLE",
+    };
+  }
+  return app.exportDownloadTaskManifestCsv(request);
+}
+
 export async function listApplicationTaskConflictFiles(
   request: DesktopListTaskConflictFilesRequest,
 ): Promise<DesktopTaskConflictFileListResult> {
@@ -3325,10 +3343,10 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | ApiErr
     ok: true,
     checked: false,
     update_available: false,
-    current_version: "0.1.1-beta.1",
-    latest_version: "0.1.1-beta.1",
+    current_version: "0.1.1",
+    latest_version: "0.1.1",
     html_url: "https://github.com/hhanmj/EOStage/releases/latest",
-    release_name: "EOStage 0.1.1-beta.1",
+    release_name: "EOStage 0.1.1",
     changelog: "Update checks run only in the packaged desktop app.",
     published_at: "",
     message: "Update checks run only in the packaged desktop app.",
@@ -3762,6 +3780,8 @@ export async function saveNetworkSettings(
     cache_limit_mb: Number.isFinite(Number(settings.cache_limit_mb)) ? Number(settings.cache_limit_mb) : 0,
     tianditu_token: typeof settings.tianditu_token === "string" ? settings.tianditu_token : "",
     asf_ssl_verify: settings.asf_ssl_verify !== false,
+    ...(settings.global_mode ? { global_mode: settings.global_mode } : {}),
+    ...(settings.source_overrides ? { source_overrides: settings.source_overrides } : {}),
   };
   if (isTauriDesktopHost()) {
     const route = getDesktopShellBridge().application.saveNetworkSettings;
@@ -10955,13 +10975,13 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
     ok: true,
     install_root: "D:\\EOStage",
     manifest_found: true,
-    app_version: "0.1.1-beta.1",
+    app_version: "0.1.1",
     components: [
       {
         id: "eostage-core",
         name: "EOStage 主程序与核心服务",
         kind: "application",
-        version: "0.1.1-beta.1",
+        version: "0.1.1",
         install_root: ".",
         status: "ready",
         file_count: 1,

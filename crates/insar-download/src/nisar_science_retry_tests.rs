@@ -762,7 +762,7 @@ fn science_transfer_v2_reports_transfer_complete_before_the_final_verification()
         .iter()
         .map(|event| match event {
             Progress::Bytes(bytes) => *bytes,
-            Progress::TransferComplete => 0,
+            Progress::Stalled | Progress::TransferComplete => 0,
         })
         .sum();
     let total: u64 = case.ranges.iter().map(|range| range.len().unwrap()).sum();
@@ -1673,4 +1673,219 @@ fn coalesced_science_cluster_aborts_on_validator_mismatch_without_falling_throug
     let cp = case.checkpoint();
     assert_eq!(counter(&cp, "failed_science_request_count"), 1);
     assert_eq!(counter(&cp, "issued_science_request_count"), 1);
+}
+
+#[test]
+fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    struct StallServerGuard {
+        done: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+    impl StallServerGuard {
+        fn stop(&mut self) {
+            self.done.store(true, Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    impl Drop for StallServerGuard {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    struct HeldStalledGuard(Option<thread::JoinHandle<()>>);
+    impl Drop for HeldStalledGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_http_head_and_range(stream: &mut std::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::with_capacity(512);
+        let mut byte = [0_u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&byte[..n]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("range")
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    let case = retry_case("stall-watchdog");
+    let range0_ok = case.ok(0);
+    let rest_ok = case.ok_from(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let range0_partial = {
+        let mut p = range0_ok.clone();
+        let split = p.len().saturating_sub(32);
+        p.truncate(split.max(1));
+        p
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let done_srv = Arc::clone(&done);
+    let requests = Arc::new(Mutex::new(Vec::<(Instant, Option<String>)>::new()));
+    let requests_srv = Arc::clone(&requests);
+    let worker = thread::spawn(move || {
+        let mut idx = 0usize;
+        let mut stalled_once = false;
+        let mut held_stalled = HeldStalledGuard(None);
+        while !done_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let arrived_at = Instant::now();
+                    let range_header = read_http_head_and_range(&mut stream);
+                    requests_srv
+                        .lock()
+                        .unwrap()
+                        .push((arrived_at, range_header));
+                    if !stalled_once {
+                        stalled_once = true;
+                        let _ = stream.write_all(&range0_partial);
+                        let _ = stream.flush();
+                        // Hold the half-open Attempt 1 socket silent for 15s (or until stop)
+                        // on a background thread so Attempt 2's accept loop is never blocked.
+                        let done_hold = Arc::clone(&done_srv);
+                        held_stalled.0 = Some(thread::spawn(move || {
+                            let _keep_open = stream;
+                            let hold_deadline = Instant::now() + Duration::from_secs(15);
+                            while !done_hold.load(Ordering::SeqCst)
+                                && Instant::now() < hold_deadline
+                            {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }));
+                    } else if idx == 0 {
+                        let _ = stream.write_all(&range0_ok);
+                        let _ = stream.flush();
+                        idx += 1;
+                    } else if let Some(resp) = rest_ok.get(idx - 1) {
+                        let _ = stream.write_all(resp);
+                        let _ = stream.flush();
+                        idx += 1;
+                    }
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut server_guard = StallServerGuard {
+        done,
+        worker: Some(worker),
+    };
+
+    let server_url = format!("http://{addr}/science/nisar.h5");
+    let asset = science_asset(
+        &server_url,
+        case.physical(),
+        Some(&case.physical().source_validator().value),
+        None,
+        None,
+    );
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let long_timeout_http = HttpTransfer::new_with_proxy_policy(
+        TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_secs(30),
+            chunk_size: 8,
+            ..TransferOptions::default()
+        },
+        ProxyPolicy::Direct,
+    )
+    .unwrap();
+    let executor = NisarSubsetScienceRangeExecutorV2::new(long_timeout_http, asset)
+        .unwrap()
+        .with_no_byte_stall_timeout_for_test(Duration::from_millis(100))
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let started = std::time::Instant::now();
+    let mut stalled_at: Option<Duration> = None;
+    executor
+        .execute_with_progress(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+            &mut |progress| {
+                if matches!(progress, Progress::Stalled) && stalled_at.is_none() {
+                    stalled_at = Some(started.elapsed());
+                }
+            },
+        )
+        .expect("stalled science range must abort quickly and succeed on retry");
+    let total_elapsed = started.elapsed();
+    server_guard.stop();
+
+    let recorded = requests.lock().unwrap().clone();
+    assert!(
+        recorded.len() >= 2,
+        "expected at least Request 1 (stalled) and Request 2 (retry), got {}",
+        recorded.len()
+    );
+    let (req1_at, ref req1_range) = recorded[0];
+    let (req2_at, ref req2_range) = recorded[1];
+    assert!(
+        req1_range.is_some(),
+        "Request 1 must send a Range header, got None"
+    );
+    assert_eq!(
+        req2_range, req1_range,
+        "retry Request 2 must repeat the exact Range header of stalled Request 1"
+    );
+    let retry_arrival_elapsed = req2_at.saturating_duration_since(req1_at);
+    assert!(
+        retry_arrival_elapsed < Duration::from_secs(5),
+        "retry Request 2 must arrive well before the 15s stall hold / 30s HTTP timeout (retry_arrival_elapsed={retry_arrival_elapsed:?})"
+    );
+    let stalled_elapsed = stalled_at.expect("stall watchdog must emit Stalled progress event");
+    assert!(
+        stalled_elapsed < Duration::from_secs(5),
+        "science stall watchdog must trip in ~100ms rather than waiting for 15s stall / 30s HTTP timeout (stalled_elapsed={stalled_elapsed:?})"
+    );
+    assert!(
+        total_elapsed < Duration::from_secs(15),
+        "stalled science recovery must complete far below the 15s stall hold / 30s HTTP timeout (total_elapsed={total_elapsed:?})"
+    );
 }

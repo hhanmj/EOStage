@@ -1737,6 +1737,7 @@ fn science_range_v2_transfers_canonical_dependency_and_science_ranges_with_exact
                 crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::TransferComplete => {
                     transfer_complete_after_bytes = Some(progress_deltas.len())
                 }
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled => {}
             },
         )
         .unwrap();

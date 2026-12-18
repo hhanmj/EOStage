@@ -486,6 +486,12 @@ export const shell: Messages["shell"] = {
     notifications: "通知",
     notificationsHint: "通知：タスクの完了・失敗、確認が必要な項目",
     notificationsDescription: "タスクの完了・失敗、確認が必要な項目",
+    changelogLatest: "最新",
+    changelogCategories: {
+      fixes: "不具合修正",
+      features: "新機能",
+      improvements: "体験改善",
+    },
     markAllRead: "すべて既読",
     noNotifications: "新しい通知はありません",
     unread: "未読",

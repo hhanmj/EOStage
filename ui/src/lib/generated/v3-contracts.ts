@@ -966,6 +966,7 @@ export type StoreTaskPageItem = {
   attempt: number;
   destination: string | null;
   failure: DownloadFailure | null;
+  started_at?: string | null;
   finished_at: string | null;
   retryable: boolean;
 };

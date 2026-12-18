@@ -414,7 +414,7 @@ impl ApplicationService {
         // Read-only and verification runtimes have no credential/provider capability.
         self.with_business_runtime(|_| Ok(()))?;
         let transport = GacosReqwestTransport::production_with_route(
-            self.network_policy(crate::network_routes::ServiceRoute::Ordinary)
+            self.channel_policy(insar_core::NetworkSourceChannel::Gacos)
                 .route(),
         )
         .map_err(|_| ApplicationServiceError::from(GacosRequestError::TransportUnavailable))?;

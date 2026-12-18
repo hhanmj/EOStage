@@ -12269,6 +12269,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           cache_limit_mb: base.cache_limit_mb,
           tianditu_token: base.tianditu_token,
           asf_ssl_verify: base.asf_ssl_verify,
+          ...(base.global_mode ? { global_mode: base.global_mode } : {}),
+          ...(base.source_overrides ? { source_overrides: base.source_overrides } : {}),
         });
         if (saved && "ok" in saved && saved.ok) {
           setWelcomeCacheDir((saved.cache_dir || nextCacheDir).trim());
@@ -12295,6 +12297,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           cache_limit_mb: base.cache_limit_mb,
           tianditu_token: base.tianditu_token,
           asf_ssl_verify: base.asf_ssl_verify,
+          ...(base.global_mode ? { global_mode: base.global_mode } : {}),
+          ...(base.source_overrides ? { source_overrides: base.source_overrides } : {}),
         });
         if (saved && "ok" in saved && saved.ok) {
           setWelcomeCacheDir("");

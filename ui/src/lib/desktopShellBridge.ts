@@ -376,6 +376,16 @@ export type DesktopOpenTaskOutputResult =
   | { ok: true; task_id: string; revision: number }
   | DesktopApplicationError;
 
+export type DesktopExportDownloadTaskManifestCsvRequest = {
+  task_id: string;
+  csv_content: string;
+  suggested_file_name?: string | null;
+};
+
+export type DesktopExportDownloadTaskManifestCsvResult =
+  | { ok: true; output_path: string; directory: string }
+  | DesktopApplicationError;
+
 export type DesktopListTaskConflictFilesRequest = {
   task_id: string;
 };
@@ -668,6 +678,8 @@ export type DesktopGacosSubmissionResult =
 export type DesktopNetworkSettings = {
   proxy_enabled: boolean;
   proxy_url: string;
+  global_mode?: "direct" | "system" | "manual";
+  source_overrides?: Record<string, "follow_global" | "direct" | "system" | "manual">;
   cache_enabled: boolean;
   cache_dir: string;
   cache_limit_mb: number;
@@ -1879,6 +1891,9 @@ export type DesktopApplicationBridge = {
   taskHistoryPage(request: DesktopTaskHistoryPageRequest): Promise<DesktopTaskHistoryPageSnapshot>;
   taskEventPage(request: DesktopTaskEventPageRequest): Promise<DesktopTaskEventPageSnapshot>;
   openTaskOutput(request: DesktopOpenTaskOutputRequest): Promise<DesktopOpenTaskOutputResult>;
+  exportDownloadTaskManifestCsv?(
+    request: DesktopExportDownloadTaskManifestCsvRequest,
+  ): Promise<DesktopExportDownloadTaskManifestCsvResult>;
   listTaskConflictFiles(
     request: DesktopListTaskConflictFilesRequest,
   ): Promise<DesktopTaskConflictFileListResult>;
@@ -2271,6 +2286,7 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       taskHistoryPage: async () => unavailableApplicationError(),
       taskEventPage: async () => unavailableApplicationError(),
       openTaskOutput: async () => unavailableApplicationError(),
+      exportDownloadTaskManifestCsv: async () => unavailableApplicationError(),
       listTaskConflictFiles: async () => unavailableApplicationError(),
       deleteTaskConflictFiles: async () => unavailableApplicationError(),
       updateWorkbenchSelection: async () => unavailableApplicationError(),

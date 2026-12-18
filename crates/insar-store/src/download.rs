@@ -208,7 +208,7 @@ pub(crate) fn persist_download_result(
     Ok(next_revision)
 }
 
-fn persist_download_progress(
+pub(crate) fn persist_download_progress(
     connection: &Connection,
     progress: &DownloadItemProgress,
     expected_revision: u64,

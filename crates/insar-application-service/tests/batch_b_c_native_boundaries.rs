@@ -49,6 +49,7 @@ fn product_owned_settings_round_trip_without_store_schema_mutation() {
             cache_limit_mb: 512,
             tianditu_token: "user-configured-tianditu-token".to_owned(),
             asf_ssl_verify: true,
+            ..ApplicationNetworkSettings::default()
         })
         .expect("network settings save");
     assert_eq!(saved.tianditu_token, "user-configured-tianditu-token");
@@ -61,12 +62,14 @@ fn product_owned_settings_round_trip_without_store_schema_mutation() {
         insar_application_service::NetworkProxyMode::Manual
     );
     let mut direct = loaded.clone();
+    direct.global_mode = Some(insar_core::GlobalProxyMode::Direct);
     direct.proxy_enabled = false;
     assert_eq!(
         direct.proxy_mode(),
         insar_application_service::NetworkProxyMode::Direct
     );
     let mut automatic = loaded.clone();
+    automatic.global_mode = Some(insar_core::GlobalProxyMode::System);
     automatic.proxy_url.clear();
     assert_eq!(
         automatic.proxy_mode(),

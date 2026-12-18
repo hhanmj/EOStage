@@ -7,7 +7,7 @@ import { waitFor, within } from "@testing-library/react";
 import { I18nProvider, setCurrentLocale } from "../../i18n/index.ts";
 import type { ApplicationTask } from "../../shell/api/types";
 import { DesktopTitlebar } from "./DesktopTitlebar";
-import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
+import { DesktopDownloadDrawer, TaskDetailView } from "./DesktopDownloadDrawer";
 import { DownloadTaskRow } from "./DownloadTaskRow";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import { NISAR_RECOVERY_STORAGE_PREFIX } from "@/lib/sourceOperationCoordination";
@@ -15,10 +15,13 @@ import { taskProgressPercent, taskStatusLabel } from "../../shell/api/agentWork"
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
 import {
+  buildTaskManifestCsvContent,
   classifyDetailTaskKind,
   extractSnapshotItemQuicklookUrl,
+  formatAcquisitionTimestamp,
   hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
+  resolveDeliveredFilePath,
 } from "./taskDetailLogic";
 import {
   CATALOG_CATEGORY_TO_DOMAIN,
@@ -784,7 +787,7 @@ test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM,
     "builtin:dem_convert",
   );
 
-  // 4. Empty data_channel does not render 未知渠道 badge
+  // 4. Empty data_channel does not render 未知渠道 badge, and internal domain badge is absent on card face (shown only inside "i" detail view)
   const gacos = makeGacosTask({ data_channel: "" });
   const rowView = render(
     <I18nProvider>
@@ -792,7 +795,12 @@ test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM,
     </I18nProvider>,
   );
   assert.ok(rowView.queryByText("未知渠道") === null);
-  assert.ok(rowView.getByText("大气校正数据"));
+  assert.equal(rowView.queryByTestId("task-domain-badge"), null);
+  assert.equal(rowView.queryByText("大气校正数据"), null);
+  fireEvent.click(rowView.getByRole("button", { name: /详情|Details/i }));
+  await waitFor(() => {
+    assert.ok(rowView.getByText("大气校正数据"));
+  });
 
   // 5. Delivered imagery list metadata badges and practical search/copy/export controls
   assert.deepEqual(
@@ -865,16 +873,20 @@ test("Bug 2 regression: ASF full-scene NISAR task renders NISAR title & badge, w
     </I18nProvider>,
   );
 
-  const cardHeaders = Array.from(
-    view.container.querySelectorAll('[data-testid="task-domain-badge"]'),
-  ).map((badge) => badge.parentElement?.textContent || "");
-  assert.equal(cardHeaders.length, 2);
-  const nisarCardText = cardHeaders[0];
+  assert.equal(view.container.querySelectorAll('[data-testid="task-domain-badge"]').length, 0);
+
+  const nisarRow = view.container.querySelector('[data-task-id="nisar-full-2"]') as HTMLElement;
+  assert.ok(nisarRow);
+  const nisarCardText = nisarRow.textContent || "";
   assert.ok(nisarCardText.includes("NISAR"), nisarCardText);
   assert.ok(!nisarCardText.includes("Sentinel-1"), nisarCardText);
+  assert.equal(nisarCardText.includes("雷达影像"), false, nisarCardText);
 
-  const sentinelCardText = cardHeaders[1];
+  const sentinelRow = view.container.querySelector('[data-task-id="s1-full-2"]') as HTMLElement;
+  assert.ok(sentinelRow);
+  const sentinelCardText = sentinelRow.textContent || "";
   assert.ok(sentinelCardText.includes("Sentinel-1"), sentinelCardText);
+  assert.equal(sentinelCardText.includes("雷达影像"), false, sentinelCardText);
 });
 
 test("Bug 3 regression: active/running NISAR subset task exposes clickable i detail button and displays freq/pol summary without dead detail copy", async () => {
@@ -892,7 +904,7 @@ test("Bug 3 regression: active/running NISAR subset task exposes clickable i det
         ok: true,
         page: {
           task_id: request.task_id,
-          revision: 1,
+          revision: request.expected_revision,
           page_index: 0,
           page_size: request.page_size,
           total_count: 2,
@@ -1082,7 +1094,7 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
             ok: true,
             page: {
               task_id: request.task_id,
-              revision: 1,
+              revision: request.expected_revision,
               page_index: 0,
               page_size: request.page_size,
               total_count: 1,
@@ -1130,7 +1142,7 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
             ok: true,
             page: {
               task_id: request.task_id,
-              revision: 1,
+              revision: request.expected_revision,
               page_index: 0,
               page_size: request.page_size,
               total_count: 1,
@@ -1176,7 +1188,7 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
           ok: true,
           page: {
             task_id: request.task_id,
-            revision: 1,
+            revision: request.expected_revision,
             page_index: 0,
             page_size: request.page_size,
             total_count: 1,
@@ -1324,28 +1336,45 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
       assert.ok(gslcRow?.textContent?.includes("L-Band · GSLC"));
     });
 
-    // Check L-Band GSLC card hierarchy
+    assert.equal(view.container.querySelectorAll('[data-testid="task-domain-badge"]').length, 0);
+
+    // Check L-Band GSLC card hierarchy: icon-only scissors without visible text or bordered pill, and zero internal category badge
     const gslcRow = view.container.querySelector('[data-task-id="nisar-l-gslc-multi"]') as HTMLElement;
     const gslcTitleEl = gslcRow.querySelector("span.text-sm.font-semibold");
     assert.equal(gslcTitleEl?.textContent, "NISAR");
     assert.equal(gslcRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · GSLC");
-    assert.equal(gslcRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const gslcScissors = gslcRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(gslcScissors !== null);
+    assert.equal(gslcScissors.textContent, "");
+    assert.equal(gslcScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.equal(gslcScissors.getAttribute("title"), "字节区间裁剪");
+    assert.ok(gslcScissors.className.includes("border-0") && gslcScissors.className.includes("bg-transparent"));
+    assert.ok(gslcScissors.querySelector("svg") !== null);
+    assert.equal(gslcRow.textContent?.includes("字节区间裁剪"), false);
+    assert.equal(gslcRow.textContent?.includes("雷达影像"), false);
     assert.equal(gslcRow.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent, "频段 A · 极化 HH");
 
-    // Check legacy S-Band RSLC card hierarchy: normalized title "NISAR", S-Band · RSLC badge, concise scissor badge without "NISAR S ·", and no repeated "字节区间裁剪 (HTTP Range Subset)" line
+    // Check legacy S-Band RSLC card hierarchy: normalized title "NISAR", S-Band · RSLC badge, icon-only scissor indicator without "NISAR S ·", and no repeated "字节区间裁剪 (HTTP Range Subset)" line
     const sbandRow = view.container.querySelector('[data-task-id="nisar-s-rslc-legacy"]') as HTMLElement;
     const sbandTitleEl = sbandRow.querySelector("span.text-sm.font-semibold");
     assert.equal(sbandTitleEl?.textContent, "NISAR");
     assert.equal(sbandRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
-    assert.equal(sbandRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const sbandScissors = sbandRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(sbandScissors !== null);
+    assert.equal(sbandScissors.textContent, "");
+    assert.equal(sbandScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.ok(sbandScissors.className.includes("border-0") && sbandScissors.className.includes("bg-transparent"));
     assert.equal(sbandRow.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent, "频段 A · 极化 HH");
+    assert.equal(sbandRow.textContent?.includes("字节区间裁剪"), false);
     assert.equal(sbandRow.textContent?.includes("字节区间裁剪 (HTTP Range Subset)"), false);
     assert.equal(sbandRow.textContent?.includes("NISAR S ·"), false);
+    assert.equal(sbandRow.textContent?.includes("雷达影像"), false);
 
     // Check L-Band GUNW subset without explicit envelope params omits line 2 cleanly
     const gunwRow = view.container.querySelector('[data-task-id="nisar-l-gunw-multi"]') as HTMLElement;
     assert.equal(gunwRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · GUNW");
-    assert.equal(gunwRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const gunwScissors = gunwRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(gunwScissors !== null && gunwScissors.textContent === "");
     assert.equal(gunwRow.querySelector('[data-testid="nisar-subset-plan-summary"]'), null);
 
     // Check full-scene NISAR card has NO scissor badge and keeps clean L-Band · RSLC badge
@@ -1354,6 +1383,16 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
     assert.equal(fullTitleEl?.textContent, "NISAR");
     assert.equal(fullRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · RSLC");
     assert.equal(fullRow.querySelector('[data-testid="subset-scissors-badge"]'), null);
+    assert.equal(fullRow.textContent?.includes("雷达影像"), false);
+
+    // Opening "i" detail view for S-Band RSLC subset MUST preserve internal category ("雷达影像"), full subset badge ("字节区间裁剪"), and parameters
+    fireEvent.click(within(sbandRow).getByRole("button", { name: /详情|Details/i }));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("detail-nisar-attribute-badge").textContent, "S-Band · RSLC");
+      assert.equal(view.getByTestId("detail-subset-scissors-badge").textContent, "字节区间裁剪");
+      assert.equal(view.getByTestId("detail-nisar-subset-summary").textContent, "频段 A · 极化 HH");
+      assert.ok(view.getByText("雷达影像"));
+    });
   } finally {
     clearTestDesktopShellBridge();
   }
@@ -1369,7 +1408,7 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
         ok: true,
         page: {
           task_id: request.task_id,
-          revision: 1,
+          revision: request.expected_revision,
           page_index: 0,
           page_size: request.page_size,
           total_count: 2,
@@ -1493,7 +1532,11 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
     const legacyRow = view.container.querySelector('[data-task-id="nisar-sband-title-only-legacy"]') as HTMLElement;
     assert.equal(legacyRow.querySelector("span.text-sm.font-semibold")?.textContent, "NISAR");
     assert.equal(legacyRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
-    assert.equal(legacyRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const legacyScissors = legacyRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(legacyScissors !== null);
+    assert.equal(legacyScissors.textContent, "");
+    assert.equal(legacyScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.equal(legacyRow.textContent?.includes("字节区间裁剪"), false);
 
     const s1Row = view.container.querySelector('[data-task-id="s1a-control"]') as HTMLElement;
     assert.equal(s1Row.querySelector('[data-testid="nisar-attribute-badge"]'), null);
@@ -1584,12 +1627,17 @@ test("Partial-page (>100 scenes) NISAR task never guesses single product level f
       assert.equal(row.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band");
     });
     const row = view.container.querySelector('[data-task-id="nisar-large-120"]') as HTMLElement;
-    assert.equal(row.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const largeScissors = row.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(largeScissors !== null);
+    assert.equal(largeScissors.textContent, "");
+    assert.equal(largeScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.equal(row.textContent?.includes("字节区间裁剪"), false);
 
     const detailBtn = within(row).getByRole("button", { name: /详情|Details/i });
     fireEvent.click(detailBtn);
     await waitFor(() => {
       assert.equal(view.getByTestId("detail-nisar-attribute-badge").textContent, "L-Band");
+      assert.equal(view.getByTestId("detail-subset-scissors-badge").textContent, "字节区间裁剪");
     });
   } finally {
     clearTestDesktopShellBridge();
@@ -1606,7 +1654,7 @@ test("Single-scene SQLite-hydrated NISAR task preserves item.metadata (scissor b
         ok: true,
         page: {
           task_id: request.task_id,
-          revision: 1,
+          revision: request.expected_revision,
           page_index: 0,
           page_size: request.page_size,
           total_count: 1,
@@ -1676,16 +1724,1536 @@ test("Single-scene SQLite-hydrated NISAR task preserves item.metadata (scissor b
 
     await waitFor(() => {
       const row = view.container.querySelector('[data-task-id="nisar-sqlite-single-subset"]') as HTMLElement;
-      assert.equal(row.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+      const singleScissors = row.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+      assert.ok(singleScissors !== null);
+      assert.equal(singleScissors.textContent, "");
+      assert.equal(singleScissors.getAttribute("aria-label"), "字节区间裁剪");
     });
 
     const row = view.container.querySelector('[data-task-id="nisar-sqlite-single-subset"]') as HTMLElement;
     assert.equal(row.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
+    assert.equal(row.textContent?.includes("字节区间裁剪"), false);
     assert.ok(
       row.textContent?.includes("频段 A · 极化 HH"),
       `Expected line-2 subset parameters in row text: ${row.textContent}`,
     );
   } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Card faces across Optical, DEM, GACOS, and Sentinel-1 omit internal category badges while the i detail panel preserves them", async () => {
+  const s1SlcTask = makeParentSarTask({
+    task_id: "card-s1-slc",
+    name: "Sentinel-1 SLC",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SAR.SENTINEL-1.SLC",
+    task_type: "sentinel1_slc",
+    status: "completed",
+    items_count: 1,
+    completed_items_count: 1,
+  });
+  const opticalTask = makeParentSarTask({
+    task_id: "card-optical-s2",
+    name: "Sentinel-2 L2A",
+    provider: "Microsoft Planetary Computer",
+    source_provider_id: "optical.sentinel-2.l2a",
+    dataset: "optical.sentinel-2.l2a",
+    task_type: "sentinel2_band_subset",
+    status: "completed",
+    items_count: 1,
+    completed_items_count: 1,
+  });
+  const demTask: ApplicationTask = {
+    task_id: "card-dem-cop30",
+    revision: 1,
+    category: "dem_convert",
+    task_type: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "Copernicus AWS",
+    source_provider_id: "dem.cop30.v1",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 1024,
+    total_bytes: 1024,
+    items_count: 1,
+    completed_items_count: 1,
+  };
+  const gacosTask = makeGacosTask({ task_id: "card-gacos-1" });
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[s1SlcTask, opticalTask, demTask, gacosTask]}
+      />
+    </I18nProvider>,
+  );
+
+  assert.equal(view.container.querySelectorAll('[data-testid="task-domain-badge"]').length, 0);
+  for (const forbidden of ["雷达影像", "光学影像", "辅助数据", "大气校正数据"]) {
+    assert.equal(
+      view.container.textContent?.includes(forbidden),
+      false,
+      `Card face must not render internal category label '${forbidden}'`,
+    );
+  }
+  const s1Row = view.container.querySelector('[data-task-id="card-s1-slc"]') as HTMLElement;
+  assert.ok(s1Row.textContent?.includes("Sentinel-1 SLC"));
+  assert.equal(s1Row.querySelector('[data-testid="subset-scissors-badge"]'), null);
+
+  // Opening "i" on Optical task displays "光学影像"
+  const opticalRow = view.container.querySelector('[data-task-id="card-optical-s2"]') as HTMLElement;
+  fireEvent.click(within(opticalRow).getByRole("button", { name: /详情|Details/i }));
+  await waitFor(() => {
+    assert.ok(view.getByText("光学影像"));
+  });
+});
+
+test("Multi-scene & single-scene tasks across NISAR full-scene, Sentinel-1, Optical (no cloud cover), and DEM auto-load page 0 for Line 1.5 without redundant IPC calls on progress ticks", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const taskPageCalls: Record<string, number> = {};
+
+  const makePageItem = (
+    ordinal: number,
+    itemId: string,
+    providerId: string,
+    displayName: string,
+    metadata: Record<string, unknown>,
+  ) => ({
+    ordinal,
+    checked: true,
+    status: "completed" as const,
+    bytes_completed: 1_000_000,
+    total_bytes: 1_000_000,
+    source_total_bytes: null,
+    bytes_per_second: 0,
+    attempt: 1,
+    destination: null,
+    failure: null,
+    finished_at: null,
+    retryable: false,
+    local_reuse: null,
+    orbit_recheck: null,
+    item: {
+      item_id: itemId,
+      provider_id: providerId,
+      display_name: displayName,
+      acquisition_datetime: "2026-12-01T00:00:00Z",
+      footprint_geojson: null,
+      metadata,
+      payload: {},
+      asset_access: null,
+      execution_policy: null,
+    },
+  });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        taskPageCalls[request.task_id] = (taskPageCalls[request.task_id] ?? 0) + 1;
+        if (request.task_id === "auto-nisar-full-2") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 2,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(
+                  0,
+                  "nf-1",
+                  "asf.catalog",
+                  "NISAR_L1_PR_RSLC_034_112_A_018_2005_DHDH_A_20261201T000000.h5",
+                  { band: "L", processing_level: "RSLC", flight_direction: "ASCENDING", relative_orbit: 112 },
+                ),
+                makePageItem(
+                  1,
+                  "nf-2",
+                  "asf.catalog",
+                  "NISAR_L1_PR_RSLC_034_112_A_019_2005_DHDH_A_20261201T000030.h5",
+                  { band: "L", processing_level: "RSLC", flight_direction: "ASCENDING", relative_orbit: 112 },
+                ),
+              ],
+            },
+          };
+        }
+        if (request.task_id === "auto-s1-multi-2") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 2,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(0, "s1-1", "asf.catalog", "S1A_IW_SLC__1SDV_20261201T000000", {
+                  flight_direction: "ASCENDING",
+                  relative_orbit: 128,
+                }),
+                makePageItem(1, "s1-2", "asf.catalog", "S1B_IW_SLC__1SDV_20261207T000000", {
+                  flight_direction: "ASCENDING",
+                  relative_orbit: 128,
+                }),
+              ],
+            },
+          };
+        }
+        if (request.task_id === "auto-landsat-multi-2") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 2,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(0, "ls-1", "usgs.eros.m2m", "LC08_L2SP_123039_20261101_20261108_02_T1", {
+                  spacecraft: "landsat_8",
+                  cloud_cover: 15.2,
+                  "eo:cloud_cover": 15.2,
+                }),
+                makePageItem(1, "ls-2", "usgs.eros.m2m", "LC09_L2SP_123039_20261109_20261116_02_T1", {
+                  spacecraft: "landsat_9",
+                  cloud_cover: 3.8,
+                  "eo:cloud_cover": 3.8,
+                }),
+              ],
+            },
+          };
+        }
+        if (request.task_id === "auto-dem-cop30") {
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: 1,
+              page_index: 0,
+              page_size: request.page_size,
+              total_count: 1,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: [
+                makePageItem(0, "dem-1", "compat.dem", "COP30", {
+                  convert_to_wgs84_ellipsoid: true,
+                  export_sarscape: false,
+                  dem_deliverables: [
+                    { role: "raw_dem", path: "/tmp/cop30.tif", size_bytes: 1024 },
+                    { role: "ellipsoid_dem", path: "/tmp/cop30_ell.tif", size_bytes: 1024 },
+                  ],
+                }),
+              ],
+            },
+          };
+        }
+        return { ok: false, error: "not mocked", code: "NOT_FOUND" };
+      },
+    },
+  });
+
+  try {
+    const nisarFullTask = makeParentSarTask({
+      task_id: "auto-nisar-full-2",
+      revision: 1,
+      name: "NISAR",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "NISAR",
+      task_type: "nisar_complete",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      done_bytes: 100_000,
+      total_bytes: 2_000_000,
+      scene_ids: undefined,
+      scene_items: undefined,
+    });
+    const s1MultiTask = makeParentSarTask({
+      task_id: "auto-s1-multi-2",
+      revision: 1,
+      name: "Sentinel-1 SLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+      scene_ids: undefined,
+      scene_items: undefined,
+    });
+    const landsatMultiTask = makeParentSarTask({
+      task_id: "auto-landsat-multi-2",
+      revision: 1,
+      name: "Landsat C2 L2",
+      provider: "USGS M2M",
+      source_provider_id: "optical.landsat.c2.l2",
+      dataset: "optical.landsat.c2.l2",
+      task_type: null,
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+      scene_ids: undefined,
+      scene_items: undefined,
+    });
+    const demTask: ApplicationTask = {
+      task_id: "auto-dem-cop30",
+      revision: 1,
+      category: "dem_convert",
+      task_type: "dem_convert",
+      name: "Copernicus DEM 30m (GLO-30)",
+      provider: "Copernicus AWS",
+      source_provider_id: "dem.cop30.v1",
+      dataset: "COP30",
+      status: "completed",
+      done_bytes: 2048,
+      total_bytes: 2048,
+      items_count: 1,
+      completed_items_count: 1,
+    };
+
+    const view = render(
+      <I18nProvider>
+        <DesktopDownloadDrawer
+          open
+          variant="page"
+          tasks={[nisarFullTask, s1MultiTask, landsatMultiTask, demTask]}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      const nisarRow = view.container.querySelector('[data-task-id="auto-nisar-full-2"]');
+      const s1Row = view.container.querySelector('[data-task-id="auto-s1-multi-2"]');
+      const lsRow = view.container.querySelector('[data-task-id="auto-landsat-multi-2"]');
+      const demRow = view.container.querySelector('[data-task-id="auto-dem-cop30"]');
+
+      assert.equal(
+        nisarRow?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "频段 A+B · 极化 HH+HV · 升轨 · Track 112",
+      );
+      assert.equal(
+        s1Row?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "模式 IW · 极化 VV+VH · 升轨 · Track 128",
+      );
+      assert.equal(
+        lsRow?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "平台 L8/L9 · 全波段",
+      );
+      assert.equal(
+        demRow?.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent,
+        "30m · 椭球高 (WGS84) · GeoTIFF",
+      );
+    });
+
+    // Strictly verify NO cloud cover leaked onto Optical card & NO internal category pills
+    const lsRow = view.container.querySelector('[data-task-id="auto-landsat-multi-2"]') as HTMLElement;
+    assert.equal(lsRow.textContent?.includes("云量"), false);
+    assert.equal(lsRow.textContent?.toLowerCase().includes("cloud"), false);
+    assert.equal(lsRow.textContent?.includes("15.2"), false);
+    assert.equal(lsRow.textContent?.includes("3.8"), false);
+    for (const forbidden of ["雷达影像", "光学影像", "辅助数据", "大气校正数据"]) {
+      assert.equal(view.container.textContent?.includes(forbidden), false);
+    }
+
+    // Progress tick (done_bytes advances while revision/status unchanged) must NOT fire duplicate taskPage IPC calls
+    const callsBeforeTick = taskPageCalls["auto-nisar-full-2"] ?? 0;
+    assert.equal(callsBeforeTick, 1);
+    view.rerender(
+      <I18nProvider>
+        <DesktopDownloadDrawer
+          open
+          variant="page"
+          tasks={[
+            { ...nisarFullTask, done_bytes: 500_000 },
+            s1MultiTask,
+            landsatMultiTask,
+            demTask,
+          ]}
+        />
+      </I18nProvider>,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(taskPageCalls["auto-nisar-full-2"], 1);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Complete scene_ids without inline metadata still trigger page-0 auto-load, and collapsed revision mismatches are discarded", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  let resolveRev1: ((value: unknown) => void) | null = null;
+  let calls = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        calls += 1;
+        if (request.task_id === "s1-complete-sceneids" && request.expected_revision === 1) {
+          return new Promise((resolve) => {
+            resolveRev1 = resolve;
+          }) as ReturnType<typeof base.application.taskPage>;
+        }
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: 2,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 2,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "completed",
+                bytes_completed: 1024,
+                total_bytes: 1024,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "s1-item-1",
+                  provider_id: "asf.catalog",
+                  display_name: "S1A_IW_SLC__1SDV_20261201",
+                  acquisition_datetime: "2026-12-01T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: { flight_direction: "ASCENDING", relative_orbit: 128 },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+              {
+                ordinal: 1,
+                checked: true,
+                status: "completed",
+                bytes_completed: 1024,
+                total_bytes: 1024,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "s1-item-2",
+                  provider_id: "asf.catalog",
+                  display_name: "S1B_IW_SLC__1SDV_20261207",
+                  acquisition_datetime: "2026-12-07T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: { flight_direction: "ASCENDING", relative_orbit: 128 },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const rev1Task = makeParentSarTask({
+      task_id: "s1-complete-sceneids",
+      revision: 1,
+      name: "Sentinel-1 SLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      // Complete scene_ids covering all 2 items, but NO inline item metadata:
+      scene_ids: ["S1A_IW_SLC__1SDV_20261201", "S1B_IW_SLC__1SDV_20261207"],
+      scene_items: undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow task={rev1Task} />
+      </I18nProvider>,
+    );
+
+    // Even with complete scene_ids, collapsed row still fires page-0 load for item metadata
+    await waitFor(() => {
+      assert.equal(calls, 1);
+    });
+    assert.equal(
+      view.getByTestId("nisar-subset-plan-summary").textContent,
+      "模式 IW · 极化 VV+VH",
+    );
+
+    // Advance task to revision 2 before rev1 settles, then resolve stale rev1 with DESCENDING/Track 99
+    view.rerender(
+      <I18nProvider>
+        <DownloadTaskRow task={{ ...rev1Task, revision: 2, status: "completed", completed_items_count: 2 }} />
+      </I18nProvider>,
+    );
+
+    if (resolveRev1) {
+      (resolveRev1 as (val: unknown) => void)({
+        ok: true,
+        page: {
+          task_id: "s1-complete-sceneids",
+          revision: 1,
+          page_index: 0,
+          page_size: 100,
+          total_count: 2,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed",
+              bytes_completed: 1024,
+              total_bytes: 1024,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "stale-item",
+                provider_id: "asf.catalog",
+                display_name: "S1A_IW_SLC__1SDV_20261201",
+                acquisition_datetime: "2026-12-01T00:00:00Z",
+                footprint_geojson: null,
+                metadata: { flight_direction: "DESCENDING", relative_orbit: 99 },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      });
+    }
+
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("nisar-subset-plan-summary").textContent,
+        "模式 IW · 极化 VV+VH · 升轨 · Track 128",
+      );
+    });
+    assert.equal(view.container.textContent?.includes("降轨"), false);
+    assert.equal(view.container.textContent?.includes("Track 99"), false);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Complete multi-scene NISAR RSLC scene_ids without inline metadata triggers page-0 load and enriches summary", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  let calls = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        calls += 1;
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: request.expected_revision,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 2,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "active",
+                bytes_completed: 1024,
+                total_bytes: 2048,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "nisar-rslc-item-1",
+                  provider_id: "asf.catalog",
+                  display_name:
+                    "NISAR_L1_PR_RSLC_034_112_A_018_2005_DHDH_A_20261201T000000_20261201T000030_P05036_N_F_J_001.h5",
+                  acquisition_datetime: "2026-12-01T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: {
+                    band: "L",
+                    processing_level: "RSLC",
+                    frequencies: ["frequencyA", "frequencyB"],
+                    polarizations: ["HH", "HV"],
+                    flight_direction: "ASCENDING",
+                    relative_orbit: 112,
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+              {
+                ordinal: 1,
+                checked: true,
+                status: "queued",
+                bytes_completed: 0,
+                total_bytes: 2048,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 0,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "nisar-rslc-item-2",
+                  provider_id: "asf.catalog",
+                  display_name:
+                    "NISAR_L1_PR_RSLC_035_112_A_018_2005_DHDH_A_20261213T000000_20261213T000030_P05036_N_F_J_001.h5",
+                  acquisition_datetime: "2026-12-13T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: {
+                    band: "L",
+                    processing_level: "RSLC",
+                    frequencies: ["frequencyA", "frequencyB"],
+                    polarizations: ["HH", "HV"],
+                    flight_direction: "ASCENDING",
+                    relative_orbit: 112,
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const task = makeParentSarTask({
+      task_id: "nisar-rslc-complete-sceneids",
+      revision: 1,
+      name: "NISAR L-Band · RSLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "NISAR_L_RSLC",
+      task_type: "nisar_rslc",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      scene_ids: [
+        "NISAR_L1_PR_RSLC_034_DHDH_001.h5",
+        "NISAR_L1_PR_RSLC_035_DHDH_002.h5",
+      ],
+      scene_items: undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow task={task} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.equal(calls, 1);
+      assert.equal(
+        view.getByTestId("nisar-subset-plan-summary").textContent,
+        "频段 A+B · 极化 HH+HV · 升轨 · Track 112",
+      );
+    });
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Returned page with mismatched result.page.revision is discarded while task stays at original revision", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  let calls = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        calls += 1;
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: 99,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 2,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "completed",
+                bytes_completed: 2048,
+                total_bytes: 2048,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "mismatched-rev-item",
+                  provider_id: "asf.catalog",
+                  display_name: "S1A_IW_SLC__1SDV_20261201",
+                  acquisition_datetime: "2026-12-01T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: {
+                    flight_direction: "DESCENDING",
+                    relative_orbit: 99,
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const task = makeParentSarTask({
+      task_id: "s1-mismatched-page-rev",
+      revision: 1,
+      name: "Sentinel-1 SLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      scene_ids: ["S1A_IW_SLC__1SDV_20261201", "S1B_IW_SLC__1SDV_20261207"],
+      scene_items: undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow task={task} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.equal(calls, 1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(calls, 1);
+    assert.equal(
+      view.getByTestId("nisar-subset-plan-summary").textContent,
+      "模式 IW · 极化 VV+VH",
+    );
+    assert.equal(view.container.textContent?.includes("降轨"), false);
+    assert.equal(view.container.textContent?.includes("Track 99"), false);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Item 89 helpers: resolveDeliveredFilePath, formatAcquisitionTimestamp, and 10-column manifest CSV", () => {
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE", status: "failed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/", status: "completed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5.part", status: "failed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5", status: "failed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5", status: "completed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5",
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/S1A_REUSED.zip", status: "skipped" },
+      "/mnt/EXT_DRIVE",
+    ),
+    "/mnt/EXT_DRIVE/S1A_REUSED.zip",
+  );
+
+  assert.equal(
+    formatAcquisitionTimestamp("2026-12-13T21:11:05.000000Z"),
+    "2026-12-13 21:11:05 UTC",
+  );
+  assert.equal(
+    formatAcquisitionTimestamp("2026-12-13T21:11:05Z"),
+    "2026-12-13 21:11:05 UTC",
+  );
+  assert.equal(
+    formatAcquisitionTimestamp("2026-12-13T21:11:05.120000Z"),
+    "2026-12-13 21:11:05.12 UTC",
+  );
+  assert.equal(formatAcquisitionTimestamp(null), "");
+
+  const csv = buildTaskManifestCsvContent(
+    [
+      {
+        status: "failed",
+        bytes_completed: 0,
+        total_bytes: null,
+        destination: "/mnt/EXT_DRIVE",
+        started_at: "2026-12-18T01:00:00Z",
+        finished_at: "2026-12-18T01:01:00Z",
+        failure: { reason_zh: "连接超时" },
+        item: {
+          item_id: "scene-fail-1",
+          display_name: "NISAR_L2_PR_GSLC_FAIL_SCENE.h5",
+          acquisition_datetime: "2026-12-13T21:11:05.000000Z",
+          metadata: {},
+        },
+      },
+    ],
+    "/mnt/EXT_DRIVE",
+  );
+  const lines = csv.split("\n");
+  assert.equal(
+    lines[0],
+    "filename,scene_id,status,bytes_completed,total_bytes,acquisition_time,started_at,finished_at,file_path,error_message",
+  );
+  assert.ok(lines[1]?.includes('"NISAR_L2_PR_GSLC_FAIL_SCENE.h5"'));
+  assert.ok(!lines[1]?.includes("EXT_DRIVE"), "must never emit directory basename or parent dir as file_path");
+  assert.ok(lines[1]?.includes('"2026-12-13 21:11:05 UTC"'));
+  assert.ok(lines[1]?.includes('"连接超时"'));
+});
+
+test("Item 89 UI: failed directory-only destination shows scene name, disables copy-all-file-paths, and Tauri CSV export writes to destination with confirmation + open folder", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const clipboardWrites: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  const exportCalls: Array<{ task_id: string; csv_content: string; suggested_file_name?: string | null }> = [];
+  let exportShouldFail = false;
+
+  const pageItemsMixed = [
+    {
+      ordinal: 0,
+      checked: true,
+      status: "completed" as const,
+      bytes_completed: 2_048_000,
+      total_bytes: 2_048_000,
+      source_total_bytes: null,
+      bytes_per_second: 0,
+      attempt: 1,
+      destination: "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5",
+      failure: null,
+      started_at: "2026-12-18T01:00:00Z",
+      finished_at: "2026-12-18T01:02:30Z",
+      retryable: false,
+      local_reuse: null,
+      orbit_recheck: null,
+      item: {
+        item_id: "item-ok",
+        provider_id: "nisar_hdf5_subset",
+        display_name: "NISAR_L2_PR_GSLC_OK.h5",
+        acquisition_datetime: "2026-12-13T21:11:05.000000Z",
+        footprint_geojson: null,
+        metadata: {},
+        payload: {},
+        asset_access: null,
+        execution_policy: null,
+      },
+    },
+    {
+      ordinal: 1,
+      checked: true,
+      status: "failed" as const,
+      bytes_completed: 0,
+      total_bytes: null,
+      source_total_bytes: null,
+      bytes_per_second: 0,
+      attempt: 1,
+      destination: "/mnt/EXT_DRIVE",
+      failure: {
+        code: "DL001",
+        reason_zh: "连接超时",
+        retryable: true,
+      },
+      started_at: "2026-12-18T01:03:00Z",
+      finished_at: "2026-12-18T01:03:45Z",
+      retryable: true,
+      local_reuse: null,
+      orbit_recheck: null,
+      item: {
+        item_id: "item-fail",
+        provider_id: "nisar_hdf5_subset",
+        display_name: "NISAR_L2_PR_GSLC_FAIL_SCENE.h5",
+        acquisition_datetime: "2026-12-14T10:20:30.000000Z",
+        footprint_geojson: null,
+        metadata: {},
+        payload: {},
+        asset_access: null,
+        execution_policy: null,
+      },
+    },
+  ];
+
+  let activeTaskId = "task-all-failed";
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: {
+          task_id: request.task_id,
+          revision: request.expected_revision,
+          page_index: 0,
+          page_size: request.page_size,
+          total_count: request.task_id === "task-all-failed" ? 1 : 2,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items:
+            request.task_id === "task-all-failed"
+              ? [pageItemsMixed[1]!]
+              : pageItemsMixed,
+        },
+      }),
+      exportDownloadTaskManifestCsv: async (request) => {
+        exportCalls.push(request);
+        if (exportShouldFail) {
+          return {
+            ok: false,
+            error: "任务请求参数无效",
+            code: "V3_APPLICATION_INVALID_REQUEST",
+            context: "manifest csv directory is not writable (PermissionDenied)",
+          };
+        }
+        return {
+          ok: true,
+          output_path: `/mnt/EXT_DRIVE/${request.suggested_file_name}`,
+          directory: "/mnt/EXT_DRIVE",
+        };
+      },
+    },
+  });
+
+  try {
+    // 1. All-failed task: never displays EXT_DRIVE as filename, hides single copy-path, disables copy-all-file-paths
+    const allFailedTask = makeParentSarTask({
+      task_id: activeTaskId,
+      revision: 3,
+      name: "NISAR Failed Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "failed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 1,
+      completed_items_count: 0,
+      failed_items_count: 1,
+    });
+
+    const failedView = render(
+      <I18nProvider>
+        <TaskDetailView task={allFailedTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(failedView.queryByText("NISAR_L2_PR_GSLC_FAIL_SCENE.h5") !== null);
+    });
+    const imagerySection = failedView.getByTestId("detail-section-imagery");
+    assert.equal(imagerySection.textContent?.includes("EXT_DRIVE"), false);
+    assert.ok(failedView.queryByTestId("imagery-copy-path-btn-item-fail") === null);
+    assert.ok(imagerySection.textContent?.includes("2026-12-14 10:20:30 UTC"));
+    assert.equal(imagerySection.textContent?.includes(".000000Z"), false);
+    assert.ok(failedView.queryByTestId("imagery-item-timestamps-item-fail") !== null);
+
+    const copyAllBtnDisabled = failedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    assert.equal(copyAllBtnDisabled.disabled, true);
+    assert.equal(copyAllBtnDisabled.textContent?.includes("复制全部文件路径"), true);
+    assert.equal(copyAllBtnDisabled.getAttribute("title"), "暂无已落盘文件可复制");
+    cleanup();
+
+    // 2. Mixed task: single copy-path works for completed item only, copy-all copies only delivered file path, CSV export writes via desktop bridge
+    activeTaskId = "task-mixed-89";
+    let openedFolderCount = 0;
+    const mixedTask = makeParentSarTask({
+      task_id: activeTaskId,
+      revision: 5,
+      name: "NISAR Mixed Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "completed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 2,
+      completed_items_count: 1,
+      failed_items_count: 1,
+    });
+
+    const mixedView = render(
+      <I18nProvider>
+        <TaskDetailView
+          task={mixedTask}
+          onBack={() => {}}
+          onOpenFolder={() => {
+            openedFolderCount += 1;
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(mixedView.queryByTestId("imagery-copy-path-btn-item-ok") !== null);
+    });
+    assert.ok(mixedView.queryByTestId("imagery-copy-path-btn-item-fail") === null);
+    assert.ok(mixedView.queryByText("NISAR_L2_PR_GSLC_OK_SUBSET.h5") !== null);
+    assert.ok(mixedView.queryByText("NISAR_L2_PR_GSLC_FAIL_SCENE.h5") !== null);
+    assert.ok(mixedView.getByTestId("detail-section-imagery").textContent?.includes("2026-12-13 21:11:05 UTC"));
+
+    fireEvent.click(mixedView.getByTestId("imagery-copy-path-btn-item-ok"));
+    await waitFor(() => {
+      assert.equal(clipboardWrites.length, 1);
+    });
+    assert.equal(clipboardWrites[0], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
+
+    const copyAllBtnEnabled = mixedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    assert.equal(copyAllBtnEnabled.disabled, false);
+    fireEvent.click(copyAllBtnEnabled);
+    await waitFor(() => {
+      assert.equal(clipboardWrites.length, 2);
+    });
+    assert.equal(clipboardWrites[1], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
+
+    fireEvent.click(mixedView.getByTestId("imagery-export-csv-btn"));
+    await waitFor(() => {
+      assert.ok(mixedView.queryByTestId("imagery-csv-export-success") !== null);
+    });
+    assert.equal(exportCalls.length, 1);
+    assert.equal(exportCalls[0]?.task_id, "task-mixed-89");
+    assert.equal(exportCalls[0]?.suggested_file_name, "task-mixed-89-manifest.csv");
+    const csvLines = exportCalls[0]!.csv_content.split("\n");
+    assert.equal(
+      csvLines[0],
+      "filename,scene_id,status,bytes_completed,total_bytes,acquisition_time,started_at,finished_at,file_path,error_message",
+    );
+    assert.ok(csvLines[1]?.includes('"/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5"'));
+    assert.ok(csvLines[2]?.includes('"NISAR_L2_PR_GSLC_FAIL_SCENE.h5"'));
+    assert.ok(csvLines[2]?.includes('""'), "failed item must have empty file_path");
+    assert.ok(csvLines[2]?.includes('"连接超时"'));
+
+    const banner = mixedView.getByTestId("imagery-csv-export-success");
+    assert.ok(
+      banner.textContent?.includes("清单已导出至 /mnt/EXT_DRIVE/task-mixed-89-manifest.csv"),
+    );
+    fireEvent.click(mixedView.getByTestId("imagery-csv-export-open-folder-btn"));
+    assert.equal(openedFolderCount, 1);
+
+    // 3. Error feedback when desktop CSV export fails
+    exportShouldFail = true;
+    fireEvent.click(mixedView.getByTestId("imagery-export-csv-btn"));
+    await waitFor(() => {
+      assert.ok(mixedView.queryByTestId("imagery-csv-export-error") !== null);
+    });
+    assert.ok(
+      mixedView.getByTestId("imagery-csv-export-error").textContent?.includes("PermissionDenied"),
+    );
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfiltered and abort cleanly on page-1 failure", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const clipboardWrites: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  const makeItem = (ordinal: number, completed: boolean, label: string) => ({
+    ordinal,
+    checked: true,
+    status: (completed ? "completed" : "failed") as "completed" | "failed",
+    bytes_completed: completed ? 1024 : 0,
+    total_bytes: completed ? 1024 : null,
+    source_total_bytes: null,
+    bytes_per_second: 0,
+    attempt: 1,
+    destination: completed ? `/mnt/EXT_DRIVE/${label}` : "/mnt/EXT_DRIVE",
+    failure: completed ? null : { code: "DL001", reason_zh: "连接超时", retryable: true },
+    started_at: "2026-12-18T01:00:00Z",
+    finished_at: "2026-12-18T01:01:00Z",
+    retryable: !completed,
+    local_reuse: null,
+    orbit_recheck: null,
+    item: {
+      item_id: `item-${ordinal}`,
+      provider_id: "nisar_hdf5_subset",
+      display_name: label,
+      acquisition_datetime: "2026-12-13T21:11:05.000000Z",
+      footprint_geojson: null,
+      metadata: {},
+      payload: {},
+      asset_access: null,
+      execution_policy: null,
+    },
+  });
+
+  const page0Items = Array.from({ length: 100 }, (_, i) =>
+    makeItem(i, i === 99, i === 99 ? "NISAR_PAGE0_ITEM99.h5" : `NISAR_PAGE0_FAIL_${i}.h5`),
+  );
+  const page1Items = [
+    makeItem(100, true, "NISAR_PAGE1_ITEM100.h5"),
+    makeItem(101, false, "NISAR_PAGE1_FAIL_101.h5"),
+  ];
+
+  const fetchedPageIndices: number[] = [];
+  const exportCalls: Array<{ task_id: string; csv_content: string; suggested_file_name?: string | null }> = [];
+  let failPage1 = false;
+  let slowPage1Gate: Promise<void> | null = null;
+  let page1ResponseOverride:
+    | { revision?: number; total_count?: number; items?: typeof page1Items }
+    | null = null;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        fetchedPageIndices.push(request.page_index);
+        if (request.page_index === 1) {
+          if (slowPage1Gate) {
+            await slowPage1Gate;
+          }
+          if (failPage1) {
+            return {
+              ok: false,
+              error: "分页读取失败",
+              code: "V3_STORE_IO",
+              context: "page 1 read failed",
+            };
+          }
+          return {
+            ok: true,
+            page: {
+              task_id: request.task_id,
+              revision: page1ResponseOverride?.revision ?? request.expected_revision,
+              page_index: 1,
+              page_size: request.page_size,
+              total_count: page1ResponseOverride?.total_count ?? 102,
+              source_total_bytes: null,
+              network_bytes_received: null,
+              items: page1ResponseOverride?.items ?? page1Items,
+            },
+          };
+        }
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: request.expected_revision,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 102,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: page0Items,
+          },
+        };
+      },
+      exportDownloadTaskManifestCsv: async (request) => {
+        exportCalls.push(request);
+        return {
+          ok: true,
+          output_path: `/mnt/EXT_DRIVE/${request.suggested_file_name}`,
+          directory: "/mnt/EXT_DRIVE",
+        };
+      },
+    },
+  });
+
+  try {
+    const multiPageTask = makeParentSarTask({
+      task_id: "task-multipage-1",
+      revision: 9,
+      name: "Multi-page Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "completed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 102,
+      completed_items_count: 2,
+      failed_items_count: 100,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <TaskDetailView task={multiPageTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-copy-all-paths-btn") !== null);
+    });
+    assert.deepEqual(fetchedPageIndices, [0]);
+
+    // Filter down to only failed items in the list UI — task-wide Copy All Paths and CSV Export must ignore UI filter & page truncation.
+    const filterInput = view.getByTestId("imagery-list-search-input") as HTMLInputElement;
+    fireEvent.change(filterInput, { target: { value: "NO_SUCH_FILTER_MATCH" } });
+
+    const copyAllBtn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    const exportCsvBtn = view.getByTestId("imagery-export-csv-btn") as HTMLButtonElement;
+    assert.equal(copyAllBtn.disabled, false);
+    assert.equal(exportCsvBtn.disabled, false);
+
+    // 1. Copy All File Paths fetches page 1 without redundantly re-fetching page 0 and copies page 0 + page 1 concrete paths
+    fireEvent.click(copyAllBtn);
+    await waitFor(() => {
+      assert.equal(clipboardWrites.length, 1);
+    });
+    assert.deepEqual(fetchedPageIndices, [0, 1]);
+    assert.equal(
+      clipboardWrites[0],
+      "/mnt/EXT_DRIVE/NISAR_PAGE0_ITEM99.h5\n/mnt/EXT_DRIVE/NISAR_PAGE1_ITEM100.h5",
+    );
+
+    // 2. CSV Export disables button while loading page 1, fetches page 1, and exports all 102 rows (header + 102 items)
+    let gateResolve!: () => void;
+    slowPage1Gate = new Promise<void>((resolve) => {
+      gateResolve = resolve;
+    });
+
+    fireEvent.click(exportCsvBtn);
+    await waitFor(() => {
+      assert.equal(exportCsvBtn.disabled, true);
+    });
+    slowPage1Gate = null;
+    gateResolve();
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-csv-export-success") !== null);
+    });
+    assert.equal(exportCalls.length, 1);
+    const exportedLines = exportCalls[0]!.csv_content.split("\n");
+    assert.equal(exportedLines.length, 103); // 1 header + 102 rows
+    assert.ok(exportCalls[0]!.csv_content.includes("/mnt/EXT_DRIVE/NISAR_PAGE0_ITEM99.h5"));
+    assert.ok(exportCalls[0]!.csv_content.includes("/mnt/EXT_DRIVE/NISAR_PAGE1_ITEM100.h5"));
+    assert.ok(exportCalls[0]!.csv_content.includes("NISAR_PAGE1_FAIL_101.h5"));
+
+    // 3. Page 1 failure aborts cleanly without invoking exportDownloadTaskManifestCsv
+    failPage1 = true;
+    const callsBeforeError = exportCalls.length;
+    fireEvent.click(exportCsvBtn);
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
+    });
+    assert.equal(exportCalls.length, callsBeforeError);
+    assert.ok(view.getByTestId("imagery-csv-export-error").textContent?.includes("page 1 read failed"));
+
+    // 4. Fail-closed checks: mismatched revision, shifted total_count, or empty/truncated page 1
+    failPage1 = false;
+    for (const badOverride of [
+      { revision: 999 },
+      { total_count: 105 },
+      { items: [] },
+    ]) {
+      page1ResponseOverride = badOverride;
+      const prevExports = exportCalls.length;
+      const prevClipboard = clipboardWrites.length;
+      fireEvent.click(exportCsvBtn);
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
+      });
+      assert.equal(exportCalls.length, prevExports);
+
+      fireEvent.click(copyAllBtn);
+      await waitFor(() => {
+        assert.equal(copyAllBtn.disabled, false);
+      });
+      assert.equal(clipboardWrites.length, prevClipboard);
+    }
+    page1ResponseOverride = null;
+
+    // 5. Revision change mid-export & mid-copy resets busy flags cleanly and discards stale resolution
+    let midExportResolve!: () => void;
+    slowPage1Gate = new Promise<void>((resolve) => {
+      midExportResolve = resolve;
+    });
+    const exportsBeforeBump = exportCalls.length;
+    fireEvent.click(exportCsvBtn);
+    await waitFor(() => {
+      assert.equal(exportCsvBtn.disabled, true);
+    });
+    view.rerender(
+      <I18nProvider>
+        <TaskDetailView
+          task={{ ...multiPageTask, revision: 10 }}
+          onBack={() => {}}
+          onOpenFolder={() => {}}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      const btn = view.getByTestId("imagery-export-csv-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    });
+    slowPage1Gate = null;
+    midExportResolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(exportCalls.length, exportsBeforeBump);
+
+    let midCopyResolve!: () => void;
+    slowPage1Gate = new Promise<void>((resolve) => {
+      midCopyResolve = resolve;
+    });
+    const clipsBeforeBump = clipboardWrites.length;
+    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
+    await waitFor(() => {
+      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, true);
+    });
+    view.rerender(
+      <I18nProvider>
+        <TaskDetailView
+          task={{ ...multiPageTask, revision: 11 }}
+          onBack={() => {}}
+          onOpenFolder={() => {}}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      const btn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    });
+    slowPage1Gate = null;
+    midCopyResolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(clipboardWrites.length, clipsBeforeBump);
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Item 89 multi-page: 1000-page safety cap fails closed without copying or exporting partial data", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const clipboardWrites: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  const exportCalls: Array<{ task_id: string }> = [];
+  let maxPageRequested = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        maxPageRequested = Math.max(maxPageRequested, request.page_index);
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: request.expected_revision,
+            page_index: request.page_index,
+            page_size: request.page_size,
+            total_count: 1001,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: request.page_index,
+                checked: true,
+                status: "completed" as const,
+                bytes_completed: 1024,
+                total_bytes: 1024,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: `/mnt/EXT_DRIVE/ITEM_${request.page_index}.h5`,
+                failure: null,
+                started_at: "2026-12-18T01:00:00Z",
+                finished_at: "2026-12-18T01:01:00Z",
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: `item-${request.page_index}`,
+                  provider_id: "nisar_hdf5_subset",
+                  display_name: `ITEM_${request.page_index}.h5`,
+                  acquisition_datetime: "2026-12-13T21:11:05Z",
+                  footprint_geojson: null,
+                  metadata: {},
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+      exportDownloadTaskManifestCsv: async (request) => {
+        exportCalls.push({ task_id: request.task_id });
+        return {
+          ok: true,
+          output_path: `/mnt/EXT_DRIVE/${request.suggested_file_name}`,
+          directory: "/mnt/EXT_DRIVE",
+        };
+      },
+    },
+  });
+
+  try {
+    const capTask = makeParentSarTask({
+      task_id: "task-cap-1000",
+      revision: 1,
+      name: "Capped 1001-item Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "completed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 1001,
+      completed_items_count: 1001,
+      failed_items_count: 0,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <TaskDetailView task={capTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-export-csv-btn") !== null);
+    });
+
+    // Exporting hits the 1000-page guard with only 1000 of 1001 items collected -> fails closed cleanly
+    fireEvent.click(view.getByTestId("imagery-export-csv-btn"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
+    });
+    assert.equal(maxPageRequested, 999);
+    assert.equal(exportCalls.length, 0);
+
+    // Copy All File Paths also fails closed without writing partial paths to clipboard
+    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
+    await waitFor(() => {
+      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, false);
+    });
+    assert.equal(clipboardWrites.length, 0);
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
     clearTestDesktopShellBridge();
   }
 });

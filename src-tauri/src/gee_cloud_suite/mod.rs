@@ -127,53 +127,20 @@ fn is_supported_http_proxy_url(raw: &str) -> bool {
 }
 
 fn resolve_effective_gee_proxy(app_data_dir: &Path) -> EffectiveGeeProxy {
-    // 1. Check EOStage `network-settings.json` first (supports `ApplicationNetworkSettings`
-    //    `proxy_enabled` / `proxy_url` as well as `mode` / `proxy_mode` / `test_loopback`).
-    let net_path = app_data_dir.join("network-settings.json");
-    if let Ok(raw) = fs::read_to_string(&net_path) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-            if cfg!(debug_assertions)
-                && doc.get("test_loopback").and_then(Value::as_bool) == Some(true)
-            {
-                return EffectiveGeeProxy::Direct;
-            }
-            let proxy_enabled_opt = doc.get("proxy_enabled").and_then(Value::as_bool);
-            let mode = doc["mode"]
-                .as_str()
-                .or_else(|| doc["proxy_mode"].as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            if mode.eq_ignore_ascii_case("direct")
-                || mode.eq_ignore_ascii_case("none")
-                || proxy_enabled_opt == Some(false)
-            {
-                return EffectiveGeeProxy::Direct;
-            }
-            let configured_proxy = doc["proxy_url"]
-                .as_str()
-                .or_else(|| doc["https_proxy"].as_str())
-                .or_else(|| doc["http_proxy"].as_str())
-                .or_else(|| doc["all_proxy"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(p) = configured_proxy {
-                if proxy_enabled_opt == Some(true)
-                    || (proxy_enabled_opt.is_none()
-                        && (mode.eq_ignore_ascii_case("manual")
-                            || mode.eq_ignore_ascii_case("custom")
-                            || mode.is_empty()))
-                {
-                    let normalized = if p.contains("://") {
-                        p.to_owned()
-                    } else {
-                        format!("http://{p}")
-                    };
-                    if is_supported_http_proxy_url(&normalized) {
-                        return EffectiveGeeProxy::ProxyUrl(normalized);
-                    }
-                }
+    // 1. Resolve per-channel policy for GEE from `network-settings.json`
+    //    (defaults to System proxy even when global mode is Direct).
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+    if parsed.test_loopback {
+        return EffectiveGeeProxy::Direct;
+    }
+    match insar_core::resolve_channel_proxy(&parsed, insar_core::NetworkSourceChannel::Gee) {
+        insar_core::ResolvedProxyPolicy::Direct => return EffectiveGeeProxy::Direct,
+        insar_core::ResolvedProxyPolicy::Manual(url) => {
+            if is_supported_http_proxy_url(&url) {
+                return EffectiveGeeProxy::ProxyUrl(url);
             }
         }
+        insar_core::ResolvedProxyPolicy::System => {}
     }
 
     // 2. Check process environment variables (only HTTP/HTTPS URLs; reqwest has no `socks` feature)
@@ -245,6 +212,13 @@ pub fn detect_effective_proxy_url(app_data_dir: &Path) -> Option<String> {
         EffectiveGeeProxy::ProxyUrl(url) => Some(url),
         EffectiveGeeProxy::Direct | EffectiveGeeProxy::SystemDefault => None,
     }
+}
+
+pub(super) fn is_gee_proxy_explicitly_direct(app_data_dir: &Path) -> bool {
+    matches!(
+        resolve_effective_gee_proxy(app_data_dir),
+        EffectiveGeeProxy::Direct
+    )
 }
 
 pub fn build_gee_http_client(
@@ -5078,18 +5052,30 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        // 1. Proxy policy resolution (`direct` vs `manual`)
+        // 1. Per-channel proxy policy resolution (`direct` / `system` / `manual`)
+        // Global direct with default GEE override (`system`) does not force direct unless overridden.
         fs::write(
             tmp.join("network-settings.json"),
-            r#"{"mode":"direct","https_proxy":"http://127.0.0.1:9999"}"#,
+            r#"{"global_mode":"direct","https_proxy":"http://127.0.0.1:9999","source_overrides":{"gee":"direct"}}"#,
         )
         .unwrap();
         assert_eq!(resolve_effective_gee_proxy(&tmp), EffectiveGeeProxy::Direct);
         assert_eq!(detect_effective_proxy_url(&tmp), None);
 
+        // Even with global_mode=direct, explicit `source_overrides.gee="manual"` uses `proxy_url`.
         fs::write(
             tmp.join("network-settings.json"),
-            r#"{"mode":"manual","https_proxy":"127.0.0.1:7890"}"#,
+            r#"{"global_mode":"direct","proxy_url":"127.0.0.1:7897","source_overrides":{"gee":"manual"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_effective_gee_proxy(&tmp),
+            EffectiveGeeProxy::ProxyUrl("http://127.0.0.1:7897".to_owned())
+        );
+
+        fs::write(
+            tmp.join("network-settings.json"),
+            r#"{"mode":"manual","https_proxy":"127.0.0.1:7890","source_overrides":{"gee":"follow_global"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -5097,18 +5083,10 @@ mod tests {
             EffectiveGeeProxy::ProxyUrl("http://127.0.0.1:7890".to_owned())
         );
 
-        // Verify `ApplicationNetworkSettings` schema (`proxy_enabled` + `proxy_url`, no `mode` field)
+        // Verify legacy `ApplicationNetworkSettings` schema (`proxy_enabled=true` + `proxy_url`)
         fs::write(
             tmp.join("network-settings.json"),
-            r#"{"proxy_enabled":false,"proxy_url":"http://127.0.0.1:7890"}"#,
-        )
-        .unwrap();
-        assert_eq!(resolve_effective_gee_proxy(&tmp), EffectiveGeeProxy::Direct);
-        assert_eq!(detect_effective_proxy_url(&tmp), None);
-
-        fs::write(
-            tmp.join("network-settings.json"),
-            r#"{"proxy_enabled":true,"proxy_url":"http://127.0.0.1:17890"}"#,
+            r#"{"proxy_enabled":true,"proxy_url":"http://127.0.0.1:17890","source_overrides":{"gee":"follow_global"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -5120,8 +5098,12 @@ mod tests {
             Some("http://127.0.0.1:17890")
         );
 
-        // Reset to `direct` so loopback HTTP server tests bypass any host proxy deterministically
-        fs::write(tmp.join("network-settings.json"), r#"{"mode":"direct"}"#).unwrap();
+        // Reset GEE channel to explicit `direct` so loopback HTTP server tests bypass any host proxy deterministically
+        fs::write(
+            tmp.join("network-settings.json"),
+            r#"{"global_mode":"direct","source_overrides":{"gee":"direct"}}"#,
+        )
+        .unwrap();
         let client = build_gee_http_client(&tmp, 10).expect("direct client builds");
 
         // 2. Non-JSON HTML `HTTP 429` MUST record `parallelism_restricted = true` & `http_requests = 1`

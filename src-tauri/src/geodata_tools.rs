@@ -1626,6 +1626,41 @@ fn apply_geodata_client_proxy(
     Ok((builder, loopback_tls_bypass))
 }
 
+fn effective_mode_for_geodata(
+    parsed: &insar_core::ParsedNetworkProxyFile,
+    channel: Option<insar_core::NetworkSourceChannel>,
+) -> insar_core::GlobalProxyMode {
+    match channel {
+        Some(ch) => match parsed
+            .source_overrides
+            .get(&ch)
+            .copied()
+            .unwrap_or_else(|| ch.default_override())
+        {
+            insar_core::SourceProxyOverride::FollowGlobal => parsed.global_mode,
+            insar_core::SourceProxyOverride::Direct => insar_core::GlobalProxyMode::Direct,
+            insar_core::SourceProxyOverride::System => insar_core::GlobalProxyMode::System,
+            insar_core::SourceProxyOverride::Manual => insar_core::GlobalProxyMode::Manual,
+        },
+        None => parsed.global_mode,
+    }
+}
+
+fn validated_manual_proxy_from_parsed(
+    parsed: &insar_core::ParsedNetworkProxyFile,
+    effective_mode: insar_core::GlobalProxyMode,
+) -> Result<Option<String>, String> {
+    if effective_mode == insar_core::GlobalProxyMode::Manual {
+        let raw = parsed.proxy_url.trim();
+        if !raw.is_empty() {
+            reqwest::Proxy::all(raw).map_err(|err| format!("INVALID_PROXY_URL ({raw}): {err}"))?;
+            validate_proxy_target_url(raw)?;
+            return Ok(Some(raw.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_geodata_proxy_setting_for_url(
     app_data_dir: &Path,
     target_url: &reqwest::Url,
@@ -1633,60 +1668,40 @@ fn resolve_geodata_proxy_setting_for_url(
 ) -> Result<(bool, bool, Option<String>), String> {
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
-    let mut force_direct = loopback_tls_bypass;
-    let mut manual_proxy_url: Option<String> = None;
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+    if honor_loopback && parsed.test_loopback {
+        loopback_tls_bypass = true;
+    }
+    if loopback_tls_bypass {
+        return Ok((true, true, None));
+    }
 
-    let net_path = app_data_dir.join("network-settings.json");
-    if net_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&net_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if honor_loopback
-                    && cfg!(debug_assertions)
-                    && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
-                {
-                    loopback_tls_bypass = true;
-                    force_direct = true;
-                }
-                let proxy_enabled_opt = parsed.get("proxy_enabled").and_then(Value::as_bool);
-                let proxy_url = parsed["proxy_url"]
-                    .as_str()
-                    .or_else(|| parsed["https_proxy"].as_str())
-                    .or_else(|| parsed["http_proxy"].as_str())
-                    .or_else(|| parsed["all_proxy"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let proxy_mode = parsed["proxy_mode"]
-                    .as_str()
-                    .or_else(|| parsed["mode"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !loopback_tls_bypass {
-                    if proxy_mode.eq_ignore_ascii_case("direct") || proxy_enabled_opt == Some(false)
-                    {
-                        force_direct = true;
-                    } else if !proxy_url.is_empty()
-                        && (proxy_enabled_opt == Some(true)
-                            || (proxy_enabled_opt.is_none()
-                                && (proxy_mode.eq_ignore_ascii_case("manual")
-                                    || proxy_mode.eq_ignore_ascii_case("custom")
-                                    || proxy_mode.is_empty())))
-                    {
-                        manual_proxy_url = Some(proxy_url.to_owned());
-                    }
-                }
+    let channel = insar_core::NetworkSourceChannel::from_url(target_url);
+    let effective_mode = effective_mode_for_geodata(&parsed, channel);
+    if let Some(proxy_url) = validated_manual_proxy_from_parsed(&parsed, effective_mode)? {
+        return Ok((false, false, Some(proxy_url)));
+    }
+    let resolved = match channel {
+        Some(ch) => insar_core::resolve_channel_proxy(&parsed, ch),
+        None => {
+            if app_data_dir.join("network-settings.json").is_file() {
+                insar_core::resolve_global_proxy(&parsed)
+            } else {
+                insar_core::ResolvedProxyPolicy::System
             }
         }
+    };
+    match resolved {
+        insar_core::ResolvedProxyPolicy::Direct => return Ok((false, true, None)),
+        insar_core::ResolvedProxyPolicy::Manual(proxy_url) => {
+            reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+            validate_proxy_target_url(&proxy_url)?;
+            return Ok((false, false, Some(proxy_url)));
+        }
+        insar_core::ResolvedProxyPolicy::System => {}
     }
 
-    if force_direct {
-        return Ok((loopback_tls_bypass, true, None));
-    }
-    if let Some(proxy_url) = manual_proxy_url {
-        reqwest::Proxy::all(&proxy_url)
-            .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-        validate_proxy_target_url(&proxy_url)?;
-        return Ok((loopback_tls_bypass, false, Some(proxy_url)));
-    }
     let scheme = target_url.scheme();
     let host = target_url.host_str().unwrap_or("");
     let port = target_url.port_or_known_default().unwrap_or(443);
@@ -1695,17 +1710,17 @@ fn resolve_geodata_proxy_setting_for_url(
             validate_proxy_target_url(&proxy_url)?;
             reqwest::Proxy::all(&proxy_url)
                 .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-            Ok((loopback_tls_bypass, false, Some(proxy_url)))
+            Ok((false, false, Some(proxy_url)))
         }
-        GeodataEnvProxy::Bypass => Ok((loopback_tls_bypass, false, None)),
+        GeodataEnvProxy::Bypass => Ok((false, false, None)),
         GeodataEnvProxy::Unset => {
             if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port) {
                 validate_proxy_target_url(&sys_proxy_url)?;
                 reqwest::Proxy::all(&sys_proxy_url)
                     .map_err(|err| format!("INVALID_PROXY_URL ({sys_proxy_url}): {err}"))?;
-                Ok((loopback_tls_bypass, false, Some(sys_proxy_url)))
+                Ok((false, false, Some(sys_proxy_url)))
             } else {
-                Ok((loopback_tls_bypass, false, None))
+                Ok((false, false, None))
             }
         }
     }
@@ -1727,9 +1742,30 @@ fn apply_geodata_client_proxy_for_url(
 }
 
 fn apply_geodata_client_proxy_for_url_with<F>(
+    builder: reqwest::blocking::ClientBuilder,
+    app_data_dir: &Path,
+    target_url: Option<&reqwest::Url>,
+    honor_loopback: bool,
+    ambient_env_fn: F,
+) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String>
+where
+    F: FnOnce() -> bool,
+{
+    apply_geodata_client_proxy_for_channel_with(
+        builder,
+        app_data_dir,
+        target_url,
+        None,
+        honor_loopback,
+        ambient_env_fn,
+    )
+}
+
+fn apply_geodata_client_proxy_for_channel_with<F>(
     mut builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
     target_url: Option<&reqwest::Url>,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
     honor_loopback: bool,
     ambient_env_fn: F,
 ) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String>
@@ -1753,50 +1789,32 @@ where
         return Ok((builder, loopback_tls_bypass, using_proxy));
     }
 
+    let net_path = app_data_dir.join("network-settings.json");
+    let has_settings_file = net_path.is_file();
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
+    if honor_loopback && parsed.test_loopback {
+        loopback_tls_bypass = true;
+    }
     let mut force_direct = loopback_tls_bypass;
     let mut manual_proxy_url: Option<String> = None;
 
-    let net_path = app_data_dir.join("network-settings.json");
-    if net_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&net_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if honor_loopback
-                    && cfg!(debug_assertions)
-                    && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
-                {
-                    loopback_tls_bypass = true;
-                    force_direct = true;
-                }
-                let proxy_enabled_opt = parsed.get("proxy_enabled").and_then(Value::as_bool);
-                let proxy_url = parsed["proxy_url"]
-                    .as_str()
-                    .or_else(|| parsed["https_proxy"].as_str())
-                    .or_else(|| parsed["http_proxy"].as_str())
-                    .or_else(|| parsed["all_proxy"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let proxy_mode = parsed["proxy_mode"]
-                    .as_str()
-                    .or_else(|| parsed["mode"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !loopback_tls_bypass {
-                    if proxy_mode.eq_ignore_ascii_case("direct") || proxy_enabled_opt == Some(false)
-                    {
-                        force_direct = true;
-                    } else if !proxy_url.is_empty()
-                        && (proxy_enabled_opt == Some(true)
-                            || (proxy_enabled_opt.is_none()
-                                && (proxy_mode.eq_ignore_ascii_case("manual")
-                                    || proxy_mode.eq_ignore_ascii_case("custom")
-                                    || proxy_mode.is_empty())))
-                    {
-                        manual_proxy_url = Some(proxy_url.to_owned());
-                    }
+    if !loopback_tls_bypass && (has_settings_file || explicit_channel.is_some()) {
+        let effective_mode = effective_mode_for_geodata(&parsed, explicit_channel);
+        manual_proxy_url = validated_manual_proxy_from_parsed(&parsed, effective_mode)?;
+        let resolved = match explicit_channel {
+            Some(ch) => insar_core::resolve_channel_proxy(&parsed, ch),
+            None => insar_core::resolve_global_proxy(&parsed),
+        };
+        match resolved {
+            insar_core::ResolvedProxyPolicy::Direct => force_direct = true,
+            insar_core::ResolvedProxyPolicy::Manual(url) => {
+                if manual_proxy_url.is_none() {
+                    manual_proxy_url = Some(url);
                 }
             }
+            insar_core::ResolvedProxyPolicy::System => {}
         }
     }
 
@@ -1814,7 +1832,6 @@ where
         builder = builder.no_proxy().proxy(proxy);
         using_proxy = true;
     } else if ambient_env_fn() {
-        // Keep caller's Policy::none(), timeouts, user-agent, and reqwest ambient env/NO_PROXY routing intact.
         using_proxy = true;
     } else {
         #[cfg(target_os = "macos")]
@@ -1921,6 +1938,40 @@ pub(crate) fn build_http_client_with_timeout(
     builder
         .build()
         .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
+}
+
+pub(crate) fn build_http_client_for_channel(
+    app_data_dir: &Path,
+    channel: insar_core::NetworkSourceChannel,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Client, String> {
+    let builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("EOStage-GeoDataTools/1.0");
+    let (builder, _, _) = apply_geodata_client_proxy_for_channel_with(
+        builder,
+        app_data_dir,
+        None,
+        Some(channel),
+        true,
+        has_ambient_proxy_env,
+    )?;
+    builder
+        .build()
+        .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
+}
+
+fn channel_proxy_policy_for_app_dir(app_data_dir: &Path, url: &str) -> insar_core::ProxyPolicy {
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+    let ch = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+        .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+    insar_core::resolve_channel_proxy(&parsed, ch)
+        .to_provider_policy()
+        .route()
 }
 
 fn http_get_with_retry(
@@ -12610,7 +12661,8 @@ fn execute_gem15_public_gcs_query(
     let band_label = if is_dsm { "DSM" } else { "DTM" };
     let resolved = resolve_open_dem_tiles(product, bbox)?;
     let raw_tiles = resolved["tiles"].as_array().cloned().unwrap_or_default();
-    let probe_client = build_http_client(app_data_dir)?;
+    let probe_client =
+        build_http_client_for_channel(app_data_dir, insar_core::NetworkSourceChannel::Dem, 30)?;
     let items = filter_gem15_live_tiles_with_probe(&raw_tiles, band_label, &mut |url| {
         let resp = probe_client
             .head(url)
@@ -23310,7 +23362,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             };
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Earthdata,
+                30,
+            )?;
             let has_track_or_frame_filter = req_track.is_some() || req_frame.is_some();
             let page_size = if has_track_or_frame_filter { 100 } else { 25 };
             let max_pages = if has_track_or_frame_filter { 5 } else { 1 };
@@ -23926,7 +23982,11 @@ pub fn execute_open_geodata_query_with_progress(
             let start = eq_spec.start_date.as_deref().unwrap_or("2020-01-01");
             let end = eq_spec.end_date.as_deref().unwrap_or("2026-12-31");
             let url = build_usgs_earthquake_query_url(bbox, start, end, &eq_spec);
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::UsgsM2m,
+                30,
+            )?;
             let mut last_err = String::new();
             let mut body_opt: Option<Value> = None;
             for attempt in 0..3 {
@@ -24881,7 +24941,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 &chosen_vs.tif_url,
                                 None,
                                 None,
-                                None,
+                                Some(is_trusted_builtin_geodata_host),
                                 false,
                                 120,
                                 "LICSAR_GEOTIFF",
@@ -25476,7 +25536,11 @@ pub fn execute_open_geodata_query_with_progress(
                 format!("{raw_end}T23:59:59Z")
             };
             let temporal = format!("{win_start},{win_end}");
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Earthdata,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://cmr.earthdata.nasa.gov/search/granules.json",
@@ -25612,7 +25676,11 @@ pub fn execute_open_geodata_query_with_progress(
             let filter_str = format!(
                 "{mission_clause} and ContentDate/Start ge {win_start} and ContentDate/Start le {win_end}"
             );
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Cdse,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://catalogue.dataspace.copernicus.eu/odata/v1/Products",
@@ -25861,7 +25929,11 @@ pub fn execute_open_geodata_query_with_progress(
             let filter_str = format!(
                 "Collection/Name eq '{coll_name}'{name_clause} and ContentDate/Start ge {win_start} and ContentDate/Start le {win_end} and OData.CSC.Intersects(area=geography'{poly_wkt}')"
             );
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Cdse,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://catalogue.dataspace.copernicus.eu/odata/v1/Products",
@@ -26450,7 +26522,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let safe_api_base = validate_gee_api_base_url_for_dir(app_data_dir, &api_base)?;
             // 1. Strictly exchange / validate Bearer token (NEVER swallow RSA / OAuth2 failures!)
             let bearer_token = resolve_gee_bearer_token(app_data_dir, &client, &secret)?;
@@ -26673,7 +26749,11 @@ pub fn execute_open_geodata_query_with_progress(
                 ));
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let safe_name = sanitize_gee_route2_safe_name(gee_asset_id);
             let min_lon = bbox[0].min(bbox[2]);
             let min_lat = bbox[1].min(bbox[3]);
@@ -27278,7 +27358,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let mut official_auth_err: Option<String> = None;
 
             // 1. Attempt official authenticated GEE Maps REST API when credentials are present
@@ -27516,10 +27600,25 @@ pub fn execute_open_geodata_query_with_progress(
                 || (has_search_only_token(req.keyword.as_deref())
                     && !tool_name_eq(req, "download"));
 
+            let bhoonidhi_policy = {
+                let parsed =
+                    insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+                insar_core::resolve_channel_proxy(
+                    &parsed,
+                    insar_core::NetworkSourceChannel::Bhoonidhi,
+                )
+                .to_provider_policy()
+            };
             let sess_guard =
-                insar_download::nisar_multilevel_subset::BhoonidhiSessionGuard::authenticate()?;
+                insar_download::nisar_multilevel_subset::BhoonidhiSessionGuard::authenticate_with_policy(
+                    bhoonidhi_policy,
+                )?;
             let (mut bearer_tok, mut tok_gen) = sess_guard.access_token()?;
-            let client = build_http_client_with_timeout(app_data_dir, 90)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Bhoonidhi,
+                90,
+            )?;
 
             let search_url = insar_provider::bhoonidhi::BHOONIDHI_SEARCH_URL;
             let date_windows = split_bhoonidhi_date_windows(&start, &end);
@@ -27946,11 +28045,23 @@ pub fn execute_open_geodata_query_with_progress(
                 estimated_subset_bytes: None,
                 frequencies,
             };
+            let subset_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+                proxy_policy: Some(channel_proxy_policy_for_app_dir(app_data_dir, &sub_req.url)),
+                stall_timeout: None,
+                on_progress: None,
+            };
             if tool_name_eq(req, "preflight") {
-                let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset(&sub_req)?;
+                let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset_with_options(
+                    &sub_req,
+                    subset_opts,
+                )?;
                 serde_json::to_value(pre).map_err(|e| format!("NISAR_PREFLIGHT_SERIALIZE: {e}"))
             } else {
-                let res = insar_download::nisar_multilevel_subset::execute_remote_nisar_subset(&sub_req)?;
+                let res = insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
+                    &sub_req,
+                    subset_opts,
+                    None,
+                )?;
                 let out_str = res.output_path.to_string_lossy().to_string();
                 Ok(json!({
                     "ok": true,
@@ -28844,6 +28955,76 @@ fn scan_local_slc_dates_in_directory(dir: &Path) -> Result<Value, String> {
     }))
 }
 
+fn settle_nisar_subset_batch_granule_in_store(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    item_result: &insar_core::DownloadItemResult,
+) -> bool {
+    service
+        .finalize_pending_external_download_batch_item("nisar_hdf5_subset", task_id, item_result)
+        .unwrap_or_else(|_| {
+            service.report_pending_external_download_progress(
+                "nisar_hdf5_subset",
+                task_id,
+                &item_result.item_id,
+                if matches!(item_result.outcome, insar_core::DownloadOutcome::Completed) {
+                    item_result.bytes_written
+                } else {
+                    0
+                },
+                None,
+                0.0,
+            );
+            false
+        })
+}
+
+fn build_nisar_subset_progress_callback(
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+    granule_id: String,
+    total_estimate: Option<u64>,
+    emit_event: impl Fn(serde_json::Value) + Send + Sync + 'static,
+) -> insar_download::nisar_multilevel_subset::NisarMultilevelProgressCallback {
+    let last_store_write = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let total_estimate = total_estimate.filter(|v| *v > 0);
+    std::sync::Arc::new(move |ev| {
+        emit_event(serde_json::json!({
+            "task_id": task_id,
+            "granule_id": granule_id,
+            "bytes_fetched": ev.bytes_fetched,
+            "bytes_per_second": ev.bytes_per_second,
+            "stalled": ev.stalled,
+        }));
+        let should_persist = if ev.stalled || ev.bytes_per_second == 0.0 {
+            if let Ok(mut guard) = last_store_write.lock() {
+                *guard = Some(std::time::Instant::now());
+            }
+            true
+        } else if let Ok(mut guard) = last_store_write.lock() {
+            let due =
+                guard.is_none_or(|prev| prev.elapsed() >= std::time::Duration::from_millis(350));
+            if due {
+                *guard = Some(std::time::Instant::now());
+            }
+            due
+        } else {
+            false
+        };
+        if should_persist {
+            let total_opt = total_estimate.map(|est| est.max(ev.bytes_fetched));
+            service.report_pending_external_download_progress(
+                "nisar_hdf5_subset",
+                &task_id,
+                &granule_id,
+                ev.bytes_fetched,
+                total_opt,
+                ev.bytes_per_second,
+            );
+        }
+    })
+}
+
 /// Submit one NISAR HDF5 AOI subset download for BACKGROUND execution and
 /// return immediately. Task-creation entry points must never run remote HDF5
 /// HTTP Range reads, metadata probes, or the subset writer inline: the modal
@@ -28927,12 +29108,39 @@ pub fn submit_nisar_subset_download_background(
         }
         let service_for_cancel = service.clone();
         let task_id_for_cancel = pending_task_id_for_job.clone();
-        let result =
-            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_until(
-                &request,
-                move || {
-                    service_for_cancel.pending_external_download_task_cancelled(&task_id_for_cancel)
+        let nisar_channel = reqwest::Url::parse(&request.url)
+            .ok()
+            .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+            .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+        let nisar_proxy = service
+            .get_network_settings()
+            .map(|s| {
+                insar_core::resolve_channel_proxy(&s, nisar_channel)
+                    .to_provider_policy()
+                    .route()
+            })
+            .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+        let progress_app = app.clone();
+        let nisar_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+            proxy_policy: Some(nisar_proxy),
+            stall_timeout: None,
+            on_progress: Some(build_nisar_subset_progress_callback(
+                service.clone(),
+                pending_task_id_for_job.clone(),
+                granule_id_worker.clone(),
+                (estimated_bytes > 0).then_some(estimated_bytes),
+                move |payload| {
+                    let _ = progress_app.emit("nisar:subset-progress", payload);
                 },
+            )),
+        };
+        let result =
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
+                &request,
+                nisar_opts,
+                Some(std::sync::Arc::new(move || {
+                    service_for_cancel.pending_external_download_task_cancelled(&task_id_for_cancel)
+                })),
             ) {
                 Ok(res) => {
                     let value =
@@ -29131,13 +29339,43 @@ pub fn submit_nisar_subset_download_batch_background(
             }
             let cancel_service = service_for_cancel.clone();
             let cancel_task = task_id_for_job.clone();
-            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_until(
+            let nisar_channel = reqwest::Url::parse(&request.url)
+                .ok()
+                .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+                .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+            let nisar_proxy = service
+                .get_network_settings()
+                .map(|s| {
+                    insar_core::resolve_channel_proxy(&s, nisar_channel)
+                        .to_provider_policy()
+                        .route()
+                })
+                .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+            let progress_app = app.clone();
+            let nisar_opts =
+                insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+                    proxy_policy: Some(nisar_proxy),
+                    stall_timeout: None,
+                    on_progress: Some(build_nisar_subset_progress_callback(
+                        service.clone(),
+                        task_id_for_job.clone(),
+                        request.granule_id.clone(),
+                        request.estimated_subset_bytes,
+                        move |payload| {
+                            let _ = progress_app.emit("nisar:subset-progress", payload);
+                        },
+                    )),
+                };
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
                 request,
-                move || cancel_service.pending_external_download_task_cancelled(&cancel_task),
+                nisar_opts,
+                Some(std::sync::Arc::new(move || {
+                    cancel_service.pending_external_download_task_cancelled(&cancel_task)
+                })),
             ) {
                 Ok(result) => {
-                    completed_paths.push(result.output_path.clone());
-                    results.push(insar_core::DownloadItemResult {
+                    let output_path = result.output_path.clone();
+                    let item_result = insar_core::DownloadItemResult {
                         task_id: task_id_for_job.clone(),
                         item_id: request.granule_id.clone(),
                         outcome: insar_core::DownloadOutcome::Completed,
@@ -29148,12 +29386,20 @@ pub fn submit_nisar_subset_download_batch_background(
                         finished_at: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                             .replace("+00:00", "Z"),
-                    });
+                    };
+                    if !settle_nisar_subset_batch_granule_in_store(
+                        &service,
+                        &task_id_for_job,
+                        &item_result,
+                    ) {
+                        completed_paths.push(output_path);
+                    }
+                    results.push(item_result);
                 }
                 Err(error) => {
                     // Partial `.part` cleanup is handled by the RAII guard inside
                     // `nisar_multilevel_subset`; never delete pre-existing `*_SUBSET.h5`.
-                    results.push(insar_core::DownloadItemResult {
+                    let item_result = insar_core::DownloadItemResult {
                         task_id: task_id_for_job.clone(),
                         item_id: request.granule_id.clone(),
                         outcome: insar_core::DownloadOutcome::Failed,
@@ -29168,7 +29414,13 @@ pub fn submit_nisar_subset_download_batch_background(
                         finished_at: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                             .replace("+00:00", "Z"),
-                    });
+                    };
+                    settle_nisar_subset_batch_granule_in_store(
+                        &service,
+                        &task_id_for_job,
+                        &item_result,
+                    );
+                    results.push(item_result);
                 }
             }
             let _ = app.emit("nisar:subset-download-done", serde_json::json!({
@@ -40419,6 +40671,27 @@ files = [\n\
             "got: {preview_proxy_err}"
         );
 
+        // 5b. Per-channel comet_licsar override routes JASMIN/LiCSAR via manual proxy while global & earthdata stay Direct
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"global_mode":"direct","proxy_url":"http://127.0.0.1:7897","source_overrides":{"comet_licsar":"manual","earthdata":"follow_global"}}"#,
+        )
+        .unwrap();
+        let licsar_url = reqwest::Url::parse(
+            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/123/test.tif",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_geodata_proxy_setting_for_url(&root, &licsar_url, false).unwrap(),
+            (false, false, Some("http://127.0.0.1:7897".to_owned()))
+        );
+        let earthdata_url =
+            reqwest::Url::parse("https://datapool.asf.alaska.edu/test.tif").unwrap();
+        assert_eq!(
+            resolve_geodata_proxy_setting_for_url(&root, &earthdata_url, false).unwrap(),
+            (false, true, None)
+        );
+
         // 6. Unscoped client with ambient proxy preserves caller Policy::none(), timeout, and user-agent
         fs::remove_file(root.join("network-settings.json")).unwrap();
         let redir_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -46498,6 +46771,334 @@ mod raster_probe_source_tests {
         assert_eq!(result["available"], false);
         assert_eq!(result["reason_code"], "DEM_INVALID_RASTER");
         assert_eq!(result["source_path"], Value::Null);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nisar_subset_progress_callback_emits_and_updates_displayed_speed_on_stall() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-progress-cb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        ));
+        let recorded = service
+            .record_pending_external_download_task(
+                &insar_application_service::PendingExternalDownloadTaskRequest {
+                    dataset: "nisar_hdf5_subset".to_owned(),
+                    provider_label: "NISAR_SUBSET".to_owned(),
+                    item_id: "NISAR_CB_TEST_01".to_owned(),
+                    display_name: "NISAR_CB_TEST_01".to_owned(),
+                    acquisition_datetime: None,
+                    bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                    output_root: out_dir,
+                    estimated_bytes: 2_000_000,
+                    frequencies: vec!["A".to_owned()],
+                    datasets: vec!["HHHH".to_owned()],
+                    band: Some("S".to_owned()),
+                    product_level: Some("GCOV".to_owned()),
+                    cache_key: None,
+                },
+            )
+            .unwrap();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let emitted_sink = std::sync::Arc::clone(&emitted);
+        let cb = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            "NISAR_CB_TEST_01".to_owned(),
+            Some(2_000_000),
+            move |payload| {
+                emitted_sink.lock().unwrap().push(payload);
+            },
+        );
+        cb(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 500_000,
+                bytes_per_second: 1_500_000.0,
+                stalled: false,
+            },
+        );
+        let active = service.task_overview().unwrap();
+        let active_row = active
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(active_row.active_bytes, 500_000);
+        assert_eq!(active_row.bytes_per_second, 1_500_000.0);
+
+        cb(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 500_000,
+                bytes_per_second: 0.0,
+                stalled: true,
+            },
+        );
+        let stalled = service.task_overview().unwrap();
+        let stalled_row = stalled
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(stalled_row.active_bytes, 500_000);
+        assert_eq!(stalled_row.bytes_per_second, 0.0);
+        assert_eq!(emitted.lock().unwrap().len(), 2);
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_granule_stall_clears_previous_granule_speed_and_drops_displayed_speed_to_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-batch-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        ));
+        let g1_raw_id = format!("NISAR_L2_PR_GCOV_001:FRAME_{}", "A".repeat(80));
+        let g2_raw_id = format!("NISAR_L2_PR_GCOV_002:FRAME_{}", "B".repeat(80));
+        assert!(g1_raw_id.contains(':') && g1_raw_id.len() > 96);
+        assert!(g2_raw_id.contains(':') && g2_raw_id.len() > 96);
+
+        let batch_reqs = [
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: g1_raw_id.clone(),
+                display_name: "NISAR_BATCH_G1".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+            },
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: g2_raw_id.clone(),
+                display_name: "NISAR_BATCH_G2".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root: out_dir,
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+            },
+        ];
+        let recorded = service
+            .record_pending_external_download_batch(&batch_reqs)
+            .unwrap();
+
+        let cb1 = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            g1_raw_id.clone(),
+            Some(1_000_000),
+            |_| {},
+        );
+        // Granule 1 reports positive live speed.
+        cb1(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 600_000,
+                bytes_per_second: 1_800_000.0,
+                stalled: false,
+            },
+        );
+        let mid_g1 = service.task_overview().unwrap();
+        let row_g1 = mid_g1
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(row_g1.bytes_per_second, 1_800_000.0);
+
+        // Granule 1 completes inside batch loop -> clears/zeros its active speed and settles its result
+        // before Granule 2 starts (freeing the concurrency=1 slot cleanly).
+        let g1_file = root.join("out/NISAR_BATCH_G1_SUBSET.h5");
+        fs::write(&g1_file, vec![0_u8; 16]).unwrap();
+        let g1_result = insar_core::DownloadItemResult {
+            task_id: recorded.task_id.clone(),
+            item_id: g1_raw_id.clone(),
+            outcome: insar_core::DownloadOutcome::Completed,
+            destination: g1_file,
+            bytes_written: 950_000,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-18T00:00:00Z".to_owned(),
+        };
+        assert!(settle_nisar_subset_batch_granule_in_store(
+            &service,
+            &recorded.task_id,
+            &g1_result
+        ));
+
+        // Granule 2 runs and then stalls with 0.0 B/s.
+        let cb2 = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            g2_raw_id.clone(),
+            Some(1_000_000),
+            |_| {},
+        );
+        cb2(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 200_000,
+                bytes_per_second: 0.0,
+                stalled: true,
+            },
+        );
+
+        let stalled = service.task_overview().unwrap();
+        let row_stalled = stalled
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(row_stalled.bytes_per_second, 0.0);
+        assert_eq!(row_stalled.terminal_bytes, 950_000);
+        assert_eq!(row_stalled.active_bytes, 200_000);
+        assert_eq!(row_stalled.transferred_bytes, 1_150_000);
+
+        // Granule 2 then fails mid-loop and settles in Store.
+        let g2_result = insar_core::DownloadItemResult {
+            task_id: recorded.task_id.clone(),
+            item_id: g2_raw_id,
+            outcome: insar_core::DownloadOutcome::Failed,
+            destination: root.join("out/NISAR_BATCH_G2_SUBSET.h5"),
+            bytes_written: 0,
+            attempt_count: 2,
+            failure: Some(insar_core::DownloadFailure {
+                code: "NISAR_SUBSET_BACKGROUND_FAILED".to_owned(),
+                reason_zh: "远端流传输超时中断".to_owned(),
+                retryable: true,
+            }),
+            finished_at: "2026-12-18T00:00:30Z".to_owned(),
+        };
+        assert!(settle_nisar_subset_batch_granule_in_store(
+            &service,
+            &recorded.task_id,
+            &g2_result
+        ));
+
+        // Full batch finalization using raw (>96-char, colon-containing) item IDs must
+        // canonicalize identically, hit `already_settled`, and preserve outcomes/totals
+        // without duplicate result rows or invalid state transitions.
+        assert!(service
+            .finalize_pending_external_download_batch(
+                &recorded.task_id,
+                &[g1_result, g2_result],
+                250,
+            )
+            .expect("batch finalization after mid-loop settlement must succeed"));
+
+        let after_finalize = service.task_overview().unwrap();
+        let summary = after_finalize
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .map(|t| {
+                (
+                    t.status.clone(),
+                    t.revision,
+                    t.completed_count,
+                    t.failed_count,
+                    t.terminal_bytes,
+                    t.active_bytes,
+                    t.transferred_bytes,
+                    t.bytes_per_second,
+                )
+            })
+            .or_else(|| {
+                after_finalize
+                    .history_page
+                    .items
+                    .iter()
+                    .find(|t| t.task_id == recorded.task_id)
+                    .map(|t| {
+                        (
+                            t.status.clone(),
+                            t.revision,
+                            t.completed_count,
+                            t.failed_count,
+                            t.terminal_bytes,
+                            t.active_bytes,
+                            t.transferred_bytes,
+                            t.bytes_per_second,
+                        )
+                    })
+            })
+            .expect("finalized batch task must remain visible in overview");
+        let (
+            final_status,
+            final_revision,
+            completed_count,
+            failed_count,
+            terminal_bytes,
+            active_bytes,
+            transferred_bytes,
+            bytes_per_second,
+        ) = summary;
+        assert_eq!(final_status, insar_core::TaskLifecycleStatus::Failed);
+        assert_eq!(completed_count, 1);
+        assert_eq!(failed_count, 1);
+        assert_eq!(terminal_bytes, 950_000);
+        assert_eq!(active_bytes, 0);
+        assert_eq!(transferred_bytes, 950_000);
+        assert_eq!(bytes_per_second, 0.0);
+
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: final_revision,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|item| item.status == insar_core::DownloadItemStatus::Completed)
+                .map(|item| item.bytes_completed)
+                .collect::<Vec<_>>(),
+            vec![950_000]
+        );
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|item| item.status == insar_core::DownloadItemStatus::Failed)
+                .map(|item| item.bytes_completed)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);
     }
 }

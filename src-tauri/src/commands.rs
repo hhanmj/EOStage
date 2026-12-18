@@ -23,7 +23,8 @@ use insar_application_service::{
     BurstCreateHistoricalAssetTaskRequest, CdseLoginRequest, CdseNetworkDiagnosticResult,
     CdseNetworkMode, CdseQuicklookRequest, CdseQuicklookResponse, CdseSessionStatus,
     CoreServiceSnapshot, DemConversionRequest, DemTaskPlan, DemTaskPlanRequest, DemTaskRequest,
-    DemTaskSettings, EffectiveCapabilityStatus, GacosConfirmRequest, GacosCreateImportTaskRequest,
+    DemTaskSettings, EffectiveCapabilityStatus, ExportDownloadTaskManifestCsvRequest,
+    ExportDownloadTaskManifestCsvResponse, GacosConfirmRequest, GacosCreateImportTaskRequest,
     GacosCreateResultTaskRequest, GacosResultImportRequest, GacosSupplyResultLinkRequest,
     GeoBoundaryCountriesResult, GeoBoundaryLevelsRequest, GeoBoundaryLevelsResult,
     GeoBoundaryResolveRequest, GeoBoundaryUnitsRequest, GeoBoundaryUnitsResult,
@@ -583,6 +584,22 @@ pub fn application_open_download_task_output(
         task_id: resolved.task_id,
         revision: resolved.revision,
     })
+}
+
+#[tauri::command]
+pub async fn application_export_download_task_manifest_csv(
+    window: tauri::WebviewWindow,
+    request: ExportDownloadTaskManifestCsvRequest,
+) -> Result<ExportDownloadTaskManifestCsvResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .export_download_task_manifest_csv(&request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1986,6 +2003,12 @@ pub async fn credential_update_field(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+pub(crate) fn earthdata_auth_proxy_policy(
+    state: &ApplicationServiceState,
+) -> insar_core::ProxyPolicy {
+    state.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata)
+}
+
 #[tauri::command]
 pub async fn credential_earthdata_auth(
     window: tauri::WebviewWindow,
@@ -1993,9 +2016,7 @@ pub async fn credential_earthdata_auth(
 ) -> Result<DesktopEarthdataAuth, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
-    let proxy_policy = app
-        .state::<ApplicationServiceState>()
-        .ordinary_proxy_policy();
+    let proxy_policy = earthdata_auth_proxy_policy(&app.state::<ApplicationServiceState>());
     tauri::async_runtime::spawn_blocking(move || {
         credential_earthdata_auth_blocking(proxy_policy, force)
     })
@@ -6526,6 +6547,21 @@ pub fn dispatch_macos_cdp_command(
                 app.state::<ApplicationServiceState>(),
                 arg_request,
             ) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_export_download_task_manifest_csv" => {
+            let arg_request: ExportDownloadTaskManifestCsvRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_export_download_task_manifest_csv(
+                window.clone(),
+                arg_request,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

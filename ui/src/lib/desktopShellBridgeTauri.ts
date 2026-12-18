@@ -201,6 +201,8 @@ import type {
   DesktopTaskHistoryPageSnapshot,
   DesktopOpenTaskOutputRequest,
   DesktopOpenTaskOutputResult,
+  DesktopExportDownloadTaskManifestCsvRequest,
+  DesktopExportDownloadTaskManifestCsvResult,
   DesktopListTaskConflictFilesRequest,
   DesktopDeleteTaskConflictFilesRequest,
   DesktopTaskConflictFileListResult,
@@ -678,6 +680,7 @@ type ApplicationCommand =
   | "application_download_history_page"
   | "application_download_task_event_page"
   | "application_open_download_task_output"
+  | "application_export_download_task_manifest_csv"
   | "application_open_external_url"
   | "application_open_local_file"
   | "application_reveal_local_file"
@@ -2514,6 +2517,7 @@ export function createTauriDesktopShellBridge(
         taskHistoryPage: async () => applicationFailed(),
         taskEventPage: async () => applicationFailed(),
         openTaskOutput: async () => applicationFailed(),
+        exportDownloadTaskManifestCsv: async () => applicationFailed(),
         listTaskConflictFiles: async () => applicationFailed(),
         deleteTaskConflictFiles: async () => applicationFailed(),
         updateWorkbenchSelection: async () => applicationFailed(),
@@ -3244,6 +3248,44 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const exportDownloadTaskManifestCsv = async (
+    request: DesktopExportDownloadTaskManifestCsvRequest,
+  ): Promise<DesktopExportDownloadTaskManifestCsvResult> => {
+    if (
+      !validTaskHistoryTaskId(request.task_id) ||
+      typeof request.csv_content !== "string" ||
+      request.csv_content.trim().length === 0
+    ) {
+      return applicationFailed();
+    }
+    const payload: { task_id: string; csv_content: string; suggested_file_name?: string } = {
+      task_id: request.task_id,
+      csv_content: request.csv_content,
+    };
+    if (typeof request.suggested_file_name === "string" && request.suggested_file_name.trim().length > 0) {
+      payload.suggested_file_name = request.suggested_file_name;
+    }
+    try {
+      const ack = asRecord(
+        await dependencies.invoke("application_export_download_task_manifest_csv", { request: payload }),
+      );
+      if (
+        !ack ||
+        !hasOnlyKeys(ack, ["ok", "output_path", "directory"]) ||
+        ack.ok !== true ||
+        typeof ack.output_path !== "string" ||
+        ack.output_path.length === 0 ||
+        typeof ack.directory !== "string" ||
+        ack.directory.length === 0
+      ) {
+        return applicationFailed();
+      }
+      return { ok: true, output_path: ack.output_path, directory: ack.directory };
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
   const listTaskConflictFiles = async (
     request: DesktopListTaskConflictFilesRequest,
   ): Promise<DesktopTaskConflictFileListResult> => {
@@ -3631,7 +3673,7 @@ export function createTauriDesktopShellBridge(
     ) {
       return applicationFailed();
     }
-    return {
+    const parsed: DesktopNetworkSettings = {
       proxy_enabled: record.proxy_enabled,
       proxy_url: record.proxy_url,
       cache_enabled: record.cache_enabled,
@@ -3640,6 +3682,27 @@ export function createTauriDesktopShellBridge(
       tianditu_token: typeof record.tianditu_token === "string" ? record.tianditu_token : "",
       asf_ssl_verify: record.asf_ssl_verify,
     };
+    if (
+      record.global_mode === "direct" ||
+      record.global_mode === "system" ||
+      record.global_mode === "manual"
+    ) {
+      parsed.global_mode = record.global_mode;
+    }
+    if (
+      record.source_overrides &&
+      typeof record.source_overrides === "object" &&
+      !Array.isArray(record.source_overrides)
+    ) {
+      const overrides: Record<string, "follow_global" | "direct" | "system" | "manual"> = {};
+      for (const [k, v] of Object.entries(record.source_overrides as Record<string, unknown>)) {
+        if (v === "follow_global" || v === "direct" || v === "system" || v === "manual") {
+          overrides[k] = v;
+        }
+      }
+      parsed.source_overrides = overrides;
+    }
+    return parsed;
   };
 
   const getNetworkSettings = async (): Promise<DesktopNetworkSettings | DesktopApplicationError> => {
@@ -3663,6 +3726,16 @@ export function createTauriDesktopShellBridge(
         tianditu_token: typeof settings.tianditu_token === "string" ? settings.tianditu_token : "",
         asf_ssl_verify: settings.asf_ssl_verify !== false,
       };
+      if (
+        settings.global_mode === "direct" ||
+        settings.global_mode === "system" ||
+        settings.global_mode === "manual"
+      ) {
+        sanitizedSettings.global_mode = settings.global_mode;
+      }
+      if (settings.source_overrides && typeof settings.source_overrides === "object") {
+        sanitizedSettings.source_overrides = { ...settings.source_overrides };
+      }
       return parseNetworkSettings(
         await dependencies.invoke("application_save_network_settings", {
           settings: sanitizedSettings,
@@ -4346,6 +4419,9 @@ export function createTauriDesktopShellBridge(
         boundedTaskEventPage(request),
       openTaskOutput: (request: DesktopOpenTaskOutputRequest): Promise<DesktopOpenTaskOutputResult> =>
         openTaskOutput(request),
+      exportDownloadTaskManifestCsv: (
+        request: DesktopExportDownloadTaskManifestCsvRequest,
+      ): Promise<DesktopExportDownloadTaskManifestCsvResult> => exportDownloadTaskManifestCsv(request),
       listTaskConflictFiles: (
         request: DesktopListTaskConflictFilesRequest,
       ): Promise<DesktopTaskConflictFileListResult> => listTaskConflictFiles(request),

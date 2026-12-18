@@ -4455,6 +4455,8 @@ pub struct StoreTaskPageItem {
     #[serde(default)]
     pub failure: Option<DownloadFailure>,
     #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
     pub finished_at: Option<String>,
     pub retryable: bool,
 }

@@ -212,3 +212,27 @@ test("task page items carry their local reuse decision strictly (downloader D3)"
     assert.equal(parseTaskPage(withDecision(invalid)), null, `accepted ${JSON.stringify(invalid)}`);
   }
 });
+
+test("task page items parse optional started_at and finished_at timestamps strictly", () => {
+  const withStart = taskPagePayload(1);
+  Object.assign(withStart.items[0]!, {
+    started_at: "2026-12-13T21:10:00Z",
+    finished_at: "2026-12-13T21:11:05Z",
+  });
+  const parsed = parseTaskPage(withStart);
+  assert.ok(parsed);
+  assert.equal(parsed.items[0]?.started_at, "2026-12-13T21:10:00Z");
+  assert.equal(parsed.items[0]?.finished_at, "2026-12-13T21:11:05Z");
+
+  const presentation = projectTaskPagePresentation(parsed);
+  assert.equal(presentation.items[0]?.startedAt, "2026-12-13T21:10:00Z");
+  assert.equal(presentation.items[0]?.finishedAt, "2026-12-13T21:11:05Z");
+
+  const omitted = parseTaskPage(taskPagePayload(1));
+  assert.ok(omitted);
+  assert.equal(omitted.items[0]?.started_at, null);
+
+  const invalidStart = taskPagePayload(1);
+  Object.assign(invalidStart.items[0]!, { started_at: 12345 });
+  assert.equal(parseTaskPage(invalidStart), null);
+});

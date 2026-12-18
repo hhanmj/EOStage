@@ -2420,6 +2420,7 @@ fn run_desktop_with_application_service(
             commands::application_download_history_page,
             commands::application_download_task_event_page,
             commands::application_open_download_task_output,
+            commands::application_export_download_task_manifest_csv,
             commands::application_list_task_conflict_files,
             commands::application_delete_task_conflict_files,
             commands::application_open_external_url,

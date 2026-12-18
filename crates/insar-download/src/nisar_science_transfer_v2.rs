@@ -2181,6 +2181,9 @@ impl NisarSubsetScienceFetchFailureV2 {
 pub(crate) enum NisarScienceTransferProgressV2 {
     /// Response-body bytes of the current attempt arrived.
     Bytes(u64),
+    /// No bytes arrived on active connections for the stall reset interval;
+    /// callers should zero out any displayed transfer rate.
+    Stalled,
     /// Every planned Range is committed, so no science transfer follows in
     /// this execution; final verification and the output come next. Review
     /// 2026-10-17 round 2, P2-2: reported before that final verification, so
@@ -2294,6 +2297,7 @@ pub(crate) struct NisarSubsetScienceRangeExecutorV2 {
     retry_wait: std::sync::Arc<ScienceRetryWait>,
     parallel_range_workers: usize,
     science_coalesce_max_span_bytes: u64,
+    no_byte_stall_timeout: std::time::Duration,
     /// The failure that ended the last execution, recorded together with the
     /// exact error it describes immediately before that error is returned.
     last_failure: std::sync::Mutex<
@@ -2334,6 +2338,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
             retry_wait: std::sync::Arc::new(wait_for_science_retry),
             parallel_range_workers: if cfg!(test) { 1 } else { 4 },
             science_coalesce_max_span_bytes: 0,
+            no_byte_stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
             last_failure: std::sync::Mutex::new(None),
         })
     }
@@ -2370,6 +2375,15 @@ impl NisarSubsetScienceRangeExecutorV2 {
         backoff: std::sync::Arc<ScienceRetryBackoff>,
     ) -> Self {
         self.retry_backoff = backoff;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_no_byte_stall_timeout_for_test(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Self {
+        self.no_byte_stall_timeout = timeout.max(std::time::Duration::from_millis(25));
         self
     }
 
@@ -3131,6 +3145,8 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                     })
                                     .collect();
                                 let mut emitted = 0_u64;
+                                let mut last_progress_at = std::time::Instant::now();
+                                let mut last_stalled_emit_at = std::time::Instant::now();
                                 while done_workers.load(std::sync::atomic::Ordering::Acquire)
                                     < total_workers
                                 {
@@ -3141,6 +3157,15 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                             current - emitted,
                                         ));
                                         emitted = current;
+                                        last_progress_at = std::time::Instant::now();
+                                        last_stalled_emit_at = last_progress_at;
+                                    } else if last_progress_at.elapsed()
+                                        >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                                        && last_stalled_emit_at.elapsed()
+                                            >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                                    {
+                                        transfer_progress(NisarScienceTransferProgressV2::Stalled);
+                                        last_stalled_emit_at = std::time::Instant::now();
                                     }
                                     std::thread::sleep(std::time::Duration::from_millis(15));
                                 }
@@ -3689,6 +3714,16 @@ impl NisarSubsetScienceRangeExecutorV2 {
         let mut body = Vec::with_capacity(capacity);
         let mut body_activity = self.body_activity.as_ref().map(|activity| activity.start());
         let mut buffer = [0_u8; SCIENCE_READ_BUFFER_BYTES];
+        let mut stall_watchdog =
+            crate::stream_health::NoByteStallWatchdog::new(true, self.no_byte_stall_timeout);
+        let mut reader = crate::stream_health::WatchdogStreamReader::new(
+            response,
+            stall_watchdog.is_enabled(),
+            buffer.len(),
+            self.no_byte_stall_timeout,
+        );
+        let mut last_byte_at = std::time::Instant::now();
+        let mut last_stalled_emit_at = std::time::Instant::now();
         while (body.len() as u64) < expected {
             if stopped() {
                 return failure(stop_error(control), request_count, body.len() as u64);
@@ -3698,9 +3733,13 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 .expect("bounded science buffer length fits usize");
             #[cfg(test)]
             let read_limit = read_limit.min(self.body_read_limit.unwrap_or(read_limit));
-            match response.read(&mut buffer[..read_limit]) {
+            match reader.read(&mut buffer[..read_limit]) {
                 Ok(0) => break,
                 Ok(count) => {
+                    let now = std::time::Instant::now();
+                    last_byte_at = now;
+                    last_stalled_emit_at = now;
+                    stall_watchdog.record_bytes(count, now);
                     if let Some(activity) = &mut body_activity {
                         activity.observe(count);
                     }
@@ -3720,6 +3759,31 @@ impl NisarSubsetScienceRangeExecutorV2 {
                             );
                         }
                     }
+                }
+                Err(ref err)
+                    if stall_watchdog.is_enabled() && crate::stream_health::is_io_timeout(err) =>
+                {
+                    let now = std::time::Instant::now();
+                    if last_byte_at.elapsed() >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                        && last_stalled_emit_at.elapsed()
+                            >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                    {
+                        transfer_progress(NisarScienceTransferProgressV2::Stalled);
+                        last_stalled_emit_at = now;
+                    }
+                    if !crate::stream_health::is_watchdog_poll_timeout(err)
+                        || stall_watchdog.is_stalled(now)
+                    {
+                        transfer_progress(NisarScienceTransferProgressV2::Stalled);
+                        return failure_with(
+                            NisarSubsetScienceTransferErrorV2::ScienceTransferIncomplete,
+                            request_count,
+                            body.len() as u64,
+                            None,
+                            Some("stream_stalled"),
+                        );
+                    }
+                    continue;
                 }
                 Err(_) => {
                     return failure(

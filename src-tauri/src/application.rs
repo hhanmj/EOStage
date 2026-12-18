@@ -15,18 +15,19 @@ use insar_application_service::{
     BurstCreateAssetTaskRequest, BurstCreateHistoricalAssetTaskRequest, CdseLoginRequest,
     CdseNetworkDiagnosticResult, CdseNetworkMode, CdseQuicklookRequest, CdseQuicklookResponse,
     CdseSessionStatus, CoreServiceSnapshot, DemConversionRequest, DemTaskPlan, DemTaskPlanRequest,
-    DemTaskRequest, DemTaskSettings, EffectiveCapabilityStatus, GacosConfirmRequest,
-    GacosCreateImportTaskRequest, GacosCreateResultTaskRequest, GacosResultImportRequest,
-    GacosSupplyResultLinkRequest, GeoBoundaryCountriesResult, GeoBoundaryLevelsRequest,
-    GeoBoundaryLevelsResult, GeoBoundaryResolveRequest, GeoBoundaryUnitsRequest,
-    GeoBoundaryUnitsResult, LandsatAssetDetailsRequest, LandsatAssetDetailsResponse,
-    LandsatBrowseRequest, LandsatBrowseResponse, LandsatCreateAssetTaskRequest,
-    LandsatCreateBundleTaskRequest, NisarAppendSubsetBatchTaskV2Request,
-    NisarAppendSubsetContextV2, NisarAppendSubsetContextV2Request,
-    NisarConfirmSubsetBatchTaskV2Request, NisarConfirmSubsetTaskV2Request,
-    NisarCreateRemoteSubsetTaskRequest, NisarCreateSubsetSuccessorTaskV2Request,
-    NisarCreateSubsetTaskFromScenesV2Request, NisarPreflightSubsetAppendV2,
-    NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
+    DemTaskRequest, DemTaskSettings, EffectiveCapabilityStatus,
+    ExportDownloadTaskManifestCsvRequest, ExportDownloadTaskManifestCsvResponse,
+    GacosConfirmRequest, GacosCreateImportTaskRequest, GacosCreateResultTaskRequest,
+    GacosResultImportRequest, GacosSupplyResultLinkRequest, GeoBoundaryCountriesResult,
+    GeoBoundaryLevelsRequest, GeoBoundaryLevelsResult, GeoBoundaryResolveRequest,
+    GeoBoundaryUnitsRequest, GeoBoundaryUnitsResult, LandsatAssetDetailsRequest,
+    LandsatAssetDetailsResponse, LandsatBrowseRequest, LandsatBrowseResponse,
+    LandsatCreateAssetTaskRequest, LandsatCreateBundleTaskRequest,
+    NisarAppendSubsetBatchTaskV2Request, NisarAppendSubsetContextV2,
+    NisarAppendSubsetContextV2Request, NisarConfirmSubsetBatchTaskV2Request,
+    NisarConfirmSubsetTaskV2Request, NisarCreateRemoteSubsetTaskRequest,
+    NisarCreateSubsetSuccessorTaskV2Request, NisarCreateSubsetTaskFromScenesV2Request,
+    NisarPreflightSubsetAppendV2, NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
     NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
     NisarPrepareSubsetIntentV2Request, NisarPreparedSubsetBatchV2, NisarPreparedSubsetIntentV2,
     NisarRemoteSubsetCapability, OrbitDirectoryMatchRequest, OrbitTaskRequest, PreviewAssetRequest,
@@ -193,8 +194,13 @@ fn native_optical_derived_execute(
     validate_all_scene_sources(&request)?;
 
     let network_policy = store_path
-        .map(insar_application_service::read_network_policy_for_store_path)
-        .unwrap_or_else(insar_core::ProviderNetworkPolicy::system);
+        .map(|path| {
+            insar_application_service::read_channel_proxy_policy_for_store_path(
+                path,
+                insar_core::NetworkSourceChannel::Mpc,
+            )
+        })
+        .unwrap_or_else(|| insar_core::NetworkSourceChannel::Mpc.default_fallback_policy());
     insar_application_service::sign_mpc_optical_request_in_memory(
         &mut request,
         network_policy,
@@ -620,8 +626,13 @@ fn current_dem_proxy_policy(
     {
         return None;
     }
-    store_path
-        .map(|path| insar_application_service::read_network_policy_for_store_path(path).route())
+    store_path.map(|path| {
+        insar_application_service::read_channel_proxy_policy_for_store_path(
+            path,
+            insar_core::NetworkSourceChannel::Dem,
+        )
+        .route()
+    })
 }
 
 fn native_dem_download(
@@ -3671,6 +3682,16 @@ impl ApplicationServiceState {
         self.service.resolve_task_output_directory(request)
     }
 
+    pub fn export_download_task_manifest_csv(
+        &self,
+        request: &ExportDownloadTaskManifestCsvRequest,
+    ) -> Result<
+        ExportDownloadTaskManifestCsvResponse,
+        insar_application_service::ApplicationServiceError,
+    > {
+        self.service.export_download_task_manifest_csv(request)
+    }
+
     /// B15: enumerate one task's renamed-aside conflict files (read-only).
     pub fn list_task_conflict_files(
         &self,
@@ -3806,6 +3827,13 @@ impl ApplicationServiceState {
 
     pub fn ordinary_proxy_policy(&self) -> insar_core::ProxyPolicy {
         self.service.ordinary_proxy_policy()
+    }
+
+    pub fn channel_proxy_policy(
+        &self,
+        channel: insar_core::NetworkSourceChannel,
+    ) -> insar_core::ProxyPolicy {
+        self.service.channel_proxy_policy(channel)
     }
 
     pub fn save_network_settings(
@@ -5655,11 +5683,21 @@ mod tests {
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
         };
-        let system = state
+        let direct_default = state
             .cdse_session_status()
             .expect("business status has no network request");
+        assert!(!direct_default.authenticated);
+        // Ordinary routes default to Direct while GEE and ISRO Bhoonidhi default to System.
+        assert_eq!(direct_default.network_mode, CdseNetworkMode::Direct);
+        assert_eq!(
+            state.cdse_network_policy().unwrap(),
+            CdseNetworkMode::Direct
+        );
+
+        let system = state
+            .set_cdse_network_policy(CdseNetworkMode::System)
+            .expect("route replacement has no network request");
         assert!(!system.authenticated);
-        // Since wave8, ordinary routes default to Auto/System proxy detection.
         assert_eq!(system.network_mode, CdseNetworkMode::System);
         assert_eq!(
             state.cdse_network_policy().unwrap(),
@@ -5671,6 +5709,10 @@ mod tests {
             .expect("route replacement has no network request");
         assert!(!direct.authenticated);
         assert_eq!(direct.network_mode, CdseNetworkMode::Direct);
+        assert_eq!(
+            state.cdse_network_policy().unwrap(),
+            CdseNetworkMode::Direct
+        );
         assert!(!path.exists());
         state.shutdown().unwrap();
     }
@@ -17880,5 +17922,52 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(leg_wbt_dir, legacy_root.join("runtime/whitebox-cli"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn earthdata_auth_channel_policy_follows_earthdata_not_cdse() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-earthdata-channel-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("tasks.sqlite3");
+        let state = ApplicationServiceState::with_store_path(store_path);
+        let mut overrides = insar_core::default_source_overrides();
+        overrides.insert(
+            insar_core::NetworkSourceChannel::Cdse,
+            insar_core::SourceProxyOverride::Manual,
+        );
+        overrides.insert(
+            insar_core::NetworkSourceChannel::Earthdata,
+            insar_core::SourceProxyOverride::Direct,
+        );
+        state
+            .save_network_settings(&insar_application_service::ApplicationNetworkSettings {
+                global_mode: Some(insar_core::GlobalProxyMode::Direct),
+                proxy_enabled: false,
+                proxy_url: "http://127.0.0.1:7897".to_owned(),
+                source_overrides: overrides,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            crate::commands::earthdata_auth_proxy_policy(&state),
+            insar_core::ProxyPolicy::Direct
+        );
+        assert_eq!(
+            state.ordinary_proxy_policy(),
+            insar_core::ProxyPolicy::Direct
+        );
+        assert_eq!(
+            state.channel_proxy_policy(insar_core::NetworkSourceChannel::Cdse),
+            insar_core::ProxyPolicy::Manual(
+                insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

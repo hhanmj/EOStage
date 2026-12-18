@@ -153,7 +153,7 @@ function installBridge(
               ok: true,
               install_root: "D:\\EOStage",
               manifest_found: true,
-              app_version: "0.1.1-beta.1",
+              app_version: "0.1.1",
               host_platform: "windows-x86_64",
               components: [
                 {

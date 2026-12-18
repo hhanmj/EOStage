@@ -90,16 +90,42 @@ impl TaskStore {
         &self,
         request: &StoreTaskOutputDirectoryRequest,
     ) -> Result<StoreTaskOutputDirectory, StoreError> {
-        if request.task_id.is_empty()
-            || request.task_id.chars().count() > 128
-            || request.task_id.trim() != request.task_id
-            || request.task_id.chars().any(char::is_control)
+        let (revision, output_root) = self.resolve_task_output_directory_row(&request.task_id)?;
+        if revision != request.expected_revision {
+            return Err(StoreError::RevisionConflict);
+        }
+        Ok(StoreTaskOutputDirectory {
+            task_id: request.task_id.clone(),
+            revision,
+            output_root,
+        })
+    }
+
+    /// Resolve a task's persisted `output_root` without requiring a matching
+    /// revision, so read-only exports (such as manifest CSV export) can proceed
+    /// safely even while an active download ticks its runtime revision.
+    pub fn resolve_task_output_root_unversioned(
+        &self,
+        task_id: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let (_, output_root) = self.resolve_task_output_directory_row(task_id)?;
+        Ok(output_root)
+    }
+
+    fn resolve_task_output_directory_row(
+        &self,
+        task_id: &str,
+    ) -> Result<(u64, PathBuf), StoreError> {
+        if task_id.is_empty()
+            || task_id.chars().count() > 128
+            || task_id.trim() != task_id
+            || task_id.chars().any(char::is_control)
         {
             return Err(StoreError::invalid(
                 "task output directory task ID is invalid",
             ));
         }
-        if !crate::core_restore::task_is_actionable(&self.connection, &request.task_id)? {
+        if !crate::core_restore::task_is_actionable(&self.connection, task_id)? {
             return Err(StoreError::NotFound);
         }
         let row = self
@@ -113,16 +139,13 @@ impl TaskStore {
                  LEFT JOIN task_tombstones tombstone ON tombstone.task_id = r.task_id
                  WHERE r.task_id = ?1 AND tombstone.task_id IS NULL
                    AND (history.task_id IS NULL OR summary.task_id IS NOT NULL)",
-                [&request.task_id],
+                [task_id],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?
             .ok_or(StoreError::NotFound)?;
         let revision = u64::try_from(row.0)
             .map_err(|_| StoreError::invalid("negative task output directory revision"))?;
-        if revision != request.expected_revision {
-            return Err(StoreError::RevisionConflict);
-        }
         if row.1.is_empty()
             || row.1.chars().count() > 4096
             || row.1.trim() != row.1
@@ -130,11 +153,7 @@ impl TaskStore {
         {
             return Err(StoreError::invalid("task output directory is invalid"));
         }
-        Ok(StoreTaskOutputDirectory {
-            task_id: request.task_id.clone(),
-            revision,
-            output_root: PathBuf::from(row.1),
-        })
+        Ok((revision, PathBuf::from(row.1)))
     }
 }
 

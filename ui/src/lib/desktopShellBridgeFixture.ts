@@ -64,6 +64,14 @@ export function createBrowserFixtureDesktopShellBridge(
       taskHistoryPage: async () => ({ ok: true, page: { page_size: 40, has_more: false, next_cursor: null, items: [] } }),
       taskEventPage: async (request) => ({ ok: true, page: { task_id: request.task_id, revision: request.expected_revision, page_size: request.page_size, has_more: false, next_before_sequence: null, items: [] } }),
       openTaskOutput: async (request) => ({ ok: true, task_id: request.task_id, revision: request.expected_revision }),
+      exportDownloadTaskManifestCsv: async (request) => {
+        const fileName = request.suggested_file_name?.trim() || `${request.task_id}-manifest.csv`;
+        return {
+          ok: true,
+          output_path: `/fixture/downloads/${fileName}`,
+          directory: "/fixture/downloads",
+        };
+      },
       listTaskConflictFiles: async (request) => ({
         ok: true,
         list: { task_id: request.task_id, files: [], total_count: 0, total_size_bytes: 0 },
@@ -446,7 +454,7 @@ export function createBrowserFixtureDesktopShellBridge(
       diagnosticsRecord: async (input: any) => ({
         report_id: "diag-fixture",
         created_at: new Date().toISOString(),
-        app_version: "0.1.1-beta.1",
+        app_version: "0.1.1",
         os: "fixture",
         arch: "fixture",
         category: input?.category || "frontend_error",
@@ -470,7 +478,7 @@ export function createBrowserFixtureDesktopShellBridge(
         message_zh: "没有待上报的本地诊断记录。",
       }),
       checkAppUpdate: async () => ({
-        current_version: "0.1.1-beta.1",
+        current_version: "0.1.1",
         latest_version: null,
         has_update: false,
         release_url: "https://github.com/hhanmj/EOStage/releases",
@@ -483,7 +491,7 @@ export function createBrowserFixtureDesktopShellBridge(
         install_strategy: "open_release_page",
         checked_at: new Date().toISOString(),
         status: "up_to_date",
-        message_zh: "当前已是最新版本（0.1.1-beta.1）。",
+        message_zh: "当前已是最新版本（0.1.1）。",
       }),
       downloadAndApplyAppUpdate: async () => {
         throw new Error("Browser Fixture does not support installer downloads");
@@ -502,7 +510,7 @@ export function createBrowserFixtureDesktopShellBridge(
       }),
     },
     app: {
-      getInfo: async () => ({ name: "EOStage", version: "0.1.1-beta.1", offline: true }),
+      getInfo: async () => ({ name: "EOStage", version: "0.1.1", offline: true }),
     },
     window: {
       minimize: async () => ({ ok: true }),

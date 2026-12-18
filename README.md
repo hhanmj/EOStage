@@ -156,13 +156,13 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, eleva
 - [x] **Unified map & AOI workbench:** administrative lookup, drawing, vector import, and frozen search batches
 - [x] **60+ Earth observation datasets:** Sentinel-1, NISAR, Landsat, Sentinel-2, multi-source DEMs, precise orbits, earthquakes, and GNSS
 - [x] **60-year historical imagery:** Esri Wayback timeline and USGS KeyHole (CORONA / KH-7 / KH-9) declassified archives
-- [x] **AOI clipping & offline export:** NISAR remote HTTP Range subsets, optical/tile polygon clipping, GeoTIFF and streaming offline PMTiles (up to 2M tiles)
-- [x] **Resumable download engine:** concurrent tasks, pause/resume, integrity verification, and companion orbit/DEM coordination
+- [x] **AOI clipping & offline export:** NISAR remote HTTP Range subsets across all 16/16 L-band & S-band product types (`RSLC`, `GSLC`, `GCOV`, `GUNW`, `GOFF`, `RIFG`, `RUNW`, `ROFF`) preserving canonical `_SUBSET.h5` naming and standard HDF5/metadata layouts (verified with `isce3`, `GMTSAR`, `GDAL`, `MintPy` L-band `GUNW`, and `GAMMA` within each tool's NISAR support boundaries), optical/tile polygon clipping, GeoTIFF and streaming offline PMTiles (up to 2M tiles)
+- [x] **Resumable download engine:** concurrent tasks, pause/resume, integrity verification, unified NISAR taxonomy, and companion orbit/DEM coordination
 - [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via optional staged native GDAL/PROJ runtime
-- [x] **GeoAgent & extensions:** plain-language search and local spatial analysis on the map, plus skills, MCP connectors, and `.zip` plugins
+- [x] **GeoAgent & extensions:** plain-language search, controlled web search/fetch with SSRF protection (pre-DNS IP pinning on direct and user-supplied URLs) and `SourceLedger` citations, and local spatial analysis on the map, plus skills, MCP connectors, and `.zip` plugins
 - [x] **Privacy & localization:** zero telemetry, local-only credentials, Simplified Chinese / English / Japanese UI (Windows & macOS)
 - [ ] **Cloud InSAR processing & deformation viewer:** ASF HyP3 on-demand interferometry and MintPy velocity / point time-series map overlay *(in progress)*
-- [ ] **3D Earth & satellite orbit situational stage:** live orbit tracks, solar terminator, and historical footprint timeline *(in progress; 2D/3D basemap toggle with free terrain shipped)*
+- [ ] **3D Earth & satellite orbit situational stage:** live orbit tracks, solar terminator, and historical footprint timeline *(in progress; 2D/3D basemap toggle with free terrain, smooth decoupled 3D zoom, and free bearing shipped)*
 - [x] **In-app auto-updates** with SHA-256 checksum verification of downloaded packages
 - [x] **New data sources:** OPERA RTC-S1, MPC S1 RTC, GEM Active Faults, and Bhoonidhi
 - [ ] **Remaining next-generation data sources:** SWOT, ICESat-2 / GEDI, UAVSAR, and ALOS-4 / ESA Biomass
@@ -237,7 +237,7 @@ If you use EOStage in your research, please cite [CITATION.cff](CITATION.cff):
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.1-beta.1},
+  version = {0.1.1},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}

@@ -1,20 +1,32 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   CheckCircle2,
   AlertCircle,
   Loader2,
   Activity,
   ExternalLink,
+  RotateCcw,
 } from "lucide-react";
 import { t, useI18n, type MessageKey } from "@/i18n";
-import type { GlobalProxyMode } from "../../api/types.ts";
+import { SpSelect } from "@/components/ui/SpSelect";
+import type {
+  GlobalProxyMode,
+  SourceProxyOverride,
+  SourceChannelId,
+} from "../../api/types.ts";
 import {
   DEFAULT_GLOBAL_PROXY_MODE,
   PROXY_MODE_OPTIONS,
+  KNOWN_NETWORK_SOURCES,
+  SOURCE_OVERRIDE_OPTIONS,
+  assembleManualProxyUrl,
+  getDefaultSourceOverrides,
+  normalizeSourceOverrides,
+  parseManualProxyFields,
+  resolveEffectiveChannelMode,
   validateProxyUrl,
   TEST_ENDPOINTS,
   projectProxyMode,
-  proxyFieldsForMode,
   PROBE_ERROR_REASONS,
 } from "../../api/networkSettingsLogic.ts";
 import {
@@ -41,19 +53,20 @@ type SaveToast = {
   message: string;
 } | null;
 
-function manualFieldsFromSettings(settings: NetworkSettings | null): { host: string; port: string } {
-  if (settings?.proxy_enabled && settings.proxy_url.trim()) {
-    try {
-      const candidate = settings.proxy_url.startsWith("http://") || settings.proxy_url.startsWith("https://")
-        ? settings.proxy_url
-        : `http://${settings.proxy_url}`;
-      const url = new URL(candidate);
-      return { host: url.hostname || "127.0.0.1", port: url.port || "7890" };
-    } catch {
-      // Keep the existing local defaults when the cached value is invalid.
-    }
-  }
-  return { host: "127.0.0.1", port: "7890" };
+function manualFieldsFromSettings(settings: NetworkSettings | null) {
+  return parseManualProxyFields(settings?.proxy_url);
+}
+
+function anyRouteUsesManual(
+  mode: GlobalProxyMode,
+  overrides: Record<SourceChannelId, SourceProxyOverride>,
+): boolean {
+  if (mode === "manual") return true;
+  return Object.values(overrides).some((v) => v === "manual");
+}
+
+function serializeOverridesKey(overrides: Record<SourceChannelId, SourceProxyOverride>): string {
+  return KNOWN_NETWORK_SOURCES.map((s) => `${s.id}=${overrides[s.id]}`).join(",");
 }
 
 export function NetworkProxySettingsTab() {
@@ -63,16 +76,23 @@ export function NetworkProxySettingsTab() {
   const [globalMode, setGlobalMode] = useState<GlobalProxyMode>(
     cachedSettings ? projectProxyMode(cachedSettings) : DEFAULT_GLOBAL_PROXY_MODE,
   );
+  const [manualScheme, setManualScheme] = useState(cachedManual.scheme);
+  const manualSchemeRef = useRef(cachedManual.scheme);
   const [manualHost, setManualHost] = useState(cachedManual.host);
   const [manualPort, setManualPort] = useState(cachedManual.port);
+  const [sourceOverrides, setSourceOverrides] = useState<
+    Record<SourceChannelId, SourceProxyOverride>
+  >(() => normalizeSourceOverrides(cachedSettings?.source_overrides));
 
-  // 保存从后端实际读取到的完整网络配置对象，避免保存时冲掉其他非本页负责的持久化字段
-  const [loadedRawSettings, setLoadedRawSettings] = useState<NetworkSettings | null>(cachedSettings);
+  const [, setLoadedRawSettings] = useState<NetworkSettings | null>(cachedSettings);
   const loadedRawSettingsRef = useRef<NetworkSettings | null>(cachedSettings);
   const lastSavedSignatureRef = useRef<string>("");
   const mountedRef = useRef<boolean>(true);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const probeEpochRef = useRef<number>(0);
+  const pendingSaveRef = useRef<Promise<boolean> | null>(null);
+  const lastSaveSucceededRef = useRef<boolean>(true);
 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -83,6 +103,12 @@ export function NetworkProxySettingsTab() {
   const [probeStatus, setProbeStatus] = useState<ProbeStatus | null>(null);
   const showSavingSpinner = useDelayedFlag(isSaving);
   const showTestingSpinner = useDelayedFlag(testingConnection);
+
+  const invalidateStaleProbeState = useCallback(() => {
+    probeEpochRef.current += 1;
+    setProbeStatus(null);
+    setTestingConnection(false);
+  }, []);
 
   const showToast = useCallback((kind: "success" | "error", message: string) => {
     if (!mountedRef.current) return;
@@ -104,8 +130,8 @@ export function NetworkProxySettingsTab() {
 
   const proxyModeDirtyRef = useRef(false);
   const manualProxyDirtyRef = useRef(false);
+  const overridesDirtyRef = useRef(false);
 
-  // 初始化加载已有设置（三档投影：direct / auto / manual；串行排队在在途写入之后，避免旧挂载覆盖）
   useEffect(() => {
     let cancelled = false;
     void enqueueNetworkSettingsMutation(async () => {
@@ -120,34 +146,34 @@ export function NetworkProxySettingsTab() {
           if (!proxyModeDirtyRef.current) {
             setGlobalMode(mode);
           }
-          let resolvedHost = "127.0.0.1";
-          let resolvedPort = "7890";
-          if (mode === "manual") {
-            try {
-              const urlCandidate = net.proxy_url.startsWith("http://") || net.proxy_url.startsWith("https://")
-                ? net.proxy_url
-                : `http://${net.proxy_url}`;
-              const url = new URL(urlCandidate);
-              resolvedHost = url.hostname || "127.0.0.1";
-              resolvedPort = url.port || "7890";
-              if (!manualProxyDirtyRef.current) {
-                setManualHost(resolvedHost);
-                setManualPort(resolvedPort);
-              }
-            } catch (_e) {
-              // 保留默认
-            }
+          const loadedManual = manualFieldsFromSettings(net);
+          if (loadedManual.hasPersistedUrl && !manualProxyDirtyRef.current) {
+            manualSchemeRef.current = loadedManual.scheme;
+            setManualScheme(loadedManual.scheme);
+            setManualHost(loadedManual.host);
+            setManualPort(loadedManual.port);
           }
-          if (!proxyModeDirtyRef.current && !manualProxyDirtyRef.current) {
-            const initialFields = proxyFieldsForMode(mode, { host: resolvedHost, port: resolvedPort });
-            lastSavedSignatureRef.current = `${initialFields.proxy_enabled}|${initialFields.proxy_url}`;
+          const normalizedOverrides = normalizeSourceOverrides(net.source_overrides);
+          if (!overridesDirtyRef.current) {
+            setSourceOverrides(normalizedOverrides);
+          }
+          if (
+            !proxyModeDirtyRef.current &&
+            !overridesDirtyRef.current
+          ) {
+            const loadedProxyUrl = net.proxy_url?.trim() || "";
+            lastSavedSignatureRef.current = `${mode}|${mode !== "direct"}|${loadedProxyUrl}|${serializeOverridesKey(normalizedOverrides)}`;
           }
         } else {
           setLoadError(t("settings.network.loadFailed"));
         }
       } catch (err: any) {
         if (cancelled || !mountedRef.current) return;
-        setLoadError(t("settings.network.loadError", { error: err?.message || t("settings.channels.backendError") }));
+        setLoadError(
+          t("settings.network.loadError", {
+            error: err?.message || t("settings.channels.backendError"),
+          }),
+        );
       }
     });
     return () => {
@@ -155,28 +181,39 @@ export function NetworkProxySettingsTab() {
     };
   }, []);
 
-  const persistNetworkMode = useCallback(
-    async (targetMode: GlobalProxyMode, hostVal: string, portVal: string, options?: { reportInvalid?: boolean }) => {
-      if (targetMode === "manual") {
-        const fullUrl = `http://${hostVal.trim()}:${portVal.trim()}`;
+  const persistNetworkSettings = useCallback(
+    async (
+      targetMode: GlobalProxyMode,
+      hostVal: string,
+      portVal: string,
+      targetOverrides: Record<SourceChannelId, SourceProxyOverride>,
+      options?: { reportInvalid?: boolean; forceIncludeManualUrl?: boolean },
+    ): Promise<boolean> => {
+      const needsManualUrl = anyRouteUsesManual(targetMode, targetOverrides);
+      const hasManualInput = Boolean(hostVal.trim()) || Boolean(portVal.trim());
+      const validateManualUrl =
+        needsManualUrl ||
+        (Boolean(options?.forceIncludeManualUrl) && hasManualInput);
+      const schemeVal = manualSchemeRef.current || manualScheme || "http";
+
+      if (validateManualUrl) {
+        const fullUrl = assembleManualProxyUrl(hostVal, portVal, schemeVal);
         const check = validateProxyUrl(fullUrl);
         if (!check.ok) {
+          lastSaveSucceededRef.current = false;
           if (options?.reportInvalid) {
             const msg = check.error_zh || t("settings.network.invalidProxy");
             setValidationError(msg);
             showToast("error", msg);
           }
-          return;
+          return false;
         }
       }
 
-      const { proxy_enabled, proxy_url } = proxyFieldsForMode(targetMode, {
-        host: hostVal,
-        port: portVal,
-      });
-      const signature = `${proxy_enabled}|${proxy_url}`;
+      const nextProxyEnabled = targetMode !== "direct";
+      const cleanOverrides = { ...targetOverrides };
 
-      await enqueueNetworkSettingsMutation(async () => {
+      const saveTask = enqueueNetworkSettingsMutation(async (): Promise<boolean> => {
         if (mountedRef.current) {
           setValidationError(null);
           setIsSaving(true);
@@ -184,28 +221,57 @@ export function NetworkProxySettingsTab() {
         try {
           const fresh = await getNetworkSettings();
           if (!fresh || !fresh.ok) {
+            lastSaveSucceededRef.current = false;
             if (mountedRef.current) {
               const msg = t("settings.network.missingBaseline");
               setValidationError(msg);
               showToast("error", msg);
             }
-            return;
+            return false;
           }
 
           loadedRawSettingsRef.current = fresh;
           if (mountedRef.current) {
             setLoadedRawSettings(fresh);
           }
-          if (fresh.proxy_enabled === proxy_enabled && fresh.proxy_url === proxy_url) {
+
+          const keepManualUrl =
+            Boolean(options?.forceIncludeManualUrl) ||
+            needsManualUrl ||
+            manualProxyDirtyRef.current ||
+            Boolean(fresh.proxy_url?.trim());
+          let nextProxyUrl = "";
+          if (needsManualUrl) {
+            const candidate = assembleManualProxyUrl(hostVal, portVal, schemeVal);
+            nextProxyUrl = validateProxyUrl(candidate).normalizedUrl || candidate;
+          } else if (keepManualUrl && hostVal.trim() && portVal.trim()) {
+            const candidate = assembleManualProxyUrl(hostVal, portVal, schemeVal);
+            const checked = validateProxyUrl(candidate);
+            if (checked.ok) {
+              nextProxyUrl = checked.normalizedUrl || candidate;
+            }
+          }
+          const signature = `${targetMode}|${nextProxyEnabled}|${nextProxyUrl}|${serializeOverridesKey(cleanOverrides)}`;
+
+          const freshMode = projectProxyMode(fresh);
+          const freshOverrides = normalizeSourceOverrides(fresh.source_overrides);
+          if (
+            freshMode === targetMode &&
+            fresh.proxy_enabled === nextProxyEnabled &&
+            fresh.proxy_url === nextProxyUrl &&
+            serializeOverridesKey(freshOverrides) === serializeOverridesKey(cleanOverrides)
+          ) {
             lastSavedSignatureRef.current = signature;
+            lastSaveSucceededRef.current = true;
             if (mountedRef.current) setLoadError(null);
-            return;
+            return true;
           }
 
-          // 严格构造 7 字段载荷，绝不混入 ok 等额外字段（修复 Rust deny_unknown_fields 保存报错）
           const payload: NetworkSettingsInput = {
-            proxy_enabled,
-            proxy_url,
+            proxy_enabled: nextProxyEnabled,
+            proxy_url: nextProxyUrl,
+            global_mode: targetMode,
+            source_overrides: cleanOverrides,
             cache_enabled: fresh.cache_enabled,
             cache_dir: fresh.cache_dir,
             cache_limit_mb: fresh.cache_limit_mb,
@@ -215,12 +281,13 @@ export function NetworkProxySettingsTab() {
 
           const saved = await saveNetworkSettings(payload);
           if (!saved.ok) {
+            lastSaveSucceededRef.current = false;
             if (mountedRef.current) {
               const errMsg = t("settings.network.saveFailed", { error: saved.error });
               setValidationError(errMsg);
               showToast("error", errMsg);
             }
-            return;
+            return false;
           }
 
           const mergedSaved: NetworkSettings = {
@@ -229,22 +296,35 @@ export function NetworkProxySettingsTab() {
           };
           loadedRawSettingsRef.current = mergedSaved;
           lastSavedSignatureRef.current = signature;
+          lastSaveSucceededRef.current = true;
           if (mountedRef.current) {
             setLoadedRawSettings(mergedSaved);
             setLoadError(null);
-            const okMsg = t("settings.network.autoSaved");
-            showToast("success", okMsg);
+            showToast("success", t("settings.network.autoSaved"));
           }
+          return true;
         } catch (err: any) {
+          lastSaveSucceededRef.current = false;
           if (mountedRef.current) {
-            const errMsg = t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") });
+            const errMsg = t("settings.network.saveFailed", {
+              error: err?.message || t("settings.channels.backendError"),
+            });
             setValidationError(errMsg);
             showToast("error", errMsg);
           }
+          return false;
         } finally {
           if (mountedRef.current) setIsSaving(false);
         }
       });
+      pendingSaveRef.current = saveTask;
+      try {
+        return await saveTask;
+      } finally {
+        if (pendingSaveRef.current === saveTask) {
+          pendingSaveRef.current = null;
+        }
+      }
     },
     [showToast],
   );
@@ -254,18 +334,70 @@ export function NetworkProxySettingsTab() {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    invalidateStaleProbeState();
     proxyModeDirtyRef.current = true;
     setGlobalMode(nextMode);
     setValidationError(null);
-    void persistNetworkMode(nextMode, manualHost, manualPort, { reportInvalid: nextMode === "manual" });
+    void persistNetworkSettings(nextMode, manualHost, manualPort, sourceOverrides, {
+      reportInvalid: anyRouteUsesManual(nextMode, sourceOverrides),
+    });
   };
 
-  const scheduleManualAutoSave = (nextHost: string, nextPort: string) => {
+  const handleChannelOverrideChange = (
+    channelId: SourceChannelId,
+    nextOverride: SourceProxyOverride,
+  ) => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    invalidateStaleProbeState();
+    overridesDirtyRef.current = true;
+    const nextOverrides: Record<SourceChannelId, SourceProxyOverride> = {
+      ...sourceOverrides,
+      [channelId]: nextOverride,
+    };
+    setSourceOverrides(nextOverrides);
+    setValidationError(null);
+    void persistNetworkSettings(globalMode, manualHost, manualPort, nextOverrides, {
+      reportInvalid: anyRouteUsesManual(globalMode, nextOverrides),
+    });
+  };
+
+  const handleResetChannelOverrides = () => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    invalidateStaleProbeState();
+    proxyModeDirtyRef.current = true;
+    overridesDirtyRef.current = true;
+    const defaults = getDefaultSourceOverrides();
+    setGlobalMode(DEFAULT_GLOBAL_PROXY_MODE);
+    setSourceOverrides(defaults);
+    setValidationError(null);
+    void persistNetworkSettings(
+      DEFAULT_GLOBAL_PROXY_MODE,
+      manualHost,
+      manualPort,
+      defaults,
+      { reportInvalid: true },
+    );
+  };
+
+  const scheduleManualAutoSave = (nextHost: string, nextPort: string, schemeOverride?: string) => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    const fullUrl = `http://${nextHost.trim()}:${nextPort.trim()}`;
+    const fullUrl = assembleManualProxyUrl(
+      nextHost,
+      nextPort,
+      schemeOverride ?? manualSchemeRef.current,
+    );
     if (!validateProxyUrl(fullUrl).ok) return;
     debounceTimerRef.current = setTimeout(() => {
-      void persistNetworkMode("manual", nextHost, nextPort, { reportInvalid: false });
+      void persistNetworkSettings(globalMode, nextHost, nextPort, sourceOverrides, {
+        reportInvalid: false,
+        forceIncludeManualUrl: true,
+      });
     }, 550);
   };
 
@@ -274,16 +406,87 @@ export function NetworkProxySettingsTab() {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    if (globalMode === "manual") {
-      void persistNetworkMode("manual", manualHost, manualPort, { reportInvalid: true });
+    if (manualProxyDirtyRef.current || anyRouteUsesManual(globalMode, sourceOverrides)) {
+      void persistNetworkSettings(globalMode, manualHost, manualPort, sourceOverrides, {
+        reportInvalid: true,
+        forceIncludeManualUrl: true,
+      });
     }
   };
 
   const handleRunConnectionTest = async () => {
+    const hadPendingDebounce = debounceTimerRef.current !== null;
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
+    const needsManualUrl = anyRouteUsesManual(globalMode, sourceOverrides);
+    const hasManualInput = Boolean(manualHost.trim()) || Boolean(manualPort.trim());
+    const validateManual =
+      needsManualUrl || (manualProxyDirtyRef.current && hasManualInput);
+    const schemeVal = manualSchemeRef.current || manualScheme || "http";
+    const candidateUrl = assembleManualProxyUrl(manualHost, manualPort, schemeVal);
+    if (validateManual) {
+      const check = validateProxyUrl(candidateUrl);
+      if (!check.ok) {
+        const msg = check.error_zh || t("settings.network.invalidProxy");
+        setValidationError(msg);
+        showToast("error", msg);
+        return;
+      }
+    }
+
+    probeEpochRef.current += 1;
+    const epoch = probeEpochRef.current;
     setTestingConnection(true);
     setProbeStatus(null);
     try {
+      while (pendingSaveRef.current && epoch === probeEpochRef.current) {
+        const ok = await pendingSaveRef.current;
+        if (!ok) {
+          return;
+        }
+      }
+      if (!mountedRef.current || epoch !== probeEpochRef.current) {
+        return;
+      }
+
+      const expectedUrl = validateManual
+        ? (validateProxyUrl(candidateUrl).normalizedUrl || candidateUrl)
+        : (loadedRawSettingsRef.current?.proxy_url ?? "");
+      const persisted = loadedRawSettingsRef.current;
+      const isPersistedInSync =
+        !hadPendingDebounce &&
+        persisted !== null &&
+        lastSaveSucceededRef.current &&
+        projectProxyMode(persisted) === globalMode &&
+        persisted.proxy_enabled === (globalMode !== "direct") &&
+        serializeOverridesKey(normalizeSourceOverrides(persisted.source_overrides)) ===
+          serializeOverridesKey(sourceOverrides) &&
+        (!validateManual || (persisted.proxy_url ?? "") === expectedUrl);
+
+      if (!isPersistedInSync) {
+        const savedOk = await persistNetworkSettings(
+          globalMode,
+          manualHost,
+          manualPort,
+          sourceOverrides,
+          {
+            reportInvalid: true,
+            forceIncludeManualUrl: manualProxyDirtyRef.current || needsManualUrl,
+          },
+        );
+        if (!savedOk || !mountedRef.current || epoch !== probeEpochRef.current) {
+          return;
+        }
+      }
+
+      setValidationError(null);
       const outcome = await probeProviderConnectivity();
+      if (!mountedRef.current || epoch !== probeEpochRef.current) {
+        return;
+      }
       if (outcome.ok) {
         setProbeStatus({
           results: outcome.results,
@@ -293,9 +496,18 @@ export function NetworkProxySettingsTab() {
         setValidationError(t("settings.network.probeFailed", { error: outcome.error }));
       }
     } catch (err: any) {
-      setValidationError(t("settings.network.probeFailed", { error: err?.message || t("settings.network.probeServiceError") }));
+      if (!mountedRef.current || epoch !== probeEpochRef.current) {
+        return;
+      }
+      setValidationError(
+        t("settings.network.probeFailed", {
+          error: err?.message || t("settings.network.probeServiceError"),
+        }),
+      );
     } finally {
-      setTestingConnection(false);
+      if (mountedRef.current && epoch === probeEpochRef.current) {
+        setTestingConnection(false);
+      }
     }
   };
 
@@ -303,6 +515,16 @@ export function NetworkProxySettingsTab() {
     const result = await openExternalUrl(site);
     if (!result.ok) setValidationError(t("settings.network.providerSiteFailed"));
   };
+
+  const overrideOptions = useMemo(
+    () =>
+      SOURCE_OVERRIDE_OPTIONS.map((opt) => ({
+        value: opt.value,
+        label: t(`shared.networkSettings.sourceOverrides.${opt.value}` as MessageKey),
+      })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [locale],
+  );
 
   return (
     <div className="eo-settings-layout">
@@ -315,11 +537,14 @@ export function NetworkProxySettingsTab() {
             </h2>
             {Boolean(import.meta.env?.DEV && isFixtureBackend()) && (
               <span className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-canvas px-3 py-1 text-xs text-sp-text-muted">
-                <span className="h-1.5 w-1.5 rounded-full bg-sp-status-warning" />
+                <span className="h-2 w-2 rounded-full bg-sp-status-warning" />
                 <span>{t("settings.accounts.developmentFixture")}</span>
               </span>
             )}
           </div>
+          <p className="text-[13px] leading-relaxed text-sp-text-secondary">
+            {t("settings.network.description")}
+          </p>
         </div>
       </div>
 
@@ -330,15 +555,19 @@ export function NetworkProxySettingsTab() {
         </div>
       )}
 
-      {/* 1. 全局模式选择 (点击即自动保存生效，无需手动保存按钮) */}
+      {/* 1. 全局默认出站模式 + 可选手动 HTTP 代理地址 */}
       <div className="eo-settings-section">
-        <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("settings.network.modeTitle")}</h3>
+        <h3 className="text-[13px] font-semibold text-sp-text-secondary">
+          {t("settings.network.modeTitle")}
+        </h3>
 
         <div className="eo-settings-card">
           <div className="eo-settings-card-content">
             <div className="eo-settings-card-row eo-settings-card-row-static">
               <div className="flex items-center justify-between gap-4">
-                <h4 className="min-w-0 flex-1 text-[14px] font-normal text-sp-text">{t("settings.network.outboundModeTitle")}</h4>
+                <h4 className="min-w-0 flex-1 text-[14px] font-normal text-sp-text">
+                  {t("settings.network.outboundModeTitle")}
+                </h4>
 
                 <div className="eo-segmented-track shrink-0">
                   {PROXY_MODE_OPTIONS.map((opt) => (
@@ -371,64 +600,87 @@ export function NetworkProxySettingsTab() {
               {t("settings.network.autoSaveHint")}
             </p>
 
-            {/* 手动 HTTP 代理配置区 */}
-            {globalMode === "manual" && (
-              <div className="eo-settings-card-row eo-settings-card-row-static border-t border-sp-divider">
-                <div className="text-[12.5px] font-semibold text-sp-text">
+            {/* 手动 HTTP 代理地址（始终保留可编辑，以便全球直连时为 GEE / Bhoonidhi 单独指定手动代理） */}
+            <div className="eo-settings-card-row eo-settings-card-row-static border-t border-sp-divider">
+              <div className="flex flex-col gap-1">
+                <div className="text-[13px] font-semibold text-sp-text">
                   {t("settings.network.manualTitle")}
                 </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div className="sm:col-span-2 space-y-1">
-                    <label htmlFor="network-proxy-host" className="block text-[13px] text-sp-text-secondary">
-                      {t("settings.network.host")}
-                    </label>
-                    <input
-                      id="network-proxy-host"
-                      type="text"
-                      placeholder={t("settings.network.hostPlaceholder")}
-                      value={manualHost}
-                      onChange={(e) => {
-                        const next = e.target.value;
-                        manualProxyDirtyRef.current = true;
-                        setManualHost(next);
-                        setValidationError(null);
-                        scheduleManualAutoSave(next, manualPort);
-                      }}
-                      onBlur={handleManualBlur}
-                      className="eo-settings-input w-full font-mono text-[13px] placeholder:font-sans"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="network-proxy-port" className="block text-[13px] text-sp-text-secondary">
-                      {t("settings.network.port")}
-                    </label>
-                    <input
-                      id="network-proxy-port"
-                      type="text"
-                      placeholder={t("settings.network.portPlaceholder")}
-                      value={manualPort}
-                      onChange={(e) => {
-                        const next = e.target.value;
-                        manualProxyDirtyRef.current = true;
-                        setManualPort(next);
-                        setValidationError(null);
-                        scheduleManualAutoSave(manualHost, next);
-                      }}
-                      onBlur={handleManualBlur}
-                      className="eo-settings-input w-full font-mono text-[13px] placeholder:font-sans"
-                    />
-                  </div>
+                <p className="text-xs leading-relaxed text-sp-text-muted">
+                  {t("settings.network.manualHint")}
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2 space-y-1">
+                  <label
+                    htmlFor="network-proxy-host"
+                    className="block text-[13px] text-sp-text-secondary"
+                  >
+                    {t("settings.network.host")}
+                  </label>
+                  <input
+                    id="network-proxy-host"
+                    type="text"
+                    placeholder={t("settings.network.hostPlaceholder")}
+                    value={manualHost}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      const explicitScheme = next.trim().match(/^([a-z][a-z0-9+.-]*):\/\//i);
+                      if (explicitScheme) {
+                        const normalizedScheme = explicitScheme[1].toLowerCase();
+                        manualSchemeRef.current = normalizedScheme;
+                        setManualScheme(normalizedScheme);
+                      }
+                      invalidateStaleProbeState();
+                      manualProxyDirtyRef.current = true;
+                      setManualHost(next);
+                      setValidationError(null);
+                      scheduleManualAutoSave(
+                        next,
+                        manualPort,
+                        explicitScheme ? explicitScheme[1].toLowerCase() : undefined,
+                      );
+                    }}
+                    onBlur={handleManualBlur}
+                    className="eo-settings-input w-full font-mono text-[13px] placeholder:font-sans"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label
+                    htmlFor="network-proxy-port"
+                    className="block text-[13px] text-sp-text-secondary"
+                  >
+                    {t("settings.network.port")}
+                  </label>
+                  <input
+                    id="network-proxy-port"
+                    type="text"
+                    placeholder={t("settings.network.portPlaceholder")}
+                    value={manualPort}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      invalidateStaleProbeState();
+                      manualProxyDirtyRef.current = true;
+                      setManualPort(next);
+                      setValidationError(null);
+                      scheduleManualAutoSave(manualHost, next);
+                    }}
+                    onBlur={handleManualBlur}
+                    className="eo-settings-input w-full font-mono text-[13px] placeholder:font-sans"
+                  />
                 </div>
               </div>
-            )}
+            </div>
           </div>
 
-          {/* Concentric SettingsCardBeard: 自动保存状态提示（静默就地反馈，不使用底部浮动成功弹窗） */}
           <div className="eo-settings-card-beard">
             <div className="flex h-5 min-w-0 items-center">
               {showSavingSpinner ? (
-                <span role="status" className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-sp-text-secondary">
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                <span
+                  role="status"
+                  className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-sp-text-secondary"
+                >
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
                   <span className="min-w-0 truncate">{t("settings.network.saving")}</span>
                 </span>
               ) : toast && toast.kind !== "error" ? (
@@ -438,7 +690,7 @@ export function NetworkProxySettingsTab() {
                   title={toast.message}
                   className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-sp-success-text"
                 >
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
                   <span className="min-w-0 truncate">{toast.message}</span>
                 </span>
               ) : validationError ? (
@@ -447,7 +699,7 @@ export function NetworkProxySettingsTab() {
                   title={validationError}
                   className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-sp-danger-text"
                 >
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  <AlertCircle className="h-4 w-4 shrink-0" />
                   <span className="min-w-0 truncate">{validationError}</span>
                 </span>
               ) : null}
@@ -456,36 +708,66 @@ export function NetworkProxySettingsTab() {
         </div>
       </div>
 
-      {/* 2. 真实连通性探测区域（覆盖 9 大遥感与云端平台） */}
-      <div className="eo-settings-section">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex flex-col gap-1">
-            <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("settings.network.probeTitle")}</h3>
-            <p className="text-[13px] text-sp-text-secondary">{t("settings.network.probeDescription")}</p>
+      {/* 2. 按数据源独立分流与连通性统一卡片（9 通道 1:1 对应） */}
+      <div className="eo-settings-section" data-testid="network-channel-overrides-section">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <h3 className="text-[13px] font-semibold text-sp-text-secondary">
+              {t("settings.network.overridesTitle")}
+            </h3>
+            <p className="text-[13px] text-sp-text-secondary">
+              {t("settings.network.overridesDescription")}
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={handleRunConnectionTest}
-            disabled={testingConnection}
-            aria-busy={testingConnection}
-            className="eo-settings-btn-secondary min-w-[116px] justify-center shrink-0 disabled:opacity-50"
-          >
-            {showTestingSpinner ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            ) : (
-              <Activity className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span>{t("settings.network.testConnection")}</span>
-          </button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="network-test-connection"
+              onClick={handleRunConnectionTest}
+              disabled={testingConnection}
+              aria-busy={testingConnection}
+              className="eo-settings-btn-secondary min-w-[116px] justify-center shrink-0 disabled:opacity-50"
+            >
+              {showTestingSpinner ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+              ) : (
+                <Activity className="h-4 w-4 shrink-0" />
+              )}
+              <span>{t("settings.network.testConnection")}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="network-reset-channel-defaults"
+              onClick={handleResetChannelOverrides}
+              className="eo-settings-btn-secondary shrink-0"
+            >
+              <RotateCcw className="h-4 w-4 shrink-0" />
+              <span>{t("settings.network.overridesReset")}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="eo-settings-card">
+        <div className="eo-settings-card" data-testid="network-channel-overrides-card">
           <div
             className={`eo-settings-card-content divide-y divide-sp-divider transition-opacity duration-200 ${
               testingConnection && probeStatus ? "opacity-60" : ""
             }`}
           >
-            {TEST_ENDPOINTS.map((ep) => {
+            {KNOWN_NETWORK_SOURCES.map((src) => {
+              const currentOverride = sourceOverrides[src.id] ?? src.default_override;
+              const effectiveMode = resolveEffectiveChannelMode(globalMode, currentOverride);
+              const effectiveBadgeClass =
+                effectiveMode === "direct"
+                  ? "border-sp-line bg-sp-canvas text-sp-text-secondary"
+                  : effectiveMode === "system"
+                    ? "border-sp-line bg-sp-surface-muted text-sp-accent-fill"
+                    : "border-sp-line bg-sp-warning-bg text-sp-warning-text";
+              const ep =
+                TEST_ENDPOINTS.find((item) => item.id === src.probeId) ?? {
+                  id: src.probeId,
+                  name: t(`settings.network.channels.${src.id}` as MessageKey),
+                  site: src.site,
+                };
               const result = probeStatus?.results.find((r) => r.id === ep.id);
               const reason =
                 result && !result.ok
@@ -495,36 +777,45 @@ export function NetworkProxySettingsTab() {
                   : undefined;
               return (
                 <div
-                  key={ep.id}
-                  data-testid={`network-probe-row-${ep.id}`}
-                  className="flex items-center justify-between gap-3 px-3 py-2 text-[12.5px]"
+                  key={src.id}
+                  data-testid={`network-channel-row-${src.id}`}
+                  className="grid grid-cols-1 gap-2 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_104px_auto_132px] sm:items-center sm:gap-3"
                 >
-                  <a
-                    href={ep.site}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      void handleOpenProviderSite(ep.site);
-                    }}
-                    className="flex min-w-0 items-center gap-1 text-sp-text hover:text-sp-accent-strong cursor-pointer"
-                    title={ep.site}
+                  <div className="flex min-w-0 items-center">
+                    <a
+                      href={ep.site}
+                      data-testid={`network-channel-link-${src.id}`}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        void handleOpenProviderSite(ep.site);
+                      }}
+                      className="inline-flex min-w-0 max-w-full items-center gap-1 text-[13px] text-sp-text hover:text-sp-accent-strong cursor-pointer"
+                      title={ep.site}
+                    >
+                      <h4 className="min-w-0 truncate text-[13px] font-normal text-current">
+                        {t(`settings.network.channels.${src.id}` as MessageKey)}
+                      </h4>
+                      <ExternalLink className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                    </a>
+                  </div>
+                  <div
+                    data-testid={`network-probe-status-${src.id}`}
+                    className="flex min-w-[104px] items-center justify-start sm:justify-end gap-2 font-mono text-xs whitespace-nowrap"
                   >
-                    <span className="truncate">{ep.name}</span>
-                    <ExternalLink className="h-3 w-3 shrink-0 opacity-60" />
-                  </a>
-                  <div className="flex shrink-0 items-center gap-2 font-mono text-xs">
-                    {!probeStatus && (
+                    {testingConnection && !probeStatus ? (
+                      <span className="inline-flex items-center gap-1 text-sp-text-muted">
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                        <span>{t("settings.network.probing")}</span>
+                      </span>
+                    ) : !probeStatus ? (
                       <span className="text-sp-text-muted">{t("settings.network.notProbed")}</span>
-                    )}
-                    {probeStatus && !result && (
+                    ) : !result ? (
                       <span className="text-sp-text-muted">—</span>
-                    )}
-                    {probeStatus && result && (result.ok ? (
+                    ) : result.ok ? (
                       <>
-                        <span className="text-sp-success-text">
-                          {result.latency_ms} ms
-                        </span>
+                        <span className="text-sp-success-text tabular-nums">{result.latency_ms} ms</span>
                         <CheckCircle2
-                          className="h-3.5 w-3.5 text-sp-success-text"
+                          className="h-4 w-4 shrink-0 text-sp-success-text"
                           aria-label={t("settings.network.reachable")}
                         />
                       </>
@@ -533,23 +824,50 @@ export function NetworkProxySettingsTab() {
                         className="inline-flex items-center gap-1 text-sp-danger-text"
                         title={reason}
                       >
-                        <AlertCircle className="h-3.5 w-3.5" aria-label={t("settings.network.unreachable")} />
-                        {result.error_code === "timeout" || result.error_code === "probe_deadline_exceeded"
-                          ? t("settings.network.statusTimeout")
-                          : result.error_code === "tls_error"
-                            ? t("settings.network.statusTlsError")
-                            : result.error_code === "proxy_configuration_rejected"
-                              ? t("settings.network.statusProxyRejected")
-                              : t("settings.network.unreachable")}
+                        <AlertCircle
+                          className="h-4 w-4 shrink-0"
+                          aria-label={t("settings.network.unreachable")}
+                        />
+                        <span>
+                          {result.error_code === "timeout" ||
+                          result.error_code === "probe_deadline_exceeded"
+                            ? t("settings.network.statusTimeout")
+                            : result.error_code === "tls_error"
+                              ? t("settings.network.statusTlsError")
+                              : result.error_code === "proxy_configuration_rejected"
+                                ? t("settings.network.statusProxyRejected")
+                                : t("settings.network.unreachable")}
+                        </span>
                       </span>
-                    ))}
+                    )}
+                  </div>
+                  <div className="flex items-center justify-start sm:justify-end gap-2 sm:contents">
+                    <span
+                      data-testid={`network-channel-effective-${src.id}`}
+                      className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0 text-xs whitespace-nowrap ${effectiveBadgeClass}`}
+                    >
+                      {t(`settings.network.effectiveRoutes.${effectiveMode}` as MessageKey)}
+                    </span>
+                    <SpSelect
+                      data-testid={`network-channel-select-${src.id}`}
+                      aria-label={t(`settings.network.channels.${src.id}` as MessageKey)}
+                      value={currentOverride}
+                      onChange={(nextVal) =>
+                        handleChannelOverrideChange(
+                          src.id,
+                          nextVal as SourceProxyOverride,
+                        )
+                      }
+                      options={overrideOptions}
+                      className="w-[132px] shrink-0"
+                    />
                   </div>
                 </div>
               );
             })}
           </div>
           {probeStatus && (
-            <div className="eo-settings-card-beard">
+            <div className="eo-settings-card-beard" data-testid="network-probe-timestamp">
               <span className="font-mono text-xs">
                 {t("settings.network.probeTime", { time: probeStatus.tested_at })}
               </span>

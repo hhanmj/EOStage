@@ -30,6 +30,8 @@ export type TaskPagePresentationItem = {
   attempt: number;
   retryable: boolean;
   terminal: boolean;
+  startedAt?: string | null;
+  finishedAt?: string | null;
   metadata: DesktopJsonObject;
   /** Downloader D3: the item's local reuse decision; absent for none. */
   localReuse?: TaskItemLocalReuseProjection | null;
@@ -143,6 +145,8 @@ export function projectTaskPagePresentation(page: TaskPageProjection): TaskPageP
         attempt: entry.attempt,
         retryable: entry.retryable,
         terminal,
+        startedAt: entry.started_at ?? null,
+        finishedAt: entry.finished_at ?? null,
         metadata: structuredClone(entry.item.metadata),
         localReuse: entry.local_reuse,
       };

@@ -38,6 +38,14 @@ impl AssetResolverRegistry {
     pub fn with_standard_resolvers_for_network(
         network_policy: ProviderNetworkPolicy,
     ) -> Result<Self, ResolveError> {
+        Self::with_standard_resolvers_for_channels(insar_core::ChannelProxyPolicies::uniform(
+            network_policy,
+        ))
+    }
+
+    pub fn with_standard_resolvers_for_channels(
+        policies: insar_core::ChannelProxyPolicies,
+    ) -> Result<Self, ResolveError> {
         let mut registry = Self::new();
         registry.register(Arc::new(PublicHttpsAssetResolver::new()))?;
         registry.register(Arc::new(LocalFileAssetResolver::new()))?;
@@ -49,19 +57,19 @@ impl AssetResolverRegistry {
         // The generic public-HTTPS fallback must never receive their SAS refresh
         // authority.
         registry.register(Arc::new(PlanetaryComputerLandsatAssetResolver::new(
-            network_policy,
+            policies.mpc,
         )?))?;
         registry.register(Arc::new(PlanetaryComputerLandsatAssetResolver::hls(
-            network_policy,
+            policies.mpc,
         )?))?;
         registry.register(Arc::new(
-            PlanetaryComputerReviewedAssetResolver::sentinel1_grd(network_policy)?,
+            PlanetaryComputerReviewedAssetResolver::sentinel1_grd(policies.mpc)?,
         ))?;
         registry.register(Arc::new(
-            PlanetaryComputerReviewedAssetResolver::cop_dem_glo30(network_policy)?,
+            PlanetaryComputerReviewedAssetResolver::cop_dem_glo30(policies.mpc)?,
         ))?;
         registry.register(Arc::new(
-            PlanetaryComputerReviewedAssetResolver::sentinel2_l2a_band(network_policy)?,
+            PlanetaryComputerReviewedAssetResolver::sentinel2_l2a_band(policies.mpc)?,
         ))?;
         registry.register(Arc::new(EarthSearchSentinel2BandAssetResolver::new()))?;
         registry.register_scheme_fallback(AssetAccessScheme::PublicHttps, "public_https")?;
