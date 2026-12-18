@@ -4777,6 +4777,9 @@ pub struct AgentHostState {
     guest_free_models: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
     guest_cache_callbacks: std::sync::Arc<std::sync::Mutex<Vec<GuestCacheCallback>>>,
     search_sync_registered: std::sync::atomic::AtomicBool,
+    /// Canonical paths the user explicitly picked in a file dialog; previews
+    /// and external opens may read them even outside the default roots.
+    user_picked_files: Mutex<Vec<PathBuf>>,
 }
 
 impl AgentHostState {
@@ -4791,6 +4794,7 @@ impl AgentHostState {
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
+            user_picked_files: Mutex::new(Vec::new()),
         }
     }
 
@@ -4835,6 +4839,28 @@ impl AgentHostState {
             .lock()
             .ok()
             .and_then(|host| host.as_ref().map(|host| host.exported_files()))
+            .unwrap_or_default()
+    }
+
+    /// Record a canonical path the user explicitly picked in a file dialog so
+    /// preview/open commands may admit it outside the default roots.
+    pub fn note_user_picked_file(&self, path: PathBuf) {
+        if let Ok(mut files) = self.user_picked_files.lock() {
+            if files.contains(&path) {
+                return;
+            }
+            files.push(path);
+            const MAX_PICKED_FILES: usize = 64;
+            if files.len() > MAX_PICKED_FILES {
+                files.remove(0);
+            }
+        }
+    }
+
+    pub fn user_picked_files(&self) -> Vec<PathBuf> {
+        self.user_picked_files
+            .lock()
+            .map(|files| files.clone())
             .unwrap_or_default()
     }
 
@@ -8074,6 +8100,7 @@ data: [DONE]
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
+            user_picked_files: Mutex::new(Vec::new()),
         };
 
         let result = state
@@ -8147,6 +8174,7 @@ data: [DONE]
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
+            user_picked_files: Mutex::new(Vec::new()),
         };
 
         let result = state
@@ -8198,6 +8226,7 @@ data: [DONE]
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
+            user_picked_files: Mutex::new(Vec::new()),
         };
 
         let result = state
