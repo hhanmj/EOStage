@@ -1041,12 +1041,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
+const CLOUD_COVER_TOKEN_RE = /(?:cloud[-_\s]?cover|cloud[-_\s]?fraction|cloudiness|total_cloud|云量|雲量)/i;
+
 function compactJoinValues(
   values: Array<string | null | undefined>,
   maxInline = 3,
   separator = "/",
 ): string | null {
-  const unique = uniqueStrings(values);
+  const unique = uniqueStrings(values).filter((val) => !CLOUD_COVER_TOKEN_RE.test(val));
   if (unique.length === 0) return null;
   if (unique.length <= maxInline) return unique.join(separator);
   return t("downloads.row.scienceParamMore", {
@@ -1700,8 +1702,32 @@ function normalizeOpticalPlatformToken(raw: string): string | null {
   return null;
 }
 
+function isSingleBandOpticalFilename(raw: string): boolean {
+  const value = raw.trim();
+  return (
+    /_(?:B(?:0?[1-9]|1[0-2]|8A)|SCL|AOT|WVP|TCI)(?:_\d+m)?\.(?:jp2|tif{1,2})$/i.test(value) ||
+    /_(?:SR_B[1-7]|ST_B10|QA_PIXEL|QA_RADSAT|SR_QA_AEROSOL)\.(?:tif{1,2})$/i.test(value) ||
+    /\.(?:B(?:0?[1-9]|1[0-2]|8A)|SR_B[1-7]|ST_B10)\.(?:jp2|tif{1,2})$/i.test(value)
+  );
+}
+
+function extractOpticalBandFromFilename(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const lsBand = /(?:^|[_./])(SR_B[1-7]|ST_B10|QA_PIXEL|QA_RADSAT|SR_QA_AEROSOL)\.(?:tif{1,2})$/i.exec(text);
+  if (lsBand) return lsBand[1]!.toUpperCase();
+  const s2Band = /(?:^|[_./])(B(?:0?[1-9]|1[0-2]|8A)|SCL|AOT|WVP|TCI)(?:_\d+m)?\.(?:jp2|tif{1,2})$/i.exec(text);
+  if (s2Band) return s2Band[1]!.toUpperCase();
+  return null;
+}
+
 function hasFullOpticalProductFilename(raw: string): boolean {
   const value = raw.trim();
+  if (!value || isSingleBandOpticalFilename(value)) return false;
+  const isArchiveOrBareGranule =
+    /\.(?:SAFE(?:\.zip)?|zip|tar(?:\.gz)?|tgz)$/i.test(value) ||
+    !/\.[a-z0-9]{2,5}$/i.test(value);
+  if (!isArchiveOrBareGranule) return false;
   return (
     /^S2[ABC]_MSI(L1C|L2A)_/i.test(value) ||
     /^L[CETM]0?[45789]_L[12][A-Z]{2}_/i.test(value) ||
@@ -1716,13 +1742,13 @@ function extractBandKeys(raw: unknown): string[] {
   if (Array.isArray(raw)) {
     return raw
       .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
-      .filter(Boolean);
+      .filter((entry) => Boolean(entry) && !CLOUD_COVER_TOKEN_RE.test(entry));
   }
   if (typeof raw === "string" && raw.trim()) {
     return raw
       .split(/[\s,/]+/)
       .map((entry) => entry.trim())
-      .filter(Boolean);
+      .filter((entry) => Boolean(entry) && !CLOUD_COVER_TOKEN_RE.test(entry));
   }
   return [];
 }
@@ -1791,11 +1817,9 @@ function summarizeOptical(
       if (hasFullOpticalProductFilename(text)) {
         hasFullProductEvidence = true;
       }
-      if (isBandDeliveryTask && itemBands.length === 0) {
-        const s2Band = /_(B(?:0?[1-9]|1[0-2]|8A))(?:_\d+m)?\.(?:jp2|tif{1,2})/i.exec(text);
-        if (s2Band) bands.push(s2Band[1]!.toUpperCase());
-        const lsBand = /_(SR_B[1-7]|ST_B10|QA_PIXEL)\.(?:tif{1,2})/i.exec(text);
-        if (lsBand) bands.push(lsBand[1]!.toUpperCase());
+      if (itemBands.length === 0) {
+        const filenameBand = extractOpticalBandFromFilename(text);
+        if (filenameBand) bands.push(filenameBand);
       }
     }
   }
@@ -1808,6 +1832,8 @@ function summarizeOptical(
     if (hasFullOpticalProductFilename(trimmed)) {
       hasFullProductEvidence = true;
     }
+    const filenameBand = extractOpticalBandFromFilename(trimmed);
+    if (filenameBand) bands.push(filenameBand);
   }
 
   const parts: string[] = [];
@@ -1890,8 +1916,9 @@ function summarizeDem(
   const frozen = isRecord(task.frozen_search_params) ? task.frozen_search_params : null;
   const frozenSnap = isRecord(frozen?.frozen_dem_snapshot) ? frozen.frozen_dem_snapshot : null;
 
-  let resolution: string | null =
+  const taskResolution: string | null =
     DEM_RESOLUTION_MAP[datasetUpper] ?? DEM_RESOLUTION_MAP[sourceProvUpper] ?? null;
+  const itemResolutions: string[] = [];
   let datumLabel: string | null = null;
   const formats: string[] = [];
 
@@ -1910,11 +1937,11 @@ function summarizeDem(
 
   const inspectRecord = (rec: Record<string, unknown> | null) => {
     if (!rec) return;
-    if (!resolution && typeof rec.resolution_m === "number" && Number.isFinite(rec.resolution_m) && rec.resolution_m > 0) {
-      resolution = `${rec.resolution_m}m`;
-    }
-    if (!resolution && typeof rec.dataset === "string") {
-      resolution = DEM_RESOLUTION_MAP[rec.dataset.trim().toUpperCase()] ?? null;
+    if (typeof rec.resolution_m === "number" && Number.isFinite(rec.resolution_m) && rec.resolution_m > 0) {
+      itemResolutions.push(`${rec.resolution_m}m`);
+    } else if (typeof rec.dataset === "string") {
+      const mappedRes = DEM_RESOLUTION_MAP[rec.dataset.trim().toUpperCase()];
+      if (mappedRes) itemResolutions.push(mappedRes);
     }
 
     const targetDatum = stringValue(rec.target_vertical_datum)?.toUpperCase() ?? null;
@@ -2025,8 +2052,13 @@ function summarizeDem(
   if (hasGeoTiffDeliverable) formats.push("GeoTIFF");
   if (hasSarscapeDeliverable) formats.push("SARscape");
 
+  const resolutionSummary = compactJoinValues(
+    itemResolutions.length > 0 ? itemResolutions : taskResolution ? [taskResolution] : [],
+    3,
+    "/",
+  );
   const parts: string[] = [];
-  if (resolution) parts.push(resolution);
+  if (resolutionSummary) parts.push(resolutionSummary);
   if (datumLabel) parts.push(datumLabel);
   const formatSummary = compactJoinValues(formats, 3, "/");
   if (formatSummary) parts.push(formatSummary);
@@ -2082,7 +2114,9 @@ function summarizeAtmosphere(
     if (Array.isArray(frozen.variables) || Array.isArray(frozen.selected_variables)) {
       const rawVars = (frozen.variables ?? frozen.selected_variables) as unknown[];
       for (const v of rawVars) {
-        if (typeof v === "string" && v.trim()) variables.push(v.trim());
+        if (typeof v === "string" && v.trim() && !CLOUD_COVER_TOKEN_RE.test(v)) {
+          variables.push(v.trim());
+        }
       }
     }
   }
@@ -2112,9 +2146,15 @@ function summarizeAtmosphere(
       const varList = rec.variables ?? rec.selected_variables;
       if (Array.isArray(varList)) {
         for (const v of varList) {
-          if (typeof v === "string" && v.trim()) variables.push(v.trim());
+          if (typeof v === "string" && v.trim() && !CLOUD_COVER_TOKEN_RE.test(v)) {
+            variables.push(v.trim());
+          }
         }
-      } else if (typeof rec.era5_preset === "string" && rec.era5_preset.trim()) {
+      } else if (
+        typeof rec.era5_preset === "string" &&
+        rec.era5_preset.trim() &&
+        !CLOUD_COVER_TOKEN_RE.test(rec.era5_preset)
+      ) {
         variables.push(rec.era5_preset.trim());
       }
     }

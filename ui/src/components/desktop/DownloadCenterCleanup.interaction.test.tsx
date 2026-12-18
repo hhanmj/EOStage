@@ -901,7 +901,7 @@ test("Bug 3 regression: active/running NISAR subset task exposes clickable i det
         ok: true,
         page: {
           task_id: request.task_id,
-          revision: 1,
+          revision: request.expected_revision,
           page_index: 0,
           page_size: request.page_size,
           total_count: 2,
@@ -1091,7 +1091,7 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
             ok: true,
             page: {
               task_id: request.task_id,
-              revision: 1,
+              revision: request.expected_revision,
               page_index: 0,
               page_size: request.page_size,
               total_count: 1,
@@ -1139,7 +1139,7 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
             ok: true,
             page: {
               task_id: request.task_id,
-              revision: 1,
+              revision: request.expected_revision,
               page_index: 0,
               page_size: request.page_size,
               total_count: 1,
@@ -1185,7 +1185,7 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
           ok: true,
           page: {
             task_id: request.task_id,
-            revision: 1,
+            revision: request.expected_revision,
             page_index: 0,
             page_size: request.page_size,
             total_count: 1,
@@ -1405,7 +1405,7 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
         ok: true,
         page: {
           task_id: request.task_id,
-          revision: 1,
+          revision: request.expected_revision,
           page_index: 0,
           page_size: request.page_size,
           total_count: 2,
@@ -1651,7 +1651,7 @@ test("Single-scene SQLite-hydrated NISAR task preserves item.metadata (scissor b
         ok: true,
         page: {
           task_id: request.task_id,
-          revision: 1,
+          revision: request.expected_revision,
           page_index: 0,
           page_size: request.page_size,
           total_count: 1,
@@ -2086,6 +2086,190 @@ test("Multi-scene & single-scene tasks across NISAR full-scene, Sentinel-1, Opti
     );
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(taskPageCalls["auto-nisar-full-2"], 1);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Complete scene_ids without inline metadata still trigger page-0 auto-load, and collapsed revision mismatches are discarded", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  let resolveRev1: ((value: unknown) => void) | null = null;
+  let calls = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        calls += 1;
+        if (request.task_id === "s1-complete-sceneids" && request.expected_revision === 1) {
+          return new Promise((resolve) => {
+            resolveRev1 = resolve;
+          }) as ReturnType<typeof base.application.taskPage>;
+        }
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: 2,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 2,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "completed",
+                bytes_completed: 1024,
+                total_bytes: 1024,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "s1-item-1",
+                  provider_id: "asf.catalog",
+                  display_name: "S1A_IW_SLC__1SDV_20261201",
+                  acquisition_datetime: "2026-12-01T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: { flight_direction: "ASCENDING", relative_orbit: 128 },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+              {
+                ordinal: 1,
+                checked: true,
+                status: "completed",
+                bytes_completed: 1024,
+                total_bytes: 1024,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "s1-item-2",
+                  provider_id: "asf.catalog",
+                  display_name: "S1B_IW_SLC__1SDV_20261207",
+                  acquisition_datetime: "2026-12-07T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: { flight_direction: "ASCENDING", relative_orbit: 128 },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const rev1Task = makeParentSarTask({
+      task_id: "s1-complete-sceneids",
+      revision: 1,
+      name: "Sentinel-1 SLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      // Complete scene_ids covering all 2 items, but NO inline item metadata:
+      scene_ids: ["S1A_IW_SLC__1SDV_20261201", "S1B_IW_SLC__1SDV_20261207"],
+      scene_items: undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow task={rev1Task} />
+      </I18nProvider>,
+    );
+
+    // Even with complete scene_ids, collapsed row still fires page-0 load for item metadata
+    await waitFor(() => {
+      assert.equal(calls, 1);
+    });
+    assert.equal(
+      view.getByTestId("nisar-subset-plan-summary").textContent,
+      "模式 IW · 极化 VV+VH",
+    );
+
+    // Advance task to revision 2 before rev1 settles, then resolve stale rev1 with DESCENDING/Track 99
+    view.rerender(
+      <I18nProvider>
+        <DownloadTaskRow task={{ ...rev1Task, revision: 2, status: "completed", completed_items_count: 2 }} />
+      </I18nProvider>,
+    );
+
+    if (resolveRev1) {
+      (resolveRev1 as (val: unknown) => void)({
+        ok: true,
+        page: {
+          task_id: "s1-complete-sceneids",
+          revision: 1,
+          page_index: 0,
+          page_size: 100,
+          total_count: 2,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed",
+              bytes_completed: 1024,
+              total_bytes: 1024,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: null,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "stale-item",
+                provider_id: "asf.catalog",
+                display_name: "S1A_IW_SLC__1SDV_20261201",
+                acquisition_datetime: "2026-12-01T00:00:00Z",
+                footprint_geojson: null,
+                metadata: { flight_direction: "DESCENDING", relative_orbit: 99 },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      });
+    }
+
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("nisar-subset-plan-summary").textContent,
+        "模式 IW · 极化 VV+VH · 升轨 · Track 128",
+      );
+    });
+    assert.equal(view.container.textContent?.includes("降轨"), false);
+    assert.equal(view.container.textContent?.includes("Track 99"), false);
   } finally {
     clearTestDesktopShellBridge();
   }

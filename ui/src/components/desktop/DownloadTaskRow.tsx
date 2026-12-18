@@ -328,16 +328,36 @@ export function DownloadTaskRow({
   const initialNisarMeta = isNisarTask ? nisarTaskHierarchyMeta(task, inlineItems) : null;
   const isNisarSubsetTask =
     isNisarTask && (isNisarSubsetTaskLike(task) || initialNisarMeta?.isSubset === true);
+  const initialScienceSummary = taskScienceParamSummary(task, {
+    items: inlineItems,
+    envelope: inlineSubsetEnvelope ?? null,
+    metadata: inlineFirstMetadata,
+  });
+  const hasInlineItemMetadata = inlineItems.some(
+    (item) => Boolean(item.metadata && typeof item.metadata === "object" && Object.keys(item.metadata).length > 0),
+  );
+  const hasCompleteSceneIds =
+    (task.items_count ?? 1) > 0 && (task.scene_ids?.length ?? 0) >= (task.items_count ?? 1);
+  const hasMissingStoreItems =
+    (task.items_count ?? 1) > 0 && inlineItems.length === 0 && (task.scene_ids?.length ?? 0) === 0;
   const hasScenesMissingLocalItems =
-    (task.items_count ?? 1) > 0 &&
-    inlineItems.length < (task.items_count ?? 1) &&
-    (task.scene_ids?.length ?? 0) < (task.items_count ?? 1);
+    hasMissingStoreItems ||
+    (isNisarTask &&
+      (task.items_count ?? 1) > 0 &&
+      inlineItems.length < (task.items_count ?? 1) &&
+      !hasCompleteSceneIds);
+  const needsMetadataForCompleteSceneIds =
+    hasCompleteSceneIds &&
+    !hasInlineItemMetadata &&
+    (!initialScienceSummary ||
+      (!isNisarTask && ((task.items_count ?? 1) > 1 || task.category === "dem_convert")));
   const needNisarMetaAutoLoad =
     (task.category === "scene_download" || task.category === "dem_convert") &&
     !isOrbitTask &&
     !hasCachedSingleScene &&
     !hasLoadedNisarMeta &&
     (hasScenesMissingLocalItems ||
+      needsMetadataForCompleteSceneIds ||
       (isNisarTask &&
         (!initialNisarMeta?.band ||
           (!initialNisarMeta?.productType && initialNisarMeta?.productTypes.length === 0) ||
@@ -361,9 +381,11 @@ export function DownloadTaskRow({
     !hasCachedSingleScene &&
     (!task.scene_items || task.scene_items.length === 0);
 
+  const needExpandedLoad = expanded && !hasCachedSingleScene;
+
   useEffect(() => {
     if (
-      (!expanded && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad && !needNisarMetaAutoLoad) ||
+      (!needExpandedLoad && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad && !needNisarMetaAutoLoad) ||
       (task.category !== "scene_download" && task.category !== "dem_convert")
     ) {
       return;
@@ -373,7 +395,7 @@ export function DownloadTaskRow({
     const revision = task.revision;
     const taskStatus = task.status;
     const fetchFullPage =
-      expanded ||
+      needExpandedLoad ||
       needSingleSceneAutoLoad ||
       needDemDeliverablesAutoLoad ||
       (needNisarMetaAutoLoad && (task.items_count ?? 1) > 1);
@@ -408,8 +430,11 @@ export function DownloadTaskRow({
         }
         if (
           result.page.task_id !== taskId ||
-          (expanded && (result.page.revision !== revision || current.revision !== revision))
-        ) return;
+          result.page.revision !== revision ||
+          current.revision !== revision
+        ) {
+          return;
+        }
         const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
           .map((entry) => entry.item
             ? {
@@ -458,7 +483,7 @@ export function DownloadTaskRow({
     return () => {
       cancelled = true;
     };
-  }, [expanded, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, task.task_id, task.revision, task.status, task.category]);
+  }, [needExpandedLoad, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, task.task_id, task.revision, task.status, task.category]);
 
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage

@@ -1015,6 +1015,7 @@ test("taskScienceParamSummary extracts real scientific parameters across all cat
     assert.equal(taskScienceParamSummary(manyTracksTask), "Mode IW · Pol VV+VH · Track 10/20 +2 more");
     setCurrentLocale("ja");
     assert.equal(taskScienceParamSummary(manyTracksTask), "モード IW · 偏波 VV+VH · Track 10/20 ほか 2 件");
+    setCurrentLocale("zh-CN");
 
     // 8. Companion orbit POEORB returns null
     assert.equal(
@@ -1026,6 +1027,108 @@ test("taskScienceParamSummary extracts real scientific parameters across all cat
         scene_ids: ["S1A_OPER_AUX_POEORB_OPOD_20261201T000000.EOF"],
       }),
       null,
+    );
+
+    // 9. Codex review negative/regression cases:
+    // 9a. ERA5 strips cloud-cover variables (total_cloud_cover / cloud_cover / cloud_cover_low)
+    const era5WithCloud = taskScienceParamSummary({
+      category: "scene_download",
+      dataset: "atmospheric.era5.reanalysis.v1",
+      frozen_search_params: { selected_variables: ["cloud_cover_low"] },
+      items: [
+        {
+          metadata: {
+            variables: ["2m_temperature", "total_cloud_cover", "cloud_cover", "total_precipitation"],
+            utc_hour: 12,
+            dates: ["2026-11-01"],
+          },
+        },
+      ],
+    });
+    assert.equal(era5WithCloud, "变量 2m_temperature/total_precipitation · 12:00 UTC · 1 个日期");
+    assert.ok(!era5WithCloud?.toLowerCase().includes("cloud"));
+    assert.equal(
+      taskScienceParamSummary({
+        category: "scene_download",
+        dataset: "atmospheric.era5.reanalysis.v1",
+        items: [{ metadata: { variables: ["total_cloud_cover"], utc_hour: 6 } }],
+      }),
+      "06:00 UTC",
+    );
+
+    // 9b. Single Sentinel-2 band assets (_B04_10m.jp2, _B8A_20m.jp2, _SCL_20m.jp2) must NOT be labeled 全波段
+    const s2SingleBandFile = taskScienceParamSummary({
+      category: "scene_download",
+      dataset: "optical.sentinel-2.l2a",
+      items: [
+        {
+          display_name: "S2A_MSIL2A_20261201T000000_N0511_R001_T50RKU_20261201T030000_B04_10m.jp2",
+        },
+      ],
+    });
+    assert.equal(s2SingleBandFile, "平台 S2A · 波段 B04");
+    assert.ok(!s2SingleBandFile?.includes("全波段"));
+
+    const s2MultiBandFiles = taskScienceParamSummary({
+      category: "scene_download",
+      dataset: "optical.sentinel-2.l2a",
+      scene_ids: [
+        "S2A_MSIL2A_20261201T000000_N0511_R001_T50RKU_20261201T030000_B08_10m.jp2",
+        "S2A_MSIL2A_20261201T000000_N0511_R001_T50RKU_20261201T030000_B8A_20m.jp2",
+        "S2A_MSIL2A_20261201T000000_N0511_R001_T50RKU_20261201T030000_SCL_20m.jp2",
+      ],
+    });
+    assert.equal(s2MultiBandFiles, "平台 S2A · 波段 B08/B8A/SCL");
+    assert.ok(!s2MultiBandFiles?.includes("全波段"));
+
+    // Genuine full Sentinel-2 archive (.SAFE.zip) IS labeled 全波段
+    assert.equal(
+      taskScienceParamSummary({
+        category: "scene_download",
+        dataset: "optical.sentinel-2.l2a",
+        items: [
+          {
+            display_name: "S2A_MSIL2A_20261201T000000_N0511_R001_T50RKU_20261201T030000.SAFE.zip",
+          },
+        ],
+      }),
+      "平台 S2A · 全波段",
+    );
+
+    // 9c. Landsat SR_B4.TIF / ST_B10.TIF must extract ONLY SR_B4 / ST_B10, never B4/SR_B4
+    const landsatBandFiles = taskScienceParamSummary({
+      category: "scene_download",
+      dataset: "optical.landsat.c2.l2",
+      items: [
+        { display_name: "LC08_L2SP_123039_20261101_20261108_02_T1_SR_B4.TIF" },
+        { display_name: "LC08_L2SP_123039_20261101_20261108_02_T1_ST_B10.TIF" },
+      ],
+    });
+    assert.equal(landsatBandFiles, "平台 L8 · 波段 SR_B4/ST_B10");
+    assert.ok(!landsatBandFiles?.includes("全波段"));
+
+    // 9d. Mixed-resolution DEM items (10m + 30m, COP30 + COP90) must render both resolutions
+    assert.equal(
+      taskScienceParamSummary({
+        category: "dem_convert",
+        dataset: "COP30",
+        items: [
+          { metadata: { resolution_m: 10 } },
+          { metadata: { resolution_m: 30 } },
+        ],
+      }),
+      "10m/30m",
+    );
+    assert.equal(
+      taskScienceParamSummary({
+        category: "dem_convert",
+        dataset: "COP30",
+        items: [
+          { metadata: { dataset: "COP30", convert_to_wgs84_ellipsoid: true } },
+          { metadata: { dataset: "COP90", convert_to_wgs84_ellipsoid: true } },
+        ],
+      }),
+      "30m/90m · 椭球高 (WGS84) · GeoTIFF",
     );
   } finally {
     setCurrentLocale("zh-CN");
