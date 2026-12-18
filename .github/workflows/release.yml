@@ -25,6 +25,9 @@ jobs:
 
       - name: Validate release tag inputs
         env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
           INPUT_CREATE_DRAFT_RELEASE: ${{ inputs.create_draft_release }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
@@ -34,6 +37,7 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           import sys
 
           with open("src-tauri/tauri.conf.json", encoding="utf-8") as fh:
@@ -57,6 +61,39 @@ jobs:
                   sys.exit("create_draft_release=true requires release_tag or dispatching on a v* tag ref")
               if target_tag != expected_tag:
                   sys.exit(f"Target tag {target_tag!r} does not match tauri.conf.json version {expected_tag!r}")
+              repo = os.environ["GITHUB_REPOSITORY"]
+              expected_sha = os.environ["GITHUB_SHA"]
+              ref_proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/git/ref/tags/{target_tag}"],
+                  check=False,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              if ref_proc.returncode != 0:
+                  sys.exit(
+                      f"Tag refs/tags/{target_tag} does not exist on GitHub "
+                      f"(expected commit {expected_sha}): {ref_proc.stderr.strip() or ref_proc.stdout.strip()}"
+                  )
+              obj = json.loads(ref_proc.stdout)["object"]
+              obj_type, obj_sha = obj["type"], obj["sha"]
+              for _ in range(5):
+                  if obj_type != "tag":
+                      break
+                  tag_proc = subprocess.run(
+                      ["gh", "api", f"repos/{repo}/git/tags/{obj_sha}"],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                  )
+                  obj = json.loads(tag_proc.stdout)["object"]
+                  obj_type, obj_sha = obj["type"], obj["sha"]
+              if obj_type != "commit" or obj_sha != expected_sha:
+                  sys.exit(
+                      f"Tag refs/tags/{target_tag} resolved to {obj_type}:{obj_sha}, "
+                      f"expected commit:{expected_sha}"
+                  )
           elif explicit_tag and explicit_tag != expected_tag:
               sys.exit(f"Explicit release_tag {explicit_tag!r} does not match tauri.conf.json version {expected_tag!r}")
 
@@ -179,12 +216,23 @@ jobs:
           retention-days: 7
 
   build-macos-installer:
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       CARGO_INCREMENTAL: "0"
       HDF5_PLUGIN_PRELOAD: "::"
 
     steps:
+      - name: Verify Apple Silicon runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "macOS runner architecture: $ARCH"
+          if [ "$ARCH" != "arm64" ]; then
+            echo "Expected arm64 Apple Silicon runner, got: $ARCH" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
 
       - name: Cache Rust dependencies and build artifacts
@@ -433,9 +481,13 @@ jobs:
               text=True,
               encoding="utf-8",
           )
-          lines = sorted(line for line in proc.stdout.splitlines() if line.strip())
-          if len(lines) != 2:
-              sys.exit(f"Expected 2 combined checksum lines, got {len(lines)}")
+          raw_lines = [line for line in proc.stdout.splitlines() if line.strip()]
+          if len(raw_lines) != 2:
+              sys.exit(f"Expected 2 combined checksum lines, got {len(raw_lines)}")
+          for line in raw_lines:
+              if not re.fullmatch(r"[0-9a-f]{64}  [^\r\n]+", line):
+                  sys.exit(f"Unexpected sha256sum output line: {line!r}")
+          lines = sorted(raw_lines, key=lambda line: line.split("  ", 1)[1])
           expected_names = sorted([mac_name, win_name])
           for line, expected_name in zip(lines, expected_names):
               if not re.fullmatch(rf"[0-9a-f]{{64}}  {re.escape(expected_name)}", line):
@@ -536,6 +588,69 @@ jobs:
           )
           PY
 
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TARGET_TAG"]
+          expected_sha = os.environ["GITHUB_SHA"]
+
+          # Verify refs/tags/<tag> already exists on GitHub and its peeled
+          # commit SHA (handling both lightweight and annotated tags) strictly
+          # matches GITHUB_SHA before creating or updating any draft release.
+          ref_proc = subprocess.run(
+              ["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"],
+              check=False,
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+          )
+          if ref_proc.returncode != 0:
+              sys.exit(
+                  f"Refusing draft release: tag refs/tags/{tag} does not exist on GitHub "
+                  f"(expected commit {expected_sha}): {ref_proc.stderr.strip() or ref_proc.stdout.strip()}"
+              )
+          obj = json.loads(ref_proc.stdout)["object"]
+          obj_type, obj_sha = obj["type"], obj["sha"]
+          for _ in range(5):
+              if obj_type != "tag":
+                  break
+              tag_proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/git/tags/{obj_sha}"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              obj = json.loads(tag_proc.stdout)["object"]
+              obj_type, obj_sha = obj["type"], obj["sha"]
+          if obj_type != "commit":
+              sys.exit(f"Tag refs/tags/{tag} resolved to unexpected object type {obj_type!r} ({obj_sha})")
+          if obj_sha != expected_sha:
+              sys.exit(
+                  f"Refusing draft release: tag refs/tags/{tag} peels to commit {obj_sha}, "
+                  f"which does not match GITHUB_SHA {expected_sha}"
+              )
+          print(f"Verified refs/tags/{tag} peels to commit {obj_sha}")
+
+          # Also fail closed if any published (non-draft) release exists for the tag.
+          pub_proc = subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+              check=False,
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+          )
+          if pub_proc.returncode == 0:
+              sys.exit(f"Refusing to modify existing published (non-draft) release for tag {tag}")
+          pub_err = f"{pub_proc.stderr}\n{pub_proc.stdout}"
+          if "404" not in pub_err and "Not Found" not in pub_err:
+              sys.exit(f"Failed to check published release status for {tag}: {pub_err.strip()}")
+          PY
+
           VIEW_ERR_FILE="$(mktemp)"
           trap 'rm -f "$VIEW_ERR_FILE"' EXIT
           if IS_DRAFT="$(gh release view "$TARGET_TAG" --json isDraft --jq '.isDraft' 2>"$VIEW_ERR_FILE")"; then
@@ -561,24 +676,12 @@ jobs:
             CREATE_ARGS=(
               "$TARGET_TAG"
               --draft
+              --verify-tag
               --title "EOStage ${EXPECTED_VERSION}"
               --notes-file release-notes.md
             )
             if [[ "$EXPECTED_VERSION" == *-* ]]; then
               CREATE_ARGS+=(--prerelease)
-            fi
-            TAG_ERR_FILE="$(mktemp)"
-            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TARGET_TAG}" >/dev/null 2>"$TAG_ERR_FILE"; then
-              TAG_ERR="$(cat "$TAG_ERR_FILE")"
-              rm -f "$TAG_ERR_FILE"
-              if grep -q "404" <<<"$TAG_ERR" || grep -qi "Not Found" <<<"$TAG_ERR"; then
-                CREATE_ARGS+=(--target "$GITHUB_SHA")
-              else
-                echo "Failed to inspect git tag ${TARGET_TAG}: $TAG_ERR" >&2
-                exit 1
-              fi
-            else
-              rm -f "$TAG_ERR_FILE"
             fi
             echo "Creating new draft release: $TARGET_TAG"
             gh release create "${CREATE_ARGS[@]}" \
