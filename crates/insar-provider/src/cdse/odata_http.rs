@@ -56,6 +56,61 @@ pub(crate) fn odata_error(code: &str, message: &str, reason: &str) -> ContractEr
     .expect("bounded OData context is safe")
 }
 
+/// Find `(last_emitted_idx, first_unemitted_match_idx)` when `records` contains
+/// at least `target` unique products intersecting `exact_aoi`.
+///
+/// Resuming from `initial_skip + first_unemitted_match_idx` (or `records.len()`
+/// when no surplus match is buffered) prevents skipping surplus matches that
+/// arrived on the same upstream page that fulfilled `target`.
+fn exact_page_cut_offsets(
+    records: &[Value],
+    facts: &super::query::Sentinel2SearchFacts,
+    exact_aoi: &crate::catalog::spatial::PreparedCatalogueAoi,
+    target: usize,
+) -> Option<(usize, Option<usize>)> {
+    if target == 0 {
+        return None;
+    }
+    let mut seen_by_id = HashMap::<String, ProviderProduct>::new();
+    let mut matched_ids = HashSet::<String>::new();
+    let mut last_emitted_idx = None;
+    let mut first_unemitted_match_idx = None;
+
+    for (idx, record) in records.iter().enumerate() {
+        let Ok(product) = map_odata_record_value(record, facts) else {
+            continue;
+        };
+        if let Some(existing) = seen_by_id.get(&product.product_id) {
+            if existing != &product {
+                // Defer UUID conflict handling to map_odata_records_with_aoi.
+                continue;
+            }
+            continue;
+        }
+        let intersects = product
+            .footprint_geojson
+            .as_ref()
+            .is_some_and(|footprint| exact_aoi.intersects_footprint(footprint));
+        let pid = product.product_id.clone();
+        seen_by_id.insert(pid.clone(), product);
+        if !intersects {
+            continue;
+        }
+        if matched_ids.insert(pid) {
+            if last_emitted_idx.is_none() {
+                if matched_ids.len() == target {
+                    last_emitted_idx = Some(idx);
+                }
+            } else {
+                first_unemitted_match_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    last_emitted_idx.map(|last| (last, first_unemitted_match_idx))
+}
+
 impl ODataHttpEngine {
     pub(crate) fn new(
         endpoint: Url,
@@ -244,6 +299,34 @@ impl ODataHttpEngine {
             }
             match page.next_cursor {
                 None => {
+                    if let Some(target) = facts.result_limit {
+                        if let Some((last_emitted_idx, Some(next_unemitted_idx))) =
+                            exact_page_cut_offsets(&records, &facts, &exact_aoi, target as usize)
+                        {
+                            let resume_offset = initial_skip
+                                .checked_add(next_unemitted_idx as u64)
+                                .ok_or_else(|| {
+                                    odata_error(
+                                        "CDSE_ODATA_PAGE_INVALID",
+                                        "Sentinel-2 OData 页面偏移无效",
+                                        "resume_skip_overflow",
+                                    )
+                                })?;
+                            let resume_url =
+                                request.url_for_skip(&self.endpoint, resume_offset, true)?;
+                            let resume_cursor =
+                                wrap_continuation(request.fingerprint(), &resume_url)?;
+                            return super::odata_mapper::map_odata_records_with_aoi(
+                                &records[..=last_emitted_idx],
+                                &facts,
+                                expected_matched_count,
+                                Some(resume_cursor),
+                                pages_loaded as u64,
+                                false,
+                                Some(&exact_aoi),
+                            );
+                        }
+                    }
                     let remote_exhausted = expected
                         .map(|total| loaded_after_page == total)
                         .unwrap_or(true);
@@ -259,21 +342,38 @@ impl ODataHttpEngine {
                 }
                 Some(cursor) => {
                     if let Some(target) = facts.result_limit {
-                        match super::odata_mapper::map_odata_records_with_aoi(
-                            &records,
-                            &facts,
-                            expected_matched_count,
-                            Some(cursor.clone()),
-                            pages_loaded as u64,
-                            false,
-                            Some(&exact_aoi),
-                        ) {
-                            Ok(resp) if resp.products.len() as u64 >= target => {
-                                return Ok(resp);
+                        if let Some((last_emitted_idx, next_unemitted_opt)) =
+                            exact_page_cut_offsets(&records, &facts, &exact_aoi, target as usize)
+                        {
+                            let resume_idx = next_unemitted_opt.unwrap_or(records.len());
+                            let resume_offset =
+                                initial_skip.checked_add(resume_idx as u64).ok_or_else(|| {
+                                    odata_error(
+                                        "CDSE_ODATA_PAGE_INVALID",
+                                        "Sentinel-2 OData 页面偏移无效",
+                                        "resume_skip_overflow",
+                                    )
+                                })?;
+                            let resume_url =
+                                request.url_for_skip(&self.endpoint, resume_offset, true)?;
+                            let resume_cursor =
+                                wrap_continuation(request.fingerprint(), &resume_url)?;
+                            match super::odata_mapper::map_odata_records_with_aoi(
+                                &records[..=last_emitted_idx],
+                                &facts,
+                                expected_matched_count,
+                                Some(resume_cursor),
+                                pages_loaded as u64,
+                                false,
+                                Some(&exact_aoi),
+                            ) {
+                                Ok(resp) if resp.products.len() as u64 >= target => {
+                                    return Ok(resp);
+                                }
+                                Ok(_) => {}
+                                Err(err) if err.code == "CDSE_ODATA_WORKING_SET_INCOMPLETE" => {}
+                                Err(err) => return Err(err),
                             }
-                            Ok(_) => {}
-                            Err(err) if err.code == "CDSE_ODATA_WORKING_SET_INCOMPLETE" => {}
-                            Err(err) => return Err(err),
                         }
                     }
                     if !seen_cursors.insert(cursor.clone()) {
@@ -1902,5 +2002,217 @@ mod tests {
         assert_eq!(resp.stats.exact_matched_count, 1);
         assert_eq!(resp.stats.returned_count, 1);
         assert!(resp.stats.remote_exhausted);
+    }
+
+    #[test]
+    fn search_page_refill_resumes_at_surplus_match_without_skipping() {
+        // Concave L-shaped polygon over [116.0, 39.5]..[117.0, 40.5] with NE notch [116.5, 40.0]..[117.0, 40.5].
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [116.0, 39.5], [117.0, 39.5], [117.0, 40.0],
+                [116.5, 40.0], [116.5, 40.5], [116.0, 40.5], [116.0, 39.5]
+            ]]
+        });
+        let make_record = |id: &str, name: &str, w: f64, s: f64, e: f64, n: f64| {
+            json!({
+                "Id": id,
+                "Name": name,
+                "Collection": {"Name": "SENTINEL-2"},
+                "Online": true,
+                "ContentLength": 521297168_i64,
+                "ContentDate": {
+                    "Start": "2024-06-02T02:55:29.024000Z",
+                    "End": "2024-06-02T02:55:29.024000Z"
+                },
+                "GeoFootprint": {
+                    "type": "Polygon",
+                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+                },
+                "Checksum": [
+                    {"Algorithm": "MD5", "Value": "75f1cc48edef845e87c4dc86d415c396"}
+                ],
+                "Attributes": [
+                    {"Name": "productType", "Value": "S2MSI2A"},
+                    {"Name": "cloudCover", "Value": 5.0}
+                ]
+            })
+        };
+
+        let all_records = [
+            make_record(
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+                "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044701.SAFE",
+                116.1,
+                39.6,
+                116.4,
+                39.9, // match1
+            ),
+            make_record(
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+                "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044702.SAFE",
+                116.6,
+                40.1,
+                116.9,
+                40.4, // miss1 (notch)
+            ),
+            make_record(
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+                "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044703.SAFE",
+                116.1,
+                39.6,
+                116.4,
+                39.9, // match2
+            ),
+            make_record(
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+                "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044704.SAFE",
+                116.1,
+                39.6,
+                116.4,
+                39.9, // match3 (surplus on page 2!)
+            ),
+        ];
+
+        // Case 1: Page 2 has nextLink ($skip=4) pointing to miss2 (total 5).
+        // Case 2: Page 2 is terminal (no nextLink, total 4).
+        for has_third_page in [true, false] {
+            let mut dataset = all_records.to_vec();
+            if has_third_page {
+                dataset.push(make_record(
+                    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2",
+                    "S2A_MSIL2A_20240602T025529_N0510_R032_T50TMK_20240602T044705.SAFE",
+                    116.65,
+                    40.15,
+                    116.95,
+                    40.45, // miss2 (notch)
+                ));
+            }
+            let total = dataset.len();
+            let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+            let address = listener.local_addr().expect("listener address");
+            let origin = format!("http://{address}");
+            let requested_skips = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let skips_clone = std::sync::Arc::clone(&requested_skips);
+            let worker_origin = origin.clone();
+            let worker = thread::spawn(move || {
+                // First call fetches skip=0 (2 recs) and skip=2 (2 recs); resume call fetches skip=3.
+                for _ in 0..3 {
+                    let (mut stream, _) = listener.accept().expect("accepted request");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req = [0_u8; 8192];
+                    let n = stream.read(&mut req).expect("read request");
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let parsed = Url::parse(&format!("{worker_origin}{target}")).expect("req url");
+                    let skip: usize = parsed
+                        .query_pairs()
+                        .find(|(k, _)| k == "$skip")
+                        .and_then(|(_, v)| v.parse().ok())
+                        .unwrap_or(0);
+                    let top: usize = parsed
+                        .query_pairs()
+                        .find(|(k, _)| k == "$top")
+                        .and_then(|(_, v)| v.parse().ok())
+                        .unwrap_or(2);
+                    skips_clone.lock().unwrap().push(skip);
+                    let end = (skip + top).min(total);
+                    let slice = dataset[skip..end].to_vec();
+                    let body = if end < total {
+                        let mut next_url = parsed.clone();
+                        next_url.query_pairs_mut().clear().extend_pairs(
+                            parsed
+                                .query_pairs()
+                                .filter(|(k, _)| k != "$skip")
+                                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                                .chain(std::iter::once(("$skip".to_owned(), end.to_string()))),
+                        );
+                        serde_json::to_string(&json!({
+                            "@odata.count": total,
+                            "value": slice,
+                            "@odata.nextLink": next_url.as_str()
+                        }))
+                        .unwrap()
+                    } else {
+                        serde_json::to_string(&json!({
+                            "@odata.count": total,
+                            "value": slice
+                        }))
+                        .unwrap()
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .expect("write response");
+                }
+            });
+
+            let endpoint = Url::parse(&format!("{origin}/odata/v1/")).expect("loopback endpoint");
+            let engine = ODataHttpEngine::new(
+                endpoint,
+                Duration::from_secs(2),
+                ProviderNetworkPolicy::direct(),
+            )
+            .expect("engine");
+            let page1_query: CatalogSearchQuery = serde_json::from_value(json!({
+                "logical_dataset": "optical.sentinel-2.l2a",
+                "provider_id": "copernicus.dataspace.odata",
+                "native_collection_id": "SENTINEL-2",
+                "aoi_geojson": concave_aoi,
+                "result_limit": 2,
+                "cursor": null,
+                "filters": {
+                    "product_type": "S2MSI2A",
+                    "datetime": {
+                        "start": "2024-06-01T00:00:00Z",
+                        "end": "2024-06-05T00:00:00Z"
+                    }
+                }
+            }))
+            .expect("valid query");
+
+            let resp1 = engine
+                .search_page(&page1_query, &|| false)
+                .expect("first paged call should refill and emit [match1, match2]");
+            let ids1: Vec<&str> = resp1
+                .products
+                .iter()
+                .map(|p| p.product_id.as_str())
+                .collect();
+            assert_eq!(
+                ids1,
+                vec![
+                    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+                    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+                ]
+            );
+            let next_cursor = resp1
+                .next_cursor
+                .expect("surplus match3 must yield a continuation cursor instead of dropping it");
+
+            let mut page2_query = page1_query;
+            page2_query.cursor = Some(next_cursor);
+            let resp2 = engine
+                .search_page(&page2_query, &|| false)
+                .expect("resumed call must emit match3 without skipping");
+            worker.join().expect("server worker");
+
+            let ids2: Vec<&str> = resp2
+                .products
+                .iter()
+                .map(|p| p.product_id.as_str())
+                .collect();
+            assert_eq!(ids2, vec!["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3"]);
+            assert!(resp2.next_cursor.is_none());
+            assert!(resp2.stats.remote_exhausted);
+            assert_eq!(
+                *requested_skips.lock().unwrap(),
+                vec![0, 2, 3],
+                "resume must start at consumed offset 3 (match3), never 4 (has_third_page={has_third_page})"
+            );
+        }
     }
 }

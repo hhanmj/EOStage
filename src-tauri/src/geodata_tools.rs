@@ -12727,6 +12727,21 @@ fn extract_ionex_dcb_block(ionex_text: &str) -> Option<String> {
     }
 }
 
+fn filter_gem15_live_tiles_for_aoi_with_probe(
+    raw_tiles: &[Value],
+    band_label: &str,
+    aoi_geojson: Option<&Value>,
+    probe: &mut dyn FnMut(&str) -> Result<bool, String>,
+) -> Result<Vec<Value>, String> {
+    let mut payload = json!({
+        "tiles": raw_tiles,
+        "tile_count": raw_tiles.len()
+    });
+    filter_open_dem_tiles_by_aoi(&mut payload, aoi_geojson);
+    let filtered_tiles = payload["tiles"].as_array().cloned().unwrap_or_default();
+    filter_gem15_live_tiles_with_probe(&filtered_tiles, band_label, probe)
+}
+
 fn filter_gem15_live_tiles_with_probe(
     raw_tiles: &[Value],
     band_label: &str,
@@ -12795,20 +12810,25 @@ fn execute_gem15_public_gcs_query(
     let raw_tiles = resolved["tiles"].as_array().cloned().unwrap_or_default();
     let probe_client =
         build_http_client_for_channel(app_data_dir, insar_core::NetworkSourceChannel::Dem, 30)?;
-    let items = filter_gem15_live_tiles_with_probe(&raw_tiles, band_label, &mut |url| {
-        let resp = probe_client
-            .head(url)
-            .send()
-            .map_err(|e| format!("GEM15_GCS_PROBE_FAILED: {e}"))?;
-        let st = resp.status().as_u16();
-        if resp.status().is_success() {
-            Ok(true)
-        } else if st == 404 {
-            Ok(false)
-        } else {
-            Err(format!("GEM15_GCS_HTTP_ERROR: HTTP {st}"))
-        }
-    })?;
+    let items = filter_gem15_live_tiles_for_aoi_with_probe(
+        &raw_tiles,
+        band_label,
+        req.aoi_geojson.as_ref(),
+        &mut |url| {
+            let resp = probe_client
+                .head(url)
+                .send()
+                .map_err(|e| format!("GEM15_GCS_PROBE_FAILED: {e}"))?;
+            let st = resp.status().as_u16();
+            if resp.status().is_success() {
+                Ok(true)
+            } else if st == 404 {
+                Ok(false)
+            } else {
+                Err(format!("GEM15_GCS_HTTP_ERROR: HTTP {st}"))
+            }
+        },
+    )?;
 
     let should_download = (kw_download || tool_name_eq(req, "download"))
         && !is_search_or_preview_tool(req)
@@ -37862,6 +37882,86 @@ files = [\n\
         )
         .expect_err("genuinely >64-tile antimeridian AOI must remain rejected");
         assert!(err.contains("TOO_MANY_TILES"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gem15_and_dem_tiles_filter_concave_notch_before_probing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "test_gem15_concave_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // L-shaped concave AOI covering [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
+        // Tiles: N18E110, N18E111, N19E110 intersect; N19E111 is strictly inside the notch.
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [110.0, 18.0], [112.0, 18.0], [112.0, 19.0],
+                [111.0, 19.0], [111.0, 20.0], [110.0, 20.0], [110.0, 18.0]
+            ]]
+        });
+        let windows = derive_dem_bbox_windows_from_aoi_geojson(&concave_aoi).unwrap();
+        let resolved = resolve_open_dem_tiles_for_windows("gem15_dtm", &windows).unwrap();
+        let raw_tiles = resolved["tiles"].as_array().unwrap();
+        assert_eq!(
+            raw_tiles.len(),
+            4,
+            "envelope contains 3 hit tiles + 1 notch tile"
+        );
+
+        let mut probed_urls = Vec::new();
+        let items = filter_gem15_live_tiles_for_aoi_with_probe(
+            raw_tiles,
+            "DTM",
+            Some(&concave_aoi),
+            &mut |url| {
+                probed_urls.push(url.to_owned());
+                Ok(true)
+            },
+        )
+        .expect("pre-probe AOI filtering should succeed");
+
+        assert_eq!(
+            probed_urls.len(),
+            3,
+            "concave-notch tile must never be HEAD-probed: {probed_urls:?}"
+        );
+        assert!(
+            probed_urls.iter().all(|u| !u.contains("N19E111")),
+            "notch tile N19E111 must be excluded before probing: {probed_urls:?}"
+        );
+        let item_ids: Vec<&str> = items.iter().map(|it| it["id"].as_str().unwrap()).collect();
+        assert_eq!(item_ids.len(), 3);
+        assert!(item_ids.iter().all(|id| !id.contains("N19E111")));
+
+        // Verify open_dem_tiles outermost entrypoint matches.
+        let dem_res = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "open_dem_tiles".into(),
+                tool_name: Some("search".into()),
+                dem_product: Some("cop30".into()),
+                bbox: None,
+                aoi_geojson: Some(concave_aoi),
+                ..Default::default()
+            },
+        )
+        .expect("open_dem_tiles search should exclude notch tile");
+        assert_eq!(dem_res["tile_count"], 3);
+        let dem_ids: Vec<&str> = dem_res["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tile_id"].as_str().unwrap())
+            .collect();
+        assert!(dem_ids.iter().all(|id| !id.contains("N19_00_E111")));
         let _ = fs::remove_dir_all(&tmp);
     }
 
