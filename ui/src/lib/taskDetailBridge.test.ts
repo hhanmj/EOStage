@@ -110,3 +110,50 @@ test("Tauri task event parser rejects raw payloads, oversized pages, and malform
     task_id: "task-detail", expected_revision: 7,
   })).ok, false);
 });
+
+test("Tauri manifest CSV export bridge invokes application_export_download_task_manifest_csv and validates output", async () => {
+  const calls: Array<[string, unknown]> = [];
+  const bridge = createTauriDesktopShellBridge(
+    dependencies(() => ({
+      ok: true,
+      output_path: "/downloads/task-detail-manifest.csv",
+      directory: "/downloads",
+    }), calls),
+    "tauri://localhost/",
+    false,
+  );
+
+  const res = await bridge.application.exportDownloadTaskManifestCsv!({
+    task_id: "task-detail",
+    csv_content: "filename,scene_id\na.h5,item-1\n",
+    suggested_file_name: "task-detail-manifest.csv",
+  });
+  assert.deepEqual(res, {
+    ok: true,
+    output_path: "/downloads/task-detail-manifest.csv",
+    directory: "/downloads",
+  });
+  assert.deepEqual(calls, [[
+    "application_export_download_task_manifest_csv",
+    {
+      request: {
+        task_id: "task-detail",
+        csv_content: "filename,scene_id\na.h5,item-1\n",
+        suggested_file_name: "task-detail-manifest.csv",
+      },
+    },
+  ]]);
+
+  const badBridge = createTauriDesktopShellBridge(
+    dependencies(() => ({ ok: true, output_path: "" }), []),
+    "tauri://localhost/",
+    false,
+  );
+  assert.equal(
+    (await badBridge.application.exportDownloadTaskManifestCsv!({
+      task_id: "task-detail",
+      csv_content: "filename\na\n",
+    })).ok,
+    false,
+  );
+});

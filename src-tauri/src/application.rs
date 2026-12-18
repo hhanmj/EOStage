@@ -15,18 +15,19 @@ use insar_application_service::{
     BurstCreateAssetTaskRequest, BurstCreateHistoricalAssetTaskRequest, CdseLoginRequest,
     CdseNetworkDiagnosticResult, CdseNetworkMode, CdseQuicklookRequest, CdseQuicklookResponse,
     CdseSessionStatus, CoreServiceSnapshot, DemConversionRequest, DemTaskPlan, DemTaskPlanRequest,
-    DemTaskRequest, DemTaskSettings, EffectiveCapabilityStatus, GacosConfirmRequest,
-    GacosCreateImportTaskRequest, GacosCreateResultTaskRequest, GacosResultImportRequest,
-    GacosSupplyResultLinkRequest, GeoBoundaryCountriesResult, GeoBoundaryLevelsRequest,
-    GeoBoundaryLevelsResult, GeoBoundaryResolveRequest, GeoBoundaryUnitsRequest,
-    GeoBoundaryUnitsResult, LandsatAssetDetailsRequest, LandsatAssetDetailsResponse,
-    LandsatBrowseRequest, LandsatBrowseResponse, LandsatCreateAssetTaskRequest,
-    LandsatCreateBundleTaskRequest, NisarAppendSubsetBatchTaskV2Request,
-    NisarAppendSubsetContextV2, NisarAppendSubsetContextV2Request,
-    NisarConfirmSubsetBatchTaskV2Request, NisarConfirmSubsetTaskV2Request,
-    NisarCreateRemoteSubsetTaskRequest, NisarCreateSubsetSuccessorTaskV2Request,
-    NisarCreateSubsetTaskFromScenesV2Request, NisarPreflightSubsetAppendV2,
-    NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
+    DemTaskRequest, DemTaskSettings, EffectiveCapabilityStatus,
+    ExportDownloadTaskManifestCsvRequest, ExportDownloadTaskManifestCsvResponse,
+    GacosConfirmRequest, GacosCreateImportTaskRequest, GacosCreateResultTaskRequest,
+    GacosResultImportRequest, GacosSupplyResultLinkRequest, GeoBoundaryCountriesResult,
+    GeoBoundaryLevelsRequest, GeoBoundaryLevelsResult, GeoBoundaryResolveRequest,
+    GeoBoundaryUnitsRequest, GeoBoundaryUnitsResult, LandsatAssetDetailsRequest,
+    LandsatAssetDetailsResponse, LandsatBrowseRequest, LandsatBrowseResponse,
+    LandsatCreateAssetTaskRequest, LandsatCreateBundleTaskRequest,
+    NisarAppendSubsetBatchTaskV2Request, NisarAppendSubsetContextV2,
+    NisarAppendSubsetContextV2Request, NisarConfirmSubsetBatchTaskV2Request,
+    NisarConfirmSubsetTaskV2Request, NisarCreateRemoteSubsetTaskRequest,
+    NisarCreateSubsetSuccessorTaskV2Request, NisarCreateSubsetTaskFromScenesV2Request,
+    NisarPreflightSubsetAppendV2, NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
     NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
     NisarPrepareSubsetIntentV2Request, NisarPreparedSubsetBatchV2, NisarPreparedSubsetIntentV2,
     NisarRemoteSubsetCapability, OrbitDirectoryMatchRequest, OrbitTaskRequest, PreviewAssetRequest,
@@ -3669,6 +3670,16 @@ impl ApplicationServiceState {
         request: &StoreTaskOutputDirectoryRequest,
     ) -> Result<StoreTaskOutputDirectory, insar_application_service::ApplicationServiceError> {
         self.service.resolve_task_output_directory(request)
+    }
+
+    pub fn export_download_task_manifest_csv(
+        &self,
+        request: &ExportDownloadTaskManifestCsvRequest,
+    ) -> Result<
+        ExportDownloadTaskManifestCsvResponse,
+        insar_application_service::ApplicationServiceError,
+    > {
+        self.service.export_download_task_manifest_csv(request)
     }
 
     /// B15: enumerate one task's renamed-aside conflict files (read-only).

@@ -1,0 +1,532 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ApplicationService, ApplicationServiceError};
+
+const MAX_MANIFEST_CSV_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SUGGESTED_FILE_NAME_CHARS: usize = 180;
+
+static TEMP_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportDownloadTaskManifestCsvRequest {
+    pub task_id: String,
+    pub csv_content: String,
+    #[serde(default)]
+    pub suggested_file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportDownloadTaskManifestCsvResponse {
+    pub ok: bool,
+    pub output_path: String,
+    pub directory: String,
+}
+
+fn sanitize_task_id_stem(task_id: &str) -> String {
+    let sanitized: String = task_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "task".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn validate_task_id(task_id: &str) -> Result<(), ApplicationServiceError> {
+    if task_id.is_empty()
+        || task_id == "."
+        || task_id.chars().count() > 128
+        || task_id.trim() != task_id
+        || task_id.chars().any(char::is_control)
+        || task_id.contains('/')
+        || task_id.contains('\\')
+        || task_id.contains("..")
+    {
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: "manifest csv task id is invalid".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_manifest_file_name(
+    task_id: &str,
+    suggested_file_name: Option<&str>,
+) -> Result<String, ApplicationServiceError> {
+    match suggested_file_name {
+        None => Ok(format!("{}-manifest.csv", sanitize_task_id_stem(task_id))),
+        Some(raw) => {
+            if raw.is_empty()
+                || raw.trim() != raw
+                || raw.chars().count() > MAX_SUGGESTED_FILE_NAME_CHARS
+                || raw.chars().any(char::is_control)
+                || raw.contains('/')
+                || raw.contains('\\')
+                || raw.contains(':')
+                || raw.contains("..")
+                || raw.starts_with('.')
+            {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv filename is invalid".to_owned(),
+                });
+            }
+            if !raw.to_ascii_lowercase().ends_with(".csv") || raw.len() <= 4 {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv filename must end with .csv".to_owned(),
+                });
+            }
+            Ok(raw.to_owned())
+        }
+    }
+}
+
+fn validate_csv_content(csv_content: &str) -> Result<(), ApplicationServiceError> {
+    if csv_content.trim().is_empty() {
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: "manifest csv content must not be empty".to_owned(),
+        });
+    }
+    if csv_content.len() > MAX_MANIFEST_CSV_BYTES {
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: "manifest csv content exceeds 32 MiB safety limit".to_owned(),
+        });
+    }
+    if csv_content.contains('\0') {
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: "manifest csv content contains null bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_safe_directory(dir: &Path) -> Result<(), ApplicationServiceError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv directory symlink refused".to_owned(),
+                });
+            }
+            if !meta.is_dir() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv destination is not a directory".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|create_err| {
+                ApplicationServiceError::InvalidRequest {
+                    reason: format!(
+                        "manifest csv directory could not be created ({})",
+                        create_err.kind()
+                    ),
+                }
+            })?;
+            let meta = fs::symlink_metadata(dir).map_err(|stat_err| {
+                ApplicationServiceError::InvalidRequest {
+                    reason: format!(
+                        "manifest csv directory could not be verified ({})",
+                        stat_err.kind()
+                    ),
+                }
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv directory symlink refused".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) => Err(ApplicationServiceError::InvalidRequest {
+            reason: format!("manifest csv directory is inaccessible ({})", err.kind()),
+        }),
+    }
+}
+
+fn ensure_target_not_symlink_or_dir(target: &Path) -> Result<(), ApplicationServiceError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv target symlink refused".to_owned(),
+                });
+            }
+            if meta.is_dir() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "manifest csv target is a directory".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ApplicationServiceError::InvalidRequest {
+            reason: format!("manifest csv target could not be checked ({})", err.kind()),
+        }),
+    }
+}
+
+fn write_atomic_csv(
+    dir: &Path,
+    file_name: &str,
+    target_path: &Path,
+    payload: &[u8],
+) -> Result<(), ApplicationServiceError> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path = dir.join(format!(
+        ".{file_name}.tmp-{}-{nonce}-{seq}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: format!("manifest csv could not be written ({})", err.kind()),
+        });
+    }
+
+    if let Err(err) = ensure_target_not_symlink_or_dir(target_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&temp_path, target_path) {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            if let Err(check_err) = ensure_target_not_symlink_or_dir(target_path) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(check_err);
+            }
+            if fs::remove_file(target_path).is_ok() && fs::rename(&temp_path, target_path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&temp_path);
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: format!("manifest csv could not be saved ({})", err.kind()),
+        });
+    }
+    Ok(())
+}
+
+impl ApplicationService {
+    /// Export a task's manifest CSV directly into the persisted `output_root`
+    /// resolved from `TaskStore` for `task_id`. Callers never supply a directory
+    /// path, and invalid/traversal/symlink inputs are rejected before touching disk.
+    pub fn export_download_task_manifest_csv(
+        &self,
+        request: &ExportDownloadTaskManifestCsvRequest,
+    ) -> Result<ExportDownloadTaskManifestCsvResponse, ApplicationServiceError> {
+        validate_task_id(&request.task_id)?;
+        validate_csv_content(&request.csv_content)?;
+        let file_name =
+            resolve_manifest_file_name(&request.task_id, request.suggested_file_name.as_deref())?;
+
+        self.startup()?;
+        let store = self.store_handle()?;
+        let destination_root = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .resolve_task_output_root_unversioned(&request.task_id)?;
+
+        if !destination_root.is_absolute() {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "manifest csv directory must be an absolute path".to_owned(),
+            });
+        }
+
+        ensure_safe_directory(&destination_root)?;
+        let target_path = destination_root.join(&file_name);
+        ensure_target_not_symlink_or_dir(&target_path)?;
+
+        let body = request
+            .csv_content
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(&request.csv_content);
+        let mut payload = Vec::with_capacity(3 + body.len());
+        payload.extend_from_slice("\u{FEFF}".as_bytes());
+        payload.extend_from_slice(body.as_bytes());
+
+        write_atomic_csv(&destination_root, &file_name, &target_path, &payload)?;
+
+        Ok(ExportDownloadTaskManifestCsvResponse {
+            ok: true,
+            output_path: target_path.to_string_lossy().into_owned(),
+            directory: destination_root.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use insar_core::{
+        DownloadLayout, FrozenSearchBatch, SearchWorkbenchState, SnapshotItem,
+        StoreCreateTaskRequest, StoreSearchBatchRequest,
+    };
+    use insar_store::TaskStore;
+    use serde_json::{json, Map, Value};
+    use std::path::PathBuf;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "eostage-manifest-export-{label}-{}-{nonce}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn obj(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    fn seed_service(base: &Path, task_id: &str, output_root: &Path) -> ApplicationService {
+        let store_path = base.join("tasks.sqlite3");
+        let mut store = TaskStore::open(&store_path).unwrap();
+        let item = SnapshotItem {
+            item_id: "S1-A".to_owned(),
+            provider_id: "asf.sentinel1".to_owned(),
+            display_name: "S1-A.zip".to_owned(),
+            acquisition_datetime: Some("2026-12-13T21:11:05.000000Z".to_owned()),
+            footprint_geojson: None,
+            metadata: Map::new(),
+            payload: obj(json!({"file_name": "S1-A.zip"})),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                activate_workbench: true,
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: format!("batch-{task_id}"),
+                    provider_id: "asf.sentinel1".to_owned(),
+                    created_at: "2026-12-13T21:00:00Z".to_owned(),
+                    aoi_name: "AOI".to_owned(),
+                    aoi_geojson: Some(obj(json!({
+                        "type": "Polygon",
+                        "coordinates": [[[100, 30], [101, 30], [101, 31], [100, 31], [100, 30]]]
+                    }))),
+                    query: obj(json!({"product_type": "SLC"})),
+                    search_stats: None,
+                    candidates: vec![item],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: format!("batch-{task_id}"),
+                    checked_item_ids: vec!["S1-A".to_owned()],
+                    page_index: 0,
+                    page_size: 24,
+                    revision: 0,
+                },
+            })
+            .unwrap();
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: task_id.to_owned(),
+                batch_id: format!("batch-{task_id}"),
+                selected_item_ids: vec!["S1-A".to_owned()],
+                checked_item_ids: vec!["S1-A".to_owned()],
+                page_index: 0,
+                page_size: 24,
+                output_root: output_root.to_path_buf(),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-12-13T21:01:00Z".to_owned(),
+            })
+            .unwrap();
+        drop(store);
+        ApplicationService::new(crate::ApplicationServiceConfig::business_store(&store_path))
+    }
+
+    #[test]
+    fn manifest_export_refuses_path_traversal_and_invalid_filenames_with_zero_side_effects() {
+        let dir = TempDirGuard::new("traversal");
+        let output_root = dir.path().join("downloads");
+        let service = seed_service(dir.path(), "task-1", &output_root);
+
+        for bad_name in [
+            "../evil.csv",
+            "..\\evil.csv",
+            "sub/evil.csv",
+            "sub\\evil.csv",
+            "C:evil.csv",
+            ".hidden.csv",
+            "manifest.txt",
+            ".csv",
+            "",
+        ] {
+            let err = service
+                .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
+                    task_id: "task-1".to_owned(),
+                    csv_content: "filename,scene_id\na,b\n".to_owned(),
+                    suggested_file_name: Some(bad_name.to_owned()),
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST", "{bad_name}");
+            assert!(
+                !output_root.exists(),
+                "rejected filename must not create output_root"
+            );
+        }
+
+        for bad_task in ["../task", "task/1", "task\\1", ""] {
+            let err = service
+                .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
+                    task_id: bad_task.to_owned(),
+                    csv_content: "filename,scene_id\na,b\n".to_owned(),
+                    suggested_file_name: None,
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST", "{bad_task}");
+            assert!(
+                !output_root.exists(),
+                "rejected task_id must not create output_root"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_export_refuses_symlinked_directory_and_symlinked_target_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("symlink");
+        let real_outside = dir.path().join("outside");
+        fs::create_dir_all(&real_outside).unwrap();
+
+        // Case 1: output_root itself is a symlink -> refused
+        let symlinked_root = dir.path().join("linked-downloads");
+        symlink(&real_outside, &symlinked_root).unwrap();
+        let service_linked_dir = seed_service(dir.path(), "task-sym-dir", &symlinked_root);
+        let err = service_linked_dir
+            .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
+                task_id: "task-sym-dir".to_owned(),
+                csv_content: "filename,scene_id\na,b\n".to_owned(),
+                suggested_file_name: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(fs::read_dir(&real_outside).unwrap().count(), 0);
+
+        // Case 2: target manifest file is an existing symlink -> refused without modifying target
+        let real_output = dir.path().join("real-downloads");
+        fs::create_dir_all(&real_output).unwrap();
+        let protected_outside_file = real_outside.join("protected.txt");
+        fs::write(&protected_outside_file, "untouched").unwrap();
+        symlink(
+            &protected_outside_file,
+            real_output.join("task-sym-file-manifest.csv"),
+        )
+        .unwrap();
+
+        let service_linked_file = seed_service(&real_output, "task-sym-file", &real_output);
+        let err = service_linked_file
+            .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
+                task_id: "task-sym-file".to_owned(),
+                csv_content: "filename,scene_id\na,b\n".to_owned(),
+                suggested_file_name: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            fs::read_to_string(&protected_outside_file).unwrap(),
+            "untouched"
+        );
+    }
+
+    #[test]
+    fn manifest_export_writes_utf8_bom_csv_to_task_destination_root_atomically() {
+        let dir = TempDirGuard::new("write");
+        let output_root = dir.path().join("task-downloads");
+        let service = seed_service(dir.path(), "task-export-1", &output_root);
+
+        let csv_body = "filename,scene_id,status\nS1-A.zip,S1-A,completed\n";
+        let res = service
+            .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
+                task_id: "task-export-1".to_owned(),
+                csv_content: csv_body.to_owned(),
+                suggested_file_name: None,
+            })
+            .unwrap();
+
+        assert!(res.ok);
+        let expected_path = output_root.join("task-export-1-manifest.csv");
+        assert_eq!(res.output_path, expected_path.to_string_lossy());
+        assert_eq!(res.directory, output_root.to_string_lossy());
+
+        let written = fs::read(&expected_path).unwrap();
+        assert!(written.starts_with("\u{FEFF}".as_bytes()));
+        assert_eq!(std::str::from_utf8(&written[3..]).unwrap(), csv_body);
+
+        // Re-export overwrites cleanly with single BOM and leaves no stray temp files.
+        let updated_body =
+            "filename,scene_id,status\nS1-A.zip,S1-A,completed\nS1-B.zip,S1-B,failed\n";
+        let res2 = service
+            .export_download_task_manifest_csv(&ExportDownloadTaskManifestCsvRequest {
+                task_id: "task-export-1".to_owned(),
+                csv_content: format!("\u{FEFF}{updated_body}"),
+                suggested_file_name: Some("task-export-1-manifest.csv".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(res2.output_path, expected_path.to_string_lossy());
+        let written2 = fs::read(&expected_path).unwrap();
+        assert!(written2.starts_with("\u{FEFF}".as_bytes()));
+        assert_eq!(std::str::from_utf8(&written2[3..]).unwrap(), updated_body);
+
+        let entries: Vec<_> = fs::read_dir(&output_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+}

@@ -201,6 +201,8 @@ import type {
   DesktopTaskHistoryPageSnapshot,
   DesktopOpenTaskOutputRequest,
   DesktopOpenTaskOutputResult,
+  DesktopExportDownloadTaskManifestCsvRequest,
+  DesktopExportDownloadTaskManifestCsvResult,
   DesktopListTaskConflictFilesRequest,
   DesktopDeleteTaskConflictFilesRequest,
   DesktopTaskConflictFileListResult,
@@ -678,6 +680,7 @@ type ApplicationCommand =
   | "application_download_history_page"
   | "application_download_task_event_page"
   | "application_open_download_task_output"
+  | "application_export_download_task_manifest_csv"
   | "application_open_external_url"
   | "application_open_local_file"
   | "application_reveal_local_file"
@@ -2514,6 +2517,7 @@ export function createTauriDesktopShellBridge(
         taskHistoryPage: async () => applicationFailed(),
         taskEventPage: async () => applicationFailed(),
         openTaskOutput: async () => applicationFailed(),
+        exportDownloadTaskManifestCsv: async () => applicationFailed(),
         listTaskConflictFiles: async () => applicationFailed(),
         deleteTaskConflictFiles: async () => applicationFailed(),
         updateWorkbenchSelection: async () => applicationFailed(),
@@ -3239,6 +3243,44 @@ export function createTauriDesktopShellBridge(
         return applicationFailed();
       }
       return { ok: true, task_id: request.task_id, revision: request.expected_revision };
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const exportDownloadTaskManifestCsv = async (
+    request: DesktopExportDownloadTaskManifestCsvRequest,
+  ): Promise<DesktopExportDownloadTaskManifestCsvResult> => {
+    if (
+      !validTaskHistoryTaskId(request.task_id) ||
+      typeof request.csv_content !== "string" ||
+      request.csv_content.trim().length === 0
+    ) {
+      return applicationFailed();
+    }
+    const payload: { task_id: string; csv_content: string; suggested_file_name?: string } = {
+      task_id: request.task_id,
+      csv_content: request.csv_content,
+    };
+    if (typeof request.suggested_file_name === "string" && request.suggested_file_name.trim().length > 0) {
+      payload.suggested_file_name = request.suggested_file_name;
+    }
+    try {
+      const ack = asRecord(
+        await dependencies.invoke("application_export_download_task_manifest_csv", { request: payload }),
+      );
+      if (
+        !ack ||
+        !hasOnlyKeys(ack, ["ok", "output_path", "directory"]) ||
+        ack.ok !== true ||
+        typeof ack.output_path !== "string" ||
+        ack.output_path.length === 0 ||
+        typeof ack.directory !== "string" ||
+        ack.directory.length === 0
+      ) {
+        return applicationFailed();
+      }
+      return { ok: true, output_path: ack.output_path, directory: ack.directory };
     } catch (error) {
       return applicationFailed(error);
     }
@@ -4346,6 +4388,9 @@ export function createTauriDesktopShellBridge(
         boundedTaskEventPage(request),
       openTaskOutput: (request: DesktopOpenTaskOutputRequest): Promise<DesktopOpenTaskOutputResult> =>
         openTaskOutput(request),
+      exportDownloadTaskManifestCsv: (
+        request: DesktopExportDownloadTaskManifestCsvRequest,
+      ): Promise<DesktopExportDownloadTaskManifestCsvResult> => exportDownloadTaskManifestCsv(request),
       listTaskConflictFiles: (
         request: DesktopListTaskConflictFilesRequest,
       ): Promise<DesktopTaskConflictFileListResult> => listTaskConflictFiles(request),

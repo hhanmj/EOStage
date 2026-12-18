@@ -94,6 +94,8 @@ import {
   type DesktopTaskEventPageRequest,
   type DesktopTaskHistoryPageRequest,
   type DesktopOpenTaskOutputRequest,
+  type DesktopExportDownloadTaskManifestCsvRequest,
+  type DesktopExportDownloadTaskManifestCsvResult,
   type DesktopListTaskConflictFilesRequest,
   type DesktopDeleteTaskConflictFilesRequest,
   type DesktopTaskConflictFileListResult,
@@ -2686,6 +2688,20 @@ export async function openApplicationTaskOutput(
   request: DesktopOpenTaskOutputRequest,
 ): Promise<{ ok: true; task_id: string; revision: number } | ApiError> {
   return getDesktopShellBridge().application.openTaskOutput(request);
+}
+
+export async function exportApplicationDownloadTaskManifestCsv(
+  request: DesktopExportDownloadTaskManifestCsvRequest,
+): Promise<DesktopExportDownloadTaskManifestCsvResult | ApiError> {
+  const app = getDesktopShellBridge().application;
+  if (typeof app.exportDownloadTaskManifestCsv !== "function") {
+    return {
+      ok: false,
+      error: "当前桌面宿主不支持任务清单 CSV 导出",
+      code: "V3_APPLICATION_UNAVAILABLE",
+    };
+  }
+  return app.exportDownloadTaskManifestCsv(request);
 }
 
 export async function listApplicationTaskConflictFiles(

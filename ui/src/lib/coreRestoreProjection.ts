@@ -321,6 +321,7 @@ export type TaskPageItemProjection = WorkbenchPageItemProjection & {
     reason_zh: string;
     retryable: boolean;
   } | null;
+  started_at?: string | null;
   finished_at: string | null;
   retryable: boolean;
   orbit_recheck: OrbitRecheckInfo | null;
@@ -1256,6 +1257,7 @@ function parseTaskPageItem(value: unknown): TaskPageItemProjection | null {
           retryable: failureValue.retryable as boolean,
         }
       : undefined;
+  const startedAt = source?.started_at === undefined ? null : optionalString(source.started_at);
   const finishedAt = optionalString(source?.finished_at);
   const retryable = boolean(source?.retryable);
   const orbitRecheck = parseOrbitRecheck(source?.orbit_recheck);
@@ -1264,10 +1266,10 @@ function parseTaskPageItem(value: unknown): TaskPageItemProjection | null {
     !source ||
     !exactKeys(source, [
       "ordinal", "item", "checked", "status", "bytes_completed", "total_bytes", "bytes_per_second",
-      "attempt", "destination", "failure", "finished_at", "retryable", "source_total_bytes", "local_reuse", "orbit_recheck",
+      "attempt", "destination", "failure", "started_at", "finished_at", "retryable", "source_total_bytes", "local_reuse", "orbit_recheck",
     ]) ||
     !pageItem || status === null || bytesCompleted === null || totalBytes === undefined || bytesPerSecond === null ||
-    attempt === null || destination === undefined || failure === undefined || finishedAt === undefined || retryable === null ||
+    attempt === null || destination === undefined || failure === undefined || startedAt === undefined || finishedAt === undefined || retryable === null ||
     source.source_total_bytes != null && sourceTotalBytes === null ||
     localReuse === undefined || orbitRecheck === undefined
   ) return null;
@@ -1281,6 +1283,7 @@ function parseTaskPageItem(value: unknown): TaskPageItemProjection | null {
     attempt,
     destination,
     failure,
+    started_at: startedAt,
     finished_at: finishedAt,
     retryable,
     orbit_recheck: orbitRecheck,

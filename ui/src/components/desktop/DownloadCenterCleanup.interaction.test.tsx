@@ -7,7 +7,7 @@ import { waitFor, within } from "@testing-library/react";
 import { I18nProvider, setCurrentLocale } from "../../i18n/index.ts";
 import type { ApplicationTask } from "../../shell/api/types";
 import { DesktopTitlebar } from "./DesktopTitlebar";
-import { DesktopDownloadDrawer } from "./DesktopDownloadDrawer";
+import { DesktopDownloadDrawer, TaskDetailView } from "./DesktopDownloadDrawer";
 import { DownloadTaskRow } from "./DownloadTaskRow";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import { NISAR_RECOVERY_STORAGE_PREFIX } from "@/lib/sourceOperationCoordination";
@@ -15,10 +15,13 @@ import { taskProgressPercent, taskStatusLabel } from "../../shell/api/agentWork"
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
 import {
+  buildTaskManifestCsvContent,
   classifyDetailTaskKind,
   extractSnapshotItemQuicklookUrl,
+  formatAcquisitionTimestamp,
   hasPreviewableQuicklook,
   hasSupportedCatalogSourceBatch,
+  resolveDeliveredFilePath,
 } from "./taskDetailLogic";
 import {
   CATALOG_CATEGORY_TO_DOMAIN,
@@ -2503,6 +2506,347 @@ test("Returned page with mismatched result.page.revision is discarded while task
     assert.equal(view.container.textContent?.includes("降轨"), false);
     assert.equal(view.container.textContent?.includes("Track 99"), false);
   } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Item 89 helpers: resolveDeliveredFilePath, formatAcquisitionTimestamp, and 10-column manifest CSV", () => {
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE", status: "failed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/", status: "completed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5.part", status: "failed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5", status: "failed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5", status: "completed" },
+      "/mnt/EXT_DRIVE",
+    ),
+    "/mnt/EXT_DRIVE/NISAR_L2_SUBSET.h5",
+  );
+  assert.equal(
+    resolveDeliveredFilePath(
+      { destination: "/mnt/EXT_DRIVE/S1A_REUSED.zip", status: "skipped" },
+      "/mnt/EXT_DRIVE",
+    ),
+    "/mnt/EXT_DRIVE/S1A_REUSED.zip",
+  );
+
+  assert.equal(
+    formatAcquisitionTimestamp("2026-12-13T21:11:05.000000Z"),
+    "2026-12-13 21:11:05 UTC",
+  );
+  assert.equal(
+    formatAcquisitionTimestamp("2026-12-13T21:11:05Z"),
+    "2026-12-13 21:11:05 UTC",
+  );
+  assert.equal(
+    formatAcquisitionTimestamp("2026-12-13T21:11:05.120000Z"),
+    "2026-12-13 21:11:05.12 UTC",
+  );
+  assert.equal(formatAcquisitionTimestamp(null), "");
+
+  const csv = buildTaskManifestCsvContent(
+    [
+      {
+        status: "failed",
+        bytes_completed: 0,
+        total_bytes: null,
+        destination: "/mnt/EXT_DRIVE",
+        started_at: "2026-12-18T01:00:00Z",
+        finished_at: "2026-12-18T01:01:00Z",
+        failure: { reason_zh: "连接超时" },
+        item: {
+          item_id: "scene-fail-1",
+          display_name: "NISAR_L2_PR_GSLC_FAIL_SCENE.h5",
+          acquisition_datetime: "2026-12-13T21:11:05.000000Z",
+          metadata: {},
+        },
+      },
+    ],
+    "/mnt/EXT_DRIVE",
+  );
+  const lines = csv.split("\n");
+  assert.equal(
+    lines[0],
+    "filename,scene_id,status,bytes_completed,total_bytes,acquisition_time,started_at,finished_at,file_path,error_message",
+  );
+  assert.ok(lines[1]?.includes('"NISAR_L2_PR_GSLC_FAIL_SCENE.h5"'));
+  assert.ok(!lines[1]?.includes("EXT_DRIVE"), "must never emit directory basename or parent dir as file_path");
+  assert.ok(lines[1]?.includes('"2026-12-13 21:11:05 UTC"'));
+  assert.ok(lines[1]?.includes('"连接超时"'));
+});
+
+test("Item 89 UI: failed directory-only destination shows scene name, disables copy-all-file-paths, and Tauri CSV export writes to destination with confirmation + open folder", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  const clipboardWrites: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  const exportCalls: Array<{ task_id: string; csv_content: string; suggested_file_name?: string | null }> = [];
+  let exportShouldFail = false;
+
+  const pageItemsMixed = [
+    {
+      ordinal: 0,
+      checked: true,
+      status: "completed" as const,
+      bytes_completed: 2_048_000,
+      total_bytes: 2_048_000,
+      source_total_bytes: null,
+      bytes_per_second: 0,
+      attempt: 1,
+      destination: "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5",
+      failure: null,
+      started_at: "2026-12-18T01:00:00Z",
+      finished_at: "2026-12-18T01:02:30Z",
+      retryable: false,
+      local_reuse: null,
+      orbit_recheck: null,
+      item: {
+        item_id: "item-ok",
+        provider_id: "nisar_hdf5_subset",
+        display_name: "NISAR_L2_PR_GSLC_OK.h5",
+        acquisition_datetime: "2026-12-13T21:11:05.000000Z",
+        footprint_geojson: null,
+        metadata: {},
+        payload: {},
+        asset_access: null,
+        execution_policy: null,
+      },
+    },
+    {
+      ordinal: 1,
+      checked: true,
+      status: "failed" as const,
+      bytes_completed: 0,
+      total_bytes: null,
+      source_total_bytes: null,
+      bytes_per_second: 0,
+      attempt: 1,
+      destination: "/mnt/EXT_DRIVE",
+      failure: {
+        code: "DL001",
+        reason_zh: "连接超时",
+        retryable: true,
+      },
+      started_at: "2026-12-18T01:03:00Z",
+      finished_at: "2026-12-18T01:03:45Z",
+      retryable: true,
+      local_reuse: null,
+      orbit_recheck: null,
+      item: {
+        item_id: "item-fail",
+        provider_id: "nisar_hdf5_subset",
+        display_name: "NISAR_L2_PR_GSLC_FAIL_SCENE.h5",
+        acquisition_datetime: "2026-12-14T10:20:30.000000Z",
+        footprint_geojson: null,
+        metadata: {},
+        payload: {},
+        asset_access: null,
+        execution_policy: null,
+      },
+    },
+  ];
+
+  let activeTaskId = "task-all-failed";
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: {
+          task_id: request.task_id,
+          revision: request.expected_revision,
+          page_index: 0,
+          page_size: request.page_size,
+          total_count: request.task_id === "task-all-failed" ? 1 : 2,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items:
+            request.task_id === "task-all-failed"
+              ? [pageItemsMixed[1]!]
+              : pageItemsMixed,
+        },
+      }),
+      exportDownloadTaskManifestCsv: async (request) => {
+        exportCalls.push(request);
+        if (exportShouldFail) {
+          return {
+            ok: false,
+            error: "任务请求参数无效",
+            code: "V3_APPLICATION_INVALID_REQUEST",
+            context: "manifest csv directory is not writable (PermissionDenied)",
+          };
+        }
+        return {
+          ok: true,
+          output_path: `/mnt/EXT_DRIVE/${request.suggested_file_name}`,
+          directory: "/mnt/EXT_DRIVE",
+        };
+      },
+    },
+  });
+
+  try {
+    // 1. All-failed task: never displays EXT_DRIVE as filename, hides single copy-path, disables copy-all-file-paths
+    const allFailedTask = makeParentSarTask({
+      task_id: activeTaskId,
+      revision: 3,
+      name: "NISAR Failed Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "failed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 1,
+      completed_items_count: 0,
+      failed_items_count: 1,
+    });
+
+    const failedView = render(
+      <I18nProvider>
+        <TaskDetailView task={allFailedTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(failedView.queryByText("NISAR_L2_PR_GSLC_FAIL_SCENE.h5") !== null);
+    });
+    const imagerySection = failedView.getByTestId("detail-section-imagery");
+    assert.equal(imagerySection.textContent?.includes("EXT_DRIVE"), false);
+    assert.ok(failedView.queryByTestId("imagery-copy-path-btn-item-fail") === null);
+    assert.ok(imagerySection.textContent?.includes("2026-12-14 10:20:30 UTC"));
+    assert.equal(imagerySection.textContent?.includes(".000000Z"), false);
+    assert.ok(failedView.queryByTestId("imagery-item-timestamps-item-fail") !== null);
+
+    const copyAllBtnDisabled = failedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    assert.equal(copyAllBtnDisabled.disabled, true);
+    assert.equal(copyAllBtnDisabled.textContent?.includes("复制全部文件路径"), true);
+    assert.equal(copyAllBtnDisabled.getAttribute("title"), "暂无已落盘文件可复制");
+    cleanup();
+
+    // 2. Mixed task: single copy-path works for completed item only, copy-all copies only delivered file path, CSV export writes via desktop bridge
+    activeTaskId = "task-mixed-89";
+    let openedFolderCount = 0;
+    const mixedTask = makeParentSarTask({
+      task_id: activeTaskId,
+      revision: 5,
+      name: "NISAR Mixed Task",
+      provider: "ASF",
+      source_provider_id: "asf.nasa.earthdata",
+      dataset: "NISAR",
+      status: "completed",
+      output_dir: "/mnt/EXT_DRIVE",
+      items_count: 2,
+      completed_items_count: 1,
+      failed_items_count: 1,
+    });
+
+    const mixedView = render(
+      <I18nProvider>
+        <TaskDetailView
+          task={mixedTask}
+          onBack={() => {}}
+          onOpenFolder={() => {
+            openedFolderCount += 1;
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(mixedView.queryByTestId("imagery-copy-path-btn-item-ok") !== null);
+    });
+    assert.ok(mixedView.queryByTestId("imagery-copy-path-btn-item-fail") === null);
+    assert.ok(mixedView.queryByText("NISAR_L2_PR_GSLC_OK_SUBSET.h5") !== null);
+    assert.ok(mixedView.queryByText("NISAR_L2_PR_GSLC_FAIL_SCENE.h5") !== null);
+    assert.ok(mixedView.getByTestId("detail-section-imagery").textContent?.includes("2026-12-13 21:11:05 UTC"));
+
+    fireEvent.click(mixedView.getByTestId("imagery-copy-path-btn-item-ok"));
+    await waitFor(() => {
+      assert.equal(clipboardWrites.length, 1);
+    });
+    assert.equal(clipboardWrites[0], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
+
+    const copyAllBtnEnabled = mixedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    assert.equal(copyAllBtnEnabled.disabled, false);
+    fireEvent.click(copyAllBtnEnabled);
+    await waitFor(() => {
+      assert.equal(clipboardWrites.length, 2);
+    });
+    assert.equal(clipboardWrites[1], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
+
+    fireEvent.click(mixedView.getByTestId("imagery-export-csv-btn"));
+    await waitFor(() => {
+      assert.ok(mixedView.queryByTestId("imagery-csv-export-success") !== null);
+    });
+    assert.equal(exportCalls.length, 1);
+    assert.equal(exportCalls[0]?.task_id, "task-mixed-89");
+    assert.equal(exportCalls[0]?.suggested_file_name, "task-mixed-89-manifest.csv");
+    const csvLines = exportCalls[0]!.csv_content.split("\n");
+    assert.equal(
+      csvLines[0],
+      "filename,scene_id,status,bytes_completed,total_bytes,acquisition_time,started_at,finished_at,file_path,error_message",
+    );
+    assert.ok(csvLines[1]?.includes('"/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5"'));
+    assert.ok(csvLines[2]?.includes('"NISAR_L2_PR_GSLC_FAIL_SCENE.h5"'));
+    assert.ok(csvLines[2]?.includes('""'), "failed item must have empty file_path");
+    assert.ok(csvLines[2]?.includes('"连接超时"'));
+
+    const banner = mixedView.getByTestId("imagery-csv-export-success");
+    assert.ok(
+      banner.textContent?.includes("清单已导出至 /mnt/EXT_DRIVE/task-mixed-89-manifest.csv"),
+    );
+    fireEvent.click(mixedView.getByTestId("imagery-csv-export-open-folder-btn"));
+    assert.equal(openedFolderCount, 1);
+
+    // 3. Error feedback when desktop CSV export fails
+    exportShouldFail = true;
+    fireEvent.click(mixedView.getByTestId("imagery-export-csv-btn"));
+    await waitFor(() => {
+      assert.ok(mixedView.queryByTestId("imagery-csv-export-error") !== null);
+    });
+    assert.ok(
+      mixedView.getByTestId("imagery-csv-export-error").textContent?.includes("PermissionDenied"),
+    );
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
     clearTestDesktopShellBridge();
   }
 });

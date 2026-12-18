@@ -4104,6 +4104,12 @@
           "x-insar-nullable": true,
           "default": null
         },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "x-insar-nullable": true,
+          "default": null
+        },
         "finished_at": {
           "type": "string",
           "format": "date-time",

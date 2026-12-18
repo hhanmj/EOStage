@@ -95,6 +95,7 @@ export function createPywebviewDesktopShellBridge(
       taskHistoryPage: async () => unavailableApplicationError(),
       taskEventPage: async () => unavailableApplicationError(),
       openTaskOutput: async () => unavailableApplicationError(),
+      exportDownloadTaskManifestCsv: async () => unavailableApplicationError(),
       listTaskConflictFiles: async () => unavailableApplicationError(),
       deleteTaskConflictFiles: async () => unavailableApplicationError(),
       updateWorkbenchSelection: async () => unavailableApplicationError(),

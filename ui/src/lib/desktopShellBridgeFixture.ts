@@ -64,6 +64,14 @@ export function createBrowserFixtureDesktopShellBridge(
       taskHistoryPage: async () => ({ ok: true, page: { page_size: 40, has_more: false, next_cursor: null, items: [] } }),
       taskEventPage: async (request) => ({ ok: true, page: { task_id: request.task_id, revision: request.expected_revision, page_size: request.page_size, has_more: false, next_before_sequence: null, items: [] } }),
       openTaskOutput: async (request) => ({ ok: true, task_id: request.task_id, revision: request.expected_revision }),
+      exportDownloadTaskManifestCsv: async (request) => {
+        const fileName = request.suggested_file_name?.trim() || `${request.task_id}-manifest.csv`;
+        return {
+          ok: true,
+          output_path: `/fixture/downloads/${fileName}`,
+          directory: "/fixture/downloads",
+        };
+      },
       listTaskConflictFiles: async (request) => ({
         ok: true,
         list: { task_id: request.task_id, files: [], total_count: 0, total_size_bytes: 0 },

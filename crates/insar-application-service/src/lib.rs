@@ -28,7 +28,11 @@ mod gacos_result_worker;
 mod gacos_service;
 mod geo_boundaries;
 mod hls_catalogue;
+mod manifest_export;
 mod network_routes;
+pub use manifest_export::{
+    ExportDownloadTaskManifestCsvRequest, ExportDownloadTaskManifestCsvResponse,
+};
 mod nisar_subset;
 mod nisar_subset_scenes;
 mod optical_delivery;
