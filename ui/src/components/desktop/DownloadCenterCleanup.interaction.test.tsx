@@ -2274,3 +2274,235 @@ test("Complete scene_ids without inline metadata still trigger page-0 auto-load,
     clearTestDesktopShellBridge();
   }
 });
+
+test("Complete multi-scene NISAR RSLC scene_ids without inline metadata triggers page-0 load and enriches summary", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  let calls = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        calls += 1;
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: request.expected_revision,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 2,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "active",
+                bytes_completed: 1024,
+                total_bytes: 2048,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "nisar-rslc-item-1",
+                  provider_id: "asf.catalog",
+                  display_name:
+                    "NISAR_L1_PR_RSLC_034_112_A_018_2005_DHDH_A_20261201T000000_20261201T000030_P05036_N_F_J_001.h5",
+                  acquisition_datetime: "2026-12-01T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: {
+                    band: "L",
+                    processing_level: "RSLC",
+                    frequencies: ["frequencyA", "frequencyB"],
+                    polarizations: ["HH", "HV"],
+                    flight_direction: "ASCENDING",
+                    relative_orbit: 112,
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+              {
+                ordinal: 1,
+                checked: true,
+                status: "queued",
+                bytes_completed: 0,
+                total_bytes: 2048,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 0,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "nisar-rslc-item-2",
+                  provider_id: "asf.catalog",
+                  display_name:
+                    "NISAR_L1_PR_RSLC_035_112_A_018_2005_DHDH_A_20261213T000000_20261213T000030_P05036_N_F_J_001.h5",
+                  acquisition_datetime: "2026-12-13T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: {
+                    band: "L",
+                    processing_level: "RSLC",
+                    frequencies: ["frequencyA", "frequencyB"],
+                    polarizations: ["HH", "HV"],
+                    flight_direction: "ASCENDING",
+                    relative_orbit: 112,
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const task = makeParentSarTask({
+      task_id: "nisar-rslc-complete-sceneids",
+      revision: 1,
+      name: "NISAR L-Band · RSLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "NISAR_L_RSLC",
+      task_type: "nisar_rslc",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      scene_ids: [
+        "NISAR_L1_PR_RSLC_034_DHDH_001.h5",
+        "NISAR_L1_PR_RSLC_035_DHDH_002.h5",
+      ],
+      scene_items: undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow task={task} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.equal(calls, 1);
+      assert.equal(
+        view.getByTestId("nisar-subset-plan-summary").textContent,
+        "频段 A+B · 极化 HH+HV · 升轨 · Track 112",
+      );
+    });
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("Returned page with mismatched result.page.revision is discarded while task stays at original revision", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  let calls = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      taskPage: async (request) => {
+        calls += 1;
+        return {
+          ok: true,
+          page: {
+            task_id: request.task_id,
+            revision: 99,
+            page_index: 0,
+            page_size: request.page_size,
+            total_count: 2,
+            source_total_bytes: null,
+            network_bytes_received: null,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "completed",
+                bytes_completed: 2048,
+                total_bytes: 2048,
+                source_total_bytes: null,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "mismatched-rev-item",
+                  provider_id: "asf.catalog",
+                  display_name: "S1A_IW_SLC__1SDV_20261201",
+                  acquisition_datetime: "2026-12-01T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: {
+                    flight_direction: "DESCENDING",
+                    relative_orbit: 99,
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const task = makeParentSarTask({
+      task_id: "s1-mismatched-page-rev",
+      revision: 1,
+      name: "Sentinel-1 SLC",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SENTINEL-1",
+      task_type: "sentinel1_slc",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      scene_ids: ["S1A_IW_SLC__1SDV_20261201", "S1B_IW_SLC__1SDV_20261207"],
+      scene_items: undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow task={task} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.equal(calls, 1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(calls, 1);
+    assert.equal(
+      view.getByTestId("nisar-subset-plan-summary").textContent,
+      "模式 IW · 极化 VV+VH",
+    );
+    assert.equal(view.container.textContent?.includes("降轨"), false);
+    assert.equal(view.container.textContent?.includes("Track 99"), false);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

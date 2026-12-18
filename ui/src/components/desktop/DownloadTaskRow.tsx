@@ -349,8 +349,7 @@ export function DownloadTaskRow({
   const needsMetadataForCompleteSceneIds =
     hasCompleteSceneIds &&
     !hasInlineItemMetadata &&
-    (!initialScienceSummary ||
-      (!isNisarTask && ((task.items_count ?? 1) > 1 || task.category === "dem_convert")));
+    (!initialScienceSummary || (task.items_count ?? 1) > 1 || task.category === "dem_convert");
   const needNisarMetaAutoLoad =
     (task.category === "scene_download" || task.category === "dem_convert") &&
     !isOrbitTask &&
