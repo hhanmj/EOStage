@@ -91,7 +91,8 @@ export function NetworkProxySettingsTab() {
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const probeEpochRef = useRef<number>(0);
-  const pendingSaveRef = useRef<Promise<void> | null>(null);
+  const pendingSaveRef = useRef<Promise<boolean> | null>(null);
+  const lastSaveSucceededRef = useRef<boolean>(true);
 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -187,27 +188,32 @@ export function NetworkProxySettingsTab() {
       portVal: string,
       targetOverrides: Record<SourceChannelId, SourceProxyOverride>,
       options?: { reportInvalid?: boolean; forceIncludeManualUrl?: boolean },
-    ) => {
+    ): Promise<boolean> => {
       const needsManualUrl = anyRouteUsesManual(targetMode, targetOverrides);
+      const hasManualInput = Boolean(hostVal.trim()) || Boolean(portVal.trim());
+      const validateManualUrl =
+        needsManualUrl ||
+        (Boolean(options?.forceIncludeManualUrl) && hasManualInput);
       const schemeVal = manualSchemeRef.current || manualScheme || "http";
 
-      if (needsManualUrl) {
+      if (validateManualUrl) {
         const fullUrl = assembleManualProxyUrl(hostVal, portVal, schemeVal);
         const check = validateProxyUrl(fullUrl);
         if (!check.ok) {
+          lastSaveSucceededRef.current = false;
           if (options?.reportInvalid) {
             const msg = check.error_zh || t("settings.network.invalidProxy");
             setValidationError(msg);
             showToast("error", msg);
           }
-          return;
+          return false;
         }
       }
 
       const nextProxyEnabled = targetMode !== "direct";
       const cleanOverrides = { ...targetOverrides };
 
-      const saveTask = enqueueNetworkSettingsMutation(async () => {
+      const saveTask = enqueueNetworkSettingsMutation(async (): Promise<boolean> => {
         if (mountedRef.current) {
           setValidationError(null);
           setIsSaving(true);
@@ -215,12 +221,13 @@ export function NetworkProxySettingsTab() {
         try {
           const fresh = await getNetworkSettings();
           if (!fresh || !fresh.ok) {
+            lastSaveSucceededRef.current = false;
             if (mountedRef.current) {
               const msg = t("settings.network.missingBaseline");
               setValidationError(msg);
               showToast("error", msg);
             }
-            return;
+            return false;
           }
 
           loadedRawSettingsRef.current = fresh;
@@ -255,8 +262,9 @@ export function NetworkProxySettingsTab() {
             serializeOverridesKey(freshOverrides) === serializeOverridesKey(cleanOverrides)
           ) {
             lastSavedSignatureRef.current = signature;
+            lastSaveSucceededRef.current = true;
             if (mountedRef.current) setLoadError(null);
-            return;
+            return true;
           }
 
           const payload: NetworkSettingsInput = {
@@ -273,12 +281,13 @@ export function NetworkProxySettingsTab() {
 
           const saved = await saveNetworkSettings(payload);
           if (!saved.ok) {
+            lastSaveSucceededRef.current = false;
             if (mountedRef.current) {
               const errMsg = t("settings.network.saveFailed", { error: saved.error });
               setValidationError(errMsg);
               showToast("error", errMsg);
             }
-            return;
+            return false;
           }
 
           const mergedSaved: NetworkSettings = {
@@ -287,12 +296,15 @@ export function NetworkProxySettingsTab() {
           };
           loadedRawSettingsRef.current = mergedSaved;
           lastSavedSignatureRef.current = signature;
+          lastSaveSucceededRef.current = true;
           if (mountedRef.current) {
             setLoadedRawSettings(mergedSaved);
             setLoadError(null);
             showToast("success", t("settings.network.autoSaved"));
           }
+          return true;
         } catch (err: any) {
+          lastSaveSucceededRef.current = false;
           if (mountedRef.current) {
             const errMsg = t("settings.network.saveFailed", {
               error: err?.message || t("settings.channels.backendError"),
@@ -300,13 +312,14 @@ export function NetworkProxySettingsTab() {
             setValidationError(errMsg);
             showToast("error", errMsg);
           }
+          return false;
         } finally {
           if (mountedRef.current) setIsSaving(false);
         }
       });
       pendingSaveRef.current = saveTask;
       try {
-        await saveTask;
+        return await saveTask;
       } finally {
         if (pendingSaveRef.current === saveTask) {
           pendingSaveRef.current = null;
@@ -402,28 +415,74 @@ export function NetworkProxySettingsTab() {
   };
 
   const handleRunConnectionTest = async () => {
+    const hadPendingDebounce = debounceTimerRef.current !== null;
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
-      if (manualProxyDirtyRef.current || anyRouteUsesManual(globalMode, sourceOverrides)) {
-        void persistNetworkSettings(globalMode, manualHost, manualPort, sourceOverrides, {
-          reportInvalid: true,
-          forceIncludeManualUrl: true,
-        });
+    }
+
+    const needsManualUrl = anyRouteUsesManual(globalMode, sourceOverrides);
+    const hasManualInput = Boolean(manualHost.trim()) || Boolean(manualPort.trim());
+    const validateManual =
+      needsManualUrl || (manualProxyDirtyRef.current && hasManualInput);
+    const schemeVal = manualSchemeRef.current || manualScheme || "http";
+    const candidateUrl = assembleManualProxyUrl(manualHost, manualPort, schemeVal);
+    if (validateManual) {
+      const check = validateProxyUrl(candidateUrl);
+      if (!check.ok) {
+        const msg = check.error_zh || t("settings.network.invalidProxy");
+        setValidationError(msg);
+        showToast("error", msg);
+        return;
       }
     }
+
     probeEpochRef.current += 1;
     const epoch = probeEpochRef.current;
     setTestingConnection(true);
     setProbeStatus(null);
-    setValidationError(null);
     try {
       while (pendingSaveRef.current && epoch === probeEpochRef.current) {
-        await pendingSaveRef.current;
+        const ok = await pendingSaveRef.current;
+        if (!ok) {
+          return;
+        }
       }
       if (!mountedRef.current || epoch !== probeEpochRef.current) {
         return;
       }
+
+      const expectedUrl = validateManual
+        ? (validateProxyUrl(candidateUrl).normalizedUrl || candidateUrl)
+        : (loadedRawSettingsRef.current?.proxy_url ?? "");
+      const persisted = loadedRawSettingsRef.current;
+      const isPersistedInSync =
+        !hadPendingDebounce &&
+        persisted !== null &&
+        lastSaveSucceededRef.current &&
+        projectProxyMode(persisted) === globalMode &&
+        persisted.proxy_enabled === (globalMode !== "direct") &&
+        serializeOverridesKey(normalizeSourceOverrides(persisted.source_overrides)) ===
+          serializeOverridesKey(sourceOverrides) &&
+        (!validateManual || (persisted.proxy_url ?? "") === expectedUrl);
+
+      if (!isPersistedInSync) {
+        const savedOk = await persistNetworkSettings(
+          globalMode,
+          manualHost,
+          manualPort,
+          sourceOverrides,
+          {
+            reportInvalid: true,
+            forceIncludeManualUrl: manualProxyDirtyRef.current || needsManualUrl,
+          },
+        );
+        if (!savedOk || !mountedRef.current || epoch !== probeEpochRef.current) {
+          return;
+        }
+      }
+
+      setValidationError(null);
       const outcome = await probeProviderConnectivity();
       if (!mountedRef.current || epoch !== probeEpochRef.current) {
         return;

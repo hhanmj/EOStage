@@ -378,3 +378,85 @@ test("invalidates stale probe results on route change/reset, discards late in-fl
   });
   assert.deepEqual(callOrder, ["save:start", "save:done", "probe:3"]);
 });
+
+test("blocks Test Connection and preserves error feedback on invalid port 0 or rejected save RPC", async () => {
+  let persisted: Record<string, unknown> = {
+    ...directSettings,
+    global_mode: "direct",
+    proxy_url: "http://127.0.0.1:7890",
+    source_overrides: {
+      gee: "manual",
+      bhoonidhi: "system",
+      earthdata: "follow_global",
+      cdse: "follow_global",
+      usgs_m2m: "follow_global",
+      dem: "follow_global",
+      gacos: "follow_global",
+      mpc: "follow_global",
+      comet_licsar: "follow_global",
+    },
+  };
+  let rejectSaves = false;
+  let probeCalls = 0;
+
+  const application = {
+    getNetworkSettings: async () => ({ ...persisted }),
+    saveNetworkSettings: async (settings: Record<string, unknown>) => {
+      if (rejectSaves) {
+        throw new Error("save_rpc_failed");
+      }
+      persisted = { ...settings };
+      return settings;
+    },
+    probeProviderConnectivity: async () => {
+      probeCalls += 1;
+      return [
+        { id: "cdse", site: "https://dataspace.copernicus.eu/", ok: true, latency_ms: 200, http_status: 200, error_code: "http_reached" },
+      ];
+    },
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application,
+  } as unknown as DesktopShellBridge);
+
+  const view = render(<ProxiedNetworkProxySettingsTab />);
+  const portInput = view.container.querySelector("#network-proxy-port") as HTMLInputElement;
+  await waitFor(() => {
+    assert.equal(portInput.value, "7890");
+  });
+
+  // 1. Invalid port 0: validation error must be preserved and probeProviderConnectivity must NEVER run
+  fireEvent.change(portInput, { target: { value: "0" } });
+  fireEvent.blur(portInput);
+  await waitFor(() => {
+    assert.match(view.container.textContent || "", /1 至 65535|between 1 and 65535/);
+  });
+
+  fireEvent.click(view.getByTestId("network-test-connection"));
+  await Promise.resolve();
+  assert.equal(probeCalls, 0);
+  assert.match(view.container.textContent || "", /1 至 65535|between 1 and 65535/);
+
+  // Fix port back to valid 7897 and let it persist cleanly
+  fireEvent.change(portInput, { target: { value: "7897" } });
+  fireEvent.blur(portInput);
+  await waitFor(() => {
+    assert.equal(persisted.proxy_url, "http://127.0.0.1:7897");
+  });
+
+  // 2. Rejected save RPC: clicking Test Connection keeps the save failure alert and never probes stale backend state
+  rejectSaves = true;
+  fireEvent.click(view.getByTestId("network-channel-select-cdse"));
+  fireEvent.click(await view.findByRole("option", { name: "系统代理" }));
+  await waitFor(() => {
+    assert.match(view.container.textContent || "", /save_rpc_failed/);
+  });
+
+  fireEvent.click(view.getByTestId("network-test-connection"));
+  await waitFor(() => {
+    assert.match(view.container.textContent || "", /save_rpc_failed/);
+  });
+  assert.equal(probeCalls, 0);
+  assert.equal((view.getByTestId("network-test-connection") as HTMLButtonElement).disabled, false);
+});
