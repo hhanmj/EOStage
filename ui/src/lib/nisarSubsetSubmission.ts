@@ -108,6 +108,8 @@ export interface UnstartedNisarSubmission {
   taskId: string;
   createdAt: string;
   confirmedRequest: DesktopNisarConfirmSubsetBatchTaskV2Request | null;
+  /** True once a submit call that may persist a paused task before starting it has been dispatched. */
+  mayHavePersistedTask?: boolean;
 }
 
 export type AbandonNisarSubmissionResult =
@@ -131,7 +133,7 @@ export async function abandonUnstartedNisarSubmission(params: {
   onError?: (err: unknown) => string;
 }): Promise<AbandonNisarSubmissionResult> {
   const { submission, readFreshOverviewTasks, cancelTask, refreshOverview, onError } = params;
-  if (!submission?.confirmedRequest) {
+  if (!submission?.confirmedRequest && !submission?.mayHavePersistedTask) {
     return { outcome: "none" };
   }
   const { taskId } = submission;

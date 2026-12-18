@@ -206,8 +206,12 @@ export function createTaskOverviewSource(
         latest = fresh;
         lastError = null;
         notifyListeners(fresh);
+        return fresh;
       }
-      return fresh;
+      if (lastError !== null || latest === null) {
+        throw lastError ?? new Error(t("shared.taskOverviewSource.refreshFailedError"));
+      }
+      return latest;
     } catch (err) {
       if (seq >= committedSeq) {
         committedSeq = seq;

@@ -8434,7 +8434,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const pending = nisarMultiLevelSubmittedTaskRef.current;
     nisarMultiLevelSubmittedTaskRef.current = null;
     setNisarMultiLevelModalSession(null);
-    if (pending?.confirmedRequest) {
+    if (pending?.confirmedRequest || pending?.mayHavePersistedTask) {
       void abandonPendingNisarMultiLevelSubmission(pending).then((result) => {
         if (result.outcome === "cancelled" || result.outcome === "already_active") {
           setTaskOutcomeNotice({ tone: "neutral", text: result.noticeText });
@@ -14659,7 +14659,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             });
             let submission = nisarMultiLevelSubmittedTaskRef.current;
             if (!submission || submission.sessionKey !== submitKey) {
-              if (submission?.confirmedRequest) {
+              if (submission?.confirmedRequest || submission?.mayHavePersistedTask) {
                 const abandoned = await abandonPendingNisarMultiLevelSubmission(submission);
                 if (abandoned.outcome === "cancel_failed") {
                   setTaskOutcomeNotice({ tone: "danger", text: abandoned.errorText });
@@ -14724,6 +14724,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               if (items.length !== targetSceneIds.length) {
                 throw new Error(translate("mapWorkbench.desktop.selectionMetadataUnavailable"));
               }
+              submission.mayHavePersistedTask = true;
               const snapshot = await createNisarSubsetTaskFromScenesV2({
                 task_id: taskId,
                 resource_id: session.resourceId ?? activeResourceIdRef.current,

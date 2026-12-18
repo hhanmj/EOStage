@@ -1285,3 +1285,237 @@ for (const scenario of ["edit_and_resubmit", "close_modal"] as const) {
     }
   });
 }
+
+for (const scenario of ["edit_and_resubmit", "close_modal"] as const) {
+  test(`direct-scene NISAR RSLC cancels persisted paused task on ${scenario} when createNisarSubsetTaskFromScenesV2 fails after persisting`, async () => {
+    cleanup();
+    setCurrentLocale("zh-CN");
+    const scopedSource = (url: string): string =>
+      `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+    const hooks = registerHooks({
+      load(url, context, nextLoad) {
+        if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+          return {
+            format: "module",
+            shortCircuit: true,
+            source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+          };
+        }
+        return nextLoad(url, context);
+      },
+    });
+    const { DesktopWorkbench } = await import("./DesktopWorkbench");
+    hooks.deregister();
+
+    const resourceId = "science.nisar.l.rslc.provisional.v1";
+    const source: SourceDescriptor = {
+      resource_id: resourceId,
+      group_id: "nisar",
+      display_name_zh: "NISAR L-Band Validated",
+      family: "sar",
+      search_mode: "sar",
+      filter_schema_id: null,
+      filter_schema_revision: null,
+      result_cap: 50,
+      accounts: [],
+      network_default: "direct",
+      availability: "available",
+      availability_reason_zh: null,
+    };
+
+    const callLog: string[] = [];
+    const submittedTaskIds: string[] = [];
+    const cancelCalls: Array<{ taskId: string; revision: number; action: string }> = [];
+    let overviewTasks: Array<Record<string, unknown>> = [];
+    let failFirstStart = true;
+
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        getWorkingAoi: async () => ({
+          source_kind: "drawn" as const,
+          geometry: {
+            type: "Polygon" as const,
+            coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+          },
+          bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+          crs: "EPSG:4326",
+          display_name: "Direct Abandon AOI",
+        }),
+        getSarDownloadPolicySettings: async () => ({
+          mode: "default",
+          default_output_root: "/opt/eostage_test/nisar_out",
+          max_concurrent_items: 2,
+          include_orbit_by_default: false,
+          include_dem_by_default: false,
+          include_gacos_by_default: false,
+        }) as never,
+        createNisarSubsetTaskFromScenesV2: async (request: Record<string, unknown>) => {
+          const taskId = String(request.task_id);
+          callLog.push(`create:${taskId}`);
+          submittedTaskIds.push(taskId);
+          if (failFirstStart) {
+            failFirstStart = false;
+            // Mirrors nisar_subset_scenes.rs:685-702: paused task persisted before start fails.
+            overviewTasks = [buildPausedNisarTaskSummary(taskId, String(request.output_root), 1)];
+            return {
+              ok: false,
+              error: "磁盘预检失败，请修改目录或重试",
+              code: "V3_APPLICATION_INVALID_REQUEST",
+            };
+          }
+          overviewTasks = [{
+            ...buildPausedNisarTaskSummary(taskId, String(request.output_root), 2),
+            status: "running",
+            active_count: 1,
+            paused_count: 0,
+          }];
+          return {
+            ok: true,
+            readiness: { contract: "application.v1", status: "ready", store_schema_version: 11 },
+            core: {
+              readiness: { schema_version: 11, ready: true },
+              workspace_context: null,
+              region_aoi: null,
+              region_aois: [],
+              dem_source_identity: null,
+              legacy_task_warnings: [],
+              workbench: null,
+              tasks: overviewTasks,
+            },
+          };
+        },
+        openGeodataQuery: async () => ({
+          ok: true,
+          dataset: "nisar_products",
+          count: 1,
+          items: [
+            {
+              id: "NISAR_L1_PR_RSLC_DIRECT_ABANDON_01",
+              title: "NISAR_L1_PR_RSLC_DIRECT_ABANDON_01",
+              datetime: "2026-12-06T22:57:43Z",
+              product_level: "RSLC",
+              product_type: "NISAR_RSLC",
+              release_tier: "validated",
+              short_name: "NISAR_L1_RSLC_V1",
+              collection_concept_id: "C3622236985-ASF",
+              crid: "P05036",
+              product_specification_version: "1.6.0",
+              frequency_a_polarization: "VV+VH",
+              href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_DIRECT_ABANDON_01.h5",
+              size_bytes: 26_000_000_000,
+              bbox: [117.1, 31.7, 117.3, 31.9],
+            },
+          ],
+        }),
+        unified: {
+          ...base.application.unified,
+          listSources: async () => [source],
+          sourceViews: async () => [],
+          taskOverview: async () => ({
+            queue: overviewTasks,
+            history_page: { items: [], page_size: 20, has_more: false, next_cursor: null },
+          }),
+          taskAction: async (taskId: string, revision: number, action: string) => {
+            callLog.push(`action:${action}:${taskId}:${revision}`);
+            cancelCalls.push({ taskId, revision, action });
+            overviewTasks = overviewTasks.map((task) =>
+              task.task_id === taskId ? { ...task, status: "cancelled", revision: revision + 1, paused_count: 0, cancelled_count: 1 } : task,
+            );
+            return { task_id: taskId, revision: revision + 1, status: "cancelled", created: false, warning: null };
+          },
+        },
+      } as unknown as typeof base.application,
+    });
+
+    const restoreScrollIntoView = stubScrollIntoView();
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      updateWorkbenchToolOptions({
+        openGeodataOutputDir: "/opt/eostage_test/nisar_out",
+        nisarProductLevel: "RSLC",
+        nisarReleaseTiers: ["validated"],
+      });
+      window.location.hash = "#/workbench";
+      view = render(
+        <I18nProvider>
+          <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+        </I18nProvider>,
+      );
+      const sourceSelect = await waitFor(() => {
+        const select = view!.getByTestId("manual-workbench").querySelector(
+          `select:has(option[value="${resourceId}"])`,
+        ) as HTMLSelectElement | null;
+        assert.ok(select);
+        return select;
+      });
+      await act(async () => fireEvent.change(sourceSelect, { target: { value: resourceId } }));
+      await waitFor(() => assert.ok(view!.container.textContent?.includes("Direct Abandon AOI")));
+      const searchButton = await waitFor(() => {
+        const btn = view!.getByTestId("btn-start-search") as HTMLButtonElement;
+        assert.equal(btn.disabled, false);
+        return btn;
+      });
+      await act(async () => fireEvent.click(searchButton));
+      const row = await waitFor(() => {
+        const el = view!.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_DIRECT_ABANDON_01"]');
+        assert.ok(el);
+        return el;
+      });
+      await act(async () => fireEvent.click(row.querySelector('button[aria-label="勾选"]')!));
+      const subsetButton = await waitFor(() => {
+        const btn = Array.from(view!.container.querySelectorAll("button")).find((candidate) =>
+          candidate.textContent?.includes("AOI 裁剪下载"),
+        ) as HTMLButtonElement | undefined;
+        assert.ok(btn);
+        assert.equal(btn.disabled, false);
+        return btn;
+      });
+      await act(async () => fireEvent.click(subsetButton));
+      const modal = await waitFor(() => view!.getByTestId("nisar-multilevel-subset-modal"));
+
+      // First submit: direct-scene persists paused task T1 then fails start.
+      await act(async () => fireEvent.click(view!.getByTestId("nisar-multilevel-submit-btn")));
+      await waitFor(() => {
+        assert.ok(modal.textContent?.includes("磁盘预检失败"));
+      });
+      assert.equal(submittedTaskIds.length, 1);
+      const firstTaskId = submittedTaskIds[0]!;
+      assert.equal(cancelCalls.length, 0);
+
+      if (scenario === "edit_and_resubmit") {
+        const outInput = view!.getByTestId("nisar-multilevel-output-input") as HTMLInputElement;
+        await act(async () => fireEvent.change(outInput, { target: { value: "/opt/eostage_test/nisar_out_2" } }));
+        await act(async () => fireEvent.click(view!.getByTestId("nisar-multilevel-submit-btn")));
+        await waitFor(() => {
+          assert.equal(view!.queryByTestId("nisar-multilevel-subset-modal"), null);
+        });
+        assert.equal(submittedTaskIds.length, 2);
+        const secondTaskId = submittedTaskIds[1]!;
+        assert.notEqual(secondTaskId, firstTaskId);
+        assert.deepEqual(cancelCalls, [{ taskId: firstTaskId, revision: 1, action: "cancel" }]);
+        const cancelIdx = callLog.indexOf(`action:cancel:${firstTaskId}:1`);
+        const secondCreateIdx = callLog.indexOf(`create:${secondTaskId}`);
+        assert.ok(cancelIdx > -1 && secondCreateIdx > cancelIdx, `expected cancel before second create, got ${callLog.join(" -> ")}`);
+      } else {
+        await act(async () => fireEvent.click(view!.getByTestId("nisar-multilevel-close-btn")));
+        await waitFor(() => {
+          assert.equal(view!.queryByTestId("nisar-multilevel-subset-modal"), null);
+        });
+        await waitFor(() => {
+          assert.deepEqual(cancelCalls, [{ taskId: firstTaskId, revision: 1, action: "cancel" }]);
+          assert.ok((view!.container.textContent ?? "").includes("已取消未启动的 NISAR AOI 裁剪任务"));
+        });
+      }
+    } finally {
+      view?.unmount();
+      cleanup();
+      clearTestDesktopShellBridge();
+      window.localStorage.clear();
+      window.location.hash = "";
+      restoreScrollIntoView();
+    }
+  });
+}
