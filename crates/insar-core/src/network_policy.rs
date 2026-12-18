@@ -169,6 +169,57 @@ pub fn default_source_overrides() -> BTreeMap<NetworkSourceChannel, SourceProxyO
     map
 }
 
+pub fn all_follow_global_source_overrides() -> BTreeMap<NetworkSourceChannel, SourceProxyOverride> {
+    let mut map = BTreeMap::new();
+    for channel in NetworkSourceChannel::ALL {
+        map.insert(channel, SourceProxyOverride::FollowGlobal);
+    }
+    map
+}
+
+/// Resolves `(global_mode, source_overrides)` for fresh/v2 configs and legacy
+/// two-field (`proxy_enabled`, `proxy_url`) configs without forcing legacy
+/// explicit `direct` or explicit `manual` users onto `system` overrides.
+pub fn resolve_legacy_or_v2_network_mode_and_overrides(
+    explicit_global_mode: Option<GlobalProxyMode>,
+    has_explicit_overrides: bool,
+    proxy_enabled: Option<bool>,
+    proxy_url: &str,
+) -> (
+    GlobalProxyMode,
+    BTreeMap<NetworkSourceChannel, SourceProxyOverride>,
+) {
+    let has_manual_url = !proxy_url.trim().is_empty();
+    if let Some(mode) = explicit_global_mode {
+        return (mode, default_source_overrides());
+    }
+    if has_explicit_overrides {
+        let mode = match (proxy_enabled, has_manual_url) {
+            (Some(true), true) | (None, true) => GlobalProxyMode::Manual,
+            (Some(true), false) => GlobalProxyMode::System,
+            _ => GlobalProxyMode::Direct,
+        };
+        return (mode, default_source_overrides());
+    }
+    match (proxy_enabled, has_manual_url) {
+        // Legacy explicit manual proxy -> keep all channels (including GEE/Bhoonidhi)
+        // following the configured manual proxy.
+        (Some(true), true) | (None, true) => (
+            GlobalProxyMode::Manual,
+            all_follow_global_source_overrides(),
+        ),
+        // Legacy explicit direct setting -> keep all channels following Direct
+        // (do not flip GEE/Bhoonidhi to System).
+        (Some(false), _) => (
+            GlobalProxyMode::Direct,
+            all_follow_global_source_overrides(),
+        ),
+        // Legacy default system proxy (`proxy_enabled: true`, empty `proxy_url`)
+        // and fresh installs -> smart per-channel defaults.
+        (Some(true) | None, false) => (GlobalProxyMode::Direct, default_source_overrides()),
+    }
+}
+
 /// Resolved effective proxy policy for one channel or request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedProxyPolicy {
@@ -409,24 +460,15 @@ impl ParsedNetworkProxyFile {
                 }
             });
 
-        let global_mode = if let Some(mode) = explicit_mode {
-            mode
-        } else if let Some(proxy_enabled) = doc.get("proxy_enabled").and_then(|v| v.as_bool()) {
-            if !proxy_enabled {
-                GlobalProxyMode::Direct
-            } else if proxy_url.is_empty() {
-                GlobalProxyMode::System
-            } else {
-                GlobalProxyMode::Manual
-            }
-        } else if !proxy_url.is_empty() {
-            GlobalProxyMode::Manual
-        } else {
-            GlobalProxyMode::Direct
-        };
-
-        let mut source_overrides = default_source_overrides();
-        if let Some(map) = doc.get("source_overrides").and_then(|v| v.as_object()) {
+        let proxy_enabled = doc.get("proxy_enabled").and_then(|v| v.as_bool());
+        let raw_overrides = doc.get("source_overrides").and_then(|v| v.as_object());
+        let (global_mode, mut source_overrides) = resolve_legacy_or_v2_network_mode_and_overrides(
+            explicit_mode,
+            raw_overrides.is_some(),
+            proxy_enabled,
+            &proxy_url,
+        );
+        if let Some(map) = raw_overrides {
             for (k, v) in map {
                 if let (Some(ch), Some(ov_str)) = (NetworkSourceChannel::from_id(k), v.as_str()) {
                     let ov = match ov_str.trim().to_ascii_lowercase().as_str() {
@@ -727,34 +769,75 @@ mod tests {
 
     #[test]
     fn legacy_two_field_json_preserves_backward_compatibility() {
+        // 1. Fresh install (empty JSON) -> smart default (Direct global, System GEE/Bhoonidhi)
+        let fresh = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({}));
+        assert_eq!(fresh.global_proxy_mode(), GlobalProxyMode::Direct);
+        assert_eq!(
+            resolve_channel_proxy(&fresh, NetworkSourceChannel::Gee),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&fresh, NetworkSourceChannel::Bhoonidhi),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&fresh, NetworkSourceChannel::Earthdata),
+            ResolvedProxyPolicy::Direct
+        );
+
+        // 2. Legacy default system proxy (`proxy_enabled: true`, empty `proxy_url`) -> smart default
+        let legacy_system = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({
+            "proxy_enabled": true,
+            "proxy_url": ""
+        }));
+        assert_eq!(legacy_system.global_proxy_mode(), GlobalProxyMode::Direct);
+        assert_eq!(
+            resolve_channel_proxy(&legacy_system, NetworkSourceChannel::Gee),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&legacy_system, NetworkSourceChannel::Bhoonidhi),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&legacy_system, NetworkSourceChannel::Cdse),
+            ResolvedProxyPolicy::Direct
+        );
+
+        // 3. Legacy explicit manual proxy -> ALL channels keep using configured manual proxy
         let legacy_manual = serde_json::json!({
             "proxy_enabled": true,
             "proxy_url": "http://127.0.0.1:7890"
         });
         let parsed = ParsedNetworkProxyFile::from_json_value(&legacy_manual);
         assert_eq!(parsed.global_proxy_mode(), GlobalProxyMode::Manual);
-        assert_eq!(
-            resolve_channel_proxy(&parsed, NetworkSourceChannel::Earthdata),
-            ResolvedProxyPolicy::Manual("http://127.0.0.1:7890".to_owned())
-        );
-        assert_eq!(
-            resolve_channel_proxy(&parsed, NetworkSourceChannel::Gee),
-            ResolvedProxyPolicy::System
-        );
+        for ch in NetworkSourceChannel::ALL {
+            assert_eq!(
+                resolve_channel_proxy(&parsed, ch),
+                ResolvedProxyPolicy::Manual("http://127.0.0.1:7890".to_owned()),
+                "legacy explicit manual must keep {ch:?} on manual proxy"
+            );
+        }
 
+        // 4. Legacy explicit direct -> ALL channels stay Direct (do not flip GEE/Bhoonidhi)
         let legacy_direct = serde_json::json!({
             "proxy_enabled": false,
             "proxy_url": ""
         });
         let parsed_direct = ParsedNetworkProxyFile::from_json_value(&legacy_direct);
         assert_eq!(parsed_direct.global_proxy_mode(), GlobalProxyMode::Direct);
+        for ch in NetworkSourceChannel::ALL {
+            assert_eq!(
+                resolve_channel_proxy(&parsed_direct, ch),
+                ResolvedProxyPolicy::Direct,
+                "legacy explicit direct must keep {ch:?} direct"
+            );
+        }
+
+        // 5. Port 0 is rejected by ManualProxy::from_url
         assert_eq!(
-            resolve_channel_proxy(&parsed_direct, NetworkSourceChannel::Earthdata),
-            ResolvedProxyPolicy::Direct
-        );
-        assert_eq!(
-            resolve_channel_proxy(&parsed_direct, NetworkSourceChannel::Bhoonidhi),
-            ResolvedProxyPolicy::System
+            ManualProxy::from_url("http://127.0.0.1:0").unwrap_err(),
+            "invalid_proxy_port"
         );
     }
 }

@@ -159,3 +159,59 @@ test("per-channel routing renders all 8 channels with GEE and Bhoonidhi default 
     assert.equal(savedPayloads[2]!.global_mode, "direct");
   });
 });
+
+test("preserves https proxy scheme across edits and rejects port 0 on blur", async () => {
+  let persisted: Record<string, unknown> = {
+    ...directSettings,
+    global_mode: "direct",
+    proxy_enabled: false,
+    proxy_url: "https://proxy.example:8443",
+    source_overrides: {
+      gee: "manual",
+      bhoonidhi: "system",
+      earthdata: "follow_global",
+      cdse: "follow_global",
+      usgs_m2m: "follow_global",
+      dem: "follow_global",
+      gacos: "follow_global",
+      mpc: "follow_global",
+    },
+  };
+  const savedPayloads: Record<string, unknown>[] = [];
+  const application = {
+    getNetworkSettings: async () => ({ ...persisted }),
+    saveNetworkSettings: async (settings: Record<string, unknown>) => {
+      savedPayloads.push(settings);
+      persisted = { ...settings };
+      return settings;
+    },
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application,
+  } as unknown as DesktopShellBridge);
+
+  const view = render(<ProxiedNetworkProxySettingsTab />);
+  const hostInput = view.container.querySelector("#network-proxy-host") as HTMLInputElement;
+  const portInput = view.container.querySelector("#network-proxy-port") as HTMLInputElement;
+  await waitFor(() => {
+    assert.equal(hostInput.value, "proxy.example");
+    assert.equal(portInput.value, "8443");
+  });
+
+  // Changing port preserves `https://` scheme instead of downgrading to `http://`
+  fireEvent.change(portInput, { target: { value: "9443" } });
+  fireEvent.blur(portInput);
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 1);
+    assert.equal(savedPayloads[0]!.proxy_url, "https://proxy.example:9443");
+  });
+
+  // Entering port 0 shows validation error and does not save invalid `:0`
+  fireEvent.change(portInput, { target: { value: "0" } });
+  fireEvent.blur(portInput);
+  await waitFor(() => {
+    assert.match(view.container.textContent || "", /1 至 65535|between 1 and 65535/);
+  });
+  assert.equal(savedPayloads.length, 1);
+});

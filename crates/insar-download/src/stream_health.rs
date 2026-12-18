@@ -3,10 +3,13 @@
 //! buffered syscalls cannot manufacture a huge baseline.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_NO_BYTE_STALL_TIMEOUT: Duration = Duration::from_secs(25);
 pub(crate) const STALL_SPEED_RESET_INTERVAL: Duration = Duration::from_secs(2);
+const WATCHDOG_POLL_TIMEOUT_MSG: &str = "watchdog poll interval elapsed";
 
 /// Tracks sustained 0-byte stalls on an active HTTP response body stream so a
 /// half-open TCP socket (for example when a proxy or TUN drops mid-stream)
@@ -87,17 +90,27 @@ pub(crate) fn is_io_timeout(err: &std::io::Error) -> bool {
     false
 }
 
+pub(crate) fn is_watchdog_poll_timeout(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::TimedOut && err.to_string() == WATCHDOG_POLL_TIMEOUT_MSG
+}
+
 /// Non-blocking-poll wrapper around a blocking `reqwest::blocking::Response`
 /// body reader. Decouples slow or hung socket reads from consumer loops so stall
 /// timeouts and cancellations trigger within a bounded interval even on a
-/// half-open TCP socket.
+/// half-open TCP socket. Callers MUST also configure the underlying HTTP client's
+/// `read_timeout` / `.timeout(...)` to match `stall_timeout` so the background
+/// socket read unblocks cleanly with `TimedOut` instead of remaining blocked.
 pub(crate) enum WatchdogStreamReader {
     Direct(reqwest::blocking::Response),
     Channel {
         rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+        shutdown: Arc<AtomicBool>,
+        eof_seen: bool,
         pending: Vec<u8>,
         pending_offset: usize,
         poll_interval: Duration,
+        #[cfg(test)]
+        reader_handle: Option<std::thread::JoinHandle<()>>,
     },
 }
 
@@ -112,23 +125,34 @@ impl WatchdogStreamReader {
             return Self::Direct(response);
         }
         let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
         let read_cap = buf_cap.clamp(4 * 1024, 1024 * 1024);
-        std::thread::spawn(move || {
+        let _handle = std::thread::spawn(move || {
             let mut resp = response;
             let mut local = vec![0_u8; read_cap];
             loop {
+                if worker_shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 match resp.read(&mut local) {
                     Ok(0) => {
-                        let _ = tx.send(Ok(Vec::new()));
+                        if !worker_shutdown.load(Ordering::Acquire) {
+                            let _ = tx.send(Ok(Vec::new()));
+                        }
                         break;
                     }
                     Ok(n) => {
-                        if tx.send(Ok(local[..n].to_vec())).is_err() {
+                        if worker_shutdown.load(Ordering::Acquire)
+                            || tx.send(Ok(local[..n].to_vec())).is_err()
+                        {
                             break;
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(err));
+                        if !worker_shutdown.load(Ordering::Acquire) {
+                            let _ = tx.send(Err(err));
+                        }
                         break;
                     }
                 }
@@ -138,14 +162,34 @@ impl WatchdogStreamReader {
             (window / 3).clamp(Duration::from_millis(15), Duration::from_millis(250));
         Self::Channel {
             rx,
+            shutdown,
+            eof_seen: false,
             pending: Vec::new(),
             pending_offset: 0,
             poll_interval,
+            #[cfg(test)]
+            reader_handle: Some(_handle),
         }
     }
 
     pub(crate) fn is_direct(&self) -> bool {
         matches!(self, Self::Direct(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_reader_handle_for_test(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Channel { reader_handle, .. } => reader_handle.take(),
+        }
+    }
+}
+
+impl Drop for WatchdogStreamReader {
+    fn drop(&mut self) {
+        if let Self::Channel { shutdown, .. } = self {
+            shutdown.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -155,9 +199,12 @@ impl Read for WatchdogStreamReader {
             Self::Direct(resp) => resp.read(out),
             Self::Channel {
                 rx,
+                shutdown: _,
+                eof_seen,
                 pending,
                 pending_offset,
                 poll_interval,
+                ..
             } => {
                 if *pending_offset < pending.len() {
                     let avail = &pending[*pending_offset..];
@@ -170,9 +217,13 @@ impl Read for WatchdogStreamReader {
                     }
                     return Ok(take);
                 }
+                if *eof_seen {
+                    return Ok(0);
+                }
                 match rx.recv_timeout(*poll_interval) {
                     Ok(Ok(chunk)) => {
                         if chunk.is_empty() {
+                            *eof_seen = true;
                             return Ok(0);
                         }
                         let take = chunk.len().min(out.len());
@@ -186,9 +237,18 @@ impl Read for WatchdogStreamReader {
                     Ok(Err(err)) => Err(err),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "watchdog poll interval elapsed",
+                        WATCHDOG_POLL_TIMEOUT_MSG,
                     )),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(0),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if *eof_seen {
+                            Ok(0)
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "stream reader disconnected unexpectedly",
+                            ))
+                        }
+                    }
                 }
             }
         }
@@ -418,5 +478,90 @@ mod tests {
         wd.record_bytes(1, start + Duration::from_secs(26));
         assert!(!wd.is_stalled(start + Duration::from_secs(40)));
         assert!(wd.is_stalled(start + Duration::from_secs(51)));
+    }
+
+    #[test]
+    fn watchdog_stream_reader_exits_cleanly_on_peer_close_and_bounded_socket_stall() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // Conn 1: send headers + full body and close cleanly (EOF).
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nHELLO",
+                );
+                let _ = s.flush();
+            }
+            // Conn 2: send partial body then stall past bounded socket timeout.
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nHALF",
+                );
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(120))
+            .build()
+            .unwrap();
+
+        // 1. Peer close returns EOF cleanly and worker exits.
+        let resp1 = client.get(format!("http://{addr}/eof")).send().unwrap();
+        let mut reader1 = WatchdogStreamReader::new(resp1, true, 4096, Duration::from_millis(120));
+        let handle1 = reader1.take_reader_handle_for_test().unwrap();
+        let mut body1 = Vec::new();
+        reader1.read_to_end(&mut body1).unwrap();
+        assert_eq!(&body1, b"HELLO");
+        drop(reader1);
+        handle1
+            .join()
+            .expect("peer close must finish reader thread cleanly");
+
+        // 2. Half-open stall unblocks within bounded socket timeout and terminates reader thread without leaking.
+        let resp2 = client.get(format!("http://{addr}/stall")).send().unwrap();
+        let mut reader2 = WatchdogStreamReader::new(resp2, true, 4096, Duration::from_millis(120));
+        let handle2 = reader2.take_reader_handle_for_test().unwrap();
+        let mut buf = [0u8; 32];
+        let first = reader2.read(&mut buf).unwrap();
+        assert_eq!(&buf[..first], b"HALF");
+        loop {
+            match reader2.read(&mut buf) {
+                Ok(0) => panic!("unexpected clean EOF on stalled truncated body"),
+                Ok(_) => {}
+                Err(err) if is_watchdog_poll_timeout(&err) => continue,
+                Err(err) => {
+                    assert!(
+                        is_io_timeout(&err),
+                        "expected socket timeout error, got {err}"
+                    );
+                    break;
+                }
+            }
+        }
+        drop(reader2);
+        handle2
+            .join()
+            .expect("stalled socket read must exit cleanly without leaking blocked thread");
+        let _ = server.join();
     }
 }

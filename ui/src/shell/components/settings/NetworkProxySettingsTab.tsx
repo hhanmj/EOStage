@@ -19,8 +19,10 @@ import {
   PROXY_MODE_OPTIONS,
   KNOWN_NETWORK_SOURCES,
   SOURCE_OVERRIDE_OPTIONS,
+  assembleManualProxyUrl,
   getDefaultSourceOverrides,
   normalizeSourceOverrides,
+  parseManualProxyFields,
   resolveEffectiveChannelMode,
   validateProxyUrl,
   TEST_ENDPOINTS,
@@ -51,27 +53,8 @@ type SaveToast = {
   message: string;
 } | null;
 
-function manualFieldsFromSettings(settings: NetworkSettings | null): {
-  host: string;
-  port: string;
-  hasPersistedUrl: boolean;
-} {
-  const raw = settings?.proxy_url?.trim() || "";
-  if (raw) {
-    try {
-      const candidate =
-        raw.startsWith("http://") || raw.startsWith("https://") ? raw : `http://${raw}`;
-      const url = new URL(candidate);
-      return {
-        host: url.hostname || "127.0.0.1",
-        port: url.port || "7890",
-        hasPersistedUrl: true,
-      };
-    } catch {
-      // Keep defaults when malformed.
-    }
-  }
-  return { host: "127.0.0.1", port: "7890", hasPersistedUrl: false };
+function manualFieldsFromSettings(settings: NetworkSettings | null) {
+  return parseManualProxyFields(settings?.proxy_url);
 }
 
 function anyRouteUsesManual(
@@ -93,6 +76,8 @@ export function NetworkProxySettingsTab() {
   const [globalMode, setGlobalMode] = useState<GlobalProxyMode>(
     cachedSettings ? projectProxyMode(cachedSettings) : DEFAULT_GLOBAL_PROXY_MODE,
   );
+  const [manualScheme, setManualScheme] = useState(cachedManual.scheme);
+  const manualSchemeRef = useRef(cachedManual.scheme);
   const [manualHost, setManualHost] = useState(cachedManual.host);
   const [manualPort, setManualPort] = useState(cachedManual.port);
   const [sourceOverrides, setSourceOverrides] = useState<
@@ -154,6 +139,8 @@ export function NetworkProxySettingsTab() {
           }
           const loadedManual = manualFieldsFromSettings(net);
           if (loadedManual.hasPersistedUrl && !manualProxyDirtyRef.current) {
+            manualSchemeRef.current = loadedManual.scheme;
+            setManualScheme(loadedManual.scheme);
             setManualHost(loadedManual.host);
             setManualPort(loadedManual.port);
           }
@@ -194,9 +181,10 @@ export function NetworkProxySettingsTab() {
       options?: { reportInvalid?: boolean; forceIncludeManualUrl?: boolean },
     ) => {
       const needsManualUrl = anyRouteUsesManual(targetMode, targetOverrides);
+      const schemeVal = manualSchemeRef.current || manualScheme || "http";
 
       if (needsManualUrl) {
-        const fullUrl = `http://${hostVal.trim()}:${portVal.trim()}`;
+        const fullUrl = assembleManualProxyUrl(hostVal, portVal, schemeVal);
         const check = validateProxyUrl(fullUrl);
         if (!check.ok) {
           if (options?.reportInvalid) {
@@ -239,9 +227,9 @@ export function NetworkProxySettingsTab() {
             Boolean(fresh.proxy_url?.trim());
           let nextProxyUrl = "";
           if (needsManualUrl) {
-            nextProxyUrl = `http://${hostVal.trim()}:${portVal.trim()}`;
+            nextProxyUrl = assembleManualProxyUrl(hostVal, portVal, schemeVal);
           } else if (keepManualUrl && hostVal.trim() && portVal.trim()) {
-            const candidate = `http://${hostVal.trim()}:${portVal.trim()}`;
+            const candidate = assembleManualProxyUrl(hostVal, portVal, schemeVal);
             if (validateProxyUrl(candidate).ok) {
               nextProxyUrl = candidate;
             }
@@ -363,9 +351,13 @@ export function NetworkProxySettingsTab() {
     );
   };
 
-  const scheduleManualAutoSave = (nextHost: string, nextPort: string) => {
+  const scheduleManualAutoSave = (nextHost: string, nextPort: string, schemeOverride?: string) => {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    const fullUrl = `http://${nextHost.trim()}:${nextPort.trim()}`;
+    const fullUrl = assembleManualProxyUrl(
+      nextHost,
+      nextPort,
+      schemeOverride ?? manualSchemeRef.current,
+    );
     if (!validateProxyUrl(fullUrl).ok) return;
     debounceTimerRef.current = setTimeout(() => {
       void persistNetworkSettings(globalMode, nextHost, nextPort, sourceOverrides, {
@@ -526,10 +518,20 @@ export function NetworkProxySettingsTab() {
                     value={manualHost}
                     onChange={(e) => {
                       const next = e.target.value;
+                      const explicitScheme = next.trim().match(/^([a-z][a-z0-9+.-]*):\/\//i);
+                      if (explicitScheme) {
+                        const normalizedScheme = explicitScheme[1].toLowerCase();
+                        manualSchemeRef.current = normalizedScheme;
+                        setManualScheme(normalizedScheme);
+                      }
                       manualProxyDirtyRef.current = true;
                       setManualHost(next);
                       setValidationError(null);
-                      scheduleManualAutoSave(next, manualPort);
+                      scheduleManualAutoSave(
+                        next,
+                        manualPort,
+                        explicitScheme ? explicitScheme[1].toLowerCase() : undefined,
+                      );
                     }}
                     onBlur={handleManualBlur}
                     className="eo-settings-input w-full font-mono text-[13px] placeholder:font-sans"

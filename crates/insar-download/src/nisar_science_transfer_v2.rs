@@ -3771,7 +3771,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         transfer_progress(NisarScienceTransferProgressV2::Stalled);
                         last_stalled_emit_at = now;
                     }
-                    if stall_watchdog.is_stalled(now) {
+                    if !crate::stream_health::is_watchdog_poll_timeout(err)
+                        || stall_watchdog.is_stalled(now)
+                    {
                         transfer_progress(NisarScienceTransferProgressV2::Stalled);
                         return failure_with(
                             NisarSubsetScienceTransferErrorV2::ScienceTransferIncomplete,

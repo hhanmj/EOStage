@@ -3,11 +3,14 @@ import test from "node:test";
 import {
   DEFAULT_GLOBAL_PROXY_MODE,
   KNOWN_NETWORK_SOURCES,
+  assembleManualProxyUrl,
   getDefaultNetworkProxySettings,
   normalizeSourceOverrides,
+  parseManualProxyFields,
   resolveEffectiveChannelMode,
   projectProxyMode,
   proxyFieldsForMode,
+  validateProxyUrl,
   PROBE_ERROR_REASONS,
   TEST_ENDPOINTS,
 } from "./networkSettingsLogic.ts";
@@ -136,4 +139,27 @@ test("every non-green probe error code has a hover reason", () => {
   ]) {
     assert.ok(PROBE_ERROR_REASONS[code], `${code} needs a reason`);
   }
+});
+
+test("preserves https/socks schemes and rejects port 0 in proxy validation", () => {
+  const parsedHttps = parseManualProxyFields("https://proxy.example:443");
+  assert.equal(parsedHttps.scheme, "https");
+  assert.equal(parsedHttps.host, "proxy.example");
+  assert.equal(parsedHttps.port, "443");
+  assert.equal(
+    assembleManualProxyUrl(parsedHttps.host, "8443", parsedHttps.scheme),
+    "https://proxy.example:8443",
+  );
+  assert.equal(
+    assembleManualProxyUrl("socks5://127.0.0.1", "1080", "http"),
+    "socks5://127.0.0.1:1080",
+  );
+  assert.equal(
+    assembleManualProxyUrl("127.0.0.1", "7897"),
+    "http://127.0.0.1:7897",
+  );
+  assert.equal(validateProxyUrl("https://127.0.0.1:443").ok, true);
+  assert.equal(validateProxyUrl("socks5://127.0.0.1:1080").ok, true);
+  assert.equal(validateProxyUrl("http://127.0.0.1:0").ok, false);
+  assert.equal(validateProxyUrl("https://127.0.0.1:0").ok, false);
 });

@@ -1170,7 +1170,7 @@ fn default_asf_ssl_verify() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ApplicationNetworkSettings {
     #[serde(default)]
@@ -1196,6 +1196,71 @@ pub struct ApplicationNetworkSettings {
     pub tianditu_token: String,
     #[serde(default = "default_asf_ssl_verify")]
     pub asf_ssl_verify: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplicationNetworkSettingsWire {
+    #[serde(default)]
+    proxy_enabled: Option<bool>,
+    #[serde(default)]
+    proxy_url: String,
+    #[serde(default)]
+    global_mode: Option<insar_core::GlobalProxyMode>,
+    #[serde(default)]
+    source_overrides: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    #[serde(default = "default_cache_enabled")]
+    cache_enabled: bool,
+    #[serde(default)]
+    cache_dir: String,
+    #[serde(default = "default_cache_limit_mb")]
+    cache_limit_mb: u64,
+    #[serde(default)]
+    tianditu_token: String,
+    #[serde(default = "default_asf_ssl_verify")]
+    asf_ssl_verify: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for ApplicationNetworkSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ApplicationNetworkSettingsWire::deserialize(deserializer)?;
+        let (resolved_mode, mut source_overrides) =
+            insar_core::resolve_legacy_or_v2_network_mode_and_overrides(
+                wire.global_mode,
+                wire.source_overrides.is_some(),
+                wire.proxy_enabled,
+                &wire.proxy_url,
+            );
+        if let Some(raw_overrides) = wire.source_overrides {
+            for (channel_id, raw_value) in raw_overrides {
+                // Ignore unknown channel keys cleanly for forward compatibility.
+                let Some(channel) = insar_core::NetworkSourceChannel::from_id(&channel_id) else {
+                    continue;
+                };
+                let parsed_override: insar_core::SourceProxyOverride =
+                    serde_json::from_value(raw_value).map_err(|err| {
+                        serde::de::Error::custom(format!(
+                            "invalid source_overrides[{channel_id}]: {err}"
+                        ))
+                    })?;
+                source_overrides.insert(channel, parsed_override);
+            }
+        }
+        Ok(Self {
+            proxy_enabled: resolved_mode != insar_core::GlobalProxyMode::Direct,
+            proxy_url: wire.proxy_url,
+            global_mode: Some(resolved_mode),
+            source_overrides,
+            cache_enabled: wire.cache_enabled,
+            cache_dir: wire.cache_dir,
+            cache_limit_mb: wire.cache_limit_mb,
+            tianditu_token: wire.tianditu_token,
+            asf_ssl_verify: wire.asf_ssl_verify,
+        })
+    }
 }
 
 /// One provider entry endpoint's connectivity probe outcome, serialized to the
@@ -5632,8 +5697,7 @@ impl ApplicationService {
     }
 
     pub fn ordinary_proxy_policy(&self) -> insar_core::ProxyPolicy {
-        self.channel_policy(insar_core::NetworkSourceChannel::Cdse)
-            .route()
+        insar_core::resolve_global_proxy(&self.network_settings_or_default()).to_proxy_policy()
     }
 
     pub fn channel_proxy_policy(
@@ -14334,16 +14398,18 @@ pub(crate) fn validate_network_settings(
     // failure rejected every such save, which the settings UI then silently
     // dropped as a generic backend error.
     if !settings.proxy_url.trim().is_empty() {
-        let url = Url::parse(settings.proxy_url.trim())
+        let trimmed = settings.proxy_url.trim();
+        let url = Url::parse(trimmed)
             .map_err(|_| invalid_request("proxy_url must contain an HTTP proxy host and port"))?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
-            || url.port().is_none()
+            || matches!(url.port(), None | Some(0))
             || !url.username().is_empty()
             || url.password().is_some()
             || url.path() != "/"
             || url.query().is_some()
             || url.fragment().is_some()
+            || insar_core::ManualProxy::from_url(trimmed).is_err()
         {
             return Err(invalid_request(
                 "proxy_url must contain only an HTTP proxy host and port",

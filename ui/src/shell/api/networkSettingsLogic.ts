@@ -107,6 +107,58 @@ export function getDefaultNetworkProxySettings(): NetworkProxySettings {
   };
 }
 
+export interface ParsedManualProxyFields {
+  scheme: string;
+  host: string;
+  port: string;
+  hasPersistedUrl: boolean;
+}
+
+const SUPPORTED_PROXY_SCHEMES = new Set(["http", "https", "socks5", "socks5h"]);
+
+export function parseManualProxyFields(rawUrl?: string | null): ParsedManualProxyFields {
+  const raw = rawUrl?.trim() || "";
+  if (raw) {
+    const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):\/\/(.+)$/i);
+    const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : "http";
+    const authority = schemeMatch ? schemeMatch[2] : raw;
+    if (SUPPORTED_PROXY_SCHEMES.has(scheme)) {
+      const explicitPortMatch = authority.match(/^(?:\[[^\]]+\]|[^/:]+):(\d+)(?:\/.*)?$/);
+      try {
+        const parsed = new URL(`http://${authority}`);
+        const host = parsed.hostname || "127.0.0.1";
+        const port = explicitPortMatch?.[1] || parsed.port || "7890";
+        return {
+          scheme,
+          host,
+          port,
+          hasPersistedUrl: true,
+        };
+      } catch {
+        // Keep defaults when malformed.
+      }
+    }
+  }
+  return { scheme: "http", host: "127.0.0.1", port: "7890", hasPersistedUrl: false };
+}
+
+export function assembleManualProxyUrl(
+  host: string,
+  port: string,
+  defaultScheme = "http",
+): string {
+  const trimmedHost = host.trim();
+  const trimmedPort = port.trim();
+  if (!trimmedHost || !trimmedPort) return "";
+  const schemeMatch = trimmedHost.match(/^([a-z][a-z0-9+.-]*):\/\/(.*)$/i);
+  const scheme = schemeMatch
+    ? schemeMatch[1].toLowerCase()
+    : defaultScheme.trim().toLowerCase() || "http";
+  const cleanHost = (schemeMatch ? schemeMatch[2] : trimmedHost).replace(/\/+$/, "");
+  if (!cleanHost) return "";
+  return `${scheme}://${cleanHost}:${trimmedPort}`;
+}
+
 export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
@@ -121,23 +173,33 @@ export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: stri
     };
   }
 
-  // 2. 检查协议及显式端口
-  const urlCandidate =
-    trimmed.startsWith("http://") || trimmed.startsWith("https://")
-      ? trimmed
-      : `http://${trimmed}`;
+  // 2. 检查协议及显式端口（保留 https / socks5 / socks5h，不再被改写为 http://）
+  const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\/(.*)$/i);
+  const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : "http";
+  if (!SUPPORTED_PROXY_SCHEMES.has(scheme)) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+  }
+  const authority = schemeMatch ? schemeMatch[2] : trimmed;
+  if (!authority) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+  }
 
+  const explicitPortMatch = authority.match(/^(?:\[[^\]]+\]|[^/:]+):(\d+)$/);
   try {
-    const parsed = new URL(urlCandidate);
-    if (!parsed.port) {
+    const parsed = new URL(`http://${authority}`);
+    const portText = explicitPortMatch?.[1] || parsed.port;
+    if (!portText) {
       return {
         ok: false,
         error_zh: t("shared.networkSettings.missingPortError"),
       };
     }
-    const portNum = Number(parsed.port);
-    if (isNaN(portNum) || portNum < 1 || portNum > 65535) {
+    const portNum = Number(portText);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
       return { ok: false, error_zh: t("shared.networkSettings.invalidPortRangeError") };
+    }
+    if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
     }
     return { ok: true };
   } catch (_e) {

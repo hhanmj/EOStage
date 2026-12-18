@@ -1022,16 +1022,27 @@ struct HttpClientBundle {
     uncredentialed_client: OnceLock<Client>,
 }
 
+fn effective_client_read_timeout(
+    options_timeout: Duration,
+    no_byte_stall_timeout: Duration,
+) -> Duration {
+    options_timeout
+        .min(no_byte_stall_timeout)
+        .max(Duration::from_millis(25))
+}
+
 fn build_primary_client(
     options: TransferOptions,
     proxy_policy: ProxyPolicy,
     cookie_jar: Arc<Jar>,
+    no_byte_stall_timeout: Duration,
 ) -> Result<Client, reqwest::Error> {
+    let read_timeout = effective_client_read_timeout(options.timeout, no_byte_stall_timeout);
     insar_provider::network_proxy::blocking_builder_with_proxy(
         Client::builder()
             .redirect(Policy::none())
             .cookie_provider(cookie_jar)
-            .timeout(options.timeout)
+            .timeout(read_timeout)
             .connect_timeout(options.timeout.min(Duration::from_secs(30))),
         proxy_policy,
     )
@@ -1481,9 +1492,14 @@ impl HttpTransfer {
             return Err(TransferRequestError::InvalidOptions);
         }
         let cookie_jar = Arc::new(Jar::default());
-        let client = build_primary_client(options, proxy_policy, cookie_jar.clone())
-            .map_err(|_| TransferRequestError::ClientBuild)?;
         let engine_config = TransferEngineRuntimeConfig::default();
+        let client = build_primary_client(
+            options,
+            proxy_policy,
+            cookie_jar.clone(),
+            engine_config.no_byte_stall_timeout,
+        )
+        .map_err(|_| TransferRequestError::ClientBuild)?;
         Ok(Self {
             clients: std::sync::RwLock::new(HttpClientBundle {
                 client,
@@ -1521,6 +1537,11 @@ impl HttpTransfer {
         clients
             .range_client
             .get_or_init(|| {
+                let read_timeout = effective_client_read_timeout(
+                    self.options.timeout,
+                    self.engine_config.no_byte_stall_timeout,
+                )
+                .min(Duration::from_secs(30));
                 let range_client = Client::builder()
                     .redirect(Policy::none())
                     // Earthdata/ASF cumulus objects resolve through an EDL OAuth 302
@@ -1530,10 +1551,9 @@ impl HttpTransfer {
                     // reqwest blocking timeouts apply independently to connect, send,
                     // and each body read. Continuous progress therefore resets this
                     // idle-I/O bound; it is not a total deadline for the Range body.
-                    // Earthdata/ASF EDL OAuth redirects and Bhoonidhi proxy hops can
-                    // spend several seconds waiting on response headers, so allow up
-                    // to 30s per phase/read while still bounded by `self.options.timeout`.
-                    .timeout(self.options.timeout.min(Duration::from_secs(30)))
+                    // Bound by `no_byte_stall_timeout` (default 25s, injectable in tests)
+                    // so half-open TCP reads exit cleanly instead of leaking blocked threads.
+                    .timeout(read_timeout)
                     .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
                 insar_provider::network_proxy::blocking_builder_with_proxy(
                     range_client,
@@ -1550,9 +1570,13 @@ impl HttpTransfer {
         clients
             .uncredentialed_client
             .get_or_init(|| {
+                let read_timeout = effective_client_read_timeout(
+                    self.options.timeout,
+                    self.engine_config.no_byte_stall_timeout,
+                );
                 let uncredentialed_client = Client::builder()
                     .redirect(Policy::none())
-                    .timeout(self.options.timeout)
+                    .timeout(read_timeout)
                     .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
                 insar_provider::network_proxy::blocking_builder_with_proxy(
                     uncredentialed_client,
@@ -1577,9 +1601,12 @@ impl HttpTransfer {
         {
             return false;
         }
-        let Ok(client) =
-            build_primary_client(self.options, proxy_policy, Arc::clone(&self.cookie_jar))
-        else {
+        let Ok(client) = build_primary_client(
+            self.options,
+            proxy_policy,
+            Arc::clone(&self.cookie_jar),
+            self.engine_config.no_byte_stall_timeout,
+        ) else {
             return false;
         };
         let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
@@ -1603,6 +1630,7 @@ impl HttpTransfer {
             self.options,
             self.proxy_policy(),
             Arc::clone(&self.cookie_jar),
+            self.engine_config.no_byte_stall_timeout,
         ) {
             let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
             *clients = HttpClientBundle {
@@ -1643,6 +1671,7 @@ impl HttpTransfer {
     /// Configures the zero-byte stream stall timeout (used in tests for fast half-open TCP stall detection).
     pub fn with_no_byte_stall_timeout_for_test(mut self, timeout: Duration) -> Self {
         self.engine_config.no_byte_stall_timeout = timeout.max(Duration::from_millis(25));
+        self.rebuild_after_transport_error();
         self
     }
 
@@ -4260,10 +4289,12 @@ impl HttpTransfer {
                 }
                 Err(ref err) if watchdog.enabled && crate::stream_health::is_io_timeout(err) => {
                     limiter.refund(grant);
-                    if watchdog.is_stalled(
-                        Instant::now(),
-                        limiter.effective_stall_min_bps(self.engine_config.stall_min_bps),
-                    ) {
+                    if !crate::stream_health::is_watchdog_poll_timeout(err)
+                        || watchdog.is_stalled(
+                            Instant::now(),
+                            limiter.effective_stall_min_bps(self.engine_config.stall_min_bps),
+                        )
+                    {
                         return Err(AttemptError::stalled(resume_from));
                     }
                     continue;
@@ -4657,10 +4688,13 @@ impl HttpTransfer {
                                     .map_err(AttemptError::file_io)?;
                                 return Ok(Some(interrupted(&request.destination, attempt)));
                             }
-                            if watchdog.is_stalled(
-                                Instant::now(),
-                                limiter.effective_stall_min_bps(self.engine_config.stall_min_bps),
-                            ) {
+                            if !crate::stream_health::is_watchdog_poll_timeout(err)
+                                || watchdog.is_stalled(
+                                    Instant::now(),
+                                    limiter
+                                        .effective_stall_min_bps(self.engine_config.stall_min_bps),
+                                )
+                            {
                                 progress(TransferUpdate::ThroughputStalled {
                                     attempt,
                                     bytes_completed: written,
@@ -6283,10 +6317,13 @@ impl HttpTransfer {
                             let idle_elapsed = read_started.elapsed();
                             collapse_elapsed = collapse_elapsed.saturating_add(idle_elapsed);
                             limiter.refund(grant);
-                            if watchdog.is_stalled(
-                                Instant::now(),
-                                limiter.effective_stall_min_bps(self.engine_config.stall_min_bps),
-                            ) {
+                            if !crate::stream_health::is_watchdog_poll_timeout(err)
+                                || watchdog.is_stalled(
+                                    Instant::now(),
+                                    limiter
+                                        .effective_stall_min_bps(self.engine_config.stall_min_bps),
+                                )
+                            {
                                 stalled_this_stream = true;
                                 break;
                             }
@@ -10847,7 +10884,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            // Attempt 1: send headers + 4 bytes of 16-byte payload, then stall silently without closing.
+            let mut held_stalled = None;
+            // Attempt 1: send headers + 4 bytes of 16-byte payload, then keep the half-open socket silently idle
+            // on a worker holder without blocking the accept loop for Attempt 2.
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0_u8; 1024];
                 let _ = stream.read(&mut buf);
@@ -10855,7 +10894,10 @@ mod tests {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nETag: \"halfopen\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nAAAA",
                 );
                 let _ = stream.flush();
-                thread::sleep(Duration::from_millis(600));
+                held_stalled = Some(thread::spawn(move || {
+                    let _keep_open = stream;
+                    thread::sleep(Duration::from_millis(600));
+                }));
             }
             // Attempt 2: serve resumed suffix starting from Range bytes=4-.
             if let Ok((mut stream, _)) = listener.accept() {
@@ -10872,6 +10914,9 @@ mod tests {
                     );
                 }
                 let _ = stream.flush();
+            }
+            if let Some(h) = held_stalled {
+                let _ = h.join();
             }
         });
 
@@ -10921,7 +10966,11 @@ mod tests {
             ResolvedTransferResult::Finished(f) => f,
             other => panic!("unexpected result: {other:?}"),
         };
-        assert_eq!(finished.outcome, DownloadOutcome::Completed);
+        assert_eq!(
+            finished.outcome,
+            DownloadOutcome::Completed,
+            "finished={finished:?}"
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"AAAABBBBCCCCDDDD");
         assert!(
             updates

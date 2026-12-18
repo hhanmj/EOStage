@@ -23982,7 +23982,11 @@ pub fn execute_open_geodata_query_with_progress(
             let start = eq_spec.start_date.as_deref().unwrap_or("2020-01-01");
             let end = eq_spec.end_date.as_deref().unwrap_or("2026-12-31");
             let url = build_usgs_earthquake_query_url(bbox, start, end, &eq_spec);
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::UsgsM2m,
+                30,
+            )?;
             let mut last_err = String::new();
             let mut body_opt: Option<Value> = None;
             for attempt in 0..3 {
@@ -28044,6 +28048,7 @@ pub fn execute_open_geodata_query_with_progress(
             let subset_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
                 proxy_policy: Some(channel_proxy_policy_for_app_dir(app_data_dir, &sub_req.url)),
                 stall_timeout: None,
+                on_progress: None,
             };
             if tool_name_eq(req, "preflight") {
                 let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset_with_options(
@@ -29045,9 +29050,24 @@ pub fn submit_nisar_subset_download_background(
                     .route()
             })
             .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+        let progress_app = app.clone();
+        let progress_task_id = pending_task_id_for_job.clone();
+        let progress_granule_id = granule_id_worker.clone();
         let nisar_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
             proxy_policy: Some(nisar_proxy),
             stall_timeout: None,
+            on_progress: Some(std::sync::Arc::new(move |ev| {
+                let _ = progress_app.emit(
+                    "nisar:subset-progress",
+                    serde_json::json!({
+                        "task_id": progress_task_id,
+                        "granule_id": progress_granule_id,
+                        "bytes_fetched": ev.bytes_fetched,
+                        "bytes_per_second": ev.bytes_per_second,
+                        "stalled": ev.stalled,
+                    }),
+                );
+            })),
         };
         let result =
             match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
@@ -29266,10 +29286,25 @@ pub fn submit_nisar_subset_download_batch_background(
                         .route()
                 })
                 .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+            let progress_app = app.clone();
+            let progress_task_id = task_id_for_job.clone();
+            let progress_granule_id = request.granule_id.clone();
             let nisar_opts =
                 insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
                     proxy_policy: Some(nisar_proxy),
                     stall_timeout: None,
+                    on_progress: Some(std::sync::Arc::new(move |ev| {
+                        let _ = progress_app.emit(
+                            "nisar:subset-progress",
+                            serde_json::json!({
+                                "task_id": progress_task_id,
+                                "granule_id": progress_granule_id,
+                                "bytes_fetched": ev.bytes_fetched,
+                                "bytes_per_second": ev.bytes_per_second,
+                                "stalled": ev.stalled,
+                            }),
+                        );
+                    })),
                 };
             match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
                 request,

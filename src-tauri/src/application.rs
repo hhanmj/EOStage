@@ -3818,6 +3818,13 @@ impl ApplicationServiceState {
         self.service.ordinary_proxy_policy()
     }
 
+    pub fn channel_proxy_policy(
+        &self,
+        channel: insar_core::NetworkSourceChannel,
+    ) -> insar_core::ProxyPolicy {
+        self.service.channel_proxy_policy(channel)
+    }
+
     pub fn save_network_settings(
         &self,
         settings: &ApplicationNetworkSettings,
@@ -17890,5 +17897,52 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(leg_wbt_dir, legacy_root.join("runtime/whitebox-cli"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn earthdata_auth_channel_policy_follows_earthdata_not_cdse() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-earthdata-channel-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("tasks.sqlite3");
+        let state = ApplicationServiceState::with_store_path(store_path);
+        let mut overrides = insar_core::default_source_overrides();
+        overrides.insert(
+            insar_core::NetworkSourceChannel::Cdse,
+            insar_core::SourceProxyOverride::Manual,
+        );
+        overrides.insert(
+            insar_core::NetworkSourceChannel::Earthdata,
+            insar_core::SourceProxyOverride::Direct,
+        );
+        state
+            .save_network_settings(&insar_application_service::ApplicationNetworkSettings {
+                global_mode: Some(insar_core::GlobalProxyMode::Direct),
+                proxy_enabled: false,
+                proxy_url: "http://127.0.0.1:7897".to_owned(),
+                source_overrides: overrides,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            crate::commands::earthdata_auth_proxy_policy(&state),
+            insar_core::ProxyPolicy::Direct
+        );
+        assert_eq!(
+            state.ordinary_proxy_policy(),
+            insar_core::ProxyPolicy::Direct
+        );
+        assert_eq!(
+            state.channel_proxy_policy(insar_core::NetworkSourceChannel::Cdse),
+            insar_core::ProxyPolicy::Manual(
+                insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

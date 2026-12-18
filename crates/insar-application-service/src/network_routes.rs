@@ -77,7 +77,7 @@ pub(crate) fn policy_for_settings(
 }
 
 impl crate::ApplicationService {
-    fn network_settings_or_default(&self) -> crate::ApplicationNetworkSettings {
+    pub(crate) fn network_settings_or_default(&self) -> crate::ApplicationNetworkSettings {
         match self.get_network_settings() {
             Ok(settings) => settings,
             Err(crate::ApplicationServiceError::StorePathRequired) => {
@@ -1342,5 +1342,143 @@ mod tests {
             "fallback GET must share remaining probe deadline instead of restarting a full 12s timeout (elapsed={elapsed:?})"
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn get_network_settings_migrates_legacy_records_and_ignores_unknown_channel_keys() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-network-migration-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("tasks.sqlite3");
+        let _store = insar_store::TaskStore::open(&store_path).unwrap();
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&store_path),
+        );
+        let settings_path = root.join("network-settings.json");
+
+        // 1. Fresh install (no file) -> Direct globally, System for GEE & Bhoonidhi
+        let fresh = service.get_network_settings().unwrap();
+        assert_eq!(
+            fresh.effective_global_mode(),
+            insar_core::GlobalProxyMode::Direct
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Bhoonidhi),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata),
+            insar_core::ProxyPolicy::Direct
+        );
+
+        // 2. Legacy default system proxy (`proxy_enabled: true`, empty `proxy_url`)
+        std::fs::write(
+            &settings_path,
+            br#"{"proxy_enabled": true, "proxy_url": ""}"#,
+        )
+        .unwrap();
+        let legacy_system = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_system.effective_global_mode(),
+            insar_core::GlobalProxyMode::Direct
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Cdse),
+            insar_core::ProxyPolicy::Direct
+        );
+
+        // 3. Legacy explicit manual proxy -> ALL channels keep using manual proxy
+        std::fs::write(
+            &settings_path,
+            br#"{"proxy_enabled": true, "proxy_url": "http://127.0.0.1:7897"}"#,
+        )
+        .unwrap();
+        let legacy_manual = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_manual.effective_global_mode(),
+            insar_core::GlobalProxyMode::Manual
+        );
+        let expected_manual = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap(),
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(
+                service.channel_proxy_policy(ch),
+                expected_manual,
+                "legacy explicit manual must keep {ch:?} on manual proxy"
+            );
+        }
+
+        // 4. Legacy explicit direct -> ALL channels stay Direct (do not flip GEE/Bhoonidhi)
+        std::fs::write(
+            &settings_path,
+            br#"{"proxy_enabled": false, "proxy_url": ""}"#,
+        )
+        .unwrap();
+        let legacy_direct = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_direct.effective_global_mode(),
+            insar_core::GlobalProxyMode::Direct
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(
+                service.channel_proxy_policy(ch),
+                insar_core::ProxyPolicy::Direct,
+                "legacy explicit direct must keep {ch:?} Direct"
+            );
+        }
+
+        // 5. Unknown channel keys in source_overrides are ignored gracefully
+        std::fs::write(
+            &settings_path,
+            br#"{
+                "global_mode": "direct",
+                "proxy_url": "https://127.0.0.1:8443",
+                "source_overrides": {
+                    "future_provider_v99": "future_mode",
+                    "gee": "manual",
+                    "cdse": "direct"
+                }
+            }"#,
+        )
+        .unwrap();
+        let forward_compat = service.get_network_settings().unwrap();
+        assert_eq!(forward_compat.proxy_url, "https://127.0.0.1:8443");
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
+            insar_core::ProxyPolicy::Manual(
+                insar_core::ManualProxy::from_url("https://127.0.0.1:8443").unwrap()
+            )
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Cdse),
+            insar_core::ProxyPolicy::Direct
+        );
+
+        // 6. Port 0 is rejected by validation on save
+        let err = service
+            .save_network_settings(&crate::ApplicationNetworkSettings {
+                proxy_enabled: true,
+                proxy_url: "http://127.0.0.1:0".to_owned(),
+                global_mode: Some(insar_core::GlobalProxyMode::Manual),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
