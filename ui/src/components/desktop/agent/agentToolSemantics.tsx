@@ -37,8 +37,8 @@ import {
   Shapes,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   SquareTerminal,
+  Users,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -311,7 +311,7 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
   },
   delegate_expert: {
     category: "system",
-    icon: Sparkles,
+    icon: Users,
     defaultBriefZh: "把自包含子任务委派给专家并取回汇报",
   },
   propose_plan: {
